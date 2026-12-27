@@ -453,6 +453,124 @@ pub struct HygieneReport {
     pub generated_unix: u64,
     /// The swept projects, in the order they were given.
     pub projects: Vec<ProjectHygiene>,
+    /// The read-only aging view over the long-broken findings:
+    /// oldest first, with age buckets. Derived from the
+    /// findings alone, no extra OBS read.
+    pub aging: BrokenAgingReport,
+}
+
+impl HygieneReport {
+    /// A report over `projects` as of `generated_unix`, with
+    /// the aging view derived from the findings.
+    pub fn new(generated_unix: u64, projects: Vec<ProjectHygiene>) -> Self {
+        let aging = BrokenAgingReport::derive(generated_unix, &projects);
+        Self {
+            generated_unix,
+            projects,
+            aging,
+        }
+    }
+}
+
+/// One long-broken package in the aging view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BrokenAgingEntry {
+    /// The swept project.
+    pub project: String,
+    /// The package.
+    pub package: String,
+    /// Whether the package is in Factory.
+    pub in_factory: bool,
+    /// Days since the most recent dated successful build in a
+    /// counting repository: a lower bound on how long the
+    /// package has been broken everywhere. None when no
+    /// counting repository dated a success in the fetched
+    /// window; the age is then unknown, never guessed.
+    pub min_age_days: Option<u64>,
+    /// The failure codes seen across the counting
+    /// repositories, sorted and deduplicated.
+    pub codes: Vec<String>,
+}
+
+/// Long-broken counts by minimum-age bucket. A real sweep
+/// only lists packages past the 90-day threshold, so a
+/// non-zero `under_90_days` names an inconsistent finding
+/// instead of hiding it in a neighbouring bucket.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct BrokenAgingBuckets {
+    /// Minimum age under 90 days.
+    pub under_90_days: usize,
+    /// Minimum age 90 to 179 days.
+    pub days_90_to_179: usize,
+    /// Minimum age 180 to 364 days.
+    pub days_180_to_364: usize,
+    /// Minimum age 365 days or more.
+    pub days_365_plus: usize,
+    /// No dated success: age unknown.
+    pub unknown_age: usize,
+}
+
+/// The aging view over a report's long-broken findings:
+/// every finding once, oldest first (unknown age last),
+/// plus the bucket counts. Read-only: it judges nothing
+/// the sweep did not already prove and feeds no
+/// enforcement decision.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct BrokenAgingReport {
+    /// The findings, oldest first.
+    pub entries: Vec<BrokenAgingEntry>,
+    /// The bucket counts over `entries`.
+    pub buckets: BrokenAgingBuckets,
+}
+
+impl BrokenAgingReport {
+    fn derive(generated_unix: u64, projects: &[ProjectHygiene]) -> Self {
+        let mut entries: Vec<BrokenAgingEntry> = projects
+            .iter()
+            .flat_map(|project| &project.long_broken_packages)
+            .map(|package| {
+                let last_success = package
+                    .failures
+                    .iter()
+                    .filter_map(|failure| failure.last_success_unix)
+                    .max();
+                let mut codes: Vec<String> = package
+                    .failures
+                    .iter()
+                    .flat_map(|failure| failure.codes.iter().cloned())
+                    .collect();
+                codes.sort();
+                codes.dedup();
+                BrokenAgingEntry {
+                    project: package.project.clone(),
+                    package: package.package.clone(),
+                    in_factory: package.in_factory,
+                    min_age_days: last_success
+                        .map(|last| generated_unix.saturating_sub(last) / (24 * 60 * 60)),
+                    codes,
+                }
+            })
+            .collect();
+        // Oldest first; unknown age last; ties by project
+        // then package, so the order is total.
+        entries.sort_by(|a, b| {
+            b.min_age_days
+                .cmp(&a.min_age_days)
+                .then_with(|| a.project.cmp(&b.project))
+                .then_with(|| a.package.cmp(&b.package))
+        });
+        let mut buckets = BrokenAgingBuckets::default();
+        for entry in &entries {
+            match entry.min_age_days {
+                None => buckets.unknown_age += 1,
+                Some(days) if days < 90 => buckets.under_90_days += 1,
+                Some(days) if days < 180 => buckets.days_90_to_179 += 1,
+                Some(days) if days < 365 => buckets.days_180_to_364 += 1,
+                Some(_) => buckets.days_365_plus += 1,
+            }
+        }
+        Self { entries, buckets }
+    }
 }
 
 /// Require OBS credentials on the client, judged by the same
@@ -934,10 +1052,7 @@ pub fn run_hygiene_with_deadline(
 ) -> Result<HygieneReport, GeectlError> {
     require_credentials(obs)?;
     if projects.is_empty() {
-        return Ok(HygieneReport {
-            generated_unix: now_unix,
-            projects: Vec::new(),
-        });
+        return Ok(HygieneReport::new(now_unix, Vec::new()));
     }
     check_sweep_deadline(deadline)?;
     let mut seen: HashSet<&str> = HashSet::new();
@@ -947,10 +1062,7 @@ pub fn run_hygiene_with_deadline(
     // Factory package list is fetched only when a project
     // carries packages to judge.
     let mut caches = SweepCaches::default();
-    let mut report = HygieneReport {
-        generated_unix: now_unix,
-        projects: Vec::new(),
-    };
+    let mut swept: Vec<ProjectHygiene> = Vec::new();
     for project in projects {
         if crate::error::auth_rejection_noted() {
             return Err(crate::error::auth_guard_error());
@@ -959,7 +1071,7 @@ pub fn run_hygiene_with_deadline(
             continue;
         }
         check_sweep_deadline(deadline)?;
-        report.projects.push(sweep_project_with_deadline(
+        swept.push(sweep_project_with_deadline(
             obs,
             project,
             now_unix,
@@ -967,7 +1079,7 @@ pub fn run_hygiene_with_deadline(
             deadline,
         )?);
     }
-    Ok(report)
+    Ok(HygieneReport::new(now_unix, swept))
 }
 
 /// A membership read-back skipped as AuthFailed is a rejected
@@ -2229,6 +2341,70 @@ mod tests {
             reason: None,
             verifymd5: None,
         }
+    }
+
+    #[test]
+    fn aging_report_orders_oldest_first_with_buckets() {
+        const DAY: u64 = 24 * 60 * 60;
+        let now = 1_000 * DAY;
+        let package = |name: &str, last_success_days_ago: Option<u64>| LongBrokenPackage {
+            project: "devel:example".to_string(),
+            package: name.to_string(),
+            in_factory: true,
+            failures: vec![
+                RepoFailure {
+                    repository: "openSUSE_Tumbleweed".to_string(),
+                    codes: vec!["unresolvable".to_string(), "failed".to_string()],
+                    last_success_unix: last_success_days_ago.map(|days| now - days * DAY),
+                },
+                RepoFailure {
+                    repository: "openSUSE_Leap_15.6".to_string(),
+                    codes: vec!["failed".to_string()],
+                    // An older dated success in another counting
+                    // repository does not lower the minimum age:
+                    // the most recent success bounds it.
+                    last_success_unix: last_success_days_ago.map(|days| now - (days + 30) * DAY),
+                },
+            ],
+        };
+        let report = HygieneReport::new(
+            now,
+            vec![ProjectHygiene {
+                project: "devel:example".to_string(),
+                obsolete_repositories: Vec::new(),
+                long_broken_packages: vec![
+                    package("young", Some(100)),
+                    package("undated", None),
+                    package("ancient", Some(400)),
+                    package("middle", Some(200)),
+                ],
+            }],
+        );
+        let names: Vec<&str> = report
+            .aging
+            .entries
+            .iter()
+            .map(|entry| entry.package.as_str())
+            .collect();
+        assert_eq!(names, ["ancient", "middle", "young", "undated"]);
+        assert_eq!(report.aging.entries[0].min_age_days, Some(400));
+        assert_eq!(report.aging.entries[3].min_age_days, None);
+        assert_eq!(
+            report.aging.entries[0].codes,
+            ["failed".to_string(), "unresolvable".to_string()]
+        );
+        assert_eq!(report.aging.buckets.under_90_days, 0);
+        assert_eq!(report.aging.buckets.days_90_to_179, 1);
+        assert_eq!(report.aging.buckets.days_180_to_364, 1);
+        assert_eq!(report.aging.buckets.days_365_plus, 1);
+        assert_eq!(report.aging.buckets.unknown_age, 1);
+    }
+
+    #[test]
+    fn aging_report_empty_without_findings() {
+        let report = HygieneReport::new(1000, Vec::new());
+        assert!(report.aging.entries.is_empty());
+        assert_eq!(report.aging.buckets, BrokenAgingBuckets::default());
     }
 
     #[test]

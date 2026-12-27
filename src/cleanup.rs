@@ -1176,9 +1176,9 @@ mod tests {
     #[test]
     fn plan_cleanup_names_skipped_obsolete_repositories() {
         use crate::hygiene::ObsoleteRepository;
-        let report = HygieneReport {
-            generated_unix: 1000,
-            projects: vec![ProjectHygiene {
+        let report = HygieneReport::new(
+            1000,
+            vec![ProjectHygiene {
                 project: "home:alice".to_string(),
                 obsolete_repositories: vec![
                     ObsoleteRepository {
@@ -1200,7 +1200,7 @@ mod tests {
                 ],
                 long_broken_packages: vec![],
             }],
-        };
+        );
         let plan = plan_cleanup(&report, &[]);
         assert_eq!(plan.obsolete_repositories.len(), 1);
         assert_eq!(
@@ -1222,9 +1222,9 @@ mod tests {
 
     #[test]
     fn validate_stale_skips_evidence_less_candidates() {
-        let report = HygieneReport {
-            generated_unix: 1000,
-            projects: vec![ProjectHygiene {
+        let report = HygieneReport::new(
+            1000,
+            vec![ProjectHygiene {
                 project: "home:alice".to_string(),
                 obsolete_repositories: vec![],
                 long_broken_packages: vec![
@@ -1246,7 +1246,7 @@ mod tests {
                     },
                 ],
             }],
-        };
+        );
         let validation = validate_stale_packages(&report);
         assert_eq!(validation.qualified.len(), 1);
         assert_eq!(validation.qualified[0].package, "broken");
@@ -1260,9 +1260,9 @@ mod tests {
     }
 
     fn plan_with_broken_and_obsolete() -> CleanupReport {
-        let report = HygieneReport {
-            generated_unix: 1000,
-            projects: vec![ProjectHygiene {
+        let report = HygieneReport::new(
+            1000,
+            vec![ProjectHygiene {
                 project: "home:alice".to_string(),
                 obsolete_repositories: vec![ObsoleteRepository {
                     project: "home:alice".to_string(),
@@ -1283,7 +1283,7 @@ mod tests {
                     }],
                 }],
             }],
-        };
+        );
         plan_cleanup(&report, &[])
     }
 
@@ -1469,9 +1469,9 @@ mod tests {
     }
 
     fn plan_with_two_paths_same_repo() -> CleanupReport {
-        let report = HygieneReport {
-            generated_unix: 1000,
-            projects: vec![ProjectHygiene {
+        let report = HygieneReport::new(
+            1000,
+            vec![ProjectHygiene {
                 project: "home:alice".to_string(),
                 obsolete_repositories: vec![
                     ObsoleteRepository {
@@ -1493,7 +1493,7 @@ mod tests {
                 ],
                 long_broken_packages: vec![],
             }],
-        };
+        );
         plan_cleanup(&report, &[])
     }
 
@@ -1533,9 +1533,9 @@ mod tests {
         // hidden): the entry is notified once and held forever —
         // it never becomes due, so a visibility or permission
         // regression can never delete a live repository.
-        let report = HygieneReport {
-            generated_unix: 1000,
-            projects: vec![ProjectHygiene {
+        let report = HygieneReport::new(
+            1000,
+            vec![ProjectHygiene {
                 project: "home:alice".to_string(),
                 obsolete_repositories: vec![ObsoleteRepository {
                     project: "home:alice".to_string(),
@@ -1547,7 +1547,7 @@ mod tests {
                 }],
                 long_broken_packages: vec![],
             }],
-        };
+        );
         let plan = plan_cleanup(&report, &[]);
         let now = 1_700_000_000;
         let repo_reason = obsolete_notify_reason(&plan.obsolete_repositories[0]);
@@ -1569,9 +1569,9 @@ mod tests {
     }
 
     fn two_path_repo_report() -> HygieneReport {
-        HygieneReport {
-            generated_unix: 1000,
-            projects: vec![ProjectHygiene {
+        HygieneReport::new(
+            1000,
+            vec![ProjectHygiene {
                 project: "home:alice".to_string(),
                 obsolete_repositories: vec![
                     ObsoleteRepository {
@@ -1593,7 +1593,7 @@ mod tests {
                 ],
                 long_broken_packages: vec![],
             }],
-        }
+        )
     }
 
     #[test]
