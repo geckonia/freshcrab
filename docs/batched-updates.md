@@ -362,6 +362,25 @@ dependent), not live. Only after the small batch files clean does the
 route take a full-size coordinated release, still in testing mode for
 its first run.
 
+The lab run needs, on the daemon host itself: OBS credentials the
+daemon can act with (status reads degraded with no scannable
+instance without them, and no batch leg runs), a finite observer
+budget, an agent section whose model can finish a worker run and a
+grade without a provider rate limit refusing mid-run, and a
+candidate set the grouping signals actually form — three to five
+pending routine entries in one devel project moving between the
+same two versions, named explicitly in the lab config's `packages`
+list with `batch_min_size` lowered to fit, `testing: true`,
+`report_only: false`, `dry_run: false`, concurrency 1 and a daily
+SR cap of 1. The evidence record names the batch id, the branch
+subproject, the member stamps, the combined verdict, the pending
+filing, the cap and reservation movement, and the SR id mirrored
+to every member after the stamp-bound `approve-testing` decision
+files it; any leg that cannot run reads NOT-PROVEN in the record,
+never attested from the fake proof. The full-size run repeats the
+same record at the default minimum before the route leaves testing
+mode.
+
 ## Implementation order
 
 1. Grouping pass and batch record, with members marked and skipped by
