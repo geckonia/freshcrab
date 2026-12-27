@@ -18394,13 +18394,14 @@ mod tests {
         // mock-shape test); an excerpt-shaped decision collapses
         // to the served spelling, never a raw map key.
         snapshot.reviews[1].human_decision =
-            Some("OCR NO-GO on tree abc: finding excerpt".to_string());
+            Some("OCR NO-GO on tree abc: SECRET finding excerpt".to_string());
         // Sibling activity keys scrub identically.
-        snapshot.reviews[0].tier = "OCR NO-GO tier excerpt".to_string();
-        snapshot.reviews[0].backend = "OCR NO-GO backend excerpt".to_string();
-        snapshot.reviews[0].matched_rule = Some("OCR NO-GO rule excerpt".to_string());
-        snapshot.reviews[0].action_history[0].action = "OCR NO-GO action excerpt".to_string();
-        snapshot.reviews[1].forward_verdict = Some("OCR NO-GO verdict excerpt".to_string());
+        snapshot.reviews[0].tier = "OCR NO-GO tier SECRET excerpt".to_string();
+        snapshot.reviews[0].backend = "OCR NO-GO backend SECRET excerpt".to_string();
+        snapshot.reviews[0].matched_rule = Some("OCR NO-GO rule SECRET excerpt".to_string());
+        snapshot.reviews[0].action_history[0].action =
+            "OCR NO-GO action SECRET excerpt".to_string();
+        snapshot.reviews[1].forward_verdict = Some("OCR NO-GO verdict SECRET excerpt".to_string());
         let stats = activity_stats(
             &snapshot,
             day_start(now) - 2 * DAY_SECS,
@@ -18426,13 +18427,16 @@ mod tests {
             stats.rejected_by_us_by_reason
         );
         for map in [
+            &stats.human_decisions,
             &stats.reviewed_by_tier,
             &stats.reviewed_by_backend,
             &stats.actions_by_kind,
             &stats.forward_verdicts,
+            &stats.rejected_by_us_by_reason,
         ] {
             assert!(
-                map.keys().all(|k| !k.contains("excerpt")),
+                map.keys()
+                    .all(|k| !k.contains("excerpt") && !k.contains("SECRET")),
                 "raw excerpt key in {map:?}"
             );
         }
