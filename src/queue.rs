@@ -22739,6 +22739,57 @@ mod tests {
     }
 
     #[test]
+    fn orphan_intents_except_excludes_spawn_and_named_run_only() {
+        // The cloned except-list judges the same set as
+        // first_orphan_run_id_except: the spawn's matching
+        // intent is never an orphan, the named run drops out,
+        // and every other distinct run stands in order.
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        entry.spawn_record = Some(SpawnRecord::new(
+            "run-a",
+            "cid-a",
+            "renamed-a",
+            "/srv/work/run-a",
+        ));
+        entry.dispatch_intent = Some(DispatchIntent::new("run-a", "1000"));
+        entry.dispatch_orphans = vec![
+            DispatchIntent::new("run-b", "1000"),
+            DispatchIntent::new("run-c", "1000"),
+        ];
+        let runs = |entry: &QueueEntry, except: Option<&str>| -> Vec<String> {
+            entry
+                .orphan_intents_except(except)
+                .iter()
+                .map(|i| i.run_id.clone())
+                .collect()
+        };
+        assert_eq!(
+            runs(&entry, None),
+            vec!["run-b".to_string(), "run-c".to_string()]
+        );
+        assert_eq!(runs(&entry, Some("run-b")), vec!["run-c".to_string()]);
+        assert_eq!(runs(&entry, Some("run-c")), vec!["run-b".to_string()]);
+        assert_eq!(
+            runs(&entry, Some("run-a")),
+            vec!["run-b".to_string(), "run-c".to_string()],
+            "excluding the spawn run must not resurrect its matching intent"
+        );
+        entry.spawn_record = None;
+        assert_eq!(
+            runs(&entry, Some("run-a")),
+            vec!["run-b".to_string(), "run-c".to_string()]
+        );
+        assert_eq!(runs(&entry, None).len(), 3);
+    }
+
+    #[test]
     fn unfinished_spawn_selection_is_one_shared_rule() {
         // Terminal reconciliation's pre-clone filter and loop
         // and the slot count all judge unfinished_spawn /
