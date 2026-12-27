@@ -12,23 +12,32 @@
 //! the previous package carried verifies vacuously, and a
 //! candidate that swaps the keyring re-roots trust in a new
 //! key with no signal. The delta guard refuses both for
-//! human analysis — upstream signing discontinuation and
-//! key rotation are legitimate events a person must
-//! confirm, never a change this leg papers over. Signing
-//! added where the previous package had none is accepted:
-//! the candidate's own verification judges it, and an
-//! added signature that does not verify already refuses
-//! there.
+//! human analysis: upstream signing discontinuation and
+//! key rotation are legitimate events for a person to
+//! confirm, and this leg refuses them for that analysis.
+//! Signing added where the previous package had none is
+//! accepted: the candidate's own verification judges it,
+//! and an added signature that does not verify already
+//! refuses there.
+//!
+//! A side whose state comes from an unexpanded listing
+//! carrying a `_link` is unread, not partial: the plain
+//! listing names the link and its local overrides only,
+//! and the expanded tree's keyring and signature names
+//! are absent from it. Callers pass such a side as `None`
+//! and the comparison reads unknown. A git tree listing
+//! names every committed file, `_link` included, so its
+//! state is complete as listed.
 //!
 //! The bound is deliberately shallow, matching the
 //! verification surface: signatures are counted, not
 //! name-matched (a version bump renames the tarball and its
 //! signature together), and keyring identity is the keyring
 //! bytes — byte-identical is the same key material proven,
-//! any byte change escalates, because telling a re-export
-//! of the same key from a different key needs a key-identity
-//! seam geectl does not export, and guessing would paper
-//! over exactly the swap this guard exists to surface.
+//! any byte change escalates: telling a re-export of the
+//! same key from a different key needs a key-identity seam
+//! geectl does not export, so the byte change itself is
+//! the escalation signal.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -104,23 +113,37 @@ pub struct SigningDelta {
 }
 
 /// Judge the candidate signing state against the previous
-/// package's. `previous: None` is a previous state that was
-/// not read: the comparison did not run and reads unknown,
-/// never proven-clean. A proven-empty previous state is
+/// package's. A `None` side is a signing state that was not
+/// read — an unread previous package, or a candidate read
+/// from an unexpanded linked listing whose expanded signing
+/// names are absent: the comparison did not run and reads
+/// unknown, never proven-clean and never a proven drop. A
+/// proven-empty previous state is
 /// `Some(SigningState::empty())`: signing added against it
 /// is accepted, judged by the candidate's own verification.
 pub fn judge_signing_delta(
     previous: Option<&SigningState>,
-    current: &SigningState,
+    current: Option<&SigningState>,
 ) -> SigningDelta {
-    let Some(previous) = previous else {
-        return SigningDelta {
-            findings: Vec::new(),
-            unknowns: vec![
+    let (Some(previous), Some(current)) = (previous, current) else {
+        let mut unknowns = Vec::new();
+        if previous.is_none() {
+            unknowns.push(
                 "the previous package's signing state was not read, so the signing delta \
                  comparison did not run"
                     .to_string(),
-            ],
+            );
+        }
+        if current.is_none() {
+            unknowns.push(
+                "the candidate package's signing state was not read, so the signing delta \
+                 comparison did not run"
+                    .to_string(),
+            );
+        }
+        return SigningDelta {
+            findings: Vec::new(),
+            unknowns,
         };
     };
     let mut delta = SigningDelta::default();
@@ -129,8 +152,7 @@ pub fn judge_signing_delta(
             "signing-keyring-dropped",
             format!(
                 "the previous package carries keyring {} but the candidate carries none: \
-                 upstream signing discontinuation must be analysed by a human, never \
-                 papered over",
+                 upstream signing discontinuation must be analysed by a human",
                 previous
                     .keyring_names
                     .iter()
@@ -145,8 +167,7 @@ pub fn judge_signing_delta(
             "signing-signature-dropped",
             format!(
                 "the previous package carries {} signature file(s) ({}) but the candidate \
-                 carries {} ({}): dropped signing must be analysed by a human, never \
-                 papered over",
+                 carries {} ({}): dropped signing must be analysed by a human",
                 previous.signatures.len(),
                 previous
                     .signatures
@@ -223,7 +244,7 @@ mod tests {
         // carries neither keyring nor signature. Verification of
         // the candidate alone passes vacuously; the delta refuses.
         let previous = state(Some(b"key"), &["foo-1.0.tar.gz.asc"]);
-        let delta = judge_signing_delta(Some(&previous), &SigningState::empty());
+        let delta = judge_signing_delta(Some(&previous), Some(&SigningState::empty()));
         let rules: Vec<&str> = delta.findings.iter().map(|(rule, _)| *rule).collect();
         assert_eq!(
             rules,
@@ -236,7 +257,7 @@ mod tests {
     fn dropped_signature_beside_retained_keyring_refuses() {
         let previous = state(Some(b"key"), &["foo-1.0.tar.gz.asc"]);
         let current = state(Some(b"key"), &[]);
-        let delta = judge_signing_delta(Some(&previous), &current);
+        let delta = judge_signing_delta(Some(&previous), Some(&current));
         assert_eq!(delta.findings.len(), 1);
         assert_eq!(delta.findings[0].0, "signing-signature-dropped");
     }
@@ -248,14 +269,14 @@ mod tests {
         let previous = state(Some(b"key"), &["foo-1.0.tar.gz.asc", "data.zip.asc"]);
         let dropped = state(Some(b"key"), &["foo-2.0.tar.gz.asc"]);
         assert_eq!(
-            judge_signing_delta(Some(&previous), &dropped)
+            judge_signing_delta(Some(&previous), Some(&dropped))
                 .findings
                 .len(),
             1
         );
         let renamed = state(Some(b"key"), &["foo-2.0.tar.gz.asc", "data.zip.asc"]);
         assert_eq!(
-            judge_signing_delta(Some(&previous), &renamed),
+            judge_signing_delta(Some(&previous), Some(&renamed)),
             SigningDelta::default()
         );
     }
@@ -264,7 +285,7 @@ mod tests {
     fn changed_keyring_material_refuses() {
         let previous = state(Some(b"old key"), &["foo-1.0.tar.gz.asc"]);
         let current = state(Some(b"new key"), &["foo-2.0.tar.gz.asc"]);
-        let delta = judge_signing_delta(Some(&previous), &current);
+        let delta = judge_signing_delta(Some(&previous), Some(&current));
         assert_eq!(delta.findings.len(), 1);
         assert_eq!(delta.findings[0].0, "signing-keyring-changed");
     }
@@ -275,12 +296,12 @@ mod tests {
         // the candidate's own verification judges the addition.
         let current = state(Some(b"key"), &["foo-2.0.tar.gz.asc"]);
         assert_eq!(
-            judge_signing_delta(Some(&SigningState::empty()), &current),
+            judge_signing_delta(Some(&SigningState::empty()), Some(&current)),
             SigningDelta::default()
         );
         // Unsigned on both sides is likewise clean.
         assert_eq!(
-            judge_signing_delta(Some(&SigningState::empty()), &SigningState::empty()),
+            judge_signing_delta(Some(&SigningState::empty()), Some(&SigningState::empty())),
             SigningDelta::default()
         );
     }
@@ -288,13 +309,21 @@ mod tests {
     #[test]
     fn unread_previous_or_keyring_bytes_read_unknown() {
         let current = state(Some(b"key"), &["foo-2.0.tar.gz.asc"]);
-        let delta = judge_signing_delta(None, &current);
+        let delta = judge_signing_delta(None, Some(&current));
         assert!(delta.findings.is_empty());
         assert_eq!(delta.unknowns.len(), 1);
+        // An unread candidate state (an unexpanded linked
+        // listing) is likewise no comparison: no proven drop
+        // over names the listing cannot show.
+        let previous = state(Some(b"key"), &["foo-1.0.tar.gz.asc"]);
+        let delta = judge_signing_delta(Some(&previous), None);
+        assert!(delta.findings.is_empty());
+        assert_eq!(delta.unknowns.len(), 1);
+        assert!(delta.unknowns[0].contains("candidate package's signing state"));
         // Keyring present both sides but bytes unread on one:
         // identity unjudged, never assumed unchanged.
         let previous = SigningState::from_names(["foo.keyring"], |_| None);
-        let delta = judge_signing_delta(Some(&previous), &current);
+        let delta = judge_signing_delta(Some(&previous), Some(&current));
         assert!(delta.findings.is_empty());
         assert_eq!(delta.unknowns.len(), 1);
     }
