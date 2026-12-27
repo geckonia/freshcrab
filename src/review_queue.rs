@@ -312,9 +312,9 @@ use geectl::obs::{
     Request, RequestAction, ResultsQuery, RevisionSpec,
 };
 use geectl::pull_request::{
-    OpinionState, PullRequest, PullRequestBackend, PullRequestClient, PullRequestRef,
-    PullRequestSearch, PullRequestSearchResult, PullRequestStatus, PullRequestSummary,
-    ReviewComment, ReviewOpinion,
+    OpinionState, PullRequest, PullRequestActionDiff, PullRequestBackend, PullRequestClient,
+    PullRequestRef, PullRequestSearch, PullRequestSearchResult, PullRequestStatus,
+    PullRequestSummary, ReviewComment, ReviewOpinion,
 };
 use geectl::validators::{
     ByteContentValidator, EffectivePackage, SourceValidator, ValidationCtx, ValidatorRegistry,
@@ -2026,12 +2026,23 @@ const NO_TARGET_PROJECT: &str = "validator: submit action names no target projec
 /// for the single listing read `read_signals` makes per
 /// refresh, so the stamp capture and the validator run grade
 /// the same listings.
-fn obs_submit_endpoints(
-    request: &Request,
-) -> Result<(String, String, Option<String>, String, String), &'static str> {
+/// One submit action's endpoints: source project, source
+/// package, source rev, target project, target package.
+type SubmitEndpoints = (String, String, Option<String>, String, String);
+
+fn obs_submit_endpoints(request: &Request) -> Result<SubmitEndpoints, &'static str> {
     let [action] = request.actions.as_slice() else {
         return Err(NO_SINGLE_SUBMIT);
     };
+    obs_action_endpoints(action)
+}
+
+/// One submit action's endpoints: source project/package/rev
+/// and target project/package (the target package defaults
+/// to the source package). A non-submit action or a submit
+/// naming no target project is an error, never a guessed
+/// endpoint.
+fn obs_action_endpoints(action: &RequestAction) -> Result<SubmitEndpoints, &'static str> {
     let RequestAction::Submit {
         source_project,
         source_package,
@@ -2056,6 +2067,205 @@ fn obs_submit_endpoints(
         target_project,
         target_package,
     ))
+}
+
+/// The per-action diff bindings of a multi-action OBS
+/// request, validated against the raw request: one diff per
+/// action in server order, every action a submit carrying a
+/// rendered diff whose endpoints name that action's source
+/// and target. Anything else is an error naming the gap —
+/// a multi-action request whose diffs cannot bind every
+/// action escalates whole, never acts on the first action.
+/// Also returns the CVE ids the diffs' issues name.
+fn action_diff_bindings(
+    request: &Request,
+    diffs: &[PullRequestActionDiff],
+) -> Result<(Vec<ActionDiffBinding>, Vec<String>), String> {
+    if diffs.len() != request.actions.len() {
+        return Err(format!(
+            "per-action diffs carry {} entr(ies) for {} action(s)",
+            diffs.len(),
+            request.actions.len()
+        ));
+    }
+    let bindings = bindings_from_diffs(diffs)?;
+    let mut cve_ids: Vec<String> = Vec::new();
+    for (action, (binding, entry)) in request.actions.iter().zip(bindings.iter().zip(diffs)) {
+        let (source_project, source_package, _, target_project, target_package) =
+            obs_action_endpoints(action).map_err(|reason| reason.to_string())?;
+        if binding.source_repository != format!("{source_project}/{source_package}")
+            || binding.target_repository != format!("{target_project}/{target_package}")
+        {
+            return Err(format!(
+                "per-action diff {} names {} -> {}, beside an action on {source_project}/{source_package} -> {target_project}/{target_package}",
+                entry.index, binding.source_repository, binding.target_repository
+            ));
+        }
+        if let Some(diff) = &entry.diff {
+            for issue in &diff.issues {
+                for id in cve_ids_in(&format!("{} {}", issue.name, issue.label)) {
+                    if !cve_ids.contains(&id) {
+                        cve_ids.push(id);
+                    }
+                }
+            }
+        }
+    }
+    Ok((bindings, cve_ids))
+}
+
+/// The bindings a per-action diff read carries, without the
+/// raw-request cross-check: the pre-act re-read compares
+/// these against the snapshot's bindings.
+fn bindings_from_diffs(diffs: &[PullRequestActionDiff]) -> Result<Vec<ActionDiffBinding>, String> {
+    let mut bindings = Vec::with_capacity(diffs.len());
+    for (position, entry) in diffs.iter().enumerate() {
+        if entry.index != position || entry.kind != "submit" {
+            return Err(format!(
+                "per-action diff at position {position} is action {} ({})",
+                entry.index, entry.kind
+            ));
+        }
+        let Some(diff) = &entry.diff else {
+            return Err(format!(
+                "action {position} carries no per-action diff; a multi-action request without a diff for every action escalates whole"
+            ));
+        };
+        let Some(new) = &diff.new else {
+            return Err(format!("action {position} diff names no source endpoint"));
+        };
+        if new.srcmd5.is_empty() {
+            return Err(format!("action {position} diff source carries no srcmd5"));
+        }
+        let (target_repository, target_srcmd5) = match &diff.old {
+            Some(old) => {
+                if old.srcmd5.is_empty() {
+                    return Err(format!("action {position} diff target carries no srcmd5"));
+                }
+                (
+                    format!("{}/{}", old.project, old.package),
+                    Some(old.srcmd5.clone()),
+                )
+            }
+            // A brand-new target package renders no old side:
+            // the binding names the action's target with no
+            // revision to pin.
+            None => (entry.target.repository.clone(), None),
+        };
+        if target_repository.is_empty() {
+            return Err(format!("action {position} diff names no target endpoint"));
+        }
+        bindings.push(ActionDiffBinding {
+            source_repository: format!("{}/{}", new.project, new.package),
+            source_srcmd5: Some(new.srcmd5.clone()),
+            target_repository,
+            target_srcmd5,
+        });
+    }
+    Ok(bindings)
+}
+
+/// The worst-of aggregate of per-action build signals: a
+/// failed action fails the request, an unread action reads
+/// unknown, a building action holds it building; only every
+/// action green reads green. Cells and reasons concatenate.
+fn aggregate_build_signals(signals: Vec<BuildSignal>) -> BuildSignal {
+    fn rank(status: &str) -> u8 {
+        match status {
+            "any_failed" => 3,
+            "unknown" => 2,
+            "building" => 1,
+            _ => 0,
+        }
+    }
+    let worst = |statuses: &[String]| {
+        statuses
+            .iter()
+            .max_by_key(|status| rank(status))
+            .cloned()
+            .unwrap_or_else(|| "unknown".to_string())
+    };
+    let status = worst(
+        &signals
+            .iter()
+            .map(|signal| signal.status.clone())
+            .collect::<Vec<_>>(),
+    );
+    let target_status = worst(
+        &signals
+            .iter()
+            .map(|signal| signal.target_status.clone())
+            .collect::<Vec<_>>(),
+    );
+    let join = |reasons: Vec<&Option<String>>| {
+        let named: Vec<&str> = reasons.iter().filter_map(|r| r.as_deref()).collect();
+        if named.is_empty() {
+            None
+        } else {
+            Some(named.join("; "))
+        }
+    };
+    BuildSignal {
+        status,
+        cells: signals.iter().flat_map(|s| s.cells.clone()).collect(),
+        target_status,
+        target_reason: join(signals.iter().map(|s| &s.target_reason).collect()),
+        reason: join(signals.iter().map(|s| &s.reason).collect()),
+    }
+}
+
+/// The worst-of aggregate of per-action validator signals:
+/// errors dominate unknown, unknown dominates warnings, and
+/// only every action clean reads clean. Findings, rules and
+/// skipped concatenate (rules deduplicated); the single
+/// source/target stamps do not aggregate, so they read
+/// `None` — the accept freshness guard then refuses a
+/// multi-action accept for a human, as it must.
+fn aggregate_validator_signals(signals: Vec<ValidatorSignal>) -> ValidatorSignal {
+    fn rank(status: &str) -> u8 {
+        match status {
+            "errors" => 3,
+            "unknown" => 2,
+            "warnings" => 1,
+            _ => 0,
+        }
+    }
+    let status = signals
+        .iter()
+        .map(|signal| signal.status.clone())
+        .max_by_key(|status| rank(status))
+        .unwrap_or_else(|| "unknown".to_string());
+    let mut rules: Vec<String> = Vec::new();
+    for signal in &signals {
+        for rule in &signal.rules {
+            if !rules.contains(rule) {
+                rules.push(rule.clone());
+            }
+        }
+    }
+    let reasons: Vec<&str> = signals
+        .iter()
+        .filter_map(|signal| signal.reason.as_deref())
+        .collect();
+    ValidatorSignal {
+        status,
+        rules,
+        findings: signals
+            .iter()
+            .flat_map(|signal| signal.findings.clone())
+            .collect(),
+        skipped: signals
+            .iter()
+            .flat_map(|signal| signal.skipped.clone())
+            .collect(),
+        reason: if reasons.is_empty() {
+            None
+        } else {
+            Some(reasons.join("; "))
+        },
+        source_srcmd5: None,
+        target_srcmd5: None,
+    }
 }
 
 /// The OBS stamp-key inputs the current forge state holds for
@@ -3531,6 +3741,51 @@ pub struct SignalSnapshot {
     /// the routing check.
     #[serde(default)]
     pub stamp_inputs: Option<ObsStampInputs>,
+    /// How many actions the OBS request carries. One for a
+    /// single-action request and for snapshots written before
+    /// multi-action reads existed; a multi-action snapshot
+    /// carries its per-action diff bindings below, and
+    /// classification refuses auto-acts on a multi-action
+    /// snapshot without them.
+    #[serde(
+        default = "default_action_count",
+        skip_serializing_if = "is_single_action"
+    )]
+    pub action_count: usize,
+    /// The per-action diff bindings of a multi-action OBS
+    /// request, in server order: each action's source and
+    /// target repositories with the exact srcmd5s its diff
+    /// was computed from and against. Empty for a
+    /// single-action request. The comment and
+    /// request-changes arms re-read the per-action diffs
+    /// before acting and skip when any binding moved, so an
+    /// auto-act never lands on a target revision the signals
+    /// did not judge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_diffs: Vec<ActionDiffBinding>,
+}
+
+fn default_action_count() -> usize {
+    1
+}
+
+fn is_single_action(count: &usize) -> bool {
+    *count <= 1
+}
+
+/// One action's diff binding: the endpoints its per-action
+/// diff names, with the exact source and target srcmd5s the
+/// diff was computed from and against. A target srcmd5 is
+/// `None` only for a brand-new target package, where the
+/// diff renders no old side.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionDiffBinding {
+    pub source_repository: String,
+    #[serde(default)]
+    pub source_srcmd5: Option<String>,
+    pub target_repository: String,
+    #[serde(default)]
+    pub target_srcmd5: Option<String>,
 }
 
 impl SignalSnapshot {
@@ -3563,6 +3818,8 @@ impl SignalSnapshot {
             validator: ValidatorSignal::unknown(None),
             read_errors,
             stamp_inputs: None,
+            action_count: 1,
+            action_diffs: Vec::new(),
         }
     }
 }
@@ -7716,6 +7973,23 @@ pub trait PullRequestSource {
     /// on a request with anything but exactly one supported
     /// submit action (see `read_signals`).
     fn obs_request(&self, id: u64) -> Result<Request, GeectlError>;
+    /// The typed per-action diffs of an OBS request, through
+    /// geectl's `PullRequestClient::action_diffs`: one entry
+    /// per action in server order, each carrying its exact
+    /// target revision and per-file diff. OBS only — a Gitea
+    /// pull request is single-action and geectl refuses it.
+    /// The default refuses: a source with no per-action read
+    /// must fail closed, never fabricate bindings.
+    fn action_diffs(
+        &self,
+        reference: &PullRequestRef,
+    ) -> Result<Vec<PullRequestActionDiff>, GeectlError> {
+        let _ = reference;
+        Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "per-action diffs need the OBS arm: this source has no per-action read",
+        ))
+    }
     /// The files of `package` in `project` at revision `rev`
     /// (`None` reads the latest), through geectl's
     /// `SshObsClient::list_files`: the listing's srcmd5 and each
@@ -8001,6 +8275,13 @@ impl<'a> PullRequestSource for SshPullRequestClient<'a> {
             })?;
             obs.show_request(&id.to_string())
         })
+    }
+
+    fn action_diffs(
+        &self,
+        reference: &PullRequestRef,
+    ) -> Result<Vec<PullRequestActionDiff>, GeectlError> {
+        crate::error::guarded_geectl(|| PullRequestClient::action_diffs(self.inner(), reference))
     }
 
     fn list_files(
@@ -10116,15 +10397,21 @@ fn read_signals_prepared(
     // The unified pull-request view reads only the first action:
     // a request whose first action is a clean submit can hide a
     // second add_role, delete, or other-target action. Read the
-    // raw request and fail closed unless it carries exactly one
-    // supported submit action — anything else is unknown, never
-    // classified from the first action's endpoints. (A geectl
-    // issue is owed for the unified surface silently taking the
-    // first action.)
-    // The raw OBS request, kept when it carries exactly one
-    // submit action: the stamp-key inputs are captured from it
+    // raw request and fail closed unless every action is a
+    // submit — anything else is unknown, never classified from
+    // the first action's endpoints. A multi-action all-submit
+    // request additionally reads geectl's per-action diffs and
+    // binds every action to its exact target revision and
+    // diff; a request whose diffs cannot bind every action
+    // escalates whole the same way. The signals below then
+    // aggregate over every action, never the first alone.
+    // The raw OBS request, kept when it carries only submit
+    // actions: the stamp-key inputs are captured from it
     // below, after the other signals are read.
     let mut obs_request: Option<Request> = None;
+    let mut action_count = 1usize;
+    let mut diff_bindings: Vec<ActionDiffBinding> = Vec::new();
+    let mut action_cve_ids: Vec<String> = Vec::new();
     if let PullRequestRef::Obs(id) = &reference {
         let action_error = match source.obs_request(*id) {
             Ok(request) => {
@@ -10133,15 +10420,32 @@ fn read_signals_prepared(
                     .iter()
                     .map(|action| action.type_name())
                     .collect();
-                if request.actions.len() == 1 && types.first() == Some(&"submit") {
-                    obs_request = Some(request);
-                    None
-                } else {
+                if request.actions.is_empty() || types.iter().any(|t| *t != "submit") {
                     Some(format!(
-                        "request carries {} action(s) ({}); only a single submit action is supported",
+                        "request carries {} action(s) ({}); only submit actions are supported",
                         request.actions.len(),
                         types.join(", ")
                     ))
+                } else if request.actions.len() == 1 {
+                    obs_request = Some(request);
+                    None
+                } else {
+                    match source.action_diffs(&reference) {
+                        Ok(diffs) => match action_diff_bindings(&request, &diffs) {
+                            Ok((bindings, cves)) => {
+                                action_count = request.actions.len();
+                                diff_bindings = bindings;
+                                action_cve_ids = cves;
+                                obs_request = Some(request);
+                                None
+                            }
+                            Err(reason) => Some(format!("action_diffs: {reason}")),
+                        },
+                        Err(e) => {
+                            crate::error::note_geectl_auth_rejection(&e);
+                            Some(format!("action_diffs: {e}"))
+                        }
+                    }
                 }
             }
             Err(e) => {
@@ -10179,6 +10483,7 @@ fn read_signals_prepared(
     for found in cve_ids_in(&pr.title)
         .into_iter()
         .chain(cve_ids_in(&pr.description))
+        .chain(action_cve_ids)
     {
         if cve_ids.len() >= MAX_CVE_IDS {
             break;
@@ -10197,7 +10502,28 @@ fn read_signals_prepared(
         "obs" if crate::error::auth_rejection_noted() => {
             BuildSignal::unknown(Some(crate::error::auth_guard_error().to_string()))
         }
-        "obs" => build_signal(source, &pr),
+        "obs" => match &obs_request {
+            Some(request) if request.actions.len() > 1 => {
+                // Every action's build, worst-of: a failed or
+                // unread later action must not hide behind the
+                // first action's green.
+                let signals = request
+                    .actions
+                    .iter()
+                    .map(|action| match obs_action_endpoints(action) {
+                        Ok((sp, spkg, _, tp, tpkg)) => {
+                            let mut action_pr = pr.clone();
+                            action_pr.source.repository = format!("{sp}/{spkg}");
+                            action_pr.target.repository = format!("{tp}/{tpkg}");
+                            build_signal(source, &action_pr)
+                        }
+                        Err(reason) => BuildSignal::unknown(Some(reason.to_string())),
+                    })
+                    .collect();
+                aggregate_build_signals(signals)
+            }
+            _ => build_signal(source, &pr),
+        },
         _ => BuildSignal::unknown(Some("Gitea pull requests are not built".to_string())),
     };
     // A failed OBS build read is named; the Gitea "not built" is
@@ -10228,45 +10554,73 @@ fn read_signals_prepared(
     // reads as unknown, not as a non-maintainer. An empty list
     // proves no maintainer in the package/project ancestry the
     // owner search walks. Gitea has no such read here.
+    // Every action's target, for a multi-action request: the
+    // author maintains the submission only when they maintain
+    // every target package; one proven non-maintainer target
+    // reads false, anything unproven reads unknown.
+    let target_repositories: Vec<String> = if diff_bindings.is_empty() {
+        vec![pr.target.repository.clone()]
+    } else {
+        diff_bindings
+            .iter()
+            .map(|binding| binding.target_repository.clone())
+            .collect()
+    };
     let is_package_maintainer = match record.backend.as_str() {
         "obs" if crate::error::auth_rejection_noted() => {
             read_errors.push(format!("maintainers: {}", crate::error::auth_guard_error()));
             None
         }
-        "obs" => match split_repository(ForgeKind::Obs, &pr.target.repository) {
-            Some((target_project, target_package)) => {
-                match source.maintainers(target_project, target_package) {
-                    Ok(maintainers) => {
-                        if maintainers.is_empty() {
-                            Some(false)
-                        } else {
-                            match maintainer_logins(
-                                source,
-                                directory,
-                                maintainers,
-                                &mut read_errors,
-                                memberships,
-                            ) {
-                                Some(logins) => {
-                                    if logins.contains(pr.author.as_str()) {
-                                        Some(true)
-                                    } else {
-                                        None
+        "obs" => {
+            let mut verdicts: Vec<Option<bool>> = Vec::new();
+            for repository in &target_repositories {
+                if crate::error::auth_rejection_noted() {
+                    verdicts.push(None);
+                    continue;
+                }
+                verdicts.push(match split_repository(ForgeKind::Obs, repository) {
+                    Some((target_project, target_package)) => {
+                        match source.maintainers(target_project, target_package) {
+                            Ok(maintainers) => {
+                                if maintainers.is_empty() {
+                                    Some(false)
+                                } else {
+                                    match maintainer_logins(
+                                        source,
+                                        directory,
+                                        maintainers,
+                                        &mut read_errors,
+                                        memberships,
+                                    ) {
+                                        Some(logins) => {
+                                            if logins.contains(pr.author.as_str()) {
+                                                Some(true)
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                        None => None,
                                     }
                                 }
-                                None => None,
+                            }
+                            Err(e) => {
+                                crate::error::note_geectl_auth_rejection(&e);
+                                read_errors.push(format!("maintainers: {e}"));
+                                None
                             }
                         }
                     }
-                    Err(e) => {
-                        crate::error::note_geectl_auth_rejection(&e);
-                        read_errors.push(format!("maintainers: {e}"));
-                        None
-                    }
-                }
+                    None => None,
+                });
             }
-            None => None,
-        },
+            if verdicts.iter().all(|v| *v == Some(true)) {
+                Some(true)
+            } else if verdicts.contains(&Some(false)) {
+                Some(false)
+            } else {
+                None
+            }
+        }
         _ => None,
     };
     let author = AuthorSignal {
@@ -10283,7 +10637,10 @@ fn read_signals_prepared(
         // read (`Config::excludes_name`): folded on a folding
         // forge, exact on OBS, so the snapshot never records
         // not-excluded for a record admission excluded.
-        is_excluded: Some(scopes[&record_forge(record)].excludes_name(package_name)),
+        is_excluded: Some(target_repositories.iter().any(|repository| {
+            scopes[&record_forge(record)]
+                .excludes_name(package_of_target(record_forge(record), repository))
+        })),
         is_core: None,
         is_security: Some(!cve_ids.is_empty()),
         cve_ids,
@@ -10306,40 +10663,56 @@ fn read_signals_prepared(
     // the stamp capture and the validator run grade the same
     // listings, so a move between the two reads can never leave
     // the stamp holding T1 while the validator grades T2.
-    let submit_endpoints = obs_request
+    // One endpoint set and one listing pair per action, in
+    // server order. A single-action request keeps the exact
+    // reads it always made; a multi-action request reads
+    // every action's source and target.
+    let action_endpoints: Vec<Result<SubmitEndpoints, &'static str>> = obs_request
         .as_ref()
-        .map(|request| obs_submit_endpoints(request));
-    let submit_listings = submit_endpoints.as_ref().and_then(|endpoints| {
-        endpoints.as_ref().ok().map(
+        .map(|request| {
+            request
+                .actions
+                .iter()
+                .map(obs_action_endpoints)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let submit_endpoints = action_endpoints.first().cloned();
+    let read_listing = |project: &str, package: &str, rev: Option<&str>| {
+        if crate::error::auth_rejection_noted() {
+            Err(crate::error::auth_guard_error())
+        } else {
+            let listing = source.list_files(project, package, rev);
+            if let Err(e) = &listing {
+                crate::error::note_geectl_auth_rejection(e);
+            }
+            listing
+        }
+    };
+    // Sequential, never parallel presentations: a rejection
+    // on one listing must not let the next present the same
+    // credential.
+    let action_listings: Vec<(
+        Result<DirectoryListing, GeectlError>,
+        Result<DirectoryListing, GeectlError>,
+    )> = action_endpoints
+        .iter()
+        .filter_map(|endpoints| endpoints.as_ref().ok())
+        .map(
             |(source_project, source_package, source_rev, target_project, target_package)| {
-                // Sequential, never a tuple of two presentations:
-                // a rejection on the source listing must not let
-                // the target listing present the same credential.
-                let source_listing = if crate::error::auth_rejection_noted() {
-                    Err(crate::error::auth_guard_error())
-                } else {
-                    let listing =
-                        source.list_files(source_project, source_package, source_rev.as_deref());
-                    if let Err(e) = &listing {
-                        crate::error::note_geectl_auth_rejection(e);
-                    }
-                    listing
-                };
-                let target_listing = if crate::error::auth_rejection_noted() {
-                    Err(crate::error::auth_guard_error())
-                } else {
-                    let listing = source.list_files(target_project, target_package, None);
-                    if let Err(e) = &listing {
-                        crate::error::note_geectl_auth_rejection(e);
-                    }
-                    listing
-                };
+                let source_listing =
+                    read_listing(source_project, source_package, source_rev.as_deref());
+                let target_listing = read_listing(target_project, target_package, None);
                 (source_listing, target_listing)
             },
         )
-    });
-    let stamp_inputs = match (&obs_request, &submit_listings) {
-        (Some(request), Some((source_listing, target_listing))) => {
+        .collect();
+    let submit_listings = action_listings.first();
+    // Stamp inputs are a single-submit surface: a
+    // multi-action request holds none, so the router defers
+    // it rather than routing on a first-action key.
+    let stamp_inputs = match (&obs_request, submit_listings) {
+        (Some(request), Some((source_listing, target_listing))) if request.actions.len() == 1 => {
             capture_obs_stamp_inputs(source_listing, target_listing, request)
         }
         _ => None,
@@ -10353,9 +10726,40 @@ fn read_signals_prepared(
     // matches no validator rule. A record that never reached the
     // single-submit check never ran, and stays `unknown` by the
     // default arm.
-    let validator = match (&reference, &obs_request, &submit_listings) {
+    let validator = match (&reference, &obs_request, submit_listings) {
         (PullRequestRef::Obs(_), Some(_), Some(_)) if crate::error::auth_rejection_noted() => {
             ValidatorSignal::unknown(Some(crate::error::auth_guard_error().to_string()))
+        }
+        (PullRequestRef::Obs(_), Some(request), Some(_)) if request.actions.len() > 1 => {
+            // Every action graded, worst-of: an error or an
+            // ungraded later action must not hide behind the
+            // first action's clean run.
+            if action_listings.len() != request.actions.len() {
+                ValidatorSignal::unknown(Some(
+                    "a multi-action request carries an action with no readable endpoints"
+                        .to_string(),
+                ))
+            } else {
+                let signals = request
+                    .actions
+                    .iter()
+                    .zip(action_listings.iter())
+                    .map(|(action, (source_listing, target_listing))| {
+                        let mut single = request.clone();
+                        single.actions = vec![action.clone()];
+                        single.action_diffs = Vec::new();
+                        read_validator_signal(
+                            source,
+                            &single,
+                            source_listing,
+                            target_listing,
+                            downgrade_overrides,
+                            &mut read_errors,
+                        )
+                    })
+                    .collect();
+                aggregate_validator_signals(signals)
+            }
         }
         (PullRequestRef::Obs(_), Some(request), Some((source_listing, target_listing))) => {
             read_validator_signal(
@@ -10401,6 +10805,8 @@ fn read_signals_prepared(
         validator,
         read_errors,
         stamp_inputs,
+        action_count,
+        action_diffs: diff_bindings,
     }
 }
 
@@ -12002,7 +12408,33 @@ pub fn classify(ruleset: &Ruleset, snapshot: &SignalSnapshot) -> Classification 
             .iter()
             .all(|condition| condition_matches(condition, &json))
         {
-            return classification_for(rule);
+            let verdict = classification_for(rule);
+            // A multi-action request auto-acts only as
+            // comment or request-changes, and only with a
+            // per-action diff binding for every action: an
+            // accept-trivial verdict, or a snapshot whose
+            // bindings do not cover its actions, escalates
+            // whole instead of acting on the first action.
+            if snapshot.action_count > 1
+                && verdict.tier == "auto"
+                && (verdict.action == "accept-trivial"
+                    || snapshot.action_diffs.len() != snapshot.action_count)
+            {
+                return Classification {
+                    tier: "human".to_string(),
+                    action: "escalate-human".to_string(),
+                    rule: None,
+                    reason: format!(
+                        "A multi-action request ({} actions) auto-acts only as comment or request-changes with a per-action diff binding for every action; escalating whole.",
+                        snapshot.action_count
+                    ),
+                    question: Some(
+                        "This request carries several actions — should a human review the whole request?"
+                            .to_string(),
+                    ),
+                };
+            }
+            return verdict;
         }
     }
     Classification {
@@ -16724,6 +17156,52 @@ pub fn recheck_open_binding<'a>(
     })
 }
 
+/// The per-action diff re-check before a comment or
+/// request-changes auto-act on a multi-action OBS request:
+/// the diffs are re-read and every binding must still equal
+/// the snapshot's — source and target repositories with the
+/// exact srcmd5s the signals judged. A moved target, a
+/// missing diff, or a failed read skips the act; the next
+/// refresh re-judges the request as it now stands. A
+/// single-action request carries no bindings and passes:
+/// its binding re-check already pins it.
+fn recheck_action_diffs(
+    source: &dyn PullRequestSource,
+    reference: &PullRequestRef,
+    snapshot: &SignalSnapshot,
+    record_reference: &str,
+    instance_alias: &str,
+) -> Result<(), PreActSkip> {
+    if snapshot.action_count <= 1 {
+        return Ok(());
+    }
+    let diffs = match source.action_diffs(reference) {
+        Ok(diffs) => diffs,
+        Err(e) => {
+            crate::error::note_geectl_auth_rejection(&e);
+            eprintln!(
+                "warning: cannot re-read per-action diffs for {record_reference} on {instance_alias}: {e}; skipping (never act unverified)"
+            );
+            return Err(PreActSkip::Other);
+        }
+    };
+    match bindings_from_diffs(&diffs) {
+        Ok(bindings) if bindings == snapshot.action_diffs => Ok(()),
+        Ok(_) => {
+            eprintln!(
+                "warning: per-action diff bindings for {record_reference} on {instance_alias} changed since classification; skipping"
+            );
+            Err(PreActSkip::Other)
+        }
+        Err(reason) => {
+            eprintln!(
+                "warning: per-action diffs for {record_reference} on {instance_alias} no longer bind every action ({reason}); skipping"
+            );
+            Err(PreActSkip::Other)
+        }
+    }
+}
+
 /// The accept-stage validator freshness guard's answer: the
 /// graded trees are still the live ones, the accept is refused
 /// for this run, or the run never graded and a human must decide.
@@ -17734,6 +18212,16 @@ pub fn comment_on(
                 continue;
             }
         };
+        if let Err(skip) = recheck_action_diffs(
+            source,
+            &reference,
+            &snapshot,
+            &record.reference,
+            instance_alias,
+        ) {
+            skip.count(&mut report.skipped_other, &mut report.skipped_not_refreshed);
+            continue;
+        }
         let server_comments = match source.comments(&reference) {
             Ok(comments) => comments,
             Err(e) => {
@@ -18286,6 +18774,16 @@ pub fn request_changes_on(
                 continue;
             }
         };
+        if let Err(skip) = recheck_action_diffs(
+            source,
+            &reference,
+            &snapshot,
+            &record.reference,
+            instance_alias,
+        ) {
+            skip.count(&mut report.skipped_other, &mut report.skipped_not_refreshed);
+            continue;
+        }
         // The head the review would pin to: the Gitea head, or
         // the OBS binding's source revision (None when the
         // request carries no pinned rev).
@@ -34865,6 +35363,8 @@ mod tests {
             },
             read_errors: Vec::new(),
             stamp_inputs: None,
+            action_count: 1,
+            action_diffs: Vec::new(),
             validator: ValidatorSignal::default(),
         };
         let json = serde_json::to_string(&snapshot).unwrap();
@@ -37960,6 +38460,155 @@ mod tests {
         // cause. (A targetless single submit does reach the
         // validator fallback and is pinned by
         // read_signals_validator_targetless_submit_is_unknown.)
+    }
+
+    /// An OBS request with two submit actions.
+    fn obs_request_two_submits(id: u64) -> Request {
+        let xml = format!(
+            r#"<request creator="someone" id="{id}">
+  <action type="submit">
+    <source package="foo" project="home:alice" rev="5" />
+    <target package="foo" project="devel:foo" />
+  </action>
+  <action type="submit">
+    <source package="bar" project="home:alice" rev="7" />
+    <target package="bar" project="devel:bar" />
+  </action>
+  <state name="review" when="2026-11-28T00:00:00" who="someone" />
+</request>"#
+        );
+        parse_request(&xml).expect("test request XML parses")
+    }
+
+    fn two_submit_action_diffs() -> Vec<PullRequestActionDiff> {
+        let entry = |index: usize, package: &str, target_srcmd5: &str| PullRequestActionDiff {
+            index,
+            kind: "submit".to_string(),
+            source: PullRequestEndpoint {
+                repository: format!("home:alice/{package}"),
+                commit: Some(format!("src-{package}")),
+                ..PullRequestEndpoint::default()
+            },
+            target: PullRequestEndpoint {
+                repository: format!("devel:{package}/{package}"),
+                commit: Some(target_srcmd5.to_string()),
+                ..PullRequestEndpoint::default()
+            },
+            diff: Some(geectl::obs::RequestActionDiff {
+                key: format!("{package}-key"),
+                old: Some(geectl::obs::RequestActionDiffEndpoint {
+                    project: format!("devel:{package}"),
+                    package: package.to_string(),
+                    rev: "3".to_string(),
+                    srcmd5: target_srcmd5.to_string(),
+                }),
+                new: Some(geectl::obs::RequestActionDiffEndpoint {
+                    project: "home:alice".to_string(),
+                    package: package.to_string(),
+                    rev: "5".to_string(),
+                    srcmd5: format!("src-{package}"),
+                }),
+                files: Vec::new(),
+                issues: Vec::new(),
+            }),
+        };
+        vec![entry(0, "foo", "tgt-foo"), entry(1, "bar", "tgt-bar")]
+    }
+
+    #[test]
+    fn read_signals_multi_submit_binds_every_action_diff() {
+        // Two submit actions with a per-action diff for each:
+        // the snapshot carries both bindings with their exact
+        // target srcmd5s instead of escalating whole.
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_obs_request(123, Ok(obs_request_two_submits(123)))
+            .with_action_diffs("obs:123", Ok(two_submit_action_diffs()))
+            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
+            .with_maintainers("devel:foo", "foo", Ok(vec![]))
+            .with_maintainers("devel:bar", "bar", Ok(vec![]));
+        let record = signal_record("obs:123", "obs");
+        let snapshot = read_signals(
+            &source,
+            &record,
+            &test_config(),
+            &OwnFilingIdentities::prepare(&[]),
+            "test-token",
+            &mut GroupDirectory::new(&source),
+            &GroupMembershipCache::new(),
+        );
+        assert_eq!(snapshot.action_count, 2);
+        assert_eq!(snapshot.action_diffs.len(), 2);
+        assert_eq!(snapshot.action_diffs[0].target_repository, "devel:foo/foo");
+        assert_eq!(
+            snapshot.action_diffs[0].target_srcmd5.as_deref(),
+            Some("tgt-foo")
+        );
+        assert_eq!(snapshot.action_diffs[1].target_repository, "devel:bar/bar");
+        assert_eq!(
+            snapshot.action_diffs[1].target_srcmd5.as_deref(),
+            Some("tgt-bar")
+        );
+        assert_eq!(snapshot.server.status, "open");
+        assert!(snapshot.stamp_inputs.is_none());
+    }
+
+    #[test]
+    fn read_signals_multi_submit_missing_diff_fails_closed() {
+        // A second action with no rendered diff escalates
+        // whole: unknown, never judged from the first action.
+        let mut diffs = two_submit_action_diffs();
+        diffs[1].diff = None;
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_obs_request(123, Ok(obs_request_two_submits(123)))
+            .with_action_diffs("obs:123", Ok(diffs))
+            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()));
+        let record = signal_record("obs:123", "obs");
+        let snapshot = read_signals(
+            &source,
+            &record,
+            &test_config(),
+            &OwnFilingIdentities::prepare(&[]),
+            "test-token",
+            &mut GroupDirectory::new(&source),
+            &GroupMembershipCache::new(),
+        );
+        assert_eq!(snapshot.server.status, "unknown");
+        assert!(
+            snapshot
+                .read_errors
+                .iter()
+                .any(|e| e.contains("no per-action diff")),
+            "{:?}",
+            snapshot.read_errors
+        );
+    }
+
+    #[test]
+    fn recheck_action_diffs_pins_every_target_revision() {
+        // The pre-act re-read: identical bindings pass, a
+        // moved second target skips the act.
+        let mut snapshot = SignalSnapshot::unknown(Vec::new());
+        snapshot.action_count = 2;
+        snapshot.action_diffs = bindings_from_diffs(&two_submit_action_diffs()).unwrap();
+        let reference = PullRequestRef::Obs(123);
+        let source =
+            FakeSource::new(vec![]).with_action_diffs("obs:123", Ok(two_submit_action_diffs()));
+        assert!(recheck_action_diffs(&source, &reference, &snapshot, "obs:123", "default").is_ok());
+        let mut moved = two_submit_action_diffs();
+        moved[1]
+            .diff
+            .as_mut()
+            .expect("diff")
+            .old
+            .as_mut()
+            .expect("old")
+            .srcmd5 = "tgt-bar-moved".to_string();
+        let source = FakeSource::new(vec![]).with_action_diffs("obs:123", Ok(moved));
+        assert!(
+            recheck_action_diffs(&source, &reference, &snapshot, "obs:123", "default").is_err()
+        );
     }
 
     /// One directory listing as `list_files` returns it: the
@@ -43632,6 +44281,8 @@ mod tests {
             },
             read_errors: Vec::new(),
             stamp_inputs: None,
+            action_count: 1,
+            action_diffs: Vec::new(),
             // A graded clean run: the fixture is the green record,
             // and the unknown case is pinned by its own tests.
             validator: ValidatorSignal::clean(Some("srcmd5".to_string()), None),
@@ -43749,6 +44400,41 @@ mod tests {
         let verdict = classify(&ruleset, &approved);
         assert_eq!(verdict.tier, "auto");
         assert_eq!(verdict.rule.as_deref(), Some("clean-bump"));
+    }
+
+    #[test]
+    fn classify_multi_action_never_auto_accepts_and_needs_bindings() {
+        // A multi-action snapshot with bindings for every
+        // action still auto-comments; without bindings, and
+        // for accept-trivial, it escalates whole.
+        let binding = |package: &str| ActionDiffBinding {
+            source_repository: format!("home:alice/{package}"),
+            source_srcmd5: Some(format!("src-{package}")),
+            target_repository: format!("devel:{package}/{package}"),
+            target_srcmd5: Some(format!("tgt-{package}")),
+        };
+        let mut snapshot = base_snapshot();
+        snapshot.action_count = 2;
+        snapshot.action_diffs = vec![binding("foo"), binding("bar")];
+        let verdict = classify(&shipped_ruleset(), &snapshot);
+        assert_eq!(verdict.tier, "auto", "{verdict:?}");
+        assert_eq!(verdict.action, "comment", "{verdict:?}");
+
+        snapshot.action_diffs.clear();
+        let verdict = classify(&shipped_ruleset(), &snapshot);
+        assert_eq!(verdict.tier, "human", "{verdict:?}");
+        assert_eq!(verdict.action, "escalate-human", "{verdict:?}");
+
+        // Accept-trivial never auto-acts multi-action, even
+        // with complete bindings.
+        snapshot.action_diffs = vec![binding("foo"), binding("bar")];
+        let ruleset = Ruleset::load_text(
+            r#"{"version": "1", "rules": [{"name": "trivial", "when": [], "action": "accept-trivial", "message": "m"}]}"#,
+        )
+        .unwrap();
+        let verdict = classify(&ruleset, &snapshot);
+        assert_eq!(verdict.tier, "human", "{verdict:?}");
+        assert_eq!(verdict.action, "escalate-human", "{verdict:?}");
     }
 
     #[test]

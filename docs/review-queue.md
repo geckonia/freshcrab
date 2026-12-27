@@ -151,9 +151,11 @@ call the matrix does not allow. It is not a convention.
 | withdraw / reopen | yes | yes | no — human-only |
 | labels | n/a | Gitea-only library operation, not queue surface | no |
 
-OBS comment and request-changes are auto only on single-action
-requests; every multi-action OBS request escalates whole until geectl
-exposes the per-action target revision and diff (see Discovery).
+OBS comment and request-changes are auto on single-action
+requests and on multi-action all-submit requests whose every
+action binds to its exact target revision and diff through
+geectl's per-action diffs (see Discovery); any other
+multi-action request escalates whole.
 
 GitHub and GitLab have no column in the matrix: their act
 surface is the direct sources' comment and request-changes,
@@ -355,24 +357,25 @@ incomplete instead of reporting nothing pending.
   so a filing never proceeds on state the gate never read.
   Re-adding the instance re-binds by URL under the rebind rule
   and the record resumes its re-check cycle.
-- A multi-action OBS request reads only its first action's endpoints
-  (geectl `PullRequest::from_obs`): a request whose first action
-  targets an excluded or maintenance package but a later action
-  targets a watched package is missed, and the recorded binding
-  covers only the first action. Until geectl exposes all actions
-  (type, endpoints, revisions, diff, target authority), every
-  multi-action request escalates whole to the human tier; the queue
-  never acts on the first-action view. A real fix needs a geectl
-  surface change (all actions' endpoints), not freshcrab-side
-  parsing. The action count is exposed by geectl, and the queue refuses to
-  check multi-action requests; what still blocks auto-acts is the
-  per-action target revision and per-action diff — the target
-  endpoints carry no revision, so an act cannot be bound to the
-  exact reviewed target. Fail-closed rule: a multi-action OBS
-  request escalates whole to the human tier for auto-act purposes.
-  Auto-acts on OBS resume only once geectl exposes the per-action
-  target revision and per-action diff. Gitea pull requests are
-  single-action by construction, so the rule does not gate Gitea acts.
+- Discovery still reads only a multi-action OBS request's first
+  action's endpoints (geectl `PullRequest::from_obs`): a request
+  whose first action targets an excluded or maintenance package
+  but a later action targets a watched package is missed, and
+  the recorded binding covers only the first action. The signal
+  read does not act on that view: it reads the raw request,
+  fails closed unless every action is a submit, and for a
+  multi-action all-submit request binds every action to its
+  exact target revision and diff through geectl's per-action
+  diffs (`PullRequestClient::action_diffs`). Build, maintainer,
+  exclusion and validator signals aggregate worst-of over every
+  action; the snapshot carries the per-action bindings, and
+  the comment and request-changes arms re-read the diffs
+  before acting, skipping when any binding moved. A request
+  with a non-submit action, a missing per-action diff, or
+  endpoints that do not match its actions escalates whole.
+  Accept-trivial never auto-acts on a multi-action request.
+  Gitea pull requests are single-action by construction, so
+  the rule does not gate Gitea acts.
 
 ## Confidence signals
 
@@ -404,11 +407,11 @@ All signals are read through geectl:
 
 ## Tiers
 
-- Auto-actionable: every signal is green, a ruleset rule covers the
-  case, and the request is single-action — OBS auto-acts on
-  multi-action requests stay gated until geectl exposes the
-  per-action target revision and diff (see Discovery). The auto
-  actions are comment and request-changes only.
+- Auto-actionable: every signal is green and a ruleset rule
+  covers the case; a multi-action OBS request additionally
+  carries a per-action diff binding for every action (see
+  Discovery). The auto actions are comment and
+  request-changes only.
   The queue never auto-accepts, and never auto-declines: OBS
   decline is human-only; in ruleset cases the queue comments, and
   a decline match escalates to a human with a comment, instead of
