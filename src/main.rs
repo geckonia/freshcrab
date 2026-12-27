@@ -2472,7 +2472,8 @@ fn main() -> ExitCode {
     }
     let watcher = Watcher::new(&http, factory, None, &dry_run)
         .with_targets(config.targets.clone())
-        .with_leap_cves(config.leap_cves.clone());
+        .with_leap_cves(config.leap_cves.clone())
+        .with_testing_mode(testing.enabled());
     // This watcher serves the operator-invoked one-shot
     // check (the daemon builds its own per cycle and never
     // opts in): see `with_one_shot_repology`.

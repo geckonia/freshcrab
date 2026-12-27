@@ -9920,6 +9920,22 @@ fn log_discovery_coverage(coverage: &WatchCoverage) {
     for warning in &coverage.warnings {
         eprintln!("updater discovery: {warning}");
     }
+    // CSAF corroboration evidence for the listed public Leap
+    // CVEs judged unfixed: public ids only (an embargoed
+    // package fetches nothing and carries no record), beside
+    // the changelog rule that decided the queueing.
+    for record in &coverage.csaf {
+        eprintln!(
+            "updater discovery: {} for {} on leap-{}: {}",
+            record.cve, record.package, record.leap_version, record.verdict
+        );
+    }
+    // The maintained-scope shadow derivation (testing mode):
+    // what deriving from the Leap project listing would
+    // admit, with the explicit list bounding the sweep.
+    for shadow in &coverage.shadow_scope {
+        eprintln!("updater discovery: {}", shadow.log_line());
+    }
     // Override notes are stderr-visible in every mode, not only in
     // the report-only feed: a dispatcher run prints no feed, so
     // without this a skip would be silent there.
@@ -19886,6 +19902,8 @@ mod discovery_tests {
             failed: Vec::new(),
             verdict: CoverageVerdict::Complete,
             notes: Vec::new(),
+            csaf: Vec::new(),
+            shadow_scope: Vec::new(),
         };
         record_coverage_states(&mut queue, &coverage, &dry_run);
         // The done entry records the sweep's states like any other
@@ -25378,6 +25396,8 @@ pub(crate) mod tests {
                 lost: vec!["anitya".to_string()],
                 undetermined: vec!["foo".to_string()],
             },
+            csaf: Vec::new(),
+            shadow_scope: Vec::new(),
         };
         super::log_discovery_coverage(&coverage);
         assert_eq!(crate::error::take_auth_rejection(), None);
@@ -25416,6 +25436,8 @@ pub(crate) mod tests {
                     warnings: vec![],
                     failed: vec![],
                     verdict: crate::discovery::CoverageVerdict::Complete,
+                    csaf: Vec::new(),
+                    shadow_scope: Vec::new(),
                 },
                 false,
             ))

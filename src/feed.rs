@@ -332,6 +332,8 @@ mod tests {
             failed: vec!["baz".to_string()],
             verdict,
             notes: Vec::new(),
+            csaf: Vec::new(),
+            shadow_scope: Vec::new(),
         }
     }
 
@@ -380,6 +382,8 @@ mod tests {
                 failed: Vec::new(),
                 verdict: CoverageVerdict::Complete,
                 notes: Vec::new(),
+                csaf: Vec::new(),
+                shadow_scope: Vec::new(),
             },
             false,
         );
