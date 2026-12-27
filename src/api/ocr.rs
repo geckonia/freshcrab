@@ -122,6 +122,17 @@ pub(crate) fn safe_record(entry: &QueueEntry, config: &Config) -> QueueEntry {
         scrub(&mut decision.decision);
     }
     record.escalation_reason = reason(entry).map(str::to_owned);
+    // Residual free text beside the escalation fields: the
+    // declined filing's comment is untrusted forge text and
+    // the bounded-wait reason is daemon text naming the wait,
+    // so an excerpt collapses there too; ordinary text
+    // crosses verbatim.
+    if let Some(declined) = &mut record.declined_filing {
+        scrub(&mut declined.comment);
+    }
+    if let Some(wait) = &mut record.wait {
+        scrub(&mut wait.reason);
+    }
     for event in &mut record.events {
         event.blocker.iter_mut().for_each(scrub);
         event.ask.iter_mut().for_each(scrub);

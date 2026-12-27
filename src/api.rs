@@ -7013,13 +7013,15 @@ pub(crate) fn served_entry(entry: &QueueEntry, config: &Config) -> QueueEntry {
 /// The served copy of one review record: the record as the
 /// dashboard reads it, with the worker-written text an
 /// escalation carries — the escalation reason, question and
-/// fingerprint, and each testing decision's fingerprint and
-/// decision — scrubbed through the same helper `safe_record`
+/// fingerprint, each testing decision's fingerprint and
+/// decision, the recorded human decision, and the audit
+/// trail — scrubbed through the same helper `safe_record`
 /// applies to an entry (and `served_batch` to a batch), so an
 /// OCR NO-GO excerpt collapses to the entry surface's spelling
-/// instead of crossing `/api/state` on the record beside the
-/// withheld entry and batch equivalents. Ordinary reasons and
-/// questions cross verbatim, like an entry's: the interactive
+/// instead of crossing `/api/state` or `/api/item` on the
+/// record beside the withheld entry and batch equivalents.
+/// Ordinary reasons and questions cross verbatim, like an
+/// entry's: the interactive
 /// review binding is the opaque `escalation_revision`, never
 /// the fingerprint, so scrubbing the fingerprint binds nothing
 /// differently.
@@ -7028,6 +7030,12 @@ pub(crate) fn served_review(record: &ReviewRecord) -> ReviewRecord {
     served.escalation_reason = served.escalation_reason.as_deref().map(ocr::scrubbed);
     served.escalation_question = served.escalation_question.as_deref().map(ocr::scrubbed);
     served.escalation_fingerprint = served.escalation_fingerprint.as_deref().map(ocr::scrubbed);
+    served.human_decision = served.human_decision.as_deref().map(ocr::scrubbed);
+    served.audit_log = served
+        .audit_log
+        .iter()
+        .map(|line| ocr::scrubbed(line))
+        .collect();
     for decision in served
         .testing_review_decision
         .iter_mut()
@@ -7049,8 +7057,9 @@ pub(crate) fn served_review(record: &ReviewRecord) -> ReviewRecord {
 /// the dashboard sections never render them). The
 /// worker-written text a batch escalation carries — the
 /// escalation reason, the handoff unknown/tried/options/
-/// fingerprint and each member outcome detail — scrubs
-/// through the same helper `safe_record` applies to an
+/// fingerprint, each member outcome detail and the recorded
+/// decision — scrubs through the same helper `safe_record`
+/// applies to an
 /// entry, so an OCR NO-GO excerpt collapses to the entry
 /// surface's spelling instead of crossing `/api/state` on
 /// the batch beside the withheld solo equivalent.
@@ -7072,6 +7081,7 @@ pub(crate) fn served_batch(batch: &crate::batch::BatchRecord) -> crate::batch::B
             .collect();
     }
     served.escalation_reason = served.escalation_reason.as_deref().map(ocr::scrubbed);
+    served.decision = served.decision.as_deref().map(ocr::scrubbed);
     for outcome in &mut served.member_outcomes {
         outcome.detail = ocr::scrubbed(&outcome.detail);
     }
@@ -7488,7 +7498,7 @@ pub fn route_api(
                         served_at,
                         obs_build: None,
                         kind: ReviewKindDto,
-                        item: Box::new(record.clone()),
+                        item: Box::new(served_review(record)),
                     }))
                 }
                 Ok(None) => Response::not_found(true),
@@ -19514,6 +19524,114 @@ mod tests {
         assert!(response.body.contains("OCR NO-GO (see OCR findings)"));
         assert!(response.body.contains("needs a human"));
         assert!(response.body.contains("which path?"));
+    }
+
+    #[test]
+    fn api_item_review_scrubs_escalation_text_like_state() {
+        // The item surface serves the same scrubbed copy as
+        // `/api/state`: a review record fetched by ref must not
+        // cross raw beside the withheld state equivalent. The
+        // residual free-text fields on the served record (the
+        // audit trail and the recorded human decision) scrub
+        // through the same helper; ordinary text crosses
+        // verbatim, like an entry's.
+        let mut snapshot = canned_snapshot();
+        let mut record = test_record("obs:9", "default");
+        record.status = "escalated".to_string();
+        record.escalation_reason = Some("OCR NO-GO SECRET-REASON".to_string());
+        record.escalation_question = Some("OCR NO-GO SECRET-QUESTION".to_string());
+        record.escalation_fingerprint = Some("OCR NO-GO SECRET-FINGERPRINT".to_string());
+        record.human_decision = Some("OCR NO-GO SECRET-HUMAN-DECISION".to_string());
+        record
+            .audit_log
+            .push("100: OCR NO-GO SECRET-AUDIT".to_string());
+        record.testing_review_decision = Some(HandoffDecision::new(
+            "OCR NO-GO SECRET-DECISION-FP",
+            "OCR NO-GO SECRET-DECISION",
+            "tom",
+            None,
+            None,
+        ));
+        let mut ordinary = test_record("obs:10", "default");
+        ordinary.status = "escalated".to_string();
+        ordinary.escalation_reason = Some("needs a human".to_string());
+        ordinary.escalation_question = Some("which path?".to_string());
+        snapshot.reviews = vec![record, ordinary];
+        let response = route_test(
+            &get("/api/item?kind=review&ref=obs:9"),
+            &snapshot,
+            &canned_config(),
+        );
+        assert_eq!(response.status, 200);
+        for marker in [
+            "SECRET-REASON",
+            "SECRET-QUESTION",
+            "SECRET-FINGERPRINT",
+            "SECRET-HUMAN-DECISION",
+            "SECRET-AUDIT",
+            "SECRET-DECISION-FP",
+            "SECRET-DECISION",
+        ] {
+            assert!(
+                !response.body.contains(marker),
+                "{marker} crossed the wire: {}",
+                response.body
+            );
+        }
+        assert!(response.body.contains("OCR NO-GO (see OCR findings)"));
+        let ordinary = route_test(
+            &get("/api/item?kind=review&ref=obs:10"),
+            &snapshot,
+            &canned_config(),
+        );
+        assert_eq!(ordinary.status, 200);
+        assert!(ordinary.body.contains("needs a human"));
+        assert!(ordinary.body.contains("which path?"));
+    }
+
+    #[test]
+    fn served_records_scrub_residual_worker_text() {
+        // Sibling parity inside the served copies: a batch's
+        // recorded decision, an entry's declined-filing comment
+        // (untrusted forge text) and its bounded-wait reason are
+        // free text beside the scrubbed escalation fields, so an
+        // OCR NO-GO excerpt collapses there too instead of
+        // crossing on the residual field.
+        let batch: crate::batch::BatchRecord = serde_json::from_value(serde_json::json!({
+            "id": "batch-decided",
+            "devel_project": "KDE:Gear",
+            "factory_version": "1.0",
+            "upstream_version": "2.0",
+            "members": ["foo"],
+            "status": "escalated",
+            "decision": "OCR NO-GO SECRET-BATCH-DECISION",
+            "created_at": "100",
+            "updated_at": "100"
+        }))
+        .unwrap();
+        let body = Response::pretty_json(&served_batch(&batch));
+        assert!(
+            !body.contains("SECRET-BATCH-DECISION"),
+            "batch decision crossed the wire: {body}"
+        );
+        let mut entry = test_entry("alpha", UpdateKind::Routine);
+        entry.declined_filing = Some(crate::queue::DeclinedFiling {
+            sr_id: "1401757".to_string(),
+            decliner: "reviewer".to_string(),
+            comment: "OCR NO-GO SECRET-DECLINE-COMMENT".to_string(),
+            upstream_version: "1.1".to_string(),
+        });
+        entry.wait = Some(crate::waits::WaitState {
+            verdict: crate::waits::BuildWaitVerdict::Failed,
+            next_check_at: 200,
+            reason: "OCR NO-GO SECRET-WAIT-REASON".to_string(),
+            recorded_at: 100,
+        });
+        let body = Response::pretty_json(&served_entry(&entry, &canned_config()));
+        for marker in ["SECRET-DECLINE-COMMENT", "SECRET-WAIT-REASON"] {
+            assert!(!body.contains(marker), "{marker} crossed the wire: {body}");
+        }
+        assert!(body.contains("OCR NO-GO (see OCR findings)"));
     }
 
     #[test]

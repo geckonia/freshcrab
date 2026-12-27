@@ -1603,9 +1603,10 @@ pub struct ItemUpdaterResponseDto {
     pub comparison: ComparisonViewDto,
 }
 
-/// The review arm of `GET /api/item`: one review record.
-/// `kind` is a typed discriminant, so it cannot drift from
-/// this arm.
+/// The review arm of `GET /api/item`: one review record,
+/// scrubbed daemon-side (`served_review`) exactly as the
+/// `/api/state` snapshot serves it. `kind` is a typed
+/// discriminant, so it cannot drift from this arm.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ItemReviewResponseDto {
