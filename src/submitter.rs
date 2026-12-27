@@ -91,7 +91,7 @@ use crate::queue::{
 use crate::review_queue::{FORWARD_INTENT_PREFIX, ReviewQueue, ReviewRecord, is_forward_intent};
 use crate::scope::{ValidationContext, specified_repository};
 use crate::sources::ForgeKind;
-use crate::target::{MaintenanceRoute, SleRouting, sle_routing};
+use crate::target::{MaintenanceRoute, sle_routing};
 use crate::version::landed_at_or_past;
 use crate::waits::{BuildMatrix, BuildWaitVerdict, judge_build_parity, judge_maintenance};
 use crate::worker::{
@@ -101,8 +101,8 @@ use crate::worker::{
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::PrCreateOptions;
 use geectl::obs::{
-    CveId, ForwardLine, MaintenanceBranchOptions, MaintenanceIncidentPayload, NamedRole, Owner,
-    Request, RequestAction, RequestSearch, RequestState, RevisionSpec, SourceUpdate, SrPayload,
+    CveId, ForwardLine, MaintenanceIncidentPayload, NamedRole, Owner, Request, RequestAction,
+    RequestSearch, RequestState, RevisionSpec, SourceUpdate, SrPayload,
 };
 use geectl::pull_request::{MaintenanceTarget, PullRequestRef, Submitted};
 use std::collections::BTreeMap;
@@ -1603,71 +1603,18 @@ fn record_filing_intent(
     Ok(())
 }
 
-/// How one pending filing routes under SLE/SLFO membership:
-/// the community route stands, the discovery-proven SLE
-/// incident arm files releasing into the named SLE update
-/// project, or the filing refuses naming the redirect/blocker.
-enum SleFilingJudgement {
-    Community,
-    SleIncident { release_project: String },
-    Refused(String),
-}
-
-/// The SLE/SLFO judgement for one pending filing: membership
-/// is read for the entry's target project (Factory for a
-/// submit, the Leap release for a maintenance filing) and
-/// decided by `crate::target::sle_routing`. An SLE-base
-/// maintenance-obs filing on the OBS arm whose named release
-/// project is the membership-proven SLE update project takes
-/// the incident arm only when maintained-instance discovery
-/// re-proves an instance on that project at filing time; no
-/// instance refuses naming the exact blocker, and a listing
-/// failure is an error the caller defers fail-closed. Every
-/// other SLE-base/SLFO filing refuses naming the redirect. A
-/// membership read failure is an error: the caller defers
-/// fail-closed, never files unjudged.
-fn sle_filing_judgement(
+/// The SLE/SLFO refusal for one pending filing, or `None`
+/// when the community route stands: membership is read for
+/// the entry's target project (Factory for a submit, the Leap
+/// release for a maintenance filing) and decided by
+/// `crate::target::sle_routing`. A read failure is an error:
+/// the caller defers fail-closed, never files unjudged.
+fn sle_routing_refusal(
     gateway: &dyn ObsGateway,
     entry: &QueueEntry,
-    filing: &PendingFiling,
-) -> Result<SleFilingJudgement, GeectlError> {
+) -> Result<Option<String>, GeectlError> {
     let kind = gateway.sle_membership_kind(&entry.target.obs_project(), &entry.package)?;
-    let routing = sle_routing(&kind);
-    match &routing {
-        SleRouting::Community => Ok(SleFilingJudgement::Community),
-        SleRouting::SleWorkflow {
-            update_project: Some(update_project),
-            ..
-        } if filing.kind == "maintenance-obs"
-            && matches!(
-                entry.target.maintenance_route(),
-                MaintenanceRoute::Obs { .. }
-            )
-            && filing.target_releaseproject.as_deref() == Some(update_project.as_str()) =>
-        {
-            let instances =
-                gateway.maintained_instances(&entry.package, &MaintenanceBranchOptions::new())?;
-            if instances
-                .iter()
-                .any(|instance| instance.source_project == *update_project)
-            {
-                Ok(SleFilingJudgement::SleIncident {
-                    release_project: update_project.clone(),
-                })
-            } else {
-                Ok(SleFilingJudgement::Refused(
-                    routing
-                        .incident_discovery_blocker(&entry.target, &entry.package)
-                        .expect("an SLE workflow with an update project names its blocker"),
-                ))
-            }
-        }
-        _ => Ok(SleFilingJudgement::Refused(
-            routing
-                .refusal_reason(&entry.target, &entry.package)
-                .expect("a non-community routing refuses"),
-        )),
-    }
+    Ok(sle_routing(&kind).refusal_reason(&entry.target, &entry.package))
 }
 
 fn file_pending_filing(
@@ -1773,16 +1720,12 @@ fn file_pending_filing(
     // membership when the filing was built, but a filing
     // persisted before the guard (or a membership that moved
     // since) must not file to Factory or community Leap. An
-    // A refused verdict is Fatal naming the redirect or the
-    // discovery blocker; a discovery-proven SLE incident
-    // carries its release project into parity and payload
-    // build; a membership or listing read that fails defers
-    // fail-closed (auth stops the run) — unjudgeable never
-    // defaults to filing.
-    let sle_release_project = match sle_filing_judgement(gateway, entry, filing) {
-        Ok(SleFilingJudgement::Community) => None,
-        Ok(SleFilingJudgement::SleIncident { release_project }) => Some(release_project),
-        Ok(SleFilingJudgement::Refused(reason)) => {
+    // SLE-base/SLFO verdict is Fatal with the redirect named;
+    // a membership read that fails defers fail-closed (auth
+    // stops the run) — unjudgeable never defaults to filing.
+    match sle_routing_refusal(gateway, entry) {
+        Ok(None) => {}
+        Ok(Some(reason)) => {
             let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
             return FileOutcome::Fatal { reason };
         }
@@ -1805,7 +1748,7 @@ fn file_pending_filing(
                 unresolved: false,
             };
         }
-    };
+    }
     // The exact-tree check: the entry's gate stamp exists, names
     // the filing's tree, and carries a GREEN build + PASS review —
     // and the branch tree as it stands now still hashes to the
@@ -1896,7 +1839,7 @@ fn file_pending_filing(
     // another definition are wrong-baseline evidence, and a
     // candidate that never got the repository defers
     // undetermined hourly forever if it is only deferred.
-    match candidate_parity(gateway, entry, filing, sle_release_project.as_deref()) {
+    match candidate_parity(gateway, entry, filing) {
         Ok(CandidateParity::Pass) => {}
         Ok(CandidateParity::Defer(reason)) => {
             let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
@@ -1977,15 +1920,9 @@ fn file_pending_filing(
             lock_fresh,
             dry_run,
         ),
-        "maintenance-obs" => file_maintenance_obs(
-            queue,
-            gateway,
-            entry,
-            filing,
-            sle_release_project.as_deref(),
-            lock_fresh,
-            dry_run,
-        ),
+        "maintenance-obs" => {
+            file_maintenance_obs(queue, gateway, entry, filing, lock_fresh, dry_run)
+        }
         "maintenance-gitea" => {
             file_maintenance_gitea(queue, gateway, entry, filing, lock_fresh, dry_run)
         }
@@ -3184,11 +3121,10 @@ fn file_maintenance_obs(
     gateway: &dyn ObsGateway,
     entry: &QueueEntry,
     filing: &PendingFiling,
-    sle_release_project: Option<&str>,
     lock_fresh: bool,
     dry_run: &DryRun,
 ) -> FileOutcome {
-    let payload = match build_maintenance_payload(entry, filing, sle_release_project) {
+    let payload = match build_maintenance_payload(entry, filing) {
         Ok(payload) => payload,
         Err(reason) => return FileOutcome::Fatal { reason },
     };
@@ -3241,7 +3177,6 @@ fn file_maintenance_obs(
 fn build_maintenance_payload(
     entry: &QueueEntry,
     filing: &PendingFiling,
-    sle_release_project: Option<&str>,
 ) -> Result<MaintenanceIncidentPayload, String> {
     let packages: Vec<&str> = filing.source_packages.iter().map(String::as_str).collect();
     // Cleanup deletes the branch package (and its project when it
@@ -3262,7 +3197,7 @@ fn build_maintenance_payload(
     // (see `maintenance_release_project`): a filing naming a
     // different one refuses instead of filing the incident
     // against the named release.
-    let release_project = maintenance_release_project(entry, filing, sle_release_project)?;
+    let release_project = maintenance_release_project(entry, filing)?;
     // Every package pins its checked revision, all-or-none:
     // the incident files the trees the gate stamped or refuses.
     let pins: Vec<(&str, &str)> = packages
@@ -4055,20 +3990,9 @@ enum CandidateParity {
 fn maintenance_release_project(
     entry: &QueueEntry,
     filing: &PendingFiling,
-    sle_release_project: Option<&str>,
 ) -> Result<String, String> {
-    // On the SLE incident arm the expected release project is
-    // the membership- and discovery-proven SLE update project
-    // the SLE judgement carried in — never the filing's named
-    // project alone, and never the Leap update project the
-    // entry target derives.
     let (expected, route_kind) = match entry.target.maintenance_route() {
-        MaintenanceRoute::Obs { update_project } => (
-            sle_release_project
-                .map(str::to_string)
-                .unwrap_or(update_project),
-            "maintenance-obs",
-        ),
+        MaintenanceRoute::Obs { update_project } => (update_project, "maintenance-obs"),
         MaintenanceRoute::Gitea => (entry.target.obs_project(), "maintenance-gitea"),
         MaintenanceRoute::NotMaintained => {
             return Err(format!(
@@ -4168,7 +4092,6 @@ fn candidate_parity(
     gateway: &dyn ObsGateway,
     entry: &QueueEntry,
     filing: &PendingFiling,
-    sle_release_project: Option<&str>,
 ) -> Result<CandidateParity, GeectlError> {
     match ValidationContext::for_filing_kind(&filing.kind) {
         ValidationContext::Devel => {
@@ -4192,11 +4115,10 @@ fn candidate_parity(
                     entry.package
                 )));
             }
-            let release_project =
-                match maintenance_release_project(entry, filing, sle_release_project) {
-                    Ok(project) => project,
-                    Err(reason) => return Ok(CandidateParity::Escalate(reason)),
-                };
+            let release_project = match maintenance_release_project(entry, filing) {
+                Ok(project) => project,
+                Err(reason) => return Ok(CandidateParity::Escalate(reason)),
+            };
             if filing.source_project.is_empty() {
                 return Ok(CandidateParity::Escalate(format!(
                     "candidate build parity escalates filing for {}: maintenance 1:1 undetermined: missing candidate build evidence: the filing names no candidate source project, so no specified repository {} can be verified; determination required",
@@ -8147,8 +8069,7 @@ mod tests {
             crate::queue::UpdateKind::Routine,
         );
         let incident =
-            build_maintenance_payload(&entry, &maintenance_obs_filing("tree".to_string()), None)
-                .unwrap();
+            build_maintenance_payload(&entry, &maintenance_obs_filing("tree".to_string())).unwrap();
         assert_eq!(incident.source_update(), Some(SourceUpdate::Cleanup));
     }
 
@@ -8173,7 +8094,7 @@ mod tests {
     }
 
     #[test]
-    fn sle_filing_judgement_judges_membership() {
+    fn sle_routing_refusal_judges_membership() {
         let entry_for = |target: Target| {
             QueueEntry::new(
                 "bash",
@@ -8184,84 +8105,30 @@ mod tests {
                 crate::queue::UpdateKind::Routine,
             )
         };
-        let leap156 = || {
-            entry_for(Target::Leap {
-                version: "15.6".to_string(),
-            })
-        };
         // NotSle: the community route stands.
         let gateway = crate::test_support::FakeObsGateway::new();
-        assert!(matches!(
-            sle_filing_judgement(
-                &gateway,
-                &entry_for(Target::Factory),
-                &submit_filing("tree".to_string())
-            )
-            .unwrap(),
-            SleFilingJudgement::Community
-        ));
-        // SLE-base on Leap 15.6 with a community filing naming
-        // the Leap update project: refused, SLE update named,
-        // and no discovery listing is spent on the wrong shape.
+        assert_eq!(
+            sle_routing_refusal(&gateway, &entry_for(Target::Factory)).unwrap(),
+            None
+        );
+        // SLE-base on Leap 15.6: refused, SLE update named.
         let mut gateway = crate::test_support::FakeObsGateway::new();
         gateway.sle_membership = Ok(geectl::obs::SleMembershipKind::SleBase {
             sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
         });
-        let reason = match sle_filing_judgement(
+        let reason = sle_routing_refusal(
             &gateway,
-            &leap156(),
-            &maintenance_obs_filing("tree".to_string()),
+            &entry_for(Target::Leap {
+                version: "15.6".to_string(),
+            }),
         )
         .unwrap()
-        {
-            SleFilingJudgement::Refused(reason) => reason,
-            _ => panic!("SLE-base community filing refuses"),
-        };
+        .expect("SLE-base filing refuses");
         assert!(reason.contains("SUSE:SLE-15-SP6:Update"), "{reason}");
         assert_eq!(
             gateway.sle_membership_calls(),
             vec![("openSUSE:Leap:15.6".to_string(), "bash".to_string())]
         );
-        assert!(gateway.maintained_instances_calls().is_empty());
-        // SLE incident filing naming the SLE update project,
-        // discovery proving no instance (the live shape):
-        // refused naming the exact blocker, no fallback.
-        let mut sle_filing = maintenance_obs_filing("tree".to_string());
-        sle_filing.target_releaseproject = Some("SUSE:SLE-15-SP6:Update".to_string());
-        let reason = match sle_filing_judgement(&gateway, &leap156(), &sle_filing).unwrap() {
-            SleFilingJudgement::Refused(reason) => reason,
-            _ => panic!("unproven SLE incident refuses"),
-        };
-        assert!(
-            reason.contains("discovery proves no instance on SUSE:SLE-15-SP6:Update"),
-            "{reason}"
-        );
-        assert_eq!(
-            gateway.maintained_instances_calls(),
-            vec!["bash".to_string()]
-        );
-        // Discovery proving the SLE instance: the incident arm
-        // files releasing into the SLE update project.
-        gateway.maintained_instances = Ok(vec![geectl::obs::MaintainedInstance {
-            source_project: "SUSE:SLE-15-SP6:Update".to_string(),
-            source_package: "bash".to_string(),
-            devel_project: None,
-            devel_package: None,
-            target_project: "home:scarabeus_iv:branches:OBS_Maintained:bash".to_string(),
-            target_package: "bash.SUSE_SLE-15-SP6_Update".to_string(),
-        }]);
-        match sle_filing_judgement(&gateway, &leap156(), &sle_filing).unwrap() {
-            SleFilingJudgement::SleIncident { release_project } => {
-                assert_eq!(release_project, "SUSE:SLE-15-SP6:Update");
-            }
-            _ => panic!("discovery-proven SLE incident files"),
-        }
-        // A listing failure defers fail-closed, never files.
-        gateway.maintained_instances = Err(GeectlError::new(
-            ErrorKind::ServerError,
-            "listing unavailable",
-        ));
-        assert!(sle_filing_judgement(&gateway, &leap156(), &sle_filing).is_err());
         // SLFO on Leap 16.0: refused, feature request named.
         let mut gateway = crate::test_support::FakeObsGateway::new();
         gateway.sle_membership = Ok(geectl::obs::SleMembershipKind::Slfo {
@@ -8269,33 +8136,30 @@ mod tests {
             pseudometa_package: "dashboard".to_string(),
             packagelist_file: "SLFO_Packagelist.group".to_string(),
         });
-        let reason = match sle_filing_judgement(
+        let reason = sle_routing_refusal(
             &gateway,
             &entry_for(Target::Leap {
                 version: "16.0".to_string(),
             }),
-            &maintenance_gitea_filing("tree".to_string()),
         )
         .unwrap()
-        {
-            SleFilingJudgement::Refused(reason) => reason,
-            _ => panic!("SLFO filing refuses"),
-        };
+        .expect("SLFO filing refuses");
         assert!(
             reason.contains("https://code.opensuse.org/leap/features/issues"),
             "{reason}"
         );
-        // Unjudgeable membership is an error, never Community.
+        // Unjudgeable membership is an error, never None.
         let mut gateway = crate::test_support::FakeObsGateway::new();
         gateway.sle_membership = Err(GeectlError::new(
             ErrorKind::ServerError,
             "malformed OSRT:Config",
         ));
         assert!(
-            sle_filing_judgement(
+            sle_routing_refusal(
                 &gateway,
-                &leap156(),
-                &maintenance_obs_filing("tree".to_string())
+                &entry_for(Target::Leap {
+                    version: "15.6".to_string(),
+                }),
             )
             .is_err()
         );
@@ -8305,7 +8169,7 @@ mod tests {
     fn pending_filing_sle_branch_outcomes() {
         // The SLE/SLFO re-check in `file_pending_filing` at the
         // outcome level (the helper alone is pinned by
-        // `sle_filing_judgement_judges_membership`): an SLE-base
+        // `sle_routing_refusal_judges_membership`): an SLE-base
         // verdict is Fatal naming the redirect, a membership
         // read failure is Retryable with the fresh lock's
         // attempt restored, an auth failure stops as
@@ -8428,16 +8292,16 @@ mod tests {
         });
         let mut filing = maintenance_gitea_filing("tree".to_string());
         assert_eq!(
-            maintenance_release_project(&leap16, &filing, None).unwrap(),
+            maintenance_release_project(&leap16, &filing).unwrap(),
             "openSUSE:Leap:16.0"
         );
         filing.target_releaseproject = Some("openSUSE:Leap:16.0".to_string());
         assert_eq!(
-            maintenance_release_project(&leap16, &filing, None).unwrap(),
+            maintenance_release_project(&leap16, &filing).unwrap(),
             "openSUSE:Leap:16.0"
         );
         filing.target_releaseproject = Some("openSUSE:Leap:15.6:Update".to_string());
-        let err = maintenance_release_project(&leap16, &filing, None).unwrap_err();
+        let err = maintenance_release_project(&leap16, &filing).unwrap_err();
         assert!(err.contains("openSUSE:Leap:15.6:Update"), "{err}");
         assert!(err.contains("openSUSE:Leap:16.0"), "{err}");
 
@@ -8446,26 +8310,25 @@ mod tests {
         });
         let mut filing = maintenance_obs_filing("tree".to_string());
         assert_eq!(
-            maintenance_release_project(&leap156, &filing, None).unwrap(),
+            maintenance_release_project(&leap156, &filing).unwrap(),
             "openSUSE:Leap:15.6:Update"
         );
         filing.target_releaseproject = Some("openSUSE:Leap:16.0".to_string());
-        assert!(maintenance_release_project(&leap156, &filing, None).is_err());
+        assert!(maintenance_release_project(&leap156, &filing).is_err());
         filing.target_releaseproject = None;
-        assert!(maintenance_release_project(&leap156, &filing, None).is_err());
+        assert!(maintenance_release_project(&leap156, &filing).is_err());
 
         // Kind/route mismatches and unmaintained targets name no
         // baseline, whatever the filing names.
         let factory = entry_for(Target::Factory);
         let mut filing = maintenance_gitea_filing("tree".to_string());
         filing.target_releaseproject = Some("openSUSE:Leap:15.6:Update".to_string());
-        assert!(maintenance_release_project(&factory, &filing, None).is_err());
+        assert!(maintenance_release_project(&factory, &filing).is_err());
         assert!(
-            maintenance_release_project(&leap16, &maintenance_obs_filing("tree".into()), None)
-                .is_err()
+            maintenance_release_project(&leap16, &maintenance_obs_filing("tree".into())).is_err()
         );
         assert!(
-            maintenance_release_project(&leap156, &maintenance_gitea_filing("tree".into()), None)
+            maintenance_release_project(&leap156, &maintenance_gitea_filing("tree".into()))
                 .is_err()
         );
     }
@@ -8535,7 +8398,7 @@ mod tests {
             },
             crate::queue::UpdateKind::Routine,
         );
-        let err = build_maintenance_payload(&entry, &filing, None).unwrap_err();
+        let err = build_maintenance_payload(&entry, &filing).unwrap_err();
         assert!(err.contains("cleanup"), "{err}");
     }
 
@@ -10091,7 +9954,7 @@ mod tests {
         let gateway = FakeObsGateway::new();
         let mut filing = maintenance_obs_filing("tree".to_string());
         filing.source_packages.clear();
-        match candidate_parity(&gateway, &entry, &filing, None).expect("parity judgement") {
+        match candidate_parity(&gateway, &entry, &filing).expect("parity judgement") {
             CandidateParity::Escalate(reason) => {
                 assert!(reason.contains("undetermined"), "{reason}");
             }
@@ -10099,7 +9962,7 @@ mod tests {
         }
         let mut filing = submit_filing("tree".to_string());
         filing.source_packages.clear();
-        match candidate_parity(&gateway, &entry, &filing, None).expect("parity judgement") {
+        match candidate_parity(&gateway, &entry, &filing).expect("parity judgement") {
             CandidateParity::Escalate(reason) => {
                 assert!(reason.contains("undetermined"), "{reason}");
             }
@@ -11507,8 +11370,7 @@ mod tests {
             crate::queue::UpdateKind::Routine,
         );
         let incident =
-            build_maintenance_payload(&entry, &maintenance_obs_filing("tree".to_string()), None)
-                .unwrap();
+            build_maintenance_payload(&entry, &maintenance_obs_filing("tree".to_string())).unwrap();
         assert_eq!(
             incident.source_revs(),
             [(
@@ -11519,7 +11381,7 @@ mod tests {
         );
         let mut filing = maintenance_obs_filing("tree".to_string());
         filing.identity.source_revs.clear();
-        let err = build_maintenance_payload(&entry, &filing, None).unwrap_err();
+        let err = build_maintenance_payload(&entry, &filing).unwrap_err();
         assert!(err.contains("no checked revision pin"), "{err}");
         let mut filing = submit_filing("tree".to_string());
         filing.identity.source_revs.clear();
@@ -11541,7 +11403,7 @@ mod tests {
             "foo.openSUSE_Leap_15.6_Update".to_string(),
             "not-a-digest".to_string(),
         );
-        let err = build_maintenance_payload(&entry, &filing, None).unwrap_err();
+        let err = build_maintenance_payload(&entry, &filing).unwrap_err();
         assert!(err.contains("malformed checked revision pin"), "{err}");
         assert!(!err.contains("no checked revision pin"), "{err}");
     }

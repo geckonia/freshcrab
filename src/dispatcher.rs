@@ -13484,7 +13484,6 @@ pub(crate) mod tests {
                     cve_regression_test: None,
                     dispatch_run_id: None,
                     mode: None,
-                    maintenance_release_project: None,
                 },
                 filing: Box::new(PendingFiling {
                     kind: "submit".to_string(),

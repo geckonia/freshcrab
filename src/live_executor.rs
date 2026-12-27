@@ -2314,15 +2314,7 @@ impl UpdateExecutor for LiveExecutor {
                 crate::worker_broker::BrokerArm::LeapObs,
                 None,
                 None,
-                // The plan's proven maintained project wins:
-                // the SLE update project on the incident arm.
-                // A plan built before the stamp existed derives
-                // the Leap update project from the target.
-                Some(
-                    plan.maintenance_release_project
-                        .clone()
-                        .unwrap_or(update_project),
-                ),
+                Some(update_project),
             ),
             crate::target::MaintenanceRoute::Gitea => (
                 crate::worker_broker::BrokerArm::LeapGitea,

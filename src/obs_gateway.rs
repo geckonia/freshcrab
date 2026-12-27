@@ -1114,8 +1114,11 @@ pub trait ObsGateway {
     /// `source_project` with no recorded devel: a known
     /// Factory devel project (the `devel-whitelist` or a
     /// devel-packages mapping value), or membership not
-    /// enforced in Factory's config — geectl's filing guard
-    /// exactly. A failed read is an error, never a guessed
+    /// enforced in Factory's config — the same predicate
+    /// geectl's filing guard applies at the POST, judged at
+    /// the forward gate so the verdict is WrongDevel instead
+    /// of Due-then-hourly-filing-refusal. A failed read is
+    /// an error, never a guessed
     /// verdict: the forward gate fails closed instead of
     /// treating a plausible devel-shaped name as membership.
     fn factory_devel_membership_allows(&self, source_project: &str) -> Result<bool, GeectlError>;
