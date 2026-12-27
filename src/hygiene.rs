@@ -5,9 +5,12 @@
 //! Two sweeps, both report-only: they list findings with the evidence
 //! for each entry and change nothing. The long-broken sweep also
 //! lists every package currently failing in every repository that
-//! counts for it, with why it is or is not long-broken, so broken
-//! and unresolvable packages surface and age in the report even
-//! when they were integrated once or succeeded recently.
+//! counts for it, with why it is or is not long-broken, plus
+//! packages failing in only some counting repositories while
+//! still building in the rest, so broken and unresolvable
+//! packages surface and age in the report even when they were
+//! integrated once, succeeded recently, or still build somewhere
+//! that counts.
 //! Automatic enforcement (removing a repository from a project
 //! meta, deleting a package) comes later,
 //! only once detection is trusted, and only for entries the maintainer
@@ -541,11 +544,12 @@ pub struct BrokenPackage {
     pub in_factory: bool,
     /// Why it is or is not long-broken.
     pub disposition: BrokenDisposition,
-    /// Whether every counting repository's failing histories
+    /// Whether every failing counting repository's histories
     /// were read to date the last success. False when dating
-    /// stopped at the integrated cap or at the first repository
-    /// that vetoed sustained duration: the per-repository
-    /// evidence is then partial and no age is claimed.
+    /// stopped at the integrated or partial cap or at the first
+    /// repository that vetoed sustained duration: the
+    /// per-repository evidence is then partial and no age is
+    /// claimed.
     pub failures_dated: bool,
     /// The failure evidence, one entry per failing counting
     /// repository.
