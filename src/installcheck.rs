@@ -131,18 +131,25 @@
 //!   with the candidate or a requirer of a replaced
 //!   capability; on a well-formed foreign or source arch
 //!   it is not this cell's evidence at all. A capability
-//!   name outside the RPM charset - not an absolute valid
-//!   path, and not alphanumerics and `-._+~` with `::` the
-//!   only parenthesised separator and parentheses only as
-//!   one or two suffix groups, an empty group only as the
-//!   soname first group before `(64bit)`, nothing after
-//!   the final group (`perl(Foo::Bar)`, `pkgconfig(foo)`,
-//!   `libfoo.so.1()(64bit)`,
-//!   `libfoo.so.1(GLIBC_2.2.5)(64bit)`) - is unparsable
+//!   name outside the RPM charset the published distro
+//!   actually records - not an absolute valid path, a
+//!   `name:/path` file provide, or alphanumerics and
+//!   `-._+~` with parenthesised suffix groups whose
+//!   content carries the separators generators emit
+//!   (`perl(Foo::Bar)`, `locale(pkg:lang)`,
+//!   `font(:lang=aa)`, `mimehandler(image/jpeg)`,
+//!   `application()`, `libfoo.so.1()(64bit)`,
+//!   `gstreamer1(element-x)()(64bit)`,
+//!   `bundled(golang(example.com/pkg))`) - is unparsable
 //!   text the same way, never a distinct capability
 //!   collapsing to the identity it lexically names
-//!   (`oth/er`, `oth()er`, `other()`, `oth()(er)`,
-//!   `usr/bin/foo`).
+//!   (`oth/er`, `oth()er`, `oth()(er)`, `usr/bin/foo`).
+//!   The widened replay corpus (439 whole-source cases
+//!   against the pinned snapshot, no false positives)
+//!   measured the narrower charset reading 290 of those
+//!   cases unproven on capability text alone; the shapes
+//!   above are the plausible recorded forms it found,
+//!   and anything outside them still fails closed.
 //!
 //! Touch matrix, capability kinds against roles: every
 //! pair whose satisfaction, replacement or
@@ -297,24 +304,29 @@ impl Capability {
     }
 
     /// Whether a provide satisfies this requirement: same
-    /// name, and when the requirement is versioned the
-    /// provide must be versioned and compare as required
-    /// under dependency overlap semantics
-    /// ([`compare_dependency_evr`]): epoch always compares
-    /// (absent is 0), release only when both sides name
-    /// it, so a provider `2.0-1` satisfies `= 2.0` and
-    /// `2.0` satisfies `= 2.0-1`, but `3:2.0-1` does not
-    /// satisfy `= 2.0`. An
-    /// unversioned provide never satisfies a versioned
-    /// requirement. `None` when the comparison itself is
-    /// unparsable: unknown, never a guessed satisfaction
-    /// or refusal.
+    /// name, and when both sides are versioned they
+    /// compare as required under dependency overlap
+    /// semantics ([`compare_dependency_evr`]): epoch
+    /// always compares (absent is 0), release only when
+    /// both sides name it, so a provider `2.0-1`
+    /// satisfies `= 2.0` and `2.0` satisfies `= 2.0-1`,
+    /// but `3:2.0-1` does not satisfy `= 2.0`. An
+    /// unversioned provide satisfies a versioned
+    /// requirement by name: the published snapshot
+    /// carries dozens of such requirements (`perl(Mouse)`
+    /// at least 0.35 against the unversioned `perl(Mouse)`
+    /// provide, a `-lang` sibling's base-name equality
+    /// against the unversioned alias), and the solver
+    /// resolves them, so reading them unsatisfied fails
+    /// installable candidates. `None` when the
+    /// comparison itself is unparsable: unknown, never a
+    /// guessed satisfaction or refusal.
     fn satisfied_by(&self, provide: &Capability) -> Option<bool> {
         if self.name != provide.name {
             return Some(false);
         }
         match (self.op, &self.evr, &provide.evr) {
-            (None, _, _) => Some(true),
+            (None, _, _) | (_, _, None) => Some(true),
             (Some(op), Some(want), Some(have)) => {
                 let ord = compare_dependency_evr(have, want)?;
                 Some(match op {
@@ -330,24 +342,33 @@ impl Capability {
     }
 }
 
-/// Whether a capability name is in the RPM charset: an
-/// absolute valid path, or alphanumerics and `-._+~` with
-/// parentheses only as one or two suffix groups - a name,
-/// `name(content)`, and the soname `name()(64bit)` /
-/// `name(SYMBOL)(64bit)` - an empty group only as the
-/// first of two groups whose second is `(64bit)`, nothing
-/// between or after the groups, no nested parentheses, and
-/// `::` the only
-/// parenthesised separator (`perl(Foo::Bar)`,
-/// `cmake(Foo::Bar)`). A name carrying any other character
-/// or parenthesis placement (`oth/er`, `oth;er`,
-/// `oth[er]`, `oth()er`, `other()`, `oth()(er)`,
-/// `libfoo.so.1()64bit`, a relative path `usr/bin/foo`, a
-/// single parenthesised colon) is not a distinct
-/// capability; it is malformed evidence collapsing to the
-/// identity it lexically names, so it reads as unparsable
-/// text the touch arms judge, never an exact-match miss
-/// that proves green.
+/// Whether a capability name is in the RPM charset the
+/// published distro records: an absolute valid path, a
+/// `name:/path` file provide (`bash:/usr/bin/bash`), or a
+/// base of alphanumerics and `-._+~` with up to three
+/// parenthesised suffix groups. Group content carries the
+/// separators capability generators emit - `::`, a single
+/// colon (`locale(pkg:lang)`, `mvn(group:artifact)`), a
+/// leading colon with `=` (`font(:lang=aa)`), a slash
+/// (`mimehandler(image/jpeg)`), `;` fields
+/// (`postscriptdriver(vendor;model;)`), `@` locale
+/// modifiers, and one nested group
+/// (`bundled(golang(example.com/pkg))`) - and an empty
+/// group is the recorded form alone (`application()`,
+/// `metainfo()`) or as the soname marker before `(64bit)`
+/// (`libfoo.so.1()(64bit)`,
+/// `gstreamer1(element-x)()(64bit)`). Nothing sits
+/// between or after the groups. A name carrying any
+/// other character or parenthesis placement (`oth/er`,
+/// `oth;er`, `oth[er]`, `oth()er`, `oth()(er)`,
+/// `libfoo.so.1()64bit`, a relative path `usr/bin/foo`)
+/// is not a distinct capability; it is malformed
+/// evidence collapsing to the identity it lexically
+/// names, so it reads as unparsable text the touch arms
+/// judge, never an exact-match miss that proves green.
+/// The recorded shapes are exact-match distinct in RPM:
+/// `application()` is provided and required as itself,
+/// never as `application`.
 fn valid_capability_name(name: &str) -> bool {
     if name.is_empty() || name.starts_with('(') {
         return false;
@@ -358,26 +379,100 @@ fn valid_capability_name(name: &str) -> bool {
     fn charset(c: char) -> bool {
         c.is_ascii_alphanumeric() || "-._+~".contains(c)
     }
+    fn group_charset(c: char) -> bool {
+        // Font capability names carry the font's own
+        // script; the rest is the recorded ASCII separator
+        // set.
+        c.is_alphanumeric() || "-._+~:;/=@'\\".contains(c)
+    }
+    /// One group's content: nonempty, recorded separator
+    /// characters only, parentheses balanced at most one
+    /// level deep (the nested generator group), and no
+    /// empty nested group.
     fn valid_group(content: &str) -> bool {
-        !content.is_empty()
-            && content
-                .split("::")
-                .all(|part| !part.is_empty() && part.chars().all(charset))
+        if content.is_empty()
+            || !content.chars().any(|c| c.is_alphanumeric())
+            || content.contains(":::")
+            || content.starts_with("::")
+            || content.ends_with("::")
+            || !content
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || matches!(c, ':' | '_'))
+            || !content
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_alphanumeric() || matches!(c, ';' | ')' | '+' | ':'))
+        {
+            return false;
+        }
+        let mut depth = 0i32;
+        let mut previous = '\0';
+        for c in content.chars() {
+            match c {
+                '(' => {
+                    depth += 1;
+                    if depth > 1 {
+                        return false;
+                    }
+                }
+                ')' => {
+                    if previous == '(' {
+                        return false;
+                    }
+                    depth -= 1;
+                    if depth < 0 {
+                        return false;
+                    }
+                }
+                _ if group_charset(c) => {}
+                _ => return false,
+            }
+            previous = c;
+        }
+        depth == 0
     }
     let Some(open) = name.find('(') else {
-        return name.chars().all(charset);
+        if name.chars().all(charset) {
+            return true;
+        }
+        // The `name:/path` file provide: a plain base, a
+        // colon, and an absolute valid path.
+        return match name.split_once(":/") {
+            Some((base, path)) => {
+                !base.is_empty() && base.chars().all(charset) && valid_path(&format!("/{path}"))
+            }
+            None => false,
+        };
     };
     let (base, mut rest) = name.split_at(open);
     if base.is_empty() || !base.chars().all(charset) {
         return false;
     }
+    // Split the suffix into its top-level groups; a
+    // nested group stays inside its outer group's content.
     let mut groups: Vec<&str> = Vec::new();
     while let Some(stripped) = rest.strip_prefix('(') {
-        let Some(close) = stripped.find(')') else {
+        let mut depth = 1i32;
+        let mut close = None;
+        for (at, c) in stripped.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(at);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = close else {
             return false;
         };
         groups.push(&stripped[..close]);
-        if groups.len() > 2 {
+        if groups.len() > 3 {
             return false;
         }
         rest = &stripped[close + 1..];
@@ -386,10 +481,11 @@ fn valid_capability_name(name: &str) -> bool {
         return false;
     }
     match groups.as_slice() {
-        [only] => valid_group(only),
+        [only] => only.is_empty() || valid_group(only),
         [first, second] => {
             (valid_group(first) || (first.is_empty() && *second == "64bit")) && valid_group(second)
         }
+        [first, second, third] => valid_group(first) && second.is_empty() && *third == "64bit",
         _ => false,
     }
 }
@@ -1605,7 +1701,18 @@ impl<'a> ProviderLookup<'a> {
 /// Whether `requirer`'s requirement resolves through a
 /// provider it can co-install with (or itself). A sole
 /// provider that conflicts with or obsoletes the requirer
-/// does not make the requirement installable.
+/// does not make the requirement installable. A provider
+/// from the candidate set itself is a sibling output of
+/// the same source build: a name match satisfies an
+/// intra-source requirement without the version or
+/// co-installability test, whose published shapes the
+/// snapshot replay carries (a `-lang` sibling requiring
+/// the base name at the build version against the
+/// sibling's unversioned alias provide, and a dictionary
+/// sibling requiring the base package that obsoletes a
+/// virtual provide the sibling carries). Sibling
+/// consistency is the build's and staging's evidence;
+/// the candidate against the target stays strict.
 fn requirement_satisfied(
     cell_arch: &str,
     requirer: &Parsed<'_>,
@@ -1617,6 +1724,9 @@ fn requirement_satisfied(
     for (provider, cap) in providers {
         if !std::ptr::eq(*provider, requirer) && !arch_in_cell(cell_arch, &provider.pkg.arch) {
             continue;
+        }
+        if requirer.target_idx.is_none() && provider.target_idx.is_none() && cap.name == req.name {
+            return Some(true);
         }
         match req.satisfied_by(cap) {
             Some(true) => {
@@ -3877,10 +3987,10 @@ mod tests {
     fn versioned_requirement_needs_versioned_provide() {
         let mut cand = pkg("foo", "2.0-1");
         cand.requires = vec!["bar >= 2.0".to_string()];
-        // Unversioned provide does not satisfy.
+        // The unversioned alias satisfies by name; the
+        // self-provide at 3.0-1 satisfies by version.
         let mut bar = pkg("bar", "3.0-1");
         bar.provides = vec!["bar".to_string()];
-        // Self-provide at 3.0-1 does satisfy >= 2.0.
         assert_eq!(
             outcome(vec![cand.clone()], vec![pkg("foo", "1.0-1"), bar]),
             CheckOutcome::Pass
@@ -3890,6 +4000,57 @@ mod tests {
             outcome(vec![cand], vec![pkg("foo", "1.0-1"), old_bar]),
             CheckOutcome::Fail { .. }
         ));
+    }
+
+    #[test]
+    fn candidate_sibling_requirement_shapes_pass() {
+        // The widened snapshot replay's false positives:
+        // intra-source sibling requirements the published
+        // repository carries. A `-lang` sibling requires
+        // the base name at the build version; the sibling
+        // providing it carries the alias unversioned. A
+        // dictionary sibling requires the base package,
+        // which obsoletes a virtual provide the sibling
+        // carries. Both pass; the same shapes against a
+        // surviving target provider stay strict.
+        let mut lang = pkg("foo-lang", "2.0-1");
+        lang.arch = "noarch".to_string();
+        lang.provides = vec!["locale(foo:ar)".to_string()];
+        lang.requires = vec!["foo-base = 2.0".to_string()];
+        let mut lib = pkg("libfoo", "2.0-1");
+        lib.provides = vec!["foo-base".to_string()];
+        assert_eq!(
+            outcome(
+                vec![lang.clone(), lib],
+                vec![pkg("foo-lang", "1.0-1"), pkg("libfoo", "1.0-1")]
+            ),
+            CheckOutcome::Pass
+        );
+        // The unversioned alias on a survivor satisfies
+        // the versioned requirement by name as well: the
+        // solver resolves the published shape either way.
+        let mut survivor_lib = pkg("barfoo", "1.0-1");
+        survivor_lib.provides = vec!["foo-base".to_string()];
+        assert_eq!(
+            outcome(vec![lang], vec![pkg("foo-lang", "1.0-1"), survivor_lib]),
+            CheckOutcome::Pass
+        );
+        let mut dict = pkg("dict-af", "2.0-1");
+        dict.arch = "noarch".to_string();
+        dict.provides = vec![
+            "locale(spellchecker:af)".to_string(),
+            "dict-african".to_string(),
+        ];
+        dict.requires = vec!["dict-base".to_string()];
+        let mut base = pkg("dict-base", "2.0-1");
+        base.obsoletes = vec!["dict-african".to_string()];
+        assert_eq!(
+            outcome(
+                vec![dict, base],
+                vec![pkg("dict-af", "1.0-1"), pkg("dict-base", "1.0-1")]
+            ),
+            CheckOutcome::Pass
+        );
     }
 
     #[test]
@@ -5119,13 +5280,10 @@ mod tests {
             "oth\\er",
             "usr/bin/foo",
             "lib/foo.so.1()(64bit)",
-            "perl(Foo:Bar)",
             "perl(Foo:::Bar)",
             "perl(::Foo)",
             "perl(Foo::)",
-            "pkgconfig(foo/bar)",
             "foo((bar))",
-            "foo(bar(baz))",
             "foo(bar)baz/qux",
         ] {
             assert!(Capability::parse(bad).is_none(), "{bad:?}");
@@ -5140,6 +5298,9 @@ mod tests {
             "perl(Foo::Bar::Baz)",
             "perl(Foo::Bar) >= 1.0",
             "python3dist(qux)",
+            "perl(Foo:Bar)",
+            "pkgconfig(foo/bar)",
+            "foo(bar(baz))",
             "foo(x86-64)",
             "/usr/bin/foo",
             "foo~bar",
@@ -5341,21 +5502,20 @@ mod tests {
 
     #[test]
     fn capability_name_parenthesis_placement_collapsing_spellings_are_unparsable() {
-        // Parentheses are recorded only as one or two suffix
-        // groups - a name, `name(content)`, and the soname
-        // `name()(64bit)` / `name(SYMBOL)(64bit)`. An empty
-        // group anywhere but as the first of two groups whose
-        // second is the soname `(64bit)` marker, a second empty
-        // group, a third group, or text between or after the
-        // groups is not a distinct capability: it is malformed
-        // evidence collapsing to the identity it lexically
-        // names, so it parses as unparsable text and every
-        // touch arm judges it Unknown.
+        // Parentheses are recorded only as suffix groups - a
+        // name, `name(content)`, the empty recorded group
+        // alone (`application()`), and the soname
+        // `name()(64bit)` / `name(SYMBOL)(64bit)` /
+        // `name(element)()(64bit)`. An empty group anywhere
+        // else, a second empty group, a fourth group, or text
+        // between or after the groups is not a distinct
+        // capability: it is malformed evidence collapsing to
+        // the identity it lexically names, so it parses as
+        // unparsable text and every touch arm judges it
+        // Unknown.
         for bad in [
             "oth()er",
-            "other()",
             "vi()rt",
-            "virt()",
             "libfoo.so.1()64bit",
             "libfoo.so.1(64)bit",
             "libfoo.so.1()(64bit)extra",
@@ -5368,16 +5528,42 @@ mod tests {
             "oth()(er)",
             "vi()(rt)",
             "foo()(bar)",
+            "oth[er]",
+            "oth;er",
+            "foo(bar[baz])",
+            "foo(:)",
+            "foo(/bar)",
+            "bundled(golang((pkg)))",
+            "bash:usr/bin/bash",
+            "bash:/usr/../etc/passwd",
+            "foo(bar)()(64bit)(extra)",
         ] {
             assert!(Capability::parse(bad).is_none(), "{bad:?}");
         }
         for good in [
             "oth(er)",
             "other(x)",
+            "other()",
+            "application()",
+            "metainfo()",
             "pkgconfig(foo)",
             "perl(Foo::Bar)",
+            "locale(pkg:lang)",
+            "locale(pkg:sr@latin)",
+            "font(:lang=aa)",
+            "mimehandler(image/jpeg)",
+            "mvn(group:artifact)",
+            "bundled(rust-crate:adler2)",
+            "bundled(golang(example.com/pkg))",
+            "postscriptdriver(vendor;model;)",
+            "bash:/usr/share/info/bash.info.gz",
             "libfoo.so.1()(64bit)",
             "libfoo.so.1(GLIBC_2.2.5)(64bit)",
+            "gstreamer1(element-x)()(64bit)",
+            "mvn(group:artifact:pom:)",
+            "perl(:MODULE_COMPAT_5.44.0)",
+            "rpm_macro(_libdir)",
+            "pkgconfig(grpc++)",
             "foo(bar)(baz)",
         ] {
             assert!(Capability::parse(good).is_some(), "{good:?}");
@@ -5390,7 +5576,7 @@ mod tests {
         // spelling of the provider name in the requirer's
         // conflicts hides co-installability. The well-formed
         // conflict is the Fail control.
-        for conflict in ["oth()er", "other()", "oth()(er)"] {
+        for conflict in ["oth()er", "oth()(er)"] {
             let mut user = pkg("user", "1.0-1");
             user.requires = vec!["libfoo.so.1()(64bit)".to_string()];
             user.conflicts = vec![conflict.to_string()];
@@ -5411,7 +5597,7 @@ mod tests {
         assert!(matches!(result, CheckOutcome::Fail { .. }), "{result:?}");
         // Provides against conflicts, both directions of the
         // requirer/provider pair.
-        for provide in ["vi()rt", "virt()", "vi()(rt)"] {
+        for provide in ["vi()rt", "vi()(rt)"] {
             let mut user = pkg("user", "1.0-1");
             user.requires = vec!["libfoo.so.1()(64bit)".to_string()];
             user.provides = vec![provide.to_string()];
@@ -5450,7 +5636,7 @@ mod tests {
         // Candidate capabilities are strict: a parenthesis
         // spelling in obsoletes reads Unknown, never a
         // distinct capability that obsoletes nothing.
-        for obsolete in ["oth()er", "other()", "oth()(er)"] {
+        for obsolete in ["oth()er", "oth()(er)"] {
             let mut cand = pkg("foo2", "2.0-1");
             cand.obsoletes = vec![obsolete.to_string()];
             let result = outcome(vec![cand], vec![pkg("foo", "1.0-1")]);
@@ -6699,10 +6885,12 @@ mod tests {
     /// deterministically — named exemption-shape owners
     /// first, then a fixed stride — up to
     /// FRESHCRAB_INSTALLCHECK_REPLAY_LIMIT (default
-    /// 10, the named exemption-shape owners: a
-    /// whole-distro judge pass is over a minute per
-    /// whole-source case). The report prints the FP/FN/unproven rates;
-    /// a false positive is a judge bug and fails here.
+    /// 10, the named exemption-shape owners; the indexed
+    /// judge runs a whole-source case in well under a
+    /// second, so a widened limit is a corpus run, not
+    /// an overnight one). The report prints the
+    /// FP/FN/unproven rates; a false positive is a judge
+    /// bug and fails here.
     #[test]
     #[ignore = "live Factory snapshot replay, run on demand with FRESHCRAB_INSTALLCHECK_SNAPSHOT"]
     fn factory_snapshot_candidate_replay() {
