@@ -7781,7 +7781,11 @@ impl Queue {
                 view.update_checks.clone_from(&self.update_checks);
             }
         }
-        view.merge_loaded_state(disk, false)?;
+        // The seeded view loads the disk rows as its merge
+        // oracle, not as a load baseline: a disk-only row
+        // there is an adoption, never a memory deletion. The
+        // unseeded view carries the real baseline.
+        view.merge_loaded_state(disk, false, snapshot.is_none())?;
         Ok(StatusQueue {
             queue: view,
             missing: disk.missing,
@@ -7838,12 +7842,90 @@ impl Queue {
             );
             return Ok((false, None));
         }
-        let merged = self.merge_loaded_state(&disk, true)?;
+        let merged = self.merge_loaded_state(&disk, true, true)?;
         if merged {
             self.loaded_mtime = disk.loaded_mtime;
             self.loaded_hash = disk.loaded_hash;
         }
         Ok((merged, Some(text)))
+    }
+
+    /// Three-way merge of one keyed collection against the
+    /// load-time snapshot — the collection form of the scalar
+    /// `adopt` rule in the batch-decision merge. Per key:
+    ///
+    /// - disk unchanged since the snapshot (`disk == snapshot`)
+    ///   and memory deleted the item: it stays deleted. The
+    ///   disk copy predates the deletion; re-adding it
+    ///   resurrects state memory deliberately cleared (a batch
+    ///   member proof cleared in memory beside a CLI decision
+    ///   landing on disk).
+    /// - disk added or changed since the snapshot: the disk
+    ///   item adopts, including over a memory deletion or a
+    ///   memory change — when both sides moved, disk wins,
+    ///   like the scalar adopt.
+    /// - disk deleted an item the snapshot carried: the
+    ///   deletion adopts (disk moved), even over a memory
+    ///   change.
+    /// - memory-only additions and memory changes beside an
+    ///   unchanged disk item stand.
+    ///
+    /// No snapshot (the owning record formed in memory since
+    /// the load) leaves no baseline to judge the disk side
+    /// against: disk items adopt, memory-only items stand.
+    /// Memory order is preserved; adopted disk additions
+    /// append in disk order.
+    ///
+    /// Deliberate exceptions stay hand-rolled beside this
+    /// helper: pending target cleanups (a swept cleanup stays
+    /// swept even when the disk copy moved — its identity is
+    /// the run), update checks (a memory-moved check survives
+    /// a disk prune at the admission cap, completions win),
+    /// and outcome rows (append-only evidence, no snapshot).
+    fn merge_keyed_collection<T, K>(
+        memory: &[T],
+        disk: &[T],
+        snapshot: Option<&[T]>,
+        key: impl Fn(&T) -> K,
+    ) -> Vec<T>
+    where
+        T: PartialEq + Clone,
+        K: PartialEq,
+    {
+        let snap_items: &[T] = snapshot.unwrap_or(&[]);
+        let mut merged: Vec<T> = Vec::new();
+        for item in memory {
+            let item_key = key(item);
+            let disk_item = disk.iter().find(|d| key(d) == item_key);
+            let snap_item = snap_items.iter().find(|snap| key(snap) == item_key);
+            match disk_item {
+                // Disk moved since the snapshot (or no baseline
+                // to prove it did not): disk wins.
+                Some(disk_item) if snap_item.is_none_or(|snap| snap != disk_item) => {
+                    merged.push(disk_item.clone());
+                }
+                // Disk unchanged: the memory copy stands.
+                Some(_) => merged.push(item.clone()),
+                // Disk deleted a snapshot item: deletion adopts.
+                None if snap_item.is_some() => {}
+                // Memory-only addition stands.
+                None => merged.push(item.clone()),
+            }
+        }
+        for disk_item in disk {
+            let item_key = key(disk_item);
+            if memory.iter().any(|item| key(item) == item_key) {
+                continue;
+            }
+            let snap_item = snap_items.iter().find(|snap| key(snap) == item_key);
+            // Absent from memory and unchanged on disk since
+            // the snapshot: memory deleted it; it stays
+            // deleted. A disk addition or change adopts.
+            if snap_item.is_none_or(|snap| snap != disk_item) {
+                merged.push(disk_item.clone());
+            }
+        }
+        merged
     }
 
     /// `trace_suppression` is false only for the scope view:
@@ -7854,6 +7936,7 @@ impl Queue {
         &mut self,
         disk: &Self,
         trace_suppression: bool,
+        loaded_is_baseline: bool,
     ) -> Result<bool, QueueError> {
         self.comparisons_dirty |= disk.comparisons_dirty;
         let mut merged =
@@ -7991,7 +8074,22 @@ impl Queue {
                     sibling.instance.clone(),
                 ));
             }
-            if matching_row(candidates, disk_entry).is_none() {
+            // A disk entry identical to the load snapshot but
+            // absent from memory was deleted here since the
+            // load: the stale disk copy must not resurrect it
+            // (the additions leg of `merge_keyed_collection`).
+            // A disk copy that moved since the snapshot is a
+            // CLI write and adopts.
+            let deleted_here = loaded_is_baseline
+                && self
+                    .loaded_entries
+                    .get(&(
+                        disk_entry.target.clone(),
+                        disk_entry.package.clone(),
+                        disk_entry.instance.clone(),
+                    ))
+                    .is_some_and(|snap| snap == disk_entry);
+            if matching_row(candidates, disk_entry).is_none() && !deleted_here {
                 candidates.push(disk_entry);
                 additions.push(disk_entry.clone());
                 self.merge_baselines.insert(
@@ -8065,7 +8163,16 @@ impl Queue {
                 disk_record.instance.clone(),
                 identity_reference(&disk_record.reference),
             );
-            if known.insert(key) {
+            // Same additions leg as entries: a disk record
+            // identical to the snapshot but absent from memory
+            // was deleted here and stays deleted; a moved disk
+            // copy adopts.
+            let deleted_here = loaded_is_baseline
+                && self
+                    .loaded_reviews
+                    .get(&(disk_record.instance.clone(), disk_record.reference.clone()))
+                    .is_some_and(|snap| snap == disk_record);
+            if known.insert(key) && !deleted_here {
                 self.reviews.push(disk_record.clone());
                 merged = true;
             }
@@ -8329,7 +8436,19 @@ impl Queue {
             // this daemon dissolved leaves no stamps, so its
             // stale disk record cannot resurrect it).
             for disk_batch in &disk.batches {
-                if !batches.iter().any(|b| b.id == disk_batch.id) {
+                // Same additions leg as entries: a disk batch
+                // identical to the snapshot but absent from
+                // memory was dissolved here and stays dissolved
+                // (the repair below is the second line, dropping
+                // an adopted record no stamp supports); a moved
+                // disk copy — a decision recorded against it —
+                // adopts and the repair judges it.
+                let deleted_here = loaded_is_baseline
+                    && self
+                        .loaded_batches
+                        .get(&disk_batch.id)
+                        .is_some_and(|snap| snap == disk_batch);
+                if !batches.iter().any(|b| b.id == disk_batch.id) && !deleted_here {
                     batches.push(disk_batch.clone());
                 }
             }
@@ -8434,56 +8553,48 @@ impl Queue {
                     &disk_batch.ocr_verdict,
                     snapshot.map(|snap| &snap.ocr_verdict),
                 );
-                // Member filings merge per member: a proof
-                // the disk decision cleared (present in the
-                // snapshot, gone on disk) drops; a proof the
-                // disk side recorded or replaced adopts; a
-                // proof only memory recorded since the
-                // snapshot stands.
-                {
-                    let snap_filings: &[crate::batch::BatchMemberFiling] = snapshot
-                        .map(|snap| snap.member_filings.as_slice())
-                        .unwrap_or(&[]);
-                    let mut merged: Vec<crate::batch::BatchMemberFiling> = Vec::new();
-                    for filing in &batch.member_filings {
-                        let in_snapshot = snap_filings.iter().any(|f| f.package == filing.package);
-                        let disk_filing = disk_batch
-                            .member_filings
-                            .iter()
-                            .find(|f| f.package == filing.package);
-                        match disk_filing {
-                            Some(disk_filing) => {
-                                let snap_filing =
-                                    snap_filings.iter().find(|f| f.package == filing.package);
-                                if snap_filing.is_none_or(|snap| snap != disk_filing) {
-                                    merged.push(disk_filing.clone());
-                                } else {
-                                    merged.push(filing.clone());
-                                }
-                            }
-                            None if in_snapshot => {
-                                // Cleared by the disk decision.
-                            }
-                            None => merged.push(filing.clone()),
-                        }
-                    }
-                    for disk_filing in &disk_batch.member_filings {
-                        if !merged.iter().any(|f| f.package == disk_filing.package)
-                            && !batch
-                                .member_filings
-                                .iter()
-                                .any(|f| f.package == disk_filing.package)
-                        {
-                            merged.push(disk_filing.clone());
-                        }
-                    }
-                    batch.member_filings = merged;
-                }
-                // Residue only ever grows: union the disk
-                // names (a proof clear notes the cleared
-                // member's branch names there).
-                let disk_residue = disk_batch.branch_residue.clone();
-                batch.note_branch_residue(disk_residue.iter().map(String::as_str));
+                // Every keyed batch collection merges
+                // three-way against the snapshot (see
+                // `merge_keyed_collection`): a proof, member,
+                // outcome, budget charge or residue name memory
+                // deleted beside an unchanged disk copy stays
+                // deleted; a disk addition or change adopts;
+                // memory-only state stands. `members` is
+                // re-derived from the merged entry stamps by
+                // the repair below, so its merge only keeps the
+                // record coherent until then; residue only ever
+                // grows in the writers, so its merge is the
+                // union unless a side deleted a name.
+                batch.member_filings = Self::merge_keyed_collection(
+                    &batch.member_filings,
+                    &disk_batch.member_filings,
+                    snapshot.map(|snap| snap.member_filings.as_slice()),
+                    |filing| filing.package.clone(),
+                );
+                batch.members = Self::merge_keyed_collection(
+                    &batch.members,
+                    &disk_batch.members,
+                    snapshot.map(|snap| snap.members.as_slice()),
+                    |member| member.clone(),
+                );
+                batch.member_outcomes = Self::merge_keyed_collection(
+                    &batch.member_outcomes,
+                    &disk_batch.member_outcomes,
+                    snapshot.map(|snap| snap.member_outcomes.as_slice()),
+                    |outcome| outcome.package.clone(),
+                );
+                batch.budget_charged = Self::merge_keyed_collection(
+                    &batch.budget_charged,
+                    &disk_batch.budget_charged,
+                    snapshot.map(|snap| snap.budget_charged.as_slice()),
+                    |member| member.clone(),
+                );
+                batch.branch_residue = Self::merge_keyed_collection(
+                    &batch.branch_residue,
+                    &disk_batch.branch_residue,
+                    snapshot.map(|snap| snap.branch_residue.as_slice()),
+                    |name| name.clone(),
+                );
                 if batch.status != "done" && disk_batch.status != "done" {
                     let was_in_progress = batch.status == "in_progress";
                     adopt(
@@ -40854,6 +40965,61 @@ third"
         assert_eq!(lock.last_progress_at, "2000");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn merge_keyed_collection_three_way() {
+        // (key, value) items; every leg of the shared
+        // three-way rule, including the residue shape
+        // (identity keys over plain names).
+        let item = |key: &str, value: i32| (key.to_string(), value);
+        let merge =
+            |memory: &[(String, i32)], disk: &[(String, i32)], snapshot: &[(String, i32)]| {
+                Queue::merge_keyed_collection(memory, disk, Some(snapshot), |item| item.0.clone())
+            };
+        let snapshot = vec![item("a", 1), item("b", 1), item("c", 1), item("d", 1)];
+        // a: memory deleted, disk unchanged — stays deleted.
+        // b: both moved — disk wins.
+        // c: only memory moved — memory stands.
+        // d: disk deleted, memory moved — deletion adopts.
+        // e: memory-only addition stands.
+        // f: disk-only addition adopts.
+        let memory = vec![item("b", 2), item("c", 2), item("d", 2), item("e", 1)];
+        let disk = vec![item("a", 1), item("b", 3), item("c", 1), item("f", 1)];
+        assert_eq!(
+            merge(&memory, &disk, &snapshot),
+            vec![item("b", 3), item("c", 2), item("e", 1), item("f", 1)]
+        );
+        // Memory deleted, disk changed: both moved, disk wins.
+        assert_eq!(
+            merge(&[], &[item("a", 2)], &[item("a", 1)]),
+            vec![item("a", 2)]
+        );
+        // Residue shape: a name memory removed beside an
+        // unchanged disk list stays removed; a disk-added
+        // name adopts; memory-added names stand.
+        let names = |list: &[&str]| list.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        let residue_snapshot = names(&["keep", "removed-here"]);
+        assert_eq!(
+            Queue::merge_keyed_collection(
+                &names(&["keep", "memory-added"]),
+                &names(&["keep", "removed-here", "disk-added"]),
+                Some(residue_snapshot.as_slice()),
+                |name: &String| name.clone(),
+            ),
+            names(&["keep", "memory-added", "disk-added"])
+        );
+        // No snapshot baseline: disk items adopt, memory-only
+        // items stand.
+        assert_eq!(
+            Queue::merge_keyed_collection(
+                &[item("a", 1), item("b", 1)],
+                &[item("a", 2), item("c", 1)],
+                None,
+                |item: &(String, i32)| item.0.clone(),
+            ),
+            vec![item("a", 2), item("b", 1), item("c", 1)]
+        );
     }
 
     #[test]

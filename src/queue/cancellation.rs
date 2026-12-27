@@ -374,7 +374,7 @@ impl Queue {
         dry: &DryRun,
         published: &mut bool,
     ) -> Result<Option<(DiskRows, DiskRows)>, QueueError> {
-        self.merge_loaded_state(disk, true)?;
+        self.merge_loaded_state(disk, true, true)?;
         // The overlay base: rows as the merge left them, so
         // the before/after diff is the act alone.
         let before = DiskRows::of(self);

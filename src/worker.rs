@@ -15499,7 +15499,7 @@ mod tests {
         let (graph, devel_names) = worker.batch_dependency_graph(&gateway, &batch);
         let graph = graph.expect("complete graph across both cells");
         assert!(
-            devel_names.contains(&"pkg-a-devel".to_string()),
+            devel_names.iter().any(|name| name == "pkg-a-devel"),
             "renamed devel name rides along for the batch residue: {devel_names:?}"
         );
         assert!(graph["pkg-b"].contains("pkg-a"), "renamed devel dep maps");
@@ -15517,7 +15517,7 @@ mod tests {
         let (graph, devel_names) = worker.batch_dependency_graph(&gateway, &batch);
         assert!(graph.is_none());
         assert!(
-            devel_names.contains(&"pkg-a-devel".to_string()),
+            devel_names.iter().any(|name| name == "pkg-a-devel"),
             "an incomplete graph still returns the names it resolved"
         );
         // A dependency the graph does not know: incomplete.
@@ -15537,7 +15537,7 @@ mod tests {
         let (graph, devel_names) = worker.batch_dependency_graph(&gateway, &batch);
         assert!(graph.is_none());
         assert!(
-            devel_names.contains(&"pkg-a-devel".to_string()),
+            devel_names.iter().any(|name| name == "pkg-a-devel"),
             "an incomplete graph still returns the names it resolved"
         );
     }
