@@ -365,8 +365,9 @@ incomplete instead of reporting nothing pending.
   multi-action all-submit request binds every action to its
   exact target revision and diff through geectl's per-action
   diffs (`PullRequestClient::action_diffs`). Build, maintainer,
-  exclusion and validator signals aggregate worst-of over every
-  action; the snapshot carries the per-action bindings, and
+  exclusion, validator and diff-version signals aggregate worst-of
+  over every action (a pre-release or leading-v version on any
+  action surfaces over a clean bump on another); the snapshot carries the per-action bindings, and
   the comment and request-changes arms re-read the diffs
   before acting, skipping when any binding moved. A request
   with a non-submit action, a missing per-action diff, or

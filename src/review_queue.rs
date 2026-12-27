@@ -4027,6 +4027,11 @@ pub struct DiffSignal {
     #[serde(default)]
     pub changelog_changed: bool,
     /// The new version, when the diff bumps the spec's `Version:`.
+    /// A diff adding several `Version:` lines (a multi-action
+    /// request, several specs) carries the worst of them: a
+    /// pre-release outranks a leading-v version, which outranks
+    /// a clean one, so a clean first action cannot mask a later
+    /// action's escalate rule.
     #[serde(default)]
     pub new_version: Option<String>,
     /// The CVE ids the added changelog lines name.
@@ -11591,8 +11596,8 @@ fn parse_diff(text: &str) -> DiffSignal {
     for (path, added, content, _) in &changed {
         if is_spec_file(path) {
             spec_changed = true;
-            if *added && new_version.is_none() {
-                new_version = version_line(content);
+            if *added && let Some(version) = version_line(content) {
+                new_version = Some(worst_new_version(new_version, version));
             }
             if *added && is_version_definition(content) {
                 version_changed = true;
@@ -11752,6 +11757,36 @@ fn version_line(content: &str) -> Option<String> {
         return None;
     }
     Some(version)
+}
+
+/// The worst of the versions a diff adds, for the snapshot's
+/// single `new_version`: a pre-release outranks a leading-v
+/// version, which outranks a clean one — the shipped
+/// ruleset's escalate rules (`pre-release-version` before
+/// `leading-v-version`, both before `clean-bump`) in rank
+/// form, markers included. A multi-action diff whose first
+/// action bumps cleanly and whose second bumps to a
+/// pre-release must surface the pre-release, or the clean
+/// first version masks the escalate rule and the request
+/// auto-posts as a clean bump. Equal ranks keep the first
+/// version seen, so a clean multi-spec bump reads as before.
+fn worst_new_version(current: Option<String>, candidate: String) -> String {
+    fn rank(version: &str) -> u8 {
+        if ["~rc", "~beta", "~alpha", "~pre"]
+            .iter()
+            .any(|marker| version.contains(marker))
+        {
+            2
+        } else if version.starts_with('v') {
+            1
+        } else {
+            0
+        }
+    }
+    match current {
+        Some(current) if rank(&current) >= rank(&candidate) => current,
+        _ => candidate,
+    }
 }
 
 /// True for an added spec line that sets the version: a `Version:`
@@ -44433,6 +44468,49 @@ mod tests {
         let verdict = classify(&ruleset, &snapshot);
         assert_eq!(verdict.tier, "human", "{verdict:?}");
         assert_eq!(verdict.action, "escalate-human", "{verdict:?}");
+    }
+
+    #[test]
+    fn classify_multi_action_second_version_escalates() {
+        // A multi-action diff whose first action bumps cleanly
+        // and whose second bumps to a pre-release (or a
+        // leading-v version) escalates whole: the worst-of
+        // new_version wins, so the clean first action cannot
+        // mask the second action's escalate rule behind
+        // clean-bump. A pre-release also outranks a leading v
+        // (the ruleset's own order), whichever action carries
+        // which.
+        let binding = |package: &str| ActionDiffBinding {
+            source_repository: format!("home:alice/{package}"),
+            source_srcmd5: Some(format!("src-{package}")),
+            target_repository: format!("devel:{package}/{package}"),
+            target_srcmd5: Some(format!("tgt-{package}")),
+        };
+        let diff_text = |first: &str, second: &str| {
+            format!(
+                "diff --git a/foo.spec b/foo.spec\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,3 +1,3 @@\n Name: foo\n-Version: 1.0\n+Version: {first}\n Release: 0\ndiff --git a/foo.changes b/foo.changes\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,1 +1,3 @@\n+- Update to {first}\n+\n -------------------------------------------------------------------\ndiff --git a/bar.spec b/bar.spec\n--- a/bar.spec\n+++ b/bar.spec\n@@ -1,3 +1,3 @@\n Name: bar\n-Version: 1.0\n+Version: {second}\n Release: 0\ndiff --git a/bar.changes b/bar.changes\n--- a/bar.changes\n+++ b/bar.changes\n@@ -1,1 +1,3 @@\n+- Update to {second}\n+\n -------------------------------------------------------------------\n"
+            )
+        };
+        for (first, second, rule) in [
+            ("1.1", "2.0~rc1", "pre-release-version"),
+            ("1.1", "v2.0", "leading-v-version"),
+            ("v1.1", "2.0~beta1", "pre-release-version"),
+        ] {
+            let mut snapshot = base_snapshot();
+            snapshot.diff = parse_diff(&diff_text(first, second));
+            assert!(snapshot.diff.version_bump_only, "{first} -> {second}");
+            assert_eq!(
+                snapshot.diff.new_version.as_deref(),
+                Some(second),
+                "{first} -> {second}"
+            );
+            snapshot.action_count = 2;
+            snapshot.action_diffs = vec![binding("foo"), binding("bar")];
+            let verdict = classify(&shipped_ruleset(), &snapshot);
+            assert_eq!(verdict.tier, "human", "{first} -> {second}: {verdict:?}");
+            assert_eq!(verdict.action, "escalate-human", "{first} -> {second}");
+            assert_eq!(verdict.rule.as_deref(), Some(rule), "{first} -> {second}");
+        }
     }
 
     #[test]
