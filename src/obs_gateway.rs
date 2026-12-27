@@ -8627,14 +8627,44 @@ mod workflow_reviewers_tests {
             bytes: BTreeMap<String, Vec<u8>>,
         }
         impl ByteFake {
-            fn serve_file(&self, url: &str, path: &std::path::Path) -> Result<u64, GeectlError> {
+            fn serve_file(
+                &self,
+                url: &str,
+                path: &std::path::Path,
+                max_bytes: u64,
+                over_cap: ErrorKind,
+            ) -> Result<u64, GeectlError> {
+                // One write path for the uncapped, capped and
+                // mirror downloads, like the real transport:
+                // over the cap refuses before the file is
+                // created (the caller names the kind: capped is
+                // `ContentTooLarge`, mirror is `ServerError`),
+                // and the file is created exclusively instead
+                // of overwritten.
                 let body = self.bytes.get(url).ok_or_else(|| {
                     GeectlError::new(ErrorKind::NotFound, format!("no canned bytes for {url}"))
                 })?;
-                std::fs::write(path, body).map_err(|e| {
+                if body.len() as u64 > max_bytes {
+                    return Err(GeectlError::new(
+                        over_cap,
+                        format!("response body exceeds the {max_bytes}-byte cap"),
+                    ));
+                }
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                    .map_err(|e| {
+                        GeectlError::new(
+                            ErrorKind::InternalError,
+                            format!("cannot create {}: {e}", path.display()),
+                        )
+                    })?;
+                use std::io::Write;
+                file.write_all(body).map_err(|e| {
                     GeectlError::new(
                         ErrorKind::InternalError,
-                        format!("write {}: {e}", path.display()),
+                        format!("cannot write {}: {e}", path.display()),
                     )
                 })?;
                 Ok(body.len() as u64)
@@ -8668,7 +8698,7 @@ mod workflow_reviewers_tests {
                 path: &std::path::Path,
             ) -> Result<u64, GeectlError> {
                 if self.bytes.contains_key(url) {
-                    self.serve_file(url, path)
+                    self.serve_file(url, path, u64::MAX, ErrorKind::ContentTooLarge)
                 } else {
                     self.inner.get_to_file(url, credentials, path)
                 }
@@ -8678,18 +8708,18 @@ mod workflow_reviewers_tests {
                 url: &str,
                 _credentials: &geectl::auth::Credentials,
                 path: &std::path::Path,
-                _max_bytes: u64,
+                max_bytes: u64,
             ) -> Result<u64, GeectlError> {
-                self.serve_file(url, path)
+                self.serve_file(url, path, max_bytes, ErrorKind::ContentTooLarge)
             }
             fn get_to_file_mirror(
                 &self,
                 url: &str,
                 _credentials: &geectl::auth::Credentials,
                 path: &std::path::Path,
-                _max_bytes: u64,
+                max_bytes: u64,
             ) -> Result<u64, GeectlError> {
-                self.serve_file(url, path)
+                self.serve_file(url, path, max_bytes, ErrorKind::ServerError)
             }
             fn post(
                 &self,
