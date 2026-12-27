@@ -311,7 +311,13 @@ impl<'a> SshObsClient<'a> {
         source_project: &str,
     ) -> Result<bool, geectl::error::GeectlError> {
         crate::error::guarded_geectl(|| {
-            // Mirror geectl's filing guard exactly: with
+            // Same predicate as geectl's filing guard, judged
+            // at the gate instead of only at filing: geectl
+            // refuses the forward POST, but without this read
+            // the gate verdict is Due (and `forward-check`
+            // says proceed), a durable filing intent is
+            // recorded, and the refusal retries hourly with
+            // no WrongDevel diagnosis. With
             // `devel-project-enforce` off in Factory's config,
             // upstream ignores devel membership and so does
             // the gate; with it on, only a known devel

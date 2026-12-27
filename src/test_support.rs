@@ -96,7 +96,6 @@ pub fn factory_plan_with_instance(instance: &str) -> crate::worker::UpdatePlan {
         cve_regression_test: None,
         dispatch_run_id: None,
         mode: None,
-        maintenance_release_project: None,
     }
 }
 

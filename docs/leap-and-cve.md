@@ -301,35 +301,26 @@ change, not in the gates:
   decline; live verdicts: Leap 15.6 `bash` is SLE-base in
   `SUSE:SLE-15-SP6:GA`, Leap 16.0 `bash` is SLFO, Factory
   `bash` is not SLE). Only a not-SLE verdict takes the
-  community route. An SLFO package refuses naming the Leap
-  feature-request route
+  community route. An SLE-base package refuses naming the SLE
+  workflow and its maintenance-incident update project
+  (`SUSE:SLE-15-SP6:GA` -> `SUSE:SLE-15-SP6:Update`; an SLE
+  project shape with no proven update sibling names the SLE
+  project itself, never a guessed project); an SLFO package
+  refuses naming the Leap feature-request route
   (https://code.opensuse.org/leap/features/issues) with its
   packagelist coordinates. A membership read that fails
   escalates/defers fail-closed — unjudgeable is never not-SLE
   and never defaults to Factory or community Leap filing.
-  The forward hop to Factory carries geectl's own live
-  SLE/SLFO filing refusal.
-  - **SLE incident arm.** An SLE-base package on the OBS arm
-  (Leap 15.6) routes to the SLE maintenance incident instead
-  of refusing outright, gated fail-closed on discovery: the
-  maintained-instances listing must prove an instance whose
-  source project is the SLE update project derived from the
-  membership verdict (`SUSE:SLE-15-SP6:GA` ->
-  `SUSE:SLE-15-SP6:Update`; an SLE project shape with no
-  proven update sibling names no project and refuses). The
-  incident targets `openSUSE:Maintenance` — verified live as
-  the one maintenance-kind project; `SUSE:Maintenance` does
-  not exist — with the instance's source project as the
-  release project (`SUSE:SLE-15-SP6:Update` verified live as
-  kind `maintenance_release`, the kind the payload requires).
-  The submitter re-proves membership and discovery at filing
-  time before any POST. Live discovery today returns no
-  instance for real SLE-base packages (see the caveat below),
-  so the arm currently refuses naming that exact blocker —
-  no guessed update project, no community-filing fallback —
-  and files only once discovery proves the instance. Leap
-  stays in testing mode, so a proven incident still holds
-  for human approval before any live filing.
+  Freshcrab does not file the SLE incident itself
+  (tracked in https://github.com/geckonia/freshcrab/issues/1168): the
+  existing payload targets `openSUSE:Maintenance` with the
+  Leap release project derived from the entry target, and
+  neither maintained-instance discovery for an SLE update
+  project nor an SLE maintenance target is proven live (see
+  the caveat below), so the refusal with the redirect named
+  is the routing, not a claimed SLE filing. The forward hop
+  to Factory carries geectl's own live SLE/SLFO filing
+  refusal.
   - **Live verification caveat (2026-11-21).** The path is
   implemented against geectl's API contract and tested against
   it, but it is not verified end to end against
