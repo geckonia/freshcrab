@@ -5,9 +5,10 @@ requests, read and acted on through geectl's unified pull-request
 surface, plus GitHub pull requests and GitLab merge requests, read
 through the direct sources. A ruleset auto-comments or rejects the clear cases,
 mid-confidence items sit in a maintained queue, and the rest go to a
-human for review or decision. GitHub and GitLab records are
-discovery-only: the queue reads and classifies them but never acts on
-them. This is the reviewer queue's design; the
+human for review or decision. GitHub and GitLab records carry
+their head as the act binding; the direct sources expose comment
+and request-changes against a re-proved head, and the queue's
+auto-acting stages do not drive them yet. This is the reviewer queue's design; the
 system overview is in `docs/architecture.md`.
 
 ## Scope
@@ -43,12 +44,15 @@ system overview is in `docs/architecture.md`.
   client, no request/response handling, no endpoint construction. A
   new need goes to geectl first and arrives via a geectl release and a
   pin bump.
-- GitHub and GitLab access rule: reads go through the direct
-  `ForgeSource` implementations over the shared HTTP client; there
-  is no act surface for either forge, so no comment, request-changes,
-  accept, decline, or merge ever runs on them. Their records are
-  visible in the queue but not actionable: they carry
-  no binding, and the acting stages refuse binding-less records.
+- GitHub and GitLab access rule: reads and acts go through the
+  direct sources over the shared HTTP client — freshcrab's own
+  code, never a geectl leaf. The act surface is comment and
+  request-changes only, each re-reading the request and refusing
+  unless it is still open at the recorded head; accept, decline,
+  and merge stay human-only, like the matrix below. The queue's
+  auto-acting stages do not drive these acts yet: a record's
+  head is its binding, and wiring the stages (caps, dedup,
+  classification signals) is the remaining work.
 
 ### Scope retirement
 
@@ -151,14 +155,12 @@ OBS comment and request-changes are auto only on single-action
 requests; every multi-action OBS request escalates whole until geectl
 exposes the per-action target revision and diff (see Discovery).
 
-GitHub and GitLab have no column in the matrix: no act surface
-exists for either forge, so every action on their records is
-human-only and runs on the forge itself, never through the queue.
-The queue never comments, requests changes, accepts, declines, or
-merges a GitHub pull request or a GitLab merge request; the act
-surface is follow-up work. Until it lands, their records are visible
-in the queue but not actionable: the gate skips binding-less records,
-and an unknown or truncated GitHub or GitLab leg makes the run
+GitHub and GitLab have no column in the matrix: their act
+surface is the direct sources' comment and request-changes,
+bound to the recorded head and fail-closed on unread or moved
+state, and the queue's auto-acting stages do not drive it yet.
+Accept, decline, and merge on either forge stay human-only.
+An unknown or truncated GitHub or GitLab leg makes the run
 incomplete instead of reporting nothing pending.
 
 ## Safety

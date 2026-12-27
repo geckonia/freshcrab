@@ -6,7 +6,10 @@
 //! (`src/sources/bugwarden.rs`): a plain GET on the REST API, the
 //! limit-plus-one probe, a shared page budget, and a client-side
 //! scope filter as the authoritative backstop. No client crate.
-//! The poll reads only; it files nothing.
+//! The poll reads only; it files nothing. The act surface
+//! (`comment` / `request_changes`) writes only against a
+//! re-read opened merge request whose head still matches the
+//! caller's binding, and refuses on any unread or moved state.
 //!
 //! The poll reads the acting identity once per cycle (`GET /user`)
 //! and the global open merge request list
@@ -79,6 +82,11 @@ struct GitLabMergeRequest {
     reviewers: Vec<GitLabUser>,
     #[serde(default)]
     references: Option<GitLabReferences>,
+    /// The head SHA the list carries; empty when the row omits
+    /// it, so the item carries no head binding rather than a
+    /// guessed one.
+    #[serde(default)]
+    sha: String,
 }
 
 /// The project full path for a merge request row: the
@@ -198,6 +206,214 @@ impl<'a> GitLabSource<'a> {
         })?;
         self.identity.borrow_mut().replace(user.username.clone());
         Ok(user.username)
+    }
+
+    /// The token an act presents, or the refusal: no token is
+    /// NotConfigured (never an anonymous write), and a non-bare
+    /// host label is rejected before the token can leave, the
+    /// same guard the poll applies.
+    fn act_token(&self) -> Result<&str, SourceError> {
+        let Some(token) = self.token.as_deref() else {
+            return Err(SourceError::NotConfigured(self.no_token_reason()));
+        };
+        reject_non_bare_host(&self.host, ForgeKind::GitLab)?;
+        Ok(token)
+    }
+
+    /// Re-read one merge request and prove it is still opened
+    /// at `expected_head`: the binding check every act runs
+    /// first. An empty binding, a closed or merged request, a
+    /// moved head, or an unreadable answer refuses — the act
+    /// never posts against state nobody judged.
+    fn prove_open_at_head(
+        &self,
+        token: &str,
+        project_id: u64,
+        iid: u64,
+        expected_head: &str,
+    ) -> Result<(), SourceError> {
+        if expected_head.trim().is_empty() || project_id == 0 || iid == 0 {
+            return Err(SourceError::WrongResponse(
+                "gitlab act refused: no head binding recorded".to_string(),
+            ));
+        }
+        let url = format!(
+            "{}/projects/{project_id}/merge_requests/{iid}",
+            self.api_base()
+        );
+        let body = self.http.get_bearer(&url, token).map_err(|error| {
+            map_keyed_error(
+                error,
+                "gitlab rate limit reached",
+                "gitlab token rejected",
+                "gitlab request forbidden",
+                "gitlab request failed",
+            )
+        })?;
+        #[derive(Deserialize)]
+        struct MrState {
+            #[serde(default)]
+            state: String,
+            #[serde(default)]
+            sha: String,
+        }
+        let mr: MrState = serde_json::from_str(&body).map_err(|error| {
+            SourceError::WrongResponse(parse_failure_description(
+                &error,
+                "gitlab merge request response",
+            ))
+        })?;
+        if mr.state != "opened" || mr.sha != expected_head {
+            return Err(SourceError::WrongResponse(format!(
+                "gitlab act refused: {project_id}!{iid} is {} at {}, not opened at the recorded head",
+                if mr.state.is_empty() {
+                    "unread"
+                } else {
+                    &mr.state
+                },
+                if mr.sha.is_empty() {
+                    "no head"
+                } else {
+                    &mr.sha
+                },
+            )));
+        }
+        Ok(())
+    }
+
+    /// Post one note and read the created id back: an answer
+    /// without an id is malformed, never a recorded success.
+    fn post_note(
+        &self,
+        token: &str,
+        project_id: u64,
+        iid: u64,
+        body: &str,
+    ) -> Result<u64, SourceError> {
+        let url = format!(
+            "{}/projects/{project_id}/merge_requests/{iid}/notes",
+            self.api_base()
+        );
+        let payload = serde_json::json!({ "body": body }).to_string();
+        let answer = self
+            .http
+            .post_json_bearer(&url, &payload, token)
+            .map_err(|error| {
+                map_keyed_error(
+                    error,
+                    "gitlab rate limit reached",
+                    "gitlab token rejected",
+                    "gitlab request forbidden",
+                    "gitlab request failed",
+                )
+            })?;
+        #[derive(Deserialize)]
+        struct Created {
+            id: Option<u64>,
+        }
+        let created: Created = serde_json::from_str(&answer).map_err(|error| {
+            SourceError::WrongResponse(parse_failure_description(&error, "gitlab act response"))
+        })?;
+        created.id.filter(|id| *id != 0).ok_or_else(|| {
+            SourceError::WrongResponse("gitlab act response carries no created id".to_string())
+        })
+    }
+
+    /// Comment on a merge request still opened at
+    /// `expected_head` (the head recorded at classification).
+    /// Returns the created note id. Accept, decline, and merge
+    /// stay human-only, like the OBS/Gitea matrix.
+    pub fn comment(
+        &self,
+        project_id: u64,
+        iid: u64,
+        expected_head: &str,
+        body: &str,
+    ) -> Result<u64, SourceError> {
+        if body.trim().is_empty() {
+            return Err(SourceError::WrongResponse(
+                "gitlab act refused: empty comment body".to_string(),
+            ));
+        }
+        let token = self.act_token()?;
+        self.prove_open_at_head(token, project_id, iid, expected_head)?;
+        self.post_note(token, project_id, iid, body)
+    }
+
+    /// Request changes on a merge request still opened at
+    /// `expected_head`: GitLab has no request-changes review
+    /// event on this surface, so the act reads the approvals,
+    /// withdraws the acting user's approval when one stands,
+    /// and only then posts the note — an unread approvals
+    /// state or a failed withdrawal posts nothing. A
+    /// never-approved request (the normal shape: accept stays
+    /// human-only, so freshcrab never approves) posts the note
+    /// without an unapprove call, whose 404 there would
+    /// otherwise refuse every request-changes. Returns the
+    /// note id.
+    pub fn request_changes(
+        &self,
+        project_id: u64,
+        iid: u64,
+        expected_head: &str,
+        body: &str,
+    ) -> Result<u64, SourceError> {
+        if body.trim().is_empty() {
+            return Err(SourceError::WrongResponse(
+                "gitlab act refused: empty request-changes body".to_string(),
+            ));
+        }
+        let token = self.act_token()?;
+        self.prove_open_at_head(token, project_id, iid, expected_head)?;
+        let approvals_url = format!(
+            "{}/projects/{project_id}/merge_requests/{iid}/approvals",
+            self.api_base()
+        );
+        let answer = self
+            .http
+            .get_bearer(&approvals_url, token)
+            .map_err(|error| {
+                map_keyed_error(
+                    error,
+                    "gitlab rate limit reached",
+                    "gitlab token rejected",
+                    "gitlab request forbidden",
+                    "gitlab request failed",
+                )
+            })?;
+        #[derive(Deserialize)]
+        struct Approvals {
+            user_has_approved: Option<bool>,
+        }
+        let approvals: Approvals = serde_json::from_str(&answer).map_err(|error| {
+            SourceError::WrongResponse(parse_failure_description(
+                &error,
+                "gitlab approvals response",
+            ))
+        })?;
+        let Some(user_has_approved) = approvals.user_has_approved else {
+            return Err(SourceError::WrongResponse(
+                "gitlab act refused: approvals state unread".to_string(),
+            ));
+        };
+        if user_has_approved {
+            let url = format!(
+                "{}/projects/{project_id}/merge_requests/{iid}/unapprove",
+                self.api_base()
+            );
+            self.http
+                .post_json_bearer(&url, "{}", token)
+                .map_err(|error| {
+                    map_keyed_error(
+                        error,
+                        "gitlab rate limit reached",
+                        "gitlab token rejected",
+                        "gitlab request forbidden",
+                        "gitlab request failed",
+                    )
+                })?;
+        }
+        self.post_note(token, project_id, iid, body)
     }
 
     /// One page of the global open merge request list. Page 1
@@ -417,7 +633,8 @@ impl ForgeSource for GitLabSource<'_> {
                             .into_iter()
                             .map(|reviewer| reviewer.username)
                             .collect(),
-                    ),
+                    )
+                    .with_head(mr.sha),
                 );
             }
             if ledger.foreign_over_limit() {
@@ -496,6 +713,104 @@ mod tests {
             })
             .collect();
         format!("[{}]", mrs.join(","))
+    }
+
+    #[test]
+    fn act_comment_and_request_changes_reprove_head() {
+        let mr_url = format!("{}/projects/42/merge_requests/7", api_base());
+        let http = FakeHttpClient::new()
+            .with(&mr_url, r#"{"state": "opened", "sha": "aaa1111"}"#)
+            .with_post(&format!("{mr_url}/notes"), r#"{"id": 99}"#)
+            .with(
+                &format!("{mr_url}/approvals"),
+                r#"{"user_has_approved": true}"#,
+            )
+            .with_post(&format!("{mr_url}/unapprove"), r#"{"id": 7}"#);
+        let source = new_source(&http);
+        assert_eq!(source.comment(42, 7, "aaa1111", "please fix").unwrap(), 99);
+        assert_eq!(
+            source
+                .request_changes(42, 7, "aaa1111", "please fix")
+                .unwrap(),
+            99
+        );
+        let posted = http.posted_json();
+        assert_eq!(posted.len(), 3);
+        assert!(posted[1].0.ends_with("/unapprove"), "{}", posted[1].0);
+        assert!(posted[2].0.ends_with("/notes"), "{}", posted[2].0);
+        assert!(http.posted_auth().iter().all(|auth| *auth));
+    }
+
+    #[test]
+    fn request_changes_never_approved_posts_note_without_unapprove() {
+        let mr_url = format!("{}/projects/42/merge_requests/7", api_base());
+        let http = FakeHttpClient::new()
+            .with(&mr_url, r#"{"state": "opened", "sha": "aaa1111"}"#)
+            .with(
+                &format!("{mr_url}/approvals"),
+                r#"{"user_has_approved": false}"#,
+            )
+            .with_post(&format!("{mr_url}/notes"), r#"{"id": 99}"#);
+        let source = new_source(&http);
+        assert_eq!(
+            source
+                .request_changes(42, 7, "aaa1111", "please fix")
+                .unwrap(),
+            99
+        );
+        let posted = http.posted_json();
+        assert_eq!(posted.len(), 1);
+        assert!(posted[0].0.ends_with("/notes"), "{}", posted[0].0);
+    }
+
+    #[test]
+    fn request_changes_unread_approvals_posts_nothing() {
+        let mr_url = format!("{}/projects/42/merge_requests/7", api_base());
+        let http = FakeHttpClient::new()
+            .with(&mr_url, r#"{"state": "opened", "sha": "aaa1111"}"#)
+            .with(&format!("{mr_url}/approvals"), r#"{}"#);
+        let source = new_source(&http);
+        assert!(
+            source
+                .request_changes(42, 7, "aaa1111", "please fix")
+                .is_err()
+        );
+        assert!(http.posted().is_empty());
+    }
+
+    #[test]
+    fn act_refuses_moved_head_closed_and_unbound_without_posting() {
+        let mr_url = format!("{}/projects/42/merge_requests/7", api_base());
+        for (state, sha) in [("opened", "bbb2222"), ("merged", "aaa1111")] {
+            let http = FakeHttpClient::new().with(
+                &mr_url,
+                &format!(r#"{{"state": "{state}", "sha": "{sha}"}}"#),
+            );
+            let source = new_source(&http);
+            assert!(source.comment(42, 7, "aaa1111", "please fix").is_err());
+            assert!(http.posted().is_empty());
+        }
+        let http = FakeHttpClient::new();
+        let source = new_source(&http);
+        assert!(source.comment(42, 7, "", "please fix").is_err());
+        assert!(http.posted().is_empty());
+        let source = GitLabSource::new(&http, HOST, None);
+        assert!(matches!(
+            source.comment(42, 7, "aaa1111", "please fix"),
+            Err(SourceError::NotConfigured(_))
+        ));
+    }
+
+    #[test]
+    fn poll_carries_head_sha() {
+        let body = r#"[{"iid": 7, "project_id": 42, "title": "fix", "state": "opened", "sha": "aaa1111", "author": {"username": "alice"}, "assignees": [], "reviewers": [], "references": {"full": "group/project!7"}}]"#;
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(&mrs_url(100), body);
+        let source = new_source(&http);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].head, "aaa1111");
     }
 
     #[test]

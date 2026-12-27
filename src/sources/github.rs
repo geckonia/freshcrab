@@ -8,7 +8,10 @@
 //! scope filter as the authoritative backstop. No client crate, no
 //! search API: the search index can lag behind the live state, and
 //! the list endpoint is fresh and reads the primary bucket. The
-//! poll reads only; it files nothing.
+//! poll reads only; it files nothing. The act surface
+//! (`comment` / `request_changes`) writes only against a
+//! re-read open pull request whose head still matches the
+//! caller's binding, and refuses on any unread or moved state.
 //!
 //! The poll reads the acting identity once per cycle (`GET /user`)
 //! and one list per scoped repo
@@ -439,6 +442,173 @@ impl<'a> GitHubSource<'a> {
     /// The acting login from `GET /user`, once read.
     pub fn identity_login(&self) -> Option<String> {
         self.identity.borrow().clone()
+    }
+
+    /// The token an act presents, or the refusal: no token is
+    /// NotConfigured (never an anonymous write), and a non-bare
+    /// host label is rejected before the token can leave, the
+    /// same guard the poll applies.
+    fn act_token(&self) -> Result<&str, SourceError> {
+        let Some(token) = self.token.as_deref() else {
+            return Err(SourceError::NotConfigured(self.no_token_reason()));
+        };
+        reject_non_bare_host(&self.host, ForgeKind::GitHub)?;
+        Ok(token)
+    }
+
+    /// Re-read one pull request and prove it is still open at
+    /// `expected_head`: the binding check every act runs first.
+    /// An empty binding, a closed or merged request, a moved
+    /// head, or an unreadable answer refuses — the act never
+    /// posts against state nobody judged.
+    fn prove_open_at_head(
+        &self,
+        token: &str,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+    ) -> Result<(), SourceError> {
+        if expected_head.trim().is_empty() || number == 0 {
+            return Err(SourceError::WrongResponse(
+                "github act refused: no head binding recorded".to_string(),
+            ));
+        }
+        let url = format!(
+            "{}/repos/{}/{}/pulls/{number}",
+            self.api_base(),
+            encode_path(owner),
+            encode_path(repo)
+        );
+        let body = self.http.get_bearer(&url, token).map_err(|error| {
+            map_keyed_error(
+                error,
+                "github rate limit reached",
+                "github token rejected",
+                "github request forbidden",
+                "github request failed",
+            )
+        })?;
+        #[derive(Deserialize)]
+        struct PullState {
+            #[serde(default)]
+            state: String,
+            head: Option<GitHubHead>,
+        }
+        let pull: PullState = serde_json::from_str(&body).map_err(|error| {
+            SourceError::WrongResponse(parse_failure_description(
+                &error,
+                "github pull request response",
+            ))
+        })?;
+        let head = pull.head.map(|head| head.sha).unwrap_or_default();
+        if pull.state != "open" || head != expected_head {
+            return Err(SourceError::WrongResponse(format!(
+                "github act refused: {owner}/{repo}#{number} is {} at {}, not open at the recorded head",
+                if pull.state.is_empty() {
+                    "unread"
+                } else {
+                    &pull.state
+                },
+                if head.is_empty() { "no head" } else { &head },
+            )));
+        }
+        Ok(())
+    }
+
+    /// Post one act body and read the created id back: an answer
+    /// without an id is malformed, never a recorded success.
+    fn post_act(
+        &self,
+        token: &str,
+        url: &str,
+        payload: serde_json::Value,
+    ) -> Result<u64, SourceError> {
+        let body = self
+            .http
+            .post_json_bearer(url, &payload.to_string(), token)
+            .map_err(|error| {
+                map_keyed_error(
+                    error,
+                    "github rate limit reached",
+                    "github token rejected",
+                    "github request forbidden",
+                    "github request failed",
+                )
+            })?;
+        #[derive(Deserialize)]
+        struct Created {
+            id: Option<u64>,
+        }
+        let created: Created = serde_json::from_str(&body).map_err(|error| {
+            SourceError::WrongResponse(parse_failure_description(&error, "github act response"))
+        })?;
+        created.id.filter(|id| *id != 0).ok_or_else(|| {
+            SourceError::WrongResponse("github act response carries no created id".to_string())
+        })
+    }
+
+    /// Comment on a pull request still open at `expected_head`
+    /// (the head recorded at classification). Returns the
+    /// created comment id. Accept, decline, and merge stay
+    /// human-only, like the OBS/Gitea matrix.
+    pub fn comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+        body: &str,
+    ) -> Result<u64, SourceError> {
+        if body.trim().is_empty() {
+            return Err(SourceError::WrongResponse(
+                "github act refused: empty comment body".to_string(),
+            ));
+        }
+        let token = self.act_token()?;
+        self.prove_open_at_head(token, owner, repo, number, expected_head)?;
+        let url = format!(
+            "{}/repos/{}/{}/issues/{number}/comments",
+            self.api_base(),
+            encode_path(owner),
+            encode_path(repo)
+        );
+        self.post_act(token, &url, serde_json::json!({ "body": body }))
+    }
+
+    /// Request changes on a pull request still open at
+    /// `expected_head`, pinned to that head as the review's
+    /// commit. Returns the created review id.
+    pub fn request_changes(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+        body: &str,
+    ) -> Result<u64, SourceError> {
+        if body.trim().is_empty() {
+            return Err(SourceError::WrongResponse(
+                "github act refused: empty request-changes body".to_string(),
+            ));
+        }
+        let token = self.act_token()?;
+        self.prove_open_at_head(token, owner, repo, number, expected_head)?;
+        let url = format!(
+            "{}/repos/{}/{}/pulls/{number}/reviews",
+            self.api_base(),
+            encode_path(owner),
+            encode_path(repo)
+        );
+        self.post_act(
+            token,
+            &url,
+            serde_json::json!({
+                "body": body,
+                "event": "REQUEST_CHANGES",
+                "commit_id": expected_head,
+            }),
+        )
     }
 
     /// The acting identity: `GET /user` once, cached. A 404 here
@@ -2119,6 +2289,70 @@ mod tests {
             })
             .collect();
         format!("[{}]", pulls.join(","))
+    }
+
+    #[test]
+    fn act_comment_and_request_changes_reprove_head() {
+        let pull_url = "https://api.github.com/repos/geckonia/freshcrab/pulls/12";
+        let http = FakeHttpClient::new()
+            .with(pull_url, r#"{"state": "open", "head": {"sha": "aaa1111"}}"#)
+            .with_post(
+                "https://api.github.com/repos/geckonia/freshcrab/issues/12/comments",
+                r#"{"id": 99}"#,
+            )
+            .with_post(
+                "https://api.github.com/repos/geckonia/freshcrab/pulls/12/reviews",
+                r#"{"id": 100}"#,
+            );
+        let source = GitHubSource::new(&http, "github.com", &repos(), Some(TOKEN.to_string()));
+        assert_eq!(
+            source
+                .comment("geckonia", "freshcrab", 12, "aaa1111", "please fix")
+                .unwrap(),
+            99
+        );
+        assert_eq!(
+            source
+                .request_changes("geckonia", "freshcrab", 12, "aaa1111", "please fix")
+                .unwrap(),
+            100
+        );
+        let posted = http.posted_json();
+        assert_eq!(posted.len(), 2);
+        assert!(posted[1].1.contains("REQUEST_CHANGES"), "{}", posted[1].1);
+        assert!(posted[1].1.contains("aaa1111"), "{}", posted[1].1);
+        assert!(http.posted_auth().iter().all(|auth| *auth));
+    }
+
+    #[test]
+    fn act_refuses_moved_head_closed_and_unbound_without_posting() {
+        let pull_url = "https://api.github.com/repos/geckonia/freshcrab/pulls/12";
+        for (state, head) in [("open", "bbb2222"), ("closed", "aaa1111")] {
+            let http = FakeHttpClient::new().with(
+                pull_url,
+                &format!(r#"{{"state": "{state}", "head": {{"sha": "{head}"}}}}"#),
+            );
+            let source = GitHubSource::new(&http, "github.com", &repos(), Some(TOKEN.to_string()));
+            assert!(
+                source
+                    .comment("geckonia", "freshcrab", 12, "aaa1111", "please fix")
+                    .is_err()
+            );
+            assert!(http.posted().is_empty());
+        }
+        let http = FakeHttpClient::new();
+        let source = GitHubSource::new(&http, "github.com", &repos(), Some(TOKEN.to_string()));
+        assert!(
+            source
+                .comment("geckonia", "freshcrab", 12, "", "please fix")
+                .is_err()
+        );
+        assert!(http.posted().is_empty());
+        let source = GitHubSource::new(&http, "github.com", &repos(), None);
+        assert!(matches!(
+            source.comment("geckonia", "freshcrab", 12, "aaa1111", "please fix"),
+            Err(SourceError::NotConfigured(_))
+        ));
     }
 
     #[test]

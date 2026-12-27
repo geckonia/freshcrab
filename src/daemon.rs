@@ -1565,8 +1565,14 @@ fn ingest_poll_items_with_vars(
         // catch-up loop that cannot show the head a review state
         // was read at cannot judge it, and one that cannot show
         // whether the checks passed cannot judge the head either.
-        // Only GitHub items carry them; every other forge leaves
-        // them empty.
+        // Review/check state is GitHub-only; the head also rides
+        // GitLab records as their act binding.
+        if item.forge == ForgeKind::GitLab {
+            // The GitLab head rides the record the same way: it
+            // is the binding the act surface re-proves before
+            // writing. Review/check state stays GitHub-only.
+            record.head = item.head.clone();
+        }
         if item.forge == ForgeKind::GitHub {
             record.head = item.head.clone();
             record.asked_reviewers = item.asked_reviewers.clone();

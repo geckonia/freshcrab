@@ -1069,13 +1069,12 @@ retries next cycle; pacing relies on the cycle cadence and the page
 cap, not on remaining-quota reads. A malformed response reads
 `WrongResponse` with a fixed description, never forge text.
 
-GitHub and GitLab records are discovery-only: the poll ingests
-them as review records (open stays open, and a polled item with
-another status is terminal; re-discovery updates the record in
-place), but they
-carry no binding and the acting stages refuse them, so they are
-visible in the queue but never acted on. The act surface is
-follow-up work.
+GitHub and GitLab records carry their head (GitHub list
+`head.sha`, GitLab list `sha`) as the act binding. The direct
+sources expose comment and request-changes, each re-reading the
+request and refusing unless it is still open at that head;
+accept, decline, and merge stay human-only. The queue's
+auto-acting stages do not drive these acts yet.
 
 ## Run the daemon
 
