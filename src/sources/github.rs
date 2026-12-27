@@ -32,9 +32,9 @@ use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
 use crate::ident::{identity_name, split_repository};
 use crate::sources::{
-    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, PageShares, PartialPoll,
-    PollLedger, PollPage, PollScope, RowDedup, RowVerdict, SourceCheck, SourceError, SourceHealth,
-    SourceItem, SourceReview, best_effort_identity, github_handle, is_own_item,
+    DirectDetail, ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, PageShares,
+    PartialPoll, PollLedger, PollPage, PollScope, RowDedup, RowVerdict, SourceCheck, SourceError,
+    SourceHealth, SourceItem, SourceReview, best_effort_identity, github_handle, is_own_item,
     parse_failure_description, parse_list_rows, reject_non_bare_host, row_admission,
 };
 use crate::validate::no_whitespace;
@@ -173,6 +173,8 @@ struct GitHubReview {
     id: Option<i64>,
     #[serde(default)]
     commit_id: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
 }
 
 /// One check run from the check-runs answer (`GET
@@ -492,6 +494,8 @@ impl<'a> GitHubSource<'a> {
         #[derive(Deserialize)]
         struct PullState {
             #[serde(default)]
+            number: Option<u64>,
+            #[serde(default)]
             state: String,
             head: Option<GitHubHead>,
         }
@@ -502,6 +506,11 @@ impl<'a> GitHubSource<'a> {
             ))
         })?;
         let head = pull.head.map(|head| head.sha).unwrap_or_default();
+        if pull.number.is_some_and(|got| got != number) {
+            return Err(SourceError::WrongResponse(
+                "github pull request response names another pull request".to_string(),
+            ));
+        }
         if pull.state != "open" || head != expected_head {
             return Err(SourceError::WrongResponse(format!(
                 "github act refused: {owner}/{repo}#{number} is {} at {}, not open at the recorded head",
@@ -609,6 +618,273 @@ impl<'a> GitHubSource<'a> {
                 "commit_id": expected_head,
             }),
         )
+    }
+
+    /// The acting identity, read (and cached) on demand: the
+    /// shared core's authority and adoption checks need it even
+    /// when no poll ran this cycle. No token is NotConfigured,
+    /// never an anonymous identity.
+    pub fn acting_identity(&self) -> Result<String, SourceError> {
+        let token = self.act_token()?;
+        self.fetch_identity(token)
+    }
+
+    /// One pull request's fresh detail for the shared core:
+    /// state, head, draft, mergeable, asks, assignees, the
+    /// collapsed review state at that head, and the collapsed
+    /// check state at that head. Any failed leg fails the whole
+    /// read — a partial detail never classifies as fresh.
+    pub fn detail(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: u64,
+    ) -> Result<DirectDetail, SourceError> {
+        let token = self.act_token()?;
+        if number == 0 {
+            return Err(SourceError::WrongResponse(
+                "github detail refused: no pull request number".to_string(),
+            ));
+        }
+        let url = format!(
+            "{}/repos/{}/{}/pulls/{number}",
+            self.api_base(),
+            encode_path(owner),
+            encode_path(repo)
+        );
+        let body = self.http.get_bearer(&url, token).map_err(|error| {
+            map_keyed_error(
+                error,
+                GITHUB_RATE_LIMIT_MESSAGE,
+                "github token rejected",
+                "github request forbidden",
+                "github request failed",
+            )
+        })?;
+        #[derive(Deserialize)]
+        struct PullDetail {
+            #[serde(default)]
+            number: Option<u64>,
+            #[serde(default)]
+            state: String,
+            #[serde(default)]
+            title: String,
+            #[serde(default)]
+            draft: Option<bool>,
+            #[serde(default)]
+            mergeable: Option<bool>,
+            #[serde(default)]
+            merged: Option<bool>,
+            #[serde(default)]
+            head: Option<GitHubHead>,
+            #[serde(default)]
+            user: Option<GitHubUser>,
+            #[serde(default)]
+            assignees: Vec<GitHubUser>,
+            #[serde(default)]
+            requested_reviewers: Vec<GitHubUser>,
+            #[serde(default)]
+            requested_teams: Vec<GitHubTeam>,
+        }
+        let pull: PullDetail = serde_json::from_str(&body).map_err(|error| {
+            SourceError::WrongResponse(parse_failure_description(
+                &error,
+                "github pull request response",
+            ))
+        })?;
+        if pull.number.is_some_and(|got| got != number) {
+            return Err(SourceError::WrongResponse(
+                "github pull request response names another pull request".to_string(),
+            ));
+        }
+        let head = pull.head.map(|head| head.sha).unwrap_or_default();
+        let asked_reviewers: Vec<String> = pull
+            .requested_reviewers
+            .iter()
+            .map(|user| user.login.clone())
+            .filter(|login| !login.is_empty())
+            .collect();
+        let asked_teams: Vec<String> = pull
+            .requested_teams
+            .iter()
+            .map(|team| team.slug.clone())
+            .filter(|slug| !slug.is_empty())
+            .collect();
+        let mut pages = 0u32;
+        let reviews = self.fetch_reviews(token, owner, repo, number, &mut pages)?;
+        let (review_state, reviews) =
+            Self::collapse_reviews(&reviews, &asked_reviewers, &asked_teams, &head);
+        let (check_state, checks) = if head.is_empty() {
+            (String::new(), Vec::new())
+        } else {
+            let runs = self.fetch_check_runs(token, owner, repo, &head, &mut pages)?;
+            Self::collapse_check_runs(&runs)
+        };
+        Ok(DirectDetail {
+            state: if pull.merged == Some(true) {
+                "merged".to_string()
+            } else {
+                pull.state
+            },
+            head,
+            draft: pull.draft,
+            mergeable: pull.mergeable,
+            author: pull.user.map(|user| user.login).unwrap_or_default(),
+            title: pull.title,
+            asked_reviewers,
+            asked_teams,
+            assignees: pull
+                .assignees
+                .iter()
+                .map(|user| user.login.clone())
+                .filter(|login| !login.is_empty())
+                .collect(),
+            review_state,
+            reviews,
+            check_state,
+            checks,
+        })
+    }
+
+    /// The id of our own already-landed act with this exact
+    /// body, for adoption after a lost local record: a comment
+    /// by the acting identity, or a changes-requested review by
+    /// it pinned to `head`. `None` when the server shows no
+    /// such act; a failed read is an error, never `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_own_act(
+        &self,
+        request_changes: bool,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        head: &str,
+        body: &str,
+        acting: &str,
+    ) -> Result<Option<u64>, SourceError> {
+        let token = self.act_token()?;
+        let prepared = ForgeKind::GitHub.normalize_login(acting);
+        if request_changes {
+            let mut pages = 0u32;
+            let reviews = self.fetch_reviews(token, owner, repo, number, &mut pages)?;
+            return Ok(reviews.iter().find_map(|review| {
+                let user = review.user.as_ref()?;
+                (review.state == "CHANGES_REQUESTED"
+                    && ForgeKind::GitHub.login_matches_prepared(&user.login, &prepared)
+                    && review.commit_id.as_deref() == Some(head)
+                    && review.body.as_deref() == Some(body))
+                .then_some(review.id)
+                .flatten()
+                .filter(|id| *id > 0)
+                .map(|id| id as u64)
+            }));
+        }
+        let url = format!(
+            "{}/repos/{}/{}/issues/{number}/comments?per_page=100",
+            self.api_base(),
+            encode_path(owner),
+            encode_path(repo)
+        );
+        let answer = self.http.get_bearer(&url, token).map_err(|error| {
+            map_keyed_error(
+                error,
+                GITHUB_RATE_LIMIT_MESSAGE,
+                "github token rejected",
+                "github request forbidden",
+                "github request failed",
+            )
+        })?;
+        #[derive(Deserialize)]
+        struct CommentRow {
+            #[serde(default)]
+            id: Option<u64>,
+            #[serde(default)]
+            body: String,
+            #[serde(default)]
+            user: Option<GitHubUser>,
+        }
+        let (rows, skipped, _raw): (Vec<CommentRow>, bool, usize) =
+            parse_list_rows(&answer, "github", "github comments response")?;
+        if skipped {
+            return Err(SourceError::WrongResponse(
+                "github comments response truncated".to_string(),
+            ));
+        }
+        Ok(rows.iter().find_map(|row| {
+            let user = row.user.as_ref()?;
+            (row.body == body && ForgeKind::GitHub.login_matches_prepared(&user.login, &prepared))
+                .then_some(row.id)
+                .flatten()
+                .filter(|id| *id != 0)
+        }))
+    }
+
+    /// True when the recorded act still exists on the server
+    /// as ours: the canary proof. A 404 is a definite absence;
+    /// any other failed read is an error (fail-closed).
+    #[allow(clippy::too_many_arguments)]
+    pub fn act_exists(
+        &self,
+        request_changes: bool,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        head: &str,
+        id: u64,
+        acting: &str,
+    ) -> Result<bool, SourceError> {
+        let token = self.act_token()?;
+        let url = if request_changes {
+            format!(
+                "{}/repos/{}/{}/pulls/{number}/reviews/{id}",
+                self.api_base(),
+                encode_path(owner),
+                encode_path(repo)
+            )
+        } else {
+            format!(
+                "{}/repos/{}/{}/issues/comments/{id}",
+                self.api_base(),
+                encode_path(owner),
+                encode_path(repo)
+            )
+        };
+        let answer = match self.http.get_bearer(&url, token) {
+            Ok(answer) => answer,
+            Err(HttpError::NotFound(_)) => return Ok(false),
+            Err(error) => {
+                return Err(map_keyed_error(
+                    error,
+                    GITHUB_RATE_LIMIT_MESSAGE,
+                    "github token rejected",
+                    "github request forbidden",
+                    "github request failed",
+                ));
+            }
+        };
+        #[derive(Deserialize)]
+        struct ActRow {
+            #[serde(default)]
+            state: String,
+            #[serde(default)]
+            commit_id: Option<String>,
+            #[serde(default)]
+            user: Option<GitHubUser>,
+        }
+        let row: ActRow = serde_json::from_str(&answer).map_err(|error| {
+            SourceError::WrongResponse(parse_failure_description(&error, "github act response"))
+        })?;
+        let prepared = ForgeKind::GitHub.normalize_login(acting);
+        let ours = row
+            .user
+            .as_ref()
+            .is_some_and(|user| ForgeKind::GitHub.login_matches_prepared(&user.login, &prepared));
+        if !request_changes {
+            return Ok(ours);
+        }
+        Ok(ours
+            && row.state == "CHANGES_REQUESTED"
+            && (head.is_empty() || row.commit_id.as_deref() == Some(head)))
     }
 
     /// The acting identity: `GET /user` once, cached. A 404 here
@@ -2208,6 +2484,7 @@ mod tests {
             submitted_at: None,
             id: None,
             commit_id: None,
+            body: None,
         }
     }
 
@@ -2220,6 +2497,7 @@ mod tests {
             submitted_at: None,
             id: None,
             commit_id: Some(sha.to_string()),
+            body: None,
         }
     }
 
@@ -3930,6 +4208,7 @@ mod tests {
                 submitted_at: Some("2026-12-16T09:00:00Z".to_string()),
                 id: Some(2),
                 commit_id: Some("aaa1111".to_string()),
+                body: None,
             },
             GitHubReview {
                 user: None,
@@ -3937,6 +4216,7 @@ mod tests {
                 submitted_at: Some("2026-12-16T09:30:00Z".to_string()),
                 id: Some(3),
                 commit_id: Some("aaa1111".to_string()),
+                body: None,
             },
             review_at("alice", "DISMISSED", "aaa1111"),
         ];
@@ -3957,6 +4237,7 @@ mod tests {
                 submitted_at: Some("2026-12-16T09:00:00Z".to_string()),
                 id: Some(1),
                 commit_id: Some("aaa1111".to_string()),
+                body: None,
             },
             review_at("alice", "CHANGES_REQUESTED", "aaa1111"),
         ];
@@ -3983,6 +4264,7 @@ mod tests {
                 submitted_at: Some("2026-12-16T09:00:00Z".to_string()),
                 id: Some(1),
                 commit_id: Some("aaa1111".to_string()),
+                body: None,
             },
             review_at("alice", "APPROVED", "aaa1111"),
         ];
@@ -4001,6 +4283,7 @@ mod tests {
                 submitted_at: Some("2026-12-16T09:30:00Z".to_string()),
                 id: Some(3),
                 commit_id: Some("aaa1111".to_string()),
+                body: None,
             },
         ];
         let (state, entries) = GitHubSource::collapse_reviews(&reviews, &[], &[], "aaa1111");

@@ -1,5 +1,5 @@
 {
-  "version": "6",
+  "version": "7",
   "rules": [
     {
       "name": "failed-read",
@@ -145,6 +145,72 @@
       "action": "escalate-human",
       "message": "The new version carries a leading v.",
       "question": "The new version carries a leading v — is that the upstream versioning, or a packaging slip?"
+    },
+    {
+      "name": "checks-failed",
+      "when": [
+        {
+          "op": "eq",
+          "path": "validator.status",
+          "value": "not-applicable"
+        },
+        {
+          "op": "eq",
+          "path": "build.status",
+          "value": "any_failed"
+        },
+        {
+          "op": "eq",
+          "path": "server.status",
+          "value": "open"
+        }
+      ],
+      "action": "request-changes",
+      "message": "The checks for this submission failed; changes are requested."
+    },
+    {
+      "name": "checks-green",
+      "when": [
+        {
+          "op": "eq",
+          "path": "validator.status",
+          "value": "not-applicable"
+        },
+        {
+          "op": "eq",
+          "path": "build.status",
+          "value": "all_green"
+        },
+        {
+          "op": "eq",
+          "path": "server.status",
+          "value": "open"
+        }
+      ],
+      "action": "comment",
+      "message": "Checks are green for this submission. Accept and merge stay with a human reviewer."
+    },
+    {
+      "name": "review-approved",
+      "when": [
+        {
+          "op": "eq",
+          "path": "validator.status",
+          "value": "not-applicable"
+        },
+        {
+          "op": "eq",
+          "path": "review.state",
+          "value": "approved"
+        },
+        {
+          "op": "eq",
+          "path": "server.status",
+          "value": "open"
+        }
+      ],
+      "action": "comment",
+      "message": "This submission is approved. Accept and merge stay with a human reviewer."
     },
     {
       "name": "failed-build-submit",

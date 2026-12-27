@@ -271,6 +271,7 @@
 
 use crate::config::{Config, DowngradeOverride, PreparedWatchScope, Priority};
 use crate::credential_policy::{SshObsClient, SshPullRequestClient};
+use crate::digest::is_stamp_key;
 use crate::discovery::{
     GroupDirectory, GroupMembershipCache, TeamMembershipCache, expand_maintainer_logins,
 };
@@ -300,7 +301,12 @@ use crate::scope::{
     cell_key, cell_parity, dedupe_duplicate_cells, flavor_suffix, repository_in_scope,
 };
 use crate::signing_delta::{SigningState, judge_signing_delta};
-use crate::sources::{BatchedSummaries, ForgeKind, RowDedup, RowVerdict, summary_is_open_on_arm};
+use crate::sources::github::GitHubSource;
+use crate::sources::gitlab::GitLabSource;
+use crate::sources::{
+    BatchedSummaries, DirectDetail, ForgeKind, RowDedup, RowVerdict, SourceError,
+    summary_is_open_on_arm,
+};
 use crate::target::Target;
 use geectl::auth::{Credentials, EnvGiteaAuth, EnvObsAuth, ResolvedCredential, same_api_url};
 use geectl::config as geectl_config;
@@ -644,6 +650,20 @@ pub struct ReviewRecord {
     /// `asked_reviewers`.
     #[serde(default)]
     pub asked_teams: Vec<String>,
+    /// The logins assigned to the item, at the latest poll or
+    /// detail read; empty when nobody is assigned or the forge
+    /// does not carry assignees. The shared authority check
+    /// reads these beside the review asks.
+    #[serde(default)]
+    pub assignees: Vec<String>,
+    /// Whether the submission is a draft, when the forge said
+    /// so; `None` is unread, never a guessed false.
+    #[serde(default)]
+    pub draft: Option<bool>,
+    /// Whether the submission merges cleanly, when the forge
+    /// said so; `None` is unread/computing, never mergeable.
+    #[serde(default)]
+    pub mergeable: Option<bool>,
     /// The collapsed check state of the pull request: `failed` |
     /// `pending` | `success` | `none` | `stale`; empty when the
     /// check runs were not read. `stale` means the runs were read
@@ -1208,6 +1228,9 @@ impl ReviewRecord {
             review_sha: String::new(),
             asked_reviewers: Vec::new(),
             asked_teams: Vec::new(),
+            assignees: Vec::new(),
+            draft: None,
+            mergeable: None,
             check_state: String::new(),
             checks: Vec::new(),
             check_sha: String::new(),
@@ -1327,9 +1350,45 @@ impl ReviewRecord {
     /// lists out of `incoming` (leaving them empty there), so
     /// call it before moving any other field out of the incoming
     /// record.
+    /// Drop the recorded verdict, its stamp, and any pending
+    /// grade: they were graded for content the head/binding no
+    /// longer names, so they must never gate an act on the new
+    /// content. The one clearing shape every head/binding-move
+    /// path reads (poll upsert, direct detail; the upsert
+    /// binding-change reset clears the wider classification
+    /// beside it).
+    fn clear_verdict_on_head_move(&mut self) {
+        self.verdict = None;
+        self.verdict_role = String::new();
+        self.verdict_grader = String::new();
+        self.stamp_key = None;
+        self.pending_grade = None;
+        self.hold = false;
+    }
+
     fn refresh_polled_review_state(&mut self, incoming: &mut ReviewRecord) {
         if !incoming.head.is_empty() {
+            // A known head moving past the graded content drops
+            // the verdict even when the binding is carried
+            // unchanged: the stamp binds the old head, never
+            // the new one. Learning a first head clears
+            // nothing — the gate revalidates the binding then.
+            if !self.head.is_empty() && self.head != incoming.head {
+                self.clear_verdict_on_head_move();
+            }
             self.head = incoming.head.clone();
+        }
+        // Assignees/draft/mergeable ride with the poll when it
+        // read them: a known incoming value replaces the stored
+        // one, an unread one (empty/None) never clobbers it.
+        if !incoming.assignees.is_empty() {
+            self.assignees = incoming.assignees.clone();
+        }
+        if incoming.draft.is_some() {
+            self.draft = incoming.draft;
+        }
+        if incoming.mergeable.is_some() {
+            self.mergeable = incoming.mergeable;
         }
         // The asks ride with the head: the incoming listing's asks
         // are the current ones, so a re-poll replaces them
@@ -5688,6 +5747,18 @@ impl<'a> ReviewQueue<'a> {
     /// exact question, and the fingerprint of the snapshot the
     /// escalation was raised on. Returns false when no such
     /// record exists.
+    /// Append one audit entry (`"<epoch>: <what>"`, newest
+    /// last): every autonomous act and escalation records one,
+    /// naming forge, action, rule, and OCR state — never
+    /// submission text or embargoed detail.
+    pub fn append_audit(&mut self, instance: &str, reference: &str, entry: &str) {
+        if let Some(i) = self.position(instance, reference) {
+            let record = &mut self.records[i];
+            record.audit_log.push(format!("{}: {entry}", now_iso()));
+            record.updated_at = now_iso();
+        }
+    }
+
     pub fn escalate(
         &mut self,
         instance: &str,
@@ -13635,12 +13706,20 @@ pub fn classify_records(
             // changed item from an unchanged one.
             let fingerprint =
                 classification_fingerprint(&ruleset.version, &snapshot, &record.binding);
-            queue.escalate(
+            escalate_autonomous(
+                &mut queue,
                 &record.instance,
-                &record.reference,
+                &record,
+                &verdict.action,
+                verdict.rule.as_deref(),
+                ocr_state(&record, &snapshot),
                 &verdict.reason,
-                verdict.question.as_deref(),
+                verdict
+                    .question
+                    .as_deref()
+                    .unwrap_or("A human must decide this submission; what is the decision?"),
                 &fingerprint,
+                dry_run,
             );
         }
     }
@@ -15823,6 +15902,12 @@ pub struct ActionBudget {
     /// installs the set: without it every holding arm counts,
     /// like before.
     live_arms: std::cell::RefCell<Option<HashSet<(String, String)>>>,
+    /// The direct-forge (GitHub/GitLab) arms registered beside
+    /// the geectl live set: `set_live_arms` replaces only the
+    /// geectl set, so a direct canary never reads as retired
+    /// when a geectl stage installs its enumeration, and a
+    /// retired geectl arm still retires on the next scan.
+    direct_live_arms: std::cell::RefCell<HashSet<(String, String)>>,
     /// Retired arms already noted this run, per (kind, instance,
     /// backend): the note prints once per run, not once per
     /// stage driver.
@@ -16218,7 +16303,7 @@ impl ActionBudget {
         // forever once the window verifies.
         candidates.truncate(self.canary_size);
         let verified = self.canary_verified_arms.borrow();
-        let live = self.live_arms.borrow();
+        let live = self.effective_live_arms();
         candidates.iter().any(|(_, _, _, a)| {
             // A canary action on an arm this run does not
             // enumerate never verifies and never blocks: the
@@ -16306,6 +16391,10 @@ impl ActionBudget {
                     action.backend.clone(),
                 );
                 if !arm_is_live(Some(&live), &action.instance, &action.backend)
+                    && !self
+                        .direct_live_arms
+                        .borrow()
+                        .contains(&(action.instance.clone(), action.backend.clone()))
                     && self.retired_arms_noted.borrow_mut().insert(key)
                 {
                     eprintln!(
@@ -16318,6 +16407,31 @@ impl ActionBudget {
             }
         }
         *self.live_arms.borrow_mut() = Some(live);
+    }
+
+    /// Register the direct-forge arms beside the geectl live
+    /// set on the same shared budget.
+    pub fn add_live_arms(&self, arms: &[(String, String)]) {
+        self.direct_live_arms
+            .borrow_mut()
+            .extend(arms.iter().cloned());
+    }
+
+    /// The effective live set: the geectl enumeration unioned
+    /// with the registered direct arms. None (every arm
+    /// counts) only when no geectl driver installed a set and
+    /// no direct arm registered.
+    fn effective_live_arms(&self) -> Option<HashSet<(String, String)>> {
+        let direct = self.direct_live_arms.borrow();
+        match self.live_arms.borrow().as_ref() {
+            Some(live) => {
+                let mut set = live.clone();
+                set.extend(direct.iter().cloned());
+                Some(set)
+            }
+            None if direct.is_empty() => None,
+            None => Some(direct.clone()),
+        }
     }
 
     /// Mark one arm as unable to verify this run: its client
@@ -16421,7 +16535,7 @@ impl ActionBudget {
                 continue;
             }
             if filter_live {
-                let live = self.live_arms.borrow();
+                let live = self.effective_live_arms();
                 if !arm_is_live(live.as_ref(), &record.instance, &record.backend) {
                     continue;
                 }
@@ -16486,6 +16600,7 @@ impl ActionBudget {
             consecutive_failures: std::cell::Cell::new(0),
             canary_verified_arms: std::cell::RefCell::new(HashSet::new()),
             live_arms: std::cell::RefCell::new(None),
+            direct_live_arms: std::cell::RefCell::new(HashSet::new()),
             retired_arms_noted: std::cell::RefCell::new(HashSet::new()),
             unverifiable_arms: std::cell::RefCell::new(HashSet::new()),
         }
@@ -17372,6 +17487,384 @@ impl PreActSkip {
             PreActSkip::NotRefreshed => *skipped_not_refreshed += 1,
         }
     }
+}
+
+/// The autonomous iteration cap: at most this many autonomous
+/// comment/request-changes acts per record without a human
+/// decision, on every forge. The next would-be act escalates
+/// instead of looping — lows and nits never loop.
+pub const AUTONOMOUS_ACT_CAP: usize = 3;
+
+/// Rules whose verdict is mechanical server state (validator
+/// outcome, check outcome, approval state): no OCR verdict is
+/// needed to act on them. Every other auto rule needs an
+/// exact-binding OCR GO (or a low/nit-only FIXABLE).
+const OCR_EXEMPT_RULES: &[&str] = &[
+    "validator-errors",
+    "validator-warnings",
+    "checks-failed",
+    "checks-green",
+    "review-approved",
+    "clean-bump",
+];
+
+/// The shared autonomous gate outcome for one would-be act.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutonomousGate {
+    /// Act; carries the OCR state the act was judged under.
+    Act(&'static str),
+    /// Do not act now; a later refresh may change it.
+    Hold(String),
+    /// A human must decide; reason and question persist.
+    Escalate(String, String),
+}
+
+/// Whether the record's stamp key binds to the current
+/// snapshot/head, revalidated at gate time — presence alone
+/// never binds. OBS re-derives the key from the snapshot's
+/// held inputs (no inputs revalidates nothing: the graded
+/// content cannot be proven current). Gitea/GitHub/GitLab
+/// bind through the recorded binding: the stamp must be a
+/// sha256 key, the binding must pin the source commit, and
+/// the record head and the snapshot's review head must agree
+/// with that pin — a head move past the graded binding, or a
+/// snapshot read at another head, is unbound. Head/binding
+/// changes also clear the verdict on every ingest path (see
+/// `clear_verdict_on_head_move`); this is the gate-time proof
+/// for any path that missed.
+fn ocr_stamp_bound(record: &ReviewRecord, snapshot: &SignalSnapshot) -> bool {
+    let Some(key) = record.stamp_key.as_deref().filter(|k| is_stamp_key(k)) else {
+        return false;
+    };
+    match record.backend.as_str() {
+        "obs" => {
+            let Some(inputs) = &snapshot.stamp_inputs else {
+                return false;
+            };
+            obs_stamp_key(
+                &inputs.id,
+                &inputs.creator,
+                &inputs.actions,
+                &inputs.source_srcmd5,
+                &inputs.source_files,
+                inputs.target_exists,
+                &inputs.target_files,
+            ) == key
+        }
+        "gitea" | "github" | "gitlab" => {
+            let Some(binding) = &record.binding else {
+                return false;
+            };
+            let Some(source_commit) = binding
+                .source_commit
+                .as_deref()
+                .filter(|commit| !commit.is_empty())
+            else {
+                return false;
+            };
+            if binding.target_repository.is_empty() {
+                return false;
+            }
+            if !record.head.is_empty() && record.head != source_commit {
+                return false;
+            }
+            if let Some(head_commit) = snapshot
+                .review
+                .head_commit
+                .as_deref()
+                .filter(|commit| !commit.is_empty())
+                && head_commit != source_commit
+            {
+                return false;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The OCR state of a record, judged like the build lane:
+/// exact-binding PASS is GO, FIXABLE is low/nit-only, BLOCK is
+/// medium-or-worse, a verdict whose stamp does not revalidate
+/// against the current snapshot/head is unbound (never GO),
+/// and no verdict is `none`.
+fn ocr_state(record: &ReviewRecord, snapshot: &SignalSnapshot) -> &'static str {
+    if let Some(pending) = &record.pending_grade {
+        let grade = pending.finding.grade.as_str();
+        if pending.verdict == "BLOCK" || (!grade.is_empty() && !VERDICT_GRADES.contains(&grade)) {
+            return "blocked";
+        }
+    }
+    match record.verdict.as_deref() {
+        Some("PASS") if ocr_stamp_bound(record, snapshot) => "go",
+        Some("FIXABLE") if ocr_stamp_bound(record, snapshot) => "low-nit",
+        Some("BLOCK") => "blocked",
+        Some(_) => "unbound",
+        None => "none",
+    }
+}
+
+/// One shared autonomous decision for OBS, Gitea, GitHub, and
+/// GitLab comment/request-changes acts. Adapters only discover
+/// and transport; classification, caps, dedup, canary,
+/// authority, OCR-state gating, escalation, and audit are
+/// this core. Accept, decline, and merge are always human.
+/// Ambiguous, low-confidence, embargo, and conflict cases
+/// escalate; everything unread fails closed.
+pub fn autonomous_gate(
+    record: &ReviewRecord,
+    snapshot: &SignalSnapshot,
+    verdict: &Classification,
+    action: &str,
+    already_recorded: bool,
+) -> AutonomousGate {
+    let escalate = |reason: &str, question: &str| {
+        AutonomousGate::Escalate(reason.to_string(), question.to_string())
+    };
+    if action != "comment" && action != "request-changes" {
+        return escalate(
+            "accept, decline, and merge are always human decisions",
+            "Does a human accept, decline, or merge this submission?",
+        );
+    }
+    if verdict.tier == "human" {
+        return escalate(
+            "classification is the human tier",
+            "A human must judge this submission; what is the decision?",
+        );
+    }
+    if verdict.tier != "auto" {
+        return AutonomousGate::Hold(format!("tier {} holds", verdict.tier));
+    }
+    // Embargo: a security submission, or one naming embargo /
+    // confidentiality, never gets an autonomous public act —
+    // embargoed detail must not leak to Factory or public
+    // surfaces. The reason names no embargoed detail.
+    let title = record.title.to_ascii_lowercase();
+    if snapshot.package.is_security == Some(true)
+        || title.contains("embargo")
+        || title.contains("confidential")
+        || title.contains("cve-")
+    {
+        return escalate(
+            "security or embargo case: autonomous acts are refused",
+            "A human must handle this security/embargo case; what is the decision?",
+        );
+    }
+    if snapshot.server.mergeable == Some(false) || record.mergeable == Some(false) {
+        return escalate(
+            "the submission conflicts with its base",
+            "Can the author rebase this, or does it need a human decision?",
+        );
+    }
+    if snapshot.server.draft || record.draft == Some(true) {
+        return AutonomousGate::Hold("still a draft".to_string());
+    }
+    // Direct forges report draft/mergeable as tri-state: an
+    // unknown (GitHub mergeable still computing, GitLab
+    // conflicts still checking) is unread, never
+    // not-draft/not-conflicting — hold until a refresh knows.
+    // OBS/Gitea carry no such tri-state here (OBS mergeable is
+    // always unknown, Gitea draft is a bool), so the hold is
+    // scoped to the direct backends that read it.
+    if matches!(record.backend.as_str(), "github" | "gitlab") {
+        if record.draft.is_none() {
+            return AutonomousGate::Hold("draft state unknown".to_string());
+        }
+        if snapshot.server.mergeable.is_none() || record.mergeable.is_none() {
+            return AutonomousGate::Hold("mergeable state unknown".to_string());
+        }
+    }
+    if snapshot.review.state == "changes_requested" {
+        return escalate(
+            "a reviewer already requested changes",
+            "Does the current state resolve the requested changes, or is a human decision needed?",
+        );
+    }
+    if !snapshot.read_errors.is_empty() {
+        return escalate(
+            "a signal read failed; the state is unread",
+            "Which signal read failed, and what does the server actually say?",
+        );
+    }
+    let ocr = ocr_state(record, snapshot);
+    match ocr {
+        "blocked" => {
+            return escalate(
+                "OCR state is blocking (medium or worse)",
+                "OCR found a blocking issue; what does a human decide?",
+            );
+        }
+        "unbound" => {
+            return escalate(
+                "OCR verdict is not bound to the reviewed content",
+                "The OCR verdict does not bind to this content; can a human re-grade or decide?",
+            );
+        }
+        "none" => {
+            let rule = verdict.rule.as_deref().unwrap_or("");
+            if !OCR_EXEMPT_RULES.contains(&rule) {
+                return escalate(
+                    "no OCR verdict and the rule is not mechanical",
+                    "No OCR verdict covers this submission; can a human grade or decide?",
+                );
+            }
+        }
+        _ => {}
+    }
+    if !already_recorded {
+        let prior = record
+            .action_history
+            .iter()
+            .filter(|a| {
+                (a.action == "comment" || a.action == "request-changes" || a.action == "accept")
+                    && !a.id.starts_with("dry-run:")
+            })
+            .count();
+        if prior >= AUTONOMOUS_ACT_CAP {
+            return escalate(
+                "autonomous iteration cap reached",
+                "Autonomous acts reached the cap without a human decision; what next?",
+            );
+        }
+    }
+    AutonomousGate::Act(if ocr == "none" { "exempt" } else { ocr })
+}
+
+/// The audit mode word for one act/escalation: a dry-run plan
+/// or escalation in the shadow preview is `dry-run`, never
+/// `live` — the audit trail must not claim a live act that
+/// only planned.
+fn audit_mode(dry_run: &DryRun) -> &'static str {
+    if dry_run.enabled() { "dry-run" } else { "live" }
+}
+
+/// Escalate through the shared autonomous path: deduped (an
+/// already-escalated record with the same reason is not
+/// re-escalated or re-notified) and audited once. Every
+/// autonomous escalation — gate, conflict, self-authored —
+/// lands here, so no stage re-escalates in a loop.
+#[allow(clippy::too_many_arguments)]
+pub fn escalate_autonomous(
+    queue: &mut ReviewQueue,
+    instance: &str,
+    record: &ReviewRecord,
+    action: &str,
+    rule: Option<&str>,
+    ocr: &str,
+    reason: &str,
+    question: &str,
+    fingerprint: &str,
+    dry_run: &DryRun,
+) {
+    // Dedup reads the current record, not the caller's clone:
+    // classification clears an escalation and re-raises it in
+    // the same pass, and the clone still shows the old park.
+    if queue
+        .find(instance, &record.reference)
+        .is_some_and(|current| {
+            current.status == "escalated" && current.escalation_reason.as_deref() == Some(reason)
+        })
+    {
+        return;
+    }
+    queue.escalate(
+        instance,
+        &record.reference,
+        reason,
+        Some(question),
+        fingerprint,
+    );
+    queue.append_audit(
+        instance,
+        &record.reference,
+        &format!(
+            "autonomous escalation mode={} forge={} action={action} rule={} ocr={ocr} reason={reason}",
+            audit_mode(dry_run),
+            record.backend,
+            rule.unwrap_or("none"),
+        ),
+    );
+}
+
+/// Apply the shared gate: escalations persist reason, question,
+/// fingerprint, and an audit entry; holds only log. True means
+/// the stage may proceed to its adapter transport.
+/// `already_recorded` overrides the dedup read for stages whose
+/// history action name differs from the gated act (the
+/// accept-trivial grace comment records as `accept`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_autonomous_gate(
+    queue: &mut ReviewQueue,
+    instance: &str,
+    record: &ReviewRecord,
+    snapshot: &SignalSnapshot,
+    verdict: &Classification,
+    action: &str,
+    fingerprint: &str,
+    dry_run: &DryRun,
+    already_recorded: Option<bool>,
+) -> Option<&'static str> {
+    let already = already_recorded
+        .unwrap_or_else(|| queue.action_recorded(instance, &record.reference, action, fingerprint));
+    match autonomous_gate(record, snapshot, verdict, action, already) {
+        AutonomousGate::Act(ocr) => Some(ocr),
+        AutonomousGate::Hold(reason) => {
+            eprintln!(
+                "review queue: autonomous {action} on {} ({}) holds: {reason}",
+                record.reference, record.backend
+            );
+            None
+        }
+        AutonomousGate::Escalate(reason, question) => {
+            escalate_autonomous(
+                queue,
+                instance,
+                record,
+                action,
+                verdict.rule.as_deref(),
+                ocr_state(record, snapshot),
+                &reason,
+                &question,
+                fingerprint,
+                dry_run,
+            );
+            None
+        }
+    }
+}
+
+/// Audit one landed, adopted, or planned autonomous act.
+#[allow(clippy::too_many_arguments)]
+pub fn audit_autonomous_act(
+    queue: &mut ReviewQueue,
+    instance: &str,
+    record: &ReviewRecord,
+    action: &str,
+    id: &str,
+    rule: Option<&str>,
+    ocr: &str,
+    dry_run: &DryRun,
+) {
+    queue.append_audit(
+        instance,
+        &record.reference,
+        &format!(
+            "autonomous act mode={} forge={} action={action} id={id} rule={} ocr={ocr} head={}",
+            audit_mode(dry_run),
+            record.backend,
+            rule.unwrap_or("none"),
+            if record.head.is_empty() {
+                record
+                    .binding
+                    .as_ref()
+                    .and_then(|b| b.source_commit.as_deref())
+                    .unwrap_or("none")
+            } else {
+                &record.head
+            },
+        ),
+    );
 }
 
 /// The shared per-record pre-act check: cooldown, snapshot
@@ -18574,6 +19067,20 @@ pub fn comment_on(
             verdict,
             fingerprint,
         } = pre;
+        let Some(ocr) = apply_autonomous_gate(
+            queue,
+            instance_alias,
+            record,
+            &snapshot,
+            &verdict,
+            "comment",
+            &fingerprint,
+            dry_run,
+            None,
+        ) else {
+            report.skipped_other += 1;
+            continue;
+        };
         let body = triage_comment_body(&snapshot, &verdict);
         if let Err(e) = check_comment_body(&body).and_then(|()| check_body_size(&body)) {
             eprintln!(
@@ -18652,6 +19159,16 @@ pub fn comment_on(
                 &existing.id.to_string(),
                 &fingerprint,
             );
+            audit_autonomous_act(
+                queue,
+                instance_alias,
+                record,
+                "comment",
+                &existing.id.to_string(),
+                verdict.rule.as_deref(),
+                ocr,
+                dry_run,
+            );
             report.skipped_adopted += 1;
             continue;
         }
@@ -18707,6 +19224,16 @@ pub fn comment_on(
                         &fingerprint,
                         dry_run,
                     );
+                    audit_autonomous_act(
+                        queue,
+                        instance_alias,
+                        record,
+                        "comment",
+                        &format!("dry-run:{}", record.reference),
+                        verdict.rule.as_deref(),
+                        ocr,
+                        dry_run,
+                    );
                     return LockFlow::Next;
                 }
                 budget.pace();
@@ -18719,6 +19246,16 @@ pub fn comment_on(
                             "comment",
                             &comment.id.to_string(),
                             &fingerprint,
+                        );
+                        audit_autonomous_act(
+                            queue,
+                            instance_alias,
+                            record,
+                            "comment",
+                            &comment.id.to_string(),
+                            verdict.rule.as_deref(),
+                            ocr,
+                            dry_run,
                         );
                         budget.spend(ReviewActionKind::Comment);
                         report.posted += 1;
@@ -19175,6 +19712,20 @@ pub fn request_changes_on(
             verdict,
             fingerprint,
         } = pre;
+        let Some(ocr) = apply_autonomous_gate(
+            queue,
+            instance_alias,
+            record,
+            &snapshot,
+            &verdict,
+            "request-changes",
+            &fingerprint,
+            dry_run,
+            None,
+        ) else {
+            report.skipped_other += 1;
+            continue;
+        };
         let body = triage_comment_body(&snapshot, &verdict);
         if let Err(e) = check_comment_body(&body).and_then(|()| check_body_size(&body)) {
             eprintln!(
@@ -19279,6 +19830,16 @@ pub fn request_changes_on(
                     &review_action_id(&reviewer, expected_head),
                     &fingerprint,
                 );
+                audit_autonomous_act(
+                    queue,
+                    instance_alias,
+                    record,
+                    "request-changes",
+                    &review_action_id(&reviewer, expected_head),
+                    verdict.rule.as_deref(),
+                    ocr,
+                    dry_run,
+                );
             }
             report.skipped_already_requested += 1;
             continue;
@@ -19369,6 +19930,16 @@ pub fn request_changes_on(
                         &fingerprint,
                         dry_run,
                     );
+                    audit_autonomous_act(
+                        queue,
+                        instance_alias,
+                        record,
+                        "request-changes",
+                        &format!("dry-run:{}", record.reference),
+                        verdict.rule.as_deref(),
+                        ocr,
+                        dry_run,
+                    );
                     return LockFlow::Next;
                 }
                 // On Gitea the review is pinned to the fresh head commit
@@ -19411,6 +19982,16 @@ pub fn request_changes_on(
                                         "request-changes",
                                         &review_action_id(&opinion.reviewer, expected_head),
                                         &fingerprint,
+                                    );
+                                    audit_autonomous_act(
+                                        queue,
+                                        instance_alias,
+                                        record,
+                                        "request-changes",
+                                        &review_action_id(&opinion.reviewer, expected_head),
+                                        verdict.rule.as_deref(),
+                                        ocr,
+                                        dry_run,
                                     );
                                     budget.spend(ReviewActionKind::RequestChanges);
                                     report.requested += 1;
@@ -20245,6 +20826,34 @@ pub fn accept_trivial_on(
             report.skipped_unchanged += 1;
             continue;
         }
+        // The grace comment is a comment act: it goes through
+        // the shared autonomous gate (OCR state, embargo,
+        // conflict, cap, audit) like every other autonomous
+        // comment. The trivial rule is not mechanical, so no
+        // exact-binding OCR verdict escalates instead of
+        // posting. Accept itself stays human — this gates only
+        // the comment and the grace it starts. A comment
+        // already recorded needs no fresh gate to seed its
+        // grace; it was gated when it posted.
+        let ocr = if accept_done {
+            ocr_state(record, &snapshot)
+        } else {
+            let Some(ocr) = apply_autonomous_gate(
+                queue,
+                instance_alias,
+                record,
+                &snapshot,
+                &verdict,
+                "comment",
+                &fingerprint,
+                dry_run,
+                Some(false),
+            ) else {
+                report.skipped_other += 1;
+                continue;
+            };
+            ocr
+        };
         let OpenBinding { .. } = match recheck_open_binding(
             source,
             record,
@@ -20281,12 +20890,20 @@ pub fn accept_trivial_on(
                     "warning: refusing accept-trivial on {} on {instance_alias}: {reason}; escalating",
                     record.reference
                 );
-                queue.escalate(
+                escalate_autonomous(
+                    queue,
                     instance_alias,
-                    &record.reference,
+                    record,
+                    "comment",
+                    verdict.rule.as_deref(),
+                    ocr,
                     &reason,
-                    verdict.question.as_deref(),
+                    verdict
+                        .question
+                        .as_deref()
+                        .unwrap_or("A human must decide this submission; what is the decision?"),
                     &fingerprint,
+                    dry_run,
                 );
                 report.escalated += 1;
                 continue;
@@ -20395,6 +21012,16 @@ pub fn accept_trivial_on(
                     &format!("{}@{}", existing.id, grace_fingerprint),
                     &fingerprint,
                 );
+                audit_autonomous_act(
+                    queue,
+                    instance_alias,
+                    record,
+                    "accept",
+                    &format!("{}@{}", existing.id, grace_fingerprint),
+                    verdict.rule.as_deref(),
+                    ocr,
+                    dry_run,
+                );
                 adopted = true;
                 report.skipped_adopted += 1;
             }
@@ -20451,6 +21078,16 @@ pub fn accept_trivial_on(
                         // preview grace, so caps, status, and
                         // the next cycle see the preview state
                         // instead of re-planning it.
+                        audit_autonomous_act(
+                            queue,
+                            instance_alias,
+                            record,
+                            "accept",
+                            &format!("dry-run:accept@{grace_fingerprint}"),
+                            verdict.rule.as_deref(),
+                            ocr,
+                            dry_run,
+                        );
                         if queue.record_planned_action(
                             instance_alias,
                             &record.reference,
@@ -20481,6 +21118,16 @@ pub fn accept_trivial_on(
                                 "accept",
                                 &format!("{}@{}", comment.id, grace_fingerprint),
                                 &fingerprint,
+                            );
+                            audit_autonomous_act(
+                                queue,
+                                instance_alias,
+                                record,
+                                "accept",
+                                &format!("{}@{}", comment.id, grace_fingerprint),
+                                verdict.rule.as_deref(),
+                                ocr,
+                                dry_run,
                             );
                             budget.spend(ReviewActionKind::Accept);
                             report.posted += 1;
@@ -21074,6 +21721,16 @@ pub fn follow_up_trivial_on(
                         &fingerprint,
                         dry_run,
                     );
+                    audit_autonomous_act(
+                        queue,
+                        instance_alias,
+                        record,
+                        "follow-up",
+                        &format!("dry-run:{}", record.reference),
+                        verdict.rule.as_deref(),
+                        ocr_state(record, &snapshot),
+                        dry_run,
+                    );
                     return LockFlow::Next;
                 }
                 budget.pace();
@@ -21253,6 +21910,16 @@ pub fn follow_up_trivial_on(
                                 record.reference
                             );
                         }
+                        audit_autonomous_act(
+                            queue,
+                            instance_alias,
+                            record,
+                            "follow-up",
+                            &landed,
+                            verdict.rule.as_deref(),
+                            ocr_state(record, &snapshot),
+                            dry_run,
+                        );
                         queue.clear_grace(instance_alias, &record.reference);
                         // Record the approval evidence for the landed
                         // write only: the approval was read from the fresh
@@ -21942,6 +22609,967 @@ fn follow_up_write_obs(
             "commit landed on an unknown base".to_string(),
         ))
     }
+}
+
+// ---------------------------------------------------------------------
+// Direct-forge (GitHub/GitLab) autonomous wiring.
+//
+// Geectl has no GitHub/GitLab integration, so freshcrab owns
+// that act surface — as thin adapters only. Discovery/act
+// transport lives in `src/sources/github.rs` / `gitlab.rs`;
+// classification, caps, dedup, canary, authority, OCR-state
+// gating, escalation, and audit are the shared core above,
+// identical to OBS/Gitea. Accept, decline, and merge have no
+// transport here and stay human on every forge.
+// ---------------------------------------------------------------------
+
+/// The most direct detail reads one refresh spends, across
+/// both forges: bounded like every other poll leg, and a
+/// record past the bound keeps its stale snapshot, which
+/// classification and the stages refuse (fail-closed), never
+/// a guessed fresh one.
+pub const DIRECT_DETAIL_BUDGET: usize = 50;
+
+/// Parse a direct record reference into (target, number):
+/// `github:owner/repo#7`, `gitlab:group/project!7`.
+fn direct_reference(record: &ReviewRecord) -> Option<(String, u64)> {
+    let (prefix, sep) = match record.backend.as_str() {
+        "github" => ("github:", '#'),
+        "gitlab" => ("gitlab:", '!'),
+        _ => return None,
+    };
+    let rest = record.reference.strip_prefix(prefix)?;
+    let (target, number) = rest.rsplit_once(sep)?;
+    if target.is_empty() {
+        return None;
+    }
+    let number: u64 = number.parse().ok()?;
+    (number != 0).then(|| (target.to_string(), number))
+}
+
+/// The shared snapshot for one direct detail read. Checks map
+/// onto the build signal, approvals/reviews onto the review
+/// signal, the validator is not-applicable, and the diff is
+/// unknown — a direct record never claims version-bump or
+/// trivial. Unknown draft/mergeable stay unknown in the
+/// record fields; the snapshot draft bool is true only when
+/// the forge said draft.
+fn direct_snapshot(
+    target: &str,
+    detail: &DirectDetail,
+    freshness: &str,
+    config: &Config,
+    forge: ForgeKind,
+) -> SignalSnapshot {
+    let mut read_errors = Vec::new();
+    if detail.head.is_empty() {
+        read_errors.push("head: unread".to_string());
+    }
+    if detail.review_state.is_empty() {
+        read_errors.push("review: unread".to_string());
+    }
+    if detail.check_state.is_empty() || detail.check_state == "stale" {
+        read_errors.push("checks: unread or stale".to_string());
+    }
+    let build_status = match detail.check_state.as_str() {
+        "success" => "all_green",
+        "failed" => "any_failed",
+        "pending" => "building",
+        "none" => "unknown",
+        _ => "unknown",
+    };
+    let package = crate::ident::last_segment_package(target).to_string();
+    let scope = config.prepare_scope(forge);
+    // Excluded is the exclusions list naming the bare package,
+    // the same `excludes_name` reading the OBS/Gitea snapshot
+    // records per action — never "not on the watch list": an
+    // unwatched target admitted by a bare-package/active-entry
+    // path is not excluded, and a watched target the
+    // exclusions name is.
+    let excluded = scope.excludes_name(&package);
+    SignalSnapshot {
+        read_at: now_iso(),
+        freshness: freshness.to_string(),
+        target_repository: target.to_string(),
+        target_branch: None,
+        build: BuildSignal {
+            status: build_status.to_string(),
+            cells: Vec::new(),
+            target_status: "unknown".to_string(),
+            target_reason: None,
+            reason: (build_status == "unknown")
+                .then(|| format!("check state {}", detail.check_state)),
+        },
+        review: ReviewSignal {
+            state: if detail.review_state.is_empty() {
+                "unknown".to_string()
+            } else {
+                detail.review_state.clone()
+            },
+            reviews: detail
+                .reviews
+                .iter()
+                .map(|review| ReviewEntry {
+                    reviewer: review.reviewer.clone(),
+                    state: review.state.clone(),
+                    when: review.when.clone(),
+                    event_id: review.event_id,
+                    commit_id: review.commit_id.clone(),
+                })
+                .collect(),
+            head_commit: (!detail.head.is_empty()).then(|| detail.head.clone()),
+            reason: None,
+        },
+        diff: DiffSignal::unknown(Some("direct forge: no diff signal".to_string())),
+        author: AuthorSignal {
+            author: detail.author.clone(),
+            is_own_filing: None,
+            is_package_maintainer: None,
+            first_time_submitter: None,
+        },
+        package: PackageSignal {
+            package,
+            is_excluded: Some(excluded),
+            is_core: None,
+            is_security: None,
+            cve_ids: Vec::new(),
+        },
+        server: ServerSignal {
+            status: detail.state.clone(),
+            draft: detail.draft == Some(true),
+            mergeable: detail.mergeable,
+        },
+        validator: ValidatorSignal::not_applicable(),
+        read_errors,
+        stamp_inputs: None,
+        action_count: 1,
+        action_diffs: Vec::new(),
+        action_targets: vec![target.to_string()],
+    }
+}
+
+/// Apply one direct detail read to its record: head binding,
+/// asks, assignees, review/check state, draft/mergeable, and
+/// the fresh snapshot move together.
+fn apply_direct_detail(
+    queue: &mut ReviewQueue,
+    instance: &str,
+    reference: &str,
+    target: &str,
+    detail: &DirectDetail,
+    snapshot: SignalSnapshot,
+) {
+    if let Some(i) = queue.position(instance, reference) {
+        let record = &mut queue.records[i];
+        // A head/binding move drops the graded verdict: the
+        // stamp binds the old content, and the fresh snapshot
+        // must never inherit a PASS graded on it.
+        let new_binding = ReviewBinding {
+            source_repository: target.to_string(),
+            source_commit: (!detail.head.is_empty()).then(|| detail.head.clone()),
+            target_repository: target.to_string(),
+            target_commit: None,
+        };
+        let binding_moved = record
+            .binding
+            .as_ref()
+            .is_some_and(|old| !old.matches_after_pin_merge(&new_binding));
+        let head_moved =
+            !record.head.is_empty() && !detail.head.is_empty() && record.head != detail.head;
+        if binding_moved || head_moved {
+            record.clear_verdict_on_head_move();
+        }
+        record.head = detail.head.clone();
+        record.title = if detail.title.is_empty() {
+            record.title.clone()
+        } else {
+            detail.title.clone()
+        };
+        record.author = if detail.author.is_empty() {
+            record.author.clone()
+        } else {
+            detail.author.clone()
+        };
+        record.asked_reviewers = detail.asked_reviewers.clone();
+        record.asked_teams = detail.asked_teams.clone();
+        record.assignees = detail.assignees.clone();
+        record.draft = detail.draft;
+        record.mergeable = detail.mergeable;
+        record.review_state = detail.review_state.clone();
+        // The sha claims only a state actually read at this
+        // head: an unread review/check state binds no sha.
+        record.review_sha = if detail.review_state.is_empty() {
+            String::new()
+        } else {
+            detail.head.clone()
+        };
+        record.reviews = snapshot.review.reviews.clone();
+        record.check_state = detail.check_state.clone();
+        record.check_sha = if detail.check_state.is_empty() || detail.check_state == "stale" {
+            String::new()
+        } else {
+            detail.head.clone()
+        };
+        record.checks = detail
+            .checks
+            .iter()
+            .map(|check| CheckEntry {
+                name: check.name.clone(),
+                app: check.app.clone(),
+                state: check.state.clone(),
+                when: check.when.clone(),
+                event_id: check.event_id,
+            })
+            .collect();
+        record.binding = Some(new_binding);
+        record.last_checked = now_iso();
+    }
+    if let Ok(value) = serde_json::to_value(&snapshot) {
+        queue.set_signal_snapshot(instance, reference, value);
+    }
+}
+
+/// One direct arm: a forge host plus its transport adapter.
+enum DirectArm<'a> {
+    GitHub(&'a GitHubSource<'a>),
+    GitLab(&'a GitLabSource<'a>),
+}
+
+impl DirectArm<'_> {
+    fn forge(&self) -> ForgeKind {
+        match self {
+            DirectArm::GitHub(_) => ForgeKind::GitHub,
+            DirectArm::GitLab(_) => ForgeKind::GitLab,
+        }
+    }
+    fn host(&self) -> &str {
+        match self {
+            DirectArm::GitHub(source) => source.host(),
+            DirectArm::GitLab(source) => source.host(),
+        }
+    }
+    fn detail(&self, target: &str, number: u64) -> Result<DirectDetail, SourceError> {
+        match self {
+            DirectArm::GitHub(source) => {
+                let (owner, repo) = target
+                    .split_once('/')
+                    .ok_or_else(|| SourceError::WrongResponse("github target unread".into()))?;
+                source.detail(owner, repo, number)
+            }
+            DirectArm::GitLab(source) => source.detail(target, number),
+        }
+    }
+    fn acting_identity(&self) -> Result<String, SourceError> {
+        match self {
+            DirectArm::GitHub(source) => source.acting_identity(),
+            DirectArm::GitLab(source) => source.acting_identity(),
+        }
+    }
+    fn act(
+        &self,
+        request_changes: bool,
+        target: &str,
+        number: u64,
+        head: &str,
+        body: &str,
+    ) -> Result<u64, SourceError> {
+        match self {
+            DirectArm::GitHub(source) => {
+                let (owner, repo) = target
+                    .split_once('/')
+                    .ok_or_else(|| SourceError::WrongResponse("github target unread".into()))?;
+                if request_changes {
+                    source.request_changes(owner, repo, number, head, body)
+                } else {
+                    source.comment(owner, repo, number, head, body)
+                }
+            }
+            DirectArm::GitLab(source) => {
+                let project_id = source.resolve_project(target)?;
+                if request_changes {
+                    source.request_changes(project_id, number, head, body)
+                } else {
+                    source.comment(project_id, number, head, body)
+                }
+            }
+        }
+    }
+    fn find_own_act(
+        &self,
+        request_changes: bool,
+        target: &str,
+        number: u64,
+        head: &str,
+        body: &str,
+        acting: &str,
+    ) -> Result<Option<u64>, SourceError> {
+        match self {
+            DirectArm::GitHub(source) => {
+                let (owner, repo) = target
+                    .split_once('/')
+                    .ok_or_else(|| SourceError::WrongResponse("github target unread".into()))?;
+                source.find_own_act(request_changes, owner, repo, number, head, body, acting)
+            }
+            DirectArm::GitLab(source) => source.find_own_act(target, number, body, acting),
+        }
+    }
+    fn act_exists(
+        &self,
+        request_changes: bool,
+        target: &str,
+        number: u64,
+        head: &str,
+        id: u64,
+        acting: &str,
+    ) -> Result<bool, SourceError> {
+        match self {
+            DirectArm::GitHub(source) => {
+                let (owner, repo) = target
+                    .split_once('/')
+                    .ok_or_else(|| SourceError::WrongResponse("github target unread".into()))?;
+                source.act_exists(request_changes, owner, repo, number, head, id, acting)
+            }
+            DirectArm::GitLab(source) => source.act_exists(target, number, id, acting),
+        }
+    }
+    /// Authority from a fresh detail: the acting identity is
+    /// an asked reviewer, an assignee, or (comment only) the
+    /// author; a GitHub team ask authorizes only when a
+    /// membership read proves it. A failed membership read is
+    /// an error — fail-closed, never assumed.
+    fn authority(
+        &self,
+        target: &str,
+        detail: &DirectDetail,
+        acting: &str,
+        request_changes: bool,
+    ) -> Result<bool, SourceError> {
+        let forge = self.forge();
+        let prepared = forge.normalize_login(acting);
+        let named = detail
+            .asked_reviewers
+            .iter()
+            .chain(detail.assignees.iter())
+            .any(|login| forge.login_matches_prepared(login, &prepared));
+        if named {
+            return Ok(true);
+        }
+        if !request_changes && forge.login_matches_prepared(&detail.author, &prepared) {
+            return Ok(true);
+        }
+        if let DirectArm::GitHub(source) = self {
+            for team in &detail.asked_teams {
+                // The target owner is the team org.
+                let org = target.split('/').next().unwrap_or_default();
+                if !org.is_empty() && source.is_team_member(org, team, acting)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Note a direct-forge auth rejection once: the rejected
+/// credential is never presented again this cycle.
+fn note_direct_auth_rejection(error: &SourceError) {
+    if matches!(error, SourceError::AuthRejected(_)) {
+        crate::error::note_auth_rejection(error.to_string());
+    }
+}
+
+fn direct_arms<'a>(
+    github: &'a [GitHubSource<'a>],
+    gitlab: &'a [GitLabSource<'a>],
+) -> Vec<DirectArm<'a>> {
+    github
+        .iter()
+        .map(DirectArm::GitHub)
+        .chain(gitlab.iter().map(DirectArm::GitLab))
+        .collect()
+}
+
+/// The live direct arms for the shared budget: (host, backend)
+/// per configured source, registered before any acting stage
+/// spends so a direct canary never reads as retired.
+pub fn direct_live_arms(
+    github: &[GitHubSource<'_>],
+    gitlab: &[GitLabSource<'_>],
+) -> Vec<(String, String)> {
+    direct_arms(github, gitlab)
+        .iter()
+        .map(|arm| (arm.host().to_string(), arm.forge().as_str().to_string()))
+        .collect()
+}
+
+/// Refresh GitHub/GitLab records with a live detail read each,
+/// bounded by `DIRECT_DETAIL_BUDGET`, storing the shared
+/// snapshot classification and the stages judge. A failed
+/// read stores an unknown snapshot with the failure named
+/// (the failed-read rule escalates); an auth rejection stops
+/// the leg and is noted, never retried.
+///
+/// The budget is starvation-free: out-of-scope records never
+/// consume it, arms round-robin so one forge cannot fill it
+/// alone, and within an arm actionable records go first, then
+/// the longest-unchecked (`last_checked` oldest first) — a
+/// refreshed record's `last_checked` moves to now, so the
+/// tail rotates to the front next cycle instead of starving
+/// behind the same first page forever. Escalated records
+/// refresh last: the human owns them, but a fresh snapshot is
+/// still what lets reconciliation clear the escalation.
+#[allow(clippy::too_many_arguments)]
+pub fn refresh_direct_signals(
+    config: &Config,
+    github: &[GitHubSource<'_>],
+    gitlab: &[GitLabSource<'_>],
+    queue: &mut ReviewQueue,
+    freshness: &str,
+) -> (usize, usize) {
+    let arms = direct_arms(github, gitlab);
+    let scope = PreparedReviewActionScope::new(config, queue.store.entries());
+    // Per-arm candidate queues, priority then rotation order.
+    let mut per_arm: Vec<std::collections::VecDeque<ReviewRecord>> = arms
+        .iter()
+        .map(|arm| {
+            let backend = arm.forge().as_str();
+            let mut targets: Vec<ReviewRecord> = queue
+                .entries()
+                .iter()
+                .filter(|record| {
+                    record.backend == backend
+                        && record.instance == arm.host()
+                        && record.status != "terminal"
+                        && record.human_decision.is_none()
+                        && scope.in_scope(record)
+                        && direct_reference(record).is_some()
+                })
+                .cloned()
+                .collect();
+            targets.sort_by(|a, b| {
+                let priority = |record: &ReviewRecord| match record.status.as_str() {
+                    "escalated" => 2u8,
+                    _ if matches!(
+                        record.action.as_deref(),
+                        Some("comment" | "request-changes")
+                    ) =>
+                    {
+                        0
+                    }
+                    _ => 1,
+                };
+                priority(a)
+                    .cmp(&priority(b))
+                    .then_with(|| {
+                        a.last_checked
+                            .parse::<u64>()
+                            .unwrap_or(0)
+                            .cmp(&b.last_checked.parse::<u64>().unwrap_or(0))
+                    })
+                    .then_with(|| a.reference.cmp(&b.reference))
+            });
+            targets.into()
+        })
+        .collect();
+    let mut refreshed = 0usize;
+    let mut failed = 0usize;
+    let mut budget = DIRECT_DETAIL_BUDGET;
+    while budget > 0 && !crate::error::auth_rejection_noted() {
+        let mut progressed = false;
+        for (arm_index, arm) in arms.iter().enumerate() {
+            if budget == 0 || crate::error::auth_rejection_noted() {
+                break;
+            }
+            let Some(record) = per_arm[arm_index].pop_front() else {
+                continue;
+            };
+            progressed = true;
+            let Some((target, number)) = direct_reference(&record) else {
+                continue;
+            };
+            budget -= 1;
+            match arm.detail(&target, number) {
+                Ok(detail) => {
+                    let snapshot =
+                        direct_snapshot(&target, &detail, freshness, config, arm.forge());
+                    if !snapshot.read_errors.is_empty() {
+                        failed += 1;
+                    }
+                    apply_direct_detail(
+                        queue,
+                        &record.instance,
+                        &record.reference,
+                        &target,
+                        &detail,
+                        snapshot,
+                    );
+                    refreshed += 1;
+                }
+                Err(error) => {
+                    note_direct_auth_rejection(&error);
+                    let mut snapshot = SignalSnapshot::unknown(vec![format!("detail: {error}")]);
+                    snapshot.freshness = freshness.to_string();
+                    snapshot.target_repository = target.clone();
+                    if let Ok(value) = serde_json::to_value(&snapshot) {
+                        queue.set_signal_snapshot(&record.instance, &record.reference, value);
+                    }
+                    refreshed += 1;
+                    failed += 1;
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    (refreshed, failed)
+}
+
+/// Verify this arm's share of the kind's canary by re-reading
+/// each canary act it holds; verified only when every one is
+/// still ours on the server. An unread act leaves the arm
+/// unverified (the kind stays paused), never assumed landed.
+/// An acting-identity auth rejection is noted like every
+/// other direct read: the rejected credential is presented
+/// once, never again by the stage that follows.
+fn verify_direct_canary(
+    arm: &DirectArm<'_>,
+    kind: ReviewActionKind,
+    queue: &ReviewQueue,
+    budget: &ActionBudget,
+) {
+    let backend = arm.forge().as_str();
+    let mine: Vec<CanaryAction> = budget
+        .canary_actions(kind, queue)
+        .into_iter()
+        .filter(|action| action.instance == arm.host() && action.backend == backend)
+        .collect();
+    if mine.is_empty() {
+        return;
+    }
+    let acting = match arm.acting_identity() {
+        Ok(acting) => acting,
+        Err(error) => {
+            note_direct_auth_rejection(&error);
+            budget.set_canary_verified(kind, arm.host(), backend, false);
+            return;
+        }
+    };
+    let request_changes = kind == ReviewActionKind::RequestChanges;
+    let mut verified = true;
+    for action in &mine {
+        if crate::error::auth_rejection_noted() {
+            verified = false;
+            break;
+        }
+        let Some(record) = queue.find(&action.instance, &action.reference) else {
+            verified = false;
+            continue;
+        };
+        let Some((target, number)) = direct_reference(record) else {
+            verified = false;
+            continue;
+        };
+        let Ok(id) = action.id.parse::<u64>() else {
+            verified = false;
+            continue;
+        };
+        match arm.act_exists(request_changes, &target, number, &record.head, id, &acting) {
+            Ok(true) => {}
+            Ok(false) => verified = false,
+            Err(error) => {
+                note_direct_auth_rejection(&error);
+                verified = false;
+            }
+        }
+    }
+    budget.set_canary_verified(kind, arm.host(), backend, verified);
+}
+
+/// Joined direct canary verification: every direct arm's
+/// share of the kind's canary verifies before any arm acts —
+/// the pipeline runs this before the OBS/Gitea stage, and
+/// `direct_stage` runs it before its own arms, so a canary
+/// held by a later forge (GitLab) or a direct forge never
+/// starves an earlier one (OBS/Gitea, GitHub) for the day.
+/// A genuinely unverifiable canary still pauses the kind:
+/// that is the fail-closed pause, not starvation.
+pub fn verify_direct_canaries(
+    github: &[GitHubSource<'_>],
+    gitlab: &[GitLabSource<'_>],
+    queue: &ReviewQueue,
+    budget: &ActionBudget,
+    kind: ReviewActionKind,
+) {
+    budget.add_live_arms(&direct_live_arms(github, gitlab));
+    for arm in direct_arms(github, gitlab) {
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
+        verify_direct_canary(&arm, kind, queue, budget);
+    }
+}
+
+/// The shared direct stage driver: comment or request-changes
+/// on GitHub/GitLab records through the same gate, caps,
+/// dedup, canary, authority, escalation, and audit as the
+/// OBS/Gitea arms. Returns (acted, planned, skipped, failed).
+#[allow(clippy::too_many_arguments)]
+pub fn direct_stage(
+    config: &Config,
+    github: &[GitHubSource<'_>],
+    gitlab: &[GitLabSource<'_>],
+    queue: &mut ReviewQueue,
+    ruleset: &Ruleset,
+    dry_run: &DryRun,
+    budget: &ActionBudget,
+    freshness: Option<&str>,
+    now: u64,
+    request_changes: bool,
+) -> (usize, usize, usize, usize) {
+    let action = if request_changes {
+        "request-changes"
+    } else {
+        "comment"
+    };
+    let kind = if request_changes {
+        ReviewActionKind::RequestChanges
+    } else {
+        ReviewActionKind::Comment
+    };
+    budget.add_live_arms(&direct_live_arms(github, gitlab));
+    // Joined verification across both direct forges before
+    // any direct arm acts (see `verify_direct_canaries`).
+    verify_direct_canaries(github, gitlab, queue, budget, kind);
+    let scope = PreparedReviewActionScope::new(config, queue.store.entries());
+    let mut acted = 0usize;
+    let mut planned = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    for arm in direct_arms(github, gitlab) {
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
+        let backend = arm.forge().as_str();
+        let targets: Vec<ReviewRecord> = queue
+            .entries()
+            .iter()
+            .filter(|record| {
+                record.backend == backend
+                    && record.instance == arm.host()
+                    && record.status != "terminal"
+                    // Escalated records are the human's, like
+                    // ArmSetup on OBS/Gitea: targeting them
+                    // re-escalates/re-notifies every cycle and
+                    // can act without the escalation clearing.
+                    && record.status != "escalated"
+                    && record.human_decision.is_none()
+                    && record.action.as_deref() == Some(action)
+                    && scope.in_scope(record)
+            })
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            continue;
+        }
+        let acting = match arm.acting_identity() {
+            Ok(acting) => acting,
+            Err(error) => {
+                note_direct_auth_rejection(&error);
+                eprintln!(
+                    "review queue: cannot resolve acting identity on {backend} {}; skipping arm (authority unverifiable)",
+                    arm.host()
+                );
+                skipped += targets.len();
+                continue;
+            }
+        };
+        for record in &targets {
+            if crate::error::auth_rejection_noted() {
+                break;
+            }
+            // Shared pre-act core: cooldown, snapshot, freshness,
+            // verdict re-derive, fingerprint — the geectl
+            // reference parse is the only arm-specific part of
+            // `pre_act_check`, replaced here by the direct
+            // reference parse.
+            if record.status != "actioned" && ReviewQueue::cooldown_active(record, now) {
+                skipped += 1;
+                continue;
+            }
+            let Some(stored) = &record.signal_snapshot else {
+                skipped += 1;
+                continue;
+            };
+            let Ok(snapshot) = serde_json::from_value::<SignalSnapshot>(stored.clone()) else {
+                skipped += 1;
+                continue;
+            };
+            if let Some(token) = freshness
+                && snapshot.freshness != token
+            {
+                skipped += 1;
+                continue;
+            }
+            let verdict = classify(ruleset, &snapshot);
+            if verdict.action != action
+                || verdict.tier != record.tier
+                || verdict.rule.as_deref() != record.matched_rule.as_deref()
+            {
+                skipped += 1;
+                continue;
+            }
+            let fingerprint =
+                classification_fingerprint(&ruleset.version, &snapshot, &record.binding);
+            let Some((target, number)) = direct_reference(record) else {
+                skipped += 1;
+                continue;
+            };
+            let Some(ocr) = apply_autonomous_gate(
+                queue,
+                &record.instance,
+                record,
+                &snapshot,
+                &verdict,
+                action,
+                &fingerprint,
+                dry_run,
+                None,
+            ) else {
+                skipped += 1;
+                continue;
+            };
+            let body = triage_comment_body(&snapshot, &verdict);
+            if check_comment_body(&body)
+                .and_then(|()| check_body_size(&body))
+                .is_err()
+            {
+                skipped += 1;
+                continue;
+            }
+            if queue.action_recorded(&record.instance, &record.reference, action, &fingerprint) {
+                skipped += 1;
+                continue;
+            }
+            // Fresh detail re-proof: still open at the exact
+            // recorded head, not draft/conflicted/changes-
+            // requested, and the acting identity holds authority.
+            let detail = match arm.detail(&target, number) {
+                Ok(detail) => detail,
+                Err(error) => {
+                    note_direct_auth_rejection(&error);
+                    eprintln!(
+                        "warning: cannot re-read {} on {backend} {}: {error}; skipping (never act unverified)",
+                        record.reference,
+                        arm.host()
+                    );
+                    skipped += 1;
+                    continue;
+                }
+            };
+            if detail.state != "open"
+                || detail.head.is_empty()
+                || detail.head != record.head
+                || detail.draft != Some(false)
+                || detail.mergeable.is_none()
+            {
+                // Draft, or draft/mergeable still unknown on
+                // the fresh read: hold, never act unread.
+                skipped += 1;
+                continue;
+            }
+            if detail.mergeable == Some(false) || detail.review_state == "changes_requested" {
+                let reason = if detail.mergeable == Some(false) {
+                    "the submission conflicts with its base"
+                } else {
+                    "a reviewer already requested changes"
+                };
+                escalate_autonomous(
+                    queue,
+                    &record.instance,
+                    record,
+                    action,
+                    verdict.rule.as_deref(),
+                    ocr,
+                    reason,
+                    "A human must decide this submission; what is the decision?",
+                    &fingerprint,
+                    dry_run,
+                );
+                skipped += 1;
+                continue;
+            }
+            if request_changes
+                && arm
+                    .forge()
+                    .login_matches_prepared(&detail.author, &arm.forge().normalize_login(&acting))
+            {
+                escalate_autonomous(
+                    queue,
+                    &record.instance,
+                    record,
+                    action,
+                    verdict.rule.as_deref(),
+                    ocr,
+                    "self-authored submission: autonomous request-changes refused",
+                    "A human must review this self-authored submission.",
+                    &fingerprint,
+                    dry_run,
+                );
+                skipped += 1;
+                continue;
+            }
+            match arm.authority(&target, &detail, &acting, request_changes) {
+                Ok(true) => {}
+                Ok(false) => {
+                    eprintln!(
+                        "review queue: no authority for autonomous {action} on {} ({backend}); skipping",
+                        record.reference
+                    );
+                    skipped += 1;
+                    continue;
+                }
+                Err(error) => {
+                    note_direct_auth_rejection(&error);
+                    skipped += 1;
+                    continue;
+                }
+            }
+            // Adoption: our own already-landed act with this
+            // body/head, never while the canary is pending.
+            if !budget.canary_pending(kind, queue) {
+                match arm.find_own_act(
+                    request_changes,
+                    &target,
+                    number,
+                    &record.head,
+                    &body,
+                    &acting,
+                ) {
+                    Ok(Some(existing)) => {
+                        queue.record_action(
+                            &record.instance,
+                            &record.reference,
+                            action,
+                            &existing.to_string(),
+                            &fingerprint,
+                        );
+                        audit_autonomous_act(
+                            queue,
+                            &record.instance,
+                            record,
+                            action,
+                            &existing.to_string(),
+                            verdict.rule.as_deref(),
+                            ocr,
+                            dry_run,
+                        );
+                        skipped += 1;
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        note_direct_auth_rejection(&error);
+                        skipped += 1;
+                        continue;
+                    }
+                }
+            }
+            let flow = with_record_lock(
+                &mut *queue,
+                &record.instance,
+                &record.reference,
+                now,
+                dry_run,
+                true,
+                |queue| {
+                    if let Some(hit) = budget.gate(kind, queue) {
+                        match hit {
+                            GateHit::Cap(reason) => {
+                                eprintln!(
+                                    "warning: {reason}; skipping {action} on {}",
+                                    record.reference
+                                );
+                            }
+                            GateHit::CanaryPending => {
+                                eprintln!(
+                                    "warning: {action} canary pending verification; skipping {action} on {}",
+                                    record.reference
+                                );
+                            }
+                        }
+                        skipped += 1;
+                        return LockFlow::Next;
+                    }
+                    if !dry_run.allow(&format!("{action} on {}", record.reference)) {
+                        budget.spend(kind);
+                        planned += 1;
+                        queue.record_planned_action(
+                            &record.instance,
+                            &record.reference,
+                            action,
+                            &format!("dry-run:{}", record.reference),
+                            &fingerprint,
+                            dry_run,
+                        );
+                        audit_autonomous_act(
+                            queue,
+                            &record.instance,
+                            record,
+                            action,
+                            &format!("dry-run:{}", record.reference),
+                            verdict.rule.as_deref(),
+                            ocr,
+                            dry_run,
+                        );
+                        return LockFlow::Next;
+                    }
+                    budget.pace();
+                    match arm.act(request_changes, &target, number, &record.head, &body) {
+                        Ok(id) => {
+                            queue.record_action(
+                                &record.instance,
+                                &record.reference,
+                                action,
+                                &id.to_string(),
+                                &fingerprint,
+                            );
+                            audit_autonomous_act(
+                                queue,
+                                &record.instance,
+                                record,
+                                action,
+                                &id.to_string(),
+                                verdict.rule.as_deref(),
+                                ocr,
+                                dry_run,
+                            );
+                            budget.spend(kind);
+                            acted += 1;
+                            LockFlow::Next
+                        }
+                        Err(error) => {
+                            note_direct_auth_rejection(&error);
+                            eprintln!(
+                                "warning: cannot {action} on {} ({backend}): {error}",
+                                record.reference
+                            );
+                            failed += 1;
+                            if budget.note_failed() {
+                                LockFlow::Break
+                            } else {
+                                LockFlow::Next
+                            }
+                        }
+                    }
+                },
+            );
+            if matches!(flow, LockOutcome::Ran(LockFlow::Break)) {
+                break;
+            }
+        }
+    }
+    (acted, planned, skipped, failed)
 }
 
 #[cfg(test)]
@@ -45055,6 +46683,75 @@ mod tests {
         }
     }
 
+    /// Seed an exact-binding OCR PASS on a fixture record:
+    /// the autonomous gate acts on non-mechanical rules only
+    /// under OCR GO (or a mechanical exemption).
+    fn seed_ocr_pass(queue: &mut ReviewQueue, instance: &str, reference: &str) {
+        let i = queue.position(instance, reference).unwrap();
+        queue.records[i].verdict = Some("PASS".to_string());
+        queue.records[i].verdict_role = "contributor".to_string();
+        if queue.records[i].backend == "obs" {
+            // Exact-binding: held stamp inputs in the stored
+            // snapshot, and the key they re-derive.
+            let mut snapshot: SignalSnapshot = queue.records[i]
+                .signal_snapshot
+                .as_ref()
+                .and_then(|stored| serde_json::from_value(stored.clone()).ok())
+                .unwrap_or_else(base_snapshot);
+            if snapshot.stamp_inputs.is_none() {
+                snapshot.stamp_inputs = Some(ObsStampInputs {
+                    id: reference
+                        .strip_prefix("obs:")
+                        .unwrap_or(reference)
+                        .to_string(),
+                    creator: queue.records[i].author.clone(),
+                    actions: Vec::new(),
+                    source_srcmd5: queue.records[i]
+                        .binding
+                        .as_ref()
+                        .and_then(|binding| binding.source_commit.clone())
+                        .unwrap_or_else(|| "srcmd5".to_string()),
+                    source_files: BTreeMap::new(),
+                    target_exists: true,
+                    target_files: BTreeMap::new(),
+                });
+            }
+            let inputs = snapshot.stamp_inputs.clone().unwrap();
+            queue.records[i].stamp_key = Some(obs_stamp_key(
+                &inputs.id,
+                &inputs.creator,
+                &inputs.actions,
+                &inputs.source_srcmd5,
+                &inputs.source_files,
+                inputs.target_exists,
+                &inputs.target_files,
+            ));
+            queue.records[i].signal_snapshot = serde_json::to_value(&snapshot).ok();
+        } else {
+            queue.records[i].stamp_key = Some("a".repeat(64));
+            // Exact-binding: the record head and the snapshot
+            // review head agree with the binding pin.
+            if let Some(head) = queue.records[i]
+                .binding
+                .as_ref()
+                .and_then(|binding| binding.source_commit.clone())
+            {
+                queue.records[i].head = head.clone();
+                if let Some(mut snapshot) =
+                    queue.records[i]
+                        .signal_snapshot
+                        .as_ref()
+                        .and_then(|stored| {
+                            serde_json::from_value::<SignalSnapshot>(stored.clone()).ok()
+                        })
+                {
+                    snapshot.review.head_commit = Some(head);
+                    queue.records[i].signal_snapshot = serde_json::to_value(&snapshot).ok();
+                }
+            }
+        }
+    }
+
     fn shipped_ruleset() -> Ruleset {
         // The test runs with the crate root as the working
         // directory, like `repo_config_loads`.
@@ -45123,7 +46820,7 @@ mod tests {
     #[test]
     fn ruleset_shipped_file_loads() {
         let ruleset = shipped_ruleset();
-        assert_eq!(ruleset.version, "6");
+        assert_eq!(ruleset.version, "7");
         assert!(
             ruleset.rules.iter().any(|r| r.name == "clean-bump"),
             "shipped ruleset carries the clean-bump rule"
@@ -45828,7 +47525,7 @@ mod tests {
         assert_eq!(clean_record.tier, "auto");
         assert_eq!(clean_record.action.as_deref(), Some("comment"));
         assert_eq!(clean_record.matched_rule.as_deref(), Some("clean-bump"));
-        assert_eq!(clean_record.ruleset_version.as_deref(), Some("6"));
+        assert_eq!(clean_record.ruleset_version.as_deref(), Some("7"));
         assert_eq!(clean_record.status, "triaged");
         let failed_record = queue.find("default", "obs:124").unwrap();
         assert_eq!(failed_record.tier, "human");
@@ -47411,7 +49108,7 @@ mod tests {
         assert_eq!(item.reference, "obs:124");
         assert_eq!(item.instance, "default");
         assert_eq!(item.tier, "human");
-        assert_eq!(item.ruleset_version.as_deref(), Some("6"));
+        assert_eq!(item.ruleset_version.as_deref(), Some("7"));
         assert!(item.signal_snapshot.is_some());
         assert!(item.question.contains("signal read failed"));
 
@@ -50601,6 +52298,7 @@ mod tests {
                 Some("test-reject"),
                 "9"
             ));
+            seed_ocr_pass(&mut queue, "default", &reference.to_string());
             queue.save(&live_run).unwrap();
         }
         let ruleset = shipped_ruleset();
@@ -50941,6 +52639,7 @@ mod tests {
                 Some("test-reject"),
                 "9"
             ));
+            seed_ocr_pass(&mut queue, "default", &reference.to_string());
             queue.save(&live_run).unwrap();
         }
         let ruleset = test_reject_ruleset();
@@ -52195,6 +53894,8 @@ mod tests {
                 Some("test-reject"),
                 "9"
             ));
+            seed_ocr_pass(&mut queue, "default", "obs:123");
+            seed_ocr_pass(&mut queue, "default", "obs:123");
             queue.save(&live_run).unwrap();
         }
     }
@@ -52239,6 +53940,15 @@ mod tests {
     fn graded_trivial_snapshot() -> SignalSnapshot {
         let mut snapshot = trivial_snapshot();
         snapshot.validator = ValidatorSignal::clean(Some("a".repeat(32)), Some("d".repeat(32)));
+        snapshot.stamp_inputs = Some(ObsStampInputs {
+            id: "123".to_string(),
+            creator: "someone".to_string(),
+            actions: Vec::new(),
+            source_srcmd5: "srcmd5".to_string(),
+            source_files: BTreeMap::new(),
+            target_exists: true,
+            target_files: BTreeMap::new(),
+        });
         snapshot
     }
 
@@ -52300,6 +54010,11 @@ mod tests {
                 None,
             )
             .unwrap();
+            // The grace comment is gated on an exact-binding
+            // OCR verdict (the trivial rule is not mechanical).
+            let mut queue = ReviewQueue::new(&mut store);
+            seed_ocr_pass(&mut queue, "default", "obs:123");
+            queue.save(&live_run).unwrap();
         }
     }
 
@@ -53108,6 +54823,9 @@ mod tests {
                 None,
             )
             .unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            seed_ocr_pass(&mut queue, "default", "obs:123");
+            queue.save(&live_run).unwrap();
         }
         let ruleset = shipped_ruleset();
         let source = freshness_source_with_contents(
@@ -53494,6 +55212,10 @@ mod tests {
                 None,
             )
             .unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            seed_ocr_pass(&mut queue, "default", "obs:123");
+            seed_ocr_pass(&mut queue, "default", "obs:124");
+            queue.save(&live_run).unwrap();
         }
         let ruleset = shipped_ruleset();
         let snapshot = graded_trivial_snapshot();
@@ -53734,6 +55456,9 @@ mod tests {
                 None,
             )
             .unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            seed_ocr_pass(&mut queue, "default", "obs:123");
+            queue.save(&live_run).unwrap();
         }
     }
 
@@ -56228,6 +57953,7 @@ mod tests {
                 Some("trivial-changelog-only"),
                 "2"
             ));
+            seed_ocr_pass(&mut queue, "default", &reference.to_string());
             queue.save(&live_run).unwrap();
         }
         let ruleset = shipped_ruleset();
@@ -56629,6 +58355,9 @@ mod tests {
                 None,
             )
             .unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            seed_ocr_pass(&mut queue, "default", "obs:123");
+            queue.save(&live_run).unwrap();
         }
         let ruleset = shipped_ruleset();
         let source = with_guard_answers(FakeSource::new(vec![]))
@@ -57138,6 +58867,7 @@ mod tests {
                     Some("test-reject"),
                     "9"
                 ));
+                seed_ocr_pass(&mut queue, "default", reference);
             }
             queue.save(&live_run).unwrap();
         }
@@ -57381,6 +59111,7 @@ mod tests {
                 Some("test-reject"),
                 "9"
             ));
+            seed_ocr_pass(&mut queue, "default", "obs:123");
             queue.save(&live_run).unwrap();
         }
         let ruleset = test_reject_ruleset();
@@ -57624,10 +59355,12 @@ mod tests {
                 "someone",
                 Some(binding),
             ));
+            let mut snapshot = base_snapshot();
+            snapshot.review.head_commit = Some(head.clone());
             queue.set_signal_snapshot(
                 "default",
                 &reference.to_string(),
-                serde_json::to_value(base_snapshot()).unwrap(),
+                serde_json::to_value(snapshot).unwrap(),
             );
             assert!(queue.set_classification(
                 "default",
@@ -57637,6 +59370,7 @@ mod tests {
                 Some("test-reject"),
                 "9"
             ));
+            seed_ocr_pass(&mut queue, "default", &reference.to_string());
             queue.save(&live_run).unwrap();
         }
         let ruleset = test_reject_ruleset();
@@ -57712,6 +59446,7 @@ mod tests {
                 Some("test-reject"),
                 "9"
             ));
+            seed_ocr_pass(&mut queue, "default", &reference.to_string());
             queue.save(&live_run).unwrap();
         }
         let ruleset = test_reject_ruleset();
@@ -57789,6 +59524,7 @@ mod tests {
                 "obs:123",
                 serde_json::to_value(snapshot).unwrap(),
             );
+            seed_ocr_pass(&mut queue, "default", "obs:123");
             queue.save(&live_run).unwrap();
         }
         let report = request_changes_on(
@@ -57887,6 +59623,7 @@ mod tests {
                 Some("test-reject"),
                 "9"
             ));
+            seed_ocr_pass(&mut queue, "default", &reference.to_string());
             queue.save(&live_run).unwrap();
         }
         let ruleset = test_reject_ruleset();
@@ -57961,6 +59698,7 @@ mod tests {
                 Some("test-reject"),
                 "9"
             ));
+            seed_ocr_pass(&mut queue, "default", &reference.to_string());
             queue.save(&live_run).unwrap();
         }
         let ruleset = test_reject_ruleset();
@@ -58034,6 +59772,7 @@ mod tests {
                 Some("test-reject"),
                 "9"
             ));
+            seed_ocr_pass(&mut queue, "default", &reference.to_string());
             queue.save(&live_run).unwrap();
         }
         let ruleset = test_reject_ruleset();
@@ -58107,6 +59846,7 @@ mod tests {
                 Some("test-reject"),
                 "9"
             ));
+            seed_ocr_pass(&mut queue, "default", "obs:123");
             queue.save(&live_run).unwrap();
         }
         let ruleset = test_reject_ruleset();
@@ -58912,6 +60652,16 @@ mod tests {
         let live_run = live();
         let now = crate::queue::now_unix();
         let mut store = Queue::open(path).unwrap();
+        if !store.reviews_mut().iter().any(|r| r.reference == reference) {
+            store.reviews_mut().push(ReviewRecord::new(
+                reference,
+                "default",
+                "obs",
+                "cap dummy",
+                "someone",
+                None,
+            ));
+        }
         for record in store.reviews_mut().iter_mut() {
             if record.reference != reference {
                 continue;
@@ -59332,7 +61082,7 @@ mod tests {
         let path = tmp_path("comment-cap-stopped");
         let live_run = live();
         comment_queue(&path);
-        spend_day_cap(&path, "obs:123", "comment", 60);
+        spend_day_cap(&path, "obs:999", "comment", 60);
         let ruleset = shipped_ruleset();
         let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
@@ -59368,7 +61118,7 @@ mod tests {
         let path = tmp_path("request-cap-stopped");
         let live_run = live();
         request_queue(&path);
-        spend_day_cap(&path, "obs:123", "request-changes", 40);
+        spend_day_cap(&path, "obs:999", "request-changes", 40);
         let ruleset = test_reject_ruleset();
         let source = with_guard_answers(FakeSource::new(vec![])).with_show(
             "obs:123",
@@ -59410,7 +61160,7 @@ mod tests {
         let path = tmp_path("accept-cap-stopped");
         let live_run = live();
         accept_queue(&path);
-        spend_day_cap(&path, "obs:123", "accept", 60);
+        spend_day_cap(&path, "obs:999", "accept", 60);
         let ruleset = shipped_ruleset();
         let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
@@ -59497,7 +61247,7 @@ mod tests {
         let path = tmp_path("comment-canary-stopped");
         let live_run = live();
         comment_queue(&path);
-        spend_day_cap(&path, "obs:123", "comment", 3);
+        spend_day_cap(&path, "obs:999", "comment", 3);
         let ruleset = shipped_ruleset();
         let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
@@ -59535,7 +61285,7 @@ mod tests {
         let path = tmp_path("request-canary-stopped");
         let live_run = live();
         request_queue(&path);
-        spend_day_cap(&path, "obs:123", "request-changes", 3);
+        spend_day_cap(&path, "obs:999", "request-changes", 3);
         let ruleset = test_reject_ruleset();
         let source = with_guard_answers(FakeSource::new(vec![])).with_show(
             "obs:123",
@@ -59578,7 +61328,7 @@ mod tests {
         let path = tmp_path("accept-canary-stopped");
         let live_run = live();
         accept_queue(&path);
-        spend_day_cap(&path, "obs:123", "accept", 3);
+        spend_day_cap(&path, "obs:999", "accept", 3);
         let ruleset = shipped_ruleset();
         let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
@@ -61307,7 +63057,7 @@ mod tests {
                     .unwrap()
                     .ruleset_version
                     .as_deref(),
-                Some("6")
+                Some("7")
             );
             q.lock_record("default", "obs:123", "worker-1", 1000, &live_run)
                 .unwrap();
@@ -61378,7 +63128,7 @@ mod tests {
                     .unwrap()
                     .ruleset_version
                     .as_deref(),
-                Some("6")
+                Some("7")
             );
             // Park it again, now classified: the park carries the
             // real fingerprint and survives the next classify.
@@ -62011,6 +63761,1069 @@ mod tests {
         assert_eq!(requeued.status, "open");
         assert!(requeued.lock.is_none());
         assert_eq!(requeued.attempts, 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn autonomous_gate_ocr_states_and_escalations() {
+        let ruleset = shipped_ruleset();
+        let mut snapshot = base_snapshot();
+        snapshot.validator = ValidatorSignal::not_applicable();
+        snapshot.build.status = "any_failed".to_string();
+        let verdict = classify(&ruleset, &snapshot);
+        assert_eq!(verdict.rule.as_deref(), Some("checks-failed"));
+        snapshot.server.mergeable = Some(true);
+        snapshot.review.head_commit = Some("aaa1111".to_string());
+        let mut record = ReviewRecord::new(
+            "github:owner/foo#7",
+            "github.com",
+            "github",
+            "fix foo",
+            "someone",
+            Some(ReviewBinding {
+                source_repository: "owner/foo".to_string(),
+                source_commit: Some("aaa1111".to_string()),
+                target_repository: "owner/foo".to_string(),
+                target_commit: None,
+            }),
+        );
+        record.head = "aaa1111".to_string();
+        record.draft = Some(false);
+        record.mergeable = Some(true);
+        // Mechanical rule, no OCR: exempt.
+        assert_eq!(
+            autonomous_gate(&record, &snapshot, &verdict, "request-changes", false),
+            AutonomousGate::Act("exempt")
+        );
+        // BLOCK is medium-or-worse: escalate, never act.
+        record.verdict = Some("BLOCK".to_string());
+        record.stamp_key = Some("a".repeat(64));
+        assert!(matches!(
+            autonomous_gate(&record, &snapshot, &verdict, "request-changes", false),
+            AutonomousGate::Escalate(_, _)
+        ));
+        // FIXABLE low/nit-only: act, dedup prevents looping.
+        record.verdict = Some("FIXABLE".to_string());
+        assert_eq!(
+            autonomous_gate(&record, &snapshot, &verdict, "request-changes", false),
+            AutonomousGate::Act("low-nit")
+        );
+        // Unbound verdict: never GO.
+        record.verdict = Some("PASS".to_string());
+        record.stamp_key = None;
+        assert!(matches!(
+            autonomous_gate(&record, &snapshot, &verdict, "request-changes", false),
+            AutonomousGate::Escalate(_, _)
+        ));
+        // Accept/merge always human.
+        record.stamp_key = Some("a".repeat(64));
+        assert!(matches!(
+            autonomous_gate(&record, &snapshot, &verdict, "accept-trivial", false),
+            AutonomousGate::Escalate(_, _)
+        ));
+        // Embargo title escalates with no detail in the reason.
+        record.title = "embargoed update".to_string();
+        match autonomous_gate(&record, &snapshot, &verdict, "comment", false) {
+            AutonomousGate::Escalate(reason, _) => assert!(!reason.contains("embargoed update")),
+            other => panic!("expected escalation, got {other:?}"),
+        }
+        record.title = "fix foo".to_string();
+        // Conflict escalates.
+        snapshot.server.mergeable = Some(false);
+        assert!(matches!(
+            autonomous_gate(&record, &snapshot, &verdict, "comment", false),
+            AutonomousGate::Escalate(_, _)
+        ));
+        snapshot.server.mergeable = Some(true);
+        // Iteration cap: three prior acts escalate the fourth.
+        for i in 0..AUTONOMOUS_ACT_CAP {
+            record.action_history.push(ReviewAction {
+                action: "comment".to_string(),
+                id: i.to_string(),
+                at: "0".to_string(),
+                fingerprint: format!("fp{i}"),
+            });
+        }
+        assert!(matches!(
+            autonomous_gate(&record, &snapshot, &verdict, "comment", false),
+            AutonomousGate::Escalate(_, _)
+        ));
+        // Same fingerprint already recorded: dedup path, no
+        // fresh escalation loop.
+        assert!(matches!(
+            autonomous_gate(&record, &snapshot, &verdict, "comment", true),
+            AutonomousGate::Act(_)
+        ));
+    }
+
+    fn direct_github_http() -> FakeHttpClient {
+        FakeHttpClient::new()
+            .with("https://api.github.com/user", r#"{"login":"freshcrab"}"#)
+            .with(
+                "https://api.github.com/repos/owner/foo/pulls/7",
+                r#"{"state":"open","title":"fix foo","draft":false,"mergeable":true,"head":{"sha":"aaa1111"},"user":{"login":"someone"},"assignees":[],"requested_reviewers":[{"login":"freshcrab"}],"requested_teams":[]}"#,
+            )
+            .with(
+                "https://api.github.com/repos/owner/foo/pulls/7/reviews?per_page=100",
+                "[]",
+            )
+            .with(
+                "https://api.github.com/repos/owner/foo/commits/aaa1111/check-runs?per_page=100",
+                r#"{"total_count":1,"check_runs":[{"id":1,"name":"ci","status":"completed","conclusion":"failure","completed_at":"2026-12-16T09:00:00Z","app":{"slug":"github-actions"}}]}"#,
+            )
+            .with(
+                "https://api.github.com/repos/owner/foo/issues/7/comments?per_page=100",
+                "[]",
+            )
+            .with_post(
+                "https://api.github.com/repos/owner/foo/pulls/7/reviews",
+                r#"{"id":42}"#,
+            )
+    }
+
+    #[test]
+    fn direct_github_checks_failed_requests_changes_once() {
+        let path = tmp_path("direct-github");
+        let live_run = live();
+        let http = direct_github_http();
+        let source = GitHubSource::new(
+            &http,
+            "github.com",
+            &["owner/foo".to_string()],
+            Some("token".to_string()),
+        );
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "github:owner/foo#7",
+            "github.com",
+            "github",
+            "fix foo",
+            "someone",
+            None,
+        ));
+        let (refreshed, failed) = refresh_direct_signals(
+            &test_config(),
+            std::slice::from_ref(&source),
+            &[],
+            &mut queue,
+            "run-token",
+        );
+        assert_eq!((refreshed, failed), (1, 0));
+        queue.save(&live_run).unwrap();
+        drop(queue);
+        classify_records(
+            &test_config(),
+            "review_ruleset.json",
+            &mut store,
+            &live_run,
+            Some("run-token"),
+        )
+        .unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let record = queue.find("github.com", "github:owner/foo#7").unwrap();
+        assert_eq!(record.action.as_deref(), Some("request-changes"));
+        assert_eq!(record.matched_rule.as_deref(), Some("checks-failed"));
+        let ruleset = shipped_ruleset();
+        let budget = ActionBudget::for_tests();
+        let (acted, planned, _skipped, failed) = direct_stage(
+            &test_config(),
+            std::slice::from_ref(&source),
+            &[],
+            &mut queue,
+            &ruleset,
+            &live_run,
+            &budget,
+            Some("run-token"),
+            1000,
+            true,
+        );
+        assert_eq!((acted, planned, failed), (1, 0, 0));
+        assert_eq!(http.posted_json().len(), 1);
+        let record = queue.find("github.com", "github:owner/foo#7").unwrap();
+        assert_eq!(record.action_history.len(), 1);
+        assert_eq!(record.action_history[0].id, "42");
+        assert!(
+            record
+                .audit_log
+                .iter()
+                .any(|e| e.contains("autonomous act mode=live forge=github"))
+        );
+        // Rerun dedups: no second post.
+        let (acted, _, _, _) = direct_stage(
+            &test_config(),
+            std::slice::from_ref(&source),
+            &[],
+            &mut queue,
+            &ruleset,
+            &live_run,
+            &budget,
+            Some("run-token"),
+            1000,
+            true,
+        );
+        assert_eq!(acted, 0);
+        assert_eq!(http.posted_json().len(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn direct_gitlab_pipeline_failed_requests_changes() {
+        let path = tmp_path("direct-gitlab");
+        let live_run = live();
+        let http = FakeHttpClient::new()
+            .with(
+                "https://gitlab.example.com/api/v4/user",
+                r#"{"username":"freshcrab"}"#,
+            )
+            .with(
+                "https://gitlab.example.com/api/v4/projects/group%2Ffoo",
+                r#"{"id":9}"#,
+            )
+            .with(
+                "https://gitlab.example.com/api/v4/projects/9/merge_requests/7",
+                r#"{"iid":7,"project_id":9,"title":"fix foo","state":"opened","author":{"username":"someone"},"assignees":[],"reviewers":[{"username":"freshcrab"}],"sha":"bbb2222","draft":false,"has_conflicts":false,"head_pipeline":{"status":"failed","sha":"bbb2222"}}"#,
+            )
+            .with(
+                "https://gitlab.example.com/api/v4/projects/9/merge_requests/7/approvals",
+                r#"{"approved":false,"approved_by":[],"user_has_approved":false}"#,
+            )
+            .with(
+                "https://gitlab.example.com/api/v4/projects/9/merge_requests/7/notes?per_page=100&sort=desc",
+                "[]",
+            )
+            .with_post(
+                "https://gitlab.example.com/api/v4/projects/9/merge_requests/7/notes",
+                r#"{"id":43}"#,
+            );
+        let source = GitLabSource::new(&http, "gitlab.example.com", Some("token".to_string()));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "gitlab:group/foo!7",
+            "gitlab.example.com",
+            "gitlab",
+            "fix foo",
+            "someone",
+            None,
+        ));
+        let (refreshed, failed) = refresh_direct_signals(
+            &test_config(),
+            &[],
+            std::slice::from_ref(&source),
+            &mut queue,
+            "run-token",
+        );
+        assert_eq!((refreshed, failed), (1, 0));
+        queue.save(&live_run).unwrap();
+        drop(queue);
+        classify_records(
+            &test_config(),
+            "review_ruleset.json",
+            &mut store,
+            &live_run,
+            Some("run-token"),
+        )
+        .unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let (acted, _, _, failed) = direct_stage(
+            &test_config(),
+            &[],
+            std::slice::from_ref(&source),
+            &mut queue,
+            &shipped_ruleset(),
+            &live_run,
+            &ActionBudget::for_tests(),
+            Some("run-token"),
+            1000,
+            true,
+        );
+        assert_eq!((acted, failed), (1, 0));
+        let record = queue
+            .find("gitlab.example.com", "gitlab:group/foo!7")
+            .unwrap();
+        assert_eq!(record.action_history[0].id, "43");
+        assert!(
+            record
+                .audit_log
+                .iter()
+                .any(|e| e.contains("autonomous act mode=live forge=gitlab"))
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+    #[test]
+    fn autonomous_gate_requires_exact_stamp_and_known_direct_state() {
+        let ruleset = shipped_ruleset();
+        let mut snapshot = base_snapshot();
+        snapshot.validator = ValidatorSignal::not_applicable();
+        snapshot.build.status = "any_failed".to_string();
+        snapshot.server.mergeable = Some(true);
+        snapshot.review.head_commit = Some("aaa1111".to_string());
+        let verdict = classify(&ruleset, &snapshot);
+        assert_eq!(verdict.rule.as_deref(), Some("checks-failed"));
+        let mut record = ReviewRecord::new(
+            "github:owner/foo#7",
+            "github.com",
+            "github",
+            "fix foo",
+            "someone",
+            Some(ReviewBinding {
+                source_repository: "owner/foo".to_string(),
+                source_commit: Some("aaa1111".to_string()),
+                target_repository: "owner/foo".to_string(),
+                target_commit: None,
+            }),
+        );
+        record.head = "aaa1111".to_string();
+        record.draft = Some(false);
+        record.mergeable = Some(true);
+        record.verdict = Some("PASS".to_string());
+        // A stamp that is not a sha256 key binds nothing.
+        record.stamp_key = Some("fixture-stamp".to_string());
+        assert!(matches!(
+            autonomous_gate(&record, &snapshot, &verdict, "request-changes", false),
+            AutonomousGate::Escalate(_, _)
+        ));
+        // A well-formed stamp on the exact head is GO.
+        record.stamp_key = Some("a".repeat(64));
+        assert_eq!(
+            autonomous_gate(&record, &snapshot, &verdict, "request-changes", false),
+            AutonomousGate::Act("go")
+        );
+        // The head moved past the graded binding: unbound.
+        record.head = "bbb2222".to_string();
+        assert!(matches!(
+            autonomous_gate(&record, &snapshot, &verdict, "request-changes", false),
+            AutonomousGate::Escalate(_, _)
+        ));
+        record.head = "aaa1111".to_string();
+        // Unknown mergeable/draft on a direct forge holds.
+        snapshot.server.mergeable = None;
+        record.mergeable = None;
+        assert!(matches!(
+            autonomous_gate(&record, &snapshot, &verdict, "request-changes", false),
+            AutonomousGate::Hold(_)
+        ));
+        snapshot.server.mergeable = Some(true);
+        record.mergeable = Some(true);
+        record.draft = None;
+        assert!(matches!(
+            autonomous_gate(&record, &snapshot, &verdict, "request-changes", false),
+            AutonomousGate::Hold(_)
+        ));
+        record.draft = Some(false);
+        // OBS: no held stamp inputs revalidates nothing.
+        let mut obs = ReviewRecord::new(
+            "obs:123",
+            "default",
+            "obs",
+            "bump foo",
+            "someone",
+            Some(fake_pr_binding()),
+        );
+        obs.verdict = Some("PASS".to_string());
+        obs.stamp_key = Some("a".repeat(64));
+        let trivial = Classification {
+            tier: "auto".to_string(),
+            action: "comment".to_string(),
+            rule: Some("trivial-changelog-only".to_string()),
+            reason: String::new(),
+            question: None,
+        };
+        let mut obs_snapshot = base_snapshot();
+        assert!(matches!(
+            autonomous_gate(&obs, &obs_snapshot, &trivial, "comment", false),
+            AutonomousGate::Escalate(_, _)
+        ));
+        let inputs = ObsStampInputs {
+            id: "123".to_string(),
+            creator: "someone".to_string(),
+            actions: Vec::new(),
+            source_srcmd5: "srcmd5".to_string(),
+            source_files: BTreeMap::new(),
+            target_exists: true,
+            target_files: BTreeMap::new(),
+        };
+        obs.stamp_key = Some(obs_stamp_key(
+            &inputs.id,
+            &inputs.creator,
+            &inputs.actions,
+            &inputs.source_srcmd5,
+            &inputs.source_files,
+            inputs.target_exists,
+            &inputs.target_files,
+        ));
+        obs_snapshot.stamp_inputs = Some(inputs);
+        assert_eq!(
+            autonomous_gate(&obs, &obs_snapshot, &trivial, "comment", false),
+            AutonomousGate::Act("go")
+        );
+        // Inputs moved since the grade: the stamp no longer binds.
+        obs_snapshot.stamp_inputs.as_mut().unwrap().source_srcmd5 = "moved".to_string();
+        assert!(matches!(
+            autonomous_gate(&obs, &obs_snapshot, &trivial, "comment", false),
+            AutonomousGate::Escalate(_, _)
+        ));
+    }
+
+    #[test]
+    fn head_move_clears_verdict_on_direct_and_poll_paths() {
+        let path = tmp_path("head-move-clears-verdict");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "github:owner/foo#7",
+            "github.com",
+            "github",
+            "fix foo",
+            "someone",
+            Some(ReviewBinding {
+                source_repository: "owner/foo".to_string(),
+                source_commit: Some("aaa1111".to_string()),
+                target_repository: "owner/foo".to_string(),
+                target_commit: None,
+            }),
+        );
+        record.head = "aaa1111".to_string();
+        record.verdict = Some("PASS".to_string());
+        record.stamp_key = Some("a".repeat(64));
+        record.pending_grade = Some(PendingGrade {
+            verdict: "PASS".to_string(),
+            stamp_key: "a".repeat(64),
+            ..PendingGrade::default()
+        });
+        queue.upsert(record);
+        let detail = DirectDetail {
+            state: "open".to_string(),
+            head: "bbb2222".to_string(),
+            draft: Some(false),
+            mergeable: Some(true),
+            author: "someone".to_string(),
+            title: "fix foo".to_string(),
+            asked_reviewers: vec!["freshcrab".to_string()],
+            asked_teams: Vec::new(),
+            assignees: Vec::new(),
+            review_state: "asked_pending".to_string(),
+            reviews: Vec::new(),
+            check_state: "failed".to_string(),
+            checks: Vec::new(),
+        };
+        let snapshot = direct_snapshot(
+            "owner/foo",
+            &detail,
+            "run-token",
+            &test_config(),
+            ForgeKind::GitHub,
+        );
+        apply_direct_detail(
+            &mut queue,
+            "github.com",
+            "github:owner/foo#7",
+            "owner/foo",
+            &detail,
+            snapshot,
+        );
+        let record = queue.find("github.com", "github:owner/foo#7").unwrap();
+        assert_eq!(record.head, "bbb2222");
+        assert_eq!(record.verdict, None);
+        assert_eq!(record.stamp_key, None);
+        assert!(record.pending_grade.is_none());
+        // Poll upsert: head moves, binding carried unchanged.
+        let i = queue.position("github.com", "github:owner/foo#7").unwrap();
+        queue.records[i].verdict = Some("PASS".to_string());
+        queue.records[i].stamp_key = Some("b".repeat(64));
+        queue.records[i].pending_grade = Some(PendingGrade {
+            verdict: "PASS".to_string(),
+            stamp_key: "b".repeat(64),
+            ..PendingGrade::default()
+        });
+        let binding = queue.records[i].binding.clone();
+        let mut incoming = ReviewRecord::new(
+            "github:owner/foo#7",
+            "github.com",
+            "github",
+            "fix foo",
+            "someone",
+            binding,
+        );
+        incoming.head = "ccc3333".to_string();
+        queue.upsert(incoming);
+        let record = queue.find("github.com", "github:owner/foo#7").unwrap();
+        assert_eq!(record.head, "ccc3333");
+        assert_eq!(record.verdict, None);
+        assert_eq!(record.stamp_key, None);
+        assert!(record.pending_grade.is_none());
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn direct_snapshot_excluded_reads_exclusions_not_watch_list() {
+        let detail = DirectDetail {
+            state: "open".to_string(),
+            head: "aaa1111".to_string(),
+            draft: Some(false),
+            mergeable: Some(true),
+            author: "someone".to_string(),
+            title: "fix".to_string(),
+            asked_reviewers: Vec::new(),
+            asked_teams: Vec::new(),
+            assignees: Vec::new(),
+            review_state: "none".to_string(),
+            reviews: Vec::new(),
+            check_state: "success".to_string(),
+            checks: Vec::new(),
+        };
+        // Watched list names owner/foo only; owner/bar is
+        // unwatched, not excluded.
+        let config = Config {
+            packages: vec!["owner/foo".to_string()],
+            exclusions: vec!["kernel".to_string()],
+            ..Config::default()
+        };
+        let snapshot = direct_snapshot("owner/bar", &detail, "t", &config, ForgeKind::GitHub);
+        assert_eq!(snapshot.package.is_excluded, Some(false));
+        // The exclusions list names the bare package: excluded
+        // even though the qualified target is watched, and under
+        // the broad default too.
+        let config = Config {
+            packages: vec!["owner/foo".to_string()],
+            exclusions: vec!["Foo".to_string()],
+            ..Config::default()
+        };
+        let snapshot = direct_snapshot("owner/foo", &detail, "t", &config, ForgeKind::GitHub);
+        assert_eq!(snapshot.package.is_excluded, Some(true));
+        let config = Config {
+            packages: Vec::new(),
+            exclusions: vec!["foo".to_string()],
+            ..Config::default()
+        };
+        let snapshot = direct_snapshot("owner/foo", &detail, "t", &config, ForgeKind::GitLab);
+        assert_eq!(snapshot.package.is_excluded, Some(true));
+    }
+
+    fn direct_github_queue(path: &str, http: &FakeHttpClient) -> Queue {
+        let live_run = live();
+        let source = GitHubSource::new(
+            http,
+            "github.com",
+            &["owner/foo".to_string()],
+            Some("token".to_string()),
+        );
+        let mut store = Queue::open(path).unwrap();
+        {
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(ReviewRecord::new(
+                "github:owner/foo#7",
+                "github.com",
+                "github",
+                "fix foo",
+                "someone",
+                None,
+            ));
+            refresh_direct_signals(
+                &test_config(),
+                std::slice::from_ref(&source),
+                &[],
+                &mut queue,
+                "run-token",
+            );
+            queue.save(&live_run).unwrap();
+        }
+        classify_records(
+            &test_config(),
+            "review_ruleset.json",
+            &mut store,
+            &live_run,
+            Some("run-token"),
+        )
+        .unwrap();
+        store
+    }
+
+    #[test]
+    fn direct_stage_skips_escalated_records() {
+        let path = tmp_path("direct-escalated");
+        let live_run = live();
+        let http = direct_github_http();
+        let mut store = direct_github_queue(&path, &http);
+        let source = GitHubSource::new(
+            &http,
+            "github.com",
+            &["owner/foo".to_string()],
+            Some("token".to_string()),
+        );
+        let mut queue = ReviewQueue::new(&mut store);
+        let i = queue.position("github.com", "github:owner/foo#7").unwrap();
+        queue.records[i].status = "escalated".to_string();
+        queue.records[i].escalation_reason = Some("human owns it".to_string());
+        queue.records[i].escalation_revision = Some("rev-1".to_string());
+        for _ in 0..2 {
+            let (acted, _, _, failed) = direct_stage(
+                &test_config(),
+                std::slice::from_ref(&source),
+                &[],
+                &mut queue,
+                &shipped_ruleset(),
+                &live_run,
+                &ActionBudget::for_tests(),
+                Some("run-token"),
+                1000,
+                true,
+            );
+            assert_eq!((acted, failed), (0, 0));
+        }
+        assert!(http.posted_json().is_empty());
+        let record = queue.find("github.com", "github:owner/foo#7").unwrap();
+        assert_eq!(record.escalation_revision.as_deref(), Some("rev-1"));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn direct_stage_self_authored_escalates_once_with_audit() {
+        let path = tmp_path("direct-self-authored");
+        let live_run = live();
+        let http = FakeHttpClient::new()
+            .with("https://api.github.com/user", r#"{"login":"freshcrab"}"#)
+            .with(
+                "https://api.github.com/repos/owner/foo/pulls/7",
+                r#"{"state":"open","title":"fix foo","draft":false,"mergeable":true,"head":{"sha":"aaa1111"},"user":{"login":"freshcrab"},"assignees":[],"requested_reviewers":[{"login":"freshcrab"}],"requested_teams":[]}"#,
+            )
+            .with(
+                "https://api.github.com/repos/owner/foo/pulls/7/reviews?per_page=100",
+                "[]",
+            )
+            .with(
+                "https://api.github.com/repos/owner/foo/commits/aaa1111/check-runs?per_page=100",
+                r#"{"total_count":1,"check_runs":[{"id":1,"name":"ci","status":"completed","conclusion":"failure","completed_at":"2026-12-16T09:00:00Z","app":{"slug":"github-actions"}}]}"#,
+            )
+            .with(
+                "https://api.github.com/repos/owner/foo/issues/7/comments?per_page=100",
+                "[]",
+            );
+        let mut store = direct_github_queue(&path, &http);
+        let source = GitHubSource::new(
+            &http,
+            "github.com",
+            &["owner/foo".to_string()],
+            Some("token".to_string()),
+        );
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut revision = None;
+        for run in 0..2 {
+            let (acted, _, _, _) = direct_stage(
+                &test_config(),
+                std::slice::from_ref(&source),
+                &[],
+                &mut queue,
+                &shipped_ruleset(),
+                &live_run,
+                &ActionBudget::for_tests(),
+                Some("run-token"),
+                1000,
+                true,
+            );
+            assert_eq!(acted, 0);
+            let record = queue.find("github.com", "github:owner/foo#7").unwrap();
+            assert_eq!(record.status, "escalated");
+            if run == 0 {
+                revision = record.escalation_revision.clone();
+                assert!(revision.is_some());
+            } else {
+                assert_eq!(record.escalation_revision, revision);
+            }
+        }
+        let record = queue.find("github.com", "github:owner/foo#7").unwrap();
+        assert_eq!(
+            record
+                .audit_log
+                .iter()
+                .filter(|e| e.contains("autonomous escalation") && e.contains("self-authored"))
+                .count(),
+            1
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn direct_stage_joined_canary_verifies_gitlab_before_github_acts() {
+        let path = tmp_path("direct-joined-canary");
+        let live_run = live();
+        let http = direct_github_http()
+            .with(
+                "https://gitlab.example.com/api/v4/user",
+                r#"{"username":"freshcrab"}"#,
+            )
+            .with(
+                "https://gitlab.example.com/api/v4/projects/group%2Ffoo",
+                r#"{"id":9}"#,
+            )
+            .with(
+                "https://gitlab.example.com/api/v4/projects/9/merge_requests/7/notes/41",
+                r#"{"id":41,"author":{"username":"freshcrab"}}"#,
+            )
+            .with(
+                "https://gitlab.example.com/api/v4/projects/9/merge_requests/7/notes/42",
+                r#"{"id":42,"author":{"username":"freshcrab"}}"#,
+            )
+            .with(
+                "https://gitlab.example.com/api/v4/projects/9/merge_requests/7/notes/43",
+                r#"{"id":43,"author":{"username":"freshcrab"}}"#,
+            );
+        let mut store = direct_github_queue(&path, &http);
+        let github = GitHubSource::new(
+            &http,
+            "github.com",
+            &["owner/foo".to_string()],
+            Some("token".to_string()),
+        );
+        let gitlab = GitLabSource::new(&http, "gitlab.example.com", Some("token".to_string()));
+        let mut queue = ReviewQueue::new(&mut store);
+        // Today's first three request-changes acts are GitLab's:
+        // the canary window is GitLab-held, GitHub acts only
+        // after the joined verification reads them.
+        let mut gitlab_record = ReviewRecord::new(
+            "gitlab:group/foo!7",
+            "gitlab.example.com",
+            "gitlab",
+            "fix foo",
+            "someone",
+            None,
+        );
+        gitlab_record.head = "bbb2222".to_string();
+        for id in ["41", "42", "43"] {
+            gitlab_record.action_history.push(ReviewAction {
+                action: "request-changes".to_string(),
+                id: id.to_string(),
+                at: now_unix().to_string(),
+                fingerprint: format!("fp{id}"),
+            });
+        }
+        queue.upsert(gitlab_record);
+        let (acted, _, _, failed) = direct_stage(
+            &test_config(),
+            std::slice::from_ref(&github),
+            std::slice::from_ref(&gitlab),
+            &mut queue,
+            &shipped_ruleset(),
+            &live_run,
+            &ActionBudget::for_tests(),
+            Some("run-token"),
+            1000,
+            true,
+        );
+        assert_eq!((acted, failed), (1, 0));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn direct_canary_auth_rejection_is_noted_and_not_represented() {
+        let _ = crate::error::take_auth_rejection();
+        let path = tmp_path("direct-canary-auth");
+        let live_run = live();
+        let http = direct_github_http().with_status("https://api.github.com/user", 401, "bad");
+        let mut store = direct_github_queue(&path, &http);
+        let source = GitHubSource::new(
+            &http,
+            "github.com",
+            &["owner/foo".to_string()],
+            Some("token".to_string()),
+        );
+        let mut queue = ReviewQueue::new(&mut store);
+        let i = queue.position("github.com", "github:owner/foo#7").unwrap();
+        for id in ["41", "42", "43"] {
+            queue.records[i].action_history.push(ReviewAction {
+                action: "request-changes".to_string(),
+                id: id.to_string(),
+                at: now_unix().to_string(),
+                fingerprint: format!("fp{id}"),
+            });
+        }
+        let before = http
+            .bearer_gets()
+            .iter()
+            .filter(|url| url.as_str() == "https://api.github.com/user")
+            .count();
+        let (acted, _, _, _) = direct_stage(
+            &test_config(),
+            std::slice::from_ref(&source),
+            &[],
+            &mut queue,
+            &shipped_ruleset(),
+            &live_run,
+            &ActionBudget::for_tests(),
+            Some("run-token"),
+            1000,
+            true,
+        );
+        assert_eq!(acted, 0);
+        let presented = http
+            .bearer_gets()
+            .iter()
+            .filter(|url| url.as_str() == "https://api.github.com/user")
+            .count()
+            - before;
+        assert_eq!(presented, 1, "rejected credential presented again");
+        assert!(crate::error::auth_rejection_noted());
+        let _ = crate::error::take_auth_rejection();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_grace_comment_goes_through_autonomous_gate() {
+        let live_run = live();
+        let ruleset = shipped_ruleset();
+        let source = with_guard_answers(FakeSource::new(vec![]))
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![]));
+        // No OCR verdict: the trivial rule is not mechanical, so
+        // the grace comment escalates instead of posting.
+        let path = tmp_path("accept-gate-no-ocr");
+        accept_queue(&path);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let i = queue.position("default", "obs:123").unwrap();
+        queue.records[i].verdict = None;
+        queue.records[i].stamp_key = None;
+        let report = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.graces_started, 0);
+        assert!(source.posted().is_empty());
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.status, "escalated");
+        assert!(
+            record
+                .audit_log
+                .iter()
+                .any(|e| e.contains("autonomous escalation mode=live"))
+        );
+        drop(queue);
+        drop(store);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        // Exact-binding PASS: posts, starts grace, audits; the
+        // accept act counts toward the autonomous cap.
+        let path = tmp_path("accept-gate-pass");
+        accept_queue(&path);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 1);
+        assert_eq!(report.graces_started, 1);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert!(
+            record
+                .audit_log
+                .iter()
+                .any(|e| e.contains("autonomous act mode=live")
+                    && e.contains("action=accept")
+                    && e.contains("ocr=go")),
+            "{:?}",
+            record.audit_log
+        );
+        drop(queue);
+        drop(store);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn refresh_direct_signals_rotates_and_filters_scope() {
+        let path = tmp_path("direct-refresh-rotation");
+        let live_run = live();
+        let mut http = FakeHttpClient::new()
+            .with("https://api.github.com/user", r#"{"login":"freshcrab"}"#)
+            .with(
+                "https://gitlab.example.com/api/v4/user",
+                r#"{"username":"freshcrab"}"#,
+            )
+            .with(
+                "https://gitlab.example.com/api/v4/projects/group%2Ffoo",
+                r#"{"id":9}"#,
+            );
+        for n in 1..=60u64 {
+            http = http
+                .with(
+                    &format!("https://api.github.com/repos/owner/foo/pulls/{n}"),
+                    r#"{"state":"open","title":"fix foo","draft":false,"mergeable":true,"head":{"sha":"aaa1111"},"user":{"login":"someone"},"assignees":[],"requested_reviewers":[{"login":"freshcrab"}],"requested_teams":[]}"#,
+                )
+                .with(
+                    &format!(
+                        "https://api.github.com/repos/owner/foo/pulls/{n}/reviews?per_page=100"
+                    ),
+                    "[]",
+                )
+                .with(
+                    "https://api.github.com/repos/owner/foo/commits/aaa1111/check-runs?per_page=100",
+                    r#"{"total_count":1,"check_runs":[{"id":1,"name":"ci","status":"completed","conclusion":"failure","completed_at":"2026-12-16T09:00:00Z","app":{"slug":"github-actions"}}]}"#,
+                );
+        }
+        for n in 1..=5u64 {
+            http = http
+                .with(
+                    &format!(
+                        "https://gitlab.example.com/api/v4/projects/9/merge_requests/{n}"
+                    ),
+                    &format!(
+                        r#"{{"iid":{n},"project_id":9,"title":"fix foo","state":"opened","author":{{"username":"someone"}},"assignees":[],"reviewers":[{{"username":"freshcrab"}}],"sha":"bbb2222","draft":false,"has_conflicts":false,"head_pipeline":{{"status":"failed","sha":"bbb2222"}}}}"#
+                    ),
+                )
+                .with(
+                    &format!(
+                        "https://gitlab.example.com/api/v4/projects/9/merge_requests/{n}/approvals"
+                    ),
+                    r#"{"approved":false,"approved_by":[],"user_has_approved":false}"#,
+                );
+        }
+        let github = GitHubSource::new(
+            &http,
+            "github.com",
+            &["owner/foo".to_string()],
+            Some("token".to_string()),
+        );
+        let gitlab = GitLabSource::new(&http, "gitlab.example.com", Some("token".to_string()));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        // Out-of-scope records first in queue order: they must
+        // not consume the budget.
+        for n in 1..=60u64 {
+            let mut record = ReviewRecord::new(
+                &format!("github:owner/other#{n}"),
+                "github.com",
+                "github",
+                "fix other",
+                "someone",
+                Some(ReviewBinding {
+                    source_repository: "owner/other".to_string(),
+                    source_commit: Some("aaa1111".to_string()),
+                    target_repository: "owner/other".to_string(),
+                    target_commit: None,
+                }),
+            );
+            record.last_checked = "1".to_string();
+            queue.upsert(record);
+        }
+        for n in 1..=60u64 {
+            let mut record = ReviewRecord::new(
+                &format!("github:owner/foo#{n}"),
+                "github.com",
+                "github",
+                "fix foo",
+                "someone",
+                Some(ReviewBinding {
+                    source_repository: "owner/foo".to_string(),
+                    source_commit: Some("aaa1111".to_string()),
+                    target_repository: "owner/foo".to_string(),
+                    target_commit: None,
+                }),
+            );
+            record.last_checked = (100 + n).to_string();
+            queue.upsert(record);
+        }
+        for n in 1..=5u64 {
+            let mut record = ReviewRecord::new(
+                &format!("gitlab:group/foo!{n}"),
+                "gitlab.example.com",
+                "gitlab",
+                "fix foo",
+                "someone",
+                Some(ReviewBinding {
+                    source_repository: "group/foo".to_string(),
+                    source_commit: Some("bbb2222".to_string()),
+                    target_repository: "group/foo".to_string(),
+                    target_commit: None,
+                }),
+            );
+            record.last_checked = (200 + n).to_string();
+            queue.upsert(record);
+        }
+        let config = Config {
+            packages: vec!["owner/foo".to_string(), "group/foo".to_string()],
+            exclusions: Vec::new(),
+            ..Config::default()
+        };
+        let fresh = |queue: &ReviewQueue, token: &str| -> Vec<String> {
+            queue
+                .entries()
+                .iter()
+                .filter(|record| {
+                    record
+                        .signal_snapshot
+                        .as_ref()
+                        .and_then(|stored| {
+                            serde_json::from_value::<SignalSnapshot>(stored.clone()).ok()
+                        })
+                        .is_some_and(|snapshot| snapshot.freshness == token)
+                })
+                .map(|record| record.reference.clone())
+                .collect()
+        };
+        let (refreshed, failed) = refresh_direct_signals(
+            &config,
+            std::slice::from_ref(&github),
+            std::slice::from_ref(&gitlab),
+            &mut queue,
+            "run-1",
+        );
+        assert_eq!((refreshed, failed), (DIRECT_DETAIL_BUDGET, 0));
+        let first = fresh(&queue, "run-1");
+        assert_eq!(first.len(), DIRECT_DETAIL_BUDGET);
+        assert!(
+            first.iter().filter(|r| r.starts_with("gitlab:")).count() == 5,
+            "gitlab starved: {first:?}"
+        );
+        assert!(
+            !first.iter().any(|r| r.contains("owner/other")),
+            "out-of-scope consumed budget: {first:?}"
+        );
+        // Second cycle rotates to the tail: every in-scope
+        // record is refreshed within two cycles.
+        let (refreshed, failed) = refresh_direct_signals(
+            &config,
+            std::slice::from_ref(&github),
+            std::slice::from_ref(&gitlab),
+            &mut queue,
+            "run-2",
+        );
+        assert_eq!(failed, 0);
+        assert!(refreshed > 0);
+        let second = fresh(&queue, "run-2");
+        let covered: std::collections::HashSet<&String> =
+            first.iter().chain(second.iter()).collect();
+        assert_eq!(covered.len(), 65, "tail never refreshed: {covered:?}");
+        queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

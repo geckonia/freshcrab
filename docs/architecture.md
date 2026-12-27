@@ -116,9 +116,12 @@ flowchart TD
   the direct sources. A ruleset auto-comments or rejects the clear
   cases, mid-confidence items sit in a maintained queue, and the
   rest go to a human for review or decision. GitHub and GitLab
-  records are discovery-only: they carry no binding and the acting
-  stages refuse them, so they are visible in the queue but never
-  acted on. Their legs still count toward discovery completeness:
+  records carry their head as the act binding and the acting
+  stages drive comment/request-changes on them through the same
+  shared core (classification, caps, dedup, canary, authority,
+  OCR-state gating, escalation, audit) as OBS and Gitea; accept,
+  decline, and merge stay human-only on every forge. Their legs
+  still count toward discovery completeness:
   an unknown or truncated GitHub or GitLab leg makes the run
   incomplete. Detail: `docs/review-queue.md`.
 - State: one record per ref in the queue store, with the same shape

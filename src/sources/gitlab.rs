@@ -30,10 +30,10 @@
 use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, PartialPoll, PollLedger,
-    PollPage, PollScope, RowDedup, RowVerdict, SourceError, SourceHealth, SourceItem,
-    best_effort_identity, gitlab_handle, is_own_item, parse_failure_description, parse_list_rows,
-    reject_non_bare_host, row_admission,
+    DirectDetail, ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, PartialPoll,
+    PollLedger, PollPage, PollScope, RowDedup, RowVerdict, SourceCheck, SourceError, SourceHealth,
+    SourceItem, SourceReview, best_effort_identity, gitlab_handle, is_own_item,
+    parse_failure_description, parse_list_rows, reject_non_bare_host, row_admission,
 };
 use serde::Deserialize;
 use std::cell::RefCell;
@@ -87,6 +87,58 @@ struct GitLabMergeRequest {
     /// guessed one.
     #[serde(default)]
     sha: String,
+    #[serde(default)]
+    draft: Option<bool>,
+    #[serde(default)]
+    has_conflicts: Option<bool>,
+    #[serde(default)]
+    head_pipeline: Option<GitLabPipeline>,
+}
+
+/// The head pipeline on a merge request row/detail.
+#[derive(Debug, Clone, Deserialize)]
+struct GitLabPipeline {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    sha: String,
+}
+
+/// Map a head pipeline onto the shared check vocabulary at
+/// `head`: a pipeline for another SHA reads stale, never this
+/// head's verdict; no pipeline reads `none` (read, not
+/// assumed green).
+fn pipeline_checks(pipeline: Option<&GitLabPipeline>, head: &str) -> (String, Vec<SourceCheck>) {
+    let Some(pipeline) = pipeline else {
+        return ("none".to_string(), Vec::new());
+    };
+    // An empty pipeline sha binds to no head: stale, never
+    // this head's verdict by fall-through.
+    if pipeline.sha.is_empty() || pipeline.sha != head {
+        return ("stale".to_string(), Vec::new());
+    }
+    let state = match pipeline.status.as_str() {
+        "success" => "success",
+        "failed" => "failed",
+        "canceled" | "skipped" => "skipped",
+        _ => "pending",
+    };
+    let aggregate = match state {
+        "success" => "success",
+        "failed" => "failed",
+        "skipped" => "none",
+        _ => "pending",
+    };
+    (
+        aggregate.to_string(),
+        vec![SourceCheck {
+            name: "pipeline".to_string(),
+            app: "gitlab".to_string(),
+            state: state.to_string(),
+            when: None,
+            event_id: None,
+        }],
+    )
 }
 
 /// The project full path for a merge request row: the
@@ -253,6 +305,10 @@ impl<'a> GitLabSource<'a> {
         #[derive(Deserialize)]
         struct MrState {
             #[serde(default)]
+            iid: Option<u64>,
+            #[serde(default)]
+            project_id: Option<u64>,
+            #[serde(default)]
             state: String,
             #[serde(default)]
             sha: String,
@@ -263,6 +319,13 @@ impl<'a> GitLabSource<'a> {
                 "gitlab merge request response",
             ))
         })?;
+        if mr.iid.is_some_and(|got| got != iid)
+            || mr.project_id.is_some_and(|got| got != project_id)
+        {
+            return Err(SourceError::WrongResponse(
+                "gitlab merge request response names another merge request".to_string(),
+            ));
+        }
         if mr.state != "opened" || mr.sha != expected_head {
             return Err(SourceError::WrongResponse(format!(
                 "gitlab act refused: {project_id}!{iid} is {} at {}, not opened at the recorded head",
@@ -317,6 +380,261 @@ impl<'a> GitLabSource<'a> {
         created.id.filter(|id| *id != 0).ok_or_else(|| {
             SourceError::WrongResponse("gitlab act response carries no created id".to_string())
         })
+    }
+
+    /// The acting identity, read (and cached) on demand.
+    pub fn acting_identity(&self) -> Result<String, SourceError> {
+        let token = self.act_token()?;
+        self.fetch_identity(token)
+    }
+
+    /// Resolve a project full path to its numeric id, the act
+    /// transport's key. An unreadable or id-less answer
+    /// refuses — never a guessed id.
+    pub fn resolve_project(&self, project_path: &str) -> Result<u64, SourceError> {
+        let token = self.act_token()?;
+        if project_path.trim().is_empty() {
+            return Err(SourceError::WrongResponse(
+                "gitlab act refused: no project path recorded".to_string(),
+            ));
+        }
+        let encoded = project_path.replace('/', "%2F");
+        let url = format!("{}/projects/{encoded}", self.api_base());
+        let body = self.http.get_bearer(&url, token).map_err(|error| {
+            map_keyed_error(
+                error,
+                "gitlab rate limit reached",
+                "gitlab token rejected",
+                "gitlab request forbidden",
+                "gitlab request failed",
+            )
+        })?;
+        #[derive(Deserialize)]
+        struct Project {
+            #[serde(default)]
+            id: Option<u64>,
+        }
+        let project: Project = serde_json::from_str(&body).map_err(|error| {
+            SourceError::WrongResponse(parse_failure_description(&error, "gitlab project response"))
+        })?;
+        project.id.filter(|id| *id != 0).ok_or_else(|| {
+            SourceError::WrongResponse("gitlab project response carries no id".to_string())
+        })
+    }
+
+    /// One merge request's fresh detail for the shared core.
+    /// Any failed leg (detail, approvals) fails the whole
+    /// read — a partial detail never classifies as fresh.
+    pub fn detail(&self, project_path: &str, iid: u64) -> Result<DirectDetail, SourceError> {
+        let token = self.act_token()?;
+        let project_id = self.resolve_project(project_path)?;
+        if iid == 0 {
+            return Err(SourceError::WrongResponse(
+                "gitlab detail refused: no merge request iid".to_string(),
+            ));
+        }
+        let url = format!(
+            "{}/projects/{project_id}/merge_requests/{iid}",
+            self.api_base()
+        );
+        let body = self.http.get_bearer(&url, token).map_err(|error| {
+            map_keyed_error(
+                error,
+                "gitlab rate limit reached",
+                "gitlab token rejected",
+                "gitlab request forbidden",
+                "gitlab request failed",
+            )
+        })?;
+        let mr: GitLabMergeRequest = serde_json::from_str(&body).map_err(|error| {
+            SourceError::WrongResponse(parse_failure_description(
+                &error,
+                "gitlab merge request response",
+            ))
+        })?;
+        if mr.iid != iid || mr.project_id != project_id {
+            return Err(SourceError::WrongResponse(
+                "gitlab merge request response names another merge request".to_string(),
+            ));
+        }
+        let approvals_url = format!(
+            "{}/projects/{project_id}/merge_requests/{iid}/approvals",
+            self.api_base()
+        );
+        let approvals_body = self
+            .http
+            .get_bearer(&approvals_url, token)
+            .map_err(|error| {
+                map_keyed_error(
+                    error,
+                    "gitlab rate limit reached",
+                    "gitlab token rejected",
+                    "gitlab request forbidden",
+                    "gitlab request failed",
+                )
+            })?;
+        #[derive(Deserialize)]
+        struct Approval {
+            #[serde(default)]
+            approved: Option<bool>,
+            #[serde(default)]
+            approved_by: Vec<ApprovedBy>,
+        }
+        #[derive(Deserialize)]
+        struct ApprovedBy {
+            #[serde(default)]
+            user: Option<GitLabUser>,
+        }
+        let approvals: Approval = serde_json::from_str(&approvals_body).map_err(|error| {
+            SourceError::WrongResponse(parse_failure_description(
+                &error,
+                "gitlab approvals response",
+            ))
+        })?;
+        let reviews: Vec<SourceReview> = approvals
+            .approved_by
+            .iter()
+            .filter_map(|entry| entry.user.as_ref())
+            .map(|user| SourceReview {
+                reviewer: user.username.clone(),
+                state: "APPROVED".to_string(),
+                when: None,
+                event_id: None,
+                commit_id: None,
+            })
+            .collect();
+        let asked_reviewers: Vec<String> = mr
+            .reviewers
+            .iter()
+            .map(|user| user.username.clone())
+            .filter(|name| !name.is_empty())
+            .collect();
+        let review_state = if approvals.approved == Some(true) {
+            "approved"
+        } else if !asked_reviewers.is_empty() || !reviews.is_empty() {
+            "asked_pending"
+        } else {
+            "none"
+        }
+        .to_string();
+        let (check_state, checks) = pipeline_checks(mr.head_pipeline.as_ref(), &mr.sha);
+        Ok(DirectDetail {
+            state: match mr.state.as_str() {
+                "opened" => "open".to_string(),
+                other => other.to_string(),
+            },
+            head: mr.sha.clone(),
+            draft: mr.draft,
+            mergeable: mr.has_conflicts.map(|conflicts| !conflicts),
+            author: mr.author.username.clone(),
+            title: mr.title.clone(),
+            asked_reviewers,
+            asked_teams: Vec::new(),
+            assignees: mr
+                .assignees
+                .iter()
+                .map(|user| user.username.clone())
+                .filter(|name| !name.is_empty())
+                .collect(),
+            review_state,
+            reviews,
+            check_state,
+            checks,
+        })
+    }
+
+    /// The id of our own already-landed note with this exact
+    /// body (comment and request-changes are both notes on
+    /// GitLab), for adoption. A failed read is an error.
+    pub fn find_own_act(
+        &self,
+        project_path: &str,
+        iid: u64,
+        body: &str,
+        acting: &str,
+    ) -> Result<Option<u64>, SourceError> {
+        let token = self.act_token()?;
+        let project_id = self.resolve_project(project_path)?;
+        let url = format!(
+            "{}/projects/{project_id}/merge_requests/{iid}/notes?per_page=100&sort=desc",
+            self.api_base()
+        );
+        let answer = self.http.get_bearer(&url, token).map_err(|error| {
+            map_keyed_error(
+                error,
+                "gitlab rate limit reached",
+                "gitlab token rejected",
+                "gitlab request forbidden",
+                "gitlab request failed",
+            )
+        })?;
+        #[derive(Deserialize)]
+        struct NoteRow {
+            #[serde(default)]
+            id: Option<u64>,
+            #[serde(default)]
+            body: String,
+            #[serde(default)]
+            author: Option<GitLabUser>,
+        }
+        let (rows, skipped, _raw): (Vec<NoteRow>, bool, usize) =
+            parse_list_rows(&answer, "gitlab", "gitlab notes response")?;
+        if skipped {
+            return Err(SourceError::WrongResponse(
+                "gitlab notes response truncated".to_string(),
+            ));
+        }
+        let prepared = ForgeKind::GitLab.normalize_login(acting);
+        Ok(rows.iter().find_map(|row| {
+            let author = row.author.as_ref()?;
+            (row.body == body
+                && ForgeKind::GitLab.login_matches_prepared(&author.username, &prepared))
+            .then_some(row.id)
+            .flatten()
+            .filter(|id| *id != 0)
+        }))
+    }
+
+    /// True when the recorded note still exists as ours: the
+    /// canary proof. A 404 is definite absence.
+    pub fn act_exists(
+        &self,
+        project_path: &str,
+        iid: u64,
+        id: u64,
+        acting: &str,
+    ) -> Result<bool, SourceError> {
+        let token = self.act_token()?;
+        let project_id = self.resolve_project(project_path)?;
+        let url = format!(
+            "{}/projects/{project_id}/merge_requests/{iid}/notes/{id}",
+            self.api_base()
+        );
+        let answer = match self.http.get_bearer(&url, token) {
+            Ok(answer) => answer,
+            Err(HttpError::NotFound(_)) => return Ok(false),
+            Err(error) => {
+                return Err(map_keyed_error(
+                    error,
+                    "gitlab rate limit reached",
+                    "gitlab token rejected",
+                    "gitlab request forbidden",
+                    "gitlab request failed",
+                ));
+            }
+        };
+        #[derive(Deserialize)]
+        struct NoteRow {
+            #[serde(default)]
+            author: Option<GitLabUser>,
+        }
+        let row: NoteRow = serde_json::from_str(&answer).map_err(|error| {
+            SourceError::WrongResponse(parse_failure_description(&error, "gitlab note response"))
+        })?;
+        let prepared = ForgeKind::GitLab.normalize_login(acting);
+        Ok(row.author.as_ref().is_some_and(|author| {
+            ForgeKind::GitLab.login_matches_prepared(&author.username, &prepared)
+        }))
     }
 
     /// Comment on a merge request still opened at
@@ -611,6 +929,9 @@ impl ForgeSource for GitLabSource<'_> {
                     mr.author.username.as_str(),
                 ));
                 dedup.mark_kept((mr.project_id, mr.iid));
+                let asked = mr.reviewers.len();
+                let (check_state, checks) = pipeline_checks(mr.head_pipeline.as_ref(), &mr.sha);
+                let check_sha = mr.sha.clone();
                 items.push(
                     SourceItem::new(
                         gitlab_handle(&self.host, mr.project_id, mr.iid),
@@ -634,7 +955,17 @@ impl ForgeSource for GitLabSource<'_> {
                             .map(|reviewer| reviewer.username)
                             .collect(),
                     )
-                    .with_head(mr.sha),
+                    .with_head(mr.sha)
+                    .with_reviews(
+                        if asked > 0 {
+                            "asked_pending".to_string()
+                        } else {
+                            "none".to_string()
+                        },
+                        Vec::new(),
+                        check_sha.clone(),
+                    )
+                    .with_checks(check_state, checks, check_sha),
                 );
             }
             if ledger.foreign_over_limit() {

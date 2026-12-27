@@ -7,8 +7,8 @@ through the direct sources. A ruleset auto-comments or rejects the clear cases,
 mid-confidence items sit in a maintained queue, and the rest go to a
 human for review or decision. GitHub and GitLab records carry
 their head as the act binding; the direct sources expose comment
-and request-changes against a re-proved head, and the queue's
-auto-acting stages do not drive them yet. This is the reviewer queue's design; the
+and request-changes against a re-proved head, driven by the same
+auto-acting stages as OBS and Gitea. This is the reviewer queue's design; the
 system overview is in `docs/architecture.md`.
 
 ## Scope
@@ -50,9 +50,15 @@ system overview is in `docs/architecture.md`.
   request-changes only, each re-reading the request and refusing
   unless it is still open at the recorded head; accept, decline,
   and merge stay human-only, like the matrix below. The queue's
-  auto-acting stages do not drive these acts yet: a record's
-  head is its binding, and wiring the stages (caps, dedup,
-  classification signals) is the remaining work.
+  auto-acting stages drive these acts through one shared core:
+  the per-forge adapters only discover and transport, while
+  classification, caps, dedup, canary, authority, OCR-state
+  gating, escalation, and audit are identical on OBS, Gitea,
+  GitHub, and GitLab. A live detail read per direct record
+  (bounded per run) fills the shared signal snapshot — checks
+  as the build signal, reviews/approvals as the review signal,
+  validator not-applicable, diff unknown — and a failed or
+  stale read classifies fail-closed, never fresh.
 
 ### Scope retirement
 
@@ -157,13 +163,70 @@ action binds to its exact target revision and diff through
 geectl's per-action diffs (see Discovery); any other
 multi-action request escalates whole.
 
-GitHub and GitLab have no column in the matrix: their act
-surface is the direct sources' comment and request-changes,
-bound to the recorded head and fail-closed on unread or moved
-state, and the queue's auto-acting stages do not drive it yet.
-Accept, decline, and merge on either forge stay human-only.
-An unknown or truncated GitHub or GitLab leg makes the run
-incomplete instead of reporting nothing pending.
+GitHub and GitLab share the comment and request-changes rows:
+their act surface is the direct sources' comment and
+request-changes, bound to the recorded head and fail-closed on
+unread or moved state, driven by the same stages, budget,
+canary, and gate as OBS and Gitea. Authority on a direct forge
+is an outstanding review ask (a GitHub team ask only when a
+membership read proves it), an assignment, or — comment only —
+authorship; self-authored request-changes escalates. Accept,
+decline, and merge on either forge stay human-only; there is
+no transport for them. An unknown or truncated GitHub or
+GitLab leg makes the run incomplete instead of reporting
+nothing pending.
+
+### Autonomous gate
+
+One gate judges every autonomous comment/request-changes act
+on every forge, after classification and before transport.
+The accept-trivial grace comment is a comment act and goes
+through the same gate; the follow-up write after grace is
+not autonomous — it lands only on a human's exact-revision
+approval, under the shared budget/canary, and audits like
+every other act:
+
+- Only comment and request-changes act autonomously. Accept,
+  decline, and merge are always human.
+- OCR state, judged like the build lane: an exact-binding
+  PASS is GO — the stamp revalidates at gate time against
+  the current snapshot/head (OBS held stamp inputs re-derive
+  the key; Gitea/GitHub/GitLab bind through the recorded
+  binding/head), and a head/binding move clears the verdict
+  on every ingest path. A FIXABLE verdict is low/nit-only
+  and does not block; a BLOCK verdict (medium or worse), an
+  unbound verdict, or a pending grade above low/nit
+  escalates. Mechanical rules (validator errors/warnings,
+  checks failed/green, review approved, clean bump) are
+  OCR-exempt; any other auto rule without an OCR verdict
+  escalates — the trivial rule included.
+- At most three autonomous acts per record without a human
+  decision (grace comments count); the next would-be act
+  escalates. Dedup by fingerprint means lows and nits never
+  loop. Escalated records are never stage targets.
+- Ambiguous, low-confidence, embargo, and conflict cases
+  escalate: human tier, a security/embargo submission (never
+  quoted or leaked to Factory/public surfaces), a conflicting
+  submission, an existing changes-requested review, or any
+  failed signal read. Draft and mid tier hold; unknown
+  draft/mergeable on GitHub/GitLab holds until a refresh
+  knows.
+- The canary window is shared across every forge, and
+  verification joins before any arm acts: direct-forge
+  canaries verify before the OBS/Gitea stage, and both
+  direct forges verify before either direct arm acts.
+- Direct detail refresh is bounded and starvation-free:
+  out-of-scope records consume no budget, forges
+  round-robin, actionable records first, then the
+  longest-unchecked rotates to the front.
+- Every autonomous act (landed, adopted, or dry-run
+  planned) and escalation appends an audit entry with the
+  true mode (`mode=live` or `mode=dry-run`), forge, action,
+  rule, OCR state, head/binding, and server id, beside the
+  action history and escalation fields. The mode field is
+  the seam for later shadow/replay proof. Live
+  shadow/canary trust proof is a later lane, not claimed
+  here.
 
 ## Safety
 

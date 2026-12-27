@@ -74,12 +74,14 @@ use crate::queue::{
 };
 use crate::review_queue::{
     ActionBudget, Instance, InstanceScan, PullRequestSource, ReviewActionKind, ReviewQueue,
-    ReviewQueueError, ReviewRecord, ReviewStage, act_accept_trivial, act_follow_up, acting_login,
-    classify_records, discover, dispatch_review_handovers, effective_obs_url_and_instances,
-    enumerate_instances, filing_obs_instance, format_cap, freshness_token, human_handoff_report,
-    instance_clients, is_maintenance_target, notify_expired_cooldowns, notify_hotfix_arrivals,
-    own_filings, post_comments, reconcile_parked, record_pending_verdicts, refresh_signals,
-    request_changes, review_stage_ready, route_hotfix_fix_work,
+    ReviewQueueError, ReviewRecord, ReviewStage, Ruleset, act_accept_trivial, act_follow_up,
+    acting_login, classify_records, direct_live_arms, direct_stage, discover,
+    dispatch_review_handovers, effective_obs_url_and_instances, enumerate_instances,
+    filing_obs_instance, format_cap, freshness_token, human_handoff_report, instance_clients,
+    is_maintenance_target, notify_expired_cooldowns, notify_hotfix_arrivals, own_filings,
+    post_comments, reconcile_parked, record_pending_verdicts, refresh_direct_signals,
+    refresh_signals, request_changes, review_stage_ready, route_hotfix_fix_work,
+    verify_direct_canaries,
 };
 use crate::sources::github::GitHubSource;
 use crate::sources::gitlab::GitLabSource;
@@ -809,6 +811,89 @@ pub(crate) fn reclaim_for_cycle(
         queue_content_silence: queue_silence,
         review_content_silence: review_silence,
     })
+}
+
+/// Joined direct canary verification before the OBS/Gitea
+/// stage of the same kind acts: the canary window is shared
+/// across every forge, so a GitHub/GitLab-held canary must
+/// verify before OBS/Gitea spend past it, not after their
+/// stage already paused on it. Same readiness/report-only
+/// suppression as the direct stage itself — a suppressed
+/// stage presents no credential.
+fn verify_direct_canary_before_stage(
+    stage_config: &Config,
+    github: &[GitHubSource<'_>],
+    gitlab: &[GitLabSource<'_>],
+    queue: &mut Queue,
+    action_budget: &ActionBudget,
+    kind: ReviewActionKind,
+    stage: ReviewStage,
+) {
+    if stage_config.report_only || !review_stage_ready(stage_config, stage).unwrap_or(false) {
+        return;
+    }
+    let review = ReviewQueue::new(queue);
+    verify_direct_canaries(github, gitlab, &review, action_budget, kind);
+}
+
+/// Run one direct-forge (GitHub/GitLab) acting stage beside
+/// its geectl counterpart, under the same stage readiness,
+/// report-only suppression, ruleset, budget, and freshness.
+/// A ruleset that fails to load acts on nothing.
+#[allow(clippy::too_many_arguments)]
+fn run_direct_stage(
+    stage_config: &Config,
+    github: &[GitHubSource<'_>],
+    gitlab: &[GitLabSource<'_>],
+    queue: &mut Queue,
+    review_ruleset_path: &str,
+    dry_run: &DryRun,
+    action_budget: &ActionBudget,
+    freshness: &str,
+    now: u64,
+    request_changes: bool,
+) {
+    let stage = if request_changes {
+        ReviewStage::RequestChanges
+    } else {
+        ReviewStage::Comment
+    };
+    if stage_config.report_only || !review_stage_ready(stage_config, stage).unwrap_or(false) {
+        return;
+    }
+    let ruleset = match Ruleset::load(review_ruleset_path) {
+        Ok(ruleset) => ruleset,
+        Err(e) => {
+            eprintln!("review queue direct stage failed: {e}");
+            return;
+        }
+    };
+    let mut review = ReviewQueue::new(queue);
+    let (acted, planned, skipped, failed) = direct_stage(
+        stage_config,
+        github,
+        gitlab,
+        &mut review,
+        &ruleset,
+        dry_run,
+        action_budget,
+        Some(freshness),
+        now,
+        request_changes,
+    );
+    if let Err(e) = review.save(dry_run) {
+        eprintln!("review queue: direct stage save failed: {e}");
+    }
+    if acted + planned + skipped + failed > 0 {
+        eprintln!(
+            "review queue: direct {} acted {acted}, planned {planned}, skipped {skipped}, failed {failed}",
+            if request_changes {
+                "request-changes"
+            } else {
+                "comment"
+            }
+        );
+    }
 }
 
 /// The cap tail of a stage summary line: the kind's run/day
@@ -4817,6 +4902,23 @@ pub fn run_pipeline_once_with_state(
     // records against the stored submission baseline and log NEW,
     // state-change and RESOLVE lines. A failure is logged loudly
     // and the run continues, like the review queue steps above.
+    // Direct-forge signal refresh: GitHub/GitLab records get a
+    // live detail read and the shared snapshot, so the same
+    // classification and acting stages judge them as OBS/Gitea.
+    {
+        let mut review = ReviewQueue::new(&mut *queue);
+        let (refreshed, failed) =
+            refresh_direct_signals(config, &github, &gitlab, &mut review, &freshness);
+        if refreshed > 0 {
+            eprintln!(
+                "review queue: direct signals refreshed for {refreshed} records, {failed} with failed reads"
+            );
+        }
+        if let Err(e) = review.save(dry_run) {
+            eprintln!("review queue: direct signal save failed: {e}");
+        }
+    }
+    auth_stop(&mut auth_rejected)?;
     let delta_watch_timer = metrics.timer(STAGE_DELTA_WATCH);
     let delta_save_failed = run_delta_watch(
         &mut *queue,
@@ -5272,6 +5374,7 @@ pub fn run_pipeline_once_with_state(
     // One effective config per stage: readiness, the timer
     // and execution judge the same flipped snapshot, so a
     // suppressed stage records no near-zero observation.
+    action_budget.add_live_arms(&direct_live_arms(&github, &gitlab));
     let stage_config = acting_config(config, flipped_safe(config));
     if stage_config.report_only && stage_config.review_comment_stage {
         eprintln!("review queue: comment stage skipped: report_only suppresses reviewer writes");
@@ -5282,6 +5385,16 @@ pub fn run_pipeline_once_with_state(
         crate::review_queue::review_stage_ready(stage_config.as_ref(), ReviewStage::Comment)
             .unwrap_or(false)
             .then(|| metrics.timer(STAGE_REVIEW_COMMENT));
+    verify_direct_canary_before_stage(
+        stage_config.as_ref(),
+        &github,
+        &gitlab,
+        &mut *queue,
+        &action_budget,
+        ReviewActionKind::Comment,
+        ReviewStage::Comment,
+    );
+    auth_stop(&mut auth_rejected)?;
     match post_comments(
         stage_config.as_ref(),
         &own_filings,
@@ -5333,6 +5446,18 @@ pub fn run_pipeline_once_with_state(
         }
     }
     drop(comment_timer);
+    run_direct_stage(
+        stage_config.as_ref(),
+        &github,
+        &gitlab,
+        &mut *queue,
+        review_ruleset_path,
+        dry_run,
+        &action_budget,
+        &freshness,
+        now,
+        false,
+    );
     auth_stop(&mut auth_rejected)?;
 
     // The review queue requests changes (step 6, reject stage):
@@ -5365,6 +5490,16 @@ pub fn run_pipeline_once_with_state(
         crate::review_queue::review_stage_ready(stage_config.as_ref(), ReviewStage::RequestChanges)
             .unwrap_or(false)
             .then(|| metrics.timer(STAGE_REVIEW_REQUEST_CHANGES));
+    verify_direct_canary_before_stage(
+        stage_config.as_ref(),
+        &github,
+        &gitlab,
+        &mut *queue,
+        &action_budget,
+        ReviewActionKind::RequestChanges,
+        ReviewStage::RequestChanges,
+    );
+    auth_stop(&mut auth_rejected)?;
     match request_changes(
         stage_config.as_ref(),
         &own_filings,
@@ -5416,6 +5551,18 @@ pub fn run_pipeline_once_with_state(
         }
     }
     drop(request_changes_timer);
+    run_direct_stage(
+        stage_config.as_ref(),
+        &github,
+        &gitlab,
+        &mut *queue,
+        review_ruleset_path,
+        dry_run,
+        &action_budget,
+        &freshness,
+        now,
+        true,
+    );
     auth_stop(&mut auth_rejected)?;
 
     // The review queue starts trivial-fix grace periods (step 7,
