@@ -307,6 +307,13 @@ pub(crate) trait DiscoveryRow {
     /// the listing carries fresh state, and only an open row of
     /// this arm classifies.
     fn leg_row_state(&self, forge: ForgeKind) -> LegRowState;
+    /// A multi-action OBS row: its summary target is only the
+    /// first action's, so scope cannot be decided from the
+    /// summary alone — the cap exempts it like an in-scope row
+    /// and the classifier judges every action.
+    fn multi_action(&self) -> bool {
+        false
+    }
 }
 
 /// What one listed row is for the leg that listed it.
@@ -339,6 +346,10 @@ impl DiscoveryRow for PullRequestSummary {
 
     fn handle(&self) -> String {
         self.reference.to_string()
+    }
+
+    fn multi_action(&self) -> bool {
+        self.action_count > 1 && matches!(self.reference, PullRequestRef::Obs(_))
     }
 
     fn leg_row_state(&self, forge: ForgeKind) -> LegRowState {
@@ -1122,7 +1133,9 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
     // last on a stale summary target still classifies on
     // its fresh detail target when the cap covers it.
     let mut rows = kept_rows;
-    rows.sort_by_cached_key(|row| !in_scope(row.target_repository(), packages));
+    rows.sort_by_cached_key(|row| {
+        !(in_scope(row.target_repository(), packages) || row.multi_action())
+    });
     let (kept, capped) = cap_leg(rows, row_limit, leg, host, packages, discovery);
     let truncated = capped || duplicate || malformed;
     let shown = kept.len();
@@ -1201,7 +1214,7 @@ fn cap_leg<R: DiscoveryRow>(
         None => total,
         Some(packages) => rows
             .iter()
-            .filter(|row| in_scope(row.target_repository(), Some(packages)))
+            .filter(|row| in_scope(row.target_repository(), Some(packages)) || row.multi_action())
             .count(),
     };
     let kept: Vec<R> = match packages {
@@ -1223,7 +1236,7 @@ fn cap_leg<R: DiscoveryRow>(
             let mut kept = Vec::with_capacity(total.min(row_limit.max(in_scope_total)));
             let mut out_kept = 0usize;
             for row in rows {
-                if in_scope(row.target_repository(), Some(packages)) {
+                if in_scope(row.target_repository(), Some(packages)) || row.multi_action() {
                     kept.push(row);
                 } else if out_kept < allowance {
                     out_kept += 1;
@@ -1716,15 +1729,74 @@ fn classify_obs(
     // summary target outside the queue proves nothing. A detail
     // target outside the queue drops the row — proven irrelevant
     // on fresh data. A detail target naming no package is kept.
-    if !in_scope(&pull_request.target.repository, packages) {
+    // The detail view carries only the first action's target:
+    // a multi-action request whose first action is out of
+    // scope may target a queued package on a later action, so
+    // the raw request is read and every action judged; a
+    // failed read is UNKNOWN, never a proven-irrelevant drop.
+    // Every in-scope target, not the first alone: a request
+    // targeting two queued packages buckets under both, or
+    // the gate files over it into the second. A multi-action
+    // request therefore always raw-reads, even when its first
+    // action is in scope.
+    let effective_targets: Vec<String> = if pull_request.action_count > 1 {
+        let PullRequestRef::Obs(id) = pull_request.reference else {
+            return;
+        };
+        let Some(request) = detail(
+            lookups,
+            max_detail_lookups,
+            &handle,
+            &summary.target.repository,
+            discovery,
+            || source.obs_request(id),
+        ) else {
+            return;
+        };
+        if request.id != id {
+            discovery.unknown_items.push(UnknownItem {
+                handle: handle.clone(),
+                target: summary.target.repository.clone(),
+                reason: format!("obs_request answered request {} for obs:{id}", request.id),
+            });
+            return;
+        }
+        let mut targets: Vec<String> = Vec::new();
+        for target in request
+            .actions
+            .iter()
+            .filter_map(crate::review_queue::obs_action_target_repository)
+            .filter(|target| in_scope(target, packages))
+        {
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+        targets
+    } else if in_scope(&pull_request.target.repository, packages) {
+        vec![pull_request.target.repository.clone()]
+    } else {
+        Vec::new()
+    };
+    if effective_targets.is_empty() {
         return;
     }
-    // The bucketed summary carries the detail target: membership
-    // was decided from the detail, so the stored package must be
-    // the detail-derived one, not the summary's stale name.
-    let mut summary = summary.clone();
-    summary.target = pull_request.target.clone();
-    let summary = &summary;
+    // One bucketed summary per effective target: membership
+    // was decided from the detail (or the watched actions),
+    // so the stored package must be that target's, not the
+    // summary's stale name.
+    let summaries: Vec<PullRequestSummary> = effective_targets
+        .iter()
+        .map(|target| {
+            let mut summary = summary.clone();
+            summary.target = pull_request.target.clone();
+            if *target != pull_request.target.repository {
+                summary.target.commit = None;
+            }
+            summary.target.repository = target.clone();
+            summary
+        })
+        .collect();
     // Bucket A: no reviewer asked, and the user maintains the target.
     // The target comes from the fetched detail, not the summary:
     // the list entry may predate a retarget. A target repository
@@ -1732,37 +1804,37 @@ fn classify_obs(
     // the item cannot be classified, so it is surfaced like the
     // maintainer-read failure below.
     if pull_request.reviews.is_empty() {
-        let Some((project, package)) =
-            split_repository(ForgeKind::Obs, &pull_request.target.repository)
-        else {
-            discovery.unknown_items.push(UnknownItem {
-                handle: handle.clone(),
-                target: pull_request.target.repository.clone(),
-                reason: "target repository is not project/package".to_string(),
-            });
-            return;
-        };
-        match user_maintains_package(
-            source,
-            user,
-            project,
-            package,
-            directory,
-            memberships,
-            lookups,
-            max_detail_lookups,
-        ) {
-            Ok(true) => {
-                discovery.bucket_a.push(summary.clone());
-            }
-            Ok(false) => {}
-            Err(reason) => {
-                crate::error::note_possible_auth_rejection(&reason);
+        for (target, summary) in effective_targets.iter().zip(&summaries) {
+            let Some((project, package)) = split_repository(ForgeKind::Obs, target) else {
                 discovery.unknown_items.push(UnknownItem {
                     handle: handle.clone(),
-                    target: pull_request.target.repository.clone(),
-                    reason,
+                    target: target.clone(),
+                    reason: "target repository is not project/package".to_string(),
                 });
+                continue;
+            };
+            match user_maintains_package(
+                source,
+                user,
+                project,
+                package,
+                directory,
+                memberships,
+                lookups,
+                max_detail_lookups,
+            ) {
+                Ok(true) => {
+                    discovery.bucket_a.push(summary.clone());
+                }
+                Ok(false) => {}
+                Err(reason) => {
+                    crate::error::note_possible_auth_rejection(&reason);
+                    discovery.unknown_items.push(UnknownItem {
+                        handle: handle.clone(),
+                        target: target.clone(),
+                        reason,
+                    });
+                }
             }
         }
         return;
@@ -1819,12 +1891,12 @@ fn classify_obs(
         }
     }
     if matched {
-        discovery.bucket_b.push(summary.clone());
+        discovery.bucket_b.extend(summaries);
     } else if let Some(reason) = unknown {
         crate::error::note_possible_auth_rejection(&reason);
         discovery.unknown_items.push(UnknownItem {
             handle: handle.clone(),
-            target: pull_request.target.repository.clone(),
+            target: effective_targets[0].clone(),
             reason,
         });
     }
@@ -5889,6 +5961,136 @@ mod tests {
         assert_eq!(discovery.bucket_a.len(), 1);
         assert_eq!(discovery.bucket_a[0].reference, PullRequestRef::Obs(12));
         assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn reviewer_multi_action_later_queued_action_buckets() {
+        // The detail target is only the first action's: a
+        // multi-action request targeting an unqueued package
+        // first and a queued one later buckets on the later
+        // action, stored package naming it.
+        let mut source = FakeSource::new(vec![]);
+        let mut item = summary(PullRequestRef::Obs(12), "alice", PullRequestStatus::Open);
+        item.target.repository = "devel:gcc/gcc".to_string();
+        item.action_count = 2;
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![item]));
+        let mut detail = pull_request(PullRequestRef::Obs(12), "alice", vec![], None);
+        detail.target.repository = "devel:gcc/gcc".to_string();
+        detail.action_count = 2;
+        source = source.with_show("obs:12", Ok(detail));
+        let xml = r#"<request creator="alice" id="12">
+  <action type="submit">
+    <source package="gcc" project="home:alice" rev="5" />
+    <target package="gcc" project="devel:gcc" />
+  </action>
+  <action type="submit">
+    <source package="foo" project="home:alice" rev="7" />
+    <target package="foo" project="devel:foo" />
+  </action>
+  <state name="review" when="2026-11-28T00:00:00" who="alice" />
+</request>"#;
+        source = source.with_obs_request(
+            12,
+            Ok(geectl::obs::parse_request(xml).expect("test request XML parses")),
+        );
+        source = source.with_maintainers(
+            "devel:foo",
+            "foo",
+            Ok(vec![NamedRole {
+                name: "carol".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }]),
+        );
+        let packages: BTreeSet<String> = ["foo".to_string()].into_iter().collect();
+        let mut lookups = 0usize;
+        let discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("carol"),
+            0,
+            10,
+            &mut lookups,
+            Some(&packages),
+        );
+        assert_eq!(discovery.bucket_a.len(), 1);
+        assert_eq!(discovery.bucket_a[0].reference, PullRequestRef::Obs(12));
+        assert_eq!(discovery.bucket_a[0].target.repository, "devel:foo/foo");
+        assert!(
+            discovery.unknown_items.is_empty(),
+            "{:?}",
+            discovery.unknown_items
+        );
+    }
+
+    #[test]
+    fn reviewer_multi_action_two_queued_targets_bucket_both() {
+        // Two queued targets on one request bucket under both
+        // packages, or the gate files over the second.
+        let mut source = FakeSource::new(vec![]);
+        let mut item = summary(PullRequestRef::Obs(12), "alice", PullRequestStatus::Open);
+        item.target.repository = "devel:foo/foo".to_string();
+        item.action_count = 2;
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![item]));
+        let mut detail = pull_request(PullRequestRef::Obs(12), "alice", vec![], None);
+        detail.target.repository = "devel:foo/foo".to_string();
+        detail.action_count = 2;
+        source = source.with_show("obs:12", Ok(detail));
+        let xml = r#"<request creator="alice" id="12">
+  <action type="submit">
+    <source package="foo" project="home:alice" rev="5" />
+    <target package="foo" project="devel:foo" />
+  </action>
+  <action type="submit">
+    <source package="bar" project="home:alice" rev="7" />
+    <target package="bar" project="devel:bar" />
+  </action>
+  <state name="review" when="2026-11-28T00:00:00" who="alice" />
+</request>"#;
+        source = source.with_obs_request(
+            12,
+            Ok(geectl::obs::parse_request(xml).expect("test request XML parses")),
+        );
+        for (project, package) in [("devel:foo", "foo"), ("devel:bar", "bar")] {
+            source = source.with_maintainers(
+                project,
+                package,
+                Ok(vec![NamedRole {
+                    name: "carol".to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                }]),
+            );
+        }
+        let packages: BTreeSet<String> =
+            ["foo".to_string(), "bar".to_string()].into_iter().collect();
+        let mut lookups = 0usize;
+        let discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("carol"),
+            0,
+            10,
+            &mut lookups,
+            Some(&packages),
+        );
+        let targets: Vec<&str> = discovery
+            .bucket_a
+            .iter()
+            .map(|summary| summary.target.repository.as_str())
+            .collect();
+        assert_eq!(targets, vec!["devel:foo/foo", "devel:bar/bar"]);
+        assert!(
+            discovery.unknown_items.is_empty(),
+            "{:?}",
+            discovery.unknown_items
+        );
     }
 
     #[test]

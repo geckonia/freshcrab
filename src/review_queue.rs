@@ -3763,6 +3763,15 @@ pub struct SignalSnapshot {
     /// did not judge.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub action_diffs: Vec<ActionDiffBinding>,
+    /// Every action's target repository, in server order,
+    /// preserved even when the snapshot is unknown (a failed
+    /// per-action diff read, a mixed-action request): the
+    /// gate indexes a record under every package it targets,
+    /// so an unknown multi-action snapshot never hides a
+    /// later action's package behind the bound one. Empty
+    /// for snapshots written before this field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_targets: Vec<String>,
 }
 
 fn default_action_count() -> usize {
@@ -3820,6 +3829,7 @@ impl SignalSnapshot {
             stamp_inputs: None,
             action_count: 1,
             action_diffs: Vec::new(),
+            action_targets: Vec::new(),
         }
     }
 }
@@ -8743,6 +8753,138 @@ fn in_scope(
     false
 }
 
+/// One OBS action's discovery endpoints: source repository,
+/// source revision, target repository. Every action variant
+/// names a target; only submit-like actions name a source
+/// package. A submit naming no target project has no endpoint.
+fn obs_action_discovery_endpoints(
+    action: &RequestAction,
+) -> Option<(String, Option<String>, String)> {
+    let repository = |project: &str, package: Option<&str>| match package {
+        Some(package) => format!("{project}/{package}"),
+        None => project.to_string(),
+    };
+    match action {
+        RequestAction::Submit { .. } => {
+            let (source_project, source_package, source_rev, target_project, target_package) =
+                obs_action_endpoints(action).ok()?;
+            Some((
+                format!("{source_project}/{source_package}"),
+                source_rev,
+                format!("{target_project}/{target_package}"),
+            ))
+        }
+        RequestAction::Delete {
+            target_project,
+            target_package,
+            ..
+        }
+        | RequestAction::AddRole {
+            target_project,
+            target_package,
+            ..
+        }
+        | RequestAction::SetBugowner {
+            target_project,
+            target_package,
+            ..
+        } => Some((
+            String::new(),
+            None,
+            repository(target_project, target_package.as_deref()),
+        )),
+        RequestAction::ChangeDevel {
+            source_project,
+            source_package,
+            target_project,
+            target_package,
+        } => Some((
+            format!("{source_project}/{source_package}"),
+            None,
+            format!("{target_project}/{target_package}"),
+        )),
+        RequestAction::MaintenanceIncident {
+            source_project,
+            source_package,
+            source_rev,
+            target_project,
+            target_package,
+            ..
+        }
+        | RequestAction::MaintenanceRelease {
+            source_project,
+            source_package,
+            source_rev,
+            target_project,
+            target_package,
+            ..
+        }
+        | RequestAction::Release {
+            source_project,
+            source_package,
+            source_rev,
+            target_project,
+            target_package,
+            ..
+        } => Some((
+            repository(source_project, source_package.as_deref()),
+            source_rev.clone(),
+            repository(target_project, target_package.as_deref()),
+        )),
+    }
+}
+
+/// One OBS action's target repository, for the
+/// reviewer-discovery classifier judging every action.
+pub(crate) fn obs_action_target_repository(action: &RequestAction) -> Option<String> {
+    obs_action_discovery_endpoints(action).map(|(_, _, target)| target)
+}
+
+/// The first action endpoint of a multi-action OBS request
+/// that is in watch scope, read from the raw request: the
+/// summary and unified `show` views carry only the first
+/// action's endpoints, so discovery judged on those alone
+/// misses a request whose first action targets an excluded
+/// or maintenance package but a later action a watched one.
+/// Exclusion and maintenance are judged per action through
+/// `in_scope`; watched if any action is watched. `Ok(None)`
+/// when no action is in scope; a failed or mismatched raw
+/// read is an error, never a silent scope drop.
+// The scope inputs ride flat, like `in_scope`.
+#[allow(clippy::too_many_arguments)]
+fn obs_watched_action_endpoints(
+    source: &dyn PullRequestSource,
+    id: u64,
+    reference: &PullRequestRef,
+    scopes: &std::collections::HashMap<ForgeKind, PreparedWatchScope>,
+    own_filings: &OwnFilingIdentities,
+    instance_url: &str,
+    queued_repositories: &BTreeSet<String>,
+) -> Result<Option<(String, Option<String>, String)>, GeectlError> {
+    let request = source.obs_request(id)?;
+    if request.id != id {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!("obs_request answered request {} for obs:{id}", request.id),
+        ));
+    }
+    Ok(request
+        .actions
+        .iter()
+        .filter_map(obs_action_discovery_endpoints)
+        .find(|(_, _, target_repository)| {
+            in_scope(
+                target_repository,
+                &None,
+                reference,
+                scopes,
+                own_filings,
+                instance_url,
+                queued_repositories,
+            )
+        }))
+}
+
 /// The acting-stage scope prepared for per-record questions:
 /// every forge's watch scope and the active queue entries'
 /// packages fold once here, so a stage asking once per record
@@ -8814,35 +8956,64 @@ impl PreparedReviewActionScope {
                     .filter(|target| !target.is_empty())
             })
             .unwrap_or_default();
-        let target = owned.as_str();
-        if target.is_empty() {
+        // Every action target the snapshot bound, beside the
+        // binding target: a multi-action request is in acting
+        // scope when any action is watched, exclusion and
+        // maintenance judged per action — never on the first
+        // action alone.
+        // The stored binding is stale evidence beside a fresh
+        // snapshot's per-action bindings: a request retargeted
+        // all-excluded must not admit on the binding it was
+        // discovered under. The binding leg serves only a
+        // record with no per-action bindings (single-action or
+        // no snapshot yet).
+        let mut targets: Vec<String> = Vec::new();
+        if let Some(snapshot) = &snapshot {
+            for binding in &snapshot.action_diffs {
+                if !binding.target_repository.is_empty()
+                    && !targets.contains(&binding.target_repository)
+                {
+                    targets.push(binding.target_repository.clone());
+                }
+            }
+        }
+        if targets.is_empty() && !owned.is_empty() {
+            targets.push(owned);
+        }
+        if targets.is_empty() {
             // No target to check against exclusions; only an
             // explicit package list excludes an unknown target.
             return self.scopes[&ForgeKind::Obs].packages_empty();
         }
         let target_branch = snapshot.and_then(|snapshot| snapshot.target_branch);
-        if is_pool_target(&target_branch) || is_maintenance_target(target) {
+        if is_pool_target(&target_branch) {
             return false;
         }
-        match record.backend.as_str() {
-            "bugzilla" => return self.scopes[&ForgeKind::Bugwarden].watched_bug(target),
-            "jira" => return self.scopes[&ForgeKind::Jira].admits_target(target),
-            "redmine" => return self.scopes[&ForgeKind::Redmine].admits_target(target),
-            _ => {}
-        }
-        let package = crate::ident::last_segment_package(target);
-        // Admission reads the record forge's identity rule:
-        // GitHub/Gitea/GitLab fold, OBS exact, an unparsable
-        // backend exact like OBS.
-        let forge = forge_of_backend(&record.backend);
-        let scope = &self.scopes[&forge];
-        if package.is_empty() || !scope.repository_in_scope(target, Some(package)) {
-            return false;
-        }
-        if scope.packages_empty() || scope.packages_contain(target) {
-            return true;
-        }
-        self.active_packages[&forge].contains(package)
+        targets.iter().any(|target| {
+            let target = target.as_str();
+            if is_maintenance_target(target) {
+                return false;
+            }
+            match record.backend.as_str() {
+                "bugzilla" => return self.scopes[&ForgeKind::Bugwarden].watched_bug(target),
+                "jira" => return self.scopes[&ForgeKind::Jira].admits_target(target),
+                "redmine" => return self.scopes[&ForgeKind::Redmine].admits_target(target),
+                _ => {}
+            }
+            let package = crate::ident::last_segment_package(target);
+            // Admission reads the record forge's identity rule:
+            // GitHub/Gitea/GitLab fold, OBS exact, an unparsable
+            // backend exact like OBS.
+            let forge = forge_of_backend(&record.backend);
+            let scope = &self.scopes[&forge];
+            if package.is_empty() || !scope.repository_in_scope(target, Some(package)) {
+                return false;
+            }
+            if scope.packages_empty() || scope.packages_contain(target) {
+                return true;
+            }
+            self.active_packages[&forge].contains(package)
+        })
     }
 }
 
@@ -9214,11 +9385,77 @@ fn discover_on_inner(
         };
         let item = match backend {
             PullRequestBackend::Obs => {
-                if !admit(
+                if admit(
                     &summary.reference,
                     &summary.target.repository,
                     &summary.target.branch,
                 ) {
+                    DiscoveredItem {
+                        reference: summary.reference.clone(),
+                        title: summary.title.clone(),
+                        author: summary.author.clone(),
+                        source_repository: summary.source.repository.clone(),
+                        source_commit: summary.source.commit.clone(),
+                        target_repository: summary.target.repository.clone(),
+                        target_commit: summary.target.commit.clone(),
+                    }
+                } else if summary.action_count > 1 {
+                    // The summary carries only the first
+                    // action's endpoints: a multi-action
+                    // request whose first action is excluded
+                    // or maintenance may still carry a later
+                    // watched action. Read the raw request and
+                    // judge every action; the binding names
+                    // the watched one. A failed read is
+                    // unresolved, never a silent scope drop.
+                    let PullRequestRef::Obs(id) = summary.reference else {
+                        continue;
+                    };
+                    match obs_watched_action_endpoints(
+                        source,
+                        id,
+                        &summary.reference,
+                        &scopes,
+                        &own_filing_identities,
+                        &instance.url,
+                        queued_repositories,
+                    ) {
+                        Ok(Some((source_repository, source_commit, target_repository))) => {
+                            if !admit(&summary.reference, &target_repository, &None) {
+                                continue;
+                            }
+                            DiscoveredItem {
+                                reference: summary.reference.clone(),
+                                title: summary.title.clone(),
+                                author: summary.author.clone(),
+                                source_repository,
+                                source_commit,
+                                target_repository,
+                                target_commit: None,
+                            }
+                        }
+                        Ok(None) => {
+                            if duplicate {
+                                warn_duplicate_summary_skipped(&handle, instance_alias);
+                            }
+                            continue;
+                        }
+                        Err(e) => {
+                            crate::error::note_geectl_auth_rejection(&e);
+                            if crate::error::geectl_refusal(&e).is_some() {
+                                arm_refused = true;
+                            }
+                            if !duplicate {
+                                report.unresolved += 1;
+                            }
+                            eprintln!(
+                                "warning: cannot read {} actions on {}: {e}; skipping (scope undecidable)",
+                                summary.reference, instance_alias
+                            );
+                            continue;
+                        }
+                    }
+                } else {
                     // Scope drops are silent; a repeat dropped
                     // here still counts unresolved, so the
                     // duplicate warning stands for it.
@@ -9226,15 +9463,6 @@ fn discover_on_inner(
                         warn_duplicate_summary_skipped(&handle, instance_alias);
                     }
                     continue;
-                }
-                DiscoveredItem {
-                    reference: summary.reference.clone(),
-                    title: summary.title.clone(),
-                    author: summary.author.clone(),
-                    source_repository: summary.source.repository.clone(),
-                    source_commit: summary.source.commit.clone(),
-                    target_repository: summary.target.repository.clone(),
-                    target_commit: summary.target.commit.clone(),
                 }
             }
             PullRequestBackend::Gitea => match source.show(&summary.reference) {
@@ -9468,6 +9696,10 @@ fn discover_on_inner(
                     // is in scope — an out-of-scope ref (whether
                     // the search returned it or omitted it) is left
                     // untouched; only its terminal state is tracked.
+                    let mut source_repository = pr.source.repository.clone();
+                    let mut source_commit = pr.source.commit.clone();
+                    let mut target_repository = pr.target.repository.clone();
+                    let mut target_commit = pr.target.commit.clone();
                     if !in_scope(
                         &pr.target.repository,
                         &pr.target.branch,
@@ -9477,7 +9709,53 @@ fn discover_on_inner(
                         &instance.url,
                         queued_repositories,
                     ) {
-                        continue;
+                        // The unified view carries only the
+                        // first action's endpoints, like the
+                        // discovery summary: a multi-action
+                        // request is still in scope when a
+                        // later action is watched, and the
+                        // refreshed binding names that action.
+                        let rescued = if pr.action_count > 1 {
+                            match &pr.reference {
+                                PullRequestRef::Obs(id) => {
+                                    match obs_watched_action_endpoints(
+                                        source,
+                                        *id,
+                                        &pr.reference,
+                                        &scopes,
+                                        &own_filing_identities,
+                                        &instance.url,
+                                        queued_repositories,
+                                    ) {
+                                        Ok(endpoints) => endpoints,
+                                        Err(e) => {
+                                            crate::error::note_geectl_auth_rejection(&e);
+                                            if crate::error::geectl_refusal(&e).is_some() {
+                                                arm_refused = true;
+                                            }
+                                            report.unresolved += 1;
+                                            eprintln!(
+                                                "warning: cannot read {} actions on {}: {e}; leaving it as is",
+                                                pr.reference, instance_alias
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        match rescued {
+                            Some((source, commit, target)) => {
+                                source_repository = source;
+                                source_commit = commit;
+                                target_repository = target;
+                                target_commit = None;
+                            }
+                            None => continue,
+                        }
                     }
                     let mut record = ReviewRecord::new(
                         &pr.reference.to_string(),
@@ -9486,10 +9764,10 @@ fn discover_on_inner(
                         &pr.title,
                         &pr.author,
                         Some(ReviewBinding {
-                            source_repository: pr.source.repository.clone(),
-                            source_commit: pr.source.commit.clone(),
-                            target_repository: pr.target.repository.clone(),
-                            target_commit: pr.target.commit.clone(),
+                            source_repository,
+                            source_commit,
+                            target_repository,
+                            target_commit,
                         }),
                     );
                     record.instance_url = instance.url.clone();
@@ -10415,11 +10693,17 @@ fn read_signals_prepared(
     // below, after the other signals are read.
     let mut obs_request: Option<Request> = None;
     let mut action_count = 1usize;
+    let mut action_targets: Vec<String> = Vec::new();
     let mut diff_bindings: Vec<ActionDiffBinding> = Vec::new();
     let mut action_cve_ids: Vec<String> = Vec::new();
     if let PullRequestRef::Obs(id) = &reference {
         let action_error = match source.obs_request(*id) {
             Ok(request) => {
+                action_targets = request
+                    .actions
+                    .iter()
+                    .filter_map(obs_action_target_repository)
+                    .collect();
                 let types: Vec<&str> = request
                     .actions
                     .iter()
@@ -10463,6 +10747,11 @@ fn read_signals_prepared(
             snapshot.freshness = freshness.to_string();
             snapshot.target_repository = pr.target.repository.clone();
             snapshot.target_branch = pr.target.branch.clone();
+            // Preserve every action target through the
+            // unknown snapshot: the gate must still candidate
+            // this record for a later action's package.
+            snapshot.action_count = action_targets.len().max(1);
+            snapshot.action_targets = action_targets;
             return snapshot;
         }
     }
@@ -10635,14 +10924,51 @@ fn read_signals_prepared(
         first_time_submitter: None,
     };
 
-    let package_name = package_of_target(record_forge(record), &pr.target.repository);
+    // The package signal names the bound action — the watched
+    // action discovery bound — else the first in-scope action,
+    // so a multi-action request admitted on a later watched
+    // action does not read as an earlier unwatched one;
+    // exclusion itself is judged per action below.
+    let chosen_target = record
+        .binding
+        .as_ref()
+        .map(|binding| &binding.target_repository)
+        .filter(|target| target_repositories.contains(target))
+        .cloned()
+        .or_else(|| {
+            target_repositories
+                .iter()
+                .find(|repository| {
+                    !is_maintenance_target(repository)
+                        && scopes[&record_forge(record)].repository_in_scope(
+                            repository,
+                            Some(package_of_target(record_forge(record), repository)),
+                        )
+                })
+                .cloned()
+        })
+        .or_else(|| {
+            target_repositories
+                .iter()
+                .find(|repository| {
+                    !is_maintenance_target(repository)
+                        && !scopes[&record_forge(record)]
+                            .excludes_name(package_of_target(record_forge(record), repository))
+                })
+                .cloned()
+        })
+        .unwrap_or_else(|| pr.target.repository.clone());
+    let package_name = package_of_target(record_forge(record), &chosen_target);
     let package = PackageSignal {
         package: package_name.to_string(),
         // The exclusion match admission and the search plan
         // read (`Config::excludes_name`): folded on a folding
         // forge, exact on OBS, so the snapshot never records
         // not-excluded for a record admission excluded.
-        is_excluded: Some(target_repositories.iter().any(|repository| {
+        // Excluded only when every action is excluded: one
+        // watched action beside an excluded one is in scope,
+        // judged per action like discovery admission.
+        is_excluded: Some(target_repositories.iter().all(|repository| {
             scopes[&record_forge(record)]
                 .excludes_name(package_of_target(record_forge(record), repository))
         })),
@@ -10799,7 +11125,11 @@ fn read_signals_prepared(
     SignalSnapshot {
         read_at: now_iso(),
         freshness: freshness.to_string(),
-        target_repository: pr.target.repository.clone(),
+        target_repository: if diff_bindings.is_empty() {
+            pr.target.repository.clone()
+        } else {
+            chosen_target
+        },
         target_branch: pr.target.branch.clone(),
         build,
         review,
@@ -10812,6 +11142,7 @@ fn read_signals_prepared(
         stamp_inputs,
         action_count,
         action_diffs: diff_bindings,
+        action_targets,
     }
 }
 
@@ -12024,15 +12355,36 @@ fn refresh_on(
         );
         if !snapshot.target_repository.is_empty()
             && let Ok(reference) = record.reference.parse::<PullRequestRef>()
-            && !in_scope(
-                &snapshot.target_repository,
-                &snapshot.target_branch,
-                &reference,
-                &scopes,
-                &own_filing_identities,
-                &instance.url,
-                queued_repositories,
-            )
+            && !std::iter::once(&snapshot.target_repository)
+                .chain(
+                    snapshot
+                        .action_diffs
+                        .iter()
+                        .map(|binding| &binding.target_repository),
+                )
+                // The stored binding is stale beside fresh
+                // per-action bindings (see the acting scope):
+                // it only proves scope when the snapshot bound
+                // no actions, as on an unknown multi-action
+                // snapshot discovered on a later watched action.
+                .chain(
+                    record
+                        .binding
+                        .iter()
+                        .filter(|_| snapshot.action_diffs.is_empty())
+                        .map(|binding| &binding.target_repository),
+                )
+                .any(|target| {
+                    in_scope(
+                        target,
+                        &snapshot.target_branch,
+                        &reference,
+                        &scopes,
+                        &own_filing_identities,
+                        &instance.url,
+                        queued_repositories,
+                    )
+                })
         {
             report.skipped_out_of_scope += 1;
             // The record retargeted out of scope: its last
@@ -12819,7 +13171,7 @@ fn reconcile_inputs(
             let binding_matches = record
                 .binding
                 .as_ref()
-                .is_some_and(|stored| binding_of(&fresh).matches_after_pin_merge(stored));
+                .is_some_and(|stored| binding_matches_fresh(source, &fresh, stored));
             ReconcileInputs::Ready(Box::new(fresh), binding_matches)
         }
         Err(e) if matches!(e.kind(), ErrorKind::NetworkError | ErrorKind::Timeout) => {
@@ -16461,9 +16813,7 @@ fn verify_canary_action(
     // stale by definition — a post-landing push moves it — and
     // the push cannot un-land the write. Only an Open request
     // must still read with the recorded binding.
-    if fresh.status == PullRequestStatus::Open
-        && !binding_of(&fresh).matches_after_pin_merge(binding)
-    {
+    if fresh.status == PullRequestStatus::Open && !binding_matches_fresh(source, &fresh, binding) {
         return Some("binding mismatch".to_string());
     }
     match kind {
@@ -16608,7 +16958,7 @@ fn verify_canary_action(
             let signal = parse_diff(&text);
             match follow_up_landed(
                 fresh.status,
-                binding_of(&fresh).matches_after_pin_merge(binding),
+                binding_matches_fresh(source, &fresh, binding),
                 &signal,
             ) {
                 LandedProof::Landed => None,
@@ -17181,7 +17531,7 @@ pub fn recheck_open_binding<'a>(
         );
         return Err(PreActSkip::Other);
     }
-    if !binding_of(&fresh).matches_after_pin_merge(stored_binding) {
+    if !binding_matches_fresh(source, &fresh, stored_binding) {
         eprintln!(
             "warning: binding for {} on {instance_alias} changed {since}; skipping{when}",
             record.reference
@@ -18440,6 +18790,53 @@ fn binding_of(pr: &PullRequest) -> ReviewBinding {
         target_repository: pr.target.repository.clone(),
         target_commit: pr.target.commit.clone(),
     }
+}
+
+/// Whether the stored binding still matches the fresh
+/// request: the unified view carries only the first action's
+/// endpoints, so a record bound to a later watched action
+/// never matches `binding_of` alone. A multi-action OBS
+/// request whose first action does not match is re-read raw
+/// and matches when any action's endpoints match the stored
+/// binding (missing pins merged, as `binding_of` compares).
+/// An unreadable raw request matches nothing: fail closed,
+/// never act unverified. Every pre-act, reconcile, canary,
+/// and follow-up binding check reads through here.
+fn binding_matches_fresh(
+    source: &dyn PullRequestSource,
+    fresh: &PullRequest,
+    stored: &ReviewBinding,
+) -> bool {
+    if binding_of(fresh).matches_after_pin_merge(stored) {
+        return true;
+    }
+    if fresh.action_count <= 1 {
+        return false;
+    }
+    let PullRequestRef::Obs(id) = fresh.reference else {
+        return false;
+    };
+    let request = match source.obs_request(id) {
+        Ok(request) if request.id == id => request,
+        Ok(_) => return false,
+        Err(e) => {
+            crate::error::note_geectl_auth_rejection(&e);
+            return false;
+        }
+    };
+    request
+        .actions
+        .iter()
+        .filter_map(obs_action_discovery_endpoints)
+        .any(|(source_repository, source_commit, target_repository)| {
+            ReviewBinding {
+                source_repository,
+                source_commit,
+                target_repository,
+                target_commit: None,
+            }
+            .matches_after_pin_merge(stored)
+        })
 }
 
 /// The one landing proof for a follow-up write, shared by the
@@ -20614,7 +21011,7 @@ pub fn follow_up_trivial_on(
         if !matches!(
             follow_up_landed(
                 fresh.status,
-                binding_of(&fresh).matches_after_pin_merge(stored_binding),
+                binding_matches_fresh(source, &fresh, stored_binding),
                 &fresh_diff
             ),
             LandedProof::NotLanded
@@ -32362,6 +32759,335 @@ mod tests {
         let _ = fs::remove_file(format!("{path}.lock"));
     }
 
+    fn obs_request_two_targets(id: u64, first: (&str, &str), second: (&str, &str)) -> Request {
+        let xml = format!(
+            r#"<request creator="someone" id="{id}">
+  <action type="submit">
+    <source package="{}" project="home:alice" rev="5" />
+    <target package="{}" project="{}" />
+  </action>
+  <action type="submit">
+    <source package="{}" project="home:alice" rev="7" />
+    <target package="{}" project="{}" />
+  </action>
+  <state name="review" when="2026-11-28T00:00:00" who="someone" />
+</request>"#,
+            first.1, first.1, first.0, second.1, second.1, second.0
+        );
+        parse_request(&xml).expect("test request XML parses")
+    }
+
+    #[test]
+    fn discover_on_obs_multi_action_later_watched_action_admits() {
+        // The summary carries only the first action's endpoints:
+        // an excluded or maintenance first action must not hide
+        // a later watched action. Exclusion and maintenance are
+        // judged per action; the binding names the watched one.
+        let path = tmp_path("obs-multi-action-discovery");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let config = test_config();
+        let mut excluded_first = summary(PullRequestRef::Obs(1), "gcc and foo", "devel:gcc/gcc");
+        excluded_first.action_count = 2;
+        let mut maintenance_first = summary(
+            PullRequestRef::Obs(2),
+            "update and foo",
+            "openSUSE:Leap:15.6:Update/foo",
+        );
+        maintenance_first.action_count = 2;
+        let mut all_excluded = summary(PullRequestRef::Obs(3), "gcc and kernel", "devel:gcc/gcc");
+        all_excluded.action_count = 2;
+        let mut unreadable = summary(PullRequestRef::Obs(4), "gcc and ?", "devel:gcc/gcc");
+        unreadable.action_count = 2;
+        let source = FakeSource::new(vec![
+            excluded_first,
+            maintenance_first,
+            all_excluded,
+            unreadable,
+        ])
+        .with_obs_request(
+            1,
+            Ok(obs_request_two_targets(
+                1,
+                ("devel:gcc", "gcc"),
+                ("devel:foo", "foo"),
+            )),
+        )
+        .with_obs_request(
+            2,
+            Ok(obs_request_two_targets(
+                2,
+                ("openSUSE:Leap:15.6:Update", "foo"),
+                ("devel:foo", "foo"),
+            )),
+        )
+        .with_obs_request(
+            3,
+            Ok(obs_request_two_targets(
+                3,
+                ("devel:gcc", "gcc"),
+                ("devel:kernel", "kernel"),
+            )),
+        )
+        .with_obs_request(4, Err(err(ErrorKind::ServerError, "request read failed")));
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(report.searched, 4);
+        assert_eq!(report.in_scope, 2);
+        assert_eq!(report.new_records, 2);
+        // The unreadable multi-action row is unresolved, never a
+        // silent scope drop.
+        assert_eq!(report.unresolved, 1);
+        for reference in ["obs:1", "obs:2"] {
+            let record = queue.find("default", reference).unwrap();
+            let binding = record.binding.as_ref().unwrap();
+            assert_eq!(binding.target_repository, "devel:foo/foo", "{reference}");
+            assert_eq!(binding.source_repository, "home:alice/foo", "{reference}");
+        }
+        assert!(queue.find("default", "obs:3").is_none());
+        assert!(queue.find("default", "obs:4").is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_recheck_multi_action_later_watched_action_refreshes() {
+        // The re-check `show` view also carries only the first
+        // action: a known record whose first action turned
+        // excluded still refreshes on its later watched action.
+        let path = tmp_path("obs-multi-action-recheck");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:5",
+            "default",
+            "obs",
+            "gcc and foo",
+            "someone",
+            Some(ReviewBinding {
+                source_repository: "home:alice/gcc".to_string(),
+                source_commit: None,
+                target_repository: "devel:gcc/gcc".to_string(),
+                target_commit: None,
+            }),
+        ));
+        let mut pr = fake_pr(
+            PullRequestRef::Obs(5),
+            PullRequestStatus::Open,
+            "devel:gcc/gcc",
+            None,
+        );
+        pr.action_count = 2;
+        let source = FakeSource::new(vec![])
+            .with_show("obs:5", Ok(pr))
+            .with_obs_request(
+                5,
+                Ok(obs_request_two_targets(
+                    5,
+                    ("devel:gcc", "gcc"),
+                    ("devel:foo", "foo"),
+                )),
+            );
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &test_config(),
+            &[],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(report.updated_records, 1);
+        let record = queue.find("default", "obs:5").unwrap();
+        assert_eq!(
+            record.binding.as_ref().unwrap().target_repository,
+            "devel:foo/foo"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn acting_scope_multi_action_any_watched_action_admits() {
+        // Acting scope judges every bound action target: an
+        // excluded first action beside a watched later one
+        // admits; all-excluded does not.
+        let binding = |target: &str| ActionDiffBinding {
+            source_repository: "home:alice/foo".to_string(),
+            source_srcmd5: None,
+            target_repository: target.to_string(),
+            target_srcmd5: None,
+        };
+        let record_with = |targets: Vec<ActionDiffBinding>| {
+            let mut record = ReviewRecord::new(
+                "obs:9",
+                "default",
+                "obs",
+                "multi",
+                "someone",
+                Some(ReviewBinding {
+                    source_repository: "home:alice/gcc".to_string(),
+                    source_commit: None,
+                    target_repository: "devel:gcc/gcc".to_string(),
+                    target_commit: None,
+                }),
+            );
+            let mut snapshot = SignalSnapshot::unknown(Vec::new());
+            snapshot.action_diffs = targets;
+            record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+            record
+        };
+        let scope = PreparedReviewActionScope::new(&test_config(), &[]);
+        assert!(scope.in_scope(&record_with(vec![
+            binding("devel:gcc/gcc"),
+            binding("devel:foo/foo"),
+        ])));
+        assert!(!scope.in_scope(&record_with(vec![
+            binding("devel:gcc/gcc"),
+            binding("devel:kernel/kernel"),
+        ])));
+        // A stale watched binding beside fresh all-excluded
+        // per-action bindings does not admit: the binding was
+        // devel:foo/foo at discovery, the request retargeted.
+        let mut stale = record_with(vec![
+            binding("devel:gcc/gcc"),
+            binding("devel:kernel/kernel"),
+        ]);
+        stale.binding.as_mut().unwrap().target_repository = "devel:foo/foo".to_string();
+        assert!(!scope.in_scope(&stale));
+    }
+
+    #[test]
+    fn binding_matches_fresh_multi_action_later_bound_action() {
+        // A record bound to the later watched action matches
+        // the fresh request through the raw read; an unreadable
+        // raw request matches nothing.
+        let stored = ReviewBinding {
+            source_repository: "home:alice/foo".to_string(),
+            source_commit: Some("7".to_string()),
+            target_repository: "devel:foo/foo".to_string(),
+            target_commit: None,
+        };
+        let mut fresh = fake_pr(
+            PullRequestRef::Obs(5),
+            PullRequestStatus::Open,
+            "devel:gcc/gcc",
+            None,
+        );
+        fresh.action_count = 2;
+        let source = FakeSource::new(vec![]).with_obs_request(
+            5,
+            Ok(obs_request_two_targets(
+                5,
+                ("devel:gcc", "gcc"),
+                ("devel:foo", "foo"),
+            )),
+        );
+        assert!(binding_matches_fresh(&source, &fresh, &stored));
+        let unreadable = FakeSource::new(vec![]);
+        assert!(!binding_matches_fresh(&unreadable, &fresh, &stored));
+    }
+
+    #[test]
+    fn read_signals_multi_submit_excluded_first_action_not_excluded() {
+        // Exclusion is per action: gcc first, foo second reads
+        // as the watched foo submission, not excluded.
+        let mut diffs = two_submit_action_diffs();
+        diffs[0].source.repository = "home:alice/gcc".to_string();
+        diffs[0].target.repository = "devel:gcc/gcc".to_string();
+        if let Some(diff) = &mut diffs[0].diff {
+            if let Some(old) = &mut diff.old {
+                old.project = "devel:gcc".to_string();
+                old.package = "gcc".to_string();
+            }
+            if let Some(new) = &mut diff.new {
+                new.package = "gcc".to_string();
+            }
+        }
+        diffs[1].source.repository = "home:alice/foo".to_string();
+        diffs[1].target.repository = "devel:foo/foo".to_string();
+        if let Some(diff) = &mut diffs[1].diff {
+            if let Some(old) = &mut diff.old {
+                old.project = "devel:foo".to_string();
+                old.package = "foo".to_string();
+            }
+            if let Some(new) = &mut diff.new {
+                new.package = "foo".to_string();
+            }
+        }
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_obs_request(
+                123,
+                Ok(obs_request_two_targets(
+                    123,
+                    ("devel:gcc", "gcc"),
+                    ("devel:foo", "foo"),
+                )),
+            )
+            .with_action_diffs("obs:123", Ok(diffs))
+            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
+            .with_maintainers("devel:gcc", "gcc", Ok(vec![]))
+            .with_maintainers("devel:foo", "foo", Ok(vec![]));
+        let snapshot = read_signals(
+            &source,
+            &signal_record("obs:123", "obs"),
+            &test_config(),
+            &OwnFilingIdentities::prepare(&[]),
+            "test-token",
+            &mut GroupDirectory::new(&source),
+            &GroupMembershipCache::new(),
+        );
+        assert_eq!(snapshot.action_count, 2);
+        assert_eq!(snapshot.package.package, "foo");
+        assert_eq!(snapshot.package.is_excluded, Some(false));
+        assert_eq!(snapshot.target_repository, "devel:foo/foo");
+
+        // Explicit packages: an unwatched non-excluded first
+        // action (bar) beside the watched foo still reads as
+        // foo, never bar.
+        let mut diffs = two_submit_action_diffs();
+        diffs.swap(0, 1);
+        diffs[0].index = 0;
+        diffs[1].index = 1;
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_obs_request(
+                123,
+                Ok(obs_request_two_targets(
+                    123,
+                    ("devel:bar", "bar"),
+                    ("devel:foo", "foo"),
+                )),
+            )
+            .with_action_diffs("obs:123", Ok(diffs))
+            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
+            .with_maintainers("devel:bar", "bar", Ok(vec![]))
+            .with_maintainers("devel:foo", "foo", Ok(vec![]));
+        let mut config = test_config();
+        config.packages = vec!["devel:foo/foo".to_string()];
+        let snapshot = read_signals(
+            &source,
+            &signal_record("obs:123", "obs"),
+            &config,
+            &OwnFilingIdentities::prepare(&[]),
+            "test-token",
+            &mut GroupDirectory::new(&source),
+            &GroupMembershipCache::new(),
+        );
+        assert_eq!(snapshot.package.package, "foo");
+        assert_eq!(snapshot.target_repository, "devel:foo/foo");
+    }
+
     #[test]
     fn discover_on_drops_wrong_arm_closed_and_duplicate_summaries() {
         // The OBS search asked for open OBS rows: a Gitea
@@ -35403,6 +36129,7 @@ mod tests {
             stamp_inputs: None,
             action_count: 1,
             action_diffs: Vec::new(),
+            action_targets: Vec::new(),
             validator: ValidatorSignal::default(),
         };
         let json = serde_json::to_string(&snapshot).unwrap();
@@ -44321,6 +45048,7 @@ mod tests {
             stamp_inputs: None,
             action_count: 1,
             action_diffs: Vec::new(),
+            action_targets: Vec::new(),
             // A graded clean run: the fixture is the green record,
             // and the unknown case is pinned by its own tests.
             validator: ValidatorSignal::clean(Some("srcmd5".to_string()), None),

@@ -8838,16 +8838,85 @@ impl PreparedGateReviews {
         index
     }
 
-    /// The index key for one record: the package its binding
-    /// targets, or `None` for an always-candidate (no
-    /// binding, or a target naming no package).
-    fn key(record: &ReviewRecord) -> Option<String> {
-        let binding = record.binding.as_ref()?;
-        split_repository(
-            forge_of_backend(&record.backend),
-            &binding.target_repository,
-        )
-        .map(|(_, target)| target.to_string())
+    /// Every target repository a record names: its binding
+    /// plus every per-action binding its snapshot carries, so
+    /// a multi-action record bound to one queued package is
+    /// still a candidate for the other.
+    fn targets(record: &ReviewRecord) -> Vec<String> {
+        let mut targets: Vec<String> = Vec::new();
+        if let Some(binding) = &record.binding
+            && !binding.target_repository.is_empty()
+        {
+            targets.push(binding.target_repository.clone());
+        }
+        if let Some(snapshot) = Self::snapshot(record) {
+            for target in std::iter::once(snapshot.target_repository)
+                .chain(snapshot.action_targets)
+                .chain(
+                    snapshot
+                        .action_diffs
+                        .into_iter()
+                        .map(|binding| binding.target_repository),
+                )
+            {
+                if !target.is_empty() && !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
+        }
+        targets
+    }
+
+    /// True when the record snapshot cannot prove its
+    /// complete action targets: missing or unparsable, or
+    /// an unknown snapshot written before every action
+    /// target was preserved (read errors, no action
+    /// targets). Such an OBS record may target packages
+    /// its binding does not name, so it is always a gate
+    /// candidate and the gate leg live-reads its actions.
+    /// A clean snapshot written by current code carries
+    /// action_targets, so it never widens to those.
+    fn snapshot_incomplete(record: &ReviewRecord) -> bool {
+        record.backend == "obs"
+            && match Self::snapshot(record) {
+                None => true,
+                Some(snapshot) => {
+                    snapshot.action_targets.is_empty()
+                        && snapshot.action_diffs.is_empty()
+                        && !snapshot.read_errors.is_empty()
+                }
+            }
+    }
+
+    fn snapshot(record: &ReviewRecord) -> Option<crate::review_queue::SignalSnapshot> {
+        record.signal_snapshot.as_ref().and_then(|stored| {
+            serde_json::from_value::<crate::review_queue::SignalSnapshot>(stored.clone()).ok()
+        })
+    }
+
+    /// The index keys for one record: the package of every
+    /// target it names, or `None` for an always-candidate
+    /// (no target, or a target naming no package).
+    fn keys(record: &ReviewRecord) -> Option<Vec<String>> {
+        // An OBS record with no readable snapshot may target
+        // packages its binding does not name (a multi-action
+        // request before its first refresh): always a
+        // candidate, and the gate leg live-reads its actions.
+        if Self::snapshot_incomplete(record) {
+            return None;
+        }
+        let targets = Self::targets(record);
+        if targets.is_empty() {
+            return None;
+        }
+        let mut keys: Vec<String> = Vec::new();
+        for target in &targets {
+            let (_, package) = split_repository(forge_of_backend(&record.backend), target)?;
+            if !keys.iter().any(|key| key == package) {
+                keys.push(package.to_string());
+            }
+        }
+        Some(keys)
     }
 
     fn refresh(&mut self, queue: &Queue) {
@@ -8860,12 +8929,15 @@ impl PreparedGateReviews {
         }
         for (offset, record) in records.iter().skip(self.prepared_len).enumerate() {
             let position = self.prepared_len + offset;
-            match Self::key(record) {
-                Some(package) => self
-                    .by_target_package
-                    .entry(package)
-                    .or_default()
-                    .push(position),
+            match Self::keys(record) {
+                Some(packages) => {
+                    for package in packages {
+                        self.by_target_package
+                            .entry(package)
+                            .or_default()
+                            .push(position);
+                    }
+                }
                 None => self.always.push(position),
             }
         }
@@ -8897,9 +8969,11 @@ impl PreparedGateReviews {
             // targeting this package or its devel name) reads
             // as the scan would read it; anything else means
             // the records moved under the index.
-            let valid = match Self::key(record) {
+            let valid = match Self::keys(record) {
                 None => true,
-                Some(target) => target == package || target == devel_package,
+                Some(targets) => targets
+                    .iter()
+                    .any(|target| target == package || target == devel_package),
             };
             if !valid {
                 return (0..records.len()).collect();
@@ -10196,9 +10270,12 @@ impl GateSource for PipelineGateSource<'_, '_> {
             if !self.instance_in_gate_scope(entry, &record.instance) {
                 continue;
             }
-            let Some(binding) = &record.binding else {
+            if record.binding.is_none()
+                && PreparedGateReviews::targets(record).is_empty()
+                && !PreparedGateReviews::snapshot_incomplete(record)
+            {
                 continue;
-            };
+            }
             // The target names the devel package when the devel
             // package is renamed, so a record matches the Factory
             // name or the devel name: filtering on the Factory
@@ -10207,19 +10284,94 @@ impl GateSource for PipelineGateSource<'_, '_> {
             // it fails the gate closed instead of being silently
             // skipped — filing over a record the gate cannot read
             // would submit on top of an unknown in-flight update.
-            let Some((project, target)) = split_repository(
-                forge_of_backend(&record.backend),
-                &binding.target_repository,
-            ) else {
-                input_errors.push(format!(
-                    "unparsable target repository for review record {}: {:?}",
-                    record.reference, binding.target_repository
-                ));
+            // Every target the record names (binding plus
+            // per-action bindings): a multi-action record
+            // bound to another package still gates this one
+            // when a later action targets it, and the live
+            // read below then fails closed on its shape.
+            let targets = PreparedGateReviews::targets(record);
+            let mut matched: Option<(String, String, String)> = None;
+            let mut unparsable: Option<String> = None;
+            for repository in &targets {
+                match split_repository(forge_of_backend(&record.backend), repository) {
+                    Some((project, target)) => {
+                        if (target == package || target == devel_package.as_str())
+                            && matched.is_none()
+                        {
+                            matched =
+                                Some((project.to_string(), target.to_string(), repository.clone()));
+                        }
+                    }
+                    None => unparsable = Some(repository.clone()),
+                }
+            }
+            let matched = match matched {
+                Some(matched) => Some(matched),
+                // No readable snapshot: the binding alone
+                // cannot prove this record does not target the
+                // package on a later action. Live-read the raw
+                // request and match any action target; the OBS
+                // leg below then fails closed on its shape.
+                None if PreparedGateReviews::snapshot_incomplete(record) => {
+                    let id = ForgeKind::Obs
+                        .strip_handle_prefix(&record.reference)
+                        .and_then(|rest| rest.parse::<u64>().ok());
+                    match (id, self.instance_obs.get(&record.instance)) {
+                        (Some(id), Some(instance_obs)) => {
+                            let client = crate::credential_policy::SshPullRequestClient::new(
+                                Some(*instance_obs),
+                                None,
+                            );
+                            match client.obs_request(id) {
+                                Ok(request) => request
+                                    .actions
+                                    .iter()
+                                    .filter_map(crate::review_queue::obs_action_target_repository)
+                                    .find_map(|repository| {
+                                        let (project, target) =
+                                            split_repository(ForgeKind::Obs, &repository)?;
+                                        let (project, target) =
+                                            (project.to_string(), target.to_string());
+                                        (target == package || target == devel_package.as_str())
+                                            .then_some((project, target, repository))
+                                    }),
+                                Err(e) if e.kind() == ErrorKind::AuthFailed => {
+                                    return Err(GateError::Auth(format!(
+                                        "cannot read obs:{id}: {e}"
+                                    )));
+                                }
+                                Err(e) => {
+                                    input_errors.push(format!("cannot read obs:{id}: {e}"));
+                                    continue;
+                                }
+                            }
+                        }
+                        (None, _) => {
+                            input_errors
+                                .push(format!("malformed OBS reference: {}", record.reference));
+                            continue;
+                        }
+                        (Some(id), None) => {
+                            input_errors.push(format!(
+                                "cannot read obs:{id}: no OBS client for instance {}",
+                                record.instance
+                            ));
+                            continue;
+                        }
+                    }
+                }
+                None => None,
+            };
+            let Some((project, target, matched_repository)) = matched else {
+                if let Some(repository) = unparsable {
+                    input_errors.push(format!(
+                        "unparsable target repository for review record {}: {:?}",
+                        record.reference, repository
+                    ));
+                }
                 continue;
             };
-            if target != package && target != devel_package.as_str() {
-                continue;
-            }
+            let (project, target) = (project.as_str(), target.as_str());
             // A DUE forward verdict on a matching record means the
             // devel update is stranded: the submitter evaluated it
             // as due to forward, so the gate reports it instead of
@@ -10308,14 +10460,11 @@ impl GateSource for PipelineGateSource<'_, '_> {
                     let is_own = obs_user_for(&record.instance)
                         .as_deref()
                         .is_some_and(|user| user == record.author.as_str());
-                    if target_project(ForgeKind::Obs, &binding.target_repository) == FACTORY_PROJECT
-                    {
+                    if target_project(ForgeKind::Obs, &matched_repository) == FACTORY_PROJECT {
                         outgoing.push(record.reference.clone());
                     } else if is_own {
                         own_incoming.push(record.reference.clone());
-                    } else if target_project(ForgeKind::Obs, &binding.target_repository)
-                        == devel_project
-                    {
+                    } else if target_project(ForgeKind::Obs, &matched_repository) == devel_project {
                         if !contributor_set.contains(record.reference.as_str()) {
                             foreign_in_flight.push(record.reference.clone());
                         }
@@ -21669,7 +21818,7 @@ mod gate_tests {
     }
 
     fn obs_record(reference: &str, instance: &str, author: &str, target: &str) -> ReviewRecord {
-        ReviewRecord::new(
+        let mut record = ReviewRecord::new(
             reference,
             instance,
             "obs",
@@ -21680,7 +21829,14 @@ mod gate_tests {
                 target_repository: target.to_string(),
                 ..Default::default()
             }),
-        )
+        );
+        // A refreshed record carries a snapshot naming its
+        // target; a record without one is an always-candidate.
+        let mut snapshot = crate::review_queue::SignalSnapshot::unknown(Vec::new());
+        snapshot.target_repository = target.to_string();
+        snapshot.action_targets = vec![target.to_string()];
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        record
     }
 
     fn gitea_record(reference: &str, instance: &str, author: &str, target: &str) -> ReviewRecord {
@@ -21765,6 +21921,67 @@ mod gate_tests {
         // candidates and the swapped-out other record drops.
         queue.reviews_mut().swap(0, 4);
         assert_eq!(index.candidates(&queue, "foo", "foo"), vec![0, 1, 2, 3]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gate_reviews_index_multi_action_record_candidates_for_every_target() {
+        // A record bound to foo whose snapshot binds a second
+        // action targeting bar is a gate candidate for bar
+        // too, not only for its binding package.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let mut record = obs_record("obs:1", "api", "alice", "devel:foo/foo");
+        let mut snapshot = crate::review_queue::SignalSnapshot::unknown(Vec::new());
+        snapshot.action_diffs = vec![
+            crate::review_queue::ActionDiffBinding {
+                source_repository: "home:alice/foo".to_string(),
+                source_srcmd5: None,
+                target_repository: "devel:foo/foo".to_string(),
+                target_srcmd5: None,
+            },
+            crate::review_queue::ActionDiffBinding {
+                source_repository: "home:alice/bar".to_string(),
+                source_srcmd5: None,
+                target_repository: "devel:bar/bar".to_string(),
+                target_srcmd5: None,
+            },
+        ];
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        queue.reviews_mut().push(record);
+        let mut index = PreparedGateReviews::prepare(&queue);
+        assert_eq!(index.candidates(&queue, "foo", "foo"), vec![0]);
+        assert_eq!(index.candidates(&queue, "bar", "bar"), vec![0]);
+        assert!(index.candidates(&queue, "baz", "baz").is_empty());
+        // An unknown snapshot preserving every action target
+        // (failed per-action diff read) still candidates the
+        // non-bound package; no snapshot at all is an
+        // always-candidate the gate live-reads.
+        let mut unknown = obs_record("obs:2", "api", "alice", "devel:bar/bar");
+        let mut snapshot = crate::review_queue::SignalSnapshot::unknown(vec!["x".to_string()]);
+        snapshot.action_targets = vec!["devel:foo/foo".to_string(), "devel:bar/bar".to_string()];
+        unknown.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        queue.reviews_mut().push(unknown);
+        let mut no_snapshot = obs_record("obs:3", "api", "alice", "devel:bar/bar");
+        no_snapshot.signal_snapshot = None;
+        queue.reviews_mut().push(no_snapshot);
+        let mut index = PreparedGateReviews::prepare(&queue);
+        assert_eq!(index.candidates(&queue, "foo", "foo"), vec![0, 1, 2]);
+        assert_eq!(index.candidates(&queue, "baz", "baz"), vec![2]);
+        // An unknown snapshot with read errors and no action
+        // targets (request read failed, or written before
+        // targets were preserved) cannot prove completeness:
+        // always a candidate. A binding-less snapshot-less
+        // record likewise.
+        let mut failed = obs_record("obs:4", "api", "alice", "devel:bar/bar");
+        let snapshot = crate::review_queue::SignalSnapshot::unknown(vec!["x".to_string()]);
+        failed.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        queue.reviews_mut().push(failed);
+        queue.reviews_mut().push(ReviewRecord::new(
+            "obs:5", "api", "obs", "update", "alice", None,
+        ));
+        let mut index = PreparedGateReviews::prepare(&queue);
+        assert_eq!(index.candidates(&queue, "baz", "baz"), vec![2, 3, 4]);
         let _ = std::fs::remove_file(&path);
     }
 
