@@ -86,6 +86,7 @@ use crate::review_queue::{
 use crate::sources::jira::{JiraSource, jira_credentials};
 use crate::sources::redmine::{RedmineSource, redmine_api_key};
 use crate::sources::{ForgeKind, SourceHealth};
+use crate::worker::public_escalation_reason;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::pull_request::{
     PullRequestBackend, PullRequestSearch, PullRequestSearchResult, PullRequestStatus,
@@ -1703,6 +1704,37 @@ pub fn dispatch_orphan_entries(
 /// so a pending entry carrying one shows no ask here.
 fn open_item_json(entry: &QueueEntry, now: u64) -> serde_json::Value {
     let waiting = entry.status == "escalated";
+    // Worker text leaves the store scrubbed exactly as the
+    // served API record scrubs it: an OCR NO-GO excerpt
+    // collapses, ordinary text crosses verbatim.
+    let events: Vec<crate::queue::QueueEvent> = entry
+        .events
+        .iter()
+        .map(|event| {
+            let mut event = event.clone();
+            event.blocker = event
+                .blocker
+                .as_deref()
+                .map(public_escalation_reason)
+                .map(str::to_owned);
+            event.ask = event
+                .ask
+                .as_deref()
+                .map(public_escalation_reason)
+                .map(str::to_owned);
+            event.options = event
+                .options
+                .iter()
+                .map(|option| public_escalation_reason(option).to_owned())
+                .collect();
+            event.next = event
+                .next
+                .as_deref()
+                .map(public_escalation_reason)
+                .map(str::to_owned);
+            event
+        })
+        .collect();
     serde_json::json!({
         "package": entry.package,
         "batch_id": entry.batch_id,
@@ -1713,9 +1745,15 @@ fn open_item_json(entry: &QueueEntry, now: u64) -> serde_json::Value {
         "phase": Queue::board_phase(entry),
         "step": entry.lock.as_ref().and_then(|lock| lock.step.clone()),
         "agent": entry.lock.as_ref().map(|lock| lock.locked_by.clone()),
-        "blocker": entry.escalation_reason,
+        "blocker": entry
+            .escalation_reason
+            .as_deref()
+            .map(public_escalation_reason),
         "ask": if waiting {
-            entry.handoff.as_ref().map(|handoff| handoff.unknown.clone())
+            entry
+                .handoff
+                .as_ref()
+                .map(|handoff| public_escalation_reason(&handoff.unknown).to_owned())
         } else {
             None
         },
@@ -1723,7 +1761,13 @@ fn open_item_json(entry: &QueueEntry, now: u64) -> serde_json::Value {
             entry
                 .handoff
                 .as_ref()
-                .map(|handoff| handoff.options.clone())
+                .map(|handoff| {
+                    handoff
+                        .options
+                        .iter()
+                        .map(|option| public_escalation_reason(option).to_owned())
+                        .collect::<Vec<_>>()
+                })
                 .unwrap_or_default()
         } else {
             Vec::new()
@@ -1747,7 +1791,7 @@ fn open_item_json(entry: &QueueEntry, now: u64) -> serde_json::Value {
             .collect::<Vec<_>>(),
         "stale": Queue::board_stale(entry, now),
         "updated_at": entry.updated_at,
-        "events": entry.events,
+        "events": events,
     })
 }
 
@@ -2620,7 +2664,7 @@ fn batch_json(batch: &BatchRecord, data: &StatusData) -> serde_json::Value {
                 "package": outcome.package,
                 "state": outcome.state,
                 "step": outcome.step,
-                "detail": outcome.detail,
+                "detail": public_escalation_reason(&outcome.detail),
             })
         }).collect::<Vec<_>>(),
         "branch_project": batch.branch_project,
@@ -2675,8 +2719,11 @@ fn batch_json(batch: &BatchRecord, data: &StatusData) -> serde_json::Value {
             "committed_output_tokens": reservation.committed.output,
         },
         "blocking_member": batch.blocking_member,
-        "escalation_reason": batch.escalation_reason,
-        "decision": batch.decision,
+        "escalation_reason": batch
+            .escalation_reason
+            .as_deref()
+            .map(public_escalation_reason),
+        "decision": batch.decision.as_deref().map(public_escalation_reason),
         "decided_by": batch.decided_by,
         "fingerprint": format!("batch:{}", batch.id),
         "updated_at": batch.updated_at,
@@ -3315,7 +3362,10 @@ fn escalated_batch_row(batch: &BatchRecord) -> String {
 /// The escalation reason as a row suffix: ` — <reason>` when the
 /// row carries one, empty otherwise.
 fn escalation_reason_suffix(reason: Option<&str>) -> String {
-    let reason = reason.map(strip_newlines).unwrap_or_default();
+    let reason = reason
+        .map(public_escalation_reason)
+        .map(strip_newlines)
+        .unwrap_or_default();
     if reason.is_empty() {
         String::new()
     } else {
@@ -3591,12 +3641,13 @@ fn parked_row(record: &ReviewRecord) -> String {
     match parked_follow_up_intent(record) {
         Some(intent) => format!(
             "{location} parked \u{2014} intent {} (reconcile candidate)",
-            strip_newlines(&intent)
+            strip_newlines(public_escalation_reason(&intent))
         ),
         None => {
             let reason = record
                 .escalation_reason
                 .as_deref()
+                .map(public_escalation_reason)
                 .map(strip_newlines)
                 .unwrap_or_default();
             let reason = if reason.is_empty() {
@@ -8669,6 +8720,110 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
         let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn status_surfaces_scrub_ocr_excerpts_like_the_api() {
+        // The status text and JSON leave the queue store for
+        // the operator (and the orchestrator reading
+        // `status --json`), so worker text carrying an OCR
+        // NO-GO excerpt collapses there exactly as on the
+        // served API record; ordinary reasons cross verbatim.
+        let mut entry = QueueEntry::new(
+            "alpha",
+            "1",
+            "2",
+            "event",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        entry.status = "escalated".to_string();
+        entry.escalation_reason = Some("OCR NO-GO SECRET-REASON".to_string());
+        let mut handoff = crate::queue::HandoffRecord::new(
+            crate::queue::HandoffKind::Human,
+            "fixing",
+            crate::queue::HandoffProgress::default(),
+            Vec::new(),
+            "OCR NO-GO SECRET-ASK",
+            "evidence",
+            1,
+            "worker-1",
+            None,
+        );
+        handoff.options = vec![
+            "OCR NO-GO SECRET-OPTION".to_string(),
+            "retry the build".to_string(),
+        ];
+        entry.handoff = Some(handoff);
+        entry.events.push(crate::queue::QueueEvent {
+            time: "100".to_string(),
+            package: "alpha".to_string(),
+            instance: String::new(),
+            from: "updating".to_string(),
+            to: "escalated".to_string(),
+            event: "ask".to_string(),
+            agent: "worker-1".to_string(),
+            blocker: Some("OCR NO-GO SECRET-EVENT-BLOCKER".to_string()),
+            ask: Some("OCR NO-GO SECRET-EVENT-ASK".to_string()),
+            options: vec!["OCR NO-GO SECRET-EVENT-OPTION".to_string()],
+            next: Some("OCR NO-GO SECRET-EVENT-NEXT".to_string()),
+        });
+        let doc = open_item_json(&entry, 200).to_string();
+        for marker in [
+            "SECRET-REASON",
+            "SECRET-ASK",
+            "SECRET-OPTION",
+            "SECRET-EVENT-BLOCKER",
+            "SECRET-EVENT-ASK",
+            "SECRET-EVENT-OPTION",
+            "SECRET-EVENT-NEXT",
+        ] {
+            assert!(!doc.contains(marker), "{marker} crossed status JSON: {doc}");
+        }
+        assert!(doc.contains("OCR NO-GO (see OCR findings)"));
+        assert!(doc.contains("retry the build"));
+        assert!(!escalated_row(&entry).contains("SECRET-REASON"));
+        let mut record = ReviewRecord::new("obs:9", "default", "obs", "bump foo", "alice", None);
+        record.escalation_reason = Some("OCR NO-GO SECRET-RECORD-REASON".to_string());
+        assert!(!escalated_record_row(&record).contains("SECRET-RECORD-REASON"));
+        assert!(!parked_row(&record).contains("SECRET-RECORD-REASON"));
+        let batch: BatchRecord = serde_json::from_value(serde_json::json!({
+            "id": "batch-escalated",
+            "devel_project": "KDE:Gear",
+            "factory_version": "1.0",
+            "upstream_version": "2.0",
+            "members": ["foo"],
+            "status": "escalated",
+            "escalation_reason": "OCR NO-GO SECRET-BATCH-REASON",
+            "decision": "OCR NO-GO SECRET-BATCH-DECISION",
+            "member_outcomes": [{
+                "package": "foo",
+                "state": "failed",
+                "step": "validate",
+                "detail": "OCR NO-GO SECRET-OUTCOME-DETAIL"
+            }],
+            "created_at": "100",
+            "updated_at": "100"
+        }))
+        .unwrap();
+        assert!(!escalated_batch_row(&batch).contains("SECRET-BATCH-REASON"));
+        let data = StatusData::load(
+            &missing_queue_path(),
+            &missing_config_path(),
+            &shipped_ruleset_path(),
+        );
+        let doc = batch_json(&batch, &data).to_string();
+        for marker in [
+            "SECRET-BATCH-REASON",
+            "SECRET-BATCH-DECISION",
+            "SECRET-OUTCOME-DETAIL",
+        ] {
+            assert!(!doc.contains(marker), "{marker} crossed batch JSON: {doc}");
+        }
+        assert!(doc.contains("OCR NO-GO (see OCR findings)"));
+        // An ordinary reason crosses verbatim on every row.
+        entry.escalation_reason = Some("needs a human".to_string());
+        assert!(escalated_row(&entry).contains("needs a human"));
     }
 
     #[test]
