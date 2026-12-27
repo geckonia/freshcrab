@@ -71,6 +71,15 @@ pub const BROKEN_DURATION_SECS: u64 = BROKEN_DURATION_DAYS * 24 * 60 * 60;
 /// candidate, capped or not.
 pub const MAX_INTEGRATED_BROKEN_DATED_PER_PROJECT: usize = 32;
 
+/// How many partial-repository broken packages per project the
+/// sweep dates from job history for the aging view. Same bound
+/// and rationale as the integrated cap: dating is report-only
+/// fan-out, capped; partial packages past the cap are still
+/// listed, undated, and counted in `partial_dating_truncated`.
+/// Classification is never capped, and no enforcement reads the
+/// partial disposition.
+pub const MAX_PARTIAL_BROKEN_DATED_PER_PROJECT: usize = 32;
+
 /// Fail when the sweep deadline has passed: the bounded
 /// stage check the sweep loops share (between projects,
 /// between candidate packages, and inside every fan-out —
@@ -230,6 +239,49 @@ fn settled_failure_codes(entries: &[MatrixEntry]) -> Option<Vec<String>> {
         }
     }
     Some(codes)
+}
+
+/// One counting repository's settled verdict for one package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SettledRepoState {
+    /// Every status a settled failure: the failure codes.
+    Failure(Vec<String>),
+    /// Settled success evidence and no failure: at least one
+    /// `succeeded`, every other status `succeeded`, `excluded`,
+    /// or `disabled` (an architecture the package does not
+    /// build for does not unbuild the ones it does).
+    Healthy,
+    /// Anything else — missing, unsettled, neutral or waiting,
+    /// mixed success and failure, or only excluded/disabled:
+    /// no verdict, and a package with an unproven counting
+    /// repository is listed neither as broken everywhere nor
+    /// as partial.
+    Unproven,
+}
+
+fn settled_repo_state(entries: Option<&[MatrixEntry]>) -> SettledRepoState {
+    let Some(entries) = entries.filter(|entries| !entries.is_empty()) else {
+        return SettledRepoState::Unproven;
+    };
+    if let Some(codes) = settled_failure_codes(entries) {
+        return SettledRepoState::Failure(codes);
+    }
+    let mut any_success = false;
+    for (_, settled, status) in entries {
+        if !settled {
+            return SettledRepoState::Unproven;
+        }
+        match status.code.as_str() {
+            "succeeded" => any_success = true,
+            "excluded" | "disabled" => {}
+            _ => return SettledRepoState::Unproven,
+        }
+    }
+    if any_success {
+        SettledRepoState::Healthy
+    } else {
+        SettledRepoState::Unproven
+    }
 }
 
 /// True when `project` is a Tumbleweed-family build target: the
@@ -449,8 +501,7 @@ pub struct LongBrokenPackage {
     pub failures: Vec<RepoFailure>,
 }
 
-/// Why a package failing in every counting repository is or is
-/// not long-broken.
+/// Why a broken package is or is not long-broken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrokenDisposition {
@@ -465,12 +516,20 @@ pub enum BrokenDisposition {
     /// success inside the threshold, an undated success, or a
     /// history window that does not reach back past it.
     NotSustained,
+    /// Failing in only some counting repositories while still
+    /// building in the rest: read-only aging surface, never
+    /// long-broken and never enforcement input, whatever its
+    /// integration history.
+    PartialRepository,
 }
 
 /// One package currently failing in every repository that counts
-/// for it, whatever its disposition: the project-health surface
-/// the aging view derives from. A package failing in only some
-/// counting repositories is not listed here.
+/// for it, or in only some of them while still building in the
+/// rest (`PartialRepository`), whatever its disposition: the
+/// project-health surface the aging view derives from. A
+/// package with any counting repository unproven — missing,
+/// neutral, waiting, dirty, or mixed success/failure — is not
+/// listed: partial means every counting repository judged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BrokenPackage {
     /// The swept project.
@@ -488,9 +547,13 @@ pub struct BrokenPackage {
     /// that vetoed sustained duration: the per-repository
     /// evidence is then partial and no age is claimed.
     pub failures_dated: bool,
-    /// The failure evidence, one entry per repository that
-    /// counts.
+    /// The failure evidence, one entry per failing counting
+    /// repository.
     pub failures: Vec<RepoFailure>,
+    /// Counting repositories where the package still builds
+    /// (settled success evidence). Empty unless the
+    /// disposition is `PartialRepository`.
+    pub healthy_repositories: Vec<String>,
 }
 
 /// The hygiene findings for one project.
@@ -503,11 +566,15 @@ pub struct ProjectHygiene {
     /// Long-broken never-integrated packages in the project.
     pub long_broken_packages: Vec<LongBrokenPackage>,
     /// Every package failing in every counting repository,
-    /// long-broken or not, sorted by package.
+    /// long-broken or not, plus partial-repository failures,
+    /// sorted by package.
     pub broken_packages: Vec<BrokenPackage>,
     /// Integrated broken packages listed undated because the
     /// per-project dating cap was reached.
     pub dating_truncated: usize,
+    /// Partial-repository broken packages listed undated
+    /// because the per-project dating cap was reached.
+    pub partial_dating_truncated: usize,
 }
 
 /// The hygiene report: one entry per swept project.
@@ -549,16 +616,19 @@ pub struct BrokenAgingEntry {
     /// Why it is or is not long-broken.
     pub disposition: BrokenDisposition,
     /// Days since the most recent dated successful build in a
-    /// counting repository: a lower bound on how long the
-    /// package has been broken everywhere. None when dating
+    /// failing counting repository: a lower bound on how long
+    /// the package has been broken there. None when dating
     /// was partial or capped, when no counting repository
     /// dated a success in the fetched window, or when the
     /// dated success is after the report time; the age is
     /// then unknown, never guessed or overstated.
     pub min_age_days: Option<u64>,
-    /// The failure codes seen across the counting
+    /// The failure codes seen across the failing counting
     /// repositories, sorted and deduplicated.
     pub codes: Vec<String>,
+    /// Counting repositories where the package still builds.
+    /// Empty unless the disposition is `PartialRepository`.
+    pub healthy_repositories: Vec<String>,
 }
 
 /// Broken-package counts by minimum-age bucket. Only the
@@ -593,6 +663,10 @@ pub struct BrokenAgingReport {
     /// per-project dating cap was reached, summed over the
     /// swept projects. Their age is unknown, not zero.
     pub dating_truncated: usize,
+    /// Partial-repository broken packages listed undated
+    /// because a per-project dating cap was reached, summed
+    /// over the swept projects. Their age is unknown.
+    pub partial_dating_truncated: usize,
 }
 
 impl BrokenAgingReport {
@@ -634,6 +708,7 @@ impl BrokenAgingReport {
                         .filter(|last| *last <= generated_unix)
                         .map(|last| (generated_unix - last) / (24 * 60 * 60)),
                     codes,
+                    healthy_repositories: package.healthy_repositories.clone(),
                 }
             })
             .collect();
@@ -661,6 +736,10 @@ impl BrokenAgingReport {
             dating_truncated: projects
                 .iter()
                 .map(|project| project.dating_truncated)
+                .sum(),
+            partial_dating_truncated: projects
+                .iter()
+                .map(|project| project.partial_dating_truncated)
                 .sum(),
         }
     }
@@ -855,6 +934,7 @@ struct BrokenSweep {
     long_broken: Vec<LongBrokenPackage>,
     broken: Vec<BrokenPackage>,
     dating_truncated: usize,
+    partial_dating_truncated: usize,
 }
 
 /// Date `failures` from job history: read every failing
@@ -1059,26 +1139,31 @@ fn sweep_long_broken_with_meta(
     let mut broken: Vec<BrokenPackage> = Vec::new();
     let mut dated_integrated = 0usize;
     let mut dating_truncated = 0usize;
+    let mut dated_partial = 0usize;
+    let mut partial_dating_truncated = 0usize;
     for package in &packages {
         check_sweep_deadline(deadline)?;
         let in_factory = factory_packages.contains(package);
-        // Settled failure evidence in every repository that counts
-        // for this package, excluding Tumbleweed for a devel-only
-        // package. A repository without it — missing, neutral,
-        // waiting, dirty, or a success — vetoes the listing:
-        // broken means failing everywhere that counts.
+        // Every repository that counts for this package,
+        // excluding Tumbleweed for a devel-only package, judged
+        // settled: failing, healthy, or unproven. Any unproven
+        // counting repository — missing, neutral, waiting,
+        // dirty, mixed — lists nothing, neither broken
+        // everywhere nor partial: fail closed.
         let mut failures: Vec<RepoFailure> = Vec::new();
+        let mut healthy_repositories: Vec<String> = Vec::new();
         let mut unproven = false;
         for repo in &meta.repositories {
             if in_factory || !is_tumbleweed[&repo.name] {
                 let entries = by_repo_package.get(&(repo.name.clone(), package.clone()));
-                match entries.and_then(|entries| settled_failure_codes(entries)) {
-                    Some(codes) => failures.push(RepoFailure {
+                match settled_repo_state(entries.map(Vec::as_slice)) {
+                    SettledRepoState::Failure(codes) => failures.push(RepoFailure {
                         repository: repo.name.clone(),
                         codes,
                         last_success_unix: None,
                     }),
-                    None => {
+                    SettledRepoState::Healthy => healthy_repositories.push(repo.name.clone()),
+                    SettledRepoState::Unproven => {
                         unproven = true;
                         break;
                     }
@@ -1086,6 +1171,46 @@ fn sweep_long_broken_with_meta(
             }
         }
         if unproven || failures.is_empty() {
+            continue;
+        }
+        if !healthy_repositories.is_empty() {
+            // Partial-repository failure: still building
+            // somewhere that counts, so never long-broken and
+            // no enforcement consumer. Report-only dating of
+            // the failing repositories under its own cap; a
+            // caller discarding the broken surface
+            // (`date_integrated` false) skips it entirely, and
+            // no integration search is read — the disposition
+            // is partial either way.
+            if !date_integrated {
+                continue;
+            }
+            let failures_dated = if dated_partial < MAX_PARTIAL_BROKEN_DATED_PER_PROJECT {
+                dated_partial += 1;
+                date_failures(
+                    obs,
+                    project,
+                    package,
+                    &by_repo_package,
+                    &mut failures,
+                    now_unix,
+                    deadline,
+                    false,
+                )?;
+                true
+            } else {
+                partial_dating_truncated += 1;
+                false
+            };
+            broken.push(BrokenPackage {
+                project: project.to_string(),
+                package: package.clone(),
+                in_factory,
+                disposition: BrokenDisposition::PartialRepository,
+                failures_dated,
+                failures,
+                healthy_repositories,
+            });
             continue;
         }
         // Never-integrated is the cheap veto: one request search
@@ -1123,6 +1248,7 @@ fn sweep_long_broken_with_meta(
                 disposition: BrokenDisposition::Integrated,
                 failures_dated,
                 failures,
+                healthy_repositories: Vec::new(),
             });
             continue;
         }
@@ -1161,6 +1287,7 @@ fn sweep_long_broken_with_meta(
             disposition,
             failures_dated,
             failures,
+            healthy_repositories: Vec::new(),
         });
     }
     long_broken.sort_by(|a, b| a.package.cmp(&b.package));
@@ -1169,6 +1296,7 @@ fn sweep_long_broken_with_meta(
         long_broken,
         broken,
         dating_truncated,
+        partial_dating_truncated,
     })
 }
 
@@ -1225,6 +1353,7 @@ fn sweep_project_with_deadline(
         long_broken_packages: sweep.long_broken,
         broken_packages: sweep.broken,
         dating_truncated: sweep.dating_truncated,
+        partial_dating_truncated: sweep.partial_dating_truncated,
     })
 }
 
@@ -2555,6 +2684,7 @@ mod tests {
             in_factory: true,
             disposition: BrokenDisposition::LongBroken,
             failures_dated: true,
+            healthy_repositories: Vec::new(),
             failures: vec![
                 RepoFailure {
                     repository: "openSUSE_Tumbleweed".to_string(),
@@ -2601,6 +2731,7 @@ mod tests {
                     },
                 ],
                 dating_truncated: 3,
+                partial_dating_truncated: 2,
             }],
         );
         let names: Vec<&str> = report
@@ -2625,6 +2756,7 @@ mod tests {
         assert_eq!(report.aging.buckets.days_365_plus, 1);
         assert_eq!(report.aging.buckets.unknown_age, 3);
         assert_eq!(report.aging.dating_truncated, 3);
+        assert_eq!(report.aging.partial_dating_truncated, 2);
         assert_eq!(
             report.aging.entries[4].disposition,
             BrokenDisposition::NotSustained
@@ -2700,6 +2832,46 @@ mod tests {
                 (String::from("aarch64"), true, status("foo", "unresolvable"),),
             ]),
             Some(vec!["failed".to_string(), "unresolvable".to_string()])
+        );
+    }
+
+    #[test]
+    fn settled_repo_state_judges_healthy_only_on_settled_success() {
+        let entry =
+            |settled: bool, code: &str| (String::from("x86_64"), settled, status("foo", code));
+        assert_eq!(settled_repo_state(None), SettledRepoState::Unproven);
+        assert_eq!(settled_repo_state(Some(&[])), SettledRepoState::Unproven);
+        assert_eq!(
+            settled_repo_state(Some(&[entry(true, "failed")])),
+            SettledRepoState::Failure(vec!["failed".to_string()])
+        );
+        // Success beside excluded/disabled architectures is
+        // healthy; only excluded/disabled is no evidence.
+        assert_eq!(
+            settled_repo_state(Some(&[
+                entry(true, "succeeded"),
+                entry(true, "excluded"),
+                entry(true, "disabled"),
+            ])),
+            SettledRepoState::Healthy
+        );
+        assert_eq!(
+            settled_repo_state(Some(&[entry(true, "excluded")])),
+            SettledRepoState::Unproven
+        );
+        // Mixed success/failure, waiting, and unsettled success
+        // are all unproven, never healthy or partial evidence.
+        assert_eq!(
+            settled_repo_state(Some(&[entry(true, "succeeded"), entry(true, "failed"),])),
+            SettledRepoState::Unproven
+        );
+        assert_eq!(
+            settled_repo_state(Some(&[entry(true, "succeeded"), entry(true, "blocked"),])),
+            SettledRepoState::Unproven
+        );
+        assert_eq!(
+            settled_repo_state(Some(&[entry(false, "succeeded")])),
+            SettledRepoState::Unproven
         );
     }
 
@@ -5643,6 +5815,166 @@ mod tests {
         assert_eq!(report.aging.entries[1].min_age_days, None);
         assert_eq!(report.projects[0].broken_packages.len(), 2);
         assert_eq!(report.aging.dating_truncated, 0);
+    }
+
+    #[test]
+    fn aging_surfaces_partial_repository_broken_packages() {
+        // bar is in Factory: unresolvable on Tumbleweed while
+        // still building on Leap. It is not broken everywhere,
+        // so never long-broken, but the partial failure must
+        // surface and age in the report. foo is devel-only and
+        // builds on Leap, its only counting repository, so its
+        // Tumbleweed failure lists nothing.
+        let results = format!(
+            "<resultlist state=\"abc\">{}{}</resultlist>",
+            mut_cell_xml(
+                "leap",
+                "devel:foo",
+                "published",
+                &[("foo", "succeeded"), ("bar", "succeeded")],
+            ),
+            mut_cell_xml(
+                "tw",
+                "devel:foo",
+                "published",
+                &[("foo", "failed"), ("bar", "unresolvable")],
+            ),
+        );
+        let dated_success = mut_jobhist_xml(&[
+            ("unresolvable", MUT_NOW - 1000),
+            ("succeeded", MUT_NOW - 200 * 24 * 60 * 60),
+        ]);
+        let http = mut_long_broken_http(&results)
+            .with(
+                &mut_meta_url("devel:foo"),
+                &mut_meta_xml(
+                    "devel:foo",
+                    &[
+                        ("leap", &[("openSUSE:Leap:15.6", "standard")]),
+                        ("tw", &[("openSUSE:Tumbleweed", "standard")]),
+                    ],
+                ),
+            )
+            .with(
+                &mut_meta_url("openSUSE:Leap:15.6"),
+                &mut_meta_xml("openSUSE:Leap:15.6", &[("standard", &[])]),
+            )
+            .with(
+                &mut_meta_url("openSUSE:Tumbleweed"),
+                &mut_meta_xml("openSUSE:Tumbleweed", &[("standard", &[])]),
+            )
+            .with(&mut_jobhist_url("tw", "bar"), &dated_success);
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let factory: HashSet<String> = ["bar".to_string()].into_iter().collect();
+        let report = HygieneReport::new(
+            MUT_NOW,
+            vec![sweep_project(&obs, "devel:foo", &factory, MUT_NOW).unwrap()],
+        );
+        assert!(report.projects[0].long_broken_packages.is_empty());
+        let names: Vec<&str> = report
+            .aging
+            .entries
+            .iter()
+            .map(|entry| entry.package.as_str())
+            .collect();
+        assert_eq!(names, ["bar"], "{:?}", report.aging.entries);
+        assert_eq!(report.aging.entries[0].min_age_days, Some(200));
+        assert_eq!(report.aging.entries[0].codes, ["unresolvable".to_string()]);
+        assert_eq!(
+            report.aging.entries[0].disposition,
+            BrokenDisposition::PartialRepository
+        );
+        assert_eq!(
+            report.aging.entries[0].healthy_repositories,
+            ["leap".to_string()]
+        );
+        assert_eq!(report.projects[0].broken_packages.len(), 1);
+        assert_eq!(
+            report.projects[0].broken_packages[0].healthy_repositories,
+            ["leap".to_string()]
+        );
+        assert_eq!(report.projects[0].partial_dating_truncated, 0);
+        assert_eq!(report.aging.partial_dating_truncated, 0);
+        // Partial classification needs no integration search:
+        // the disposition is partial either way.
+        assert_eq!(get_count(&http, &mut_search_url("bar")), 0);
+    }
+
+    #[test]
+    fn partial_broken_dating_cap_lists_the_rest_undated() {
+        // One past the cap: every partial candidate is listed,
+        // the sorted prefix is dated, the rest is counted as
+        // partial-dating-truncated with no age claimed and its
+        // history never read.
+        let count = MAX_PARTIAL_BROKEN_DATED_PER_PROJECT + 1;
+        let names: Vec<String> = (0..count).map(|index| format!("pkg{index:02}")).collect();
+        let directory = format!(
+            "<directory>{}</directory>",
+            names
+                .iter()
+                .map(|name| format!("<entry name=\"{name}\"/>"))
+                .collect::<String>()
+        );
+        let healthy: Vec<(&str, &str)> = names
+            .iter()
+            .map(|name| (name.as_str(), "succeeded"))
+            .collect();
+        let failing: Vec<(&str, &str)> = names
+            .iter()
+            .map(|name| (name.as_str(), "unresolvable"))
+            .collect();
+        let results = format!(
+            "<resultlist state=\"abc\">{}{}</resultlist>",
+            mut_cell_xml("leap", "devel:foo", "published", &healthy),
+            mut_cell_xml("tw", "devel:foo", "published", &failing)
+        );
+        let dated = mut_jobhist_xml(&[
+            ("unresolvable", MUT_NOW - 1000),
+            ("succeeded", MUT_NOW - 200 * 24 * 60 * 60),
+        ]);
+        let mut http = crate::http::FakeHttpClient::new()
+            .with("https://api.opensuse.org/source/devel:foo", &directory)
+            .with(
+                "https://api.opensuse.org/build/devel:foo/_result?multibuild=1&locallink=1",
+                &results,
+            );
+        for name in &names {
+            http = http.with(&mut_jobhist_url("tw", name), &dated);
+        }
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let sweep = sweep_long_broken_with_meta(
+            &obs,
+            "devel:foo",
+            MUT_NOW,
+            &mut_long_broken_meta(),
+            &mut SweepCaches {
+                factory: Some(names.iter().cloned().collect()),
+                ..Default::default()
+            },
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(sweep.long_broken.is_empty());
+        assert_eq!(sweep.broken.len(), count);
+        assert!(sweep.broken.iter().all(|package| package.disposition
+            == BrokenDisposition::PartialRepository
+            && package.healthy_repositories == ["leap".to_string()]));
+        assert_eq!(sweep.partial_dating_truncated, 1);
+        assert_eq!(sweep.dating_truncated, 0);
+        assert!(
+            sweep.broken[..count - 1]
+                .iter()
+                .all(|package| package.failures_dated)
+        );
+        let undated = &sweep.broken[count - 1];
+        assert_eq!(undated.package, names[count - 1]);
+        assert!(!undated.failures_dated);
+        assert_eq!(undated.failures[0].last_success_unix, None);
+        assert_eq!(
+            get_count(&http, &mut_jobhist_url("tw", &names[count - 1])),
+            0
+        );
     }
 
     #[test]
