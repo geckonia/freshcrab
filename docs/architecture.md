@@ -1797,14 +1797,19 @@ runs the same body on its weekly timer by default.
   search.
 - **Broken packages and aging.** The report also lists every package
   failing in every counting repository, with its disposition
-  (`long_broken`, `integrated`, or `not_sustained`), and an aging
-  view over them: oldest first by minimum age in days, with age
-  buckets. Integrated packages are dated from job history under a
-  per-project cap (32); past the cap they are listed undated and
-  counted in `dating_truncated`. Partial or capped dating claims
-  no age. The aging view feeds no enforcement decision; the
-  long-broken subset above is what enforcement reads. A package
-  failing in only some counting repositories is not listed.
+  (`long_broken`, `integrated`, or `not_sustained`), plus packages
+  failing in only some counting repositories while still building
+  in the rest (`partial_repository`, with the healthy repositories
+  named), and an aging view over them: oldest first by minimum age
+  in days, with age buckets. A package with any counting
+  repository unproven — missing, neutral, waiting, dirty, or mixed
+  success/failure — is listed neither way. Integrated and partial
+  packages are dated from job history under per-project caps (32
+  each); past a cap they are listed undated and counted in
+  `dating_truncated` / `partial_dating_truncated`. Partial or
+  capped dating claims no age. The aging view feeds no enforcement
+  decision; the long-broken subset above is what enforcement
+  reads.
 - **Delete reverse dependencies.** Enforcement deletes a qualified
   package only when the shared delete-rdeps judge (`src/rdeps.rs`)
   clears it: geectl `whatdependson` over every repository of the

@@ -1262,6 +1262,7 @@ fn due_partition() -> HygienePartition {
             }],
             broken_packages: Vec::new(),
             dating_truncated: 0,
+            partial_dating_truncated: 0,
         }],
     );
     let plan = plan_cleanup(&report, &[]);

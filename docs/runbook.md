@@ -1857,10 +1857,14 @@ reporting an unchecked result.
 - **Broken packages and aging.** The report's `broken_packages`
   lists every package failing in every counting repository, long-
   broken or not, each with a disposition (`long_broken`,
-  `integrated`, `not_sustained`); the top-level `aging` view orders
-  them oldest first with age buckets. Integrated packages are
-  dated from job history up to 32 per project; the rest are listed
-  undated and counted in `dating_truncated`, with no age claimed.
+  `integrated`, `not_sustained`), plus `partial_repository`
+  packages failing in only some counting repositories while still
+  building in the rest (named in `healthy_repositories`); the
+  top-level `aging` view orders them oldest first with age
+  buckets. Integrated and partial packages are dated from job
+  history up to 32 per project each; the rest are listed undated
+  and counted in `dating_truncated` / `partial_dating_truncated`,
+  with no age claimed. Partial packages feed no enforcement.
 
 ## Check a forward with `freshcrab forward-check`
 
