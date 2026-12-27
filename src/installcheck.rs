@@ -1703,16 +1703,18 @@ impl<'a> ProviderLookup<'a> {
 /// provider that conflicts with or obsoletes the requirer
 /// does not make the requirement installable. A provider
 /// from the candidate set itself is a sibling output of
-/// the same source build: a name match satisfies an
-/// intra-source requirement without the version or
-/// co-installability test, whose published shapes the
-/// snapshot replay carries (a `-lang` sibling requiring
-/// the base name at the build version against the
-/// sibling's unversioned alias provide, and a dictionary
+/// the same source build: an intra-source requirement
+/// still takes the version test, and skips only the
+/// obsoletes half of co-installability, whose published
+/// shape the snapshot replay carries (a dictionary
 /// sibling requiring the base package that obsoletes a
-/// virtual provide the sibling carries). Sibling
-/// consistency is the build's and staging's evidence;
-/// the candidate against the target stays strict.
+/// virtual provide the sibling carries; a `-lang`
+/// sibling's base-name equality against the sibling's
+/// unversioned alias already satisfies by name). An
+/// explicit Conflicts between siblings is not that
+/// shape and still refuses. Sibling consistency beyond
+/// that is the build's and staging's evidence; the
+/// candidate against the target stays strict.
 fn requirement_satisfied(
     cell_arch: &str,
     requirer: &Parsed<'_>,
@@ -1725,12 +1727,38 @@ fn requirement_satisfied(
         if !std::ptr::eq(*provider, requirer) && !arch_in_cell(cell_arch, &provider.pkg.arch) {
             continue;
         }
-        if requirer.target_idx.is_none() && provider.target_idx.is_none() && cap.name == req.name {
-            return Some(true);
-        }
         match req.satisfied_by(cap) {
             Some(true) => {
                 if std::ptr::eq(*provider, requirer) {
+                    return Some(true);
+                }
+                if requirer.target_idx.is_none() && provider.target_idx.is_none() {
+                    // Sibling outputs: obsoletes between them
+                    // is the recorded dictionary shape, but
+                    // an explicit Conflicts either way is
+                    // not. Unparsable conflicts text is
+                    // unknown, never a guessed pass.
+                    let mut conflict_unknown = false;
+                    let mut conflicts = false;
+                    for (caps, other) in [
+                        (&requirer.conflicts, *provider),
+                        (&provider.conflicts, requirer),
+                    ] {
+                        for conflict_cap in caps.iter() {
+                            match cap_names(conflict_cap, other, index) {
+                                Some(true) => conflicts = true,
+                                Some(false) => {}
+                                None => conflict_unknown = true,
+                            }
+                        }
+                    }
+                    if conflicts {
+                        continue;
+                    }
+                    if conflict_unknown {
+                        unknown = true;
+                        continue;
+                    }
                     return Some(true);
                 }
                 match co_installable(requirer, provider, index) {
@@ -3984,7 +4012,7 @@ mod tests {
     }
 
     #[test]
-    fn versioned_requirement_needs_versioned_provide() {
+    fn unversioned_provide_satisfies_versioned_requirement() {
         let mut cand = pkg("foo", "2.0-1");
         cand.requires = vec!["bar >= 2.0".to_string()];
         // The unversioned alias satisfies by name; the
@@ -4051,6 +4079,52 @@ mod tests {
             ),
             CheckOutcome::Pass
         );
+    }
+
+    #[test]
+    fn candidate_sibling_version_mismatch_fails() {
+        // A sibling provide is still version-tested: the
+        // intra-source shape skips obsoletes only,
+        // never `satisfied_by`.
+        let mut app = pkg("app", "2.0-1");
+        app.requires = vec!["foo >= 99".to_string()];
+        let mut foo = pkg("foo", "1.0-1");
+        foo.provides = vec!["foo = 1.0".to_string()];
+        assert!(matches!(
+            outcome(
+                vec![app, foo],
+                vec![pkg("app", "1.0-1"), pkg("foo", "1.0-1")]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+    }
+
+    #[test]
+    fn candidate_sibling_explicit_conflict_fails() {
+        // The recorded dictionary shape obsoletes a virtual
+        // provide; an explicit Conflicts between siblings
+        // is not that shape and must not pass, in either
+        // direction.
+        for provider_conflicts in [true, false] {
+            let mut app = pkg("app", "2.0-1");
+            app.requires = vec!["foo".to_string()];
+            let mut foo = pkg("foo", "2.0-1");
+            if provider_conflicts {
+                foo.conflicts = vec!["app".to_string()];
+            } else {
+                app.conflicts = vec!["foo".to_string()];
+            }
+            assert!(
+                matches!(
+                    outcome(
+                        vec![app, foo],
+                        vec![pkg("app", "1.0-1"), pkg("foo", "1.0-1")]
+                    ),
+                    CheckOutcome::Fail { .. }
+                ),
+                "provider_conflicts={provider_conflicts}"
+            );
+        }
     }
 
     #[test]
