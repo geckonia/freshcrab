@@ -884,8 +884,20 @@ pub struct ReviewRecord {
     pub grace_periods: GracePeriods,
     /// When the record was last checked against the server (epoch
     /// seconds, like `updated_at`). Empty when never checked.
+    /// Ingest bumps this on every sighting: it is the
+    /// ingest-seen stamp, never a rotation key.
     #[serde(default)]
     pub last_checked: String,
+    /// The direct detail-refresh rotation stamp (epoch seconds,
+    /// like `updated_at`; empty when the detail was never
+    /// refreshed). Only `refresh_direct_signals` writes it, on
+    /// every detail attempt it spends budget on, monotonically
+    /// across attempts — ingest upserts never bump or clear it,
+    /// so the refresh rotation survives the daemon cycle's
+    /// ingest-before-refresh order. Records written before the
+    /// field existed load empty and rotate first.
+    #[serde(default)]
+    pub last_detail_refresh: String,
     /// The assignment lock for this record (the daemon's item
     /// locking, see `crate::queue::ItemLock`): who holds it, since
     /// when, and when it last made progress. None when unassigned.
@@ -1268,6 +1280,7 @@ impl ReviewRecord {
             audit_log: Vec::new(),
             grace_periods: GracePeriods::default(),
             last_checked: now.clone(),
+            last_detail_refresh: String::new(),
             lock: None,
             pending_action_intent: None,
             attempts: 0,
@@ -8956,6 +8969,28 @@ fn obs_watched_action_endpoints(
         }))
 }
 
+/// The target repository and number a record's reference
+/// itself names: `github:owner/repo#7`, `gitea:owner/repo#7`,
+/// `gitlab:group/sub/project!7`. Ingest builds the reference
+/// from the polled target, so it names the target before any
+/// binding or snapshot exists. OBS, Bugzilla, Jira, and
+/// Redmine references name no target repository.
+fn reference_target_number(record: &ReviewRecord) -> Option<(String, u64)> {
+    let (prefix, separator) = match record.backend.as_str() {
+        "github" => ("github:", '#'),
+        "gitea" => ("gitea:", '#'),
+        "gitlab" => ("gitlab:", '!'),
+        _ => return None,
+    };
+    let rest = record.reference.strip_prefix(prefix)?;
+    let (target, number) = rest.rsplit_once(separator)?;
+    if target.is_empty() {
+        return None;
+    }
+    let number: u64 = number.parse().ok()?;
+    (number != 0).then(|| (target.to_string(), number))
+}
+
 /// The acting-stage scope prepared for per-record questions:
 /// every forge's watch scope and the active queue entries'
 /// packages fold once here, so a stage asking once per record
@@ -9050,6 +9085,20 @@ impl PreparedReviewActionScope {
         }
         if targets.is_empty() && !owned.is_empty() {
             targets.push(owned);
+        }
+        if targets.is_empty() {
+            // Pre-binding: daemon ingest creates GitHub/GitLab/
+            // Gitea records with no binding and no snapshot, and
+            // the binding is first written by the refresh this
+            // scope gates — judging only binding/snapshot targets
+            // starves every unbound record under a non-empty
+            // packages list. The reference itself names the
+            // target ingest polled, so scope judges that. A
+            // bound record never reaches here: its binding and
+            // snapshot targets above win over the reference.
+            if let Some((target, _)) = reference_target_number(record) {
+                targets.push(target);
+            }
         }
         if targets.is_empty() {
             // No target to check against exclusions; only an
@@ -22633,18 +22682,12 @@ pub const DIRECT_DETAIL_BUDGET: usize = 50;
 /// Parse a direct record reference into (target, number):
 /// `github:owner/repo#7`, `gitlab:group/project!7`.
 fn direct_reference(record: &ReviewRecord) -> Option<(String, u64)> {
-    let (prefix, sep) = match record.backend.as_str() {
-        "github" => ("github:", '#'),
-        "gitlab" => ("gitlab:", '!'),
-        _ => return None,
-    };
-    let rest = record.reference.strip_prefix(prefix)?;
-    let (target, number) = rest.rsplit_once(sep)?;
-    if target.is_empty() {
+    // Direct arms serve GitHub/GitLab only; the shared
+    // reference parser also names Gitea targets for scope.
+    if !matches!(record.backend.as_str(), "github" | "gitlab") {
         return None;
     }
-    let number: u64 = number.parse().ok()?;
-    (number != 0).then(|| (target.to_string(), number))
+    reference_target_number(record)
 }
 
 /// The shared snapshot for one direct detail read. Checks map
@@ -23011,13 +23054,21 @@ pub fn direct_live_arms(
 ///
 /// The budget is starvation-free: out-of-scope records never
 /// consume it, arms round-robin so one forge cannot fill it
-/// alone, and within an arm actionable records go first, then
-/// the longest-unchecked (`last_checked` oldest first) — a
-/// refreshed record's `last_checked` moves to now, so the
-/// tail rotates to the front next cycle instead of starving
-/// behind the same first page forever. Escalated records
-/// refresh last: the human owns them, but a fresh snapshot is
-/// still what lets reconciliation clear the escalation.
+/// alone, and within an arm the longest-unrefreshed detail
+/// goes first (`last_detail_refresh` oldest first; priority —
+/// actionable, then unclassified, then escalated — only
+/// breaks ties among equally stale records). The rotation key
+/// is the detail-refresh stamp, never `last_checked`: daemon
+/// ingest upserts every listed record and bumps `last_checked`
+/// immediately before this refresh, so a key ingest bumps
+/// collapses to priority + reference and the same first page
+/// re-fills the budget every cycle. Only this refresh writes
+/// the stamp, monotonically per attempt, so a refreshed or
+/// already-acted record goes to the tail and every in-scope
+/// record refreshes within ceil(records / budget) cycles,
+/// escalated included — the human owns those, but a fresh
+/// snapshot is still what lets reconciliation clear the
+/// escalation.
 #[allow(clippy::too_many_arguments)]
 pub fn refresh_direct_signals(
     config: &Config,
@@ -23058,14 +23109,14 @@ pub fn refresh_direct_signals(
                     }
                     _ => 1,
                 };
-                priority(a)
-                    .cmp(&priority(b))
-                    .then_with(|| {
-                        a.last_checked
-                            .parse::<u64>()
-                            .unwrap_or(0)
-                            .cmp(&b.last_checked.parse::<u64>().unwrap_or(0))
-                    })
+                // Detail-refresh age is the rotation: priority
+                // is only a tiebreak, so a budget-full of
+                // actionable records cannot starve the tail.
+                a.last_detail_refresh
+                    .parse::<u64>()
+                    .unwrap_or(0)
+                    .cmp(&b.last_detail_refresh.parse::<u64>().unwrap_or(0))
+                    .then_with(|| priority(a).cmp(&priority(b)))
                     .then_with(|| a.reference.cmp(&b.reference))
             });
             targets.into()
@@ -23074,6 +23125,17 @@ pub fn refresh_direct_signals(
     let mut refreshed = 0usize;
     let mut failed = 0usize;
     let mut budget = DIRECT_DETAIL_BUDGET;
+    // Monotonic rotation stamps: strictly increasing per
+    // attempt, past every stamp already stored and past the
+    // wall clock, so rapid same-second cycles still rotate
+    // instead of tying on the epoch second.
+    let mut next_stamp = queue
+        .entries()
+        .iter()
+        .filter_map(|record| record.last_detail_refresh.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+        .max(now_iso().parse::<u64>().unwrap_or(0));
     while budget > 0 && !crate::error::auth_rejection_noted() {
         let mut progressed = false;
         for (arm_index, arm) in arms.iter().enumerate() {
@@ -23088,6 +23150,8 @@ pub fn refresh_direct_signals(
                 continue;
             };
             budget -= 1;
+            next_stamp += 1;
+            let stamp = next_stamp.to_string();
             match arm.detail(&target, number) {
                 Ok(detail) => {
                     let snapshot =
@@ -23103,6 +23167,9 @@ pub fn refresh_direct_signals(
                         &detail,
                         snapshot,
                     );
+                    if let Some(i) = queue.position(&record.instance, &record.reference) {
+                        queue.records[i].last_detail_refresh = stamp;
+                    }
                     refreshed += 1;
                 }
                 Err(error) => {
@@ -23112,6 +23179,13 @@ pub fn refresh_direct_signals(
                     snapshot.target_repository = target.clone();
                     if let Ok(value) = serde_json::to_value(&snapshot) {
                         queue.set_signal_snapshot(&record.instance, &record.reference, value);
+                    }
+                    // A failed attempt spent budget too: it
+                    // stamps and rotates like a landed read, so
+                    // a permanently failing head cannot re-fill
+                    // the budget ahead of the tail.
+                    if let Some(i) = queue.position(&record.instance, &record.reference) {
+                        queue.records[i].last_detail_refresh = stamp;
                     }
                     refreshed += 1;
                     failed += 1;
@@ -64673,7 +64747,7 @@ mod tests {
                 "https://gitlab.example.com/api/v4/projects/group%2Ffoo",
                 r#"{"id":9}"#,
             );
-        for n in 1..=60u64 {
+        for n in 1..=61u64 {
             http = http
                 .with(
                     &format!("https://api.github.com/repos/owner/foo/pulls/{n}"),
@@ -64717,62 +64791,100 @@ mod tests {
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         // Out-of-scope records first in queue order: they must
-        // not consume the budget.
+        // not consume the budget. Every record here is the
+        // daemon ingest shape: binding None and no snapshot
+        // until the refresh itself writes both, under a
+        // non-empty packages list.
         for n in 1..=60u64 {
-            let mut record = ReviewRecord::new(
+            let record = ReviewRecord::new(
                 &format!("github:owner/other#{n}"),
                 "github.com",
                 "github",
                 "fix other",
                 "someone",
-                Some(ReviewBinding {
-                    source_repository: "owner/other".to_string(),
-                    source_commit: Some("aaa1111".to_string()),
-                    target_repository: "owner/other".to_string(),
-                    target_commit: None,
-                }),
+                None,
             );
-            record.last_checked = "1".to_string();
             queue.upsert(record);
         }
-        for n in 1..=60u64 {
+        // An excluded target the packages list names: exclusions
+        // win over the reference-derived target too.
+        queue.upsert(ReviewRecord::new(
+            "github:owner/bar#1",
+            "github.com",
+            "github",
+            "fix bar",
+            "someone",
+            None,
+        ));
+        for n in 1..=61u64 {
             let mut record = ReviewRecord::new(
                 &format!("github:owner/foo#{n}"),
                 "github.com",
                 "github",
                 "fix foo",
                 "someone",
-                Some(ReviewBinding {
-                    source_repository: "owner/foo".to_string(),
-                    source_commit: Some("aaa1111".to_string()),
-                    target_repository: "owner/foo".to_string(),
-                    target_commit: None,
-                }),
+                None,
             );
-            record.last_checked = (100 + n).to_string();
+            // Already-classified actionable records fill most of
+            // the queue: their persisted action must not let them
+            // re-fill every cycle's budget ahead of the tail.
+            if n <= 55 {
+                record.action = Some("comment".to_string());
+            }
+            // An escalated record rotates too: human-owned, but
+            // its snapshot still refreshes within the rotation.
+            if n == 61 {
+                record.status = "escalated".to_string();
+            }
             queue.upsert(record);
         }
         for n in 1..=5u64 {
-            let mut record = ReviewRecord::new(
+            let record = ReviewRecord::new(
                 &format!("gitlab:group/foo!{n}"),
                 "gitlab.example.com",
                 "gitlab",
                 "fix foo",
                 "someone",
-                Some(ReviewBinding {
-                    source_repository: "group/foo".to_string(),
-                    source_commit: Some("bbb2222".to_string()),
-                    target_repository: "group/foo".to_string(),
-                    target_commit: None,
-                }),
+                None,
             );
-            record.last_checked = (200 + n).to_string();
             queue.upsert(record);
         }
         let config = Config {
-            packages: vec!["owner/foo".to_string(), "group/foo".to_string()],
-            exclusions: Vec::new(),
+            packages: vec![
+                "owner/foo".to_string(),
+                "owner/bar".to_string(),
+                "group/foo".to_string(),
+            ],
+            exclusions: vec!["bar".to_string()],
             ..Config::default()
+        };
+        // The daemon shape: ingest upserts every listed record
+        // (binding carried, last_checked bumped to now) before
+        // each refresh, so a rotation keyed on the ingest-seen
+        // timestamp collapses to priority + reference.
+        let ingest_all = |queue: &mut ReviewQueue| {
+            let keys: Vec<(String, String, String, Option<ReviewBinding>)> = queue
+                .entries()
+                .iter()
+                .map(|record| {
+                    (
+                        record.instance.clone(),
+                        record.reference.clone(),
+                        record.backend.clone(),
+                        record.binding.clone(),
+                    )
+                })
+                .collect();
+            for (instance, reference, backend, binding) in keys {
+                let mut incoming =
+                    ReviewRecord::new(&reference, &instance, &backend, "fix", "someone", binding);
+                incoming.head = if backend == "gitlab" {
+                    "bbb2222".to_string()
+                } else {
+                    "aaa1111".to_string()
+                };
+                queue.upsert(incoming);
+            }
         };
         let fresh = |queue: &ReviewQueue, token: &str| -> Vec<String> {
             queue
@@ -64790,6 +64902,7 @@ mod tests {
                 .map(|record| record.reference.clone())
                 .collect()
         };
+        ingest_all(&mut queue);
         let (refreshed, failed) = refresh_direct_signals(
             &config,
             std::slice::from_ref(&github),
@@ -64809,7 +64922,10 @@ mod tests {
             "out-of-scope consumed budget: {first:?}"
         );
         // Second cycle rotates to the tail: every in-scope
-        // record is refreshed within two cycles.
+        // record is refreshed within two cycles, even though
+        // ingest bumped every last_checked again and the
+        // actionable records still carry their action.
+        ingest_all(&mut queue);
         let (refreshed, failed) = refresh_direct_signals(
             &config,
             std::slice::from_ref(&github),
@@ -64822,9 +64938,92 @@ mod tests {
         let second = fresh(&queue, "run-2");
         let covered: std::collections::HashSet<&String> =
             first.iter().chain(second.iter()).collect();
-        assert_eq!(covered.len(), 65, "tail never refreshed: {covered:?}");
+        assert_eq!(covered.len(), 66, "tail never refreshed: {covered:?}");
+        // The refresh established the binding on every covered
+        // record; out-of-scope and excluded records never
+        // refreshed and stay unbound.
+        for record in queue.entries() {
+            if record.reference.contains("owner/other") || record.reference.contains("owner/bar") {
+                assert!(record.binding.is_none(), "{}", record.reference);
+                assert!(record.signal_snapshot.is_none(), "{}", record.reference);
+                assert!(
+                    record.last_detail_refresh.is_empty(),
+                    "{}",
+                    record.reference
+                );
+            } else {
+                assert!(record.binding.is_some(), "{}", record.reference);
+                assert!(
+                    !record.last_detail_refresh.is_empty(),
+                    "{}",
+                    record.reference
+                );
+            }
+        }
+        // Ingest never bumps the rotation stamp: a daemon
+        // ingest upsert of every record leaves each stamp
+        // exactly where the refresh wrote it.
+        let stamps: Vec<(String, String)> = queue
+            .entries()
+            .iter()
+            .map(|record| (record.reference.clone(), record.last_detail_refresh.clone()))
+            .collect();
+        ingest_all(&mut queue);
+        for record in queue.entries() {
+            let (_, stamp) = stamps
+                .iter()
+                .find(|(reference, _)| reference == &record.reference)
+                .unwrap();
+            assert_eq!(&record.last_detail_refresh, stamp, "{}", record.reference);
+        }
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn action_scope_derives_target_from_reference_pre_binding() {
+        // Daemon ingest creates GitHub/GitLab/Gitea records
+        // binding-less; the reference itself names the target
+        // repository, so scope judges it pre-binding under a
+        // non-empty packages list — the refresh that writes
+        // the binding is not gated on the binding it writes.
+        let config = Config {
+            packages: vec![
+                "owner/foo".to_string(),
+                "owner/bar".to_string(),
+                "group/sub/foo".to_string(),
+                "openSUSE/geectl".to_string(),
+            ],
+            exclusions: vec!["bar".to_string()],
+            ..Config::default()
+        };
+        let scope = PreparedReviewActionScope::new(&config, &[]);
+        let unbound = |reference: &str, backend: &str| {
+            ReviewRecord::new(reference, "instance", backend, "fix", "someone", None)
+        };
+        assert!(scope.in_scope(&unbound("github:owner/foo#7", "github")));
+        // Case folds on the folding forges.
+        assert!(scope.in_scope(&unbound("github:Owner/Foo#7", "github")));
+        // Nested GitLab group path.
+        assert!(scope.in_scope(&unbound("gitlab:group/sub/foo!7", "gitlab")));
+        assert!(scope.in_scope(&unbound("gitea:openSUSE/geectl#7", "gitea")));
+        // Unwatched and excluded reference targets stay out.
+        assert!(!scope.in_scope(&unbound("github:owner/other#7", "github")));
+        assert!(!scope.in_scope(&unbound("github:owner/bar#7", "github")));
+        assert!(!scope.in_scope(&unbound("gitlab:group/sub/other!7", "gitlab")));
+        // A bound record judges its binding, never a reference
+        // that disagrees with it.
+        let mut bound = unbound("github:owner/foo#7", "github");
+        bound.binding = Some(ReviewBinding {
+            source_repository: "owner/other".to_string(),
+            source_commit: Some("aaa1111".to_string()),
+            target_repository: "owner/other".to_string(),
+            target_commit: None,
+        });
+        assert!(!scope.in_scope(&bound));
+        // OBS references name no target: unbound stays out
+        // under a packages list until discovery binds it.
+        assert!(!scope.in_scope(&unbound("obs:123", "obs")));
     }
 }

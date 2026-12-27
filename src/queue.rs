@@ -6214,6 +6214,7 @@ fn record_disk_diff_lifecycle(key: &str) -> bool {
             | "grace_started"
             | "grace_periods"
             | "last_checked"
+            | "last_detail_refresh"
             | "pending_action_intent"
             | "attempts"
             | "self_filed"

@@ -217,8 +217,14 @@ every other act:
   direct forges verify before either direct arm acts.
 - Direct detail refresh is bounded and starvation-free:
   out-of-scope records consume no budget, forges
-  round-robin, actionable records first, then the
-  longest-unchecked rotates to the front.
+  round-robin, and the longest-unrefreshed detail rotates
+  to the front. Scope judges the target the reference
+  itself names before any binding exists, so an unbound
+  ingested record refreshes under a packages list; the
+  rotation key is the detail-refresh stamp only the
+  refresh writes, never the ingest-seen timestamp ingest
+  bumps every cycle, and actionable priority only breaks
+  ties among equally stale records.
 - Every autonomous act (landed, adopted, or dry-run
   planned) and escalation appends an audit entry with the
   true mode (`mode=live` or `mode=dry-run`), forge, action,
