@@ -1786,6 +1786,16 @@ runs the same body on its weekly timer by default.
   threshold with no success does not qualify — both fail closed. All reads go
   through geectl: the build-results matrix, job history, and request
   search.
+- **Broken packages and aging.** The report also lists every package
+  failing in every counting repository, with its disposition
+  (`long_broken`, `integrated`, or `not_sustained`), and an aging
+  view over them: oldest first by minimum age in days, with age
+  buckets. Integrated packages are dated from job history under a
+  per-project cap (32); past the cap they are listed undated and
+  counted in `dating_truncated`. Partial or capped dating claims
+  no age. The aging view feeds no enforcement decision; the
+  long-broken subset above is what enforcement reads. A package
+  failing in only some counting repositories is not listed.
 - **Delete reverse dependencies.** Enforcement deletes a qualified
   package only when the shared delete-rdeps judge (`src/rdeps.rs`)
   clears it: geectl `whatdependson` over every repository of the

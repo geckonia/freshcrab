@@ -1260,6 +1260,8 @@ fn due_partition() -> HygienePartition {
                     last_success_unix: None,
                 }],
             }],
+            broken_packages: Vec::new(),
+            dating_truncated: 0,
         }],
     );
     let plan = plan_cleanup(&report, &[]);
