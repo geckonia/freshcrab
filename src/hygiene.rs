@@ -3,8 +3,13 @@
 //! OBS devel and home projects.
 //!
 //! Two sweeps, both report-only: they list findings with the evidence
-//! for each entry and change nothing. Automatic enforcement (removing
-//! a repository from a project meta, deleting a package) comes later,
+//! for each entry and change nothing. The long-broken sweep also
+//! lists every package currently failing in every repository that
+//! counts for it, with why it is or is not long-broken, so broken
+//! and unresolvable packages surface and age in the report even
+//! when they were integrated once or succeeded recently.
+//! Automatic enforcement (removing a repository from a project
+//! meta, deleting a package) comes later,
 //! only once detection is trusted, and only for entries the maintainer
 //! was notified about that stayed qualifying through the grace period.
 //!
@@ -55,6 +60,16 @@ pub const BROKEN_DURATION_DAYS: u64 = 90;
 
 /// The same threshold in seconds, for comparing unix timestamps.
 pub const BROKEN_DURATION_SECS: u64 = BROKEN_DURATION_DAYS * 24 * 60 * 60;
+
+/// How many integrated broken packages per project the sweep dates
+/// from job history for the aging view. Dating is report-only
+/// fan-out (one history read per failing repository, architecture
+/// and flavor), so it is capped; integrated packages past the cap
+/// are still listed, undated, and counted in the report's
+/// `dating_truncated`. The cap never bounds classification: the
+/// long-broken subset enforcement reads is judged for every
+/// candidate, capped or not.
+pub const MAX_INTEGRATED_BROKEN_DATED_PER_PROJECT: usize = 32;
 
 /// Fail when the sweep deadline has passed: the bounded
 /// stage check the sweep loops share (between projects,
@@ -434,6 +449,50 @@ pub struct LongBrokenPackage {
     pub failures: Vec<RepoFailure>,
 }
 
+/// Why a package failing in every counting repository is or is
+/// not long-broken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrokenDisposition {
+    /// Sustained past the threshold and never integrated: also
+    /// listed in `long_broken_packages`, the enforcement subset.
+    LongBroken,
+    /// Integrated once (an accepted submit request out of the
+    /// project exists), so never long-broken however long it
+    /// stays broken.
+    Integrated,
+    /// Never integrated, but the duration is not sustained: a
+    /// success inside the threshold, an undated success, or a
+    /// history window that does not reach back past it.
+    NotSustained,
+}
+
+/// One package currently failing in every repository that counts
+/// for it, whatever its disposition: the project-health surface
+/// the aging view derives from. A package failing in only some
+/// counting repositories is not listed here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BrokenPackage {
+    /// The swept project.
+    pub project: String,
+    /// The package.
+    pub package: String,
+    /// Whether the package is in Factory (so Tumbleweed counts
+    /// for it); false for a devel-only package.
+    pub in_factory: bool,
+    /// Why it is or is not long-broken.
+    pub disposition: BrokenDisposition,
+    /// Whether every counting repository's failing histories
+    /// were read to date the last success. False when dating
+    /// stopped at the integrated cap or at the first repository
+    /// that vetoed sustained duration: the per-repository
+    /// evidence is then partial and no age is claimed.
+    pub failures_dated: bool,
+    /// The failure evidence, one entry per repository that
+    /// counts.
+    pub failures: Vec<RepoFailure>,
+}
+
 /// The hygiene findings for one project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProjectHygiene {
@@ -443,6 +502,12 @@ pub struct ProjectHygiene {
     pub obsolete_repositories: Vec<ObsoleteRepository>,
     /// Long-broken never-integrated packages in the project.
     pub long_broken_packages: Vec<LongBrokenPackage>,
+    /// Every package failing in every counting repository,
+    /// long-broken or not, sorted by package.
+    pub broken_packages: Vec<BrokenPackage>,
+    /// Integrated broken packages listed undated because the
+    /// per-project dating cap was reached.
+    pub dating_truncated: usize,
 }
 
 /// The hygiene report: one entry per swept project.
@@ -453,7 +518,7 @@ pub struct HygieneReport {
     pub generated_unix: u64,
     /// The swept projects, in the order they were given.
     pub projects: Vec<ProjectHygiene>,
-    /// The read-only aging view over the long-broken findings:
+    /// The read-only aging view over the broken packages:
     /// oldest first, with age buckets. Derived from the
     /// findings alone, no extra OBS read.
     pub aging: BrokenAgingReport,
@@ -472,7 +537,7 @@ impl HygieneReport {
     }
 }
 
-/// One long-broken package in the aging view.
+/// One broken package in the aging view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BrokenAgingEntry {
     /// The swept project.
@@ -481,21 +546,25 @@ pub struct BrokenAgingEntry {
     pub package: String,
     /// Whether the package is in Factory.
     pub in_factory: bool,
+    /// Why it is or is not long-broken.
+    pub disposition: BrokenDisposition,
     /// Days since the most recent dated successful build in a
     /// counting repository: a lower bound on how long the
-    /// package has been broken everywhere. None when no
-    /// counting repository dated a success in the fetched
-    /// window; the age is then unknown, never guessed.
+    /// package has been broken everywhere. None when dating
+    /// was partial or capped, when no counting repository
+    /// dated a success in the fetched window, or when the
+    /// dated success is after the report time; the age is
+    /// then unknown, never guessed or overstated.
     pub min_age_days: Option<u64>,
     /// The failure codes seen across the counting
     /// repositories, sorted and deduplicated.
     pub codes: Vec<String>,
 }
 
-/// Long-broken counts by minimum-age bucket. A real sweep
-/// only lists packages past the 90-day threshold, so a
-/// non-zero `under_90_days` names an inconsistent finding
-/// instead of hiding it in a neighbouring bucket.
+/// Broken-package counts by minimum-age bucket. Only the
+/// long-broken disposition is past the 90-day threshold by
+/// construction; integrated and not-sustained packages age
+/// through the same buckets, `under_90_days` included.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct BrokenAgingBuckets {
     /// Minimum age under 90 days.
@@ -510,30 +579,43 @@ pub struct BrokenAgingBuckets {
     pub unknown_age: usize,
 }
 
-/// The aging view over a report's long-broken findings:
-/// every finding once, oldest first (unknown age last),
-/// plus the bucket counts. Read-only: it judges nothing
-/// the sweep did not already prove and feeds no
-/// enforcement decision.
+/// The aging view over a report's broken packages: every
+/// package once, oldest first (unknown age last), plus the
+/// bucket counts. Read-only: it judges nothing the sweep did
+/// not already prove and feeds no enforcement decision.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct BrokenAgingReport {
-    /// The findings, oldest first.
+    /// The broken packages, oldest first.
     pub entries: Vec<BrokenAgingEntry>,
     /// The bucket counts over `entries`.
     pub buckets: BrokenAgingBuckets,
+    /// Integrated broken packages listed undated because a
+    /// per-project dating cap was reached, summed over the
+    /// swept projects. Their age is unknown, not zero.
+    pub dating_truncated: usize,
 }
 
 impl BrokenAgingReport {
     fn derive(generated_unix: u64, projects: &[ProjectHygiene]) -> Self {
         let mut entries: Vec<BrokenAgingEntry> = projects
             .iter()
-            .flat_map(|project| &project.long_broken_packages)
+            .flat_map(|project| &project.broken_packages)
             .map(|package| {
+                // A partial dating read only some repositories:
+                // their most recent success understates the
+                // overall one, so an age from it would overstate
+                // how long the package has been broken. Claim
+                // no age instead.
                 let last_success = package
-                    .failures
-                    .iter()
-                    .filter_map(|failure| failure.last_success_unix)
-                    .max();
+                    .failures_dated
+                    .then(|| {
+                        package
+                            .failures
+                            .iter()
+                            .filter_map(|failure| failure.last_success_unix)
+                            .max()
+                    })
+                    .flatten();
                 let mut codes: Vec<String> = package
                     .failures
                     .iter()
@@ -545,8 +627,12 @@ impl BrokenAgingReport {
                     project: package.project.clone(),
                     package: package.package.clone(),
                     in_factory: package.in_factory,
+                    disposition: package.disposition,
+                    // A success dated after the report time is
+                    // inconsistent evidence, not age zero.
                     min_age_days: last_success
-                        .map(|last| generated_unix.saturating_sub(last) / (24 * 60 * 60)),
+                        .filter(|last| *last <= generated_unix)
+                        .map(|last| (generated_unix - last) / (24 * 60 * 60)),
                     codes,
                 }
             })
@@ -569,7 +655,14 @@ impl BrokenAgingReport {
                 Some(_) => buckets.days_365_plus += 1,
             }
         }
-        Self { entries, buckets }
+        Self {
+            entries,
+            buckets,
+            dating_truncated: projects
+                .iter()
+                .map(|project| project.dating_truncated)
+                .sum(),
+        }
     }
 }
 
@@ -727,7 +820,9 @@ fn ever_integrated(
 /// filter each other by construction, and the report carries both
 /// findings, so a reader can tell a platform-caused failure (the
 /// path target is gone, which is plausibly what makes the repo's
-/// builds fail) from a package-caused one.
+/// builds fail) from a package-caused one. Integrated broken
+/// packages are not dated here: this surface returns only the
+/// long-broken subset, so their job histories are never read.
 pub fn sweep_long_broken(
     obs: &SshObsClient,
     project: &str,
@@ -736,7 +831,7 @@ pub fn sweep_long_broken(
 ) -> Result<Vec<LongBrokenPackage>, GeectlError> {
     require_credentials(obs)?;
     let meta = obs.project_meta(project)?;
-    sweep_long_broken_with_meta(
+    Ok(sweep_long_broken_with_meta(
         obs,
         project,
         now_unix,
@@ -746,12 +841,106 @@ pub fn sweep_long_broken(
             ..Default::default()
         },
         None,
-    )
+        false,
+    )?
+    .long_broken)
+}
+
+/// The broken sweep's outcome for one project: the long-broken
+/// enforcement subset, every broken package with its
+/// disposition, and how many integrated packages the dating
+/// cap left undated.
+#[derive(Debug, Default)]
+struct BrokenSweep {
+    long_broken: Vec<LongBrokenPackage>,
+    broken: Vec<BrokenPackage>,
+    dating_truncated: usize,
+}
+
+/// Date `failures` from job history: read every failing
+/// (architecture, flavor) history in each repository, record
+/// the most recent dated success per repository, and judge
+/// sustained duration over all of them. With
+/// `stop_when_unsustained` the first repository that vetoes
+/// sustained duration stops the reads (classification needs
+/// no more); the returned completeness is then false unless
+/// the vetoing repository was the last one, and the partial
+/// evidence claims no age. Without it every repository is
+/// read, so the dating is complete.
+#[allow(clippy::too_many_arguments)]
+fn date_failures(
+    obs: &SshObsClient,
+    project: &str,
+    package: &str,
+    by_repo_package: &BuildMatrix,
+    failures: &mut [RepoFailure],
+    now_unix: u64,
+    deadline: Option<std::time::Instant>,
+    stop_when_unsustained: bool,
+) -> Result<(bool, bool), GeectlError> {
+    let mut sustained = true;
+    let total = failures.len();
+    for (index, failure) in failures.iter_mut().enumerate() {
+        check_sweep_deadline(deadline)?;
+        let mut failing: Vec<(String, String)> = by_repo_package
+            .get(&(failure.repository.clone(), package.to_string()))
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|(_, settled, status)| *settled && is_failure_code(&status.code))
+                    .map(|(arch, _, status)| (arch.clone(), status.package.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // One history read per distinct (architecture,
+        // flavor): a repeated cell must not re-read it.
+        failing.sort();
+        failing.dedup();
+        let mut last_success: Option<u64> = None;
+        let flavors = failing.len();
+        let mut flavors_complete = true;
+        for (flavor_index, (arch, flavor_package)) in failing.into_iter().enumerate() {
+            // One job-history read per failing
+            // (architecture, flavor): checked between
+            // reads, so one package with many cells
+            // cannot hold the sweep past the deadline.
+            check_sweep_deadline(deadline)?;
+            let history = obs.job_history(
+                project,
+                &failure.repository,
+                &arch,
+                Some(&flavor_package),
+                Some(JOB_HISTORY_LIMIT),
+                None,
+            )?;
+            last_success = last_success.max(
+                history
+                    .iter()
+                    .filter(|entry| is_success_code(&entry.code))
+                    .filter_map(|entry| entry.endtime.or(entry.starttime).or(entry.readytime))
+                    .max(),
+            );
+            if !sustained_broken(&history, now_unix) {
+                sustained = false;
+                if stop_when_unsustained {
+                    flavors_complete = flavor_index + 1 == flavors;
+                    break;
+                }
+            }
+        }
+        failure.last_success_unix = last_success;
+        if !sustained && stop_when_unsustained {
+            return Ok((false, flavors_complete && index + 1 == total));
+        }
+    }
+    Ok((sustained, true))
 }
 
 /// The long-broken sweep over an already-fetched meta. The caller
 /// checks credentials and fetches the meta, so `sweep_project` can
-/// share one fetch between both sweeps.
+/// share one fetch between both sweeps. `date_integrated` dates
+/// integrated broken packages for the aging view; a caller that
+/// discards them passes false and their histories are not read.
 fn sweep_long_broken_with_meta(
     obs: &SshObsClient,
     project: &str,
@@ -759,13 +948,14 @@ fn sweep_long_broken_with_meta(
     meta: &ProjectMeta,
     caches: &mut SweepCaches,
     deadline: Option<std::time::Instant>,
-) -> Result<Vec<LongBrokenPackage>, GeectlError> {
+    date_integrated: bool,
+) -> Result<BrokenSweep, GeectlError> {
     check_sweep_deadline(deadline)?;
     // No repositories: no package can carry settled failure
     // evidence in every counting repository, so neither the
     // package listing nor the build results are read.
     if meta.repositories.is_empty() {
-        return Ok(Vec::new());
+        return Ok(BrokenSweep::default());
     }
     let packages = obs.list_packages(project)?;
     // Multibuild flavors are separate entries in the listing
@@ -774,16 +964,19 @@ fn sweep_long_broken_with_meta(
     // matches its base instead of vetoing, and a flavor-only listing
     // still evaluates the base.
     let mut seen: HashSet<&str> = HashSet::new();
-    let packages: Vec<String> = packages
+    let mut packages: Vec<String> = packages
         .iter()
         .map(|package| base_package(package))
         .filter(|package| seen.insert(package))
         .map(std::string::ToString::to_string)
         .collect();
+    // Sorted, so the dating cap below dates a deterministic
+    // prefix of the integrated candidates, not listing order.
+    packages.sort();
     // No packages: nothing can be listed, so neither the
     // Factory package list nor the build results are read.
     if packages.is_empty() {
-        return Ok(Vec::new());
+        return Ok(BrokenSweep::default());
     }
     // The Factory package list is fetched on first need and
     // shared for the rest of the run: a run whose projects
@@ -862,7 +1055,10 @@ fn sweep_long_broken_with_meta(
         }
     }
 
-    let mut broken: Vec<LongBrokenPackage> = Vec::new();
+    let mut long_broken: Vec<LongBrokenPackage> = Vec::new();
+    let mut broken: Vec<BrokenPackage> = Vec::new();
+    let mut dated_integrated = 0usize;
+    let mut dating_truncated = 0usize;
     for package in &packages {
         check_sweep_deadline(deadline)?;
         let in_factory = factory_packages.contains(package);
@@ -896,79 +1092,84 @@ fn sweep_long_broken_with_meta(
         // per package, before the per-(repository, architecture,
         // flavor) job-history reads below. A package that was
         // integrated once is never long-broken, and most candidates
-        // in a devel project were.
+        // in a devel project were. It is still listed as broken,
+        // dated for the aging view under the per-project cap.
         check_sweep_deadline(deadline)?;
         if ever_integrated(obs, &mut caches.search, project, package)? {
+            let failures_dated =
+                if date_integrated && dated_integrated < MAX_INTEGRATED_BROKEN_DATED_PER_PROJECT {
+                    dated_integrated += 1;
+                    date_failures(
+                        obs,
+                        project,
+                        package,
+                        &by_repo_package,
+                        &mut failures,
+                        now_unix,
+                        deadline,
+                        false,
+                    )?;
+                    true
+                } else {
+                    if date_integrated {
+                        dating_truncated += 1;
+                    }
+                    false
+                };
+            broken.push(BrokenPackage {
+                project: project.to_string(),
+                package: package.clone(),
+                in_factory,
+                disposition: BrokenDisposition::Integrated,
+                failures_dated,
+                failures,
+            });
             continue;
         }
         // Sustained: no success in the threshold in any counting
         // repository, on any failing architecture or multibuild
-        // flavor there. Every failing (architecture, flavor) history
-        // is read: a recent success on another architecture or
-        // flavor vetoes the listing, and a history that does not
-        // reach back past the threshold with no success does not
-        // qualify either.
-        let mut sustained = true;
-        for failure in &mut failures {
-            check_sweep_deadline(deadline)?;
-            let mut failing: Vec<(String, String)> = by_repo_package
-                .get(&(failure.repository.clone(), package.clone()))
-                .map(|entries| {
-                    entries
-                        .iter()
-                        .filter(|(_, settled, s)| *settled && is_failure_code(&s.code))
-                        .map(|(arch, _, s)| (arch.clone(), s.package.clone()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            // One history read per distinct (architecture,
-            // flavor): a repeated cell must not re-read it.
-            failing.sort();
-            failing.dedup();
-            let mut last_success: Option<u64> = None;
-            for (arch, flavor_package) in failing {
-                // One job-history read per failing
-                // (architecture, flavor): checked between
-                // reads, so one package with many cells
-                // cannot hold the sweep past the deadline.
-                check_sweep_deadline(deadline)?;
-                let history = obs.job_history(
-                    project,
-                    &failure.repository,
-                    &arch,
-                    Some(&flavor_package),
-                    Some(JOB_HISTORY_LIMIT),
-                    None,
-                )?;
-                last_success = last_success.max(
-                    history
-                        .iter()
-                        .filter(|e| is_success_code(&e.code))
-                        .filter_map(|e| e.endtime.or(e.starttime).or(e.readytime))
-                        .max(),
-                );
-                if !sustained_broken(&history, now_unix) {
-                    sustained = false;
-                    break;
-                }
-            }
-            failure.last_success_unix = last_success;
-            if !sustained {
-                break;
-            }
+        // flavor there. The reads stop at the first repository
+        // that vetoes sustained duration; that partial dating
+        // claims no age.
+        let (sustained, failures_dated) = date_failures(
+            obs,
+            project,
+            package,
+            &by_repo_package,
+            &mut failures,
+            now_unix,
+            deadline,
+            true,
+        )?;
+        let disposition = if sustained {
+            BrokenDisposition::LongBroken
+        } else {
+            BrokenDisposition::NotSustained
+        };
+        if sustained {
+            long_broken.push(LongBrokenPackage {
+                project: project.to_string(),
+                package: package.clone(),
+                in_factory,
+                failures: failures.clone(),
+            });
         }
-        if !sustained {
-            continue;
-        }
-        broken.push(LongBrokenPackage {
+        broken.push(BrokenPackage {
             project: project.to_string(),
             package: package.clone(),
             in_factory,
+            disposition,
+            failures_dated,
             failures,
         });
     }
+    long_broken.sort_by(|a, b| a.package.cmp(&b.package));
     broken.sort_by(|a, b| a.package.cmp(&b.package));
-    Ok(broken)
+    Ok(BrokenSweep {
+        long_broken,
+        broken,
+        dating_truncated,
+    })
 }
 
 /// Both sweeps for one project. `factory_packages` is the Factory
@@ -1017,12 +1218,13 @@ fn sweep_project_with_deadline(
     let obsolete_repositories =
         sweep_obsolete_repositories_with_meta(obs, project, &meta, &mut caches.meta, deadline)?;
     check_sweep_deadline(deadline)?;
+    let sweep = sweep_long_broken_with_meta(obs, project, now_unix, &meta, caches, deadline, true)?;
     Ok(ProjectHygiene {
         project: project.to_string(),
         obsolete_repositories,
-        long_broken_packages: sweep_long_broken_with_meta(
-            obs, project, now_unix, &meta, caches, deadline,
-        )?,
+        long_broken_packages: sweep.long_broken,
+        broken_packages: sweep.broken,
+        dating_truncated: sweep.dating_truncated,
     })
 }
 
@@ -2347,10 +2549,12 @@ mod tests {
     fn aging_report_orders_oldest_first_with_buckets() {
         const DAY: u64 = 24 * 60 * 60;
         let now = 1_000 * DAY;
-        let package = |name: &str, last_success_days_ago: Option<u64>| LongBrokenPackage {
+        let package = |name: &str, last_success_days_ago: Option<u64>| BrokenPackage {
             project: "devel:example".to_string(),
             package: name.to_string(),
             in_factory: true,
+            disposition: BrokenDisposition::LongBroken,
+            failures_dated: true,
             failures: vec![
                 RepoFailure {
                     repository: "openSUSE_Tumbleweed".to_string(),
@@ -2372,12 +2576,31 @@ mod tests {
             vec![ProjectHygiene {
                 project: "devel:example".to_string(),
                 obsolete_repositories: Vec::new(),
-                long_broken_packages: vec![
+                long_broken_packages: Vec::new(),
+                broken_packages: vec![
                     package("young", Some(100)),
                     package("undated", None),
                     package("ancient", Some(400)),
                     package("middle", Some(200)),
+                    // A success dated after the report time is
+                    // inconsistent evidence: age unknown.
+                    BrokenPackage {
+                        failures: vec![RepoFailure {
+                            repository: "openSUSE_Tumbleweed".to_string(),
+                            codes: vec!["failed".to_string()],
+                            last_success_unix: Some(now + DAY),
+                        }],
+                        ..package("future", Some(10))
+                    },
+                    // Partial dating claims no age, however old
+                    // the dated repository's success is.
+                    BrokenPackage {
+                        disposition: BrokenDisposition::NotSustained,
+                        failures_dated: false,
+                        ..package("partial", Some(400))
+                    },
                 ],
+                dating_truncated: 3,
             }],
         );
         let names: Vec<&str> = report
@@ -2386,7 +2609,10 @@ mod tests {
             .iter()
             .map(|entry| entry.package.as_str())
             .collect();
-        assert_eq!(names, ["ancient", "middle", "young", "undated"]);
+        assert_eq!(
+            names,
+            ["ancient", "middle", "young", "future", "partial", "undated"]
+        );
         assert_eq!(report.aging.entries[0].min_age_days, Some(400));
         assert_eq!(report.aging.entries[3].min_age_days, None);
         assert_eq!(
@@ -2397,7 +2623,13 @@ mod tests {
         assert_eq!(report.aging.buckets.days_90_to_179, 1);
         assert_eq!(report.aging.buckets.days_180_to_364, 1);
         assert_eq!(report.aging.buckets.days_365_plus, 1);
-        assert_eq!(report.aging.buckets.unknown_age, 1);
+        assert_eq!(report.aging.buckets.unknown_age, 3);
+        assert_eq!(report.aging.dating_truncated, 3);
+        assert_eq!(
+            report.aging.entries[4].disposition,
+            BrokenDisposition::NotSustained
+        );
+        assert_eq!(report.aging.entries[4].min_age_days, None);
     }
 
     #[test]
@@ -5293,8 +5525,10 @@ mod tests {
                 ..Default::default()
             },
             None,
+            true,
         )
         .unwrap();
+        let broken = broken.long_broken;
         assert_eq!(broken.len(), 2, "{broken:?}");
         // foo is devel-only: Tumbleweed does not count for it.
         assert_eq!(broken[0].package, "bar");
@@ -5319,6 +5553,226 @@ mod tests {
         );
         assert_eq!(broken[1].failures[0].codes, vec!["failed".to_string()]);
         assert_eq!(broken[1].failures[0].last_success_unix, None);
+    }
+
+    #[test]
+    fn aging_surfaces_integrated_and_not_sustained_broken_packages() {
+        // foo and bar both fail in every counting repository.
+        // foo was integrated once, bar succeeded inside the
+        // threshold: neither is long-broken, but both are
+        // currently broken everywhere and the aging view must
+        // surface them instead of discarding them at the veto.
+        let results = format!(
+            "<resultlist state=\"abc\">{}{}</resultlist>",
+            mut_cell_xml(
+                "leap",
+                "devel:foo",
+                "published",
+                &[("foo", "unresolvable"), ("bar", "failed")],
+            ),
+            mut_cell_xml(
+                "tw",
+                "devel:foo",
+                "published",
+                &[("foo", "unresolvable"), ("bar", "failed")],
+            ),
+        );
+        let dated_success = mut_jobhist_xml(&[
+            ("failed", MUT_NOW - 1000),
+            ("succeeded", MUT_NOW - 200 * 24 * 60 * 60),
+        ]);
+        let recent =
+            mut_jobhist_xml(&[("failed", MUT_NOW - 1000), ("succeeded", MUT_CUTOFF + 1000)]);
+        let http = mut_long_broken_http(&results)
+            .with(
+                &mut_meta_url("devel:foo"),
+                &mut_meta_xml(
+                    "devel:foo",
+                    &[
+                        ("leap", &[("openSUSE:Leap:15.6", "standard")]),
+                        ("tw", &[("openSUSE:Tumbleweed", "standard")]),
+                    ],
+                ),
+            )
+            .with(
+                &mut_meta_url("openSUSE:Leap:15.6"),
+                &mut_meta_xml("openSUSE:Leap:15.6", &[("standard", &[])]),
+            )
+            .with(
+                &mut_meta_url("openSUSE:Tumbleweed"),
+                &mut_meta_xml("openSUSE:Tumbleweed", &[("standard", &[])]),
+            )
+            .with(&mut_jobhist_url("leap", "foo"), &dated_success)
+            .with(
+                &mut_search_url("foo"),
+                &mut_accepted_xml("devel:foo", "foo"),
+            )
+            .with(&mut_jobhist_url("leap", "bar"), &recent)
+            .with(&mut_jobhist_url("tw", "bar"), &recent);
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let factory: HashSet<String> = ["bar".to_string()].into_iter().collect();
+        let report = HygieneReport::new(
+            MUT_NOW,
+            vec![sweep_project(&obs, "devel:foo", &factory, MUT_NOW).unwrap()],
+        );
+        assert!(
+            report.projects[0].long_broken_packages.is_empty(),
+            "{:?}",
+            report.projects[0].long_broken_packages
+        );
+        let names: Vec<&str> = report
+            .aging
+            .entries
+            .iter()
+            .map(|entry| entry.package.as_str())
+            .collect();
+        assert_eq!(names, ["foo", "bar"], "{:?}", report.aging.entries);
+        assert_eq!(report.aging.entries[0].min_age_days, Some(200));
+        assert_eq!(report.aging.entries[0].codes, ["unresolvable".to_string()]);
+        assert_eq!(
+            report.aging.entries[0].disposition,
+            BrokenDisposition::Integrated
+        );
+        assert_eq!(
+            report.aging.entries[1].disposition,
+            BrokenDisposition::NotSustained
+        );
+        // bar's dating stopped at the Leap veto, so the
+        // unread Tumbleweed history could hold a more recent
+        // success: no age is claimed.
+        assert_eq!(report.aging.entries[1].min_age_days, None);
+        assert_eq!(report.projects[0].broken_packages.len(), 2);
+        assert_eq!(report.aging.dating_truncated, 0);
+    }
+
+    #[test]
+    fn integrated_broken_dating_cap_lists_the_rest_undated() {
+        // One past the cap: every integrated candidate is
+        // listed, the sorted prefix is dated, the rest is
+        // counted as dating-truncated with no age claimed.
+        let count = MAX_INTEGRATED_BROKEN_DATED_PER_PROJECT + 1;
+        let names: Vec<String> = (0..count).map(|index| format!("pkg{index:02}")).collect();
+        let directory = format!(
+            "<directory>{}</directory>",
+            names
+                .iter()
+                .map(|name| format!("<entry name=\"{name}\"/>"))
+                .collect::<String>()
+        );
+        let statuses: Vec<(&str, &str)> = names
+            .iter()
+            .map(|name| (name.as_str(), "unresolvable"))
+            .collect();
+        let results = format!(
+            "<resultlist state=\"abc\">{}</resultlist>",
+            mut_cell_xml("leap", "devel:foo", "published", &statuses)
+        );
+        let dated = mut_jobhist_xml(&[
+            ("failed", MUT_NOW - 1000),
+            ("succeeded", MUT_NOW - 200 * 24 * 60 * 60),
+        ]);
+        let mut http = crate::http::FakeHttpClient::new()
+            .with("https://api.opensuse.org/source/devel:foo", &directory)
+            .with(
+                "https://api.opensuse.org/build/devel:foo/_result?multibuild=1&locallink=1",
+                &results,
+            );
+        for name in &names {
+            http = http
+                .with(&mut_jobhist_url("leap", name), &dated)
+                .with(&mut_search_url(name), &mut_accepted_xml("devel:foo", name));
+        }
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let meta = mut_meta(
+            "devel:foo",
+            vec![repo_named(
+                "leap",
+                vec![mut_path("openSUSE:Leap:15.6", "standard")],
+            )],
+        );
+        let sweep = sweep_long_broken_with_meta(
+            &obs,
+            "devel:foo",
+            MUT_NOW,
+            &meta,
+            &mut SweepCaches {
+                factory: Some(HashSet::new()),
+                ..Default::default()
+            },
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(sweep.long_broken.is_empty());
+        assert_eq!(sweep.broken.len(), count);
+        assert_eq!(sweep.dating_truncated, 1);
+        assert!(
+            sweep.broken[..count - 1]
+                .iter()
+                .all(|package| package.failures_dated)
+        );
+        let undated = &sweep.broken[count - 1];
+        assert_eq!(undated.package, names[count - 1]);
+        assert!(!undated.failures_dated);
+        assert_eq!(undated.failures[0].last_success_unix, None);
+        // The undated package's history was never read.
+        assert_eq!(
+            get_count(&http, &mut_jobhist_url("leap", &names[count - 1])),
+            0
+        );
+    }
+
+    #[test]
+    fn sweep_long_broken_does_not_date_integrated_packages() {
+        // foo was integrated once: the long-broken surface
+        // discards it, so its job history is never read and a
+        // history failure there cannot fail the sweep. bar is
+        // never-integrated and sustained, and still lists.
+        let results = format!(
+            "<resultlist state=\"abc\">{}{}</resultlist>",
+            mut_cell_xml(
+                "leap",
+                "devel:foo",
+                "published",
+                &[("foo", "unresolvable"), ("bar", "failed")],
+            ),
+            mut_cell_xml(
+                "tw",
+                "devel:foo",
+                "published",
+                &[("foo", "unresolvable"), ("bar", "failed")],
+            ),
+        );
+        let http = mut_long_broken_http(&results)
+            .with(
+                &mut_meta_url("devel:foo"),
+                &mut_meta_xml(
+                    "devel:foo",
+                    &[
+                        ("leap", &[("openSUSE:Leap:15.6", "standard")]),
+                        ("tw", &[("openSUSE:Tumbleweed", "standard")]),
+                    ],
+                ),
+            )
+            .with(
+                &mut_meta_url("openSUSE:Leap:15.6"),
+                &mut_meta_xml("openSUSE:Leap:15.6", &[("standard", &[])]),
+            )
+            .with(
+                &mut_meta_url("openSUSE:Tumbleweed"),
+                &mut_meta_xml("openSUSE:Tumbleweed", &[("standard", &[])]),
+            )
+            .with(
+                &mut_search_url("foo"),
+                &mut_accepted_xml("devel:foo", "foo"),
+            );
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let factory: HashSet<String> = ["bar".to_string()].into_iter().collect();
+        let broken = sweep_long_broken(&obs, "devel:foo", &factory, MUT_NOW).unwrap();
+        assert_eq!(broken.len(), 1, "{broken:?}");
+        assert_eq!(broken[0].package, "bar");
+        assert_eq!(get_count(&http, &mut_jobhist_url("leap", "foo")), 0);
+        assert_eq!(get_count(&http, &mut_jobhist_url("tw", "foo")), 0);
     }
 
     #[test]
@@ -5360,9 +5814,18 @@ mod tests {
                 ..Default::default()
             },
             None,
+            true,
         )
         .unwrap();
-        assert!(broken.is_empty(), "{broken:?}");
+        assert!(broken.long_broken.is_empty(), "{:?}", broken.long_broken);
+        // Both candidates still surface as broken, not-sustained.
+        assert_eq!(broken.broken.len(), 2, "{:?}", broken.broken);
+        assert!(
+            broken
+                .broken
+                .iter()
+                .all(|package| package.disposition == BrokenDisposition::NotSustained)
+        );
         // The Leap history already vetoes bar, so its
         // Tumbleweed history is never read.
         assert_eq!(get_count(&http, &mut_jobhist_url("tw", "bar")), 0);
@@ -5401,9 +5864,10 @@ mod tests {
                 ..Default::default()
             },
             None,
+            true,
         )
         .unwrap();
-        assert_eq!(broken.len(), 2, "{broken:?}");
+        assert_eq!(broken.long_broken.len(), 2, "{:?}", broken.long_broken);
         assert_eq!(get_count(&http, &mut_jobhist_url("leap", "foo")), 1);
         assert_eq!(get_count(&http, &mut_jobhist_url("leap", "bar")), 1);
     }
@@ -5519,6 +5983,7 @@ mod tests {
                 ..Default::default()
             },
             Some(std::time::Instant::now() + std::time::Duration::from_millis(20)),
+            true,
         )
         .unwrap_err();
         assert!(err.to_string().contains("deadline"), "{err}");
@@ -5756,9 +6221,10 @@ mod tests {
             &no_repos,
             &mut SweepCaches::default(),
             None,
+            true,
         )
         .unwrap();
-        assert!(broken.is_empty());
+        assert!(broken.long_broken.is_empty() && broken.broken.is_empty());
         let with_repo = mut_meta(
             "devel:empty",
             vec![repo_named(
@@ -5773,9 +6239,10 @@ mod tests {
             &with_repo,
             &mut SweepCaches::default(),
             None,
+            true,
         )
         .unwrap();
-        assert!(broken.is_empty());
+        assert!(broken.long_broken.is_empty() && broken.broken.is_empty());
     }
 
     #[test]

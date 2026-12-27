@@ -1854,6 +1854,13 @@ reporting an unchecked result.
   older releases. Each finding names the package, whether it is in
   Factory, the failing repositories with their codes, and the last
   successful build time (or none).
+- **Broken packages and aging.** The report's `broken_packages`
+  lists every package failing in every counting repository, long-
+  broken or not, each with a disposition (`long_broken`,
+  `integrated`, `not_sustained`); the top-level `aging` view orders
+  them oldest first with age buckets. Integrated packages are
+  dated from job history up to 32 per project; the rest are listed
+  undated and counted in `dating_truncated`, with no age claimed.
 
 ## Check a forward with `freshcrab forward-check`
 
