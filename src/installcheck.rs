@@ -159,11 +159,13 @@
 //!   cell is Unknown: red is proven, the rest is unproven.
 //!
 //! The judge is pure over a supplied snapshot. Reading the
-//! merged repository metadata (candidate build plus target
-//! repository, per judged cell) is the caller's evidence,
-//! through geectl's merged-repo leaf; a snapshot with no
-//! judged cell reads Unknown, never an attested or
-//! defaulted Pass.
+//! repository metadata is the caller's evidence: geectl's
+//! candidate-only leaf (candidate binaries plus the target
+//! snapshot identity, no target repodata) on a snapshot-index
+//! cache hit, its merged-repo leaf (candidate build plus the
+//! whole target repository, per judged cell) on a miss; a
+//! snapshot with no judged cell reads Unknown, never an
+//! attested or defaulted Pass.
 //!
 //! Whole-distro efficiency: the target side is indexed
 //! once per snapshot identity (the repomd revision and
@@ -591,10 +593,58 @@ pub fn installcheck_outcome_with_cache(
     // candidate set is the empty-result Unknown in
     // judge_cell, never silently skipped - an omitted
     // arch and a failed arch read must not look alike.
+    aggregate_cell_verdicts(
+        judged
+            .iter()
+            .map(|cell| (*cell, judge_cell(cell, cache)))
+            .collect(),
+    )
+}
+
+/// The `installcheck` outcome for candidate-only cells
+/// whose target snapshots the cache already holds: `Some`
+/// when every judged cell names a binding identity with a
+/// resident (or in-flight) index, judged against that
+/// pinned index with no target supplied; `None` on any
+/// cache miss, unbound identity, or no judged cell, so the
+/// caller reads the target whole through the merged leaf
+/// instead. The indexes are pinned before judging, so an
+/// eviction between the cache check and the judge cannot
+/// turn a hit into an unread-target Unknown.
+pub fn installcheck_outcome_if_cached(cells: &[RepoCell]) -> Option<CheckOutcome> {
+    installcheck_outcome_if_cached_with_cache(cells, SnapshotCache::global())
+}
+
+fn installcheck_outcome_if_cached_with_cache(
+    cells: &[RepoCell],
+    cache: &SnapshotCache,
+) -> Option<CheckOutcome> {
+    let judged: Vec<&RepoCell> = cells.iter().filter(|cell| cell.judged).collect();
+    if judged.is_empty() {
+        return None;
+    }
+    let mut pinned = Vec::with_capacity(judged.len());
+    for cell in &judged {
+        let identity = cell.target_identity.as_ref()?;
+        if !identity.binds(cell) {
+            return None;
+        }
+        pinned.push(cache.pinned(identity)?);
+    }
+    Some(aggregate_cell_verdicts(
+        judged
+            .iter()
+            .zip(pinned)
+            .map(|(cell, index)| (*cell, judge_cell_pinned(cell, index)))
+            .collect(),
+    ))
+}
+
+fn aggregate_cell_verdicts(verdicts: Vec<(&RepoCell, CellVerdict)>) -> CheckOutcome {
     let mut failures: Vec<String> = Vec::new();
     let mut unknowns: Vec<String> = Vec::new();
-    for cell in judged {
-        match judge_cell(cell, cache) {
+    for (cell, verdict) in verdicts {
+        match verdict {
             CellVerdict::Pass => {}
             CellVerdict::Fail(problems) => failures.extend(
                 problems
@@ -1805,6 +1855,36 @@ impl SnapshotCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// The resident index for `identity`, pinned by the
+    /// returned `Arc` so eviction cannot drop it before the
+    /// judge runs: a hit touches the LRU order, an in-flight
+    /// build is waited for, and anything else is `None` —
+    /// that snapshot was not read, and the caller reads the
+    /// target whole instead of judging unread.
+    fn pinned(&self, identity: &SnapshotIdentity) -> Option<Arc<TargetIndex>> {
+        let mut inner = self.lock();
+        loop {
+            if let Some(at) = inner
+                .entries
+                .iter()
+                .position(|entry| entry.identity.as_ref() == Some(identity))
+            {
+                inner.hits += 1;
+                let entry = inner.entries.remove(at);
+                inner.entries.push(entry.clone());
+                return Some(entry);
+            }
+            if inner.building.contains(identity) {
+                inner = self
+                    .built
+                    .wait(inner)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                continue;
+            }
+            return None;
+        }
+    }
+
     /// The index for `identity`: the cached one on a hit
     /// (the supplied target, when present, is the same
     /// snapshot by identity and is not re-indexed), built
@@ -1895,6 +1975,21 @@ impl Default for SnapshotCache {
 }
 
 fn judge_cell(cell: &RepoCell, cache: &SnapshotCache) -> CellVerdict {
+    judge_cell_inner(cell, None, Some(cache))
+}
+
+/// Judge one candidate-only cell against its pinned cached
+/// target index: the target was read when the index was
+/// built, so no target binaries are supplied here.
+fn judge_cell_pinned(cell: &RepoCell, index: Arc<TargetIndex>) -> CellVerdict {
+    judge_cell_inner(cell, Some(index), None)
+}
+
+fn judge_cell_inner(
+    cell: &RepoCell,
+    pinned: Option<Arc<TargetIndex>>,
+    cache: Option<&SnapshotCache>,
+) -> CellVerdict {
     if !cell.complete {
         return CellVerdict::Unknown(
             "merged-repo snapshot is not a complete repository read".to_string(),
@@ -1949,32 +2044,39 @@ fn judge_cell(cell: &RepoCell, cache: &SnapshotCache) -> CellVerdict {
     // not bind this cell, or names a snapshot neither
     // cached nor supplied, is unread evidence: Unknown,
     // never a Pass on a stale index.
-    let index: Arc<TargetIndex> = match &cell.target_identity {
-        Some(identity) => {
-            if !identity.binds(cell) {
-                return CellVerdict::Unknown(
+    let index: Arc<TargetIndex> = match pinned {
+        Some(index) => index,
+        None => match &cell.target_identity {
+            Some(identity) => {
+                if !identity.binds(cell) {
+                    return CellVerdict::Unknown(
                     "merged-repo snapshot identity does not bind this cell with source checksums, so the target snapshot was not read whole"
                         .to_string(),
                 );
-            }
-            match cache.index_for(identity, &cell.target) {
-                Some(index) => index,
-                None => {
-                    return CellVerdict::Unknown(
+                }
+                match cache
+                    .expect("unpinned judge carries the cache")
+                    .index_for(identity, &cell.target)
+                {
+                    Some(index) => index,
+                    None => {
+                        return CellVerdict::Unknown(
                         "target repository set is empty and no cached snapshot index names this identity, so the merged repo was not read"
                             .to_string(),
                     );
+                    }
                 }
             }
-        }
-        None => {
-            if cell.target.is_empty() {
-                return CellVerdict::Unknown(
-                    "target repository set is empty, so the merged repo was not read".to_string(),
-                );
+            None => {
+                if cell.target.is_empty() {
+                    return CellVerdict::Unknown(
+                        "target repository set is empty, so the merged repo was not read"
+                            .to_string(),
+                    );
+                }
+                Arc::new(TargetIndex::build(None, cell.target.clone()))
             }
-            Arc::new(TargetIndex::build(None, cell.target.clone()))
-        }
+        },
     };
     if index.binaries.is_empty() {
         return CellVerdict::Unknown(
@@ -5288,6 +5390,53 @@ mod tests {
             installcheck_outcome_with_cache(Some(std::slice::from_ref(&empty)), &cache),
             CheckOutcome::Unknown { .. }
         ));
+    }
+
+    #[test]
+    fn candidate_only_outcome_needs_a_cached_identity() {
+        // The candidate-only leaf's cells judge only on a
+        // cache hit: a miss, an unbound identity, and no
+        // judged cell all read None so the caller reads the
+        // target whole; a hit judges with no target supplied
+        // and builds no second index.
+        let cache = SnapshotCache::new();
+        let mut candidate_only = cell(vec![pkg("foo", "2.0-1")], Vec::new());
+        candidate_only.target_identity = Some(identity("candidate-only"));
+        assert_eq!(
+            installcheck_outcome_if_cached_with_cache(
+                std::slice::from_ref(&candidate_only),
+                &cache
+            ),
+            None,
+            "a cache miss must not judge an unread target"
+        );
+        let mut merged = cell(vec![pkg("foo", "2.0-1")], vec![pkg("foo", "1.0-1")]);
+        merged.target_identity = Some(identity("candidate-only"));
+        assert_eq!(
+            installcheck_outcome_with_cache(Some(std::slice::from_ref(&merged)), &cache),
+            CheckOutcome::Pass
+        );
+        assert_eq!(
+            installcheck_outcome_if_cached_with_cache(
+                std::slice::from_ref(&candidate_only),
+                &cache
+            ),
+            Some(CheckOutcome::Pass)
+        );
+        assert_eq!(cache.stats(), (1, 1, 1), "the hit builds nothing");
+        let mut foreign = candidate_only.clone();
+        foreign.target_identity.as_mut().expect("identity").project = "openSUSE:Leap".to_string();
+        assert_eq!(
+            installcheck_outcome_if_cached_with_cache(std::slice::from_ref(&foreign), &cache),
+            None
+        );
+        let mut unjudged = candidate_only.clone();
+        unjudged.judged = false;
+        assert_eq!(
+            installcheck_outcome_if_cached_with_cache(std::slice::from_ref(&unjudged), &cache),
+            None
+        );
+        assert_eq!(installcheck_outcome_if_cached_with_cache(&[], &cache), None);
     }
 
     #[test]

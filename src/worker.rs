@@ -6301,31 +6301,13 @@ impl<'a> Worker<'a> {
             None => plan.target.obs_project(),
         };
         let installcheck = match plan.branch_project.as_deref() {
-            Some(candidate_project) => {
-                let target_project = installcheck_target.as_str();
-                match gateway.merged_repo_cells(candidate_project, build_package, target_project) {
-                    Ok(cells)
-                        if !cells.is_empty()
-                            && !crate::installcheck::snapshot_bound(
-                                &cells,
-                                target_project,
-                                build_package,
-                            ) =>
-                    {
-                        CheckOutcome::Unknown {
-                            reason: format!(
-                                "merged-repo snapshot for {} does not name {target_project} with a judged candidate cell for source {build_package}",
-                                plan.package
-                            ),
-                        }
-                    }
-                    Ok(cells) => crate::installcheck::installcheck_outcome(Some(&cells)),
-                    Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e.into()),
-                    Err(e) => CheckOutcome::Unknown {
-                        reason: format!("daemon merged-repo read failed for {}: {e}", plan.package),
-                    },
-                }
-            }
+            Some(candidate_project) => installcheck_leg(
+                gateway,
+                candidate_project,
+                build_package,
+                installcheck_target.as_str(),
+                &plan.package,
+            )?,
             // No candidate project names build evidence:
             // the leg is unjudged.
             None => crate::installcheck::installcheck_outcome(None),
@@ -9336,6 +9318,62 @@ fn format_changes_date(epoch_secs: u64) -> String {
 #[cfg(test)]
 pub(crate) use tests::factory_gateway;
 
+/// The merged-repo installcheck leg for one submission:
+/// the candidate-only leaf first — candidate binaries plus
+/// the target snapshot identity, no target repodata — and
+/// when the snapshot-index cache holds every judged cell's
+/// identity the leg judges against the cached index with
+/// no target re-read. On a cache miss the merged leaf reads
+/// the target whole and the judge caches its index for the
+/// next submission. No judged cell, an unbound snapshot, or
+/// a failed read reads Unknown and the run stays
+/// NOT-PROVEN — never a defaulted Pass. An auth failure
+/// propagates, like the build read.
+fn installcheck_leg(
+    gateway: &dyn ObsGateway,
+    candidate_project: &str,
+    build_package: &str,
+    target_project: &str,
+    package: &str,
+) -> Result<CheckOutcome, GeectlError> {
+    let bound = |cells: &[crate::installcheck::RepoCell]| {
+        cells.is_empty()
+            || crate::installcheck::snapshot_bound(cells, target_project, build_package)
+    };
+    let unbound = || CheckOutcome::Unknown {
+        reason: format!(
+            "merged-repo snapshot for {package} does not name {target_project} with a judged candidate cell for source {build_package}"
+        ),
+    };
+    let candidate =
+        match gateway.candidate_repo_cells(candidate_project, build_package, target_project) {
+            Ok(cells) => cells,
+            Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+            Err(e) => {
+                return Ok(CheckOutcome::Unknown {
+                    reason: format!("daemon candidate-repo read failed for {package}: {e}"),
+                });
+            }
+        };
+    if !bound(&candidate) {
+        return Ok(unbound());
+    }
+    if candidate.is_empty() {
+        return Ok(crate::installcheck::installcheck_outcome(Some(&candidate)));
+    }
+    if let Some(outcome) = crate::installcheck::installcheck_outcome_if_cached(&candidate) {
+        return Ok(outcome);
+    }
+    match gateway.merged_repo_cells(candidate_project, build_package, target_project) {
+        Ok(cells) if !bound(&cells) => Ok(unbound()),
+        Ok(cells) => Ok(crate::installcheck::installcheck_outcome(Some(&cells))),
+        Err(e) if e.kind() == ErrorKind::AuthFailed => Err(e),
+        Err(e) => Ok(CheckOutcome::Unknown {
+            reason: format!("daemon merged-repo read failed for {package}: {e}"),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9357,6 +9395,110 @@ mod tests {
             &Target::Factory,
             UpdateKind::Routine,
         )
+    }
+
+    #[test]
+    fn installcheck_leg_skips_merged_read_on_snapshot_cache_hit() {
+        // On a snapshot-index cache hit the leg judges the
+        // candidate-only cells and never calls the merged
+        // leaf, so target repodata is not re-read per
+        // submission; on a miss it falls back to the merged
+        // read exactly once.
+        use crate::installcheck::{
+            BinaryPackage, PackageFile, RepoCell, SnapshotChecksum, SnapshotIdentity,
+            SnapshotSource,
+        };
+        let binary = |evr: &str| BinaryPackage {
+            name: "foo".to_string(),
+            arch: "x86_64".to_string(),
+            evr: evr.to_string(),
+            provides: vec![],
+            requires: vec![],
+            conflicts: vec![],
+            obsoletes: vec![],
+            files: vec![PackageFile {
+                path: "/usr/bin/foo".to_string(),
+                is_dir: false,
+                ghost: false,
+                digest: Some(format!("digest-{evr}")),
+                link_target: None,
+                mode: Some("0100755".to_string()),
+                owner: Some("root:root".to_string()),
+            }],
+        };
+        let identity = |tag: &str| SnapshotIdentity {
+            project: "openSUSE:Factory".to_string(),
+            repository: "standard".to_string(),
+            arch: "x86_64".to_string(),
+            sources: vec![SnapshotSource {
+                url: format!("https://example.invalid/worker-leg-{tag}"),
+                arch: Some("x86_64".to_string()),
+                archfilter: None,
+                repomd_revision: Some(tag.to_string()),
+                primary_checksum: SnapshotChecksum {
+                    algorithm: "sha256".to_string(),
+                    value: "a".repeat(64),
+                },
+                filelists_checksum: SnapshotChecksum {
+                    algorithm: "sha256".to_string(),
+                    value: "b".repeat(64),
+                },
+            }],
+        };
+        let cell = |tag: &str, target: Vec<BinaryPackage>| RepoCell {
+            project: "openSUSE:Factory".to_string(),
+            source_package: "foo".to_string(),
+            repository: "standard".to_string(),
+            arch: "x86_64".to_string(),
+            complete: true,
+            judged: true,
+            target_identity: Some(identity(tag)),
+            candidate: vec![binary("2.0-1")],
+            target,
+        };
+        // Populate the global snapshot cache for the hit tag.
+        assert_eq!(
+            crate::installcheck::installcheck_outcome(Some(&[cell(
+                "hit-1148",
+                vec![binary("1.0-1")]
+            )])),
+            CheckOutcome::Pass
+        );
+        let mut gateway = FakeObsGateway::new();
+        gateway.candidate_repo_cells = Some(Ok(vec![cell("hit-1148", Vec::new())]));
+        gateway.merged_repo_cells = Some(Err(GeectlError::new(
+            ErrorKind::ServerError,
+            "merged read must not run on a cache hit",
+        )));
+        assert_eq!(
+            installcheck_leg(
+                &gateway,
+                "home:alice:branches:devel:foo",
+                "foo",
+                "openSUSE:Factory",
+                "foo",
+            )
+            .expect("leg"),
+            CheckOutcome::Pass
+        );
+        assert_eq!(gateway.candidate_repo_cells_calls.get(), 1);
+        assert_eq!(gateway.merged_repo_cells_calls.get(), 0);
+
+        let mut gateway = FakeObsGateway::new();
+        gateway.candidate_repo_cells = Some(Ok(vec![cell("miss-1148", Vec::new())]));
+        gateway.merged_repo_cells = Some(Ok(vec![cell("miss-1148", vec![binary("1.0-1")])]));
+        assert_eq!(
+            installcheck_leg(
+                &gateway,
+                "home:alice:branches:devel:foo",
+                "foo",
+                "openSUSE:Factory",
+                "foo",
+            )
+            .expect("leg"),
+            CheckOutcome::Pass
+        );
+        assert_eq!(gateway.merged_repo_cells_calls.get(), 1);
     }
 
     #[test]

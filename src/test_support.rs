@@ -39,8 +39,8 @@ use crate::review_queue::PullRequestSource;
 use geectl::gitea::GiteaUser;
 use geectl::obs::{BuildResults, DirectoryListing, NamedRole};
 use geectl::pull_request::{
-    OpinionState, PullRequest, PullRequestBackend, PullRequestRef, PullRequestSearch,
-    PullRequestSummary, ReviewComment, ReviewOpinion,
+    OpinionState, PullRequest, PullRequestActionDiff, PullRequestBackend, PullRequestRef,
+    PullRequestSearch, PullRequestSummary, ReviewComment, ReviewOpinion,
 };
 
 /// The fake Basic password for test fixtures: read from
@@ -2569,6 +2569,12 @@ pub struct FakeObsGateway {
     /// target binary. Default false; set only through
     /// `complete_gate_listings`.
     pub merged_repo_clean_default: bool,
+    /// The canned candidate-only cells, when pinned. Unpinned,
+    /// the candidate read derives from the merged answer with
+    /// the target stripped, like the production leaf.
+    pub candidate_repo_cells: Option<Result<Vec<crate::installcheck::RepoCell>, GeectlError>>,
+    pub candidate_repo_cells_calls: std::cell::Cell<usize>,
+    pub merged_repo_cells_calls: std::cell::Cell<usize>,
     /// Repositories by project for `list_repositories` /
     /// `add_repository`: the maintenance candidate-repository
     /// route reads and mutates this map, so a test pins the
@@ -2922,6 +2928,9 @@ impl FakeObsGateway {
             candidate_rpms_calls: Default::default(),
             merged_repo_cells: None,
             merged_repo_clean_default: false,
+            candidate_repo_cells: None,
+            candidate_repo_cells_calls: Default::default(),
+            merged_repo_cells_calls: Default::default(),
             repositories_by_project: Default::default(),
             add_repository_calls: Default::default(),
             devel_version: Ok(None),
@@ -3582,6 +3591,8 @@ impl ObsGateway for FakeObsGateway {
         package: &str,
         target_project: &str,
     ) -> Result<Vec<crate::installcheck::RepoCell>, GeectlError> {
+        self.merged_repo_cells_calls
+            .set(self.merged_repo_cells_calls.get() + 1);
         if let Some(pinned) = &self.merged_repo_cells {
             return pinned.clone();
         }
@@ -3631,6 +3642,32 @@ impl ObsGateway for FakeObsGateway {
             candidate: vec![binary("2.0-1")],
             target: vec![binary("1.0-1")],
         }])
+    }
+
+    fn candidate_repo_cells(
+        &self,
+        candidate_project: &str,
+        package: &str,
+        target_project: &str,
+    ) -> Result<Vec<crate::installcheck::RepoCell>, GeectlError> {
+        self.candidate_repo_cells_calls
+            .set(self.candidate_repo_cells_calls.get() + 1);
+        if let Some(pinned) = &self.candidate_repo_cells {
+            return pinned.clone();
+        }
+        // Derive from the merged answer with the target
+        // stripped, without counting a merged read: the
+        // production candidate leaf reads no target repodata.
+        let merged_calls = self.merged_repo_cells_calls.get();
+        let cells = self.merged_repo_cells(candidate_project, package, target_project);
+        self.merged_repo_cells_calls.set(merged_calls);
+        Ok(cells?
+            .into_iter()
+            .map(|mut cell| {
+                cell.target = Vec::new();
+                cell
+            })
+            .collect())
     }
 
     fn devel_version(&self, _package: &str) -> Result<Option<String>, GeectlError> {
@@ -4264,6 +4301,8 @@ pub struct FakeSource {
     /// comment read the verifier performs that fails.
     comments_errors: Vec<(String, GeectlError)>,
     obs_request_answers: Vec<(u64, Result<Request, GeectlError>)>,
+    /// Canned per-action diff answers, as (ref, answer) pairs.
+    action_diffs_answers: Vec<(String, Result<Vec<PullRequestActionDiff>, GeectlError>)>,
     /// Canned listing answers, as ((project, package, rev),
     /// answer) triples: the listings a refresh reads to hold
     /// the OBS stamp-key inputs.
@@ -4384,6 +4423,7 @@ impl FakeSource {
             comments_answers: Vec::new(),
             comments_errors: Vec::new(),
             obs_request_answers: Vec::new(),
+            action_diffs_answers: Vec::new(),
             list_files_answers: Vec::new(),
             list_files_calls: std::cell::Cell::new(0),
             source_file_calls: std::cell::Cell::new(0),
@@ -4444,6 +4484,16 @@ impl FakeSource {
 
     pub fn with_obs_request(mut self, id: u64, answer: Result<Request, GeectlError>) -> Self {
         self.obs_request_answers.push((id, answer));
+        self
+    }
+
+    pub fn with_action_diffs(
+        mut self,
+        reference: &str,
+        answer: Result<Vec<PullRequestActionDiff>, GeectlError>,
+    ) -> Self {
+        self.action_diffs_answers
+            .push((reference.to_string(), answer));
         self
     }
 
@@ -5099,6 +5149,26 @@ impl PullRequestSource for FakeSource {
         Err(GeectlError::new(
             ErrorKind::NotFound,
             format!("fake source has no obs_request answer for {id}"),
+        ))
+    }
+
+    fn action_diffs(
+        &self,
+        reference: &PullRequestRef,
+    ) -> Result<Vec<PullRequestActionDiff>, GeectlError> {
+        for (stored, answer) in &self.action_diffs_answers {
+            if stored == &reference.to_string() {
+                return match answer {
+                    Ok(diffs) => Ok(diffs.clone()),
+                    Err(e) => {
+                        Err(GeectlError::new(e.kind(), e.to_string()).with_status_opt(e.status()))
+                    }
+                };
+            }
+        }
+        Err(GeectlError::new(
+            ErrorKind::NotFound,
+            format!("fake source has no action_diffs answer for {reference}"),
         ))
     }
 

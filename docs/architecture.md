@@ -1599,9 +1599,12 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   requirements, and a ghost file still owns its path (no
   ghost-symlink miss). Empty, partial or unparsable
   merged-repo evidence reads UNKNOWN, never Pass; the
-  snapshot is read through geectl's merged-repo leaf
-  (candidate succeeded cells beside the whole published
-  target repository, checksum-verified). The target side
+  snapshot is read through geectl's candidate-only leaf
+  (candidate succeeded cells beside the target snapshot
+  identity, no target repodata) when the snapshot-index
+  cache holds that identity, and through its merged-repo
+  leaf (candidate cells beside the whole published target
+  repository, checksum-verified) on a cache miss. The target side
   is indexed once per snapshot identity (repomd revision
   plus primary/filelists checksums): capabilities parsed
   once, provides name-indexed, owned files in a

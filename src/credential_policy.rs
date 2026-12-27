@@ -551,6 +551,17 @@ impl<'a> SshObsClient<'a> {
                 .merged_repo_cells(candidate_project, package, target_project)
         })
     }
+    pub fn candidate_repo_cells(
+        &self,
+        candidate_project: &str,
+        package: &str,
+        target_project: &str,
+    ) -> Result<Vec<geectl::obs::CandidateRepoCell>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner
+                .candidate_repo_cells(candidate_project, package, target_project)
+        })
+    }
     pub fn delete_package(
         &self,
         project: &str,
