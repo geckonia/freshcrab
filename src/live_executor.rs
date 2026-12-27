@@ -107,14 +107,33 @@ pub const WORKDIR_MAX_ENTRIES: u64 = 1_000_000;
 /// (minutes): at host disk speed a cycle-length gap is no
 /// bound at all, and the walk early-exits past the ceiling.
 const WORKDIR_WATCHDOG_POLL: std::time::Duration = std::time::Duration::from_secs(5);
-/// The watchdog thread's own lifetime bound: a container
-/// still unprovable after this (podman answering nothing
-/// for a day) gives the thread up with a log line instead
-/// of leaking one thread per spawn forever. Far past the
-/// worker run backstop and the grader timeout, so a
-/// provable container never reaches it.
-const WORKDIR_WATCHDOG_MAX_LIFETIME: std::time::Duration =
+/// How long the watchdog thread tolerates a container it
+/// cannot prove anything about — podman inspect answering
+/// nothing, continuously — before giving the thread up
+/// with a log line instead of leaking one thread per spawn
+/// forever. The bound is on unprovability, never on the
+/// run: a provably running container keeps its watchdog
+/// past this (a `max_run_secs` over a day keeps the disk
+/// bound for the whole run), and collect re-arms a fresh
+/// watchdog on its next cycle after a give-up, so the
+/// thread bound never drops the disk bound beside a live
+/// container the daemon can still see.
+const WORKDIR_WATCHDOG_MAX_UNPROVABLE: std::time::Duration =
     std::time::Duration::from_secs(24 * 60 * 60);
+/// Consecutive deleted-open scans that may fail to prove
+/// themselves beside a provably running container before
+/// the watchdog kills it: the tree walk cannot see
+/// unlinked-but-open blocks, so a scan the agent defeats
+/// (killing or stopping the scanner, saturating the pids
+/// limit so the exec cannot start, a non-dumpable process
+/// hiding its fds) must fail closed, with a short grace
+/// for a transient exec failure beside a container that
+/// is exiting under the scan.
+const WORKDIR_WATCHDOG_MAX_UNPROVABLE_SCANS: usize = 3;
+/// The deleted-open scan's own wait bound: a scanner the
+/// agent stopped must not wedge the watchdog thread past
+/// a couple of poll intervals.
+const WORKDIR_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The brief file name inside the per-run workdir.
 pub const BRIEF_FILE: &str = "brief.md";
@@ -725,6 +744,31 @@ pub trait ContainerInspector {
             "container {container_id} removal unsupported by this inspector"
         ))
     }
+    /// Scan the container's processes for deleted-but-held
+    /// workdir inodes (see [`parse_deleted_workdir_scan`]):
+    /// the raw scanner output, at most `max_lines` inode
+    /// lines. The default cannot scan, which the watchdog
+    /// reads as unprovable accounting and fails closed on
+    /// — never as zero deleted bytes.
+    fn deleted_workdir_scan(&self, _container_id: &str, _max_lines: u64) -> Result<String, String> {
+        Err("deleted-workdir scan unavailable through this inspector".to_string())
+    }
+    /// Arm the workdir disk watchdog for a container this
+    /// daemon did not just spawn — collect re-arming a
+    /// worker that outlived a daemon restart, whose spawn
+    /// watchdog died with the previous daemon. `Ok(true)`
+    /// armed, `Ok(false)` already armed in this process.
+    /// The default cannot arm, so a caller that must bound
+    /// the container fails closed on it, like
+    /// `inspect_identity`.
+    fn arm_workdir_watchdog(
+        &self,
+        _workdir: &Path,
+        _container_id: &str,
+        _container_name: &str,
+    ) -> Result<bool, String> {
+        Err("workdir watchdog arming unavailable through this inspector".to_string())
+    }
 }
 
 /// Variables a scrubbed child keeps from the daemon's
@@ -988,6 +1032,19 @@ impl ContainerInspector for PodmanInspector {
         }
         Ok(())
     }
+
+    fn deleted_workdir_scan(&self, container_id: &str, max_lines: u64) -> Result<String, String> {
+        run_deleted_workdir_scan(container_id, max_lines)
+    }
+
+    fn arm_workdir_watchdog(
+        &self,
+        workdir: &Path,
+        container_id: &str,
+        container_name: &str,
+    ) -> Result<bool, String> {
+        arm_workdir_watchdog(workdir, container_id, container_name)
+    }
 }
 
 fn podman_kill(container_id: &str, force: bool) -> Result<(), String> {
@@ -1154,6 +1211,15 @@ impl ContainerInspector for SpawnerInspector<'_> {
     }
     fn remove(&self, container_id: &str) -> Result<(), String> {
         self.0.remove_container(container_id)
+    }
+    fn arm_workdir_watchdog(
+        &self,
+        workdir: &Path,
+        container_id: &str,
+        container_name: &str,
+    ) -> Result<bool, String> {
+        self.0
+            .arm_workdir_watchdog(workdir, container_id, container_name)
     }
 }
 
@@ -1624,6 +1690,19 @@ pub trait ContainerSpawner {
     fn kill_container_force(&self, container_id: &str) -> Result<(), String> {
         self.kill_container(container_id)
     }
+    /// Arm the workdir disk watchdog for a launched
+    /// container, through the spawner seam collect re-arms
+    /// by. The default cannot arm: a caller bounding a
+    /// live container fails closed on it, never runs the
+    /// container unwatched.
+    fn arm_workdir_watchdog(
+        &self,
+        _workdir: &Path,
+        _container_id: &str,
+        _container_name: &str,
+    ) -> Result<bool, String> {
+        Err("workdir watchdog arming unavailable through this spawner".to_string())
+    }
 }
 
 /// The `podman run` argv for a spec, as a pure function so the
@@ -1783,7 +1862,7 @@ impl ContainerSpawner for PodmanSpawner {
         // the launch fails closed: kill the container and let
         // the caller's reconcile remove and meter it, never
         // run it unwatched.
-        if let Err(e) = spawn_workdir_watchdog(spec, &id) {
+        if let Err(e) = arm_workdir_watchdog(&spec.workdir_host, &id, &spec.container_name) {
             let kill_note = match podman_kill_via_argv(podman_kill_force_argv(&id)) {
                 Ok(()) => "container force-killed".to_string(),
                 Err(kill_e) => format!("force-kill failed: {kill_e}"),
@@ -1826,6 +1905,15 @@ impl ContainerSpawner for PodmanSpawner {
     fn kill_container_force(&self, container_id: &str) -> Result<(), String> {
         podman_kill_via_argv(podman_kill_force_argv(container_id))
     }
+
+    fn arm_workdir_watchdog(
+        &self,
+        workdir: &Path,
+        container_id: &str,
+        container_name: &str,
+    ) -> Result<bool, String> {
+        arm_workdir_watchdog(workdir, container_id, container_name)
+    }
 }
 
 fn podman_kill_via_argv(argv: Vec<String>) -> Result<(), String> {
@@ -1843,37 +1931,47 @@ fn podman_kill_via_argv(argv: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether the per-run `workdir` breaches its disk bound:
-/// `Some(reason)` past `ceiling_bytes` allocated bytes or
+/// One workdir usage measurement: allocated bytes and
+/// entry count, the two quantities the disk bound judges.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WorkdirUsage {
+    pub bytes: u64,
+    pub entries: u64,
+}
+
+/// Measure the linked tree of the per-run `workdir`:
+/// `Err(reason)` past `ceiling_bytes` allocated bytes or
 /// `max_entries` entries, or when a subtree cannot be read
 /// and so cannot prove itself under the ceiling (fail
 /// closed — the agent runs as the workdir owner and could
-/// seal a subtree it filled). `None` within the bound,
-/// including a workdir already removed under the watchdog
-/// (collect cleanup raced it; nothing stands to fill).
-/// Allocated blocks, not apparent length: a sparse file
-/// fills no host disk until written. Symlinks are never
-/// followed — a link out of the workdir charges neither
-/// the target's bytes nor a walk of the host — and entries
-/// vanishing mid-walk (the agent deleting its own scratch)
-/// are skipped, not breaches. The walk early-exits on the
-/// first breach, so measuring a flooded workdir stays
-/// bounded by the ceiling, never by the flood.
-pub(crate) fn workdir_usage_over_ceiling(
+/// seal a subtree it filled). A workdir already removed
+/// under the watchdog (collect cleanup raced it; nothing
+/// stands to fill) measures zero. Allocated blocks, not
+/// apparent length: a sparse file fills no host disk until
+/// written. Symlinks are never followed — a link out of
+/// the workdir charges neither the target's bytes nor a
+/// walk of the host — and entries vanishing mid-walk (the
+/// agent deleting its own scratch) are skipped, not
+/// breaches. The walk early-exits on the first breach, so
+/// measuring a flooded workdir stays bounded by the
+/// ceiling, never by the flood. Unlinked-but-open inodes
+/// stand in no directory and this walk cannot see them:
+/// the watchdog charges those beside the tree from the
+/// deleted-open scan (see [`parse_deleted_workdir_scan`]).
+pub(crate) fn measure_workdir(
     workdir: &Path,
     ceiling_bytes: u64,
     max_entries: u64,
-) -> Option<String> {
+) -> Result<WorkdirUsage, String> {
     use std::os::unix::fs::MetadataExt;
-    let mut bytes: u64 = 0;
-    let mut entries: u64 = 0;
+    let mut usage = WorkdirUsage::default();
     let mut stack: Vec<PathBuf> = vec![workdir.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let read = match std::fs::read_dir(&dir) {
             Ok(read) => read,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
-                return Some(format!(
+                return Err(format!(
                     "workdir subtree {} cannot prove itself under the disk ceiling: {e}",
                     dir.display()
                 ));
@@ -1884,15 +1982,15 @@ pub(crate) fn workdir_usage_over_ceiling(
                 Ok(entry) => entry,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => {
-                    return Some(format!(
+                    return Err(format!(
                         "workdir subtree {} cannot prove itself under the disk ceiling: {e}",
                         dir.display()
                     ));
                 }
             };
-            entries += 1;
-            if entries > max_entries {
-                return Some(format!(
+            usage.entries += 1;
+            if usage.entries > max_entries {
+                return Err(format!(
                     "workdir holds over {max_entries} entries, past the entry ceiling"
                 ));
             }
@@ -1900,7 +1998,7 @@ pub(crate) fn workdir_usage_over_ceiling(
                 Ok(meta) => meta,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => {
-                    return Some(format!(
+                    return Err(format!(
                         "workdir entry {} cannot prove itself under the disk ceiling: {e}",
                         entry.path().display()
                     ));
@@ -1909,9 +2007,11 @@ pub(crate) fn workdir_usage_over_ceiling(
             // `DirEntry::metadata` does not traverse symlinks:
             // a link counts its own blocks and is never
             // descended into.
-            bytes = bytes.saturating_add(meta.blocks().saturating_mul(512));
-            if bytes > ceiling_bytes {
-                return Some(format!(
+            usage.bytes = usage
+                .bytes
+                .saturating_add(meta.blocks().saturating_mul(512));
+            if usage.bytes > ceiling_bytes {
+                return Err(format!(
                     "workdir holds over {ceiling_bytes} allocated bytes, past the disk ceiling"
                 ));
             }
@@ -1920,21 +2020,353 @@ pub(crate) fn workdir_usage_over_ceiling(
             }
         }
     }
-    None
+    Ok(usage)
+}
+
+/// The deleted-open scanner, run inside the container by
+/// `podman exec` (see [`run_deleted_workdir_scan`]): the
+/// host cannot read the container processes' `/proc` fd
+/// tables — rootless uid mapping puts them under a subuid
+/// the daemon is not — so the accounting runs where the
+/// fds are readable, as the container user, and prints
+/// numbers only. `$1` is the line cap, `$2` the workdir
+/// mount. One line per held deleted inode, whatever path
+/// it was opened by — an agent that bind-mounts the
+/// workdir elsewhere in its own mount namespace opens
+/// deleted files under that path, so the daemon charges
+/// by the workdir's device, never by the path spelling:
+/// `F <dev> <ino> <blocks> <nlink> <mode-hex>` for an fd
+/// on a deleted path, `D ...` for an fd under a deleted
+/// directory component, `W ...` for an entry walked
+/// under a deleted directory fd on the workdir device
+/// (files a filesystem let stand linked inside a deleted
+/// directory), and `M <major-hex> <minor-hex> <ino>
+/// <extent>` for a deleted mapping (the mmap-then-close
+/// shape, whose blocks no fd can stat any more). `OVER`
+/// past the
+/// line cap, `UNPROVABLE` when a process hides its fd
+/// table or maps (a non-dumpable process: the accounting
+/// cannot prove itself, so it says so instead of
+/// reporting zero), and `END` only on a complete scan —
+/// a scanner the agent kills or stops never prints it.
+/// The script is fixed text with no agent input in it;
+/// the worker image's `/bin/sh` and coreutils are the
+/// requirement, and a scan that cannot run fails closed
+/// in the watchdog, never open.
+const DELETED_WORKDIR_SCAN_SCRIPT: &str = r#"
+cap=$1
+prefix=$2
+workdev=$(stat -c %d "$prefix" 2>/dev/null)
+count=0
+emit() {
+  count=$((count + 1))
+  if [ "$count" -gt "$cap" ]; then
+    echo OVER
+    echo END
+    exit 0
+  fi
+  echo "$*"
+}
+unprovable() {
+  echo UNPROVABLE
+  echo END
+  exit 0
+}
+walk() {
+  local dir=$1 e
+  for e in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+    [ -e "$e" ] || [ -L "$e" ] || continue
+    set -- $(stat -c '%d %i %b %h %f' "$e" 2>/dev/null)
+    [ $# -eq 5 ] || continue
+    emit W "$1" "$2" "$3" "$4" "$5"
+    if [ -d "$e" ] && [ ! -L "$e" ]; then
+      walk "$e"
+    fi
+  done
+}
+for proc in /proc/[0-9]*; do
+  [ -d "$proc" ] || continue
+  if [ ! -r "$proc/fd" ] || [ ! -r "$proc/maps" ]; then
+    [ -d "$proc" ] && unprovable
+    continue
+  fi
+  for fd in "$proc"/fd/*; do
+    [ -L "$fd" ] || continue
+    target=$(readlink "$fd" 2>/dev/null) || continue
+    case "$target" in
+      *" (deleted)") kind=F ;;
+      *" (deleted)/"*) kind=D ;;
+      *) continue ;;
+    esac
+    set -- $(stat -L -c '%d %i %b %h %f' "$fd" 2>/dev/null)
+    [ $# -eq 5 ] || continue
+    emit "$kind" "$1" "$2" "$3" "$4" "$5"
+    mode=$((0x$5))
+    if [ $((mode & 61440)) -eq 16384 ] && [ "$1" = "$workdev" ]; then
+      case "$target" in
+        *" (deleted)") walk "$fd" ;;
+      esac
+    fi
+  done
+  while read -r addr perms offset dev ino path; do
+    case "$path" in
+      *" (deleted)" | *" (deleted)/"*) ;;
+      *) continue ;;
+    esac
+    major=${dev%%:*}
+    minor=${dev##*:}
+    start=${addr%%-*}
+    end=${addr##*-}
+    extent=$((0x$end - 0x$start + 0x$offset))
+    emit M "$major" "$minor" "$ino" "$extent"
+  done <"$proc/maps" 2>/dev/null
+done
+echo END
+"#;
+
+/// The `podman exec` argv for the deleted-open scan, as a
+/// pure function so the shape is pinned by a unit test:
+/// the fixed scanner script, the line cap, and the workdir
+/// mount — no agent-controlled value rides in it.
+pub(crate) fn podman_deleted_scan_argv(container_id: &str, max_lines: u64) -> Vec<String> {
+    vec![
+        "exec".to_string(),
+        container_id.to_string(),
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        DELETED_WORKDIR_SCAN_SCRIPT.to_string(),
+        "freshcrab-workdir-scan".to_string(),
+        max_lines.to_string(),
+        WORK_MOUNT.to_string(),
+    ]
+}
+
+/// Run the deleted-open scan in the container and return
+/// its raw output. Bounded both ways: the scanner caps
+/// its own lines, the reader caps the bytes (draining
+/// past the cap so a flooding scanner never blocks on a
+/// full pipe), and the wait caps the time — a scanner the
+/// agent stopped is killed at the bound and reads
+/// unprovable, never a wedged watchdog.
+fn run_deleted_workdir_scan(container_id: &str, max_lines: u64) -> Result<String, String> {
+    use std::io::Read;
+    let mut child = podman_command()
+        .args(podman_deleted_scan_argv(container_id, max_lines))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cannot run podman exec scan (failed to start: {e})"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "podman exec scan stdout is not piped".to_string())?;
+    // One scanner line is well under 64 bytes; the byte cap
+    // is the line cap at that width, plus the markers.
+    let byte_cap = max_lines.saturating_add(2).saturating_mul(64);
+    let reader = std::thread::spawn(move || {
+        let mut report = Vec::new();
+        let read = stdout.by_ref().take(byte_cap + 1).read_to_end(&mut report);
+        let read = match read {
+            Ok(_) if report.len() as u64 > byte_cap => {
+                std::io::copy(&mut stdout, &mut std::io::sink()).map(|_| report.len())
+            }
+            other => other,
+        };
+        (read, report)
+    });
+    let deadline = std::time::Instant::now() + WORKDIR_SCAN_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(format!(
+                    "deleted-workdir scan did not finish within {WORKDIR_SCAN_TIMEOUT:?}"
+                ));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(format!("deleted-workdir scan wait failed: {e}"));
+            }
+        }
+    };
+    let (read, report) = reader
+        .join()
+        .map_err(|_| "deleted-workdir scan reader failed".to_string())?;
+    read.map_err(|e| format!("cannot read deleted-workdir scan: {e}"))?;
+    if report.len() as u64 > byte_cap {
+        return Err(format!(
+            "deleted-workdir scan exceeds the {byte_cap}-byte bound"
+        ));
+    }
+    if !status.success() {
+        return Err(format!("deleted-workdir scan failed ({status})"));
+    }
+    String::from_utf8(report)
+        .map_err(|_| "deleted-workdir scan printed non-UTF-8 output".to_string())
+}
+
+/// A parsed deleted-open scan: the held inodes' usage, or
+/// the scanner's own line-cap overflow (deleted entries
+/// alone past the entry ceiling).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeletedWorkdirScan {
+    Usage(WorkdirUsage),
+    OverEntries,
+}
+
+/// Parse the deleted-open scanner's output into the usage
+/// the tree walk cannot see, charging only inodes on
+/// `workdir_dev` — the workdir mount is the container's
+/// only writable path on that device, whatever path
+/// spelling the agent opened the inode by, while deleted
+/// tmpfs or overlay inodes stand on other devices under
+/// their own bounds. `None` (the workdir itself already
+/// removed under the watchdog, its device unstatable)
+/// charges every deleted inode, the fail-closed side.
+/// `Err` is unprovable
+/// accounting — a missing `END` (the scanner died or was
+/// stopped mid-scan), the scanner's `UNPROVABLE` marker,
+/// or any malformed line — never zero usage. Inodes are
+/// deduplicated by (device, inode): many fds, mappings,
+/// or walk entries on one inode charge its blocks once.
+/// An `F` line with links standing is a still-linked file
+/// whose name merely ends in ` (deleted)`; the tree walk
+/// charges it, so the scan does not. A mapping whose
+/// inode no fd stats any more charges its mapped extent:
+/// allocation past the extent needed an fd the earlier
+/// polls accounted, and growth after the close is bounded
+/// by the mapping — a sparse deleted mapping larger than
+/// the ceiling charges the extent and breaches, the
+/// fail-closed side of an unstatable inode.
+pub(crate) fn parse_deleted_workdir_scan(
+    output: &str,
+    workdir_dev: Option<u64>,
+) -> Result<DeletedWorkdirScan, String> {
+    use std::collections::BTreeMap;
+    let mut charged: BTreeMap<(u64, u64), u64> = BTreeMap::new();
+    let mut mapped: BTreeMap<(u64, u64), u64> = BTreeMap::new();
+    let mut ended = false;
+    let mut over = false;
+    for line in output.lines() {
+        if ended {
+            return Err(format!("deleted-workdir scan printed {line:?} after END"));
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let parse_u64 = |field: Option<&&str>| -> Result<u64, String> {
+            field
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or_else(|| format!("deleted-workdir scan line {line:?} is malformed"))
+        };
+        let parse_hex = |field: Option<&&str>| -> Result<u64, String> {
+            field
+                .and_then(|value| u64::from_str_radix(value, 16).ok())
+                .ok_or_else(|| format!("deleted-workdir scan line {line:?} is malformed"))
+        };
+        match fields.first().copied() {
+            Some("END") if fields.len() == 1 => ended = true,
+            Some("OVER") if fields.len() == 1 => over = true,
+            Some("UNPROVABLE") if fields.len() == 1 => {
+                return Err(
+                    "a container process hides its fd table or maps; deleted-open accounting cannot prove itself"
+                        .to_string(),
+                );
+            }
+            Some(kind @ ("F" | "D" | "W")) if fields.len() == 6 => {
+                let dev = parse_u64(fields.get(1))?;
+                let ino = parse_u64(fields.get(2))?;
+                let blocks = parse_u64(fields.get(3))?;
+                let nlink = parse_u64(fields.get(4))?;
+                // The mode is validated, not judged: every
+                // held inode type charges its blocks.
+                parse_hex(fields.get(5))?;
+                if workdir_dev.is_some_and(|workdev| dev != workdev) {
+                    continue;
+                }
+                // A still-linked `F` is a file whose name
+                // merely ends in ` (deleted)`; the tree
+                // walk charges it. `D`/`W` inodes stand
+                // under a deleted directory the tree walk
+                // cannot reach, links or not.
+                if kind == "F" && nlink > 0 {
+                    continue;
+                }
+                let bytes = blocks.saturating_mul(512);
+                let slot = charged.entry((dev, ino)).or_insert(0);
+                *slot = (*slot).max(bytes);
+            }
+            Some("M") if fields.len() == 5 => {
+                let major = parse_hex(fields.get(1))?;
+                let minor = parse_hex(fields.get(2))?;
+                let ino = parse_u64(fields.get(3))?;
+                let extent = parse_u64(fields.get(4))?;
+                // The maps device major:minor in the dev_t
+                // encoding `stat %d` prints, so a mapping
+                // keys beside the fd lines for its inode.
+                let dev = ((major & 0xfff) << 8)
+                    | (minor & 0xff)
+                    | ((minor & !0xff) << 12)
+                    | ((major & !0xfff) << 32);
+                if workdir_dev.is_some_and(|workdev| dev != workdev) {
+                    continue;
+                }
+                let slot = mapped.entry((dev, ino)).or_insert(0);
+                *slot = (*slot).max(extent);
+            }
+            _ => {
+                return Err(format!("deleted-workdir scan line {line:?} is malformed"));
+            }
+        }
+    }
+    if !ended {
+        return Err("deleted-workdir scan printed no END; the scan did not complete".to_string());
+    }
+    if over {
+        return Ok(DeletedWorkdirScan::OverEntries);
+    }
+    let mut usage = WorkdirUsage::default();
+    for bytes in charged.values() {
+        usage.entries += 1;
+        usage.bytes = usage.bytes.saturating_add(*bytes);
+    }
+    for (key, extent) in &mapped {
+        if charged.contains_key(key) {
+            continue;
+        }
+        usage.entries += 1;
+        usage.bytes = usage.bytes.saturating_add(*extent);
+    }
+    Ok(DeletedWorkdirScan::Usage(usage))
 }
 
 /// The workdir disk watchdog loop for one launched
-/// container: re-measure the workdir every `poll` and
-/// force-kill the container on the first breach, retrying
-/// a failed kill on the next poll instead of giving up
-/// beside a fill. The first measure runs before any sleep,
-/// so a workdir already past the ceiling at spawn (staged
-/// evidence, a re-spawn over a filled tree) kills at once.
-/// An inspect error does not pause the bound: the usage
-/// check still runs and a breach still kills, fail-closed
-/// — only a provably exited/gone container ends the loop
-/// unkilled, and `max_lifetime` bounds the thread itself
-/// when podman answers nothing. The kill is the bound;
+/// container: re-measure the workdir every `poll` — the
+/// linked tree plus the deleted-open inodes the scan
+/// charges beside it — and force-kill the container on
+/// the first breach, retrying a failed kill on the next
+/// poll instead of giving up beside a fill. The first
+/// measure runs before any sleep, so a workdir already
+/// past the ceiling at spawn (staged evidence, a re-spawn
+/// over a filled tree) kills at once. An inspect error
+/// does not pause the bound: the usage check still runs
+/// and a breach still kills, fail-closed — only a
+/// provably exited/gone container ends the loop unkilled,
+/// and `max_unprovable` bounds the thread itself when
+/// podman answers nothing continuously; a provably
+/// running container never reaches that bound, however
+/// long its run. Deleted-open accounting that cannot
+/// prove itself beside a running container (the scan
+/// defeated or the image without a scanner) breaches
+/// after [`WORKDIR_WATCHDOG_MAX_UNPROVABLE_SCANS`]
+/// consecutive failures. The kill is the bound;
 /// collecting the crash (worker) or the unavailable grade
 /// (grader) stays with the existing collect/await paths,
 /// which read the dead container exactly like a backstop
@@ -1945,19 +2377,29 @@ pub(crate) fn run_workdir_watchdog(
     ceiling_bytes: u64,
     max_entries: u64,
     poll: std::time::Duration,
-    max_lifetime: std::time::Duration,
+    max_unprovable: std::time::Duration,
     inspector: &dyn ContainerInspector,
     container_id: &str,
     container_name: &str,
 ) {
-    let deadline = std::time::Instant::now() + max_lifetime;
-    // One log line per inspect-error streak, never one per
-    // poll: a podman outage beside a long run would
-    // otherwise spam the daemon log every few seconds.
+    // One log line per error streak, never one per poll: a
+    // podman outage beside a long run would otherwise spam
+    // the daemon log every few seconds.
     let mut inspect_error_logged = false;
+    let mut scan_error_logged = false;
+    let mut unprovable_since: Option<std::time::Instant> = None;
+    let mut unprovable_scans: usize = 0;
+    // The workdir's device, remembered across polls: if
+    // collect cleanup removes the workdir under a standing
+    // container, deleted inodes still charge by it.
+    let mut workdir_dev: Option<u64> = None;
     loop {
-        match inspector.inspect(container_id) {
-            Ok(ContainerState::Running) => inspect_error_logged = false,
+        let running = match inspector.inspect(container_id) {
+            Ok(ContainerState::Running) => {
+                inspect_error_logged = false;
+                unprovable_since = None;
+                true
+            }
             Ok(ContainerState::Exited { .. } | ContainerState::Gone) => return,
             Err(e) => {
                 if !inspect_error_logged {
@@ -1966,9 +2408,69 @@ pub(crate) fn run_workdir_watchdog(
                     );
                     inspect_error_logged = true;
                 }
+                unprovable_since.get_or_insert_with(std::time::Instant::now);
+                false
             }
-        }
-        if let Some(reason) = workdir_usage_over_ceiling(workdir, ceiling_bytes, max_entries) {
+        };
+        let breach = match measure_workdir(workdir, ceiling_bytes, max_entries) {
+            Err(reason) => Some(reason),
+            Ok(tree) => {
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if let Ok(meta) = std::fs::metadata(workdir) {
+                        workdir_dev = Some(meta.dev());
+                    }
+                }
+                let scan = inspector
+                    .deleted_workdir_scan(container_id, max_entries)
+                    .and_then(|output| parse_deleted_workdir_scan(&output, workdir_dev));
+                match scan {
+                    Ok(DeletedWorkdirScan::OverEntries) => Some(format!(
+                        "workdir holds over {max_entries} deleted-but-held entries, past the entry ceiling"
+                    )),
+                    Ok(DeletedWorkdirScan::Usage(deleted)) => {
+                        unprovable_scans = 0;
+                        scan_error_logged = false;
+                        if tree.bytes.saturating_add(deleted.bytes) > ceiling_bytes {
+                            Some(format!(
+                                "workdir holds over {ceiling_bytes} allocated bytes counting deleted-but-held inodes, past the disk ceiling"
+                            ))
+                        } else if tree.entries.saturating_add(deleted.entries) > max_entries {
+                            Some(format!(
+                                "workdir holds over {max_entries} entries counting deleted-but-held inodes, past the entry ceiling"
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    Err(e) => {
+                        // Unprovable beside a running container
+                        // breaches after the grace streak; beside
+                        // an inspect error the unprovable bound
+                        // below owns the thread, and a tree
+                        // breach still kills either way.
+                        if running {
+                            unprovable_scans += 1;
+                            if !scan_error_logged {
+                                eprintln!(
+                                    "workdir watchdog: deleted-open accounting for {container_name} ({container_id}) cannot prove itself: {e}"
+                                );
+                                scan_error_logged = true;
+                            }
+                            (unprovable_scans >= WORKDIR_WATCHDOG_MAX_UNPROVABLE_SCANS)
+                                .then(|| {
+                                    format!(
+                                        "deleted-open accounting cannot prove itself beside a running container ({e}); refusing to run it unbounded"
+                                    )
+                                })
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+        };
+        if let Some(reason) = breach {
             eprintln!(
                 "workdir watchdog: {container_name} ({container_id}) {reason}; force-killing the container"
             );
@@ -1982,9 +2484,11 @@ pub(crate) fn run_workdir_watchdog(
                 }
             }
         }
-        if std::time::Instant::now() >= deadline {
+        if let Some(since) = unprovable_since
+            && since.elapsed() >= max_unprovable
+        {
             eprintln!(
-                "workdir watchdog: {container_name} ({container_id}) still unprovable after {max_lifetime:?}; giving the watchdog up"
+                "workdir watchdog: {container_name} ({container_id}) still unprovable after {max_unprovable:?}; giving the watchdog up (collect re-arms it)"
             );
             return;
         }
@@ -1992,31 +2496,103 @@ pub(crate) fn run_workdir_watchdog(
     }
 }
 
+/// Containers with a live workdir watchdog in this
+/// process, by container id or name as armed: the spawn
+/// arms once, collect re-arms every cycle, and the
+/// registry is what makes the re-arm a no-op beside a
+/// standing watchdog and a fresh arm after a daemon
+/// restart (the registry dies with the old daemon,
+/// exactly like the threads it tracked).
+static WORKDIR_WATCHDOGS: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Removes a container from [`WORKDIR_WATCHDOGS`] when
+/// its watchdog thread ends, however it ends.
+struct WorkdirWatchdogGuard(String);
+
+impl Drop for WorkdirWatchdogGuard {
+    fn drop(&mut self) {
+        let mut armed = WORKDIR_WATCHDOGS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        armed.remove(&self.0);
+    }
+}
+
 /// Arm the workdir disk watchdog thread for a launched
-/// container (see [`run_workdir_watchdog`]). Err when the
-/// thread cannot start: the caller fails the launch closed
-/// rather than run the container with an unbounded bind
-/// mount.
-fn spawn_workdir_watchdog(spec: &ContainerSpec, container_id: &str) -> Result<(), String> {
-    let workdir = spec.workdir_host.clone();
+/// container (see [`run_workdir_watchdog`]): `Ok(true)`
+/// armed now, `Ok(false)` already armed in this process.
+/// Err when the thread cannot start or the registry is
+/// poisoned: the caller fails closed rather than run the
+/// container with an unbounded bind mount.
+pub(crate) fn arm_workdir_watchdog(
+    workdir: &Path,
+    container_id: &str,
+    container_name: &str,
+) -> Result<bool, String> {
+    arm_workdir_watchdog_with(
+        workdir,
+        container_id,
+        container_name,
+        PodmanInspector,
+        WORKDIR_WATCHDOG_POLL,
+        WORKDIR_WATCHDOG_MAX_UNPROVABLE,
+        WORKDIR_DISK_CEILING_BYTES,
+        WORKDIR_MAX_ENTRIES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arm_workdir_watchdog_with<I: ContainerInspector + Send + 'static>(
+    workdir: &Path,
+    container_id: &str,
+    container_name: &str,
+    inspector: I,
+    poll: std::time::Duration,
+    max_unprovable: std::time::Duration,
+    ceiling_bytes: u64,
+    max_entries: u64,
+) -> Result<bool, String> {
+    {
+        let mut armed = WORKDIR_WATCHDOGS
+            .lock()
+            .map_err(|_| "workdir watchdog registry is poisoned".to_string())?;
+        if !armed.insert(container_id.to_string()) {
+            return Ok(false);
+        }
+    }
+    let guard = WorkdirWatchdogGuard(container_id.to_string());
+    let workdir = workdir.to_path_buf();
     let container_id = container_id.to_string();
-    let container_name = spec.container_name.clone();
+    let container_name = container_name.to_string();
     std::thread::Builder::new()
         .name("freshcrab-workdir-watchdog".to_string())
         .spawn(move || {
+            let _guard = guard;
             run_workdir_watchdog(
                 &workdir,
-                WORKDIR_DISK_CEILING_BYTES,
-                WORKDIR_MAX_ENTRIES,
-                WORKDIR_WATCHDOG_POLL,
-                WORKDIR_WATCHDOG_MAX_LIFETIME,
-                &PodmanInspector,
+                ceiling_bytes,
+                max_entries,
+                poll,
+                max_unprovable,
+                &inspector,
                 &container_id,
                 &container_name,
             );
         })
-        .map(|_| ())
+        .map(|_| true)
         .map_err(|e| format!("cannot spawn the watchdog thread: {e}"))
+}
+
+/// Whether a workdir watchdog stands armed for the
+/// container in this process (the registry read the arm
+/// tests pin).
+#[cfg(test)]
+fn workdir_watchdog_armed(container_id: &str) -> bool {
+    WORKDIR_WATCHDOGS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(container_id)
 }
 
 /// One snapshot of the daemon environment the worker spec
@@ -3468,6 +4044,8 @@ mod tests {
     /// first `kill_failures` times.
     struct WatchdogInspector {
         states: RefCell<std::collections::VecDeque<Result<ContainerState, String>>>,
+        scans: RefCell<std::collections::VecDeque<Result<String, String>>>,
+        scan_calls: Cell<usize>,
         kills: RefCell<Vec<String>>,
         kill_failures: Cell<usize>,
     }
@@ -3476,9 +4054,20 @@ mod tests {
         fn new(states: Vec<Result<ContainerState, String>>) -> Self {
             Self {
                 states: RefCell::new(states.into()),
+                scans: RefCell::new(vec![Ok("END\n".to_string())].into()),
+                scan_calls: Cell::new(0),
                 kills: RefCell::new(Vec::new()),
                 kill_failures: Cell::new(0),
             }
+        }
+
+        fn with_scans(
+            states: Vec<Result<ContainerState, String>>,
+            scans: Vec<Result<String, String>>,
+        ) -> Self {
+            let inspector = Self::new(states);
+            *inspector.scans.borrow_mut() = scans.into();
+            inspector
         }
     }
 
@@ -3508,15 +4097,37 @@ mod tests {
         fn remove(&self, _container_id: &str) -> Result<(), String> {
             Ok(())
         }
+        fn deleted_workdir_scan(
+            &self,
+            _container_id: &str,
+            _max_lines: u64,
+        ) -> Result<String, String> {
+            self.scan_calls.set(self.scan_calls.get() + 1);
+            let mut scans = self.scans.borrow_mut();
+            if scans.len() > 1 {
+                scans.pop_front().expect("scripted scan")
+            } else {
+                scans.front().expect("scripted scan").clone()
+            }
+        }
     }
 
     fn run_watchdog(dir: &Path, ceiling: u64, inspector: &WatchdogInspector) {
+        run_watchdog_unprovable(dir, ceiling, inspector, std::time::Duration::from_secs(60));
+    }
+
+    fn run_watchdog_unprovable(
+        dir: &Path,
+        ceiling: u64,
+        inspector: &WatchdogInspector,
+        max_unprovable: std::time::Duration,
+    ) {
         run_workdir_watchdog(
             dir,
             ceiling,
             WORKDIR_MAX_ENTRIES,
             std::time::Duration::ZERO,
-            std::time::Duration::from_secs(60),
+            max_unprovable,
             inspector,
             "container-1",
             "freshcrab-worker-run-1",
@@ -3529,15 +4140,14 @@ mod tests {
         std::fs::write(dir.path().join("brief.md"), b"brief").unwrap();
         std::fs::create_dir(dir.path().join("checkout")).unwrap();
         std::fs::write(dir.path().join("checkout/spec"), vec![0u8; 4096]).unwrap();
-        assert_eq!(
-            workdir_usage_over_ceiling(dir.path(), 1 << 20, WORKDIR_MAX_ENTRIES),
-            None
-        );
+        let usage = measure_workdir(dir.path(), 1 << 20, WORKDIR_MAX_ENTRIES).unwrap();
+        assert!(usage.entries >= 3, "{usage:?}");
+        assert!(usage.bytes > 0 && usage.bytes <= 1 << 20, "{usage:?}");
         // A workdir already removed (collect cleanup raced the
-        // watchdog) is no breach: nothing stands to fill.
+        // watchdog) measures zero: nothing stands to fill.
         assert_eq!(
-            workdir_usage_over_ceiling(&dir.path().join("gone"), 1 << 20, WORKDIR_MAX_ENTRIES),
-            None
+            measure_workdir(&dir.path().join("gone"), 1 << 20, WORKDIR_MAX_ENTRIES),
+            Ok(WorkdirUsage::default())
         );
     }
 
@@ -3545,8 +4155,8 @@ mod tests {
     fn workdir_usage_over_ceiling_breaches() {
         let dir = crate::test_support::test_tempdir().unwrap();
         std::fs::write(dir.path().join("big"), vec![7u8; 64 * 1024]).unwrap();
-        let reason = workdir_usage_over_ceiling(dir.path(), 4096, WORKDIR_MAX_ENTRIES)
-            .expect("over the ceiling breaches");
+        let reason = measure_workdir(dir.path(), 4096, WORKDIR_MAX_ENTRIES)
+            .expect_err("over the ceiling breaches");
         assert!(reason.contains("ceiling"), "{reason}");
     }
 
@@ -3559,10 +4169,7 @@ mod tests {
         let file = std::fs::File::create(dir.path().join("sparse")).unwrap();
         file.set_len(1 << 30).unwrap();
         drop(file);
-        assert_eq!(
-            workdir_usage_over_ceiling(dir.path(), 1 << 20, WORKDIR_MAX_ENTRIES),
-            None
-        );
+        assert!(measure_workdir(dir.path(), 1 << 20, WORKDIR_MAX_ENTRIES).is_ok());
     }
 
     #[test]
@@ -3573,10 +4180,7 @@ mod tests {
         let outside = crate::test_support::test_tempdir().unwrap();
         std::fs::write(outside.path().join("big"), vec![7u8; 64 * 1024]).unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
-        assert_eq!(
-            workdir_usage_over_ceiling(dir.path(), 4096, WORKDIR_MAX_ENTRIES),
-            None
-        );
+        assert!(measure_workdir(dir.path(), 4096, WORKDIR_MAX_ENTRIES).is_ok());
     }
 
     #[test]
@@ -3585,8 +4189,7 @@ mod tests {
         for n in 0..8 {
             std::fs::write(dir.path().join(format!("f{n}")), b"").unwrap();
         }
-        let reason =
-            workdir_usage_over_ceiling(dir.path(), 1 << 20, 4).expect("an entry flood breaches");
+        let reason = measure_workdir(dir.path(), 1 << 20, 4).expect_err("an entry flood breaches");
         assert!(reason.contains("entries"), "{reason}");
     }
 
@@ -3600,9 +4203,9 @@ mod tests {
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(sub.join("big"), vec![7u8; 64 * 1024]).unwrap();
         std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let reason = workdir_usage_over_ceiling(dir.path(), 1 << 20, WORKDIR_MAX_ENTRIES);
+        let reason = measure_workdir(dir.path(), 1 << 20, WORKDIR_MAX_ENTRIES);
         std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let reason = reason.expect("an unreadable subtree breaches");
+        let reason = reason.expect_err("an unreadable subtree breaches");
         assert!(reason.contains("cannot prove"), "{reason}");
     }
 
@@ -3652,6 +4255,257 @@ mod tests {
         )]);
         run_watchdog(dir.path(), 4096, &inspector);
         assert_eq!(inspector.kills.borrow().as_slice(), ["force:container-1"]);
+    }
+
+    #[test]
+    fn deleted_scan_parse_dedupes_and_charges_held_inodes() {
+        // One deleted inode under three fds and a mapping
+        // charges its blocks once; a still-linked file named
+        // `x (deleted)` (nlink standing) is the tree walk's,
+        // not the scan's; a deleted-directory walk entry and
+        // an fd-less mapping charge beside them.
+        let scan = parse_deleted_workdir_scan(
+            "F 66306 100 16384 0 81a4\n\
+             F 66306 100 16384 0 81a4\n\
+             F 66306 100 16384 0 81a4\n\
+             M 103 02 100 8388608\n\
+             F 66306 200 8192 1 81a4\n\
+             W 66306 300 4096 1 81a4\n\
+             D 66306 500 2048 1 81a4\n\
+             F 999 600 999999 0 81a4\n\
+             M 103 02 400 1048576\n\
+             M 00 40 700 999999999\n\
+             END\n",
+            Some(66306),
+        )
+        .unwrap();
+        assert_eq!(
+            scan,
+            DeletedWorkdirScan::Usage(WorkdirUsage {
+                bytes: 16384 * 512 + 4096 * 512 + 2048 * 512 + 1048576,
+                entries: 4,
+            })
+        );
+        assert_eq!(
+            parse_deleted_workdir_scan("OVER\nEND\n", Some(66306)).unwrap(),
+            DeletedWorkdirScan::OverEntries
+        );
+    }
+
+    #[test]
+    fn deleted_scan_parse_unprovable_is_never_zero() {
+        // A defeated scanner (no END), a hiding process
+        // (UNPROVABLE), and malformed output all read
+        // unprovable, never as zero deleted bytes.
+        for output in [
+            "F 66306 100 16384 0 81a4\n",
+            "UNPROVABLE\nEND\n",
+            "F 66306 100 lots 0 81a4\nEND\n",
+            "surprise\nEND\n",
+            "END\nF 66306 100 16384 0 81a4\n",
+            "",
+        ] {
+            assert!(
+                parse_deleted_workdir_scan(output, Some(66306)).is_err(),
+                "{output:?} must read unprovable"
+            );
+        }
+    }
+
+    /// The device a test workdir stands on, in the scan's
+    /// `stat %d` spelling and the maps major:minor spelling.
+    fn workdir_dev_spellings(dir: &Path) -> (u64, String, String) {
+        use std::os::unix::fs::MetadataExt;
+        let dev = std::fs::metadata(dir).unwrap().dev();
+        let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+        let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+        (dev, format!("{major:x}"), format!("{minor:02x}"))
+    }
+
+    #[test]
+    fn watchdog_kills_deleted_open_over_the_ceiling() {
+        // The tree is empty — the fill stands unlinked under
+        // an open fd, invisible to the walk. The scan
+        // charges it and the watchdog kills.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let (dev, _, _) = workdir_dev_spellings(dir.path());
+        let inspector = WatchdogInspector::with_scans(
+            vec![Ok(ContainerState::Running)],
+            vec![Ok(format!("F {dev} 100 16384 0 81a4\nEND\n"))],
+        );
+        run_watchdog(dir.path(), 4096, &inspector);
+        assert_eq!(inspector.kills.borrow().as_slice(), ["force:container-1"]);
+    }
+
+    #[test]
+    fn watchdog_kills_mmap_deleted_over_the_ceiling() {
+        // Mmap-then-close: no fd stands to stat, the mapping
+        // extent charges beside the empty tree.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let (_, major, minor) = workdir_dev_spellings(dir.path());
+        let inspector = WatchdogInspector::with_scans(
+            vec![Ok(ContainerState::Running)],
+            vec![Ok(format!("M {major} {minor} 100 8388608\nEND\n"))],
+        );
+        run_watchdog(dir.path(), 4096, &inspector);
+        assert_eq!(inspector.kills.borrow().as_slice(), ["force:container-1"]);
+    }
+
+    #[test]
+    fn watchdog_unprovable_scan_streak_kills() {
+        // A running container whose deleted-open accounting
+        // cannot prove itself — scanner defeated, image
+        // without one — is killed after the grace streak,
+        // never run unbounded beside an invisible fill.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let inspector = WatchdogInspector::with_scans(
+            vec![Ok(ContainerState::Running)],
+            vec![Err("podman exec scan failed".to_string())],
+        );
+        run_watchdog(dir.path(), 1 << 20, &inspector);
+        assert_eq!(inspector.kills.borrow().as_slice(), ["force:container-1"]);
+        assert_eq!(
+            inspector.scan_calls.get(),
+            WORKDIR_WATCHDOG_MAX_UNPROVABLE_SCANS
+        );
+    }
+
+    #[test]
+    fn watchdog_scan_recovery_before_the_streak_leaves_the_container() {
+        // Transient scan failures inside the grace streak
+        // recover: the container is left to exit on its own.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let inspector = WatchdogInspector::with_scans(
+            vec![
+                Ok(ContainerState::Running),
+                Ok(ContainerState::Running),
+                Ok(ContainerState::Running),
+                Ok(ContainerState::Exited { exit_code: 0 }),
+            ],
+            vec![
+                Err("exec raced the exit".to_string()),
+                Err("exec raced the exit".to_string()),
+                Ok("END\n".to_string()),
+            ],
+        );
+        run_watchdog(dir.path(), 1 << 20, &inspector);
+        assert!(inspector.kills.borrow().is_empty());
+    }
+
+    #[test]
+    fn watchdog_running_past_the_unprovable_bound_still_kills() {
+        // The thread bound is on unprovability, not on the
+        // run: a provably running container (a max_run_secs
+        // over a day) keeps its watchdog, and a breach on a
+        // later poll still kills even with the unprovable
+        // bound already spent.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let (dev, _, _) = workdir_dev_spellings(dir.path());
+        let inspector = WatchdogInspector::with_scans(
+            vec![Ok(ContainerState::Running)],
+            vec![
+                Ok("END\n".to_string()),
+                Ok(format!("F {dev} 100 16384 0 81a4\nEND\n")),
+            ],
+        );
+        run_watchdog_unprovable(dir.path(), 4096, &inspector, std::time::Duration::ZERO);
+        assert_eq!(inspector.kills.borrow().as_slice(), ["force:container-1"]);
+        assert_eq!(inspector.scan_calls.get(), 2);
+    }
+
+    #[test]
+    fn watchdog_inspect_error_past_the_unprovable_bound_gives_up() {
+        // Podman answering nothing continuously bounds the
+        // thread itself: it gives up unkilled (collect
+        // re-arms it) instead of leaking per spawn.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let inspector = WatchdogInspector::new(vec![Err(
+            "podman inspect failed (exit status: 125): storage error".to_string(),
+        )]);
+        run_watchdog_unprovable(dir.path(), 1 << 20, &inspector, std::time::Duration::ZERO);
+        assert!(inspector.kills.borrow().is_empty());
+    }
+
+    #[test]
+    fn watchdog_arm_dedupes_and_rearms_after_exit() {
+        // Collect re-arms every cycle: beside a standing
+        // watchdog the arm is a no-op, and once the thread
+        // ends (the container exited) the registry clears
+        // so a later arm — the daemon-restart shape, where
+        // the registry starts empty — arms fresh.
+        struct ArmInspector(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl ContainerInspector for ArmInspector {
+            fn inspect(&self, _container_id: &str) -> Result<ContainerState, String> {
+                Ok(if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                    ContainerState::Exited { exit_code: 0 }
+                } else {
+                    ContainerState::Running
+                })
+            }
+            fn kill(&self, _container_id: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn deleted_workdir_scan(
+                &self,
+                _container_id: &str,
+                _max_lines: u64,
+            ) -> Result<String, String> {
+                Ok("END\n".to_string())
+            }
+        }
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let exited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let arm = |exited: &std::sync::Arc<std::sync::atomic::AtomicBool>| {
+            arm_workdir_watchdog_with(
+                dir.path(),
+                "container-arm-test",
+                "freshcrab-worker-arm-test",
+                ArmInspector(exited.clone()),
+                std::time::Duration::from_millis(5),
+                std::time::Duration::from_secs(60),
+                1 << 20,
+                WORKDIR_MAX_ENTRIES,
+            )
+        };
+        assert!(arm(&exited).unwrap(), "first arm stands the watchdog up");
+        assert!(
+            !arm(&exited).unwrap(),
+            "re-arm beside a standing watchdog is a no-op"
+        );
+        exited.store(true, std::sync::atomic::Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while workdir_watchdog_armed("container-arm-test") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "watchdog registry never cleared after exit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            arm(&exited).unwrap(),
+            "arm after exit stands a fresh watchdog up"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while workdir_watchdog_armed("container-arm-test") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "re-armed watchdog never cleared after exit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn deleted_scan_argv_is_the_fixed_scanner() {
+        let argv = podman_deleted_scan_argv("container-1", 1_000_000);
+        assert_eq!(argv[0], "exec");
+        assert_eq!(argv[1], "container-1");
+        assert_eq!(argv[2], "/bin/sh");
+        assert_eq!(argv[3], "-c");
+        assert!(argv[4].contains("/proc/[0-9]*"), "{}", argv[4]);
+        assert_eq!(argv[5], "freshcrab-workdir-scan");
+        assert_eq!(argv[6], "1000000");
+        assert_eq!(argv[7], WORK_MOUNT);
     }
 
     #[test]

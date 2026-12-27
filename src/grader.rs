@@ -597,6 +597,28 @@ fn write_grader_record(workdir_root: &Path, record: &GraderContainerRecord) -> R
 /// not parse or do not name the derived container for their
 /// run id are left in place and logged — recovery never
 /// removes on a guess. Returns how many records cleared.
+/// Arm the workdir disk watchdog over a leftover grader
+/// container recovery could not remove this pass: the
+/// staging workdir stays bounded until a later pass
+/// kills the container or the watchdog does. An arm
+/// failure logs and keeps the record's retry — recovery
+/// never removes on a guess, and the next pass retries
+/// both the removal and the arm.
+fn arm_grader_watchdog(
+    workdir_root: &Path,
+    record: &GraderContainerRecord,
+    container: &str,
+    inspector: &dyn ContainerInspector,
+) {
+    let staging = workdir_root.join(format!("grader-{}", record.run_id));
+    if let Err(e) = inspector.arm_workdir_watchdog(&staging, container, &record.container_name) {
+        eprintln!(
+            "grader recovery: workdir watchdog cannot arm for {} ({e}); record kept for the next pass",
+            record.container_name
+        );
+    }
+}
+
 pub(crate) fn reconcile_grader_containers(
     workdir_root: &Path,
     inspector: &dyn ContainerInspector,
@@ -695,13 +717,33 @@ pub(crate) fn reconcile_grader_containers(
                         );
                         clear(&mut cleared);
                     }
-                    Some(note) => eprintln!("grader recovery: {note}; record kept"),
+                    Some(note) => {
+                        eprintln!("grader recovery: {note}; record kept");
+                        // The leftover may still stand alive
+                        // past this pass: bound its staging
+                        // workdir until a later pass removes
+                        // it, instead of leaving the bind
+                        // mount unbounded beside the kept
+                        // record.
+                        arm_grader_watchdog(workdir_root, &record, &identity.id, inspector);
+                    }
                 }
             }
-            Err(e) => eprintln!(
-                "grader recovery: container {} state unknown ({e}); record kept for the next pass",
-                record.container_name
-            ),
+            Err(e) => {
+                eprintln!(
+                    "grader recovery: container {} state unknown ({e}); record kept for the next pass",
+                    record.container_name
+                );
+                arm_grader_watchdog(
+                    workdir_root,
+                    &record,
+                    record
+                        .container_id
+                        .as_deref()
+                        .unwrap_or(&record.container_name),
+                    inspector,
+                );
+            }
         }
     }
     cleared

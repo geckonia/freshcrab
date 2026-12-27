@@ -1044,6 +1044,72 @@ fn park_or_escalate(
     Ok(true)
 }
 
+/// Re-arm the workdir disk watchdog for a spawned
+/// container collect is leaving alive: the spawn armed it,
+/// but the thread died with the daemon if the container
+/// outlived a restart, and collect is the first cycle
+/// that sees the container again. Beside a standing
+/// watchdog the arm is a registry no-op, so every collect
+/// cycle may call it. An arm that cannot stand the
+/// watchdog up fails closed here: the container is
+/// force-killed rather than left running with an
+/// unbounded workdir bind mount, and the caller parks or
+/// routes the entry by its own path. Returns whether the
+/// container may stand (armed, or already armed).
+/// Every container identity a spawn may stand under, for
+/// watchdog arming: the resolved container, or the whole
+/// union target set when collect cannot resolve it whole
+/// (the same set the orphan stop kills by). A handover or
+/// identity-less spawn arms nothing.
+fn spawn_container_targets(spawn: &SpawnRecord) -> Vec<String> {
+    match spawn.identity_resolution() {
+        IdentityResolution::Container(container) => vec![container.to_string()],
+        IdentityResolution::Mixed => {
+            let Some(mut targets) = crate::queue::container_identity_targets(
+                &spawn.run_id,
+                spawn.container_id.as_deref(),
+                spawn.container_name.as_deref(),
+            ) else {
+                return Vec::new();
+            };
+            for target in &spawn.extra_container_targets {
+                if !target.is_empty() && !targets.iter().any(|value| value == target) {
+                    targets.push(target.clone());
+                }
+            }
+            targets
+        }
+        IdentityResolution::Handover(_) | IdentityResolution::None => Vec::new(),
+    }
+}
+
+fn rearm_workdir_watchdog(
+    inspector: &dyn ContainerInspector,
+    entry: &QueueEntry,
+    spawn: &SpawnRecord,
+    container: &str,
+) -> bool {
+    let name = spawn.container_name.as_deref().unwrap_or(container);
+    match inspector.arm_workdir_watchdog(std::path::Path::new(&spawn.workdir), container, name) {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!(
+                "collect: {}: workdir watchdog cannot re-arm for {container} ({e}); force-killing the container rather than run it unbounded",
+                entry.package
+            );
+            match inspector.kill_force(container) {
+                Ok(()) => {}
+                Err(kill_e) if reports_missing_container(&kill_e) => {}
+                Err(kill_e) => eprintln!(
+                    "collect: {}: force-kill of unbounded container {container} failed: {kill_e}",
+                    entry.package
+                ),
+            }
+            false
+        }
+    }
+}
+
 /// Collect finished live-executor runs:
 /// entries with a spawn record whose container finished, crashed,
 /// or went stale are finished here, before `reclaim_for_cycle`
@@ -1193,6 +1259,26 @@ fn collect_runs(
         })
         .cloned()
         .collect();
+    // Entries outside the collect filter (escalated or
+    // blocked with the spawn kept for triage, or a
+    // non-cancelling entry in a cancellations-only pass)
+    // may still stand beside a live container collect
+    // never inspects: re-arm its watchdog here, or a
+    // daemon restart leaves that container's workdir
+    // unbounded until a human triages the entry.
+    for entry in queue.entries() {
+        let in_collect_filter = entry.spawn_record.is_some()
+            && (!cancellations_only || entry.needs_cancel_collection())
+            && (entry.status == "pending" || entry.status == "in_progress");
+        if in_collect_filter {
+            continue;
+        }
+        if let Some(spawn) = entry.union_spawn_record() {
+            for target in spawn_container_targets(&spawn) {
+                rearm_workdir_watchdog(inspector, entry, &spawn, &target);
+            }
+        }
+    }
     let mut cleared_any = false;
     for entry in &spawned {
         // The union spawn: a container identity or handover
@@ -1234,6 +1320,13 @@ fn collect_runs(
                 "collect: {}: mixed union identity collect cannot resolve whole, leaving parked",
                 entry.package
             );
+            // The park leaves a possible container alive
+            // unbounded unless the watchdog stands: arm
+            // every identity target the union may stand
+            // under, like the orphan stop resolves them.
+            for target in spawn_container_targets(spawn) {
+                rearm_workdir_watchdog(inspector, entry, spawn, &target);
+            }
             cleared_any |= park_or_escalate(
                 queue,
                 entry,
@@ -1268,6 +1361,12 @@ fn collect_runs(
             } else {
                 None
             };
+            // A cancelling container collect leaves alive
+            // (uncertain, parked) keeps its disk bound:
+            // re-arm beside the cancellation handling.
+            if let IdentityResolution::Container(container) = spawn.identity_resolution() {
+                rearm_workdir_watchdog(inspector, entry, spawn, container);
+            }
             let mut phase = cancellation::inspect(
                 queue,
                 entry,
@@ -1368,6 +1467,9 @@ fn collect_runs(
                 "collect: {}: backend {:?} has no collector yet, leaving parked",
                 entry.package, spawn.backend
             );
+            if let IdentityResolution::Container(container) = spawn.identity_resolution() {
+                rearm_workdir_watchdog(inspector, entry, spawn, container);
+            }
             // No collector exists for this backend yet, so the
             // entry parks — but a stale lock would let reclaim
             // clear the spawn and requeue it while the run may
@@ -1415,6 +1517,12 @@ fn collect_runs(
                     "collect: {}: podman inspect failed: {e}, leaving parked",
                     entry.package
                 );
+                // State unprovable, container possibly alive
+                // past a daemon restart: the watchdog re-arm
+                // is what bounds its workdir meanwhile (the
+                // watchdog itself tolerates the inspect
+                // error and still kills on a breach).
+                rearm_workdir_watchdog(inspector, entry, spawn, container);
                 // The entry stays spawned with a stale lock, and
                 // reclaim (later this run) would clear the spawn
                 // and requeue it while the container may still
@@ -1437,46 +1545,33 @@ fn collect_runs(
         // finishing: `None` takes the completion path.
         let crash_reason = match state {
             ContainerState::Running => {
-                let stale = entry.lock.as_ref().is_some_and(|lock| lock.is_stale(now));
-                // An unparsable started_at cannot prove the run
-                // fresh: fail closed like an overrun, reported
-                // as invalid. A record our own spawner wrote
-                // always parses — a malformed one is corruption,
-                // not a fresh run.
-                let start = spawn_start(spawn, now, max_run_secs);
-                if !stale && start == SpawnStart::Fresh {
-                    continue;
-                }
-                if gate.drains() {
-                    // Drain collect routes finished runs only:
-                    // it never kills a still-running worker. The
-                    // park is bounded like every other collect
-                    // park: heartbeat inside the backstop,
-                    // escalate past it with the spawn kept.
-                    cleared_any |= park_or_escalate(
-                        queue,
-                        entry,
-                        spawn,
-                        &mut report,
-                        now,
-                        dry_run,
-                        max_run_secs,
-                        "drain collect: worker still running",
-                    )?;
-                    continue;
-                }
-                let why = still_running_why(stale, start);
-                match inspector.kill_force(container) {
-                    Ok(()) => Some(format!("container still running: {why}")),
-                    Err(e) => {
-                        eprintln!(
-                            "collect: {}: podman kill failed: {e}, leaving parked",
-                            entry.package
-                        );
-                        // The kill failed, so the container may
-                        // still be alive: park with a heartbeat
-                        // inside the backstop (escalate past it),
-                        // like the inspect-error path above.
+                // The container stands alive past this
+                // collect — fresh, stale, or draining — so
+                // its disk bound must stand with it: re-arm
+                // the watchdog the spawn armed (a no-op
+                // beside a standing one, the restart repair
+                // otherwise). An arm failure force-killed
+                // the container in the helper; route the
+                // crash instead of parking a dead run.
+                if !rearm_workdir_watchdog(inspector, entry, spawn, container) {
+                    Some("container force-killed: workdir disk watchdog cannot re-arm".to_string())
+                } else {
+                    let stale = entry.lock.as_ref().is_some_and(|lock| lock.is_stale(now));
+                    // An unparsable started_at cannot prove the run
+                    // fresh: fail closed like an overrun, reported
+                    // as invalid. A record our own spawner wrote
+                    // always parses — a malformed one is corruption,
+                    // not a fresh run.
+                    let start = spawn_start(spawn, now, max_run_secs);
+                    if !stale && start == SpawnStart::Fresh {
+                        continue;
+                    }
+                    if gate.drains() {
+                        // Drain collect routes finished runs only:
+                        // it never kills a still-running worker. The
+                        // park is bounded like every other collect
+                        // park: heartbeat inside the backstop,
+                        // escalate past it with the spawn kept.
                         cleared_any |= park_or_escalate(
                             queue,
                             entry,
@@ -1485,9 +1580,34 @@ fn collect_runs(
                             now,
                             dry_run,
                             max_run_secs,
-                            "podman kill failed",
+                            "drain collect: worker still running",
                         )?;
                         continue;
+                    }
+                    let why = still_running_why(stale, start);
+                    match inspector.kill_force(container) {
+                        Ok(()) => Some(format!("container still running: {why}")),
+                        Err(e) => {
+                            eprintln!(
+                                "collect: {}: podman kill failed: {e}, leaving parked",
+                                entry.package
+                            );
+                            // The kill failed, so the container may
+                            // still be alive: park with a heartbeat
+                            // inside the backstop (escalate past it),
+                            // like the inspect-error path above.
+                            cleared_any |= park_or_escalate(
+                                queue,
+                                entry,
+                                spawn,
+                                &mut report,
+                                now,
+                                dry_run,
+                                max_run_secs,
+                                "podman kill failed",
+                            )?;
+                            continue;
+                        }
                     }
                 }
             }
@@ -26011,6 +26131,8 @@ pub(crate) mod tests {
         states: std::cell::RefCell<HashMap<String, ContainerState>>,
         killed: std::cell::RefCell<Vec<String>>,
         forced: std::cell::RefCell<Vec<String>>,
+        armed: std::cell::RefCell<Vec<String>>,
+        arm_err: std::cell::RefCell<Option<String>>,
         inspect_err: std::cell::RefCell<Option<String>>,
         kill_err: std::cell::RefCell<Option<String>>,
     }
@@ -26021,6 +26143,8 @@ pub(crate) mod tests {
                 states: std::cell::RefCell::new(HashMap::new()),
                 killed: std::cell::RefCell::new(Vec::new()),
                 forced: std::cell::RefCell::new(Vec::new()),
+                armed: std::cell::RefCell::new(Vec::new()),
+                arm_err: std::cell::RefCell::new(None),
                 inspect_err: std::cell::RefCell::new(None),
                 kill_err: std::cell::RefCell::new(None),
             }
@@ -26065,6 +26189,19 @@ pub(crate) mod tests {
         fn kill_force(&self, container_id: &str) -> Result<(), String> {
             self.forced.borrow_mut().push(container_id.to_string());
             self.kill(container_id)
+        }
+
+        fn arm_workdir_watchdog(
+            &self,
+            _workdir: &std::path::Path,
+            container_id: &str,
+            _container_name: &str,
+        ) -> Result<bool, String> {
+            if let Some(err) = self.arm_err.borrow().as_deref() {
+                return Err(err.to_string());
+            }
+            self.armed.borrow_mut().push(container_id.to_string());
+            Ok(true)
         }
     }
 
@@ -30569,6 +30706,14 @@ pub(crate) mod tests {
             fn kill(&self, _: &str) -> Result<(), String> {
                 unreachable!()
             }
+            fn arm_workdir_watchdog(
+                &self,
+                _workdir: &std::path::Path,
+                _container_id: &str,
+                _container_name: &str,
+            ) -> Result<bool, String> {
+                Ok(true)
+            }
         }
         let (dir, mut queue, dry, workdir, completion, verdict) =
             muse_valid_setup("muse-valid", "completed", false);
@@ -33005,9 +33150,43 @@ pub(crate) mod tests {
         assert_eq!(report.filed, 0);
         assert_eq!(report.escalated, 0);
         assert!(inspector.killed.borrow().is_empty());
+        // The parked-live container keeps its disk bound:
+        // collect re-armed the workdir watchdog (the
+        // daemon-restart repair; a no-op beside a standing
+        // one in production).
+        assert_eq!(inspector.armed.borrow().as_slice(), ["c1"]);
         let stored = queue.find("foo").unwrap();
         assert!(stored.spawn_record.is_some());
         assert!(stored.lock.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_running_watchdog_arm_failure_kills_and_crashes() {
+        // A watchdog that cannot re-arm beside a live
+        // container fails closed: collect force-kills it
+        // and routes the crash, never parks it unbounded.
+        let (dir, mut queue, dry, _workdir) = crashed_setup("running-arm-failure");
+        let gateway = gateway_for_leap_foo();
+        let executor = DryRunExecutor;
+        let worker = crash_worker(&gateway, &executor, &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Running);
+        *inspector.arm_err.borrow_mut() = Some("registry poisoned".to_string());
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
+        )
+        .unwrap();
+        assert_eq!(inspector.forced.borrow().as_slice(), ["c1"]);
+        assert_eq!(report.escalated + report.stuck, 1, "{report:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -34647,6 +34826,14 @@ pub(crate) mod tests {
                 write_completion(self.workdir, self.completion);
                 Ok(())
             }
+            fn arm_workdir_watchdog(
+                &self,
+                _workdir: &std::path::Path,
+                _container_id: &str,
+                _container_name: &str,
+            ) -> Result<bool, String> {
+                Ok(true)
+            }
         }
         for terminal in [
             ContainerState::Exited { exit_code: 137 },
@@ -34803,6 +34990,14 @@ pub(crate) mod tests {
                 write_completion(&self.workdir, &self.completion);
                 self.done.set(true);
                 Err("no such container".into())
+            }
+            fn arm_workdir_watchdog(
+                &self,
+                _workdir: &std::path::Path,
+                _container_id: &str,
+                _container_name: &str,
+            ) -> Result<bool, String> {
+                Ok(true)
             }
         }
         let (dir, mut queue, dry, workdir, mut completion) = valid_setup("cancel-spend");
