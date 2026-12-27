@@ -79,6 +79,43 @@ pub const CONTAINER_TMPFS: &[&str] = &[
     "/var/tmp:rw,nosuid,nodev,size=512m",
 ];
 
+/// The per-run workdir's disk ceiling, in allocated bytes:
+/// the one writable path no container flag bounds. The
+/// workdir is a host bind mount — the daemon binds the
+/// broker/egress sockets in it before the spawn and reads
+/// the completion/verdict file from it after — so a tmpfs
+/// or size-limited volume at [`WORK_MOUNT`] would hide
+/// those files from the daemon, and `--storage-opt size`
+/// bounds only the (already read-only) root filesystem
+/// where the host filesystem supports project quotas at
+/// all. The bound is therefore the daemon watchdog (see
+/// [`run_workdir_watchdog`]): past this ceiling it
+/// force-kills the container, worker and grader alike.
+/// Generous beside the memory/tmpfs bounds — a checkout,
+/// upstream tarballs, downloaded RPMs and the agent cache
+/// stay well under it — and small beside a host disk, so a
+/// prompt-injected or runaway agent fills at most the
+/// ceiling plus one poll interval of writes.
+pub const WORKDIR_DISK_CEILING_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// The per-run workdir's entry ceiling: an inode flood of
+/// empty files fills no bytes but exhausts the host
+/// filesystem's inodes and the watchdog's own walk, so the
+/// entry count breaches beside the byte ceiling.
+pub const WORKDIR_MAX_ENTRIES: u64 = 1_000_000;
+/// How often the workdir watchdog re-measures a running
+/// container's workdir. Short beside the daemon cycle
+/// (minutes): at host disk speed a cycle-length gap is no
+/// bound at all, and the walk early-exits past the ceiling.
+const WORKDIR_WATCHDOG_POLL: std::time::Duration = std::time::Duration::from_secs(5);
+/// The watchdog thread's own lifetime bound: a container
+/// still unprovable after this (podman answering nothing
+/// for a day) gives the thread up with a log line instead
+/// of leaking one thread per spawn forever. Far past the
+/// worker run backstop and the grader timeout, so a
+/// provable container never reaches it.
+const WORKDIR_WATCHDOG_MAX_LIFETIME: std::time::Duration =
+    std::time::Duration::from_secs(24 * 60 * 60);
+
 /// The brief file name inside the per-run workdir.
 pub const BRIEF_FILE: &str = "brief.md";
 /// The context file name inside the per-run workdir.
@@ -1595,7 +1632,9 @@ pub trait ContainerSpawner {
 /// named, confined (read-only root filesystem, tmpfs scratch,
 /// `--network=none` — no route out at all), one read-write
 /// workdir mount (the broker and egress proxy sockets live in
-/// it), env passthrough by name only plus the explicit env
+/// it; its disk bound is the spawner's watchdog, not an argv
+/// flag — see [`WORKDIR_DISK_CEILING_BYTES`]), env
+/// passthrough by name only plus the explicit env
 /// assignments, then the image and the agent command. No OBS
 /// credential, geectl config, or agent socket mounts: the
 /// broker is the worker's only OBS path and the daemon egress
@@ -1737,6 +1776,23 @@ impl ContainerSpawner for PodmanSpawner {
                 "podman run printed no container id".to_string(),
             ));
         }
+        // Arm the workdir disk watchdog before the spawn
+        // returns, for worker and grader alike — this spawner
+        // is the one launch path both share. A watchdog that
+        // cannot start leaves the bind mount unbounded, so
+        // the launch fails closed: kill the container and let
+        // the caller's reconcile remove and meter it, never
+        // run it unwatched.
+        if let Err(e) = spawn_workdir_watchdog(spec, &id) {
+            let kill_note = match podman_kill_via_argv(podman_kill_force_argv(&id)) {
+                Ok(()) => "container force-killed".to_string(),
+                Err(kill_e) => format!("force-kill failed: {kill_e}"),
+            };
+            return Err(SpawnError::Uncertain(format!(
+                "workdir disk watchdog cannot start ({e}); refusing to run {} unwatched, {kill_note}",
+                spec.container_name
+            )));
+        }
         Ok(id)
     }
 
@@ -1785,6 +1841,182 @@ fn podman_kill_via_argv(argv: Vec<String>) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Whether the per-run `workdir` breaches its disk bound:
+/// `Some(reason)` past `ceiling_bytes` allocated bytes or
+/// `max_entries` entries, or when a subtree cannot be read
+/// and so cannot prove itself under the ceiling (fail
+/// closed — the agent runs as the workdir owner and could
+/// seal a subtree it filled). `None` within the bound,
+/// including a workdir already removed under the watchdog
+/// (collect cleanup raced it; nothing stands to fill).
+/// Allocated blocks, not apparent length: a sparse file
+/// fills no host disk until written. Symlinks are never
+/// followed — a link out of the workdir charges neither
+/// the target's bytes nor a walk of the host — and entries
+/// vanishing mid-walk (the agent deleting its own scratch)
+/// are skipped, not breaches. The walk early-exits on the
+/// first breach, so measuring a flooded workdir stays
+/// bounded by the ceiling, never by the flood.
+pub(crate) fn workdir_usage_over_ceiling(
+    workdir: &Path,
+    ceiling_bytes: u64,
+    max_entries: u64,
+) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut bytes: u64 = 0;
+    let mut entries: u64 = 0;
+    let mut stack: Vec<PathBuf> = vec![workdir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let read = match std::fs::read_dir(&dir) {
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Some(format!(
+                    "workdir subtree {} cannot prove itself under the disk ceiling: {e}",
+                    dir.display()
+                ));
+            }
+        };
+        for entry in read {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Some(format!(
+                        "workdir subtree {} cannot prove itself under the disk ceiling: {e}",
+                        dir.display()
+                    ));
+                }
+            };
+            entries += 1;
+            if entries > max_entries {
+                return Some(format!(
+                    "workdir holds over {max_entries} entries, past the entry ceiling"
+                ));
+            }
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Some(format!(
+                        "workdir entry {} cannot prove itself under the disk ceiling: {e}",
+                        entry.path().display()
+                    ));
+                }
+            };
+            // `DirEntry::metadata` does not traverse symlinks:
+            // a link counts its own blocks and is never
+            // descended into.
+            bytes = bytes.saturating_add(meta.blocks().saturating_mul(512));
+            if bytes > ceiling_bytes {
+                return Some(format!(
+                    "workdir holds over {ceiling_bytes} allocated bytes, past the disk ceiling"
+                ));
+            }
+            if meta.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    None
+}
+
+/// The workdir disk watchdog loop for one launched
+/// container: re-measure the workdir every `poll` and
+/// force-kill the container on the first breach, retrying
+/// a failed kill on the next poll instead of giving up
+/// beside a fill. The first measure runs before any sleep,
+/// so a workdir already past the ceiling at spawn (staged
+/// evidence, a re-spawn over a filled tree) kills at once.
+/// An inspect error does not pause the bound: the usage
+/// check still runs and a breach still kills, fail-closed
+/// — only a provably exited/gone container ends the loop
+/// unkilled, and `max_lifetime` bounds the thread itself
+/// when podman answers nothing. The kill is the bound;
+/// collecting the crash (worker) or the unavailable grade
+/// (grader) stays with the existing collect/await paths,
+/// which read the dead container exactly like a backstop
+/// kill.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_workdir_watchdog(
+    workdir: &Path,
+    ceiling_bytes: u64,
+    max_entries: u64,
+    poll: std::time::Duration,
+    max_lifetime: std::time::Duration,
+    inspector: &dyn ContainerInspector,
+    container_id: &str,
+    container_name: &str,
+) {
+    let deadline = std::time::Instant::now() + max_lifetime;
+    // One log line per inspect-error streak, never one per
+    // poll: a podman outage beside a long run would
+    // otherwise spam the daemon log every few seconds.
+    let mut inspect_error_logged = false;
+    loop {
+        match inspector.inspect(container_id) {
+            Ok(ContainerState::Running) => inspect_error_logged = false,
+            Ok(ContainerState::Exited { .. } | ContainerState::Gone) => return,
+            Err(e) => {
+                if !inspect_error_logged {
+                    eprintln!(
+                        "workdir watchdog: cannot inspect {container_name} ({container_id}): {e}; the disk bound still applies"
+                    );
+                    inspect_error_logged = true;
+                }
+            }
+        }
+        if let Some(reason) = workdir_usage_over_ceiling(workdir, ceiling_bytes, max_entries) {
+            eprintln!(
+                "workdir watchdog: {container_name} ({container_id}) {reason}; force-killing the container"
+            );
+            match inspector.kill_force(container_id) {
+                Ok(()) => return,
+                Err(e) if reports_missing_container(&e) => return,
+                Err(e) => {
+                    eprintln!(
+                        "workdir watchdog: force-kill of {container_name} ({container_id}) failed: {e}; retrying"
+                    );
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            eprintln!(
+                "workdir watchdog: {container_name} ({container_id}) still unprovable after {max_lifetime:?}; giving the watchdog up"
+            );
+            return;
+        }
+        std::thread::sleep(poll);
+    }
+}
+
+/// Arm the workdir disk watchdog thread for a launched
+/// container (see [`run_workdir_watchdog`]). Err when the
+/// thread cannot start: the caller fails the launch closed
+/// rather than run the container with an unbounded bind
+/// mount.
+fn spawn_workdir_watchdog(spec: &ContainerSpec, container_id: &str) -> Result<(), String> {
+    let workdir = spec.workdir_host.clone();
+    let container_id = container_id.to_string();
+    let container_name = spec.container_name.clone();
+    std::thread::Builder::new()
+        .name("freshcrab-workdir-watchdog".to_string())
+        .spawn(move || {
+            run_workdir_watchdog(
+                &workdir,
+                WORKDIR_DISK_CEILING_BYTES,
+                WORKDIR_MAX_ENTRIES,
+                WORKDIR_WATCHDOG_POLL,
+                WORKDIR_WATCHDOG_MAX_LIFETIME,
+                &PodmanInspector,
+                &container_id,
+                &container_name,
+            );
+        })
+        .map(|_| ())
+        .map_err(|e| format!("cannot spawn the watchdog thread: {e}"))
 }
 
 /// One snapshot of the daemon environment the worker spec
@@ -3228,6 +3460,198 @@ mod tests {
             .map(|s| s.to_string())
             .collect::<Vec<_>>()
         );
+    }
+
+    /// A scripted inspector for the workdir watchdog: each
+    /// inspect pops the next scripted state (the last one
+    /// repeats), and force-kills are recorded, failing the
+    /// first `kill_failures` times.
+    struct WatchdogInspector {
+        states: RefCell<std::collections::VecDeque<Result<ContainerState, String>>>,
+        kills: RefCell<Vec<String>>,
+        kill_failures: Cell<usize>,
+    }
+
+    impl WatchdogInspector {
+        fn new(states: Vec<Result<ContainerState, String>>) -> Self {
+            Self {
+                states: RefCell::new(states.into()),
+                kills: RefCell::new(Vec::new()),
+                kill_failures: Cell::new(0),
+            }
+        }
+    }
+
+    impl ContainerInspector for WatchdogInspector {
+        fn inspect(&self, _container_id: &str) -> Result<ContainerState, String> {
+            let mut states = self.states.borrow_mut();
+            if states.len() > 1 {
+                states.pop_front().expect("scripted state")
+            } else {
+                states.front().expect("scripted state").clone()
+            }
+        }
+        fn kill(&self, container_id: &str) -> Result<(), String> {
+            self.kills.borrow_mut().push(container_id.to_string());
+            Ok(())
+        }
+        fn kill_force(&self, container_id: &str) -> Result<(), String> {
+            self.kills
+                .borrow_mut()
+                .push(format!("force:{container_id}"));
+            if self.kill_failures.get() > 0 {
+                self.kill_failures.set(self.kill_failures.get() - 1);
+                return Err("podman kill failed (exit status: 125): cannot kill".to_string());
+            }
+            Ok(())
+        }
+        fn remove(&self, _container_id: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn run_watchdog(dir: &Path, ceiling: u64, inspector: &WatchdogInspector) {
+        run_workdir_watchdog(
+            dir,
+            ceiling,
+            WORKDIR_MAX_ENTRIES,
+            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(60),
+            inspector,
+            "container-1",
+            "freshcrab-worker-run-1",
+        );
+    }
+
+    #[test]
+    fn workdir_usage_within_ceiling_is_no_breach() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        std::fs::write(dir.path().join("brief.md"), b"brief").unwrap();
+        std::fs::create_dir(dir.path().join("checkout")).unwrap();
+        std::fs::write(dir.path().join("checkout/spec"), vec![0u8; 4096]).unwrap();
+        assert_eq!(
+            workdir_usage_over_ceiling(dir.path(), 1 << 20, WORKDIR_MAX_ENTRIES),
+            None
+        );
+        // A workdir already removed (collect cleanup raced the
+        // watchdog) is no breach: nothing stands to fill.
+        assert_eq!(
+            workdir_usage_over_ceiling(&dir.path().join("gone"), 1 << 20, WORKDIR_MAX_ENTRIES),
+            None
+        );
+    }
+
+    #[test]
+    fn workdir_usage_over_ceiling_breaches() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        std::fs::write(dir.path().join("big"), vec![7u8; 64 * 1024]).unwrap();
+        let reason = workdir_usage_over_ceiling(dir.path(), 4096, WORKDIR_MAX_ENTRIES)
+            .expect("over the ceiling breaches");
+        assert!(reason.contains("ceiling"), "{reason}");
+    }
+
+    #[test]
+    fn workdir_usage_counts_allocated_blocks_not_sparse_length() {
+        // A sparse file allocates nothing until written: the
+        // host fill the ceiling bounds is allocation, so a
+        // huge sparse length alone is no breach.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let file = std::fs::File::create(dir.path().join("sparse")).unwrap();
+        file.set_len(1 << 30).unwrap();
+        drop(file);
+        assert_eq!(
+            workdir_usage_over_ceiling(dir.path(), 1 << 20, WORKDIR_MAX_ENTRIES),
+            None
+        );
+    }
+
+    #[test]
+    fn workdir_usage_never_follows_symlinks_out() {
+        // A symlink out of the workdir must not charge the
+        // target's bytes (or walk the host) against the run.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let outside = crate::test_support::test_tempdir().unwrap();
+        std::fs::write(outside.path().join("big"), vec![7u8; 64 * 1024]).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+        assert_eq!(
+            workdir_usage_over_ceiling(dir.path(), 4096, WORKDIR_MAX_ENTRIES),
+            None
+        );
+    }
+
+    #[test]
+    fn workdir_usage_entry_flood_breaches() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        for n in 0..8 {
+            std::fs::write(dir.path().join(format!("f{n}")), b"").unwrap();
+        }
+        let reason =
+            workdir_usage_over_ceiling(dir.path(), 1 << 20, 4).expect("an entry flood breaches");
+        assert!(reason.contains("entries"), "{reason}");
+    }
+
+    #[test]
+    fn workdir_usage_unreadable_subdir_breaches() {
+        // A subtree the daemon cannot read cannot prove itself
+        // under the ceiling: fail closed, never assume small.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let sub = dir.path().join("sealed");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("big"), vec![7u8; 64 * 1024]).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let reason = workdir_usage_over_ceiling(dir.path(), 1 << 20, WORKDIR_MAX_ENTRIES);
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let reason = reason.expect("an unreadable subtree breaches");
+        assert!(reason.contains("cannot prove"), "{reason}");
+    }
+
+    #[test]
+    fn watchdog_kills_a_container_over_the_ceiling() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        std::fs::write(dir.path().join("big"), vec![7u8; 64 * 1024]).unwrap();
+        let inspector = WatchdogInspector::new(vec![Ok(ContainerState::Running)]);
+        run_watchdog(dir.path(), 4096, &inspector);
+        assert_eq!(inspector.kills.borrow().as_slice(), ["force:container-1"]);
+    }
+
+    #[test]
+    fn watchdog_leaves_a_container_within_the_ceiling() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        std::fs::write(dir.path().join("brief.md"), b"brief").unwrap();
+        let inspector = WatchdogInspector::new(vec![
+            Ok(ContainerState::Running),
+            Ok(ContainerState::Exited { exit_code: 0 }),
+        ]);
+        run_watchdog(dir.path(), 1 << 20, &inspector);
+        assert!(inspector.kills.borrow().is_empty());
+    }
+
+    #[test]
+    fn watchdog_retries_a_failed_kill() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        std::fs::write(dir.path().join("big"), vec![7u8; 64 * 1024]).unwrap();
+        let inspector = WatchdogInspector::new(vec![Ok(ContainerState::Running)]);
+        inspector.kill_failures.set(1);
+        run_watchdog(dir.path(), 4096, &inspector);
+        assert_eq!(
+            inspector.kills.borrow().as_slice(),
+            ["force:container-1", "force:container-1"]
+        );
+    }
+
+    #[test]
+    fn watchdog_kills_past_an_inspect_error() {
+        // Podman cannot answer the state, but the workdir is
+        // provably over the ceiling: fail closed and kill,
+        // never wait for inspect to recover beside a fill.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        std::fs::write(dir.path().join("big"), vec![7u8; 64 * 1024]).unwrap();
+        let inspector = WatchdogInspector::new(vec![Err(
+            "podman inspect failed (exit status: 125): storage error".to_string(),
+        )]);
+        run_watchdog(dir.path(), 4096, &inspector);
+        assert_eq!(inspector.kills.borrow().as_slice(), ["force:container-1"]);
     }
 
     #[test]
