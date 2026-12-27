@@ -2322,12 +2322,32 @@ fn held_filings_section(data: &StatusData, packages: Option<&[String]>) -> Strin
     out
 }
 
+/// Whether a batch's combined verdict carries nits for
+/// `stamp`, and whether the stamp-bound waiver covers them:
+/// `Some(false)` while a GO carries findings no waiver
+/// covers, `Some(true)` when the waiver covers exactly this
+/// stamp, and none for a clean GO or a NO-GO (whose findings
+/// block, they are not nits). One reading for the held row
+/// and the batches row, so the two surfaces cannot disagree
+/// on whether nits stand.
+fn batch_nits_waived(batch: &BatchRecord, stamp: &str) -> Option<bool> {
+    let verdict = batch.ocr_verdict.as_ref()?;
+    if verdict.kind() != crate::worker::OcrVerdictKind::Go || verdict.findings().is_empty() {
+        return None;
+    }
+    Some(batch.nits_waived_stamp.as_deref() == Some(stamp))
+}
+
 /// The gate verdict of a held batch filing, judged from the
 /// store alone like `held_gate_verdict`: no batch stamp reads
 /// "no stamp", a stamp that does not bind the filing tree (or
 /// no combined verdict on it) reads STALE, a combined NO-GO
-/// reads NO-GO, and a clean GO reads GREEN with its
-/// provenance — attested evidence never reads as proven.
+/// reads NO-GO, a GO carrying unwaived nits reads WAIT-NITS
+/// (the solo shape — the filing waits for the fix loop or a
+/// waiver, so GREEN would lie), and a clean GO — or one whose
+/// nits a stamp-bound waiver covers, named as such — reads
+/// GREEN with its provenance: attested evidence never reads
+/// as proven.
 fn held_batch_gate_verdict(batch: &BatchRecord, filing: &PendingFiling) -> String {
     let Some(stamp) = &batch.batch_stamp else {
         return "no stamp".to_string();
@@ -2337,14 +2357,22 @@ fn held_batch_gate_verdict(batch: &BatchRecord, filing: &PendingFiling) -> Strin
     }
     match &batch.ocr_verdict {
         Some(verdict) if verdict.tree() == filing.tree => match verdict.kind() {
-            crate::worker::OcrVerdictKind::Go => format!(
-                "GREEN/{}",
-                if verdict.is_daemon_proven() {
-                    "daemon-proven"
-                } else {
-                    "attested"
-                }
-            ),
+            crate::worker::OcrVerdictKind::Go => match batch_nits_waived(batch, &filing.tree) {
+                Some(false) => "WAIT-NITS".to_string(),
+                waived => format!(
+                    "GREEN/{}{}",
+                    if verdict.is_daemon_proven() {
+                        "daemon-proven"
+                    } else {
+                        "attested"
+                    },
+                    if waived == Some(true) {
+                        "/nits-waived"
+                    } else {
+                        ""
+                    }
+                ),
+            },
             crate::worker::OcrVerdictKind::NoGo => "NO-GO".to_string(),
         },
         _ => "STALE".to_string(),
@@ -2461,34 +2489,54 @@ fn batch_cap_evidence(data: &StatusData) -> Option<BatchCapEvidence> {
 }
 
 /// The scaled observer reservation evidence beside a batch:
-/// the members whose scaled estimate already committed, the
-/// whole scaled estimate for the member set, and the
-/// committed portion for the charged members. Priced from the
-/// config settings through the same estimate math the
-/// dispatcher reserves and commits
+/// every member whose scaled estimate already committed (in
+/// charge order), the whole scaled estimate for the standing
+/// member set, and the committed amounts split by who stands
+/// where. Priced from the config settings through the same
+/// estimate math the dispatcher reserves and commits
 /// (`ObserverSettings::batch_estimate_portion`), so the
 /// amount movement reads from status without the ledger or
-/// the raw queue store. Charged names outside the standing
-/// member set (a split-out member charged before it left) do
-/// not price this batch's portion.
+/// the raw queue store. `budget_charged` order is charge
+/// order — the first charged member committed the base
+/// estimate, each later one the increment — so each charged
+/// name prices at its own position: a split-out member that
+/// charged the base before leaving keeps that charge named
+/// and priced as the split-out portion, and the standing
+/// members price at the increments they actually committed,
+/// never the base re-applied. `committed` is the total
+/// actually committed, split-out charge included.
 struct BatchReservationEvidence {
     charged_members: Vec<String>,
+    split_out_charged_members: Vec<String>,
     scaled: crate::observer::TokenUsage,
     committed: crate::observer::TokenUsage,
+    standing_committed: crate::observer::TokenUsage,
+    split_out_committed: crate::observer::TokenUsage,
 }
 
 fn batch_reservation_evidence(batch: &BatchRecord, data: &StatusData) -> BatchReservationEvidence {
-    let charged_members: Vec<String> = batch
-        .budget_charged
-        .iter()
-        .filter(|member| batch.members.contains(member))
-        .cloned()
-        .collect();
     let settings = &data.config.observer;
+    let mut split_out_charged_members = Vec::new();
+    let mut standing_committed = crate::observer::TokenUsage::default();
+    let mut split_out_committed = crate::observer::TokenUsage::default();
+    for (index, member) in batch.budget_charged.iter().enumerate() {
+        let portion = settings.batch_estimate_portion(index, 1);
+        let target = if batch.members.contains(member) {
+            &mut standing_committed
+        } else {
+            split_out_charged_members.push(member.clone());
+            &mut split_out_committed
+        };
+        target.input = target.input.saturating_add(portion.input);
+        target.output = target.output.saturating_add(portion.output);
+    }
     BatchReservationEvidence {
         scaled: settings.batch_action_unit_estimate(batch.members.len()),
-        committed: settings.batch_estimate_portion(0, charged_members.len()),
-        charged_members,
+        committed: settings.batch_estimate_portion(0, batch.budget_charged.len()),
+        charged_members: batch.budget_charged.clone(),
+        split_out_charged_members,
+        standing_committed,
+        split_out_committed,
     }
 }
 
@@ -2515,7 +2563,7 @@ fn batch_row(batch: &BatchRecord, data: &StatusData) -> String {
         .unwrap_or_else(|| "\u{2014}".to_string());
     let verdict = match &batch.ocr_verdict {
         Some(verdict) => format!(
-            "{}/{}{}",
+            "{}/{}{}{}",
             match verdict.kind() {
                 crate::worker::OcrVerdictKind::Go => "GO",
                 crate::worker::OcrVerdictKind::NoGo => "NO-GO",
@@ -2525,6 +2573,13 @@ fn batch_row(batch: &BatchRecord, data: &StatusData) -> String {
                 "/daemon-proven"
             } else {
                 "/attested"
+            },
+            // A GO carrying nits names them on the row, waived
+            // or not: the plain GO shape reads as clean.
+            match batch_nits_waived(batch, verdict.tree()) {
+                Some(true) => "/nits-waived",
+                Some(false) => "/nits",
+                None => "",
             }
         ),
         None => "\u{2014}".to_string(),
@@ -2678,6 +2733,7 @@ fn batch_json(batch: &BatchRecord, data: &StatusData) -> serde_json::Value {
                 "grader": verdict.grader(),
                 "tree": verdict.tree(),
                 "daemon_proven": verdict.is_daemon_proven(),
+                "findings_count": verdict.findings().len(),
             })
         }),
         "pending_filing": batch.pending_filing.as_ref().map(|filing| {
@@ -2691,6 +2747,7 @@ fn batch_json(batch: &BatchRecord, data: &StatusData) -> serde_json::Value {
         }),
         "testing": batch.testing,
         "testing_approved_stamp": batch.testing_approved_stamp,
+        "nits_waived_stamp": batch.nits_waived_stamp,
         "sr_id": batch.sr_id,
         "filed_at": batch.filed_at,
         "spawn_record": batch.spawn_record.as_ref().map(|spawn| {
@@ -2713,10 +2770,15 @@ fn batch_json(batch: &BatchRecord, data: &StatusData) -> serde_json::Value {
         }),
         "observer_reservation": {
             "charged_members": reservation.charged_members,
+            "split_out_charged_members": reservation.split_out_charged_members,
             "scaled_input_tokens": reservation.scaled.input,
             "scaled_output_tokens": reservation.scaled.output,
             "committed_input_tokens": reservation.committed.input,
             "committed_output_tokens": reservation.committed.output,
+            "standing_committed_input_tokens": reservation.standing_committed.input,
+            "standing_committed_output_tokens": reservation.standing_committed.output,
+            "split_out_committed_input_tokens": reservation.split_out_committed.input,
+            "split_out_committed_output_tokens": reservation.split_out_committed.output,
         },
         "blocking_member": batch.blocking_member,
         "escalation_reason": batch
@@ -7346,6 +7408,167 @@ mod tests {
         assert_eq!(
             batch["observer_reservation"]["charged_members"],
             serde_json::json!(["bar", "baz", "foo"])
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn held_batch_go_with_nits_reads_wait_nits_until_waived() {
+        // A combined GO carrying a member's nits is the solo
+        // WAIT-NITS shape: the held row must not read GREEN
+        // while the nits stand unwaived, the batches row and
+        // the JSON evidence must carry the nits marker, and a
+        // stamp-bound waiver reads GREEN with the waiver named
+        // instead of silently clean.
+        let path = missing_queue_path();
+        let id = store_with_proven_batch(&path, true);
+        let mut queue = Queue::open(&path).unwrap();
+        queue
+            .record_ocr_verdict(
+                "foo",
+                "",
+                OcrVerdict::go_with_nits(
+                    "tree-foo".to_string(),
+                    "grader".to_string(),
+                    None,
+                    "100".to_string(),
+                    vec![OcrFinding {
+                        file: "foo.spec".to_string(),
+                        line: 3,
+                        evidence: "nit".to_string(),
+                        grade: OcrGrade::Nit,
+                    }],
+                )
+                .unwrap(),
+                "tree-foo",
+                &live(),
+            )
+            .unwrap();
+        queue
+            .record_batch_pending_filing(&id, true, &live())
+            .unwrap();
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let view = batch_view(&path, None);
+        assert!(
+            view.contains(&format!("batch:{id} submit KDE:Gear tree ")),
+            "view was: {view}"
+        );
+        assert!(view.contains("gate WAIT-NITS"), "view was: {view}");
+        assert!(!view.contains("gate GREEN"), "view was: {view}");
+        assert!(view.contains("/attested/nits filing"), "view was: {view}");
+        let (text, _verdict) =
+            run_status_json(None, &path, &missing_config_path(), &shipped_ruleset_path()).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let batch = &doc["batches"][0];
+        assert_eq!(batch["verdict"]["kind"], "GO");
+        assert_eq!(batch["verdict"]["findings_count"], 1);
+        assert!(batch["nits_waived_stamp"].is_null(), "batch was: {batch}");
+        // Waive on the standing stamp (the escalated hold is
+        // the decide surface): the held row reads GREEN with
+        // the waiver named, never plain clean.
+        let mut queue = Queue::open(&path).unwrap();
+        queue.escalate_batch(&id, "nits hold", Some("foo"), None, &live());
+        queue
+            .record_batch_decision(&id, "waive-nits", "operator", &live())
+            .unwrap();
+        let stamp = queue.batch(&id).unwrap().batch_stamp.clone().unwrap();
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let view = batch_view(&path, None);
+        assert!(
+            view.contains("gate GREEN/attested/nits-waived"),
+            "view was: {view}"
+        );
+        assert!(
+            view.contains("/attested/nits-waived filing"),
+            "view was: {view}"
+        );
+        let (text, _verdict) =
+            run_status_json(None, &path, &missing_config_path(), &shipped_ruleset_path()).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let batch = &doc["batches"][0];
+        assert_eq!(batch["verdict"]["findings_count"], 1);
+        assert_eq!(batch["nits_waived_stamp"], stamp);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn batch_reservation_evidence_prices_the_split_out_charge() {
+        // The first-charged member committed the base estimate;
+        // when it splits out, the standing charged member's
+        // portion is only the increment. The evidence prices
+        // each part at what it actually committed and names
+        // the split-out charge instead of re-applying the base
+        // to the standing member and hiding the split-out.
+        let path = missing_queue_path();
+        let id = store_with_batch(&path);
+        let config_path = format!("{path}.config.yaml");
+        std::fs::write(
+            &config_path,
+            "observer:\n  prices:\n    - test-model=1.00:2.00\n  action_unit_model: test-model\n  action_unit_estimate_input_tokens: 1000\n  action_unit_estimate_output_tokens: 500\n  batch_per_package_estimate_input_tokens: 100\n  batch_per_package_estimate_output_tokens: 50\n",
+        )
+        .unwrap();
+        let mut queue = Queue::open(&path).unwrap();
+        queue.mark_batch_budget_charged(&id, &["bar".to_string()], &live());
+        assert!(!queue.split_batch_member(&id, "bar", &live()));
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let reservation = |path: &str, config_path: &str| {
+            let (text, _verdict) =
+                run_status_json(None, path, config_path, &shipped_ruleset_path()).unwrap();
+            let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+            doc["batches"][0]["observer_reservation"].clone()
+        };
+        // Only the split-out member charged: standing committed
+        // is zero, the base stands as the split-out charge.
+        let evidence = reservation(&path, &config_path);
+        assert_eq!(evidence["charged_members"], serde_json::json!(["bar"]));
+        assert_eq!(
+            evidence["split_out_charged_members"],
+            serde_json::json!(["bar"])
+        );
+        assert_eq!(evidence["standing_committed_input_tokens"], 0);
+        assert_eq!(evidence["split_out_committed_input_tokens"], 1000);
+        assert_eq!(evidence["split_out_committed_output_tokens"], 500);
+        assert_eq!(evidence["committed_input_tokens"], 1000);
+        assert_eq!(evidence["committed_output_tokens"], 500);
+        // A standing member charges next at the increment.
+        let mut queue = Queue::open(&path).unwrap();
+        queue.mark_batch_budget_charged(&id, &["foo".to_string()], &live());
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let evidence = reservation(&path, &config_path);
+        assert_eq!(
+            evidence["charged_members"],
+            serde_json::json!(["bar", "foo"])
+        );
+        assert_eq!(
+            evidence["split_out_charged_members"],
+            serde_json::json!(["bar"])
+        );
+        assert_eq!(evidence["standing_committed_input_tokens"], 100);
+        assert_eq!(evidence["standing_committed_output_tokens"], 50);
+        assert_eq!(evidence["split_out_committed_input_tokens"], 1000);
+        assert_eq!(evidence["committed_input_tokens"], 1100);
+        assert_eq!(evidence["committed_output_tokens"], 550);
+        // The text row names every charged member and the
+        // total actually committed.
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+            &config_path,
+            &shipped_ruleset_path(),
+        )
+        .unwrap();
+        assert!(view.contains("charged [bar,foo]"), "view was: {view}");
+        assert!(
+            view.contains("reservation 1100/550 tokens"),
+            "view was: {view}"
         );
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&config_path);
