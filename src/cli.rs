@@ -214,7 +214,7 @@ pub enum Commands {
         config: Option<String>,
     },
 
-    /// print the unified status view: store-read sections first (held filings, escalated entries, in-progress locks with their step and refs, parked records with their reconciliation state, review action caps), then the acting login's own OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, inside a seconds-scale live budget with partial results past it; ends with a verdict (ok, or degraded with reasons) and exits 1 when degraded, 0 only when ok
+    /// print the unified status view: store-read sections first (held filings, batches, escalated entries, in-progress locks with their step and refs, parked records with their reconciliation state, review action caps), then the acting login's own OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, inside a seconds-scale live budget with partial results past it; ends with a verdict (ok, or degraded with reasons) and exits 1 when degraded, 0 only when ok
     // Repeated here even though the root setting propagates to
     // subcommands: a repeated status --limit must stay last-wins
     // if the root ever drops it.

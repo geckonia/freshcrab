@@ -137,7 +137,7 @@ and Leap SR filing are still open. Do not add a Leap target.
    state/queue.json status`.)
 
    `status` prints store-read sections first (held filings,
-   escalated entries, in-progress locks, parked records, review
+   batches, escalated entries, in-progress locks, parked records, review
    caps, budget), then the acting login's own OBS submit requests
    and Gitea pull requests, declines first. It is a live view
    inside a seconds-scale budget: a search leg that fails or runs

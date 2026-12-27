@@ -1448,7 +1448,10 @@ freshcrab status --in-flight [--json]
 ```
 
 `status --json` lists open items with their board phase, step,
-agent, blocker, ask, options, stale flag and journal, plus
+agent, blocker, ask, options, stale flag, journal and
+`batch_id`, plus the `batches` evidence records (members,
+proven members, branch subproject, combined stamp, verdict,
+pending filing, testing hold, SR id; absent legs `null`),
 counts, the budget breakdown, the queue/config/ledger/
 review-ruleset paths read, `review_ruleset_error`, and a
 `verdict`: `ok`, or `degraded` with one reason per failed
