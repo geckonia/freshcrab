@@ -1205,7 +1205,8 @@ mod tests {
         assert!(
             queue.batches()[0]
                 .known_branch_packages()
-                .contains(&"pkg0".to_string()),
+                .iter()
+                .any(|name| name == "pkg0"),
             "{:?}",
             queue.batches()[0].branch_residue
         );
@@ -2241,7 +2242,10 @@ mod tests {
         assert_eq!(batches.len(), 1);
         let known = batches[0].known_branch_packages();
         for name in ["pkg0", "pkg1", "pkg1-devel", "pkg2"] {
-            assert!(known.contains(&name.to_string()), "{name} in {known:?}");
+            assert!(
+                known.iter().any(|known| known == name),
+                "{name} in {known:?}"
+            );
         }
     }
 
@@ -2258,10 +2262,13 @@ mod tests {
         // keeps both names for occupancy.
         assert!(!queue.split_batch_member(&batch_id, "pkg2", &live()));
         let batch = queue.batch(&batch_id).unwrap();
-        assert!(!batch.members.contains(&"pkg2".to_string()));
+        assert!(!batch.members.iter().any(|member| member == "pkg2"));
         let known = batch.known_branch_packages();
         for name in ["pkg2", "pkg2-devel"] {
-            assert!(known.contains(&name.to_string()), "{name} in {known:?}");
+            assert!(
+                known.iter().any(|known| known == name),
+                "{name} in {known:?}"
+            );
         }
         // Proof clear likewise, and it clears a standing
         // partial approval with the subset it approved.
@@ -2278,7 +2285,10 @@ mod tests {
             "the approved subset no longer stands"
         );
         assert!(
-            batch.known_branch_packages().contains(&"pkg1".to_string()),
+            batch
+                .known_branch_packages()
+                .iter()
+                .any(|name| name == "pkg1"),
             "cleared member stays known residue"
         );
     }
@@ -2496,6 +2506,168 @@ mod tests {
         let batch = queue.batch(&batch_id).unwrap();
         assert_eq!(batch.decision_seq, 2, "repeat approve-testing adopted");
         assert_eq!(batch.testing_approved_stamp, stamp);
+    }
+
+    #[test]
+    fn disk_merge_keeps_memory_proof_clear_beside_cli_decision() {
+        // Proven batch saved; the daemon then clears pkg1's
+        // proof in memory (a NO-GO scoped to pkg1) while a CLI
+        // approve-testing lands on disk against the pre-clear
+        // stamp. The disk filing for pkg1 is unchanged since
+        // the snapshot, so the merge must keep it cleared —
+        // re-adding it resurrects a proof whose entry stamp
+        // and verdict are gone, the batch filing cannot
+        // rebuild, and no decide action recovers it (retry
+        // only clears nits proofs).
+        let (mut queue, dir, batch_id) = proven_batch_queue();
+        queue
+            .record_batch_pending_filing(&batch_id, true, &live())
+            .unwrap();
+        queue.save(&live()).unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        queue.clear_batch_member_proof(&batch_id, "pkg1", &live());
+        cli_batch_decide(path, &batch_id, "approve-testing");
+        queue.merge_disk_changes().unwrap();
+        let batch = queue.batch(&batch_id).unwrap().clone();
+        assert_eq!(batch.decision.as_deref(), Some("approve-testing"));
+        assert!(!batch.member_proven("pkg1"), "memory proof clear stands");
+        assert!(batch.member_proven("pkg0"), "sibling proof stands");
+        assert!(batch.member_proven("pkg2"), "sibling proof stands");
+        assert!(batch.pending_filing.is_none(), "filing clear stands");
+        assert!(batch.batch_stamp.is_none(), "stamp clear stands");
+        assert!(batch.ocr_verdict.is_none(), "verdict clear stands");
+        assert!(
+            queue.batch_filing_members(&batch).is_none(),
+            "not fully proven and no partial approval: pkg1 re-runs"
+        );
+        // Decide recovery: escalate and file the proven
+        // subset; the rebuilt filing excludes pkg1.
+        queue.escalate_batch(&batch_id, "blocked", Some("pkg1"), None, &live());
+        queue
+            .record_batch_decision(&batch_id, "file-partial", "tom", &live())
+            .unwrap();
+        let filed = queue
+            .record_batch_pending_filing(&batch_id, true, &live())
+            .unwrap();
+        assert_eq!(filed, vec!["pkg0".to_string(), "pkg2".to_string()]);
+        let batch = queue.batch(&batch_id).unwrap();
+        assert_eq!(
+            batch.pending_filing.as_ref().unwrap().source_packages,
+            vec!["pkg0".to_string(), "pkg2".to_string()]
+        );
+    }
+
+    #[test]
+    fn disk_merge_keeps_memory_split_beside_cli_decision() {
+        // Sibling shape of the proof-clear resurrection: the
+        // daemon splits pkg2 out in memory while a CLI
+        // approve-testing lands on disk. The unchanged disk
+        // member list and filing must not resurrect pkg2; its
+        // name stands in the residue memory recorded.
+        let (mut queue, dir, batch_id) = proven_batch_queue();
+        queue
+            .record_batch_pending_filing(&batch_id, true, &live())
+            .unwrap();
+        queue.save(&live()).unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        assert!(!queue.split_batch_member(&batch_id, "pkg2", &live()));
+        cli_batch_decide(path, &batch_id, "approve-testing");
+        queue.merge_disk_changes().unwrap();
+        let batch = queue.batch(&batch_id).unwrap();
+        assert_eq!(batch.members, vec!["pkg0".to_string(), "pkg1".to_string()]);
+        assert!(!batch.member_proven("pkg2"), "split member stays out");
+        assert!(batch.member_proven("pkg0") && batch.member_proven("pkg1"));
+        assert!(
+            batch.branch_residue.iter().any(|name| name == "pkg2"),
+            "split member stays known residue: {:?}",
+            batch.branch_residue
+        );
+        assert!(batch.pending_filing.is_none(), "filing clear stands");
+    }
+
+    #[test]
+    fn disk_merge_adopts_disk_added_and_disk_changed_member_filings() {
+        // Disk-added: pkg2's proof stands cleared in the
+        // snapshot; a coordinated disk writer re-records it
+        // beside a retry decision, and the merge adopts it.
+        let (mut queue, dir, batch_id) = proven_batch_queue();
+        queue.clear_batch_member_proof(&batch_id, "pkg2", &live());
+        queue.escalate_batch(&batch_id, "blocked", Some("pkg2"), None, &live());
+        queue.save(&live()).unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        {
+            let batch_id = batch_id.clone();
+            crate::queue::coordinated_disk_action(
+                path,
+                &live(),
+                crate::notify::Notifier::disabled(),
+                |store| {
+                    store.record_batch_member_filing(
+                        &batch_id,
+                        "pkg2",
+                        member_filing("pkg2"),
+                        &live(),
+                    )?;
+                    store
+                        .record_batch_decision(&batch_id, "retry", "tom", &live())
+                        .map(|()| ((), true))
+                },
+            )
+            .unwrap();
+        }
+        queue.merge_disk_changes().unwrap();
+        let batch = queue.batch(&batch_id).unwrap();
+        assert!(batch.member_proven("pkg2"), "disk-added filing adopts");
+        assert_eq!(batch.status, "pending");
+        drop(queue);
+        drop(dir);
+
+        // Disk-changed: pkg1's filing moves to a new tree on
+        // disk beside a retry decision; the moved filing and
+        // its pending-filing/stamp clears adopt over the
+        // unchanged memory copies.
+        let (mut queue, dir, batch_id) = proven_batch_queue();
+        queue
+            .record_batch_pending_filing(&batch_id, false, &live())
+            .unwrap();
+        queue.save(&live()).unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        {
+            let batch_id = batch_id.clone();
+            crate::queue::coordinated_disk_action(
+                path,
+                &live(),
+                crate::notify::Notifier::disabled(),
+                |store| {
+                    let mut moved = member_filing("pkg1");
+                    moved.tree = member_tree("pkg1-moved");
+                    store.record_batch_member_filing(&batch_id, "pkg1", moved, &live())?;
+                    store.escalate_batch(&batch_id, "blocked", Some("pkg1"), None, &live());
+                    store
+                        .record_batch_decision(&batch_id, "retry", "tom", &live())
+                        .map(|()| ((), true))
+                },
+            )
+            .unwrap();
+        }
+        queue.merge_disk_changes().unwrap();
+        let batch = queue.batch(&batch_id).unwrap();
+        let pkg1 = batch
+            .member_filings
+            .iter()
+            .find(|filing| filing.package == "pkg1")
+            .expect("pkg1 filing stands");
+        assert_eq!(
+            pkg1.filing.tree,
+            member_tree("pkg1-moved"),
+            "disk change adopts"
+        );
+        assert!(batch.pending_filing.is_none(), "filing clear adopts");
+        assert!(batch.batch_stamp.is_none(), "stamp clear adopts");
     }
 
     #[test]
