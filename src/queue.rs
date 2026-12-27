@@ -5793,6 +5793,12 @@ pub struct Queue {
     /// the same oracle for review records, keyed by (instance,
     /// reference).
     loaded_reviews: std::collections::HashMap<(String, String), ReviewRecord>,
+    /// The batch records as loaded (or as last successfully
+    /// saved): the oracle for the disk merge's batch-decision
+    /// adoption — a disk decision that differs from the
+    /// snapshot is a CLI write to adopt; a disk copy equal to
+    /// the snapshot is stale beside an in-memory decision.
+    loaded_batches: std::collections::HashMap<String, BatchRecord>,
     /// The run ids of the pending target cleanups as loaded (or
     /// as last successfully saved): the oracle for the disk merge
     /// in `save` (see `merge_disk_changes`) — a disk cleanup
@@ -7321,6 +7327,7 @@ impl Queue {
             loaded_entries: std::collections::HashMap::new(),
             merged_away_runs: Default::default(),
             loaded_reviews: std::collections::HashMap::new(),
+            loaded_batches: std::collections::HashMap::new(),
             loaded_pending_cleanups: std::collections::HashSet::new(),
             loaded_update_checks: Vec::new(),
             entry_locks_taken: std::collections::HashSet::new(),
@@ -7622,6 +7629,11 @@ impl Queue {
             .reviews
             .iter()
             .map(|r| ((r.instance.clone(), r.reference.clone()), r.clone()))
+            .collect();
+        self.loaded_batches = self
+            .batches
+            .iter()
+            .map(|b| (b.id.clone(), b.clone()))
             .collect();
         self.loaded_pending_cleanups = self
             .pending_target_cleanups
@@ -8319,6 +8331,49 @@ impl Queue {
             for disk_batch in &disk.batches {
                 if !batches.iter().any(|b| b.id == disk_batch.id) {
                     batches.push(disk_batch.clone());
+                }
+            }
+            // Human batch decisions are CLI/API writes the
+            // daemon never makes: adopt the disk decision
+            // state (retry / file-partial / approve-testing /
+            // waive-nits) over the in-memory copy, like entry
+            // decision fields, or the daemon save overwrites
+            // the decision. The state effects ride only while
+            // the batch is not terminal in memory, so a filed
+            // batch never resurrects.
+            for batch in batches.iter_mut() {
+                let Some(disk_batch) = disk.batches.iter().find(|b| b.id == batch.id) else {
+                    continue;
+                };
+                // Only a disk decision changed since the
+                // snapshot is a CLI write; an unchanged disk
+                // copy is stale beside an in-memory decision
+                // this process recorded.
+                let snapshot = self.loaded_batches.get(&batch.id);
+                if snapshot.is_some_and(|snap| {
+                    snap.decision == disk_batch.decision && snap.decided_by == disk_batch.decided_by
+                }) {
+                    continue;
+                }
+                if disk_batch.decision == batch.decision
+                    && disk_batch.decided_by == batch.decided_by
+                {
+                    continue;
+                }
+                batch.decision = disk_batch.decision.clone();
+                batch.decided_by = disk_batch.decided_by.clone();
+                batch.partial_approved = disk_batch.partial_approved;
+                batch.testing_approved_stamp = disk_batch.testing_approved_stamp.clone();
+                batch.nits_waived_stamp = disk_batch.nits_waived_stamp.clone();
+                if batch.status != "done" && disk_batch.status != "done" {
+                    batch.status = disk_batch.status.clone();
+                    batch.escalation_reason = disk_batch.escalation_reason.clone();
+                    batch.blocking_member = disk_batch.blocking_member.clone();
+                    batch.handoff = disk_batch.handoff.clone();
+                    batch.attempts = disk_batch.attempts;
+                    if disk_batch.status == "pending" {
+                        batch.lock = None;
+                    }
                 }
             }
             self.batches = crate::batch::repair_batches(&mut self.entries, batches);
@@ -11642,11 +11697,14 @@ impl Queue {
             .collect()
     }
 
-    /// Take the batch lock for one exclusive dispatch unit: a
-    /// fresh take bumps the batch attempts only — member
-    /// attempts and member locks are untouched while batched.
-    /// A same-executor re-take heartbeats; a foreign lock
-    /// refuses (reclaim decides staleness before this is
+    /// Take the batch lock for one exclusive dispatch unit.
+    /// Lock takes never bump the batch attempts (the failure
+    /// budget): member spawns, budget holds and submitter
+    /// locks cycle the lock without any failure, and counting
+    /// them exhausted the retry budget before a failure
+    /// routed. Member attempts and locks are untouched while
+    /// batched. A same-executor re-take heartbeats; a foreign
+    /// lock refuses (reclaim decides staleness before this is
     /// called on a stale lock).
     pub fn lock_batch(
         &mut self,
@@ -11680,7 +11738,6 @@ impl Queue {
                     tracks_external_run: true,
                     ..ItemLock::new(executor, now)
                 });
-                batch.attempts += 1;
             }
         }
         batch.status = "in_progress".to_string();
@@ -11702,6 +11759,87 @@ impl Queue {
             }
             batch.updated_at = now_iso();
         }
+    }
+
+    /// Count one routed batch failure against the retry
+    /// budget: the only attempts bump. Returns the new count.
+    pub fn record_batch_failure(&mut self, batch_id: &str, dry_run: &DryRun) -> u32 {
+        if !self.state_allowed(dry_run, &format!("record batch failure {batch_id}")) {
+            return self.batch(batch_id).map_or(0, |b| b.attempts);
+        }
+        match self.batch_mut(batch_id) {
+            Some(batch) => {
+                batch.attempts = batch.attempts.saturating_add(1);
+                batch.updated_at = now_iso();
+                batch.attempts
+            }
+            None => 0,
+        }
+    }
+
+    /// Mark members whose scaled observer estimate committed,
+    /// so later cycles reserve only the uncharged remainder.
+    pub fn mark_batch_budget_charged(
+        &mut self,
+        batch_id: &str,
+        members: &[String],
+        dry_run: &DryRun,
+    ) {
+        if !self.state_allowed(dry_run, &format!("mark batch budget charged {batch_id}")) {
+            return;
+        }
+        if let Some(batch) = self.batch_mut(batch_id) {
+            for member in members {
+                if !batch.budget_charged.contains(member) {
+                    batch.budget_charged.push(member.clone());
+                }
+            }
+            batch.updated_at = now_iso();
+        }
+    }
+
+    /// Reclaim one stale batch lock (the submitter-crash
+    /// path): a reclaimable lock with no member spawn or
+    /// dispatch intent in flight drops and the batch returns
+    /// to pending — a standing pending filing and action
+    /// intent survive, so the submitter reconciles the
+    /// possibly-landed POST exactly instead of the batch
+    /// stranding locked in_progress. Returns true when the
+    /// lock dropped.
+    pub fn reclaim_stale_batch_lock(&mut self, batch_id: &str, now: u64, dry_run: &DryRun) -> bool {
+        let Some(batch) = self.batch(batch_id).cloned() else {
+            return false;
+        };
+        if batch.status != "in_progress"
+            || batch.spawn_record.is_some()
+            || !batch
+                .lock
+                .as_ref()
+                .is_some_and(|lock| lock.reclaimable(now))
+        {
+            return false;
+        }
+        let member_busy = self.entries.iter().any(|e| {
+            e.batch_id.as_deref() == Some(batch_id)
+                && (e.spawn_record.is_some() || e.has_dispatch_intent())
+        });
+        if member_busy {
+            return false;
+        }
+        if !self.state_allowed(dry_run, &format!("reclaim stale batch lock {batch_id}")) {
+            return false;
+        }
+        self.unlock_batch(batch_id, dry_run);
+        true
+    }
+
+    /// Reclaim every stale batch lock; returns how many
+    /// dropped. Mirrors the entry reclaim rules.
+    pub fn reclaim_stale_batch_locks(&mut self, now: u64, dry_run: &DryRun) -> usize {
+        let ids: Vec<String> = self.batches.iter().map(|b| b.id.clone()).collect();
+        ids.iter()
+            .filter(|id| self.reclaim_stale_batch_lock(id, now, dry_run))
+            .count()
     }
 
     /// Store the resolved shared branch subproject on the
@@ -11796,6 +11934,7 @@ impl Queue {
             batch.batch_stamp = None;
             batch.ocr_verdict = None;
             batch.testing_approved_stamp = None;
+            batch.nits_waived_stamp = None;
         }
         batch.updated_at = now_iso();
         Ok(())
@@ -11814,6 +11953,7 @@ impl Queue {
             batch.batch_stamp = None;
             batch.ocr_verdict = None;
             batch.testing_approved_stamp = None;
+            batch.nits_waived_stamp = None;
             batch.updated_at = now_iso();
         }
         if let Some(entry) = self
@@ -11852,10 +11992,14 @@ impl Queue {
     /// member's branch package, the tree is the batch stamp
     /// over the member trees, the identity pins merge the
     /// member pins, and the combined OCR verdict binds that
-    /// stamp. Every filed member must carry a clean GO verdict
-    /// on its filing tree — a nits or NO-GO member is a fix
-    /// round scoped to that member, never filed. Returns the
-    /// filing members in filing order.
+    /// stamp. Every filed member must carry a GO verdict on
+    /// its filing tree: a GO-with-nits member files its nits
+    /// into the combined verdict and the batch holds at the
+    /// submitter for the fix loop or a stamp-bound waiver
+    /// (mirroring solo), never an error loop here; a NO-GO
+    /// member refuses. A testing-stamped member makes the
+    /// whole batch testing-held whatever the current mode.
+    /// Returns the filing members in filing order.
     pub fn record_batch_pending_filing(
         &mut self,
         batch_id: &str,
@@ -11882,6 +12026,8 @@ impl Queue {
         let mut member_trees: Vec<(String, String)> = Vec::new();
         let mut identity = StampIdentity::default();
         let mut graders: Vec<String> = Vec::new();
+        let mut nits: Vec<crate::worker::OcrFinding> = Vec::new();
+        let mut member_testing = false;
         for member in &filed {
             let member_filing = batch
                 .member_filings
@@ -11896,14 +12042,13 @@ impl Queue {
             let verdict = entry.ocr_verdict.as_ref().ok_or_else(|| {
                 QueueError(format!("batch member {member} carries no OCR verdict"))
             })?;
-            if verdict.kind() != OcrVerdictKind::Go
-                || !verdict.findings().is_empty()
-                || verdict.tree() != member_filing.filing.tree
-            {
+            if verdict.kind() != OcrVerdictKind::Go || verdict.tree() != member_filing.filing.tree {
                 return Err(QueueError(format!(
-                    "batch member {member} verdict is not a clean GO on its filing tree"
+                    "batch member {member} verdict is not a GO on its filing tree"
                 )));
             }
+            nits.extend(verdict.findings().iter().cloned());
+            member_testing = member_testing || entry.testing;
             if entry
                 .gate_stamp
                 .as_ref()
@@ -11935,12 +12080,12 @@ impl Queue {
             member_trees.push((member.clone(), member_filing.filing.tree.clone()));
         }
         let stamp = crate::batch::batch_stamp(&member_trees);
-        let combined = OcrVerdict::go(
-            stamp.clone(),
-            format!("batch:{}", graders.join(",")),
-            None,
-            now_iso(),
-        )
+        let grader = format!("batch:{}", graders.join(","));
+        let combined = if nits.is_empty() {
+            OcrVerdict::go(stamp.clone(), grader, None, now_iso())
+        } else {
+            OcrVerdict::go_with_nits(stamp.clone(), grader, None, now_iso(), nits)
+        }
         .map_err(QueueError)?;
         let filing = PendingFiling {
             kind: "submit".to_string(),
@@ -11972,7 +12117,7 @@ impl Queue {
         batch.batch_stamp = Some(stamp);
         batch.ocr_verdict = Some(combined);
         batch.pending_filing = Some(filing);
-        batch.testing = testing;
+        batch.testing = testing || member_testing;
         batch.status = "pending".to_string();
         batch.lock = None;
         batch.handoff = None;
@@ -12029,6 +12174,7 @@ impl Queue {
         batch.batch_stamp = None;
         batch.ocr_verdict = None;
         batch.testing_approved_stamp = None;
+        batch.nits_waived_stamp = None;
         batch.partial_approved = false;
         if batch.blocking_member.as_deref() == Some(package) {
             batch.blocking_member = None;
@@ -12068,6 +12214,39 @@ impl Queue {
         if !self.state_allowed(dry_run, &format!("record batch decision {batch_id}")) {
             return Ok(());
         }
+        // A retry of a nits-held batch is the fix round: the
+        // nits members' proofs clear so only they re-run.
+        let nits_members: Vec<String> = if decision == "retry" || decision == "fix" {
+            self.batch(batch_id)
+                .map(|batch| {
+                    batch
+                        .members
+                        .iter()
+                        .filter(|member| {
+                            self.entries.iter().any(|e| {
+                                &e.package == *member
+                                    && e.batch_id.as_deref() == Some(batch_id)
+                                    && e.ocr_verdict
+                                        .as_ref()
+                                        .is_some_and(|v| !v.findings().is_empty())
+                            })
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if !nits_members.is_empty()
+            && self
+                .batch(batch_id)
+                .is_some_and(|b| b.status == "escalated")
+        {
+            for member in &nits_members {
+                self.clear_batch_member_proof(batch_id, member, dry_run);
+            }
+        }
         let batch = self
             .batch_mut(batch_id)
             .ok_or_else(|| QueueError(format!("no batch {batch_id}")))?;
@@ -12089,6 +12268,9 @@ impl Queue {
                 batch.escalation_reason = None;
                 batch.blocking_member = None;
                 batch.handoff = None;
+                // A human retry resets the failure budget:
+                // the spent budget is what escalated it.
+                batch.attempts = 0;
             }
             "file-partial" => {
                 if batch.status != "escalated" {
@@ -12107,6 +12289,32 @@ impl Queue {
                 batch.blocking_member = None;
                 batch.handoff = None;
             }
+            "waive-nits" => {
+                if batch.status != "escalated" {
+                    return Err(QueueError(format!(
+                        "batch {batch_id} is not escalated; no nits hold to waive"
+                    )));
+                }
+                let stamp = batch.batch_stamp.clone().ok_or_else(|| {
+                    QueueError(format!(
+                        "batch {batch_id} carries no batch stamp to waive nits on"
+                    ))
+                })?;
+                if batch
+                    .ocr_verdict
+                    .as_ref()
+                    .is_none_or(|v| v.findings().is_empty())
+                {
+                    return Err(QueueError(format!(
+                        "batch {batch_id} carries no GO-with-nits findings to waive"
+                    )));
+                }
+                batch.nits_waived_stamp = Some(stamp);
+                batch.status = "pending".to_string();
+                batch.escalation_reason = None;
+                batch.blocking_member = None;
+                batch.handoff = None;
+            }
             "approve-testing" => {
                 let stamp = batch.batch_stamp.clone().ok_or_else(|| {
                     QueueError(format!(
@@ -12117,7 +12325,7 @@ impl Queue {
             }
             other => {
                 return Err(QueueError(format!(
-                    "unknown batch decision {other}: hold, retry, file-partial or approve-testing"
+                    "unknown batch decision {other}: hold, retry, file-partial, approve-testing or waive-nits"
                 )));
             }
         }
@@ -12204,6 +12412,7 @@ impl Queue {
             batch.batch_stamp = None;
             batch.ocr_verdict = None;
             batch.testing_approved_stamp = None;
+            batch.nits_waived_stamp = None;
             batch.updated_at = now_iso();
         }
     }
@@ -12218,9 +12427,13 @@ impl Queue {
         if self.no_sr_slot_left(Some(cap)) {
             return false;
         }
+        let target = self
+            .batch(batch_id)
+            .map(|batch| batch.target.clone())
+            .unwrap_or_default();
         *self
             .reserved_sr_slots
-            .entry((format!("batch:{batch_id}"), String::new()))
+            .entry((target, format!("batch:{batch_id}"), String::new()))
             .or_default() += 1;
         true
     }
@@ -12228,7 +12441,11 @@ impl Queue {
     /// Free the batch's reserved SR slot (the submitter
     /// returns it before deciding, like a solo filing).
     pub fn release_sr_slot_batch(&mut self, batch_id: &str) {
-        self.release_sr_slot_for(&format!("batch:{batch_id}"), "");
+        let target = self
+            .batch(batch_id)
+            .map(|batch| batch.target.clone())
+            .unwrap_or_default();
+        self.release_sr_slot_for(&target, &format!("batch:{batch_id}"), "");
     }
 
     /// Record the batch action intent before the filing POST:
@@ -12291,14 +12508,71 @@ impl Queue {
             })
             .map(|f| (f.package.clone(), f.filing.source_packages[0].clone()))
             .collect();
+        let filed_packages: Vec<String> =
+            filed.iter().map(|(package, _)| package.clone()).collect();
+        let unfiled: Vec<String> = batch
+            .members
+            .iter()
+            .filter(|m| !filed_packages.contains(m))
+            .cloned()
+            .collect();
         let filed_at = now_iso();
         for (package, source_package) in &filed {
-            self.mark_filed_for(package, "", sr_id, obs_instance, source_package, dry_run)?;
-            if let Some(entry) = self.entries.iter_mut().find(|e| &e.package == package) {
+            self.mark_filed_for_target(
+                &batch.target,
+                package,
+                "",
+                sr_id,
+                obs_instance,
+                source_package,
+                dry_run,
+            )?;
+            if let Some(entry) = self
+                .entries
+                .iter_mut()
+                .find(|e| &e.package == package && e.batch_id.as_deref() == Some(batch_id))
+            {
                 entry.filed_at = Some(filed_at.clone());
             }
         }
+        // Unfiled members (a partial filing's blocker and
+        // any other held member) leave the done batch:
+        // stamped into it they would be held from solo
+        // dispatch forever. They escalate solo with the
+        // batch context; the batch record keeps only the
+        // filed members.
+        for package in &unfiled {
+            if let Some(entry) = self
+                .entries
+                .iter_mut()
+                .find(|e| &e.package == package && e.batch_id.as_deref() == Some(batch_id))
+            {
+                entry.batch_id = None;
+                entry.updated_at = now_iso();
+            }
+            let reason = format!(
+                "split out of coordinated release {} filed as SR {sr_id} without it; needs solo handling",
+                batch.release_key()
+            );
+            let handoff = if batch.blocking_member.as_deref() == Some(package.as_str()) {
+                batch.handoff.clone()
+            } else {
+                None
+            };
+            self.escalate_with_handoff_for_target(
+                &batch.target,
+                package,
+                "",
+                &reason,
+                handoff,
+                dry_run,
+            )?;
+        }
         let batch = self.batch_mut(batch_id).expect("batch checked above");
+        batch.members = filed_packages;
+        batch
+            .member_filings
+            .retain(|f| batch.members.contains(&f.package));
         batch.sr_id = Some(sr_id.to_string());
         batch.filed_at = Some(filed_at);
         batch.status = "done".to_string();
@@ -18723,6 +18997,11 @@ impl Queue {
             })
             .collect();
         let mut report = ReclaimReport::default();
+        // Batch locks reclaim by the same rules: a crashed
+        // submitter/dispatcher leaves the batch locked
+        // in_progress, and without this the batch (and solo
+        // work behind its exclusive unit) strands forever.
+        report.requeued += self.reclaim_stale_batch_locks(now, dry_run);
         for (target, package, instance, intent, backend, dispatch_intents, spawn_run) in reclaimable
         {
             // Live-unclaimed preservation, run-validated: the

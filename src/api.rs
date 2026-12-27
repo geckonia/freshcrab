@@ -4792,7 +4792,7 @@ fn handle_decide(
             // the target.
             let outcome = if decision_revision.is_none() && batch_decide {
                 // A batched coordinated release: hold, retry,
-                // file-partial or approve-testing on the batch
+                // file-partial, approve-testing or waive-nits on the batch
                 // record, the CLI batch decide verbatim.
                 match locked.record_batch_decision(
                     &act_package,

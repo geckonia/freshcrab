@@ -1363,6 +1363,7 @@ impl<'a> CollectRouter<'a> {
                         &entry.package,
                         "collected batch member filing does not prove the batch branch subproject tree",
                         None,
+                        false,
                         None,
                         report,
                     );
@@ -1392,6 +1393,10 @@ impl<'a> CollectRouter<'a> {
                         &filing.tree,
                         self.dry_run,
                     )?;
+                }
+                if gate.holds_filing() {
+                    queue.mark_testing_for(&entry.package, &entry.instance, self.dry_run)?;
+                    queue.set_batch_testing(&batch_id, true, self.dry_run);
                 }
                 queue.record_batch_member_filing(
                     &batch_id,
@@ -1455,14 +1460,16 @@ impl<'a> CollectRouter<'a> {
                 )))
             }
             outcome => {
-                let (reason, handoff) = match outcome {
-                    WorkerOutcome::Skipped { reason } => (reason, None),
+                let (reason, handoff, stuck) = match outcome {
+                    WorkerOutcome::Skipped { reason } => (reason, None, false),
                     WorkerOutcome::NoDevelProject => {
-                        ("no devel project for this package".to_string(), None)
+                        ("no devel project for this package".to_string(), None, false)
                     }
-                    WorkerOutcome::NotMaintained { reason } => (reason, None),
-                    WorkerOutcome::Stuck { handoff } => (handoff.unknown.clone(), Some(handoff)),
-                    WorkerOutcome::Escalated { reason, handoff } => (reason, handoff),
+                    WorkerOutcome::NotMaintained { reason } => (reason, None, false),
+                    WorkerOutcome::Stuck { handoff } => {
+                        (handoff.unknown.clone(), Some(handoff), true)
+                    }
+                    WorkerOutcome::Escalated { reason, handoff } => (reason, handoff, false),
                     _ => unreachable!("remaining outcomes handled above"),
                 };
                 let graph = self
@@ -1477,6 +1484,7 @@ impl<'a> CollectRouter<'a> {
                     &entry.package,
                     &reason,
                     handoff,
+                    stuck,
                     graph.as_ref(),
                     report,
                 )?;
@@ -2371,7 +2379,19 @@ impl<'a> Dispatcher<'a> {
         };
         // A foreign batch lock holds the whole unit: another
         // executor owns it, and solo work beside it would
-        // break the exclusive unit.
+        // break the exclusive unit. A stale foreign lock
+        // (a crashed submitter/dispatcher) reclaims first,
+        // mirroring the entry rules, instead of holding the
+        // unit and starving solo work forever.
+        if batch
+            .lock
+            .as_ref()
+            .is_some_and(|lock| lock.locked_by != DISPATCHER_EXECUTOR)
+            && queue.reclaim_stale_batch_lock(&batch_id, now_unix(), self.dry_run)
+        {
+            queue.save(self.dry_run)?;
+        }
+        let batch = queue.batch(&batch_id).expect("candidate batch").clone();
         if let Some(lock) = &batch.lock
             && lock.locked_by != DISPATCHER_EXECUTOR
         {
@@ -2464,6 +2484,16 @@ impl<'a> Dispatcher<'a> {
             }
         };
         let batch = queue.batch(&batch_id).expect("batch").clone();
+        // A human-approved partial filing files the proven
+        // subset now: re-driving the blocker first would
+        // strand the approval behind the very member it
+        // bypasses.
+        if batch.partial_approved && queue.batch_filing_members(&batch).is_some() {
+            self.finish_batch_filing(queue, &batch_id, &mut report)?;
+            report.cap_remaining = queue.cap_remaining(self.config.daily_sr_cap);
+            queue.save_and_flush_last(self.dry_run)?;
+            return Ok(BatchDispatch::Done(report));
+        }
         // Dependency order for the member runs; an unread
         // graph orders sorted and never splits.
         let first_member = queue
@@ -2503,11 +2533,26 @@ impl<'a> Dispatcher<'a> {
         // The scaled observer reservation, whole or not at
         // all: a batch that does not fit waits whole, and no
         // solo routine work dispatches to fit under the cap.
+        // Only the uncharged remainder reserves: members
+        // charged in earlier cycles never reserve again, and
+        // the commit below records only the ran members'
+        // portion, so the scaled estimate commits once total.
+        let charged_before: Vec<String> = batch
+            .budget_charged
+            .iter()
+            .filter(|m| batch.members.contains(m))
+            .cloned()
+            .collect();
+        let uncharged: Vec<String> = unproven
+            .iter()
+            .filter(|m| !charged_before.contains(m))
+            .cloned()
+            .collect();
         let mut reservation: Option<Reservation> = None;
-        if !unproven.is_empty()
+        if !uncharged.is_empty()
             && let Some(obs) = observer.as_deref_mut()
         {
-            match obs.check_batch_action_unit(unproven.len()) {
+            match obs.check_batch_remaining(charged_before.len(), uncharged.len()) {
                 Ok(BudgetDecision::Proceed(res)) => reservation = Some(res),
                 Ok(
                     BudgetDecision::Throttled { reason }
@@ -2540,8 +2585,9 @@ impl<'a> Dispatcher<'a> {
             context,
         };
         let mut parked = false;
-        let mut failure: Option<(String, String, Option<HandoffRecord>)> = None;
+        let mut failure: Option<(String, String, Option<HandoffRecord>, bool)> = None;
         let mut planned = 0usize;
+        let mut ran: Vec<String> = Vec::new();
         for member in &unproven {
             let entry = queue
                 .entries()
@@ -2575,7 +2621,12 @@ impl<'a> Dispatcher<'a> {
                     )));
                 }
                 if let Err(e) = queue.save(self.dry_run) {
-                    queue.clear_dispatch_intent_run_for(&entry.package, &entry.instance, &run_id);
+                    queue.clear_dispatch_intent_run_for(
+                        &entry.target,
+                        &entry.package,
+                        &entry.instance,
+                        &run_id,
+                    );
                     release_reservation(observer, reservation);
                     queue.unlock_batch(&batch_id, self.dry_run);
                     self.flush_on_abort(queue);
@@ -2606,6 +2657,7 @@ impl<'a> Dispatcher<'a> {
                 if self.resolve_orphan_run(
                     queue,
                     OrphanRun {
+                        target: &entry.target,
                         package: &entry.package,
                         instance: &entry.instance,
                         run_id: &intent.run_id,
@@ -2619,18 +2671,21 @@ impl<'a> Dispatcher<'a> {
                     &reason,
                 ) {
                     queue.clear_dispatch_intent_run_for(
+                        &entry.target,
                         &entry.package,
                         &entry.instance,
                         &intent.run_id,
                     );
                 } else {
                     queue.restore_dispatch_intent_for(
+                        &entry.target,
                         &entry.package,
                         &entry.instance,
                         intent.clone(),
                     );
                 }
             }
+            ran.push(member.clone());
             match outcome {
                 WorkerOutcome::ReadyToFile {
                     plan,
@@ -2647,6 +2702,7 @@ impl<'a> Dispatcher<'a> {
                                 "batch member {member} filing does not prove the batch branch subproject tree"
                             ),
                             None,
+                            false,
                         ));
                         break;
                     }
@@ -2683,8 +2739,12 @@ impl<'a> Dispatcher<'a> {
                     if let Err(e) = recorded.and_then(|()| {
                         queue.record_batch_member_filing(&batch_id, member, *filing, self.dry_run)
                     }) {
-                        failure = Some((member.clone(), e.to_string(), None));
+                        failure = Some((member.clone(), e.to_string(), None, false));
                         break;
+                    }
+                    if self.testing {
+                        queue.mark_testing_for(&entry.package, &entry.instance, self.dry_run)?;
+                        queue.set_batch_testing(&batch_id, true, self.dry_run);
                     }
                     queue.record_batch_member_outcome(
                         &batch_id,
@@ -2712,10 +2772,16 @@ impl<'a> Dispatcher<'a> {
                         )));
                     }
                     if self.dry_run.live() {
+                        let ran_uncharged =
+                            ran.iter().filter(|m| !charged_before.contains(m)).count();
                         spawn.dispatch_charge = observer
                             .as_deref()
                             .zip(reservation.as_ref())
-                            .map(|(obs, res)| obs.dispatch_charge(res))
+                            .map(|(obs, res)| {
+                                let portion =
+                                    obs.batch_estimate_portion(charged_before.len(), ran_uncharged);
+                                obs.dispatch_charge_estimate(res, portion)
+                            })
                             .transpose()
                             .map_err(QueueError)?
                             .map(Box::new);
@@ -2729,6 +2795,7 @@ impl<'a> Dispatcher<'a> {
                     queue.set_batch_spawn(&batch_id, Some(spawn.clone()), self.dry_run);
                     if self.testing {
                         queue.mark_testing_for(&entry.package, &entry.instance, self.dry_run)?;
+                        queue.set_batch_testing(&batch_id, true, self.dry_run);
                     }
                     queue.set_status_for(
                         &entry.package,
@@ -2769,6 +2836,7 @@ impl<'a> Dispatcher<'a> {
                     break;
                 }
                 WorkerOutcome::Planned { .. } => {
+                    ran.pop();
                     planned += 1;
                     report.outcomes.push(DispatchEntryOutcome {
                         package: member.clone(),
@@ -2781,7 +2849,7 @@ impl<'a> Dispatcher<'a> {
                     });
                 }
                 WorkerOutcome::Skipped { reason } => {
-                    failure = Some((member.clone(), reason, None));
+                    failure = Some((member.clone(), reason, None, false));
                     break;
                 }
                 WorkerOutcome::NoDevelProject => {
@@ -2789,20 +2857,21 @@ impl<'a> Dispatcher<'a> {
                         member.clone(),
                         "no devel project for this package".to_string(),
                         None,
+                        false,
                     ));
                     break;
                 }
                 WorkerOutcome::NotMaintained { reason } => {
-                    failure = Some((member.clone(), reason, None));
+                    failure = Some((member.clone(), reason, None, false));
                     break;
                 }
                 WorkerOutcome::Stuck { handoff } => {
                     let reason = handoff.unknown.clone();
-                    failure = Some((member.clone(), reason, Some(handoff)));
+                    failure = Some((member.clone(), reason, Some(handoff), true));
                     break;
                 }
                 WorkerOutcome::Escalated { reason, handoff } => {
-                    failure = Some((member.clone(), reason, handoff));
+                    failure = Some((member.clone(), reason, handoff, false));
                     break;
                 }
                 WorkerOutcome::AuthRejected { reason, forge } => {
@@ -2822,10 +2891,17 @@ impl<'a> Dispatcher<'a> {
                 }
             }
         }
-        // Commit the scaled reservation: the unit ran (or
-        // parked its member spawn, whose charge the pending
-        // dispatch carries), so the reserved estimate is the
-        // recorded spend. A dry-run planned unit releases it.
+        // Commit the ran members' portion of the scaled
+        // reservation (or the parked spawn's charge, which
+        // carries that portion): the scaled estimate commits
+        // once per member across cycles, never the whole
+        // remainder per spawn. A dry-run planned unit
+        // releases it.
+        let ran_uncharged: Vec<String> = ran
+            .iter()
+            .filter(|m| !charged_before.contains(m))
+            .cloned()
+            .collect();
         if let Some(res) = reservation
             && let Some(obs) = observer.as_deref_mut()
         {
@@ -2835,7 +2911,8 @@ impl<'a> Dispatcher<'a> {
                 obs.release(res.id);
                 Ok(())
             } else {
-                obs.commit_estimate(res.id, self.dry_run)
+                let portion = obs.batch_estimate_portion(charged_before.len(), ran_uncharged.len());
+                obs.commit(res.id, portion, self.dry_run)
                     .map(|_| ())
                     .map_err(|e| QueueError(e.to_string()))
             };
@@ -2846,6 +2923,9 @@ impl<'a> Dispatcher<'a> {
                 }
                 self.flush_on_abort(queue);
                 return Err(e);
+            }
+            if !(planned > 0 && failure.is_none() && !parked) {
+                queue.mark_batch_budget_charged(&batch_id, &ran_uncharged, self.dry_run);
             }
         }
         if parked {
@@ -2863,13 +2943,14 @@ impl<'a> Dispatcher<'a> {
             queue.save_and_flush_last(self.dry_run)?;
             return Ok(BatchDispatch::Done(report));
         }
-        if let Some((member, reason, handoff)) = failure {
+        if let Some((member, reason, handoff, stuck)) = failure {
             self.route_batch_failure(
                 queue,
                 &batch_id,
                 &member,
                 &reason,
                 handoff,
+                stuck,
                 graph.as_ref(),
                 &mut report,
             )?;
@@ -2914,6 +2995,7 @@ impl<'a> Dispatcher<'a> {
         member: &str,
         reason: &str,
         handoff: Option<HandoffRecord>,
+        stuck: bool,
         graph: Option<&std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
         report: &mut DispatchReport,
     ) -> Result<(), QueueError> {
@@ -2926,6 +3008,7 @@ impl<'a> Dispatcher<'a> {
             member,
             reason,
             handoff,
+            stuck,
             graph,
             report,
         )
@@ -2943,11 +3026,55 @@ fn finish_batch_filing(
     batch_id: &str,
     report: &mut DispatchReport,
 ) -> Result<(), QueueError> {
-    let filed = queue.record_batch_pending_filing(batch_id, testing, dry_run)?;
+    // A filing that cannot record (a member proof moved, a
+    // verdict shape refused) escalates the batch and drops
+    // the lock: propagating the error left the batch locked
+    // in_progress, re-driving the same failure every cycle
+    // and starving solo work behind the exclusive unit.
+    let filed = match queue.record_batch_pending_filing(batch_id, testing, dry_run) {
+        Ok(filed) => filed,
+        Err(e) => {
+            let cause =
+                format!("batch filing cannot record: {e} (decide: hold, retry, or file-partial)");
+            let members = queue
+                .batch(batch_id)
+                .map(|b| b.members.clone())
+                .unwrap_or_default();
+            queue.escalate_batch(batch_id, &cause, None, None, dry_run);
+            queue.unlock_batch(batch_id, dry_run);
+            report.escalated += 1;
+            for member in &members {
+                report.outcomes.push(DispatchEntryOutcome {
+                    package: member.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: String::new(),
+                    outcome: "escalated".to_string(),
+                    reason: cause.clone(),
+                    sr_id: None,
+                    forward: false,
+                });
+            }
+            return Ok(());
+        }
+    };
+    // A testing-stamped member holds the batch whatever the
+    // current mode: no SR slot reserves for a held filing.
+    let testing = testing || queue.batch(batch_id).is_some_and(|b| b.testing);
     if !testing && !queue.reserve_sr_slot_batch(config.daily_sr_cap, batch_id) {
-        return Err(QueueError(format!(
-            "cap reservation failed for pre-check-passed batch {batch_id}"
-        )));
+        // The filing stands pending; the submitter cap-checks
+        // it next cycle. Never an error loop.
+        for member in &filed {
+            report.outcomes.push(DispatchEntryOutcome {
+                package: member.clone(),
+                forge: ForgeKind::Obs.as_str().to_string(),
+                instance: String::new(),
+                outcome: "cap-stopped".to_string(),
+                reason: "daily SR cap exhausted; the batch filing waits whole".to_string(),
+                sr_id: None,
+                forward: false,
+            });
+        }
+        return Ok(());
     }
     for member in &filed {
         report.outcomes.push(DispatchEntryOutcome {
@@ -2983,11 +3110,14 @@ fn route_batch_failure(
     member: &str,
     reason: &str,
     handoff: Option<HandoffRecord>,
+    stuck: bool,
     graph: Option<&std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
     report: &mut DispatchReport,
 ) -> Result<(), QueueError> {
+    // The failure budget counts routed failures only.
+    queue.record_batch_failure(batch_id, dry_run);
     let batch = queue.batch(batch_id).expect("batch").clone();
-    let class = crate::batch::classify_failure(handoff.as_ref(), reason);
+    let class = crate::batch::classify_failure(handoff.as_ref(), reason, stuck);
     queue.record_batch_member_outcome(
         batch_id,
         crate::batch::BatchMemberOutcome {
@@ -3047,8 +3177,46 @@ fn route_batch_failure(
             }
             Ok(())
         }
+        crate::batch::BatchFailureClass::AlreadyLanded => {
+            // Already landed: the member leaves done (solo
+            // Skipped semantics), never split-escalated; the
+            // rest continue and file together when proven.
+            let dissolved = queue.split_batch_member(batch_id, member, dry_run);
+            queue.set_status_for(member, "", "done", dry_run)?;
+            report.outcomes.push(DispatchEntryOutcome {
+                package: member.to_string(),
+                forge: ForgeKind::Obs.as_str().to_string(),
+                instance: String::new(),
+                outcome: "skipped".to_string(),
+                reason: format!("already landed, leaves the coordinated release: {reason}"),
+                sr_id: None,
+                forward: false,
+            });
+            if !dissolved {
+                let batch = queue.batch(batch_id).expect("batch").clone();
+                if queue.batch_filing_members(&batch).is_some() {
+                    finish_batch_filing(queue, config, dry_run, testing, batch_id, report)?;
+                } else {
+                    queue.unlock_batch(batch_id, dry_run);
+                    for m in &batch.members {
+                        report.outcomes.push(DispatchEntryOutcome {
+                            package: m.clone(),
+                            forge: ForgeKind::Obs.as_str().to_string(),
+                            instance: String::new(),
+                            outcome: "stuck".to_string(),
+                            reason: format!(
+                                "batch continues without {member}; remaining members still proving"
+                            ),
+                            sr_id: None,
+                            forward: false,
+                        });
+                    }
+                }
+            }
+            Ok(())
+        }
         crate::batch::BatchFailureClass::Deterministic => {
-            match crate::batch::split_decision(member, graph) {
+            match crate::batch::split_decision(member, &batch.members, graph) {
                 crate::batch::SplitDecision::SafeSplit => {
                     // The member leaves to solo handling
                     // escalated with its reason; the rest
@@ -17493,6 +17661,8 @@ pub(crate) mod tests {
         solo: Mutex<Vec<String>>,
         members: Mutex<Vec<String>>,
         fail: Mutex<std::collections::BTreeMap<String, String>>,
+        skip: Mutex<std::collections::BTreeSet<String>>,
+        fail_llm: Mutex<std::collections::BTreeSet<String>>,
         graph: Option<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
     }
 
@@ -17502,7 +17672,17 @@ pub(crate) mod tests {
                 solo: Mutex::new(Vec::new()),
                 members: Mutex::new(Vec::new()),
                 fail: Mutex::new(std::collections::BTreeMap::new()),
-                graph: Some(std::collections::BTreeMap::new()),
+                skip: Mutex::new(std::collections::BTreeSet::new()),
+                fail_llm: Mutex::new(std::collections::BTreeSet::new()),
+                // A complete graph: every member present, no
+                // dependencies — the only shape a safe split
+                // may read.
+                graph: Some(
+                    ["pkg0", "pkg1", "pkg2"]
+                        .iter()
+                        .map(|m| (m.to_string(), std::collections::BTreeSet::new()))
+                        .collect(),
+                ),
             }
         }
     }
@@ -17532,10 +17712,31 @@ pub(crate) mod tests {
             batch: &crate::worker::BatchDrive,
         ) -> WorkerOutcome {
             self.members.lock().unwrap().push(entry.package.clone());
+            if self.skip.lock().unwrap().contains(&entry.package) {
+                return WorkerOutcome::Skipped {
+                    reason: "devel already has 24.12".to_string(),
+                };
+            }
             if let Some(reason) = self.fail.lock().unwrap().get(&entry.package) {
+                let handoff = self
+                    .fail_llm
+                    .lock()
+                    .unwrap()
+                    .contains(&entry.package)
+                    .then(|| {
+                        HandoffRecord::from_entry(
+                            entry,
+                            HandoffKind::Llm,
+                            "plan",
+                            Vec::new(),
+                            reason,
+                            "",
+                            None,
+                        )
+                    });
                 return WorkerOutcome::Escalated {
                     reason: reason.clone(),
-                    handoff: None,
+                    handoff,
                 };
             }
             let tree = batch_member_tree(&entry.package);
@@ -17693,7 +17894,11 @@ pub(crate) mod tests {
         let (mut queue, _path) = batch_queue();
         let live = DryRun::new(false);
         let mut worker = BatchStubWorker::new();
-        let mut graph = std::collections::BTreeMap::new();
+        let mut graph: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+            ["pkg0", "pkg1", "pkg2"]
+                .iter()
+                .map(|m| (m.to_string(), std::collections::BTreeSet::new()))
+                .collect();
         graph.insert(
             "pkg2".to_string(),
             ["pkg1".to_string()].into_iter().collect(),
@@ -17717,6 +17922,118 @@ pub(crate) mod tests {
         let reason = batch.escalation_reason.clone().unwrap();
         assert!(reason.contains("3 members"), "{reason}");
         assert!(reason.contains("blocked by pkg1"), "{reason}");
+    }
+
+    #[test]
+    fn batch_already_landed_member_leaves_done_rest_file() {
+        let (mut queue, _path) = batch_queue();
+        let live = DryRun::new(false);
+        let worker = BatchStubWorker::new();
+        worker.skip.lock().unwrap().insert("pkg1".to_string());
+        let cfg = config(4, Some(20));
+        let gate = allow_gate();
+        let _report = Dispatcher::new(&worker, &cfg, &live, false, &gate)
+            .dispatch(&mut queue, None)
+            .unwrap();
+        let landed = queue.find("pkg1").unwrap();
+        assert_eq!(landed.status, "done", "landed member done, not escalated");
+        assert!(landed.batch_id.is_none());
+        // Next cycle the rest prove and file together.
+        let _report = Dispatcher::new(&worker, &cfg, &live, false, &gate)
+            .dispatch(&mut queue, None)
+            .unwrap();
+        let batch = &queue.batches()[0];
+        assert_eq!(batch.members, vec!["pkg0", "pkg2"]);
+        assert!(batch.pending_filing.is_some());
+    }
+
+    #[test]
+    fn batch_deterministic_llm_handoff_splits_not_retries() {
+        let (mut queue, _path) = batch_queue();
+        let live = DryRun::new(false);
+        let worker = BatchStubWorker::new();
+        worker
+            .fail
+            .lock()
+            .unwrap()
+            .insert("pkg1".to_string(), "build failed: spec error".to_string());
+        worker.fail_llm.lock().unwrap().insert("pkg1".to_string());
+        let cfg = config(4, Some(20));
+        let gate = allow_gate();
+        let _report = Dispatcher::new(&worker, &cfg, &live, false, &gate)
+            .dispatch(&mut queue, None)
+            .unwrap();
+        // Split in the first cycle despite the LLM handoff:
+        // classification reads the failure, not the kind.
+        assert_eq!(queue.batches()[0].members, vec!["pkg0", "pkg2"]);
+        assert_eq!(queue.find("pkg1").unwrap().status, "escalated");
+        assert_eq!(queue.batches()[0].attempts, 1);
+    }
+
+    #[test]
+    fn batch_partial_approved_files_subset_without_driving_blocker() {
+        let (mut queue, _path) = batch_queue();
+        let live = DryRun::new(false);
+        let batch_id = queue.batches()[0].id.clone();
+        queue.set_batch_branch_project(&batch_id, "home:alice:branches:kde-gear-24.12", &live);
+        for member in ["pkg0", "pkg1"] {
+            let tree = batch_member_tree(member);
+            queue
+                .record_ocr_verdict(
+                    member,
+                    "",
+                    OcrVerdict::go(tree.clone(), "grader".to_string(), None, "100".to_string())
+                        .unwrap(),
+                    &tree,
+                    &live,
+                )
+                .unwrap();
+            queue
+                .record_batch_member_filing(
+                    &batch_id,
+                    member,
+                    PendingFiling {
+                        kind: "submit".to_string(),
+                        source_project: "home:alice:branches:kde-gear-24.12".to_string(),
+                        source_packages: vec![member.to_string()],
+                        target_project: "KDE:Gear".to_string(),
+                        target_releaseproject: None,
+                        description: format!("Update {member} to 24.12"),
+                        changes_entry: "- Update to 24.12".to_string(),
+                        cves: Vec::new(),
+                        tree,
+                        identity: crate::queue::StampIdentity::obs(member, &"a".repeat(32)),
+                        gitea_owner: None,
+                        gitea_repo: None,
+                        gitea_head: None,
+                        gitea_base: None,
+                        gitea_title: None,
+                        retry_after: None,
+                        validator_refusal_rule: None,
+                        validator_refusal_count: 0,
+                    },
+                    &live,
+                )
+                .unwrap();
+        }
+        queue.escalate_batch(&batch_id, "blocked", Some("pkg2"), None, &live);
+        queue
+            .record_batch_decision(&batch_id, "file-partial", "tom", &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        let worker = BatchStubWorker::new();
+        let cfg = config(4, Some(20));
+        let gate = allow_gate();
+        let _report = Dispatcher::new(&worker, &cfg, &live, false, &gate)
+            .dispatch(&mut queue, None)
+            .unwrap();
+        assert!(
+            worker.members.lock().unwrap().is_empty(),
+            "the blocker is not re-driven past a partial approval"
+        );
+        let batch = &queue.batches()[0];
+        let filing = batch.pending_filing.as_ref().expect("subset filing");
+        assert_eq!(filing.source_packages, vec!["pkg0", "pkg1"]);
     }
 
     #[test]

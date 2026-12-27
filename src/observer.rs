@@ -1950,11 +1950,23 @@ impl Observer {
         &self,
         reservation: &Reservation,
     ) -> Result<DispatchCharge, String> {
+        self.dispatch_charge_estimate(reservation, reservation.estimate)
+    }
+
+    /// A dispatch charge carrying an explicit estimate
+    /// portion of the reservation (the batch member-spawn
+    /// leg commits only the ran members' portion, not the
+    /// whole remaining scaled estimate).
+    pub(crate) fn dispatch_charge_estimate(
+        &self,
+        reservation: &Reservation,
+        estimate: TokenUsage,
+    ) -> Result<DispatchCharge, String> {
         Ok(DispatchCharge {
             ledger: self.ledger_fingerprint()?,
             pricing: CollectionPricing {
                 model: reservation.model.clone(),
-                estimate: reservation.estimate,
+                estimate,
                 price: self.price_for(&reservation.model),
             },
         })
@@ -2267,8 +2279,14 @@ impl Observer {
     /// increment (or the action-unit estimate itself when no
     /// increment is configured) covers each additional member.
     pub fn batch_action_unit_estimate(&self, members: usize) -> TokenUsage {
+        self.batch_estimate_portion(0, members)
+    }
+
+    /// The per-additional-member increment of the scaled
+    /// batch estimate.
+    fn batch_member_increment(&self) -> TokenUsage {
         let base = self.action_unit_estimate();
-        let increment = TokenUsage {
+        TokenUsage {
             input: if self.settings.batch_per_package_estimate_input_tokens > 0 {
                 self.settings.batch_per_package_estimate_input_tokens
             } else {
@@ -2279,15 +2297,39 @@ impl Observer {
             } else {
                 base.output
             },
-        };
-        let additional = members.saturating_sub(1) as u64;
-        TokenUsage {
-            input: base
-                .input
-                .saturating_add(increment.input.saturating_mul(additional)),
-            output: base
-                .output
-                .saturating_add(increment.output.saturating_mul(additional)),
+        }
+    }
+
+    /// The scaled estimate portion for `count` members when
+    /// `already_charged` members of the same batch already
+    /// committed theirs: the base covers the batch's first
+    /// charged member, the increment each other. Portions
+    /// across cycles sum to the whole scaled estimate
+    /// exactly once — reserving and committing the whole
+    /// remaining estimate per member spawn charged a batch
+    /// quadratically.
+    pub fn batch_estimate_portion(&self, already_charged: usize, count: usize) -> TokenUsage {
+        if count == 0 {
+            return TokenUsage::default();
+        }
+        let base = self.action_unit_estimate();
+        let increment = self.batch_member_increment();
+        if already_charged == 0 {
+            let additional = count.saturating_sub(1) as u64;
+            TokenUsage {
+                input: base
+                    .input
+                    .saturating_add(increment.input.saturating_mul(additional)),
+                output: base
+                    .output
+                    .saturating_add(increment.output.saturating_mul(additional)),
+            }
+        } else {
+            let n = count as u64;
+            TokenUsage {
+                input: increment.input.saturating_mul(n),
+                output: increment.output.saturating_mul(n),
+            }
         }
     }
 
@@ -2298,8 +2340,22 @@ impl Observer {
         &mut self,
         members: usize,
     ) -> Result<BudgetDecision, BudgetError> {
+        self.check_batch_remaining(0, members)
+    }
+
+    /// Reserve the uncharged remainder of a batch's scaled
+    /// estimate whole or not at all: `already_charged`
+    /// members committed in earlier cycles, `remaining` are
+    /// still to run. The reservation gates the whole
+    /// remainder; the caller commits only the portion for
+    /// members that actually ran.
+    pub fn check_batch_remaining(
+        &mut self,
+        already_charged: usize,
+        remaining: usize,
+    ) -> Result<BudgetDecision, BudgetError> {
         let model = self.settings.action_unit_model.clone();
-        let estimate = self.batch_action_unit_estimate(members);
+        let estimate = self.batch_estimate_portion(already_charged, remaining);
         self.check(BudgetClient::Obs, &model, estimate)
     }
 
@@ -7151,6 +7207,19 @@ mod tests {
             }
             other => panic!("solo unit fits: {other:?}"),
         }
+        // Portions across cycles sum to the scaled estimate
+        // exactly once: first member base, rest increment.
+        let mut total = 0u64;
+        for charged in 0..8 {
+            total += observer.batch_estimate_portion(charged, 1).input;
+        }
+        assert_eq!(total, observer.batch_action_unit_estimate(8).input);
+        assert_eq!(
+            observer.batch_estimate_portion(0, 3).input
+                + observer.batch_estimate_portion(3, 5).input,
+            observer.batch_action_unit_estimate(8).input
+        );
+        assert_eq!(observer.batch_estimate_portion(8, 0).input, 0);
         // Commit records the scaled reservation spend.
         match observer.check_batch_action_unit(3).unwrap() {
             BudgetDecision::Proceed(reservation) => {

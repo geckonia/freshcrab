@@ -1756,7 +1756,7 @@ fn main() -> ExitCode {
         // A batch decision answers a batched coordinated
         // release (package = the batch id, fingerprint
         // `batch:<batch-id>`): hold, retry, file-partial or
-        // approve-testing on the batch record.
+        // approve-testing or waive-nits on the batch record.
         if fingerprint == format!("batch:{package}") {
             match run_queue_action(
                 &queue_path,
