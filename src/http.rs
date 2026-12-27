@@ -2646,31 +2646,19 @@ impl geectl::http::HttpClient for FakeHttpClient {
         credentials: &geectl::auth::Credentials,
         path: &std::path::Path,
     ) -> Result<u64, geectl::error::GeectlError> {
-        // The canned body streamed to disk, created
-        // exclusively like the real transport: the broker
-        // executor tests download checkouts and RPMs through
-        // this route, and a pre-existing destination refuses
-        // instead of being overwritten.
-        let body =
-            <Self as geectl::http::HttpClient>::get_with(self, url, credentials)?.into_bytes();
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|e| {
-                geectl::error::GeectlError::new(
-                    geectl::error::ErrorKind::InternalError,
-                    format!("cannot create {}: {e}", path.display()),
-                )
-            })?;
-        use std::io::Write;
-        file.write_all(&body).map_err(|e| {
-            geectl::error::GeectlError::new(
-                geectl::error::ErrorKind::InternalError,
-                format!("cannot write {}: {e}", path.display()),
-            )
-        })?;
-        Ok(body.len() as u64)
+        // The uncapped download is the capped one with a cap
+        // no canned body reaches: the broker executor tests
+        // download checkouts and RPMs through this route, and
+        // sharing the capped write path keeps the exclusive
+        // creation, write and error mapping identical instead
+        // of a second copy drifting from it.
+        <Self as geectl::http::HttpClient>::get_to_file_capped(
+            self,
+            url,
+            credentials,
+            path,
+            u64::MAX,
+        )
     }
 
     fn get_to_file_capped(
@@ -2680,11 +2668,15 @@ impl geectl::http::HttpClient for FakeHttpClient {
         path: &std::path::Path,
         max_bytes: u64,
     ) -> Result<u64, geectl::error::GeectlError> {
-        // The capped streamed download, net effect: a canned
+        // The shared fake download write path (`get_to_file`
+        // delegates here with `u64::MAX`), net effect: a canned
         // body over the cap refuses with `ContentTooLarge`
         // before the file is created, like a declared length
-        // over the cap in the real transport; at or under the
-        // cap it lands exactly as `get_to_file` lands it.
+        // over the cap in the real transport, so an oversized
+        // response leaves no file; at or under the cap the
+        // body is created exclusively like the real transport,
+        // so a pre-existing destination refuses instead of
+        // being overwritten.
         let body =
             <Self as geectl::http::HttpClient>::get_with(self, url, credentials)?.into_bytes();
         if body.len() as u64 > max_bytes {
@@ -4555,6 +4547,45 @@ mod tests {
         // the server never sends.
         let err = cut.unwrap_err();
         assert!(err.to_string().contains("not valid UTF-8"));
+    }
+
+    #[test]
+    fn fake_download_over_cap_leaves_no_file_and_uncapped_writes() {
+        // The capped and uncapped fake downloads share one
+        // write path: over the cap refuses with
+        // `ContentTooLarge` before the file is created, so no
+        // file is left; at the cap and uncapped the canned
+        // body lands whole, and a pre-existing destination
+        // refuses instead of being overwritten.
+        use geectl::auth::Credentials;
+        use geectl::error::ErrorKind;
+        use geectl::http::HttpClient as GeectlHttpClient;
+        let url = "https://example.com/f";
+        let http = FakeHttpClient::new().with(url, "0123456789");
+        let dir = crate::test_support::test_tempdir().expect("tempdir");
+
+        let capped = dir.path().join("capped");
+        let err = GeectlHttpClient::get_to_file_capped(&http, url, &Credentials::None, &capped, 9)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ContentTooLarge);
+        assert!(!capped.exists(), "over-cap download left a file");
+
+        let written =
+            GeectlHttpClient::get_to_file_capped(&http, url, &Credentials::None, &capped, 10)
+                .unwrap();
+        assert_eq!(written, 10);
+        assert_eq!(std::fs::read_to_string(&capped).unwrap(), "0123456789");
+
+        let uncapped = dir.path().join("uncapped");
+        let written =
+            GeectlHttpClient::get_to_file(&http, url, &Credentials::None, &uncapped).unwrap();
+        assert_eq!(written, 10);
+        assert_eq!(std::fs::read_to_string(&uncapped).unwrap(), "0123456789");
+        assert!(
+            GeectlHttpClient::get_to_file(&http, url, &Credentials::None, &uncapped).is_err(),
+            "uncapped download overwrote an existing file"
+        );
+        assert_eq!(std::fs::read_to_string(&uncapped).unwrap(), "0123456789");
     }
 
     #[test]
