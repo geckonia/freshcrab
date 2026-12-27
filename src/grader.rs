@@ -1011,6 +1011,41 @@ impl ContainerGrader {
                     std::thread::sleep(self.poll_interval);
                 }
                 Ok(crate::live_executor::ContainerState::Exited { exit_code }) => {
+                    // A nonzero exit names its cause from the
+                    // container log tail, read before removal
+                    // discards it; the tail is bounded and
+                    // control characters are stripped.
+                    let log_tail = if exit_code != 0 {
+                        self.inspector
+                            .log_tail(container_id)
+                            .ok()
+                            .map(|text| {
+                                text.chars()
+                                    .filter(|c| !c.is_control() || *c == char::from(10u8))
+                                    .collect::<String>()
+                            })
+                            .map(|text| {
+                                let tail: String = text
+                                    .lines()
+                                    .rev()
+                                    .take(20)
+                                    .collect::<Vec<_>>()
+                                    .into_iter()
+                                    .rev()
+                                    .collect::<Vec<_>>()
+                                    .join(" | ");
+                                tail.chars()
+                                    .rev()
+                                    .take(2000)
+                                    .collect::<Vec<_>>()
+                                    .into_iter()
+                                    .rev()
+                                    .collect::<String>()
+                            })
+                            .filter(|tail| !tail.trim().is_empty())
+                    } else {
+                        None
+                    };
                     // A failed removal leaks the container: the
                     // grade refuses and names it for manual
                     // removal instead of binding a verdict
@@ -1022,9 +1057,14 @@ impl ContainerGrader {
                     }
                     if exit_code != 0 {
                         return (
-                            Err(format!(
-                                "daemon grader container exited with code {exit_code}"
-                            )),
+                            Err(match log_tail {
+                                Some(tail) => format!(
+                                    "daemon grader container exited with code {exit_code}: {tail}"
+                                ),
+                                None => {
+                                    format!("daemon grader container exited with code {exit_code}")
+                                }
+                            }),
                             false,
                         );
                     }
@@ -2184,6 +2224,135 @@ mod tests {
         assert!(
             err.contains("podman rm --force freshcrab-grader-"),
             "manual removal named: {err}"
+        );
+    }
+
+    /// Live grader container proof, on demand: one real
+    /// grade run through the production `ContainerGrader`
+    /// (podman spawn, daemon egress proxy, staging,
+    /// verdict binding, cleanup) against a real tree, in
+    /// the shape a testing-mode collect drives it. The
+    /// deployment under proof is named by environment:
+    /// FRESHCRAB_GRADER_LIVE_IMAGE (worker image),
+    /// FRESHCRAB_GRADER_LIVE_MODEL (provider/model),
+    /// FRESHCRAB_GRADER_LIVE_WORKDIR (workdir root) and
+    /// FRESHCRAB_GRADER_LIVE_EGRESS (comma-separated
+    /// allowlist hosts); FRESHCRAB_GRADER_LIVE_COMMAND
+    /// defaults to `opencode` and
+    /// FRESHCRAB_GRADER_LIVE_MAX_RUN_SECS to 600. A run
+    /// that cannot produce a bound verdict — provider
+    /// refusal, timeout, malformed verdict — reads
+    /// unavailable here exactly as the gate leg reads
+    /// NOT-PROVEN: this proof never falls back to an
+    /// attested GO, and a bound verdict must carry
+    /// daemon evidence over the exact tree. The outcome
+    /// prints for the evidence record either way.
+    #[test]
+    #[ignore = "live grader container proof, run on demand with FRESHCRAB_GRADER_LIVE_* set"]
+    fn live_container_grader_proof() {
+        let env = |name: &str| {
+            std::env::var(name)
+                .unwrap_or_else(|_| panic!("{name} names the live grader deployment"))
+        };
+        let mut settings = agent();
+        settings.command =
+            std::env::var("FRESHCRAB_GRADER_LIVE_COMMAND").unwrap_or_else(|_| "opencode".into());
+        settings.model = env("FRESHCRAB_GRADER_LIVE_MODEL");
+        settings.container_image = env("FRESHCRAB_GRADER_LIVE_IMAGE");
+        settings.workdir_root = env("FRESHCRAB_GRADER_LIVE_WORKDIR");
+        settings.max_run_secs = std::env::var("FRESHCRAB_GRADER_LIVE_MAX_RUN_SECS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(600);
+        let egress: Vec<String> = env("FRESHCRAB_GRADER_LIVE_EGRESS")
+            .split(',')
+            .map(|host| host.trim().to_string())
+            .filter(|host| !host.is_empty())
+            .collect();
+        settings.egress_allowlist =
+            crate::worker_egress::parse_allowlist(&egress).expect("egress allowlist parses");
+        assert!(
+            settings.grader_configured(),
+            "the live deployment configures the daemon grader"
+        );
+        let identity = StampIdentity::obs("foo", &"c".repeat(32));
+        let files = BTreeMap::from([
+            ("foo.spec".to_string(), "d".repeat(32)),
+            ("foo.changes".to_string(), "e".repeat(32)),
+        ]);
+        let local = PackageSnapshot {
+            files: BTreeMap::from([
+                (
+                    "foo.spec".to_string(),
+                    "Name: foo\nVersion: 2.0\nRelease: 0\nSummary: Foo\nLicense: MIT\n%description\nFoo.\n%files\n%{_bindir}/foo\n".to_string(),
+                ),
+                (
+                    "foo.changes".to_string(),
+                    "- update to 2.0\n".to_string(),
+                ),
+            ]),
+        };
+        let target = PackageSnapshot {
+            files: BTreeMap::from([
+                (
+                    "foo.spec".to_string(),
+                    "Name: foo\nVersion: 1.0\nRelease: 0\nSummary: Foo\nLicense: MIT\n%description\nFoo.\n%files\n%{_bindir}/foo\n".to_string(),
+                ),
+                ("foo.changes".to_string(), "- 1.0\n".to_string()),
+            ]),
+        };
+        let tree = "a".repeat(64);
+        let mut req = request(tree.clone(), &identity, &files, &local);
+        req.target = Some(&target);
+        req.description = "update foo to 2.0";
+        req.changes_entry = "- update to 2.0";
+        let grader = ContainerGrader::new(settings);
+        let outcome = grader.grade(&req);
+        println!(
+            "live grader proof: spawned={}, model={:?}",
+            outcome.spawned,
+            grader.model()
+        );
+        match &outcome.verdict {
+            Ok(verdict) => {
+                println!(
+                    "live grader proof: verdict={:?} grader={} evidence={:?}",
+                    verdict.kind(),
+                    verdict.grader(),
+                    verdict.daemon_evidence()
+                );
+                assert!(verdict.is_daemon_proven(), "bound verdict is daemon-proven");
+                assert_eq!(verdict.tree(), tree);
+                assert_eq!(
+                    verdict
+                        .daemon_evidence()
+                        .expect("daemon evidence")
+                        .evidence_digest,
+                    req.evidence_digest()
+                );
+            }
+            Err(reason) => {
+                // NOT-PROVEN, stated plainly: the leg
+                // refuses, no attested fallback stands in.
+                println!("live grader proof: NOT-PROVEN: {reason}");
+            }
+        }
+        assert!(
+            outcome.spawned,
+            "the live proof actually spawned the grader container"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(&grader.agent.workdir_root)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.starts_with("grader-"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            leftovers.is_empty(),
+            "staging workdir and identity record removed: {leftovers:?}"
         );
     }
 

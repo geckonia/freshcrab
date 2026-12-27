@@ -1596,8 +1596,31 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   renamed candidate that obsoletes its old name is judged
   against the merged set without the replaced binary (no
   singlespec-rename false block), obsoletes never satisfy
-  requirements, and a ghost file still owns its path (no
-  ghost-symlink miss). Empty, partial or unparsable
+  requirements, and a ghost file still owns its path
+  against a proven real file (no ghost-symlink miss).
+  File co-ownership is judged on proven identity:
+  repodata carries no per-file digest, link target, mode
+  or owner for the target side, so a candidate file
+  co-owned by a co-installable survivor fails only when
+  the evidence proves the files different, passes on the
+  co-ownership shapes a published repository carries by
+  construction (ghost against ghost — the
+  update-alternatives managed link — an alternatives
+  link against an unproven co-owner, and a `-32bit` pair
+  at one EVR), and otherwise reads UNKNOWN, never a
+  proven Fail on unproven difference. Usrmerge aliases
+  (`/bin`, `/sbin`, `/lib`, `/lib64` against their
+  `/usr` spellings) are one path. The exemption corpus
+  and the Factory snapshot candidate replay that measure
+  the false-positive / false-negative / unproven rates
+  live beside the judge (`replay_candidate_set` and the
+  on-demand `factory_snapshot_candidate_replay` test,
+  fed a pinned primary+filelists dump); the live grader
+  container proof is the on-demand
+  `live_container_grader_proof` test in `src/grader.rs`,
+  which spawns the production grader against a real tree
+  and records a bound verdict or NOT-PROVEN, never an
+  attested fallback. Empty, partial or unparsable
   merged-repo evidence reads UNKNOWN, never Pass; the
   snapshot is read through geectl's candidate-only leaf
   (candidate succeeded cells beside the target snapshot
