@@ -2950,6 +2950,7 @@ fn exact_submit_source_rev<'a>(
         title,
         description,
         actions,
+        action_diffs: _,
         priority,
         state,
         reviews: _,
@@ -6950,6 +6951,7 @@ fn exact_forward_request(
         title,
         description: request_description,
         actions,
+        action_diffs: _,
         priority,
         state,
         reviews: _,
@@ -23844,6 +23846,7 @@ Update foo to 2.0</description>
             title: None,
             description: String::new(),
             actions: Vec::new(),
+            action_diffs: Vec::new(),
             priority: None,
             state: geectl::obs::RequestStateInfo {
                 name: geectl::obs::RequestState::New,
