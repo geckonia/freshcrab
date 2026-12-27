@@ -230,16 +230,20 @@ CVE validation needs two inputs per (Leap release, package):
   whole tree. The cost bound is measured: the 200 most
   recently changed documents total 120 MB and took 89 s
   sequential, so one sweep fetches at most 64 documents and
-  16 MiB of document bytes, scans at most 8,192 index
-  entries, and judges the rest from the persisted cache on
-  later sweeps (state beside the queue file, in the store
-  namespace; a dry-run sweep advances only the shadow
-  watermark). The watermark advances only past judged
-  entries: a budget-exhausted, unread-index, or
-  fetch-failed scan reports incomplete on the coverage and
-  keeps its cache progress, and a corrupt state file fails
-  closed rather than resetting and silently skipping
-  history. Bootstrap (no watermark) judges the newest
+  16 MiB of document bytes, scans at most 8,192 uncached
+  index entries (cache hits are already-judged progress and
+  do not count toward that bound, so a cached backlog
+  larger than it still catches up; the 1 MiB index byte cap
+  bounds the prefix walk), and judges the rest from the
+  persisted cache on later sweeps (state beside the queue
+  file, in the store namespace; a dry-run sweep advances
+  only the shadow watermark). The watermark advances only
+  past judged entries: a budget-exhausted, unread-index,
+  truncated-index (ending before any entry older than the
+  watermark), or fetch-failed scan reports incomplete on
+  the coverage and keeps its cache progress, and a corrupt
+  state file fails closed rather than resetting and
+  silently skipping history. Bootstrap (no watermark) judges the newest
   window within budget and claims coverage only for that
   window; older history stays the operator list's. Only an
   exact Leap 16.0/16.1 `known_affected` product/package
