@@ -385,6 +385,12 @@ fn audit_log_bounded(line: String, budget: AuditBudget) {
 pub struct QueueSnapshot {
     pub entries: Vec<QueueEntry>,
     pub reviews: Vec<ReviewRecord>,
+    /// The batched coordinated-release records: a batch lock,
+    /// escalation or testing hold stands on the batch record
+    /// with member state untouched, so the dashboard sections
+    /// read batches beside entries or they read false none
+    /// mid-batch, exactly like the status view.
+    pub batches: Vec<crate::batch::BatchRecord>,
     pub last_cycle_dispatch: Option<LastCycleDispatch>,
     pub check_instance: Option<String>,
     pub update_checks: Vec<crate::api_dto::UpdateCheckDto>,
@@ -435,6 +441,7 @@ impl QueueSnapshot {
             entries: queue.entries().to_vec(),
             outcomes,
             reviews: queue.reviews().to_vec(),
+            batches: queue.batches().to_vec(),
             check_instance: queue.check_instance.clone(),
             update_checks: queue
                 .update_checks
@@ -596,6 +603,7 @@ impl ApiState {
             apply_overlays(&mut expected, &mut overlays);
             snapshot.entries == expected.entries
                 && snapshot.reviews == expected.reviews
+                && snapshot.batches == expected.batches
                 && snapshot.update_checks == expected.update_checks
         }) {
             if !reloaded {
@@ -6967,15 +6975,19 @@ fn refused_request(_stream: &TcpStream, _target: Option<&str>, response: Respons
 /// still cross the wire (data-dir handover paths included).
 /// The UI reads only record presence, `run_id`, and `backend`,
 /// so the agent workdir root never crosses the wire.
+fn scrub_spawn_identity(spawn: &mut crate::queue::SpawnRecord) {
+    spawn.workdir = String::new();
+    spawn.dispatch_charge = None;
+    spawn.handover_path = None;
+    spawn.extra_handover_paths.clear();
+    spawn.container_id = None;
+    spawn.container_name = None;
+    spawn.extra_container_targets.clear();
+}
+
 pub(crate) fn scrub_entry_identity(entry: &mut QueueEntry) {
     if let Some(spawn) = &mut entry.spawn_record {
-        spawn.workdir = String::new();
-        spawn.dispatch_charge = None;
-        spawn.handover_path = None;
-        spawn.extra_handover_paths.clear();
-        spawn.container_id = None;
-        spawn.container_name = None;
-        spawn.extra_container_targets.clear();
+        scrub_spawn_identity(spawn);
     }
     for intent in entry.dispatch_intents_mut() {
         intent.handover_path = None;
@@ -6994,6 +7006,28 @@ pub(crate) fn scrub_entry_identity(entry: &mut QueueEntry) {
 pub(crate) fn served_entry(entry: &QueueEntry, config: &Config) -> QueueEntry {
     let mut served = ocr::safe_record(entry, config);
     scrub_entry_identity(&mut served);
+    served
+}
+
+/// The served copy of one batch record: the section facts the
+/// dashboard renders (status, members, testing hold, pending
+/// filing, escalation reason, lock, spawn run and finished
+/// state) with identity and evidence withheld — spawn
+/// identity scrubbed like an entry's, handoff evidence
+/// withheld, and the combined verdict and member filings left
+/// off the wire (the status JSON is the evidence surface;
+/// the dashboard sections never render them).
+pub(crate) fn served_batch(batch: &crate::batch::BatchRecord) -> crate::batch::BatchRecord {
+    let mut served = batch.clone();
+    if let Some(spawn) = &mut served.spawn_record {
+        scrub_spawn_identity(spawn);
+    }
+    if let Some(handoff) = &mut served.handoff {
+        handoff.crash_log_run_id = None;
+        handoff.evidence = "[withheld]".into();
+    }
+    served.ocr_verdict = None;
+    served.member_filings.clear();
     served
 }
 
@@ -7161,6 +7195,7 @@ pub fn state_dto(
                 .map(|entry| served_entry(entry, config))
                 .collect(),
             reviews: snapshot.reviews.clone(),
+            batches: snapshot.batches.iter().map(served_batch).collect(),
             last_cycle_dispatch: snapshot.last_cycle_dispatch.clone(),
             srs_filed_today: snapshot.srs_filed_today,
             reserved_sr_slots: snapshot.reserved_sr_slots,
@@ -7745,6 +7780,7 @@ mod tests {
         nine.updated_at = "900".to_string();
 
         QueueSnapshot {
+            batches: Vec::new(),
             shadow: false,
             entries: vec![alpha, beta, gamma, delta, epsilon, zeta, nine],
             reviews: vec![one, two, three, four, five, six, seven, eight],
@@ -9757,6 +9793,7 @@ mod tests {
             })
             .collect();
         let snapshot = QueueSnapshot {
+            batches: Vec::new(),
             shadow: false,
             entries,
             reviews: vec![],
@@ -18221,6 +18258,7 @@ mod tests {
         e2.updated_at = (day1 + 100).to_string();
 
         QueueSnapshot {
+            batches: Vec::new(),
             shadow: false,
             entries: vec![e1, e2],
             reviews: vec![a, b, c, old],
@@ -18265,6 +18303,7 @@ mod tests {
             day_start(now)
         ));
         let snapshot = QueueSnapshot {
+            batches: Vec::new(),
             shadow: false,
             entries: vec![],
             reviews: vec![record],
@@ -18489,6 +18528,7 @@ mod tests {
         filed.self_filed = true;
         filed.cooldown_until = Some((day0 + 50).to_string());
         let snapshot = QueueSnapshot {
+            batches: Vec::new(),
             shadow: false,
             entries: vec![],
             reviews: vec![never_filed, hotfix, filed],
@@ -18538,6 +18578,7 @@ mod tests {
         // List vs totals: the reviewed list over the day matches
         // the stats over the same day exactly.
         let snapshot = QueueSnapshot {
+            batches: Vec::new(),
             shadow: false,
             entries: vec![],
             reviews: vec![bare, decided],
@@ -18636,6 +18677,7 @@ mod tests {
         forward_only.self_filed_id = Some("1400002".to_string());
         forward_only.self_filed_at = Some((day0 + 7200).to_string());
         let snapshot = QueueSnapshot {
+            batches: Vec::new(),
             shadow: false,
             entries: vec![with_id, no_id, gitea],
             reviews: vec![forward, forward_only],
@@ -18664,6 +18706,7 @@ mod tests {
         record.escalated_at = Some((day0 + 7200).to_string());
         record.escalation_reason = Some("needs a human".to_string());
         let snapshot = QueueSnapshot {
+            batches: Vec::new(),
             shadow: false,
             entries: vec![entry],
             reviews: vec![record],
@@ -18748,6 +18791,7 @@ mod tests {
     #[test]
     fn activity_stats_empty_range_is_zero() {
         let snapshot = QueueSnapshot {
+            batches: Vec::new(),
             shadow: false,
             entries: vec![],
             reviews: vec![],

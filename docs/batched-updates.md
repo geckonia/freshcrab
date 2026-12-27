@@ -373,15 +373,20 @@ same two versions, named explicitly in the lab config's `packages`
 list with `batch_min_size` lowered to fit, `testing: true`,
 `report_only: false`, `dry_run: false`, concurrency 1 and a daily
 SR cap of 1. The evidence record names the batch id, the branch
-subproject, the member stamps, the combined verdict, the pending
-filing, the cap and reservation movement, and the SR id mirrored
-to every member after the stamp-bound `approve-testing` decision
-files it; any leg that cannot run reads NOT-PROVEN in the record,
-never attested from the fake proof. The record reads from
-`freshcrab status` (the batches section) and `status --json`
-(the `batches` array, absent legs `null`), beside the budget
-section's reservation and spend rows — never from the raw queue
-store. The full-size run repeats the same record at the
+subproject, the per-member filing trees (the combined batch stamp
+recomputes from them), the combined verdict, the pending filing,
+the one worker run (spawn run id and finished state), the
+daily-SR-cap count and the scaled observer reservation amount
+with its committed portion, and the SR id mirrored to every
+member (done members included) after the stamp-bound
+`approve-testing` decision files it; any leg that cannot run
+reads NOT-PROVEN in the record, never attested from the fake
+proof. The record reads from `freshcrab status` (the batches
+section, with the held, escalated and in-progress sections
+carrying the batch beside the solo items in the same state) and
+`status --json` (the `batches` array, absent legs `null`, plus
+`sr_id` on the open member items), beside the budget section's
+reservation and spend rows — never from the raw queue store. The full-size run repeats the same record at the
 default minimum before the route leaves testing mode.
 
 ## Implementation order

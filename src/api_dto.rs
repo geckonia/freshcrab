@@ -90,8 +90,9 @@
 //!
 //! Rendering-helper surface: the data crosses in these DTOs,
 //! and the pure helpers rendering reads are public in the root
-//! lib for the UI crate — `status::{held_filings, escalated_entries,
-//! escalated_records, in_progress_entries, in_progress_records,
+//! lib for the UI crate — `status::{held_filings, held_batch_filings,
+//! escalated_entries, escalated_records, escalated_batches,
+//! in_progress_entries, in_progress_records, in_progress_batches,
 //! parked_records, orphaned_records, credential_sources,
 //! format_micros, format_cycle_time,
 //! StatusData::config_warning_for}`,
@@ -410,6 +411,14 @@ pub struct SnapshotDto {
     pub update_checks: Vec<UpdateCheckDto>,
     pub entries: Vec<QueueEntry>,
     pub reviews: Vec<ReviewRecord>,
+    /// The batched coordinated-release records, identity- and
+    /// evidence-scrubbed daemon-side (`served_batch`): the
+    /// dashboard held/escalated/in-progress sections read the
+    /// batch beside the entries, or they read false none
+    /// mid-batch. Defaulted so a state from a daemon that
+    /// predates the field decodes with no batches.
+    #[serde(default)]
+    pub batches: Vec<crate::batch::BatchRecord>,
     pub last_cycle_dispatch: Option<LastCycleDispatch>,
     /// SRs filed on the budget day, which may precede a decision
     /// refresh.
