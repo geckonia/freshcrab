@@ -583,9 +583,11 @@ pub struct ReviewRecord {
     /// `terminal`).
     #[serde(default)]
     pub bugzilla_status: String,
-    /// The head commit SHA of the pull request, when the poll
-    /// carries it (GitHub list `head.sha`); empty for non-GitHub
-    /// records and for records written before the field existed.
+    /// The head commit SHA of the pull or merge request, when
+    /// the poll carries it (GitHub list `head.sha`, GitLab list
+    /// `sha`); empty when the poll carries none and for records
+    /// written before the field existed. It is the binding the
+    /// GitHub/GitLab act surface re-proves before writing.
     /// Set at ingest from the polled head and refreshed on
     /// re-poll; it rides beside the queue `status` like the
     /// Bugzilla status. A head move does not reset the

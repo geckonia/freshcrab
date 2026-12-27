@@ -1035,6 +1035,18 @@ pub trait HttpClient {
             "json posts are not supported by this client".to_string(),
         ))
     }
+
+    /// A POST with a JSON body and a bearer token (the GitHub and
+    /// GitLab act surface). The default refuses, like
+    /// `get_bearer`: sending the body without the credential, or
+    /// the credential over a redirect, is never the fallback.
+    /// The token is never logged and never appears in an error.
+    fn post_json_bearer(&self, url: &str, body: &str, token: &str) -> Result<String, HttpError> {
+        let _ = (url, body, token);
+        Err(HttpError::Other(
+            "bearer json posts are not supported by this client".to_string(),
+        ))
+    }
 }
 
 fn public_pypi(url: &str) -> bool {
@@ -1546,6 +1558,28 @@ impl HttpClient for UreqClient {
             .send(body)
             .map_err(|e| map_ureq_webhook_error(url, e))?;
         webhook_body(resp)
+    }
+
+    fn post_json_bearer(&self, url: &str, body: &str, token: &str) -> Result<String, HttpError> {
+        // A credentialed send refuses redirects, like the
+        // credentialed GETs: ureq forwards custom headers across
+        // redirects, so following one would deliver the token to
+        // the target host. The status mapping is the credentialed
+        // one, so a 401 is an auth rejection and a corroborated
+        // 403 throttle reads as a rate limit.
+        let resp = self
+            .agent
+            .post(url)
+            .header("User-Agent", USER_AGENT)
+            .header("Content-Type", "application/json")
+            .header("Authorization", bearer_auth_header(token))
+            .config()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .send(body)
+            .map_err(map_ureq_auth_error)?;
+        credentialed_body(resp)
     }
 }
 
@@ -2279,6 +2313,18 @@ impl HttpClient for FakeHttpClient {
         // stays forbidden however it is corroborated, like
         // `webhook_body` on the real client.
         self.post_canned(url, body, false, false)
+    }
+
+    fn post_json_bearer(&self, url: &str, body: &str, token: &str) -> Result<String, HttpError> {
+        // Only the (url, body) pair is recorded, never the token.
+        // The status mapping is the credentialed one with the
+        // freshcrab 403 rule, like the real client.
+        let _ = token;
+        self.posted_json
+            .lock()
+            .unwrap()
+            .push((url.to_string(), body.to_string()));
+        self.post_canned(url, body, true, true)
     }
 
     fn get(&self, url: &str) -> Result<String, HttpError> {
