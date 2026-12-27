@@ -4,18 +4,23 @@
 //! Scaffold only. The role exists beside the updater and the
 //! maintainer so config, status, and decision types have one
 //! home, but no decision executes: the mode is disabled by
-//! default, dry-run records a would-do line and writes
-//! nothing, and live mode refuses at config load and again in
-//! [`execute`]. There is no OBS client in this module, so a
-//! decision cannot reach a forge from here. Execution, gate
-//! checks, and a UI surface are unproven seams, tracked from
-//! the releaser issue; nothing here claims them.
+//! default, dry-run records a would-do line, and live mode
+//! refuses at config load and again in [`execute`]. There is
+//! no OBS client in this module, so a decision cannot reach a
+//! forge from here. Decisions are auditable before execution
+//! exists: [`record_decision`] pairs a decision with the gate
+//! verdicts it was judged under and the outcome, and the
+//! append-only audit store persists that record. Execution
+//! and the gate checks themselves are unproven seams, tracked
+//! from the releaser issue; nothing here claims them.
 //! Deserializing a mode or a decision authorizes nothing:
 //! config load still refuses live, and [`execute`] still
 //! refuses live and invalid data, however the values were
 //! constructed.
 
 use std::fmt;
+use std::io::Write as _;
+use std::path::Path;
 
 /// A freshcrab role. The updater files updates, the
 /// maintainer reviews them, and the releaser owns release
@@ -326,6 +331,232 @@ pub fn execute(
     }
 }
 
+/// One gate's verdict on a decision, as recorded in the
+/// audit trail. The gates themselves (installcheck, build
+/// cycles, and the rest of the release-tools inventory) are
+/// the execution leaf's work; this type is the shape their
+/// verdicts land in, so a dry-run decision judged today
+/// reads the same after execution exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GateVerdictKind {
+    /// The gate judged the decision and it passed.
+    Pass,
+    /// The gate judged the decision and it failed.
+    Fail,
+    /// The gate could not judge; the decision is unproven
+    /// under it, never a silent pass.
+    NotProven,
+}
+
+/// A named gate verdict with the detail an auditor reads.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GateVerdict {
+    /// The gate name, as the gate spells it.
+    pub gate: String,
+    /// What the gate judged.
+    pub verdict: GateVerdictKind,
+    /// Why, in one line.
+    pub detail: String,
+}
+
+impl GateVerdict {
+    fn validate(&self) -> Result<(), ReleaserRefusal> {
+        let invalid = |detail: String| Err(ReleaserRefusal::Invalid(detail));
+        if self.gate.is_empty()
+            || self
+                .gate
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return invalid("gate name must be one non-empty token".to_string());
+        }
+        if self.detail.trim().is_empty() {
+            return invalid(format!(
+                "gate {} verdict detail must not be empty",
+                self.gate
+            ));
+        }
+        if self.detail.chars().any(|c| c.is_control()) {
+            return invalid(format!(
+                "gate {} verdict detail must not contain control characters",
+                self.gate
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// What a recorded decision did. There is no executed
+/// variant: until live execution is proven, a decision
+/// would-does in dry-run or refuses, and the audit trail
+/// says exactly that.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "kind")]
+pub enum DecisionOutcome {
+    /// Dry-run: the would-do line, nothing written to a forge.
+    WouldDo {
+        /// The would-do line the dry run recorded.
+        line: String,
+    },
+    /// Refused under the recorded mode, with the reason.
+    Refused {
+        /// Why the decision refused.
+        reason: String,
+    },
+}
+
+/// One auditable releaser decision: when it was judged, the
+/// mode it was judged under, the typed decision, every gate
+/// verdict, and the outcome. Persisted one JSON object per
+/// line by [`append_audit_record`]; read back fail-closed by
+/// [`load_audit_records`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AuditRecord {
+    /// Unix seconds when the decision was recorded.
+    pub recorded_at: u64,
+    /// The mode the decision was judged under.
+    pub mode: ReleaserMode,
+    /// The typed decision.
+    pub decision: ReleaserDecision,
+    /// Gate verdicts, one per gate, in judgement order.
+    pub gates: Vec<GateVerdict>,
+    /// What the decision did under `mode`.
+    pub outcome: DecisionOutcome,
+}
+
+impl AuditRecord {
+    fn validate(&self) -> Result<(), ReleaserRefusal> {
+        self.decision.validate()?;
+        let mut seen = std::collections::HashSet::new();
+        for gate in &self.gates {
+            gate.validate()?;
+            if !seen.insert(gate.gate.as_str()) {
+                return Err(ReleaserRefusal::Invalid(format!(
+                    "duplicate gate verdict for {}",
+                    gate.gate
+                )));
+            }
+        }
+        // The outcome must be the one `execute` derives for
+        // this mode and decision: a record claiming a
+        // would-do while disabled, or a refusal dry-run
+        // would not make, is forged history and refuses.
+        let expected = match execute(self.mode, &self.decision) {
+            Ok(would) => DecisionOutcome::WouldDo { line: would.line },
+            Err(refusal) => DecisionOutcome::Refused {
+                reason: refusal.to_string(),
+            },
+        };
+        if self.outcome != expected {
+            return Err(ReleaserRefusal::Invalid(
+                "audit outcome does not match the mode and decision".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Judge `decision` under `mode` with its `gates` verdicts
+/// and return the audit record. Pure: persisting is
+/// [`append_audit_record`]'s step, so a caller records
+/// exactly what it judged. Invalid decision or gate data
+/// refuses and records nothing.
+pub fn record_decision(
+    recorded_at: u64,
+    mode: ReleaserMode,
+    decision: ReleaserDecision,
+    gates: Vec<GateVerdict>,
+) -> Result<AuditRecord, ReleaserRefusal> {
+    let outcome = match execute(mode, &decision) {
+        Ok(would) => DecisionOutcome::WouldDo { line: would.line },
+        Err(ReleaserRefusal::Invalid(detail)) => {
+            return Err(ReleaserRefusal::Invalid(detail));
+        }
+        Err(refusal) => DecisionOutcome::Refused {
+            reason: refusal.to_string(),
+        },
+    };
+    let record = AuditRecord {
+        recorded_at,
+        mode,
+        decision,
+        gates,
+        outcome,
+    };
+    record.validate()?;
+    Ok(record)
+}
+
+/// Append one audit record as a JSON line, fsynced before
+/// returning: an audit trail that loses its last record to a
+/// crash is worse than none. The file is created `0600` on
+/// Unix; existing content is never rewritten.
+pub fn append_audit_record(path: &Path, record: &AuditRecord) -> Result<(), String> {
+    record.validate().map_err(|refusal| refusal.to_string())?;
+    let mut line = serde_json::to_string(record).map_err(|err| err.to_string())?;
+    line.push('\n');
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|err| format!("open releaser audit {}: {err}", path.display()))?;
+    file.write_all(line.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|err| format!("append releaser audit {}: {err}", path.display()))
+}
+
+/// The largest audit store [`load_audit_records`] reads.
+/// Past it the load refuses rather than serving a partial
+/// history as the whole trail.
+const MAX_AUDIT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read the audit store back, oldest first. A missing file
+/// is an empty trail; anything else unreadable — oversized,
+/// a malformed line, a record whose outcome does not match
+/// its mode and decision — refuses whole, never a partial
+/// history presented as complete.
+pub fn load_audit_records(path: &Path) -> Result<Vec<AuditRecord>, String> {
+    let text = match std::fs::read(path) {
+        Ok(bytes) => {
+            if bytes.len() as u64 > MAX_AUDIT_BYTES {
+                return Err(format!(
+                    "releaser audit {} exceeds {MAX_AUDIT_BYTES} bytes",
+                    path.display()
+                ));
+            }
+            String::from_utf8(bytes)
+                .map_err(|_| format!("releaser audit {} is not UTF-8", path.display()))?
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("read releaser audit {}: {err}", path.display())),
+    };
+    let mut records = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let record: AuditRecord = serde_json::from_str(line).map_err(|err| {
+            format!(
+                "releaser audit {} line {}: {err}",
+                path.display(),
+                index + 1
+            )
+        })?;
+        record.validate().map_err(|refusal| {
+            format!(
+                "releaser audit {} line {}: {refusal}",
+                path.display(),
+                index + 1
+            )
+        })?;
+        records.push(record);
+    }
+    Ok(records)
+}
+
 /// The status section for the role: the configured mode
 /// and what execution does under it, stated plainly. The
 /// section renders under every mode, disabled included,
@@ -624,6 +855,81 @@ mod tests {
         assert_eq!(execute(mode, &decision), Err(ReleaserRefusal::NotProven));
         assert!(serde_json::from_str::<ReleaserMode>(r#""enabled""#).is_err());
         assert!(serde_json::from_str::<Role>(r#""admin""#).is_err());
+    }
+
+    #[test]
+    fn audit_record_round_trips_through_the_store() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("releaser-audit.jsonl");
+        assert_eq!(load_audit_records(&path).unwrap(), Vec::new());
+        let gates = vec![
+            GateVerdict {
+                gate: "installcheck".to_string(),
+                verdict: GateVerdictKind::Pass,
+                detail: "merged repo installs clean".to_string(),
+            },
+            GateVerdict {
+                gate: "build-cycles".to_string(),
+                verdict: GateVerdictKind::NotProven,
+                detail: "no cycle evidence yet".to_string(),
+            },
+        ];
+        let dry = record_decision(
+            1_700_000_000,
+            ReleaserMode::DryRun,
+            sample_decisions().remove(0),
+            gates.clone(),
+        )
+        .unwrap();
+        assert!(matches!(dry.outcome, DecisionOutcome::WouldDo { .. }));
+        let refused = record_decision(
+            1_700_000_060,
+            ReleaserMode::Disabled,
+            sample_decisions().remove(3),
+            gates,
+        )
+        .unwrap();
+        assert!(matches!(refused.outcome, DecisionOutcome::Refused { .. }));
+        append_audit_record(&path, &dry).unwrap();
+        append_audit_record(&path, &refused).unwrap();
+        assert_eq!(load_audit_records(&path).unwrap(), vec![dry, refused]);
+    }
+
+    #[test]
+    fn audit_store_refuses_forged_or_malformed_history() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("releaser-audit.jsonl");
+        // A would-do claimed while disabled is forged: the
+        // append refuses it and writes nothing.
+        let forged = AuditRecord {
+            recorded_at: 1,
+            mode: ReleaserMode::Disabled,
+            decision: sample_decisions().remove(0),
+            gates: Vec::new(),
+            outcome: DecisionOutcome::WouldDo {
+                line: "releaser would accept request 123".to_string(),
+            },
+        };
+        assert!(append_audit_record(&path, &forged).is_err());
+        assert_eq!(load_audit_records(&path).unwrap(), Vec::new());
+        // A malformed line refuses the whole load.
+        std::fs::write(&path, "{not json}\n").unwrap();
+        assert!(load_audit_records(&path).is_err());
+        // Duplicate gate verdicts refuse at record time.
+        let gate = GateVerdict {
+            gate: "installcheck".to_string(),
+            verdict: GateVerdictKind::Pass,
+            detail: "clean".to_string(),
+        };
+        assert!(
+            record_decision(
+                1,
+                ReleaserMode::DryRun,
+                sample_decisions().remove(0),
+                vec![gate.clone(), gate],
+            )
+            .is_err()
+        );
     }
 
     #[test]

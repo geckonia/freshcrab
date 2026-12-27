@@ -77,6 +77,7 @@ pub fn config_from_view(view: &ConfigViewDto) -> Config {
         dry_run: view.dry_run,
         report_only: view.report_only,
         testing: view.testing,
+        releaser_mode: view.releaser_mode,
         ..Config::default()
     };
     config.planner.poll_interval_seconds = view.poll_interval_seconds;
@@ -614,6 +615,7 @@ pub fn render_dashboard(
         "escalated" => out.push_str(&render_escalated_section(snapshot)),
         "in-progress" => out.push_str(&render_in_progress_at(snapshot, now_unix())),
         "parked" => out.push_str(&render_parked_section(snapshot)),
+        "releaser" => out.push_str(&render_releaser_section(config)),
         "orphaned" => {
             // An unreadable config makes the present set incomplete.
             let present = if panel.config_warning.is_some() {
@@ -629,6 +631,27 @@ pub fn render_dashboard(
     out.push_str(include_str!("dashboard.html"));
     out.push_str(PAGE_END);
     out
+}
+
+/// The releaser tab: the configured mode and what execution
+/// does under it, from the same status wording the CLI
+/// serves, plus the audit bound. Decisions are typed and
+/// auditable; none executes, and the tab says so instead of
+/// offering an action the daemon would refuse.
+fn render_releaser_section(config: &Config) -> String {
+    let mode = config.releaser_mode;
+    let execution = match mode {
+        freshcrab::releaser::ReleaserMode::Disabled => "refused (role disabled)",
+        freshcrab::releaser::ReleaserMode::DryRun => "dry-run only (would-do, no writes)",
+        freshcrab::releaser::ReleaserMode::Live => "refused (live execution not proven)",
+    };
+    format!(
+        "<h2>Releaser</h2>\n<dl><dt>Role</dt><dd>releaser</dd>\
+         <dt>Mode</dt><dd>{}</dd><dt>Execution</dt><dd>{execution}</dd>\
+         <dt>Decisions</dt><dd>accept, decline, supersede, rebuild \
+         (typed, audited with their gate verdicts, not executed)</dd></dl>\n",
+        mode.label(),
+    )
 }
 
 /// One retained-success counters line, labelled with the

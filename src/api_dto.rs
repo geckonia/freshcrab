@@ -717,6 +717,13 @@ pub struct ConfigViewDto {
     /// (`kill-switch`, `dry-run`, `report-only`, `testing`,
     /// `live`); any other string does not decode.
     pub mode: OperatingMode,
+    /// The releaser role mode as effectively loaded
+    /// (`disabled`, `dry-run`, or `live`): the dashboard's
+    /// releaser tab renders it beside the status section's
+    /// wording. An omitted field (an older daemon) decodes
+    /// as disabled, the refuse-by-default mode.
+    #[serde(default)]
+    pub releaser_mode: crate::releaser::ReleaserMode,
 }
 
 /// The instance-scan result, resolved daemon-side where the
