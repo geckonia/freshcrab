@@ -2227,6 +2227,53 @@ mod tests {
         );
     }
 
+    /// Parse FRESHCRAB_GRADER_LIVE_REQUIRE_VERDICT
+    /// fail-closed: absent tolerates a NOT-PROVEN
+    /// outcome, exactly "1" requires a bound verdict,
+    /// and any other set value (including non-UTF8)
+    /// refuses by name instead of silently disabling
+    /// the requirement.
+    fn require_verdict_flag(value: Option<&std::ffi::OsStr>) -> bool {
+        match value {
+            None => false,
+            Some(value) if value == "1" => true,
+            Some(value) => panic!(
+                "unrecognised FRESHCRAB_GRADER_LIVE_REQUIRE_VERDICT value {:?}: set it to 1 to require a bound verdict, or leave it unset",
+                value.to_string_lossy()
+            ),
+        }
+    }
+
+    #[test]
+    fn require_verdict_flag_absent_tolerates_not_proven() {
+        assert!(!require_verdict_flag(None));
+    }
+
+    #[test]
+    fn require_verdict_flag_one_requires_verdict() {
+        assert!(require_verdict_flag(Some(std::ffi::OsStr::new("1"))));
+    }
+
+    #[test]
+    #[should_panic(expected = "unrecognised FRESHCRAB_GRADER_LIVE_REQUIRE_VERDICT")]
+    fn require_verdict_flag_true_refuses() {
+        require_verdict_flag(Some(std::ffi::OsStr::new("true")));
+    }
+
+    #[test]
+    #[should_panic(expected = "unrecognised FRESHCRAB_GRADER_LIVE_REQUIRE_VERDICT")]
+    fn require_verdict_flag_trailing_space_refuses() {
+        require_verdict_flag(Some(std::ffi::OsStr::new("1 ")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[should_panic(expected = "unrecognised FRESHCRAB_GRADER_LIVE_REQUIRE_VERDICT")]
+    fn require_verdict_flag_non_utf8_refuses() {
+        use std::os::unix::ffi::OsStrExt;
+        require_verdict_flag(Some(std::ffi::OsStr::from_bytes(&[0xff])));
+    }
+
     /// Live grader container proof, on demand: one real
     /// grade run through the production `ContainerGrader`
     /// (podman spawn, daemon egress proxy, staging,
@@ -2246,10 +2293,24 @@ mod tests {
     /// NOT-PROVEN: this proof never falls back to an
     /// attested GO, and a bound verdict must carry
     /// daemon evidence over the exact tree. The outcome
-    /// prints for the evidence record either way.
+    /// prints for the evidence record either way. A run
+    /// meant to close the live-proof gap sets
+    /// FRESHCRAB_GRADER_LIVE_REQUIRE_VERDICT=1: a
+    /// NOT-PROVEN outcome then fails the test (any
+    /// other set value refuses by name before the
+    /// container spawns), so a
+    /// green run is never read as proof the bound
+    /// verdict exists. The provider model must be one
+    /// that can finish a grade: a rate-limited free
+    /// model refuses mid-grade and the outcome stays
+    /// NOT-PROVEN however clean the spawn, staging and
+    /// cleanup legs are.
     #[test]
     #[ignore = "live grader container proof, run on demand with FRESHCRAB_GRADER_LIVE_* set"]
     fn live_container_grader_proof() {
+        let require_verdict = require_verdict_flag(
+            std::env::var_os("FRESHCRAB_GRADER_LIVE_REQUIRE_VERDICT").as_deref(),
+        );
         let env = |name: &str| {
             std::env::var(name)
                 .unwrap_or_else(|_| panic!("{name} names the live grader deployment"))
@@ -2335,6 +2396,10 @@ mod tests {
                 // NOT-PROVEN, stated plainly: the leg
                 // refuses, no attested fallback stands in.
                 println!("live grader proof: NOT-PROVEN: {reason}");
+                assert!(
+                    !require_verdict,
+                    "live grader proof NOT-PROVEN with a verdict required: {reason}"
+                );
             }
         }
         assert!(
