@@ -227,6 +227,44 @@ fn sle_update_project(sle_project: &str) -> Option<String> {
     }
 }
 
+/// The SLE incident target proof: the update project an SLE
+/// incident may name, or why none is proven. `recorded` is the
+/// server-recorded `OBS:UpdateProject` of the SLE project
+/// (geectl's proof leaf): `Some` names what the server itself
+/// records, `None` proves no update project is recorded. The
+/// name-derived update project is a redirect hint, never a
+/// filing target on its own: only a recorded value matching
+/// the derived sibling proves the target. No recorded value,
+/// a mismatching one, an unproven project shape, and every
+/// non-SLE routing refuse — there is no guessed project and
+/// no community-filing fallback. A proven target still does
+/// not file: maintained-instance discovery and the incident
+/// shape need their own live proof before an incident arm
+/// may claim them.
+pub fn sle_incident_target(routing: &SleRouting, recorded: Option<&str>) -> Result<String, String> {
+    let SleRouting::SleWorkflow {
+        sle_project,
+        update_project,
+    } = routing
+    else {
+        return Err("not an SLE-base routing: no SLE incident target".to_string());
+    };
+    let Some(derived) = update_project else {
+        return Err(format!(
+            "{sle_project} has no proven update-project sibling: no SLE incident target may be guessed from its name"
+        ));
+    };
+    match recorded {
+        Some(recorded) if recorded == derived => Ok(derived.clone()),
+        Some(recorded) => Err(format!(
+            "{sle_project} records update project {recorded}, not the derived {derived}: the SLE incident target is unjudgeable"
+        )),
+        None => Err(format!(
+            "{sle_project} records no OBS:UpdateProject: no SLE incident target may be guessed from its name"
+        )),
+    }
+}
+
 impl SleRouting {
     /// Why this routing refuses a community filing for
     /// `package` on `target`, naming the redirect, or `None`
@@ -480,6 +518,34 @@ mod tests {
             Target::Factory.maintenance_route(),
             MaintenanceRoute::NotMaintained
         );
+    }
+
+    #[test]
+    fn sle_incident_target_needs_recorded_proof() {
+        let sle = sle_routing(&SleMembershipKind::SleBase {
+            sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
+        });
+        // Only the server-recorded value matching the derived
+        // sibling proves the target.
+        assert_eq!(
+            sle_incident_target(&sle, Some("SUSE:SLE-15-SP6:Update")).unwrap(),
+            "SUSE:SLE-15-SP6:Update"
+        );
+        // No recorded value: the derived name alone never files.
+        let reason = sle_incident_target(&sle, None).unwrap_err();
+        assert!(reason.contains("records no OBS:UpdateProject"), "{reason}");
+        // A mismatching recorded value is unjudgeable, never
+        // resolved toward either name.
+        let reason = sle_incident_target(&sle, Some("SUSE:SLE-15-SP7:Update")).unwrap_err();
+        assert!(reason.contains("unjudgeable"), "{reason}");
+        // An unproven project shape proves nothing even with a
+        // recorded value beside it.
+        let odd = sle_routing(&SleMembershipKind::SleBase {
+            sle_project: "SUSE:Something:GA".to_string(),
+        });
+        assert!(sle_incident_target(&odd, Some("SUSE:Something:Update")).is_err());
+        // Non-SLE routings name no SLE incident target.
+        assert!(sle_incident_target(&SleRouting::Community, None).is_err());
     }
 
     #[test]
