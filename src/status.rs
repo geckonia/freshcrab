@@ -2104,7 +2104,8 @@ fn held_target_package(filing: &PendingFiling) -> Option<&str> {
 /// and the queue bounds them. The gate verdict is
 /// judged from the store alone (see `held_gate_verdict`): the
 /// submitter re-checks the live branch tree before filing, so a
-/// GREEN here is the stored verdict (stamp legs plus a clean GO),
+/// GREEN here is the stored verdict (stamp legs plus a clean GO,
+/// or a GO with nits a stamp-bound waiver covers, named as such),
 /// not a live re-hash.
 ///
 /// A store that cannot be read warns in the view (and on stderr)
@@ -3204,13 +3205,17 @@ fn render_redmine_source_section(config: &Config, api_key: &Option<String>) -> S
 /// The gate verdict for a held filing, judged from the store
 /// alone: the entry's gate stamp names the filing's tree and
 /// carries a GREEN build and a PASS review, and the recorded OCR
-/// verdict is a clean GO for this tree. GREEN/<provenance>
+/// verdict is a clean GO for this tree, or a GO with nits a
+/// stamp-bound waiver covers. GREEN/<provenance>
 /// means the stored legs and the verdict leg both bind the tree,
 /// labelled by who stands behind the evidence (`attested` for
 /// executor/grader-reported legs, `proven` only when the daemon
 /// verified every leg);
-/// WAIT-NITS means a GO with nits (the filing waits for the fix
-/// loop); ATTESTED-GO means an attested GO bound to no stamp
+/// WAIT-NITS means a GO with nits no stamp-bound waiver covers
+/// (the filing waits for the fix loop or a waiver); a waived GO
+/// with nits reads GREEN with the waiver named
+/// (`GREEN/<provenance>/nits-waived`, the batch shape), never
+/// plain clean; ATTESTED-GO means an attested GO bound to no stamp
 /// evidence (live filing escalates it); UNBOUND-GO means a
 /// daemon-proven GO whose evidence does not bind this entry's
 /// stamp (the filing drops to be rebuilt graded); NO-GO means
@@ -3235,6 +3240,9 @@ fn held_gate_verdict(entry: &QueueEntry, filing: &PendingFiling) -> String {
         // GREEN carries its provenance: attested evidence never
         // reads as proven on the operator surface.
         VerdictProof::CleanGo => format!("GREEN/{}", entry.evidence_provenance().label()),
+        VerdictProof::GoWithNits if entry.ocr_nits_waived(filing) => {
+            format!("GREEN/{}/nits-waived", entry.evidence_provenance().label())
+        }
         VerdictProof::GoWithNits => "WAIT-NITS".to_string(),
         VerdictProof::AttestedGo { .. } => "ATTESTED-GO".to_string(),
         VerdictProof::UnboundDaemonGo { .. } => "UNBOUND-GO".to_string(),
@@ -8112,6 +8120,122 @@ mod tests {
             view.contains(&format!(
                 "bar submit devel:languages:python tree {} gate WAIT-NITS",
                 &nits_tree[..12]
+            )),
+            "view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn held_filings_section_names_a_waived_go_with_nits() {
+        // Batch parity for the solo held row: a GO with nits
+        // whose stamp-bound waiver covers exactly this tree
+        // reads GREEN with the waiver named, never WAIT-NITS
+        // and never plain clean; a waiver bound to another
+        // tree waives nothing and still reads WAIT-NITS.
+        let path = missing_queue_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let mut waived_entry = stamped_entry();
+        waived_entry.package = "bar".to_string();
+        assert!(
+            waived_entry.record_gate_identity(&crate::queue::StampIdentity::obs(
+                "bar",
+                crate::test_support::TEST_SOURCE_SRCMD5,
+            ))
+        );
+        let waived_tree = waived_entry.gate_stamp.as_ref().unwrap().tree.clone();
+        let mut waived_filing = submit_filing(waived_tree);
+        waived_filing.source_packages = vec!["bar".to_string()];
+        waived_filing.identity.source_revs = [(
+            "bar".to_string(),
+            crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+        )]
+        .into_iter()
+        .collect();
+        waived_entry.pending_filing = Some(waived_filing.clone());
+        let fingerprint = waived_entry.ocr_review_fingerprint().unwrap();
+        waived_entry.pending_filing = None;
+        waived_entry.handoff_decision = Some(crate::queue::HandoffDecision::new(
+            &fingerprint,
+            "approve",
+            "operator",
+            None,
+            None,
+        ));
+        let waived_tree = add_held(&mut queue, waived_entry, waived_filing);
+        let entry = queue.find("bar").unwrap().clone();
+        queue
+            .record_daemon_ocr_verdict(
+                "bar",
+                "",
+                crate::test_support::daemon_nits_verdict(&entry),
+                &waived_tree,
+                &live(),
+            )
+            .unwrap();
+        let mut stale_entry = stamped_entry();
+        stale_entry.package = "baz".to_string();
+        assert!(
+            stale_entry.record_gate_identity(&crate::queue::StampIdentity::obs(
+                "baz",
+                crate::test_support::TEST_SOURCE_SRCMD5,
+            ))
+        );
+        let stale_tree = stale_entry.gate_stamp.as_ref().unwrap().tree.clone();
+        let mut stale_filing = submit_filing(stale_tree);
+        stale_filing.source_packages = vec!["baz".to_string()];
+        stale_filing.identity.source_revs = [(
+            "baz".to_string(),
+            crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let mut other_filing = stale_filing.clone();
+        other_filing.tree = "f".repeat(64);
+        stale_entry.pending_filing = Some(other_filing);
+        let fingerprint = stale_entry.ocr_review_fingerprint().unwrap();
+        stale_entry.pending_filing = None;
+        stale_entry.handoff_decision = Some(crate::queue::HandoffDecision::new(
+            &fingerprint,
+            "approve",
+            "operator",
+            None,
+            None,
+        ));
+        let stale_tree = add_held(&mut queue, stale_entry, stale_filing);
+        let entry = queue.find("baz").unwrap().clone();
+        queue
+            .record_daemon_ocr_verdict(
+                "baz",
+                "",
+                crate::test_support::daemon_nits_verdict(&entry),
+                &stale_tree,
+                &live(),
+            )
+            .unwrap();
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+            &shipped_ruleset_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains(&format!(
+                "bar submit devel:languages:python tree {} gate GREEN/attested/nits-waived",
+                &waived_tree[..12]
+            )),
+            "view was: {view}"
+        );
+        assert!(
+            view.contains(&format!(
+                "baz submit devel:languages:python tree {} gate WAIT-NITS",
+                &stale_tree[..12]
             )),
             "view was: {view}"
         );
