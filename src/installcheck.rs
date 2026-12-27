@@ -1052,7 +1052,8 @@ fn rate(part: usize, whole: usize) -> f64 {
 /// The snapshot breakage an expected-Pass Fail rests on,
 /// when the breakage pre-exists in the unmodified
 /// snapshot: a requirement recorded on a snapshot row
-/// and named in the Fail reason that nothing in the
+/// and named as a whole unresolved-requirement segment
+/// in the Fail reason that nothing in the
 /// unmodified snapshot satisfies (judged through the
 /// judge's own provider lookup and satisfaction test,
 /// co-installability included), or a candidate set
@@ -1084,13 +1085,32 @@ fn snapshot_broken_reason(
         if !arch_in_cell(arch, &view.pkg.arch) || malformed_identity(view.pkg) {
             continue;
         }
-        if !reason.contains(&view.pkg.name) {
-            continue;
-        }
         for req in view.requires {
-            if !reason.contains(&req.name)
-                || !reason.contains(&format!("{} requires {}", view.pkg.name, cap_text(req)))
-            {
+            // Anchor to the judge's unresolved-requirement
+            // segment whole: the aggregated reason
+            // prefixes each problem with
+            // "{repository}/{arch}: " and joins problems
+            // with "; ", so the segment is ": {name}
+            // requires {cap}, which nothing co-installable
+            // in the merged repo provides", ending the
+            // reason or before "; ". An unanchored
+            // substring masks a candidate Fail whose name,
+            // capability or version merely extends the
+            // snapshot row's, and the dropped-replacement
+            // segment ("..., which the candidate
+            // replacement drops ...") never matches: that
+            // breakage is the candidate's, not the
+            // snapshot's.
+            let segment = format!(
+                ": {} requires {}, which nothing co-installable in the merged repo provides",
+                view.pkg.name,
+                cap_text(req)
+            );
+            let named = reason.match_indices(&segment).any(|(at, _)| {
+                let rest = &reason[at + segment.len()..];
+                rest.is_empty() || rest.starts_with("; ")
+            });
+            if !named {
                 continue;
             }
             if requirement_satisfied(arch, view, req, &lookup.providers(&req.name, false), index)
@@ -7543,6 +7563,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn replay_snapshot_broken_match_is_anchored_to_the_judge_segment() {
+        // A snapshot row's broken requirement must not
+        // mask a candidate Fail whose reason merely
+        // contains it as a substring: a candidate name
+        // ending in the snapshot name, a capability
+        // extending the snapshot capability, and a
+        // version extending the snapshot version all
+        // stay false positives.
+        let mut foo = pkg("foo", "1.0-1");
+        foo.requires = vec!["missing-cap".to_string()];
+        let mut bar = pkg("bar", "1.0-1");
+        bar.requires = vec!["cap2".to_string()];
+        let mut baz = pkg("baz", "1.0-1");
+        baz.requires = vec!["capv >= 1".to_string()];
+        let target = vec![foo, bar, baz];
+        let mut libfoo = pkg("libfoo", "1.0-1");
+        libfoo.requires = vec!["missing-cap".to_string()];
+        let mut bar_new = pkg("bar", "2.0-1");
+        bar_new.requires = vec!["cap22".to_string()];
+        let mut baz_new = pkg("baz", "2.0-1");
+        baz_new.requires = vec!["capv >= 10".to_string()];
+        let case = |name: &str, candidate: BinaryPackage| ReplayCase {
+            name: name.to_string(),
+            source_package: candidate.name.clone(),
+            candidate: vec![candidate],
+            expected: ReplayExpectation::Pass,
+        };
+        let report = replay_candidate_set(
+            "openSUSE:Factory",
+            "standard",
+            "x86_64",
+            Some(identity("replay-snapshot-broken-anchoring")),
+            target,
+            &[
+                case("suffix-name", libfoo),
+                case("cap-prefix", bar_new),
+                case("version-prefix", baz_new),
+            ],
+        );
+        assert_eq!(
+            (report.false_positives, report.snapshot_broken),
+            (3, 0),
+            "{report:?}"
+        );
+        for result in &report.cases {
+            assert_eq!(result.snapshot_broken, None, "{result:?}");
+            assert!(
+                matches!(result.outcome, CheckOutcome::Fail { .. }),
+                "{result:?}"
+            );
+        }
+    }
+
     /// Live Factory snapshot replay, on demand: the
     /// snapshot is a JSONL dump of one published
     /// repository's primary+filelists (one binary per
@@ -7561,7 +7635,10 @@ mod tests {
     /// an overnight one). The report prints the
     /// FP/FN/snapshot-broken/unproven rates and lists
     /// snapshot-broken cases apart; a false positive is
-    /// a judge bug and fails here.
+    /// a judge bug and fails here. Verbatim candidates
+    /// can classify snapshot-broken, so the
+    /// zero-false-positive assertion is read beside
+    /// that printed list, not on its own.
     #[test]
     #[ignore = "live Factory snapshot replay, run on demand with FRESHCRAB_INSTALLCHECK_SNAPSHOT"]
     fn factory_snapshot_candidate_replay() {
