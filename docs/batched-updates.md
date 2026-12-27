@@ -362,6 +362,16 @@ dependent), not live. Only after the small batch files clean does the
 route take a full-size coordinated release, still in testing mode for
 its first run.
 
+The local route is tests/local-obs-batch/ in this repo: it
+consumes the geectl consumer-harness env file (a local OBS + Gitea
+stack seeding three packages), refuses any non-loopback OBS base
+before any request, generates the lab config below, runs the
+daemon bounded in testing mode, and judges every leg from
+status --json into an evidence record where absent legs read
+NOT-PROVEN. Route mechanics are NOT-PROVEN until that harness run
+completes against the local stack; the live batch and live grader
+remain NOT-PROVEN until run live.
+
 The lab run needs, on the daemon host itself: OBS credentials the
 daemon can act with (status reads degraded with no scannable
 instance without them, and no batch leg runs), a finite observer
