@@ -3360,7 +3360,7 @@ fn unknown_item_row(item: &UnknownItemRecord) -> String {
         "{} ({}): {}",
         strip_newlines(&item.key),
         strip_newlines(&item.target),
-        strip_newlines(&item.reason)
+        strip_newlines(public_escalation_reason(&item.reason))
     )
 }
 
@@ -5798,6 +5798,31 @@ mod tests {
             "unknown-items section rendered more than once; view was: {view}"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unknown_item_row_scrubs_reason_like_served_surfaces() {
+        let item = UnknownItemRecord {
+            key: "default:obs:1".to_string(),
+            alias: "default".to_string(),
+            target: "home:alice/foo".to_string(),
+            reason: "OCR NO-GO on tree abc: finding excerpt".to_string(),
+            first_seen: String::new(),
+            last_seen: String::new(),
+        };
+        assert_eq!(
+            unknown_item_row(&item),
+            "default:obs:1 (home:alice/foo): OCR NO-GO (see OCR findings)"
+        );
+        // Ordinary discovery text crosses verbatim.
+        let ordinary = UnknownItemRecord {
+            reason: "target repository is not project/package".to_string(),
+            ..item
+        };
+        assert_eq!(
+            unknown_item_row(&ordinary),
+            "default:obs:1 (home:alice/foo): target repository is not project/package"
+        );
     }
 
     #[test]
