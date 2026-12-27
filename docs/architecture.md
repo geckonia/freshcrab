@@ -1626,7 +1626,10 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   in the snapshot - counts snapshot-broken apart from
   false positives, so the false-positive rate gates
   judge regressions only; the judge outcome is
-  unchanged. The widened replay (439 whole-source cases
+  unchanged. Verbatim replay candidates can land in
+  snapshot-broken, so a zero false-positive count is
+  read beside the printed snapshot-broken list, not
+  as proof on its own. The widened replay (439 whole-source cases
   against the pinned 52,997-binary snapshot) reads no
   false positives and an unproven rate just under half,
   dominated by rich boolean dependencies the judge does
