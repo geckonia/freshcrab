@@ -4838,84 +4838,19 @@ fn map_filing_error(
     }
 }
 
-/// Whether a filing POST failure is ambiguous: the request may
-/// have landed server-side before the failure surfaced.
-/// Ambiguous failures retain the durable intent unresolved; the
-/// next cycle reconciles exactly before any re-POST. The match
-/// is exhaustive over geectl's kinds, so a new kind forces the
-/// audit instead of silently reading as a proven refusal:
-/// transport, timeout, 5xx, redirect, internal and TLS
-/// failures surface after the request went out, and the
-/// response-side kinds — an oversized or undecodable response,
-/// a post-create search refusal — mean the filing may have
-/// landed while its answer could not be read, and a
-/// filed-unchecked-head stands open on an unchecked tree.
-/// Everything else
-/// is a proven refusal or a local failure that never reached
-/// the POST: a validator refusal, auth, duplicate, invalid
-/// input, rate limit or permission refusal proves nothing
-/// landed.
+/// Whether a filing POST failure is ambiguous: the
+/// request may have landed server-side before the failure
+/// surfaced. A validator refusal proves nothing landed
+/// whatever kind carries it; every other kind reads the
+/// shared classification
+/// (`crate::obs_gateway::ambiguous_filing_error_kind`), so
+/// intent retention and the gateway's forced-unwaived
+/// mapping cannot diverge on a new geectl kind.
 fn post_failure_ambiguous(err: &FilingError) -> bool {
     if err.validator_refusal_rule().is_some() {
         return false;
     }
-    match err.error.kind() {
-        ErrorKind::NetworkError
-        | ErrorKind::Timeout
-        | ErrorKind::ServerError
-        | ErrorKind::Redirect
-        | ErrorKind::InternalError
-        | ErrorKind::TlsError
-        | ErrorKind::ContentTooLarge
-        | ErrorKind::UndecodableContent
-        | ErrorKind::UnsupportedContentEncoding
-        | ErrorKind::ResultLimitExceeded
-        | ErrorKind::SearchTooBroad
-        | ErrorKind::FiledUncheckedHead => true,
-        ErrorKind::NotFound
-        | ErrorKind::AuthFailed
-        | ErrorKind::InvalidInput
-        | ErrorKind::UnsupportedFlagForBackend
-        | ErrorKind::AlreadyExists
-        | ErrorKind::FiledForeignDuplicate
-        | ErrorKind::ConfigError
-        | ErrorKind::MissingCredentials
-        | ErrorKind::RateLimited
-        | ErrorKind::CredentialsNotForwarded
-        | ErrorKind::ValidationFailed
-        | ErrorKind::BuildFailed
-        | ErrorKind::BuildTimeout
-        | ErrorKind::BuildInProgress
-        | ErrorKind::UntrustedProject
-        | ErrorKind::MultibuildFlavorRequired
-        | ErrorKind::UnsupportedArch
-        | ErrorKind::UnsupportedOs
-        | ErrorKind::ImageUnavailable
-        | ErrorKind::CgroupUnavailable
-        | ErrorKind::ProcfsUnavailable
-        | ErrorKind::CacheCorrupt
-        | ErrorKind::BuildRootInUse
-        | ErrorKind::NotAGeectlBuildRoot
-        | ErrorKind::ServiceFailed
-        | ErrorKind::SpecCleanerFailed
-        | ErrorKind::PrecheckinFailed
-        | ErrorKind::PrecheckinNotIdempotent
-        | ErrorKind::WorkingCopyNotFound
-        | ErrorKind::WorkingCopyOutdated
-        | ErrorKind::WorkingCopyInconsistent
-        | ErrorKind::ProjectMetaChanged
-        | ErrorKind::PrePushCheckFailed
-        | ErrorKind::FileConflict
-        | ErrorKind::NothingToCommit
-        | ErrorKind::CommitInputsChanged
-        | ErrorKind::NoGit
-        | ErrorKind::TooManyRepositories
-        | ErrorKind::MaintainedProductWrite
-        | ErrorKind::ScmsyncFedTarget
-        | ErrorKind::SleRoutedTarget
-        | ErrorKind::DevelProjectWrite
-        | ErrorKind::DerivedDirectoryRedirected => false,
-    }
+    crate::obs_gateway::ambiguous_filing_error_kind(err.error.kind())
 }
 
 /// The outcome of a failed branch-tree re-read, shared by the
@@ -21395,6 +21330,7 @@ mod tests {
             ErrorKind::UnsupportedContentEncoding,
             ErrorKind::ResultLimitExceeded,
             ErrorKind::SearchTooBroad,
+            ErrorKind::FiledUncheckedHead,
         ] {
             let err = FilingError::from_error(GeectlError::new(kind, "post failed"));
             assert!(post_failure_ambiguous(&err), "{kind:?} must be ambiguous");

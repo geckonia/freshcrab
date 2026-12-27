@@ -1569,26 +1569,91 @@ fn unwaived_reason(unwaived: &[&geectl::validators::Finding]) -> String {
     format!("unwaived findings [{}]", named.join("; "))
 }
 
-/// Whether a filing error may have landed server-side:
-/// transport, timeout, 5xx, redirect, internal, TLS and
-/// response-side failures surface after the request went
-/// out. Mirrors the submitter's ambiguous-POST kinds.
-fn ambiguous_filing_error(error: &GeectlError) -> bool {
-    matches!(
-        error.kind(),
+/// Whether a filing POST failure of this kind is
+/// ambiguous: the request may have landed server-side
+/// before the failure surfaced. Ambiguous failures retain
+/// the durable intent unresolved; the next cycle
+/// reconciles exactly before any re-POST. The one shared
+/// classification: the gateway's forced-unwaived mapping
+/// and the submitter's intent retention both read it, so
+/// the two decision paths cannot diverge. The match is
+/// exhaustive over geectl's kinds, so a new kind forces
+/// the audit instead of silently reading as a proven
+/// refusal: transport, timeout, 5xx, redirect, internal
+/// and TLS failures surface after the request went out,
+/// and the response-side kinds — an oversized or
+/// undecodable response, a post-create search refusal
+/// — mean the filing may have landed while its
+/// answer could not be read, and a filed-unchecked-head
+/// stands open on an unchecked tree. Everything else is
+/// a proven refusal or a local failure that never
+/// reached the POST: a validator refusal, auth,
+/// duplicate, invalid input, rate limit or permission
+/// refusal proves nothing landed.
+pub(crate) fn ambiguous_filing_error_kind(kind: ErrorKind) -> bool {
+    match kind {
         ErrorKind::NetworkError
-            | ErrorKind::Timeout
-            | ErrorKind::ServerError
-            | ErrorKind::Redirect
-            | ErrorKind::InternalError
-            | ErrorKind::TlsError
-            | ErrorKind::ContentTooLarge
-            | ErrorKind::UndecodableContent
-            | ErrorKind::UnsupportedContentEncoding
-            | ErrorKind::ResultLimitExceeded
-            | ErrorKind::SearchTooBroad
-            | ErrorKind::FiledUncheckedHead
-    )
+        | ErrorKind::Timeout
+        | ErrorKind::ServerError
+        | ErrorKind::Redirect
+        | ErrorKind::InternalError
+        | ErrorKind::TlsError
+        | ErrorKind::ContentTooLarge
+        | ErrorKind::UndecodableContent
+        | ErrorKind::UnsupportedContentEncoding
+        | ErrorKind::ResultLimitExceeded
+        | ErrorKind::SearchTooBroad
+        | ErrorKind::FiledUncheckedHead => true,
+        ErrorKind::NotFound
+        | ErrorKind::AuthFailed
+        | ErrorKind::InvalidInput
+        | ErrorKind::UnsupportedFlagForBackend
+        | ErrorKind::AlreadyExists
+        | ErrorKind::FiledForeignDuplicate
+        | ErrorKind::ConfigError
+        | ErrorKind::MissingCredentials
+        | ErrorKind::RateLimited
+        | ErrorKind::CredentialsNotForwarded
+        | ErrorKind::ValidationFailed
+        | ErrorKind::BuildFailed
+        | ErrorKind::BuildTimeout
+        | ErrorKind::BuildInProgress
+        | ErrorKind::UntrustedProject
+        | ErrorKind::MultibuildFlavorRequired
+        | ErrorKind::UnsupportedArch
+        | ErrorKind::UnsupportedOs
+        | ErrorKind::ImageUnavailable
+        | ErrorKind::CgroupUnavailable
+        | ErrorKind::ProcfsUnavailable
+        | ErrorKind::CacheCorrupt
+        | ErrorKind::BuildRootInUse
+        | ErrorKind::NotAGeectlBuildRoot
+        | ErrorKind::ServiceFailed
+        | ErrorKind::SpecCleanerFailed
+        | ErrorKind::PrecheckinFailed
+        | ErrorKind::PrecheckinNotIdempotent
+        | ErrorKind::WorkingCopyNotFound
+        | ErrorKind::WorkingCopyOutdated
+        | ErrorKind::WorkingCopyInconsistent
+        | ErrorKind::ProjectMetaChanged
+        | ErrorKind::PrePushCheckFailed
+        | ErrorKind::FileConflict
+        | ErrorKind::NothingToCommit
+        | ErrorKind::CommitInputsChanged
+        | ErrorKind::NoGit
+        | ErrorKind::TooManyRepositories
+        | ErrorKind::MaintainedProductWrite
+        | ErrorKind::ScmsyncFedTarget
+        | ErrorKind::SleRoutedTarget
+        | ErrorKind::DevelProjectWrite
+        | ErrorKind::DerivedDirectoryRedirected => false,
+    }
+}
+
+/// Whether a filing error may have landed server-side
+/// (see `ambiguous_filing_error_kind`).
+fn ambiguous_filing_error(error: &GeectlError) -> bool {
+    ambiguous_filing_error_kind(error.kind())
 }
 
 /// Whether `error` is an actual validator refusal: geectl
@@ -7446,6 +7511,60 @@ mod tests {
                 assert!(refused.filed_unwaived_unknown_landing(), "{refused:?}");
             }
             assert_eq!(http.posted().len(), 1, "status {status}: one create POST");
+        }
+    }
+
+    /// The shared ambiguous-POST classification: every kind
+    /// that can surface after the create may have landed is
+    /// ambiguous, proven refusals are not. This is the one
+    /// list both the gateway's forced-unwaived mapping and
+    /// the submitter's intent retention read.
+    #[test]
+    fn ambiguous_filing_error_kind_pins_the_shared_list() {
+        for kind in [
+            ErrorKind::NetworkError,
+            ErrorKind::Timeout,
+            ErrorKind::ServerError,
+            ErrorKind::Redirect,
+            ErrorKind::InternalError,
+            ErrorKind::TlsError,
+            ErrorKind::ContentTooLarge,
+            ErrorKind::UndecodableContent,
+            ErrorKind::UnsupportedContentEncoding,
+            ErrorKind::ResultLimitExceeded,
+            ErrorKind::SearchTooBroad,
+            ErrorKind::FiledUncheckedHead,
+        ] {
+            assert!(
+                ambiguous_filing_error_kind(kind),
+                "{kind:?} must be ambiguous"
+            );
+            assert!(ambiguous_filing_error(&GeectlError::new(
+                kind,
+                "post failed"
+            )));
+        }
+        for kind in [
+            ErrorKind::InvalidInput,
+            ErrorKind::AuthFailed,
+            ErrorKind::AlreadyExists,
+            ErrorKind::FiledForeignDuplicate,
+            ErrorKind::RateLimited,
+            ErrorKind::NotFound,
+            ErrorKind::ValidationFailed,
+            ErrorKind::ConfigError,
+            ErrorKind::MissingCredentials,
+            ErrorKind::CredentialsNotForwarded,
+            ErrorKind::UnsupportedFlagForBackend,
+        ] {
+            assert!(
+                !ambiguous_filing_error_kind(kind),
+                "{kind:?} must be a refusal"
+            );
+            assert!(!ambiguous_filing_error(&GeectlError::new(
+                kind,
+                "post refused"
+            )));
         }
     }
 
