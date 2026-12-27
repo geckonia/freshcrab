@@ -61926,6 +61926,86 @@ mod tests {
     }
 
     #[test]
+    fn instance_selector_names_default_and_exact_instance() {
+        // An omitted selector names any instance, the empty and
+        // literal `default` selectors name the default instance
+        // only, and a named selector matches exactly.
+        let mut record = review_record("obs:123");
+        assert!(record.matches_instance_selector(None));
+        assert!(record.matches_instance_selector(Some("")));
+        assert!(record.matches_instance_selector(Some("default")));
+        assert!(!record.matches_instance_selector(Some("other")));
+        record.instance = "other".to_string();
+        assert!(record.matches_instance_selector(None));
+        assert!(!record.matches_instance_selector(Some("")));
+        assert!(!record.matches_instance_selector(Some("default")));
+        assert!(record.matches_instance_selector(Some("other")));
+    }
+
+    #[test]
+    fn mapping_hold_hides_forward_package_only_until_held_or_refused() {
+        // A mapping hold with no held or refused forward hides
+        // the package from decisions; once the forward is held
+        // or its hold was refused, the package reads again.
+        let mut record = review_record("obs:123");
+        record.binding = Some(ReviewBinding {
+            source_repository: "home:alice:branches:devel:foo/foo".to_string(),
+            source_commit: Some("abc".to_string()),
+            target_repository: "devel:foo/foo".to_string(),
+            target_commit: None,
+        });
+        assert_eq!(record.forward_package(), Some("foo"));
+        record.testing_mapping_hold = true;
+        assert_eq!(record.forward_package(), None);
+        record.testing_held = true;
+        assert_eq!(record.forward_package(), Some("foo"));
+        record.testing_held = false;
+        record.testing_hold_refused = true;
+        assert_eq!(record.forward_package(), Some("foo"));
+    }
+
+    #[test]
+    fn legacy_forward_declined_reads_only_a_withheld_non_approve_match() {
+        // A pre-destination refusal declines only while the
+        // forward is withheld, the decision is not an approval,
+        // and its fingerprint is the legacy fingerprint of the
+        // current classification. The binding carries no target
+        // pin, so the pin-less twin is the same leg.
+        let mut record = review_record("obs:123");
+        record.binding = Some(ReviewBinding {
+            source_repository: "home:alice:branches:devel:foo/foo".to_string(),
+            source_commit: Some("abc".to_string()),
+            target_repository: "devel:foo/foo".to_string(),
+            target_commit: None,
+        });
+        record.signal_snapshot = Some(serde_json::to_value(base_snapshot()).unwrap());
+        record.ruleset_version = Some("1".to_string());
+        record.testing_held = true;
+        assert!(!record.legacy_forward_declined());
+        let legacy =
+            HandoffRecord::fingerprint_for(TESTING_REVIEW_STEP, &record.forward_fingerprint());
+        record.testing_review_decision =
+            Some(HandoffDecision::new(&legacy, "decline", "tom", None, None));
+        assert!(record.legacy_forward_declined());
+        assert!(record.testing_review_declined());
+        record.testing_review_decision = Some(HandoffDecision::new(
+            "not-the-legacy-fingerprint",
+            "decline",
+            "tom",
+            None,
+            None,
+        ));
+        assert!(!record.legacy_forward_declined());
+        record.testing_review_decision =
+            Some(HandoffDecision::new(&legacy, "approve", "tom", None, None));
+        assert!(!record.legacy_forward_declined());
+        record.testing_review_decision =
+            Some(HandoffDecision::new(&legacy, "decline", "tom", None, None));
+        record.testing_held = false;
+        assert!(!record.legacy_forward_declined());
+    }
+
+    #[test]
     fn testing_review_approval_survives_pin_learn() {
         // The forward was approved while the record carried
         // no target pin; a later detail read learns the pin. The
