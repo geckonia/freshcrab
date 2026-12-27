@@ -7021,7 +7021,10 @@ pub(crate) fn served_entry(entry: &QueueEntry, config: &Config) -> QueueEntry {
 /// escalation carries — the escalation reason, question and
 /// fingerprint, each testing decision's fingerprint and
 /// decision, the recorded human decision, and the audit
-/// trail — scrubbed through the same helper `safe_record`
+/// trail — and the classification text `activity_stats`
+/// keys its maps by (tier, backend, matched rule, decided
+/// and posted actions with their fingerprints, forward
+/// verdict) scrubbed through the same helper `safe_record`
 /// applies to an entry (and `served_batch` to a batch), so an
 /// OCR NO-GO excerpt collapses to the entry surface's spelling
 /// instead of crossing `/api/state` or `/api/item` on the
@@ -7037,6 +7040,15 @@ pub(crate) fn served_review(record: &ReviewRecord) -> ReviewRecord {
     served.escalation_question = served.escalation_question.as_deref().map(ocr::scrubbed);
     served.escalation_fingerprint = served.escalation_fingerprint.as_deref().map(ocr::scrubbed);
     served.human_decision = served.human_decision.as_deref().map(ocr::scrubbed);
+    served.tier = ocr::scrubbed(&served.tier);
+    served.backend = ocr::scrubbed(&served.backend);
+    served.matched_rule = served.matched_rule.as_deref().map(ocr::scrubbed);
+    served.action = served.action.as_deref().map(ocr::scrubbed);
+    served.forward_verdict = served.forward_verdict.as_deref().map(ocr::scrubbed);
+    for posted in &mut served.action_history {
+        posted.action = ocr::scrubbed(&posted.action);
+        posted.fingerprint = ocr::scrubbed(&posted.fingerprint);
+    }
     served.audit_log = served
         .audit_log
         .iter()
@@ -19694,6 +19706,76 @@ mod tests {
             assert!(!body.contains(marker), "{marker} crossed the wire: {body}");
         }
         assert!(body.contains("OCR NO-GO (see OCR findings)"));
+    }
+
+    #[test]
+    fn served_review_scrubs_the_activity_key_fields() {
+        // `activity_stats` keys its maps by the scrubbed tier,
+        // backend, matched rule, posted action and forward
+        // verdict; the served record beside those stats must
+        // not cross the same fields raw, or an excerpt-shaped
+        // value the stats collapse still crosses `/api/state`
+        // (and `/api/item`, the same copy) on the record. The
+        // decided action and each posted action's fingerprint
+        // are the same vocabulary/fingerprint classes already
+        // scrubbed on the record, so they scrub too. Ordinary
+        // classification text crosses verbatim.
+        let mut record = test_record("obs:9", "default");
+        record.tier = "OCR NO-GO SECRET-TIER".to_string();
+        record.backend = "OCR NO-GO SECRET-BACKEND".to_string();
+        record.matched_rule = Some("OCR NO-GO SECRET-RULE".to_string());
+        record.action = Some("OCR NO-GO SECRET-ACTION".to_string());
+        record.forward_verdict = Some("OCR NO-GO SECRET-VERDICT".to_string());
+        record.action_history = vec![ReviewAction {
+            action: "OCR NO-GO SECRET-POSTED".to_string(),
+            id: "1".to_string(),
+            at: "100".to_string(),
+            fingerprint: "OCR NO-GO SECRET-POSTED-FP".to_string(),
+        }];
+        let mut snapshot = canned_snapshot();
+        snapshot.reviews = vec![record];
+        let response = route_test(
+            &get("/api/state?include=activity"),
+            &snapshot,
+            &canned_config(),
+        );
+        assert_eq!(response.status, 200);
+        for marker in [
+            "SECRET-TIER",
+            "SECRET-BACKEND",
+            "SECRET-RULE",
+            "SECRET-ACTION",
+            "SECRET-VERDICT",
+            "SECRET-POSTED",
+            "SECRET-POSTED-FP",
+        ] {
+            assert!(
+                !response.body.contains(marker),
+                "{marker} crossed the wire: {}",
+                response.body
+            );
+        }
+        assert!(response.body.contains("OCR NO-GO (see OCR findings)"));
+        let mut ordinary = test_record("obs:10", "default");
+        ordinary.tier = "human".to_string();
+        ordinary.backend = "obs".to_string();
+        ordinary.matched_rule = Some("bug-needs-human".to_string());
+        ordinary.action = Some("request-changes".to_string());
+        ordinary.forward_verdict = Some("MINE-DECLINED".to_string());
+        ordinary.action_history = vec![ReviewAction {
+            action: "comment".to_string(),
+            id: "2".to_string(),
+            at: "100".to_string(),
+            fingerprint: "abc123".to_string(),
+        }];
+        let served = served_review(&ordinary);
+        assert_eq!(served.tier, "human");
+        assert_eq!(served.backend, "obs");
+        assert_eq!(served.matched_rule.as_deref(), Some("bug-needs-human"));
+        assert_eq!(served.action.as_deref(), Some("request-changes"));
+        assert_eq!(served.forward_verdict.as_deref(), Some("MINE-DECLINED"));
+        assert_eq!(served.action_history[0].action, "comment");
+        assert_eq!(served.action_history[0].fingerprint, "abc123");
     }
 
     #[test]
