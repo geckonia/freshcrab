@@ -9930,14 +9930,16 @@ fn log_discovery_coverage(coverage: &WatchCoverage) {
             record.cve, record.package, record.leap_version, record.verdict
         );
     }
-    // The maintained-scope shadow derivation (testing mode):
-    // what deriving from the Leap project listing would
-    // admit, with the explicit list bounding the sweep.
-    for shadow in &coverage.shadow_scope {
-        eprintln!("updater discovery: {}", shadow.log_line());
+    // The maintained Leap scope (testing mode, or a
+    // maintained-bound sweep): the maintained set read
+    // through geectl's leaf, judged against the sweep and
+    // the listed CVEs.
+    for scope in &coverage.maintained_scope {
+        eprintln!("updater discovery: {}", scope.log_line());
     }
     // The bounded CSAF discovery scan (testing mode): hits
-    // admitted to the explicit list, completeness, and the
+    // admitted inside the maintained set and the scope
+    // bound, completeness, and the
     // watermark progress. Incomplete is loud here, never a
     // silent no-discovered-CVEs.
     if let Some(discovery) = &coverage.csaf_discovery {
@@ -19910,7 +19912,7 @@ mod discovery_tests {
             verdict: CoverageVerdict::Complete,
             notes: Vec::new(),
             csaf: Vec::new(),
-            shadow_scope: Vec::new(),
+            maintained_scope: Vec::new(),
             csaf_discovery: None,
         };
         record_coverage_states(&mut queue, &coverage, &dry_run);
@@ -25405,7 +25407,7 @@ pub(crate) mod tests {
                 undetermined: vec!["foo".to_string()],
             },
             csaf: Vec::new(),
-            shadow_scope: Vec::new(),
+            maintained_scope: Vec::new(),
             csaf_discovery: None,
         };
         super::log_discovery_coverage(&coverage);
@@ -25446,7 +25448,7 @@ pub(crate) mod tests {
                     failed: vec![],
                     verdict: crate::discovery::CoverageVerdict::Complete,
                     csaf: Vec::new(),
-                    shadow_scope: Vec::new(),
+                    maintained_scope: Vec::new(),
                     csaf_discovery: None,
                 },
                 false,

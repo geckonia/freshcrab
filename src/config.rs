@@ -712,7 +712,10 @@ pub struct Config {
     pub targets: Vec<Target>,
     /// The CVEs the Leap watcher checks, per package (the
     /// `leap_cves:` list). Empty unless a Leap target runs;
-    /// a Leap target with no listed CVE is refused at startup.
+    /// a Leap target with no listed CVE is refused at
+    /// startup: CSAF discovery augments the operator list
+    /// inside the maintained set, but covers changes since
+    /// its bootstrap window, not history.
     pub leap_cves: Vec<LeapCve>,
     pub concurrency: u32,
     /// Maximum submit requests filed per day. Default: 10;
@@ -1338,12 +1341,17 @@ impl Config {
     /// or two Leap releases — because queue entries are keyed
     /// by (target, package, instance); a duplicated target is
     /// refused, it would sweep the same work twice. A Leap
-    /// target also needs an explicit package list naming
-    /// every `leap_cves` package: the maintained-only scope
-    /// is Factory-derived and never bounds a Leap sweep, and
-    /// the explicit list bounds every target's sweep while a
-    /// Leap target runs. `leap_cves` without a Leap target is
-    /// refused: nothing would read the list.
+    /// target also needs listed CVEs. The explicit
+    /// `packages:` list is a narrowing override: when it is
+    /// configured it bounds every target's sweep while a
+    /// Leap target runs and must name every `leap_cves`
+    /// package. When it is empty, the maintained Leap set
+    /// (geectl's `maintained_packages` leaf) bounds the Leap
+    /// sweep instead — only for git-maintained releases
+    /// (16.0/16.1), whose composition the leaf reads; a
+    /// release with no proven maintained set (15.6) still
+    /// needs the explicit list. `leap_cves` without a Leap
+    /// target is refused: nothing would read the list.
     pub fn validate_targets(&self, testing: bool) -> Result<Vec<Target>, String> {
         if self.targets.is_empty() {
             return Err("targets: must list at least one target".to_string());
@@ -1387,9 +1395,13 @@ impl Config {
                     .to_string(),
             );
         }
-        if self.packages.is_empty() {
+        if self.packages.is_empty()
+            && leap_targets
+                .iter()
+                .any(|target| !target.is_git_maintained())
+        {
             return Err(
-                "packages: a Leap target needs an explicit package list naming the leap_cves packages"
+                "packages: a Leap target with no proven maintained set (15.6) needs an explicit package list naming the leap_cves packages; the maintained-only scope covers git-maintained Leap 16.0/16.1"
                     .to_string(),
             );
         }
@@ -1397,8 +1409,11 @@ impl Config {
             // An embargoed listing names no package in the
             // error: config errors reach logs, and which
             // package carries an undisclosed CVE is embargoed
-            // detail.
-            if !self.packages.iter().any(|p| p == &entry.package) {
+            // detail. The naming check binds only when an
+            // explicit list is configured: with no list, the
+            // maintained set bounds the Leap sweep and the
+            // listed packages augment it.
+            if !self.packages.is_empty() && !self.packages.iter().any(|p| p == &entry.package) {
                 return Err(if entry.embargoed {
                     "leap_cves: an embargoed package is not in the packages list (redacted)"
                         .to_string()
@@ -5554,10 +5569,11 @@ fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> 
 /// entries keyed by target, so a reload naming other targets
 /// is refused and the startup targets stand. The Leap scope is
 /// held with it: the listed `leap_cves` always, and the
-/// explicit `packages` list when a startup target is Leap —
-/// emptying either on reload would defeat the startup gate
-/// (`Config::validate_targets`) and turn the bounded Leap sweep
-/// into the maintained-only or watch-all Factory scope. An
+/// `packages` list (explicit, or empty for the
+/// maintained-only Leap scope) when a startup target is
+/// Leap — changing either on reload would defeat the
+/// startup gate (`Config::validate_targets`) and re-bound
+/// the Leap sweep mid-run. An
 /// exclusion naming a listed Leap package is refused the same
 /// way: the startup gate rejects that combination, so a reload
 /// must not smuggle it in and silently drop the package from
@@ -6577,11 +6593,15 @@ mod tests {
         let cfg =
             load_config_text("packages:\n  - foo\nleap_cves:\n  - foo:CVE-2026-12345\n").unwrap();
         assert!(cfg.validate_targets(true).is_err());
-        // Leap with no listed CVE, no packages, an unlisted
-        // package, and an end-of-life release each refuse.
+        // Leap with no listed CVE, an explicit list missing
+        // the listed package, no explicit list on a release
+        // with no proven maintained set (15.6, alone or
+        // beside a git-maintained release), and an
+        // end-of-life release each refuse.
         for text in [
             "targets:\n  - leap-16.0\npackages:\n  - foo\n",
-            "targets:\n  - leap-16.0\nleap_cves:\n  - foo:CVE-2026-12345\n",
+            "targets:\n  - leap-15.6\nleap_cves:\n  - foo:CVE-2026-12345\n",
+            "targets:\n  - leap-15.6\n  - leap-16.0\nleap_cves:\n  - foo:CVE-2026-12345\n",
             "targets:\n  - leap-16.0\npackages:\n  - bar\nleap_cves:\n  - foo:CVE-2026-12345\n",
             "targets:\n  - leap-15.5\npackages:\n  - foo\nleap_cves:\n  - foo:CVE-2026-12345\n",
             // An excluded leap_cves package would never queue.
@@ -6593,6 +6613,26 @@ mod tests {
         // Plain Factory validates with no testing.
         let cfg = load_config_text("").unwrap();
         assert_eq!(cfg.validate_targets(false).unwrap(), vec![Target::Factory]);
+        // No explicit list on git-maintained Leap releases:
+        // the maintained set bounds the Leap sweep, so the
+        // startup gate accepts it in testing mode — Leap
+        // alone, beside Factory, and two Leap 16.x releases.
+        for text in [
+            "targets:\n  - leap-16.0\nleap_cves:\n  - foo:CVE-2026-12345\n",
+            "targets:\n  - factory\n  - leap-16.1\nleap_cves:\n  - foo:CVE-2026-12345\n",
+            "targets:\n  - leap-16.0\n  - leap-16.1\nleap_cves:\n  - foo:CVE-2026-12345\n",
+        ] {
+            let cfg = load_config_text(text).unwrap();
+            assert_eq!(cfg.validate_targets(true).unwrap(), cfg.targets, "{text}");
+            assert!(cfg.validate_targets(false).is_err(), "{text}");
+        }
+        // An excluded listed package refuses on the
+        // maintained bound too: it would never queue.
+        let cfg = load_config_text(
+            "targets:\n  - leap-16.0\nexclusions:\n  - foo\nleap_cves:\n  - foo:CVE-2026-12345\n",
+        )
+        .unwrap();
+        assert!(cfg.validate_targets(true).is_err());
     }
 
     #[test]

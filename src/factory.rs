@@ -81,6 +81,22 @@ impl<'a> FactoryClient<'a> {
     pub fn list_packages_from(&self, project: &str) -> Result<Vec<String>, GeectlError> {
         self.obs.list_packages(project)
     }
+
+    /// The maintained package set of a git-maintained Leap
+    /// release (`16.0`), through geectl's
+    /// `maintained_packages` leaf over this client's OBS
+    /// credential and the caller's Gitea client: one row per
+    /// maintained package with its component project, plus
+    /// the component records. Fail-closed in geectl — a
+    /// release with no recorded composition (15.6) errors,
+    /// never a guessed or partial set.
+    pub fn maintained_leap_packages(
+        &self,
+        gitea: &geectl::gitea::GiteaClient<'_>,
+        release: &str,
+    ) -> Result<geectl::leap_maintenance::MaintainedLeapSet, GeectlError> {
+        self.obs.maintained_leap_packages(gitea, release)
+    }
 }
 
 #[cfg(test)]

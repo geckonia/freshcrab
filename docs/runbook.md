@@ -506,10 +506,12 @@ instead, and an unproven check reads UNKNOWN, never green.
 Copy `config.yaml` and edit it:
 
 ```yaml
-# Distributions to watch. Exactly one target runs. A maintained
-# Leap target (e.g. `leap-16.0`) runs in testing mode only, with
-# an explicit `packages` list and `leap_cves` entries naming the
-# CVEs to check (see docs/leap-and-cve.md).
+# Distributions to watch. Several targets run together. A
+# maintained Leap target (e.g. `leap-16.0`) runs in testing mode
+# only, with `leap_cves` entries naming the CVEs to check; an
+# explicit `packages` list narrows the Leap sweep, and with no
+# list the maintained Leap set bounds it (see
+# docs/leap-and-cve.md).
 targets:
   - factory
 

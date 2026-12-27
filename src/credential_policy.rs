@@ -105,7 +105,9 @@ fn refusal(form: &str) -> String {
 /// The crate-private `as_obs` hands the inner client only
 /// to in-crate geectl surfaces that take it directly, each
 /// guarding the presentation: the unified pull-request
-/// client construction, the hygiene membership list and
+/// client construction, the maintained-Leap-set read
+/// (`maintained_leap_packages` below), the hygiene
+/// membership list and
 /// the obs-gateway filing/changelog calls (inside their
 /// guarded calls, `guarded_geectl` / `guarded_filing`),
 /// the review follow-up working copy (checkout/commit
@@ -461,6 +463,23 @@ impl<'a> SshObsClient<'a> {
         options: &geectl::obs::MaintenanceBranchOptions,
     ) -> Result<Vec<geectl::obs::MaintainedInstance>, geectl::error::GeectlError> {
         crate::error::guarded_geectl(|| self.inner.maintained_instances(package, options))
+    }
+    /// The maintained package set of a git-maintained Leap
+    /// release (geectl's `maintained_packages` leaf): the OBS
+    /// arm presents this client's Signature credential under
+    /// the guard, the Gitea arm reads the component repo
+    /// trees with its own token. A release with no recorded
+    /// composition (15.6) and every malformed composition
+    /// shape error in geectl, never a partial set.
+    pub fn maintained_leap_packages(
+        &self,
+        gitea: &GiteaClient<'_>,
+        release: &str,
+    ) -> Result<geectl::leap_maintenance::MaintainedLeapSet, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            geectl::leap_maintenance::LeapMaintenanceClient::new(self.as_obs(), gitea)
+                .maintained_packages(release)
+        })
     }
     pub fn list_binaries(
         &self,

@@ -1582,9 +1582,9 @@ fn main() -> ExitCode {
 
     // The target gate, after the testing mode resolves:
     // several targets may run together, and any Leap target
-    // runs in testing mode only, with listed CVEs and an
-    // explicit package list
-    // (see `Config::validate_targets`). A reload cannot
+    // runs in testing mode only, with listed CVEs and a
+    // proven Leap scope bound (see
+    // `Config::validate_targets`). A reload cannot
     // switch targets or end testing (the mode boundary), so
     // the startup verdict holds for the daemon's lifetime.
     if let Err(e) = config.validate_targets(testing.enabled()) {
@@ -2470,10 +2470,29 @@ fn main() -> ExitCode {
             }
         }
     }
+    // The maintained Leap set reads through the maintenance
+    // Gitea instance, selected only when a git-maintained
+    // Leap target runs (see the daemon wiring); no client
+    // leaves the set unavailable and the Leap scope fails
+    // closed on it.
+    let leap_gitea = if config.targets.iter().any(|t| t.is_git_maintained()) {
+        let pool_host = (!config.maintenance_gitea_host.is_empty())
+            .then_some(config.maintenance_gitea_host.as_str());
+        freshcrab::pipeline::maintenance_gitea_client(&geectl_http, pool_host)
+            .client
+            .map(|(_, client)| client)
+    } else {
+        None
+    };
     let watcher = Watcher::new(&http, factory, None, &dry_run)
         .with_targets(config.targets.clone())
         .with_leap_cves(config.leap_cves.clone())
         .with_testing_mode(testing.enabled())
+        .with_leap_scope_bound(freshcrab::watcher::leap_scope_bound(
+            &config.packages,
+            &config.exclusions,
+        ))
+        .with_leap_gitea_client(leap_gitea)
         .with_csaf_discovery_state(
             freshcrab::watcher::csaf_discovery_state_path(&queue_path, dry_run.enabled()),
             dry_run.enabled(),
