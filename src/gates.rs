@@ -2103,7 +2103,17 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     // changed keyring material is a proven trust downgrade
     // and refuses beside the policy findings on every path
     // below; an unread previous state or unread keyring
-    // bytes read Unknown, never a silent Pass.
+    // bytes read Unknown, never a silent Pass. A linked OBS
+    // candidate listing is unread on the candidate side: the
+    // plain listing names `_link` plus local overrides only,
+    // so its signing names are partial and prove neither a
+    // drop nor a clean delta. A git tree listing names every
+    // committed file, `_link` included, and judges as listed.
+    let candidate_linked = evidence.listing_kind == ListingKind::Obs
+        && evidence
+            .listing
+            .keys()
+            .any(|name| listing_metadata(name) == Some(ListingMetadata::Link));
     let current_signing = SigningState::from_names(
         evidence
             .listing
@@ -2121,7 +2131,10 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                 .and_then(|bytes| bytes.get(name).cloned())
         },
     );
-    let signing_delta = judge_signing_delta(evidence.target_signing, &current_signing);
+    let signing_delta = judge_signing_delta(
+        evidence.target_signing,
+        (!candidate_linked).then_some(&current_signing),
+    );
     for (rule, message) in &signing_delta.findings {
         eprintln!("source validator: error: {rule}: {message}");
     }
@@ -2151,15 +2164,14 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                     .iter()
                     .map(|(rule, message)| (rule.to_string(), message.clone())),
             );
+            let unknowns: Vec<&str> = policy
+                .unknowns
+                .iter()
+                .chain(signing_delta.unknowns.iter())
+                .map(String::as_str)
+                .collect();
             return CheckOutcome::Fail {
-                reason: fail_reason(
-                    &pairs,
-                    &policy
-                        .unknowns
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>(),
-                ),
+                reason: fail_reason(&pairs, &unknowns),
             };
         }
         let mut reasons = vec!["branch snapshot carries no spec to validate".to_string()];
@@ -2287,6 +2299,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         }
         if !pairs.is_empty() {
             let mut unknowns: Vec<String> = policy.unknowns.clone();
+            unknowns.extend(signing_delta.unknowns.iter().cloned());
             unknowns.push(format!(
                 "branch listing carries spec/changes the snapshot did not read: {}",
                 unread.join(", ")
@@ -2383,9 +2396,11 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     );
     if !pairs.is_empty() {
         // A proven red on the bytes read stays Fail whatever
-        // comparison could not run beside it.
+        // comparison could not run beside it; the unjudged
+        // signing comparison is named beside it.
+        let unknowns: Vec<&str> = signing_delta.unknowns.iter().map(String::as_str).collect();
         return CheckOutcome::Fail {
-            reason: fail_reason(&pairs, &[]),
+            reason: fail_reason(&pairs, &unknowns),
         };
     }
     if !policy.unknowns.is_empty() || !signing_delta.unknowns.is_empty() {
@@ -4841,6 +4856,34 @@ mod tests {
         let outcome = source_validator_outcome(&evidence);
         assert!(
             matches!(&outcome, CheckOutcome::Unknown { reason } if reason.contains("signing delta")),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn source_validator_linked_candidate_signing_reads_unknown() {
+        // The candidate listing links another package: its
+        // plain names are local overrides only, so an unsigned
+        // plain listing proves no dropped signing against a
+        // signed target. The delta comparison did not run and
+        // the leg reads Unknown, never a proven Fail or Pass
+        // over the partial candidate state.
+        let (mut listing, local) = clean_listing_and_snapshot();
+        listing.insert("_link".to_string(), "l".repeat(32));
+        let previous = SigningState::from_names(["foo.keyring", "foo-1.0.tar.gz.asc"], |_| {
+            Some(SIGNING_KEYRING.to_vec())
+        });
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.target_signing = Some(&previous);
+        let outcome = source_validator_outcome(&evidence);
+        assert!(
+            matches!(&outcome, CheckOutcome::Unknown { reason }
+                if reason.contains("candidate package's signing state")),
             "{outcome:?}"
         );
     }

@@ -8742,13 +8742,20 @@ enum SigningArm<'a> {
 /// bytes, verified against the listing hash so the compared
 /// material is the listed material. A missing target is a
 /// proven-empty state (a first submission: signing added
-/// against it is accepted). Any other failed, hashless, or
-/// mismatched read is `Ok(None)`: the delta comparison did
-/// not run and the source leg reads Unknown, never a proven
-/// Pass over an unread previous state. An authentication
-/// rejection propagates as `Err`, as the other gate reads
-/// do. Keyring bytes are bounded by the same 100 MiB
-/// retained budget as the byte evidence; a keyring past it
+/// against it is accepted). A linked OBS target is unread:
+/// its plain listing carries `_link` plus local overrides
+/// only, and the expanded tree's keyring and signature
+/// names are absent from it, so the plain names are a
+/// partial state a dropped or swapped signing hides behind.
+/// The Gitea arm's tree names every committed file, `_link`
+/// included, so its state is complete as listed. Any other
+/// failed, hashless, or mismatched read is `Ok(None)`: the
+/// delta comparison did not run and the source leg reads
+/// Unknown, never a proven Pass over an unread previous
+/// state. An authentication rejection propagates as `Err`,
+/// as the other gate reads do. Keyring bytes are bounded by
+/// the same 100 MiB retained budget as the byte evidence;
+/// a keyring past it
 /// is no evidence, never truncated material compared as
 /// whole. Duplicate keyring entries under one plain name
 /// carrying differing bytes are likewise no evidence.
@@ -8779,6 +8786,13 @@ fn read_target_signing_state(
             Err(_) => return Ok(None),
         },
     };
+    if matches!(&arm, SigningArm::Obs { .. })
+        && listing.keys().any(|name| {
+            crate::validate::listing_metadata(name) == Some(crate::validate::ListingMetadata::Link)
+        })
+    {
+        return Ok(None);
+    }
     let mut keyring_bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut total = 0usize;
     for (name, listed) in &listing {
@@ -9517,6 +9531,44 @@ mod tests {
             .expect("no auth failure")
             .is_none()
         );
+    }
+
+    #[test]
+    fn read_target_signing_state_linked_target_is_unread() {
+        // A linked target's plain listing carries `_link` plus
+        // local overrides only: the expanded tree's keyring
+        // and signature names are absent, so the plain names
+        // are a partial previous state, never a proven one.
+        // The read is no state at all (the delta reads
+        // Unknown), whether the local overrides name no
+        // signing or only part of it.
+        for listing in [
+            BTreeMap::from([
+                ("_link".to_string(), "l".repeat(32)),
+                ("foo.spec".to_string(), "a".repeat(32)),
+            ]),
+            BTreeMap::from([
+                ("_link".to_string(), "l".repeat(32)),
+                ("foo.keyring".to_string(), "k".repeat(32)),
+                ("foo-1.0.tar.gz.asc".to_string(), "s".repeat(32)),
+            ]),
+        ] {
+            let mut gateway = FakeObsGateway::default();
+            gateway
+                .source_files_by_key
+                .insert(("openSUSE:Factory".to_string(), "foo".to_string()), listing);
+            assert!(
+                read_target_signing_state(
+                    &gateway,
+                    SigningArm::Obs {
+                        project: "openSUSE:Factory",
+                        package: "foo",
+                    },
+                )
+                .expect("no auth failure")
+                .is_none()
+            );
+        }
     }
 
     #[test]

@@ -2981,9 +2981,15 @@ fn read_validator_signal(
         // previous state is its listing names alone — dropped
         // signing is proven by names, keyring identity reads
         // unknown below rather than assumed unchanged. A
-        // missing target is a first submission (proven-empty);
-        // an unreadable one is no comparison.
+        // linked target's plain listing names `_link` plus
+        // local overrides only and the expanded tree's signing
+        // names are absent from it, so a linked or
+        // link-broken target is unread, as the spec path's
+        // expanded target read proves its state. A missing
+        // target is a first submission (proven-empty); an
+        // unreadable one is no comparison.
         let previous_signing = match target_listing {
+            Ok(listing) if listing_is_link(listing) => None,
             Ok(listing) => Some(SigningState::from_names(
                 listing.entries.iter().map(|entry| {
                     crate::validate::generated_plain_name(&entry.name)
@@ -2994,8 +3000,10 @@ fn read_validator_signal(
             Err(e) if e.kind() == ErrorKind::NotFound => Some(SigningState::empty()),
             Err(_) => None,
         };
-        let signing_delta =
-            judge_signing_delta(previous_signing.as_ref(), &signing_state_of(&source_view));
+        let signing_delta = judge_signing_delta(
+            previous_signing.as_ref(),
+            Some(&signing_state_of(&source_view)),
+        );
         findings.extend(
             signing_delta
                 .findings
@@ -3258,8 +3266,10 @@ fn read_validator_signal(
         .as_ref()
         .map(signing_state_of)
         .unwrap_or_else(SigningState::empty);
-    let signing_delta =
-        judge_signing_delta(Some(&previous_signing), &signing_state_of(&source_view));
+    let signing_delta = judge_signing_delta(
+        Some(&previous_signing),
+        Some(&signing_state_of(&source_view)),
+    );
     findings.extend(
         signing_delta
             .findings
@@ -40458,6 +40468,47 @@ mod tests {
             vec!["skipped: source-vs-base validators: no .spec file in home:alice/foo".to_string()]
         );
         assert_eq!(snapshot.validator.target_srcmd5, None);
+    }
+
+    #[test]
+    fn read_signals_validator_spec_less_linked_target_signing_unknown() {
+        // A spec-less unsigned submission to a linked target:
+        // the target's plain listing names `_link` plus local
+        // overrides only, so the expanded tree's signing is
+        // invisible in it. The previous state is unread and
+        // the signal grades unknown, never clean over signing
+        // the listing cannot show.
+        let source = capture_source(
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("config.kiwi", &"e".repeat(32)),
+                    ("foo-1.1.tar.gz", &"t".repeat(32)),
+                ],
+                None,
+            )),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[("_link", &"l".repeat(32)), ("foo.changes", &"f".repeat(32))],
+                Some(("openSUSE:Factory", "foo")),
+            )),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(
+            snapshot.validator.status, "unknown",
+            "validator: {:?}",
+            snapshot.validator
+        );
+        assert!(
+            snapshot
+                .validator
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("signing delta"),
+            "reason: {:?}",
+            snapshot.validator.reason
+        );
     }
 
     #[test]
