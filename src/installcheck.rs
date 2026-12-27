@@ -206,7 +206,14 @@
 //! Unknown, never Pass on a stale or unread snapshot. An
 //! identity that does not bind the cell's project,
 //! repository and arch, or carries no source checksum,
-//! reads Unknown the same way.
+//! reads Unknown the same way. The capability-text touch
+//! arms judge against name sets indexed once per cell
+//! (exact and normalized spellings), never a per-survivor
+//! scan of every replaced name and file path: rich
+//! dependencies are common in a whole repository and a
+//! replaced binary can own thousands of files, so the
+//! scan shape is quadratic in exactly the cells the
+//! corpus replays.
 
 use crate::duplicated_binaries::{
     compat_host, malformed_arch, malformed_binary_arch, malformed_binary_name, normalized_name,
@@ -214,7 +221,7 @@ use crate::duplicated_binaries::{
 use crate::gates::CheckOutcome;
 use crate::version::{compare_dependency_evr, evr_parts};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// One capability as RPM records it: a name, optionally
@@ -762,6 +769,37 @@ pub struct ReplayReport {
     pub false_positives: usize,
     pub false_negatives: usize,
     pub unproven: usize,
+    /// Unproven cases by the evidence gap that left them
+    /// undecided, so a corpus run names which exemption
+    /// shape to pin next instead of one opaque rate.
+    pub unproven_by_reason: BTreeMap<&'static str, usize>,
+}
+
+/// The evidence gap an unproven replay verdict rests on,
+/// read off the judge's reason: co-owned file identity
+/// the snapshot does not carry, plausible dropped-output
+/// ownership, unparsable capability text or comparison,
+/// malformed identity, or anything else.
+#[cfg(test)]
+fn unproven_reason(outcome: &CheckOutcome) -> &'static str {
+    let CheckOutcome::Unknown { reason } = outcome else {
+        return "other-unknown";
+    };
+    if reason.contains("no per-file identity") {
+        "co-owned-file-identity"
+    } else if reason.contains("plausible dropped output") {
+        "dropped-output-ownership"
+    } else if reason.contains("comparison is unparsable")
+        || reason.contains("co-installability comparison")
+    {
+        "unparsable-comparison"
+    } else if reason.contains("unparsable") {
+        "unparsable-capability-text"
+    } else if reason.contains("malformed") {
+        "malformed-identity"
+    } else {
+        "other-unknown"
+    }
 }
 
 #[cfg(test)]
@@ -889,7 +927,13 @@ pub fn replay_candidate_set(
             | (ReplayExpectation::Unknown, CheckOutcome::Pass) => {
                 report.false_negatives += 1;
             }
-            _ => report.unproven += 1,
+            _ => {
+                report.unproven += 1;
+                *report
+                    .unproven_by_reason
+                    .entry(unproven_reason(&outcome))
+                    .or_default() += 1;
+            }
         }
         report.cases.push(ReplayCaseResult {
             name: case.name.clone(),
@@ -1096,20 +1140,88 @@ fn cap_text_forms(text: &str) -> (BTreeSet<String>, BTreeSet<String>) {
     (forms, normalized)
 }
 
-/// Whether raw capability `text` names any of `names` as
-/// a whole atom, in exact or normalized spelling.
-fn cap_text_touches<'a>(text: &str, names: impl Iterator<Item = &'a str>) -> bool {
-    let (forms, normalized_forms) = cap_text_forms(text);
-    names.into_iter().any(|name| {
+/// A name set indexed for capability-text touch checks:
+/// the exact spellings and their normalized forms, built
+/// once per judged cell. Whether raw capability text
+/// names any of the set as a whole atom, in exact or
+/// normalized spelling, is then a lookup per atom form,
+/// never a scan of the set: the replaced-name set carries
+/// every file path a replaced binary owns, and rich
+/// (unparsable) dependencies are common across a whole
+/// repository, so scanning it per survivor capability is
+/// quadratic in the repository size.
+struct TouchNames {
+    exact: HashSet<String>,
+    normalized: HashSet<String>,
+}
+
+impl TouchNames {
+    fn new<'a>(names: impl Iterator<Item = &'a str>) -> Self {
+        let mut exact = HashSet::new();
+        let mut normalized = HashSet::new();
+        for name in names {
+            if name.is_empty() {
+                continue;
+            }
+            exact.insert(name.to_string());
+            let normalized_name = normalized_name(name);
+            if !normalized_name.is_empty() {
+                normalized.insert(normalized_name);
+            }
+        }
+        Self { exact, normalized }
+    }
+
+    fn touches(&self, text: &str) -> bool {
+        let (forms, normalized_forms) = cap_text_forms(text);
+        forms.iter().any(|form| self.exact.contains(form))
+            || normalized_forms
+                .iter()
+                .any(|form| self.normalized.contains(form))
+    }
+}
+
+/// The atom forms of many raw capability texts, unioned
+/// once: whether one more text touches any of them, or
+/// any of them names one given name, is a lookup instead
+/// of a scan of every survivor's raw text per replaced
+/// capability or path.
+#[derive(Default)]
+struct TextForms {
+    exact: HashSet<String>,
+    normalized: HashSet<String>,
+}
+
+impl TextForms {
+    fn add_text(&mut self, text: &str) {
+        let (forms, normalized_forms) = cap_text_forms(text);
+        self.exact.extend(forms);
+        self.normalized.extend(normalized_forms);
+    }
+
+    /// Whether `text` shares a whole atom with any added
+    /// text, exact or normalized: `cap_texts_touch`
+    /// against the union.
+    fn touches_text(&self, text: &str) -> bool {
+        let (forms, normalized_forms) = cap_text_forms(text);
+        forms.iter().any(|form| self.exact.contains(form))
+            || normalized_forms
+                .iter()
+                .any(|form| self.normalized.contains(form))
+    }
+
+    /// Whether any added text names `name` as a whole
+    /// atom, exact or normalized.
+    fn touches_name(&self, name: &str) -> bool {
         if name.is_empty() {
             return false;
         }
-        if forms.contains(name) {
+        if self.exact.contains(name) {
             return true;
         }
         let normalized = normalized_name(name);
-        !normalized.is_empty() && normalized_forms.contains(&normalized)
-    })
+        !normalized.is_empty() && self.normalized.contains(&normalized)
+    }
 }
 
 /// Whether two raw capability texts name a common whole
@@ -1161,30 +1273,61 @@ fn conflict_names<'a>(parsed: &'a Parsed<'a>) -> impl Iterator<Item = &'a str> {
 /// identity raw text is not judged here: it satisfies
 /// and replaces nothing, and its arms are the deferred
 /// touches in judge_cell.
-fn co_installability_text_touch(a: &Parsed<'_>, b: &Parsed<'_>, index: &TargetIndex) -> bool {
-    fn direction(a: &Parsed<'_>, b: &Parsed<'_>, index: &TargetIndex) -> bool {
-        a.unparsable.iter().any(|raw| match raw.kind {
-            "conflicts" | "obsoletes" => {
-                cap_text_touches(
-                    &raw.text,
-                    identity_names(b, index).iter().map(|name| name.as_str()),
-                ) || b
-                    .unparsable
-                    .iter()
-                    .filter(|other| other.kind == "provides")
-                    .any(|other| cap_texts_touch(&raw.text, &other.text))
+fn co_installability_text_touch(
+    a: &Parsed<'_>,
+    b: &Parsed<'_>,
+    index: &TargetIndex,
+    identity_cache: &mut HashMap<usize, TouchNames>,
+) -> bool {
+    fn direction(
+        a: &Parsed<'_>,
+        b: &Parsed<'_>,
+        index: &TargetIndex,
+        identity_cache: &mut HashMap<usize, TouchNames>,
+    ) -> bool {
+        // The identity set carries every file path `b`
+        // owns; it is built once per target row per cell
+        // and reused across every pair that row joins,
+        // never rebuilt per pair or per raw capability.
+        let mut identity: Option<TouchNames> = None;
+        let conflicts = TouchNames::new(conflict_names(b));
+        for raw in a.unparsable {
+            let touched = match raw.kind {
+                "conflicts" | "obsoletes" => {
+                    let identity = match b.target_idx {
+                        Some(idx) => identity_cache.entry(idx).or_insert_with(|| {
+                            TouchNames::new(
+                                identity_names(b, index).iter().map(|name| name.as_str()),
+                            )
+                        }),
+                        None => identity.get_or_insert_with(|| {
+                            TouchNames::new(
+                                identity_names(b, index).iter().map(|name| name.as_str()),
+                            )
+                        }),
+                    };
+                    identity.touches(&raw.text)
+                        || b.unparsable
+                            .iter()
+                            .filter(|other| other.kind == "provides")
+                            .any(|other| cap_texts_touch(&raw.text, &other.text))
+                }
+                "provides" => {
+                    conflicts.touches(&raw.text)
+                        || b.unparsable
+                            .iter()
+                            .filter(|other| matches!(other.kind, "conflicts" | "obsoletes"))
+                            .any(|other| cap_texts_touch(&raw.text, &other.text))
+                }
+                _ => false,
+            };
+            if touched {
+                return true;
             }
-            "provides" => {
-                cap_text_touches(&raw.text, conflict_names(b))
-                    || b.unparsable
-                        .iter()
-                        .filter(|other| matches!(other.kind, "conflicts" | "obsoletes"))
-                        .any(|other| cap_texts_touch(&raw.text, &other.text))
-            }
-            _ => false,
-        })
+        }
+        false
     }
-    direction(a, b, index) || direction(b, a, index)
+    direction(a, b, index, identity_cache) || direction(b, a, index, identity_cache)
 }
 
 /// Whether a binary carries a malformed identity: a
@@ -2306,13 +2449,19 @@ fn judge_cell_inner(
     // obsoleted by a candidate binary - by name or by a
     // provide it carries, the same naming co_installable
     // uses. Replaced target binaries leave the merged set.
+    let candidate_names: HashSet<&str> = candidate
+        .iter()
+        .map(|cand| cand.pkg.name.as_str())
+        .collect();
+    let candidate_obsoletes: Vec<&Capability> = candidate
+        .iter()
+        .flat_map(|cand| cand.obsoletes.iter())
+        .collect();
     let replaced = |t: &Parsed<'_>| {
-        candidate.iter().any(|c| {
-            c.pkg.name == t.pkg.name
-                || c.obsoletes
-                    .iter()
-                    .any(|o| cap_names(o, t, &index) == Some(true))
-        })
+        candidate_names.contains(t.pkg.name.as_str())
+            || candidate_obsoletes
+                .iter()
+                .any(|o| cap_names(o, t, &index) == Some(true))
     };
     let survivor: Vec<bool> = target.iter().map(|t| !replaced(t)).collect();
     let survivors: Vec<&Parsed<'_>> = target
@@ -2337,7 +2486,7 @@ fn judge_cell_inner(
     // aarch64 binary's provide does not make an x86_64
     // requirement affected. A malformed arch is not
     // foreign and stays in.
-    let replaced_names: BTreeSet<String> = replaced_pkgs
+    let replaced_names: HashSet<String> = replaced_pkgs
         .iter()
         .filter(|pkg| !foreign_arch(&cell.arch, pkg.pkg))
         .flat_map(|pkg| {
@@ -2392,6 +2541,16 @@ fn judge_cell_inner(
     let replaced_evrs: BTreeSet<&str> = replaced_in_cell
         .iter()
         .map(|pkg| pkg.pkg.evr.as_str())
+        .collect();
+    // Exact-EVR pins the old build carries on other
+    // binaries, indexed once: the per-survivor check is a
+    // lookup, never a scan of every replaced binary's
+    // requirements for every survivor in the repository.
+    let pinned_by_old: HashSet<(&str, &str)> = replaced_in_cell
+        .iter()
+        .flat_map(|old| old.requires.iter())
+        .filter(|req| req.op == Some(CapOp::Equal))
+        .filter_map(|req| req.evr.as_deref().map(|evr| (req.name.as_str(), evr)))
         .collect();
     let mut plausible_dropped: Vec<&Parsed<'_>> = Vec::new();
     let mut plausible_dropped_providers: Vec<&Parsed<'_>> = Vec::new();
@@ -2567,13 +2726,8 @@ fn judge_cell_inner(
                     .as_deref()
                     .is_some_and(|evr| replaced_evrs.contains(evr))
         });
-        let pinned_by_old = replaced_in_cell.iter().any(|old| {
-            old.requires.iter().any(|req| {
-                req.name == surv.pkg.name
-                    && req.op == Some(CapOp::Equal)
-                    && req.evr.as_deref() == Some(surv.pkg.evr.as_str())
-            })
-        });
+        let pinned_by_old =
+            pinned_by_old.contains(&(surv.pkg.name.as_str(), surv.pkg.evr.as_str()));
         let name_relation = (same_evr || pin_to_old || pinned_by_old)
             && output_bases
                 .iter()
@@ -2585,6 +2739,14 @@ fn judge_cell_inner(
             plausible_dropped_providers.push(surv);
         }
     }
+    let plausible_ptrs: HashSet<*const Parsed<'_>> = plausible_dropped
+        .iter()
+        .map(|pkg| *pkg as *const _)
+        .collect();
+    let plausible_provider_ptrs: HashSet<*const Parsed<'_>> = plausible_dropped_providers
+        .iter()
+        .map(|pkg| *pkg as *const _)
+        .collect();
     // Sole satisfaction by a plausible dropped output: the
     // requirement resolves only on the stale copy, so the
     // cell is unproven, never a Pass. Judged after proven
@@ -2608,9 +2770,7 @@ fn judge_cell_inner(
                     .copied()
                     .filter(|surv| {
                         arch_in_cell(&cell.arch, &surv.pkg.arch)
-                            && !plausible_dropped_providers
-                                .iter()
-                                .any(|dropped| std::ptr::eq(*dropped, *surv))
+                            && !plausible_provider_ptrs.contains(&(*surv as *const _))
                     })
                     .flat_map(|surv| surv.requires.iter().map(move |req| (surv, req))),
             )
@@ -2630,11 +2790,9 @@ fn judge_cell_inner(
                 .map(|(provider, _)| *provider)
                 .collect();
             if !satisfying.is_empty()
-                && satisfying.iter().all(|provider| {
-                    plausible_dropped_providers
-                        .iter()
-                        .any(|dropped| std::ptr::eq(*dropped, *provider))
-                })
+                && satisfying
+                    .iter()
+                    .all(|provider| plausible_provider_ptrs.contains(&(*provider as *const _)))
             {
                 reason = Some(format!(
                     "{} requires {}, which only {} provides, a plausible dropped output of {} whose source ownership the snapshot does not establish",
@@ -2695,25 +2853,28 @@ fn judge_cell_inner(
                     .any(|req| replaced_names.contains(&req.name))
         })
         .collect();
+    // The touch sets, indexed once for the whole cell:
+    // the base set carries every replaced file path, so
+    // judging each survivor's raw text against it is a
+    // lookup per atom form, never a scan of the set.
+    let base_touch = TouchNames::new(
+        replaced_names
+            .iter()
+            .map(|name| name.as_str())
+            .chain(candidate_req_names.iter().copied())
+            .chain(candidate_obsoletes_names.iter().copied()),
+    );
+    let conflicts_touch = TouchNames::new(candidate_conflicts_names.iter().copied());
+    let identity_touch = TouchNames::new(candidate_identity_names.iter().map(|name| name.as_str()));
     for surv in &survivors {
         if foreign_arch(&cell.arch, surv.pkg) {
             continue;
         }
         for raw in surv.unparsable {
-            let base = replaced_names
-                .iter()
-                .map(|name| name.as_str())
-                .chain(candidate_req_names.iter().copied())
-                .chain(candidate_obsoletes_names.iter().copied());
-            let touched = cap_text_touches(&raw.text, base)
+            let touched = base_touch.touches(&raw.text)
                 || match raw.kind {
-                    "provides" => {
-                        cap_text_touches(&raw.text, candidate_conflicts_names.iter().copied())
-                    }
-                    "conflicts" | "obsoletes" => cap_text_touches(
-                        &raw.text,
-                        candidate_identity_names.iter().map(|name| name.as_str()),
-                    ),
+                    "provides" => conflicts_touch.touches(&raw.text),
+                    "conflicts" | "obsoletes" => identity_touch.touches(&raw.text),
                     _ => false,
                 };
             if touched {
@@ -2768,6 +2929,7 @@ fn judge_cell_inner(
     // provider set is the satisfying providers only, the
     // requirer itself excluded, so third-party and
     // version-unsatisfying text poisons nothing.
+    let mut identity_cache: HashMap<usize, TouchNames> = HashMap::new();
     for requirer in &requirers {
         let mut providers: Vec<&Parsed<'_>> = Vec::new();
         for req in requirer
@@ -2787,7 +2949,7 @@ fn judge_cell_inner(
             }
         }
         for provider in providers {
-            if co_installability_text_touch(requirer, provider, &index) {
+            if co_installability_text_touch(requirer, provider, &index, &mut identity_cache) {
                 return CellVerdict::Unknown(format!(
                     "{}: unparsable capability text hides co-installability with {}, the surviving provider of a replaced capability",
                     requirer.pkg.name, provider.pkg.name
@@ -2796,7 +2958,7 @@ fn judge_cell_inner(
         }
         for pkg in &replaced_pkgs {
             if !foreign_arch(&cell.arch, pkg.pkg)
-                && co_installability_text_touch(requirer, pkg, &index)
+                && co_installability_text_touch(requirer, pkg, &index, &mut identity_cache)
             {
                 return CellVerdict::Unknown(format!(
                     "{}: unparsable capability text hides co-installability with {}, the replaced binary",
@@ -2839,8 +3001,11 @@ fn judge_cell_inner(
     // on a replaced capability name, satisfied before,
     // unresolved after.
     for surv in &survivors {
+        if !arch_in_cell(&cell.arch, &surv.pkg.arch) {
+            continue;
+        }
         for req in surv.requires {
-            if !arch_in_cell(&cell.arch, &surv.pkg.arch) || !replaced_names.contains(&req.name) {
+            if !replaced_names.contains(&req.name) {
                 continue;
             }
             match (
@@ -2859,11 +3024,7 @@ fn judge_cell_inner(
                     &index,
                 ),
             ) {
-                (Some(true), Some(false))
-                    if plausible_dropped
-                        .iter()
-                        .any(|dropped| std::ptr::eq(*dropped, *surv)) =>
-                {
+                (Some(true), Some(false)) if plausible_ptrs.contains(&(*surv as *const _)) => {
                     // A plausible dropped output may leave
                     // with the old build: its broken
                     // requirement is unproven, not a proven
@@ -2983,11 +3144,10 @@ fn judge_cell_inner(
         if shared_dir(a_file, b_file) || provably_identical(a_file, b_file) {
             return;
         }
-        if [a_pkg, b_pkg].iter().any(|pkg| {
-            plausible_dropped
-                .iter()
-                .any(|dropped| std::ptr::eq(*dropped, *pkg))
-        }) {
+        if [a_pkg, b_pkg]
+            .iter()
+            .any(|pkg| plausible_ptrs.contains(&(*pkg as *const _)))
+        {
             // A plausible dropped output may leave with
             // the old build: the overlap is unproven, not
             // a proven clash.
@@ -3085,7 +3245,7 @@ fn judge_cell_inner(
                         .any(|path| normalized_path(path) != *path)
                 }))
     });
-    let survivor_cap_names: BTreeSet<&str> = if needs_survivor_cap_names {
+    let survivor_cap_names: HashSet<&str> = if needs_survivor_cap_names {
         survivors
             .iter()
             .filter(|surv| arch_in_cell(&cell.arch, &surv.pkg.arch))
@@ -3098,8 +3258,30 @@ fn judge_cell_inner(
             })
             .collect()
     } else {
-        BTreeSet::new()
+        HashSet::new()
     };
+    let survivor_cap_touch = TouchNames::new(survivor_cap_names.iter().copied());
+    // Every survivor raw requirement/conflict/obsolete
+    // text, unioned once: the replaced-side arms below
+    // judge against the union, never a fresh scan of
+    // every survivor per replaced capability or path.
+    // Both raw-text collections: a valid survivor naming
+    // a path inside a rich requirement carries it in
+    // `unparsable`, a malformed-identity survivor in
+    // `malformed_caps`; either spelling touches.
+    let mut survivor_raw_forms = TextForms::default();
+    if needs_survivor_cap_names {
+        for surv in &survivors {
+            if foreign_arch(&cell.arch, surv.pkg) {
+                continue;
+            }
+            for other in surv.unparsable.iter().chain(surv.malformed_caps.iter()) {
+                if matches!(other.kind, "requires" | "conflicts" | "obsoletes") {
+                    survivor_raw_forms.add_text(&other.text);
+                }
+            }
+        }
+    }
     for pkg in &replaced_pkgs {
         if foreign_arch(&cell.arch, pkg.pkg) {
             continue;
@@ -3108,20 +3290,7 @@ fn judge_cell_inner(
             if raw.kind != "provides" {
                 continue;
             }
-            let survivor_text_touch = survivors.iter().any(|surv| {
-                !foreign_arch(&cell.arch, surv.pkg)
-                    && surv
-                        .unparsable
-                        .iter()
-                        .chain(surv.malformed_caps.iter())
-                        .any(|other| {
-                            matches!(other.kind, "requires" | "conflicts" | "obsoletes")
-                                && cap_texts_touch(&raw.text, &other.text)
-                        })
-            });
-            if cap_text_touches(&raw.text, survivor_cap_names.iter().copied())
-                || survivor_text_touch
-            {
+            if survivor_cap_touch.touches(&raw.text) || survivor_raw_forms.touches_text(&raw.text) {
                 return CellVerdict::Unknown(format!(
                     "{}: unparsable provides capability {:?} touches a survivor capability",
                     pkg.pkg.name, raw.text
@@ -3134,26 +3303,7 @@ fn judge_cell_inner(
             .unwrap_or_default()
         {
             let normalized = normalized_path(&path);
-            // Both raw-text collections: a valid survivor
-            // naming the path inside a rich requirement
-            // carries it in `unparsable`, a malformed-
-            // identity survivor in `malformed_caps`; either
-            // spelling touches the dropped path.
-            let text_touch = normalized != path
-                && survivors.iter().any(|surv| {
-                    !foreign_arch(&cell.arch, surv.pkg)
-                        && surv
-                            .unparsable
-                            .iter()
-                            .chain(surv.malformed_caps.iter())
-                            .any(|other| {
-                                matches!(other.kind, "requires" | "conflicts" | "obsoletes")
-                                    && cap_text_touches(
-                                        &other.text,
-                                        std::iter::once(normalized.as_str()),
-                                    )
-                            })
-                });
+            let text_touch = normalized != path && survivor_raw_forms.touches_name(&normalized);
             if normalized != path
                 && (survivor_cap_names.contains(normalized.as_str()) || text_touch)
             {
@@ -3164,30 +3314,22 @@ fn judge_cell_inner(
             }
         }
     }
+    let malformed_requires_touch = TouchNames::new(
+        replaced_names
+            .iter()
+            .map(|name| name.as_str())
+            .chain(candidate_obsoletes_names.iter().copied()),
+    );
+    let obsoletes_touch = TouchNames::new(candidate_obsoletes_names.iter().copied());
     for surv in &survivors {
         if foreign_arch(&cell.arch, surv.pkg) {
             continue;
         }
         for raw in surv.malformed_caps {
             let touched = match raw.kind {
-                "name" => cap_text_touches(
-                    &raw.text,
-                    replaced_names
-                        .iter()
-                        .map(|name| name.as_str())
-                        .chain(candidate_req_names.iter().copied())
-                        .chain(candidate_obsoletes_names.iter().copied()),
-                ),
-                "requires" => cap_text_touches(
-                    &raw.text,
-                    replaced_names
-                        .iter()
-                        .map(|name| name.as_str())
-                        .chain(candidate_obsoletes_names.iter().copied()),
-                ),
-                "provides" => {
-                    cap_text_touches(&raw.text, candidate_obsoletes_names.iter().copied())
-                }
+                "name" => base_touch.touches(&raw.text),
+                "requires" => malformed_requires_touch.touches(&raw.text),
+                "provides" => obsoletes_touch.touches(&raw.text),
                 _ => false,
             };
             if touched {
@@ -6538,6 +6680,11 @@ mod tests {
             (0, 1, 1, 1),
             "{report:?}"
         );
+        assert_eq!(
+            report.unproven_by_reason.get("co-owned-file-identity"),
+            Some(&1),
+            "{report:?}"
+        );
     }
 
     /// Live Factory snapshot replay, on demand: the
@@ -6630,10 +6777,25 @@ mod tests {
                 picked.push(at);
             }
         }
+        // One case per source build: two binaries of one
+        // source replay the same candidate set, so a
+        // duplicate source spends a whole-distro judge
+        // pass proving nothing new.
+        let mut picked_sources: Vec<&str> = Vec::new();
+        picked.retain(|at| {
+            let source = sources[*at].as_str();
+            if picked_sources.contains(&source) {
+                false
+            } else {
+                picked_sources.push(source);
+                true
+            }
+        });
         let stride = (target.len() / limit.max(1)).max(1);
         let mut at = 0;
         while picked.len() < limit && at < target.len() {
-            if !picked.contains(&at) {
+            if !picked.contains(&at) && !picked_sources.contains(&sources[at].as_str()) {
+                picked_sources.push(sources[at].as_str());
                 picked.push(at);
             }
             at += stride;
@@ -6677,6 +6839,7 @@ mod tests {
             report.unproven,
             report.unproven_rate(),
         );
+        println!("  unproven by reason: {:?}", report.unproven_by_reason);
         for result in &report.cases {
             if !matches!(result.outcome, CheckOutcome::Pass) {
                 let outcome = format!("{:?}", result.outcome);
@@ -6751,5 +6914,141 @@ mod tests {
             index.index_bytes(),
             index.index_bytes() as f64 / index.files.len() as f64
         );
+    }
+
+    #[test]
+    fn touch_names_match_whole_atoms_only() {
+        let names =
+            TouchNames::new(["/usr/bin/foo", "libfoo.so.1()(64bit)", "quux", ""].into_iter());
+        // Exact atom, normalized spelling, and a split
+        // spelling joined back together all touch.
+        assert!(names.touches("(/usr/bin/foo or other)"));
+        assert!(names.touches("(usr/bin/foo or other)"));
+        assert!(names.touches("(libfoo.so.1()(64bit) or other)"));
+        assert!(names.touches("(qu ux or other)"));
+        // A longer capability naming a set member only
+        // as a prefix touches nothing.
+        assert!(!names.touches("(foobar or other)"));
+        assert!(!names.touches("(/usr/bin/foobar or other)"));
+        assert!(!names.touches("(other or another)"));
+        // The union form judges the same way.
+        let mut forms = TextForms::default();
+        forms.add_text("(foo >= 1.0 or /usr/bin/foo)");
+        assert!(forms.touches_text("(other or foo)"));
+        assert!(forms.touches_name("/usr/bin/foo"));
+        assert!(forms.touches_name("usr/bin/foo"));
+        assert!(!forms.touches_name("foobar"));
+        assert!(!forms.touches_text("(foobar or other)"));
+        // Equivalence with the per-name scan the index
+        // replaces, over a fixed shape matrix: exact,
+        // normalized, split, prefixed and bound-glued
+        // spellings against every set member.
+        let members = [
+            "/usr/bin/foo",
+            "libfoo.so.1()(64bit)",
+            "quux",
+            "perl(Foo::Bar)",
+            "",
+            "/",
+            "foo-bar_baz+qux",
+        ];
+        let texts = [
+            "(/usr/bin/foo or other)",
+            "(usr/bin/foo or other)",
+            "(/usr /bin/foo or other)",
+            "(libfoo.so.1()(64bit) or other)",
+            "(libfoo.so.1() (64bit) or other)",
+            "(bar>=1.0 or other)",
+            "(qu ux or other)",
+            "(foobar or other)",
+            "(perl(Foo::Bar) or other)",
+            "(perlFooBar or other)",
+            "(foo-bar_baz+qux or other)",
+            "(foo bar_baz+qux or other)",
+            "(/ or other)",
+            "(other or another)",
+        ];
+        let indexed = TouchNames::new(members.into_iter());
+        let mut union = TextForms::default();
+        for text in texts {
+            union.add_text(text);
+        }
+        for text in texts {
+            let (forms, normalized_forms) = cap_text_forms(text);
+            let scanned = members.iter().any(|name| {
+                !name.is_empty()
+                    && (forms.contains(*name)
+                        || (!normalized_name(name).is_empty()
+                            && normalized_forms.contains(&normalized_name(name))))
+            });
+            assert_eq!(indexed.touches(text), scanned, "{text}");
+        }
+        for member in members {
+            let scanned = texts.iter().any(|text| {
+                let (forms, normalized_forms) = cap_text_forms(text);
+                !member.is_empty()
+                    && (forms.contains(member)
+                        || (!normalized_name(member).is_empty()
+                            && normalized_forms.contains(&normalized_name(member))))
+            });
+            assert_eq!(union.touches_name(member), scanned, "{member}");
+        }
+    }
+
+    #[test]
+    #[ignore = "whole-distro judge scale measurement, run on demand"]
+    fn judge_scale_unparsable_touch_measurement() {
+        // Factory shape: many survivors carrying rich
+        // (unparsable) deps, candidate replacing a binary
+        // with thousands of files. The touch arms judge
+        // against indexed name sets, so the cached judge
+        // stays a per-survivor lookup, never a scan of
+        // every replaced file path per survivor.
+        let mut target: Vec<BinaryPackage> = (0..20_000)
+            .map(|at| {
+                let mut binary = pkg(&format!("surv{at}"), "1.0-1");
+                binary.requires = vec!["(libfoo or libbar)".to_string()];
+                binary.files = vec![repodata_file(&format!("/usr/lib64/surv{at}.so"), "file")];
+                binary
+            })
+            .collect();
+        let mut old = pkg("bigpkg", "1.0-1");
+        old.files = (0..5_000)
+            .map(|at| repodata_file(&format!("/usr/share/bigpkg/file{at}"), "file"))
+            .collect();
+        target.push(old);
+        let mut cand = pkg("bigpkg", "2.0-1");
+        cand.files = vec![file("/usr/share/bigpkg/file0")];
+        let cache = SnapshotCache::new();
+        let mut judged = cell(vec![cand.clone()], target);
+        judged.target_identity = Some(identity("scale-touch-1"));
+        let started = std::time::Instant::now();
+        let first = installcheck_outcome_with_cache(Some(std::slice::from_ref(&judged)), &cache);
+        println!(
+            "scale first judge (index build + judge): {:?} {first:?}",
+            started.elapsed()
+        );
+        let mut lookup_cell = cell(vec![cand.clone()], Vec::new());
+        lookup_cell.target_identity = Some(identity("scale-touch-1"));
+        let started = std::time::Instant::now();
+        let second =
+            installcheck_outcome_with_cache(Some(std::slice::from_ref(&lookup_cell)), &cache);
+        println!("scale cached judge: {:?} {second:?}", started.elapsed());
+        assert_eq!(second, CheckOutcome::Pass);
+        // A rich dep naming a replaced file still
+        // touches at this scale: Unknown, never a Pass
+        // the indexed lookup waved through.
+        let mut touching = pkg("touching", "1.0-1");
+        touching.requires = vec!["(/usr/share/bigpkg/file4999 or libfoo)".to_string()];
+        let mut target = vec![touching];
+        let mut old = pkg("bigpkg", "1.0-1");
+        old.files = (0..5_000)
+            .map(|at| repodata_file(&format!("/usr/share/bigpkg/file{at}"), "file"))
+            .collect();
+        target.push(old);
+        assert!(matches!(
+            outcome(vec![cand], target),
+            CheckOutcome::Unknown { .. }
+        ));
     }
 }
