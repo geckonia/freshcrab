@@ -633,8 +633,9 @@ pub struct BrokenAgingEntry {
 
 /// Broken-package counts by minimum-age bucket. Only the
 /// long-broken disposition is past the 90-day threshold by
-/// construction; integrated and not-sustained packages age
-/// through the same buckets, `under_90_days` included.
+/// construction; integrated, not-sustained, and partial
+/// packages age through the same buckets, `under_90_days`
+/// included.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct BrokenAgingBuckets {
     /// Minimum age under 90 days.
@@ -899,9 +900,10 @@ fn ever_integrated(
 /// filter each other by construction, and the report carries both
 /// findings, so a reader can tell a platform-caused failure (the
 /// path target is gone, which is plausibly what makes the repo's
-/// builds fail) from a package-caused one. Integrated broken
-/// packages are not dated here: this surface returns only the
-/// long-broken subset, so their job histories are never read.
+/// builds fail) from a package-caused one. Integrated and
+/// partial broken packages are not dated or listed here: this
+/// surface returns only the long-broken subset, so their job
+/// histories are never read.
 pub fn sweep_long_broken(
     obs: &SshObsClient,
     project: &str,
@@ -927,8 +929,8 @@ pub fn sweep_long_broken(
 
 /// The broken sweep's outcome for one project: the long-broken
 /// enforcement subset, every broken package with its
-/// disposition, and how many integrated packages the dating
-/// cap left undated.
+/// disposition, and how many integrated and partial packages
+/// the dating caps left undated.
 #[derive(Debug, Default)]
 struct BrokenSweep {
     long_broken: Vec<LongBrokenPackage>,
@@ -1019,8 +1021,9 @@ fn date_failures(
 /// The long-broken sweep over an already-fetched meta. The caller
 /// checks credentials and fetches the meta, so `sweep_project` can
 /// share one fetch between both sweeps. `date_integrated` dates
-/// integrated broken packages for the aging view; a caller that
-/// discards them passes false and their histories are not read.
+/// integrated broken packages and lists/dates partial ones for
+/// the aging view; a caller that discards that surface passes
+/// false and their histories are not read.
 fn sweep_long_broken_with_meta(
     obs: &SshObsClient,
     project: &str,
@@ -5897,6 +5900,91 @@ mod tests {
         assert_eq!(report.aging.partial_dating_truncated, 0);
         // Partial classification needs no integration search:
         // the disposition is partial either way.
+        assert_eq!(get_count(&http, &mut_search_url("bar")), 0);
+    }
+
+    #[test]
+    fn partial_broken_with_an_unproven_repository_lists_nothing() {
+        // bar fails on Tumbleweed and builds on Leap, but a
+        // third counting repository carries no status for it:
+        // partial means every counting repository judged, so
+        // nothing lists.
+        let results = format!(
+            "<resultlist state=\"abc\">{}{}</resultlist>",
+            mut_cell_xml("leap", "devel:foo", "published", &[("bar", "succeeded")]),
+            mut_cell_xml("tw", "devel:foo", "published", &[("bar", "unresolvable")]),
+        );
+        let http = mut_long_broken_http(&results);
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let meta = mut_meta(
+            "devel:foo",
+            vec![
+                repo_named("leap", vec![mut_path("openSUSE:Leap:15.6", "standard")]),
+                repo_named("tw", vec![mut_path("openSUSE:Tumbleweed", "standard")]),
+                repo_named("extra", vec![mut_path("openSUSE:Leap:15.6", "standard")]),
+            ],
+        );
+        let sweep = sweep_long_broken_with_meta(
+            &obs,
+            "devel:foo",
+            MUT_NOW,
+            &meta,
+            &mut SweepCaches {
+                factory: Some(["bar".to_string()].into_iter().collect()),
+                ..Default::default()
+            },
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(sweep.broken.is_empty(), "{:?}", sweep.broken);
+        assert!(sweep.long_broken.is_empty());
+    }
+
+    #[test]
+    fn sweep_long_broken_does_not_read_partial_packages() {
+        // bar is partial (unresolvable on Tumbleweed, building
+        // on Leap): the long-broken surface discards it before
+        // any history or search read.
+        let results = format!(
+            "<resultlist state=\"abc\">{}{}</resultlist>",
+            mut_cell_xml(
+                "leap",
+                "devel:foo",
+                "published",
+                &[("foo", "succeeded"), ("bar", "succeeded")],
+            ),
+            mut_cell_xml(
+                "tw",
+                "devel:foo",
+                "published",
+                &[("foo", "failed"), ("bar", "unresolvable")],
+            ),
+        );
+        let http = mut_long_broken_http(&results)
+            .with(
+                &mut_meta_url("devel:foo"),
+                &mut_meta_xml(
+                    "devel:foo",
+                    &[
+                        ("leap", &[("openSUSE:Leap:15.6", "standard")]),
+                        ("tw", &[("openSUSE:Tumbleweed", "standard")]),
+                    ],
+                ),
+            )
+            .with(
+                &mut_meta_url("openSUSE:Leap:15.6"),
+                &mut_meta_xml("openSUSE:Leap:15.6", &[("standard", &[])]),
+            )
+            .with(
+                &mut_meta_url("openSUSE:Tumbleweed"),
+                &mut_meta_xml("openSUSE:Tumbleweed", &[("standard", &[])]),
+            );
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let factory: HashSet<String> = ["bar".to_string()].into_iter().collect();
+        let broken = sweep_long_broken(&obs, "devel:foo", &factory, MUT_NOW).unwrap();
+        assert!(broken.is_empty(), "{broken:?}");
+        assert_eq!(get_count(&http, &mut_jobhist_url("tw", "bar")), 0);
         assert_eq!(get_count(&http, &mut_search_url("bar")), 0);
     }
 
