@@ -6516,7 +6516,8 @@ pub fn activity_stats(
             escalations += 1;
             let reason = record
                 .escalation_reason
-                .clone()
+                .as_deref()
+                .map(ocr::scrubbed)
                 .unwrap_or_else(|| "no reason".to_string());
             *escalations_by_reason.entry(reason).or_insert(0) += 1;
         }
@@ -7009,6 +7010,35 @@ pub(crate) fn served_entry(entry: &QueueEntry, config: &Config) -> QueueEntry {
     served
 }
 
+/// The served copy of one review record: the record as the
+/// dashboard reads it, with the worker-written text an
+/// escalation carries — the escalation reason, question and
+/// fingerprint, and each testing decision's fingerprint and
+/// decision — scrubbed through the same helper `safe_record`
+/// applies to an entry (and `served_batch` to a batch), so an
+/// OCR NO-GO excerpt collapses to the entry surface's spelling
+/// instead of crossing `/api/state` on the record beside the
+/// withheld entry and batch equivalents. Ordinary reasons and
+/// questions cross verbatim, like an entry's: the interactive
+/// review binding is the opaque `escalation_revision`, never
+/// the fingerprint, so scrubbing the fingerprint binds nothing
+/// differently.
+pub(crate) fn served_review(record: &ReviewRecord) -> ReviewRecord {
+    let mut served = record.clone();
+    served.escalation_reason = served.escalation_reason.as_deref().map(ocr::scrubbed);
+    served.escalation_question = served.escalation_question.as_deref().map(ocr::scrubbed);
+    served.escalation_fingerprint = served.escalation_fingerprint.as_deref().map(ocr::scrubbed);
+    for decision in served
+        .testing_review_decision
+        .iter_mut()
+        .chain(served.testing_refusals_by_destination.values_mut())
+    {
+        decision.fingerprint = ocr::scrubbed(&decision.fingerprint);
+        decision.decision = ocr::scrubbed(&decision.decision);
+    }
+    served
+}
+
 /// The served copy of one batch record: the section facts the
 /// dashboard renders (status, members, testing hold, pending
 /// filing, escalation reason, lock, spawn run and finished
@@ -7213,7 +7243,7 @@ pub fn state_dto(
                 .iter()
                 .map(|entry| served_entry(entry, config))
                 .collect(),
-            reviews: snapshot.reviews.clone(),
+            reviews: snapshot.reviews.iter().map(served_review).collect(),
             batches: snapshot.batches.iter().map(served_batch).collect(),
             last_cycle_dispatch: snapshot.last_cycle_dispatch.clone(),
             srs_filed_today: snapshot.srs_filed_today,
@@ -19414,6 +19444,76 @@ mod tests {
             served_batch(&ordinary).escalation_reason.as_deref(),
             Some("batch blocked by bar: build failed")
         );
+    }
+
+    #[test]
+    fn served_reviews_scrub_escalation_text_like_an_entry() {
+        // Entry/batch parity: `safe_record` and `served_batch`
+        // collapse any worker text carrying an OCR NO-GO excerpt
+        // before it crosses `/api/state`. A review record's
+        // escalation reason/question/fingerprint and its testing
+        // decisions carry the same worker-written text, so the
+        // served snapshot scrubs them through the same helper
+        // instead of crossing raw beside the withheld entry and
+        // batch equivalents. The activity stats keyed by
+        // escalation reason scrub the review leg like the entry
+        // leg already does.
+        let mut snapshot = canned_snapshot();
+        let mut record = test_record("obs:9", "default");
+        record.status = "escalated".to_string();
+        record.escalation_reason = Some("OCR NO-GO SECRET-REASON".to_string());
+        record.escalation_question = Some("OCR NO-GO SECRET-QUESTION".to_string());
+        record.escalation_fingerprint = Some("OCR NO-GO SECRET-FINGERPRINT".to_string());
+        record.escalated_at = Some((snapshot.snapshot_at - 3600).to_string());
+        record.testing_review_decision = Some(HandoffDecision::new(
+            "OCR NO-GO SECRET-DECISION-FP",
+            "OCR NO-GO SECRET-DECISION",
+            "tom",
+            None,
+            None,
+        ));
+        record.testing_refusals_by_destination.insert(
+            "openSUSE:Factory/foo".to_string(),
+            HandoffDecision::new(
+                "OCR NO-GO SECRET-REFUSAL-FP",
+                "OCR NO-GO SECRET-REFUSAL",
+                "tom",
+                None,
+                None,
+            ),
+        );
+        let mut ordinary = test_record("obs:10", "default");
+        ordinary.status = "escalated".to_string();
+        ordinary.escalation_reason = Some("needs a human".to_string());
+        ordinary.escalation_question = Some("which path?".to_string());
+        snapshot.reviews = vec![record, ordinary];
+        let response = route_test(
+            &get("/api/state?include=activity"),
+            &snapshot,
+            &canned_config(),
+        );
+        assert_eq!(response.status, 200);
+        for marker in [
+            "SECRET-REASON",
+            "SECRET-QUESTION",
+            "SECRET-FINGERPRINT",
+            "SECRET-DECISION-FP",
+            "SECRET-DECISION",
+            "SECRET-REFUSAL-FP",
+            "SECRET-REFUSAL",
+        ] {
+            assert!(
+                !response.body.contains(marker),
+                "{marker} crossed the wire: {}",
+                response.body
+            );
+        }
+        // The collapsed spelling is the entry surface's, so the
+        // dashboard still names the hold; ordinary text crosses
+        // verbatim, like an entry's.
+        assert!(response.body.contains("OCR NO-GO (see OCR findings)"));
+        assert!(response.body.contains("needs a human"));
+        assert!(response.body.contains("which path?"));
     }
 
     #[test]
