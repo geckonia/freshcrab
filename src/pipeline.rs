@@ -9936,6 +9936,13 @@ fn log_discovery_coverage(coverage: &WatchCoverage) {
     for shadow in &coverage.shadow_scope {
         eprintln!("updater discovery: {}", shadow.log_line());
     }
+    // The bounded CSAF discovery scan (testing mode): hits
+    // admitted to the explicit list, completeness, and the
+    // watermark progress. Incomplete is loud here, never a
+    // silent no-discovered-CVEs.
+    if let Some(discovery) = &coverage.csaf_discovery {
+        eprintln!("updater discovery: {}", discovery.log_line());
+    }
     // Override notes are stderr-visible in every mode, not only in
     // the report-only feed: a dispatcher run prints no feed, so
     // without this a skip would be silent there.
@@ -19904,6 +19911,7 @@ mod discovery_tests {
             notes: Vec::new(),
             csaf: Vec::new(),
             shadow_scope: Vec::new(),
+            csaf_discovery: None,
         };
         record_coverage_states(&mut queue, &coverage, &dry_run);
         // The done entry records the sweep's states like any other
@@ -25398,6 +25406,7 @@ pub(crate) mod tests {
             },
             csaf: Vec::new(),
             shadow_scope: Vec::new(),
+            csaf_discovery: None,
         };
         super::log_discovery_coverage(&coverage);
         assert_eq!(crate::error::take_auth_rejection(), None);
@@ -25438,6 +25447,7 @@ pub(crate) mod tests {
                     verdict: crate::discovery::CoverageVerdict::Complete,
                     csaf: Vec::new(),
                     shadow_scope: Vec::new(),
+                    csaf_discovery: None,
                 },
                 false,
             ))

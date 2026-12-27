@@ -4715,6 +4715,10 @@ pub fn run_daemon(
                 watcher =
                     watcher.with_repology_shared_dump(dir.clone(), repology_namespace_shadow, dump);
             }
+            watcher = watcher.with_csaf_discovery_state(
+                crate::watcher::csaf_discovery_state_path(queue_path, repology_namespace_shadow),
+                repology_namespace_shadow,
+            );
             watcher = watcher.with_forge_tokens_from_env();
             let fingerprint = credential_fingerprint(&current, auth_breaker.salt());
             let (outcome, mut clean, poll, coverage, review_classification) = cycle_with_state(

@@ -334,6 +334,7 @@ mod tests {
             notes: Vec::new(),
             csaf: Vec::new(),
             shadow_scope: Vec::new(),
+            csaf_discovery: None,
         }
     }
 
@@ -384,6 +385,7 @@ mod tests {
                 notes: Vec::new(),
                 csaf: Vec::new(),
                 shadow_scope: Vec::new(),
+                csaf_discovery: None,
             },
             false,
         );
