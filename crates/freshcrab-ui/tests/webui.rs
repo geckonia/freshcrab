@@ -819,6 +819,8 @@ fn test_observer(queue_path: &str) -> Arc<Mutex<Observer>> {
         action_unit_model: String::new(),
         action_unit_estimate_input_tokens: 0,
         action_unit_estimate_output_tokens: 0,
+        batch_per_package_estimate_input_tokens: 0,
+        batch_per_package_estimate_output_tokens: 0,
     };
     Arc::new(Mutex::new(
         Observer::initialize(
