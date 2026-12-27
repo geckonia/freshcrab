@@ -927,6 +927,7 @@ fn run_status_on_to(
     store.push_str(&budget_section(&data));
     store.push_str(&jira_source_section(&data));
     store.push_str(&redmine_source_section(&data));
+    store.push_str(&releaser_section(&data));
     store.push_str(&unknown_items_section(&data));
     writer
         .write_all(store.as_bytes())
@@ -3202,6 +3203,16 @@ fn render_redmine_source_section(config: &Config, api_key: &Option<String>) -> S
     out
 }
 
+/// The releaser section: the configured role mode and
+/// what execution does under it, from the loaded config.
+/// A config read, never a forge read, so the view stays
+/// read-only. The section renders always, disabled
+/// included, like the source sections: the scaffold state
+/// reads as its refusal, never as a missing section.
+fn releaser_section(data: &StatusData) -> String {
+    crate::releaser::status_section(data.config.releaser_mode)
+}
+
 /// The gate verdict for a held filing, judged from the store
 /// alone: the entry's gate stamp names the filing's tree and
 /// carries a GREEN build and a PASS review, and the recorded OCR
@@ -4169,6 +4180,31 @@ mod tests {
     }
 
     #[test]
+    fn releaser_section_shows_mode_and_refusal() {
+        // The section renders from the loaded config under
+        // every mode, disabled included: the scaffold state
+        // reads as its refusal, never as a missing section.
+        let data = StatusData::load(
+            &missing_queue_path(),
+            &missing_config_path(),
+            &shipped_ruleset_path(),
+        );
+        let section = releaser_section(&data);
+        assert!(
+            section.contains("== releaser ==\n"),
+            "section was: {section}"
+        );
+        assert!(
+            section.contains("mode: disabled\n"),
+            "section was: {section}"
+        );
+        assert!(
+            section.contains("execution: refused (role disabled)\n"),
+            "section was: {section}"
+        );
+    }
+
+    #[test]
     fn run_status_shows_jira_health_and_projects() {
         // A config with a Jira search but no projects: the
         // section names the missing piece whatever the
@@ -4331,11 +4367,13 @@ mod tests {
         // store), the Jira section (header, health, projects —
         // not configured: no Jira selection in the missing
         // config), the Redmine section (header, health,
-        // assignees — not configured likewise), and the config
+        // assignees — not configured likewise), the releaser
+        // section (header, role, mode, execution, decisions —
+        // disabled in the missing config), and the config
         // warning twice — once for the
         // default caps, once for the default budget (no config
         // file, so both sections warn).
-        assert_eq!(view.lines().count(), 25, "view was: {view}");
+        assert_eq!(view.lines().count(), 30, "view was: {view}");
         assert!(
             view.contains("== badalias (https://example.invalidforged): 0 row(s)"),
             "view was: {view}"

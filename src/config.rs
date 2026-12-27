@@ -41,6 +41,7 @@
 //! invalid value.
 
 use crate::ident::{IdentityMembership, identity_reference, last_segment_package};
+use crate::releaser::ReleaserMode;
 use crate::sources::ForgeKind;
 use crate::target::Target;
 use crate::url::{
@@ -102,6 +103,7 @@ const KNOWN_KEYS: &[&str] = &[
     "review_request_changes_stage",
     "review_accept_stage",
     "review_follow_up_stage",
+    "releaser_mode",
     "hygiene_projects",
     "build_cycle_allowlist",
     "observer",
@@ -836,6 +838,14 @@ pub struct Config {
     pub review_request_changes_stage: bool,
     pub review_accept_stage: bool,
     pub review_follow_up_stage: bool,
+    /// The releaser role mode (`releaser_mode:`): disabled
+    /// by default, dry-run turns typed decisions into
+    /// would-do lines and writes nothing, and live refuses
+    /// at load — execution is not proven (see
+    /// `crate::releaser` and `docs/releaser.md`). A config
+    /// reload may move only toward disabled; enabling
+    /// dry-run takes a restart (see `ModeBoundary`).
+    pub releaser_mode: ReleaserMode,
     /// The OBS projects the hygiene sweeps skip: an
     /// explicit exclusion list for exceptions. The swept projects
     /// come from the authenticated user's project-level
@@ -1063,6 +1073,7 @@ impl Default for Config {
             review_request_changes_stage: false,
             review_accept_stage: false,
             review_follow_up_stage: false,
+            releaser_mode: ReleaserMode::Disabled,
             hygiene_projects: Vec::new(),
             build_cycle_allowlist: Vec::new(),
             observer: ObserverSettings::default(),
@@ -2743,6 +2754,24 @@ fn require_string(map: &serde_yaml::Mapping, name: &str) -> Result<String, Confi
     require_section_string(map, name, "")
 }
 
+/// The releaser mode: absent is disabled, `dry-run` is the
+/// only enabling value, and `live` refuses at load —
+/// execution is not proven, so a config asking for it
+/// fails instead of starting a daemon that claims a
+/// release authority it cannot exercise. A present empty
+/// value is a typo and refuses like any unknown spelling;
+/// only an absent key defaults.
+fn require_releaser_mode(map: &serde_yaml::Mapping) -> Result<ReleaserMode, ConfigError> {
+    if map.get("releaser_mode").is_none() {
+        return Ok(ReleaserMode::Disabled);
+    }
+    let mode = ReleaserMode::parse(&require_string(map, "releaser_mode")?)
+        .map_err(|detail| ConfigError(format!("releaser_mode: {detail}")))?;
+    mode.validate_config()
+        .map_err(|detail| ConfigError(format!("releaser_mode: {detail}")))?;
+    Ok(mode)
+}
+
 /// Validate a parsed mapping into a Config.
 fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
     // Per-host `github_repos_<HOST>` keys pass this filter: they
@@ -2848,6 +2877,7 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         review_request_changes_stage: require_bool(map, "review_request_changes_stage", false)?,
         review_accept_stage: require_bool(map, "review_accept_stage", false)?,
         review_follow_up_stage: require_bool(map, "review_follow_up_stage", false)?,
+        releaser_mode: require_releaser_mode(map)?,
         hygiene_projects: validate_hygiene_projects(require_list(map, "hygiene_projects")?)?,
         build_cycle_allowlist: validate_build_cycle_allowlist(require_list(
             map,
@@ -5551,7 +5581,8 @@ fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> 
 /// reload may move only toward safe, never away from it:
 /// `dry_run`, `report_only`, `kill_switch`, and `testing` may
 /// turn on but not off; the review stages may turn off but
-/// not on. The boundary is seeded from the startup config
+/// not on; the releaser mode may move only toward
+/// disabled. The boundary is seeded from the startup config
 /// with the startup dry-run/testing overrides substituted
 /// (so an explicit `--live` / `--no-testing` startup is the
 /// boundary, not the config field it overrode, and a
@@ -5596,6 +5627,7 @@ pub struct ModeBoundary {
     review_request_changes_stage: bool,
     review_accept_stage: bool,
     review_follow_up_stage: bool,
+    releaser_mode: ReleaserMode,
     /// The startup target list: a reload naming other targets
     /// is refused (see the boundary doc).
     targets: Vec<Target>,
@@ -5634,6 +5666,7 @@ impl ModeBoundary {
             review_request_changes_stage: startup.review_request_changes_stage,
             review_accept_stage: startup.review_accept_stage,
             review_follow_up_stage: startup.review_follow_up_stage,
+            releaser_mode: startup.releaser_mode,
             targets: startup.targets.clone(),
             leap_cves: startup.leap_cves.clone(),
             leap_packages: startup
@@ -5734,6 +5767,16 @@ impl ModeBoundary {
             self.review_follow_up_stage,
             &mut config.review_follow_up_stage,
         );
+        // The releaser mode ratchets toward disabled: a
+        // reload naming a more permissive mode than the
+        // boundary holds is refused and the boundary mode
+        // stands, so dry-run cannot be enabled — and live
+        // cannot be smuggled past the load refusal — by a
+        // file edit alone.
+        if config.releaser_mode.rank() > self.releaser_mode.rank() {
+            config.releaser_mode = self.releaser_mode;
+            refused.push("releaser_mode");
+        }
         if config.targets != self.targets {
             config.targets = self.targets.clone();
             refused.push("targets");
@@ -5778,6 +5821,7 @@ impl ModeBoundary {
         self.review_request_changes_stage &= reloaded.review_request_changes_stage;
         self.review_accept_stage &= reloaded.review_accept_stage;
         self.review_follow_up_stage &= reloaded.review_follow_up_stage;
+        self.releaser_mode = self.releaser_mode.safer(reloaded.releaser_mode);
         refused
     }
 }
@@ -6004,6 +6048,7 @@ mod tests {
             review_request_changes_stage: true,
             review_accept_stage: true,
             review_follow_up_stage: true,
+            releaser_mode: ReleaserMode::DryRun,
             concurrency: 9,
             targets: vec![Target::Leap {
                 version: "16.0".to_string(),
@@ -6022,6 +6067,7 @@ mod tests {
                 "review_request_changes_stage",
                 "review_accept_stage",
                 "review_follow_up_stage",
+                "releaser_mode",
                 "targets",
             ]
         );
@@ -6034,6 +6080,7 @@ mod tests {
         assert!(!reloaded.review_request_changes_stage);
         assert!(!reloaded.review_accept_stage);
         assert!(!reloaded.review_follow_up_stage);
+        assert_eq!(reloaded.releaser_mode, ReleaserMode::Disabled);
         // Non-mode fields reload as written.
         assert_eq!(reloaded.concurrency, 9);
     }

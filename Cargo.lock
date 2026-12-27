@@ -1127,6 +1127,7 @@ dependencies = [
  "fs2",
  "geectl",
  "html5ever",
+ "icu_properties",
  "libc",
  "liblzma",
  "md5",
