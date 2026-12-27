@@ -25780,4 +25780,213 @@ Update foo to 2.0</description>
         assert!(filing.retry_after.is_some());
         assert_eq!(entry.status, "pending");
     }
+
+    /// A queue holding one proven 3-member batch with its one
+    /// pending filing recorded, ready for the submitter.
+    fn batch_submit_queue(testing: bool) -> (Queue, String) {
+        let dry = live();
+        let mut queue = test_queue();
+        for i in 0..3 {
+            let package = format!("pkg{i}");
+            let mut entry = QueueEntry::new(
+                &package,
+                "24.08",
+                "24.12",
+                "repology",
+                &Target::Factory,
+                crate::queue::UpdateKind::Routine,
+            );
+            let files = gate_files();
+            assert!(entry.record_gate_green_stamped(
+                files,
+                crate::provenance::EvidenceProvenance::Attested,
+                crate::test_support::attested_gate_checks()
+            ));
+            assert!(
+                entry.record_gate_identity(&crate::queue::StampIdentity::obs(
+                    &package,
+                    crate::test_support::TEST_SOURCE_SRCMD5,
+                ))
+            );
+            let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+            assert!(
+                entry.record_gate_build_stamped(
+                    "obs",
+                    crate::provenance::EvidenceProvenance::Attested
+                )
+            );
+            assert!(entry.record_gate_review_stamped(
+                &tree[..12],
+                crate::test_support::TEST_GRADER_EVIDENCE_DIGEST,
+                crate::provenance::EvidenceProvenance::Proven
+            ));
+            queue.add(entry, DedupChecks::none(), &dry).expect("add");
+            record_go_verdict(&mut queue, &package, &tree, &dry);
+        }
+        queue.regroup_batches(3, &dry, |_| {
+            crate::batch::DevelResolution::Resolved("KDE:Gear".into())
+        });
+        let batch_id = queue.batches()[0].id.clone();
+        queue.set_batch_branch_project(&batch_id, "home:alice:branches:kde-gear-24.12", &dry);
+        for i in 0..3 {
+            let package = format!("pkg{i}");
+            let tree = queue
+                .find(&package)
+                .unwrap()
+                .gate_stamp
+                .as_ref()
+                .unwrap()
+                .tree
+                .clone();
+            let mut filing = submit_filing_for(&package, tree);
+            filing.source_project = "home:alice:branches:kde-gear-24.12".to_string();
+            filing.target_project = "KDE:Gear".to_string();
+            queue
+                .record_batch_member_filing(&batch_id, &package, filing, &dry)
+                .unwrap();
+        }
+        queue
+            .record_batch_pending_filing(&batch_id, testing, &dry)
+            .unwrap();
+        (queue, batch_id)
+    }
+
+    fn batch_gateway() -> FakeObsGateway {
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.branch_subproject_packages_by_key.insert(
+            "home:alice:branches:kde-gear-24.12".to_string(),
+            Some(vec![
+                "pkg0".to_string(),
+                "pkg1".to_string(),
+                "pkg2".to_string(),
+            ]),
+        );
+        gateway.file_create_request = Ok(Some(("4242".to_string(), Vec::new())));
+        gateway.acting_login = Some("alice".to_string());
+        gateway
+    }
+
+    #[test]
+    fn batch_files_one_multi_action_request_and_mirrors_sr() {
+        let dry = live();
+        let (mut queue, batch_id) = batch_submit_queue(false);
+        let gateway = batch_gateway();
+        let mut cfg = config(Some(1));
+        cfg.home_project = "home:alice".to_string();
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, None, &dry, false).expect("submitter run");
+        assert_eq!(report.direct_filed, 1, "one operation counts once");
+        assert_eq!(
+            report
+                .outcomes
+                .iter()
+                .filter(|o| o.outcome == "filed")
+                .count(),
+            3,
+            "per-member filed outcomes"
+        );
+        let payloads = gateway.file_create_request_payloads.borrow();
+        assert_eq!(payloads.len(), 1, "one POST for the whole batch");
+        assert_eq!(payloads[0].actions().len(), 3);
+        assert!(payloads[0].description().contains("Coordinated release"));
+        drop(payloads);
+        let batch = queue.batch(&batch_id).unwrap();
+        assert_eq!(batch.sr_id.as_deref(), Some("4242"));
+        assert_eq!(batch.status, "done");
+        assert!(batch.action_intent.is_none());
+        let filed_at = batch.filed_at.clone().unwrap();
+        for entry in queue.entries() {
+            assert_eq!(entry.sr_id.as_deref(), Some("4242"));
+            assert_eq!(entry.filed_at.as_deref(), Some(filed_at.as_str()));
+            assert!(entry.action_intent.is_none(), "members carry no intent");
+        }
+        // The shared SR spends the one cap slot.
+        assert!(queue.no_sr_slot_left(Some(1)));
+    }
+
+    #[test]
+    fn batch_testing_hold_then_approve_testing_files() {
+        let dry = live();
+        let (mut queue, batch_id) = batch_submit_queue(true);
+        let gateway = batch_gateway();
+        let mut cfg = config(Some(10));
+        cfg.home_project = "home:alice".to_string();
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, None, &dry, true).expect("submitter run");
+        assert_eq!(report.direct_held, 1);
+        assert_eq!(report.direct_filed, 0);
+        assert!(gateway.file_create_request_payloads.borrow().is_empty());
+        assert_eq!(queue.sr_slots_remaining(Some(10)), Some(10));
+        // Human approval bound to the batch stamp releases it.
+        queue
+            .record_batch_decision(&batch_id, "approve-testing", "tom", &dry)
+            .unwrap();
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, None, &dry, true).expect("submitter run");
+        assert_eq!(report.direct_filed, 1);
+        assert_eq!(
+            queue.batch(&batch_id).unwrap().sr_id.as_deref(),
+            Some("4242")
+        );
+    }
+
+    #[test]
+    fn batch_stamp_mismatch_clears_filing_without_posting() {
+        let dry = live();
+        let (mut queue, batch_id) = batch_submit_queue(false);
+        // Move one member tree after the batch stamp bound it.
+        let mut moved = queue
+            .batch(&batch_id)
+            .unwrap()
+            .member_filings
+            .iter()
+            .find(|f| f.package == "pkg1")
+            .unwrap()
+            .filing
+            .clone();
+        moved.tree = "f".repeat(64);
+        queue
+            .record_batch_member_filing(&batch_id, "pkg1", moved, &dry)
+            .unwrap();
+        // The tree move already invalidated the batch filing.
+        assert!(queue.batch(&batch_id).unwrap().pending_filing.is_none());
+        let gateway = batch_gateway();
+        let mut cfg = config(Some(10));
+        cfg.home_project = "home:alice".to_string();
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, None, &dry, false).expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert!(gateway.file_create_request_payloads.borrow().is_empty());
+    }
+
+    #[test]
+    fn batch_foreign_branch_package_refuses_filing() {
+        let dry = live();
+        let (mut queue, batch_id) = batch_submit_queue(false);
+        let mut gateway = batch_gateway();
+        gateway.branch_subproject_packages_by_key.insert(
+            "home:alice:branches:kde-gear-24.12".to_string(),
+            Some(vec![
+                "pkg0".to_string(),
+                "pkg1".to_string(),
+                "pkg2".to_string(),
+                "foreign".to_string(),
+            ]),
+        );
+        let mut cfg = config(Some(10));
+        cfg.home_project = "home:alice".to_string();
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, None, &dry, false).expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.escalated, 1);
+        assert!(gateway.file_create_request_payloads.borrow().is_empty());
+        let reason = queue
+            .batch(&batch_id)
+            .unwrap()
+            .escalation_reason
+            .clone()
+            .unwrap();
+        assert!(reason.contains("foreign"), "{reason}");
+    }
 }

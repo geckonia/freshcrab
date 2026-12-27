@@ -6,12 +6,21 @@ branch subproject, one worker run, one submission. This document designs
 that route. Solo submissions stay the default; a batch is an additional
 route a set of updates takes only when the grouping signals below hold.
 
-Status: the grouping pass and the batch record (implementation
-step 1) are implemented. Grouping is disabled by default
-(`batch_min_size: 0`) until batch dispatch (step 2) lands:
-members are held from solo dispatch, so enabling grouping
-before the batch can dispatch would stall the release. A lab
-proving the route sets `batch_min_size` explicitly.
+Status: implementation steps 1-6 are implemented and
+`batch_min_size` defaults to 8. The batch dispatches as one
+exclusive unit: member runs drive sequentially in dependency
+order through the shared branch subproject under the batch
+lock, each member keeping its own gate stamp and OCR verdict,
+and the batch files as one multi-action submit request under
+one pending filing, one action intent and one daily-SR-cap
+slot. Step 7 is fake-proven (grouping, exclusive dispatch,
+safe split, hold-all, testing hold and approval, one
+multi-action filing with the SR mirrored to members); the
+live testing-mode proof — a small real batch with
+`batch_min_size` lowered, then a full-size release in testing
+mode — remains. A lab proving the route lowers
+`batch_min_size` explicitly; the first full-size run stays in
+testing mode until a human approves the exact batch stamp.
 
 ## Current state
 
@@ -337,6 +346,21 @@ its first run.
   member depends on the broken one) is the only automatic
   exception; anything else is a human decision through the
   decide surface.
+- Member runs are sequential, not one agent spawn: the
+  per-package collect, gate, grader and stamp machinery is
+  proven per package, so the exclusive batch unit drives
+  unproven members one by one in dependency order and
+  accumulates each proven member filing on the batch. One
+  batch operation, record and filing; member attempts and
+  locks stay untouched while batched.
+- Batch filing is unforced: the downgrade-waiver force is
+  registry-wide and cannot scope to one action of many, so a
+  validator refusal stands, backs off, and escalates at the
+  refusal bound instead of filing forced.
+- The batch SR description lists members inside the
+  validator bounds (headline, per-line and total caps): a
+  very large batch truncates the member list with a count of
+  the remainder rather than refusing to file.
 - Release identity: the from→to pair plus devel project stands
   alone. A collector-supplied release identity is stored as
   corroboration when one exists, but grouping never depends on

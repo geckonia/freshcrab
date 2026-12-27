@@ -18268,7 +18268,14 @@ impl Queue {
                 "cannot record dispatch intent for {package}: run id {run_id:?} is not a valid path/container component"
             )));
         }
-        if entry.lock.is_none() {
+        // A batched member carries no member lock: the batch
+        // lock is the lock that stands for its member run.
+        let batch_locked = entry.batch_id.as_deref().is_some_and(|batch_id| {
+            self.batches
+                .iter()
+                .any(|b| b.id == batch_id && b.lock.is_some())
+        });
+        if entry.lock.is_none() && !batch_locked {
             return Err(QueueError(format!(
                 "cannot record dispatch intent for {package}: entry is not locked"
             )));
