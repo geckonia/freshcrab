@@ -1827,6 +1827,29 @@ impl<'a> ProviderLookup<'a> {
     }
 }
 
+/// Provider entries grouped by binary, first-seen
+/// order: a range requirement's bounds must be
+/// satisfied by one provider binary together, never
+/// split across two provider versions. Indexed by
+/// binary pointer so grouping a ubiquitous name's
+/// provider list stays linear.
+fn group_providers<'p, 'a>(
+    providers: &[(&'p Parsed<'a>, Capability)],
+) -> Vec<(&'p Parsed<'a>, Vec<Capability>)> {
+    let mut grouped: Vec<(&Parsed<'_>, Vec<Capability>)> = Vec::new();
+    let mut at: HashMap<*const Parsed<'_>, usize> = HashMap::new();
+    for (provider, cap) in providers {
+        match at.get(&(*provider as *const Parsed<'_>)) {
+            Some(&idx) => grouped[idx].1.push(cap.clone()),
+            None => {
+                at.insert(*provider as *const Parsed<'_>, grouped.len());
+                grouped.push((provider, vec![cap.clone()]));
+            }
+        }
+    }
+    grouped
+}
+
 /// Whether `requirer`'s requirement resolves through a
 /// provider it can co-install with (or itself). A sole
 /// provider that conflicts with or obsoletes the requirer
@@ -1851,20 +1874,7 @@ fn requirement_satisfied(
     providers: &[(&Parsed<'_>, Capability)],
     index: &TargetIndex,
 ) -> Option<bool> {
-    // Group provider entries by binary: a range
-    // requirement's bounds must be satisfied by one
-    // provider binary together, never split across two
-    // provider versions.
-    let mut grouped: Vec<(&Parsed<'_>, Vec<Capability>)> = Vec::new();
-    for (provider, cap) in providers {
-        match grouped
-            .iter_mut()
-            .find(|(seen, _)| std::ptr::eq(*seen, *provider))
-        {
-            Some((_, caps)) => caps.push(cap.clone()),
-            None => grouped.push((provider, vec![cap.clone()])),
-        }
-    }
+    let grouped = group_providers(providers);
     let mut unknown = false;
     for (provider, caps) in &grouped {
         if !std::ptr::eq(*provider, requirer) && !arch_in_cell(cell_arch, &provider.pkg.arch) {
@@ -3061,16 +3071,7 @@ fn judge_cell_inner(
                 continue;
             }
             let entries = lookup.providers(req.name(), true);
-            let mut grouped: Vec<(&Parsed<'_>, Vec<Capability>)> = Vec::new();
-            for (provider, cap) in &entries {
-                match grouped
-                    .iter_mut()
-                    .find(|(seen, _)| std::ptr::eq(*seen, *provider))
-                {
-                    Some((_, caps)) => caps.push(cap.clone()),
-                    None => grouped.push((provider, vec![cap.clone()])),
-                }
-            }
+            let grouped = group_providers(&entries);
             let satisfying: Vec<&Parsed<'_>> = grouped
                 .iter()
                 .filter(|(provider, caps)| {
@@ -3230,16 +3231,7 @@ fn judge_cell_inner(
             .filter(|req| replaced_names.contains(req.name()))
         {
             let entries = lookup.providers(req.name(), true);
-            let mut grouped: Vec<(&Parsed<'_>, Vec<Capability>)> = Vec::new();
-            for (provider, cap) in &entries {
-                match grouped
-                    .iter_mut()
-                    .find(|(seen, _)| std::ptr::eq(*seen, *provider))
-                {
-                    Some((_, caps)) => caps.push(cap.clone()),
-                    None => grouped.push((provider, vec![cap.clone()])),
-                }
-            }
+            let grouped = group_providers(&entries);
             for (provider, caps) in &grouped {
                 if req.satisfied_by_provider(caps) == Some(true)
                     && !std::ptr::eq(*provider, *requirer)
