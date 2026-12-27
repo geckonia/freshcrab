@@ -1567,16 +1567,15 @@ fn ingest_poll_items_with_vars(
         // whether the checks passed cannot judge the head either.
         // Review/check state is GitHub-only; the head also rides
         // GitLab records as their act binding.
-        if item.forge == ForgeKind::GitLab {
-            // The GitLab head rides the record the same way: it
-            // is the binding the act surface re-proves before
-            // writing. Review/check state stays GitHub-only.
-            record.head = item.head.clone();
-        }
-        if item.forge == ForgeKind::GitHub {
+        if matches!(item.forge, ForgeKind::GitHub | ForgeKind::GitLab) {
+            // One direct-forge ingest shape: head binding, asks,
+            // assignees, and review/check state ride the record
+            // the same way on both forges — the shared core
+            // reads one shape, never per-forge copies.
             record.head = item.head.clone();
             record.asked_reviewers = item.asked_reviewers.clone();
             record.asked_teams = item.asked_teams.clone();
+            record.assignees = item.assignees.clone();
             record.review_state = item.review_state.clone();
             record.review_sha = item.review_sha.clone();
             record.reviews = item

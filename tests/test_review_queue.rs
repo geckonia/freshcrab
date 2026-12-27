@@ -10,7 +10,7 @@ use freshcrab::config::Config;
 use freshcrab::queue::{Queue, QueueEntry, UpdateKind};
 use freshcrab::review_queue::{
     ActionBudget, Instance, OwnFiling, ReviewBinding, ReviewQueue, ReviewRecord, Ruleset,
-    classify_records, comment_on, discover_on, own_filings, request_changes_on,
+    classify_records, comment_on, discover_on, obs_stamp_key, own_filings, request_changes_on,
 };
 use freshcrab::target::Target;
 use freshcrab::test_support::{FakeSource, dry, live};
@@ -430,9 +430,32 @@ fn request_changes_stage_posts_once_across_runs() {
             "author": {"author": "someone", "is_own_filing": false, "is_package_maintainer": true},
             "package": {"package": "foo", "is_excluded": false, "is_security": false, "cve_ids": []},
             "server": {"status": "open", "draft": false, "mergeable": null},
-            "read_errors": []
+            "read_errors": [],
+            "stamp_inputs": {
+                "id": "42",
+                "creator": "someone",
+                "actions": [],
+                "source_srcmd5": "srcmd5",
+                "source_files": {},
+                "target_exists": true,
+                "target_files": {}
+            }
         });
         queue.set_signal_snapshot("default", "obs:42", snapshot);
+        // The test rule is not mechanical: the autonomous gate
+        // acts only under an exact-binding OCR PASS.
+        let key = obs_stamp_key(
+            "42",
+            "someone",
+            &[],
+            "srcmd5",
+            &std::collections::BTreeMap::new(),
+            true,
+            &std::collections::BTreeMap::new(),
+        );
+        queue
+            .record_verdict("default", "obs:42", "contributor", "PASS", "ocr", &key)
+            .unwrap();
         queue.save(&live_run).unwrap();
     }
     {

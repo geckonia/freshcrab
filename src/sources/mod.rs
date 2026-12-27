@@ -465,6 +465,35 @@ pub struct SourceItem {
     pub check_sha: String,
 }
 
+/// One direct-forge (GitHub/GitLab) detail read: the fresh
+/// server state the shared review-queue core classifies and
+/// acts on. The per-forge adapters fill this one shape; no
+/// classification, cap, dedup, canary, authority, OCR-state,
+/// escalation, or audit logic lives in an adapter. `state` is
+/// normalized to `open` or the forge's terminal spelling;
+/// `review_state` / `check_state` use the record vocabulary
+/// (`approved` | `changes_requested` | `asked_pending` |
+/// `none` | `stale` and `failed` | `pending` | `success` |
+/// `none` | `stale`), empty when unread. `draft` / `mergeable`
+/// are `None` when the forge did not say — unknown, never a
+/// guessed false/true.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DirectDetail {
+    pub state: String,
+    pub head: String,
+    pub draft: Option<bool>,
+    pub mergeable: Option<bool>,
+    pub author: String,
+    pub title: String,
+    pub asked_reviewers: Vec<String>,
+    pub asked_teams: Vec<String>,
+    pub assignees: Vec<String>,
+    pub review_state: String,
+    pub reviews: Vec<SourceReview>,
+    pub check_state: String,
+    pub checks: Vec<SourceCheck>,
+}
+
 impl SourceItem {
     /// An item with the fields every poll carries; the rest
     /// (instance URL, assignees, asks, head, review/check state)
