@@ -1,10 +1,15 @@
 # Leap and CVE validation
 
 freshcrab validates CVEs and submits updates to Leap beside
-Factory. The Leap watcher produces security entries for the
-configured `leap_cves` on a maintained Leap release, in testing
-mode; the CVE data-source integration (fetching the CVE list
-from the SUSE CVE database) is the remaining producer work.
+Factory. Several targets run together (Factory beside a Leap
+release, or two Leap releases): queue entries are keyed by
+(target, package, instance), so a Factory routine entry and a
+Leap security entry for one package coexist, and the
+dispatcher drains security entries first across targets. The
+Leap watcher produces security entries for the configured
+`leap_cves` on a maintained Leap release, in testing mode; the
+CVE data-source integration (fetching the CVE list from the
+SUSE CVE database) is the remaining producer work.
 Leap maintenance filing is implemented in the worker
 (see "Worker brief changes for Leap" below): the forge routes by
 release (`Target::maintenance_route`, one helper shared by the
@@ -159,10 +164,16 @@ CVE validation needs two inputs per (Leap release, package):
   fixed / Released / Not affected), the SUSE Bugzilla entries, and
   the SUSE Security Advisories (`SUSE-SU-...`) that delivered the
   fix. That table is the per-product, per-package answer to "does
-  this CVE affect us, and is it fixed". The exact machine-readable
-  access to it (API vs the per-CVE pages) is still open — verify an
-  endpoint before assuming it; until it lands, the operator list
-  is the CVE input and no endpoint is assumed.
+  this CVE affect us, and is it fixed". SUSE publishes CSAF/VEX
+  documents (one JSON document per CVE under
+  `ftp.suse.com/pub/projects/security/csaf-vex/`), and a probed
+  document is valid CSAF 2.0 — but it names SLE products only,
+  with no openSUSE Leap product, and the tree is keyed by CVE
+  id: discovering which CVEs affect a Leap package would mean
+  scanning the whole tree or guessing the Leap product naming,
+  neither of which is proven. Until a Leap-mapped,
+  package-addressable source is verified, the operator list is
+  the CVE input and no endpoint is assumed.
 - **The package changelog: what the Leap package actually
   contains.** The `.changes` file from OBS for the package on the
   Leap project (authenticated read — same as the Factory
@@ -190,27 +201,31 @@ incident for 15.6, a Gitea pull request for git-maintained 16.x (see
 (`"factory"`, `"leap-16.0"`, `"leap-15.6"`), with `obs_project()`
 (`openSUSE:Factory`, `openSUSE:Leap:16.0`) and `is_implemented()`
 (Factory, and a Leap release with a maintenance route). Config
-carries a `targets:` list (default `[factory]`). Exactly one
-target runs: queue entries are keyed by package, so a Factory
-and a Leap entry for one package would collide on one entry —
-the startup gate refuses more than one target, a Leap target
+carries a `targets:` list (default `[factory]`). Several
+targets run together: queue entries are keyed by (target,
+package, instance), and identity, dedup, refresh, locks, SR
+reservations, and queue-file compaction all carry the target.
+The startup gate refuses a duplicated target, any Leap target
 outside testing mode, and a Leap target without listed CVEs
-and an explicit package list. A discovery entry whose package
-is already queued live for another target is skipped with a
-warning, never refreshed into the other target's work; a
-terminal (done/cancelled) entry is finished work and refreshes
-in place into the new target's entry, with testing graduation
-reset — proof earned filing one target never releases the
-other target's testing hold. A Leap entry holds for testing
-review whatever run files it, so one left in the queue across
-a restart onto Factory cannot file live.
+and an explicit package list (the list bounds every target's
+sweep while a Leap target runs); `leap_cves` without a Leap
+target is refused. A discovery entry queues beside a live or
+terminal entry for another target, never refreshing into the
+other target's work; testing graduation is per entry, so proof
+earned filing one target never releases another target's
+testing hold. A Leap entry holds for testing review whatever
+run files it, so one left in the queue across a restart onto
+Factory cannot file live. A package-only operator lookup
+(claim, heartbeat, event, decision) that matches several
+targets acts on none of them, unless a decision fingerprint
+answers exactly one entry.
 
 ### CVE validation step in the pipeline
 
 Where it sits: the watcher, per target.
 
 ```
-watcher (one target)
+watcher (each configured target, per package)
   Factory: collectors -> confirm -> version compare -> queue entry
   Leap:    listed CVEs -> Leap spec + changelog -> collectors ->
            confirm -> backport-aware policy -> security entry
@@ -237,11 +252,11 @@ builds on the same rule.
 
 Queue entries carry a kind — `Routine` (version bump) or `Security`
 (CVE-driven). `Queue::pending()` returns security entries before
-routine ones, keeping insertion order within a kind. The dispatcher
-drains security entries first, and the daily SR cap is
-consumed by security entries first. The Factory path is routine-only;
-the ordering rule is in place, so CVE-driven
-entries slot in above routine ones.
+routine ones across every target, keeping insertion order within
+a kind. The dispatcher drains security entries first, and the
+daily SR cap is one global cap consumed by security entries
+first; a reservation belongs to its (target, package, instance),
+so releasing one target's slot never frees another's.
 
 ### Worker brief changes for Leap
 
@@ -364,17 +379,21 @@ change, not in the gates:
 - `src/cve.rs` — `CveId` (re-exported from geectl), the
   `changelog_names_cve` check, and `unfixed_cves`. No validator
   trait seam: the Leap integration builds on the rule directly.
-- `src/watcher.rs` — the watcher carries its `target`, the
-  listed `leap_cves`, and a replaceable `policy` (`with_policy`,
-  tests). An unmaintained Leap release fails loudly before any
+- `src/watcher.rs` — the watcher carries its `targets` list,
+  the listed `leap_cves`, and a replaceable `policy`
+  (`with_policy`, tests), and checks each package once per
+  target. An unmaintained Leap release fails loudly before any
   network I/O.
 - `src/factory.rs` — the project-parameterized OBS reads
   (`get_spec_from`, `get_changes_from`, `get_service_from`,
   `list_packages_from`) the Leap watcher reads the Leap project
   through; the Factory forms wrap them.
 - `src/queue.rs` — entries carry `target`, `kind`
-  (`UpdateKind::Routine` / `UpdateKind::Security`), and `cves`;
-  `pending()` orders security first. A same-version security
+  (`UpdateKind::Routine` / `UpdateKind::Security`), and `cves`,
+  keyed by (target, package, instance); the `*_for_target`
+  mutators name the target, and the package-only forms act
+  only when the pair is unambiguous. `pending()` orders
+  security first across targets. A same-version security
   re-check whose CVE set moved refreshes the queued entry's
   set in place (grow or shrink), preserving queue position,
   status, attempts, lock, and pending filing; an unchanged
@@ -384,9 +403,9 @@ change, not in the gates:
   `[factory]`) and `leap_cves:`; `Config::validate_targets` is
   the startup gate, and a config reload cannot switch targets
   or change the Leap scope (the mode boundary holds the startup
-  target list, the listed CVEs, and — for a Leap target — the
-  explicit package list, and refuses an exclusion naming a
-  listed Leap package; changing them takes a restart).
+  target list, the listed CVEs, and — when a Leap target runs
+  — the explicit package list, and refuses an exclusion naming
+  a listed Leap package; changing them takes a restart).
 
 ## Remaining work
 
@@ -394,13 +413,21 @@ change, not in the gates:
   the SUSE CVE database; the changelog read and the rule are in
   place), including a CVE fixed only in an unreleased commit or
   a same-version patch, which the newer-upstream policy does
-  not produce.
+  not produce. The CSAF/VEX tree is verified machine-readable
+  per CVE but carries no proven Leap product mapping and no
+  package-addressable discovery (see "CVE sources"), so the
+  operator `leap_cves:` list stays the input until that is
+  proven.
 - Live verification of the maintenance path end to end, and the
   maintenance-discovery question above (listing vs explicit
   `:Update` branch). Leap runs in testing mode until it lands:
   filings hold for human approval.
-- More than one target at once (Factory beside Leap, or two
-  Leap releases): the queue entry identity must carry the
-  target first.
 - A maintained-only Leap scope: the explicit `packages:` list
-  is the Leap sweep scope.
+  is the Leap sweep scope. Listing the Leap project
+  (`list_packages_from`) returns the whole project, not a
+  maintained-only set, and a not-SLE membership verdict proves
+  the community route, not that a package is maintained — so
+  no derived scope is claimed until a maintained-only read is
+  proven; the explicit list stays required, and an unread or
+  empty derivation must fail closed rather than widen the
+  sweep.
