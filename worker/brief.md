@@ -62,7 +62,8 @@ step in that record, with its decision applied, instead of starting cold.
 1. **Branch from the devel project.** Branch the package from its devel
    project (never from openSUSE:Factory directly) into the per-submission
    branch subproject named in the assignment (`Branch project:`) — one
-   subproject per submission, holding only this one package. Never branch
+   subproject per submission, holding this one package (batch:
+   shared, siblings belong, batch section governs). Never branch
    directly into the home project, and never into a shared
    `home:<user>:branches:<devel project>` subproject: sibling branched
    packages and shared config in either can leak into the build. Branch

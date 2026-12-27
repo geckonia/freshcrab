@@ -1249,6 +1249,10 @@ pub fn render_opencode_brief(
         plan.target,
         run_id,
     );
+    let assignment = match &plan.batch {
+        Some(batch) => format!("{assignment}{}\n", batch.brief_section(&plan.package)),
+        None => assignment,
+    };
     format!(
         "{assignment}{}",
         strip_handover_variant_appendices(brief_md)
