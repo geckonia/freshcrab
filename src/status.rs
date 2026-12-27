@@ -5798,7 +5798,7 @@ mod tests {
             key: "default:obs:1".to_string(),
             alias: "default".to_string(),
             target: "home:alice/foo".to_string(),
-            reason: "OCR NO-GO on tree abc: finding excerpt".to_string(),
+            reason: "OCR NO-GO on tree abc: SECRET finding excerpt".to_string(),
             first_seen: String::new(),
             last_seen: String::new(),
         };
@@ -5806,6 +5806,7 @@ mod tests {
             unknown_item_row(&item),
             "default:obs:1 (home:alice/foo): OCR NO-GO (see OCR findings)"
         );
+        assert!(!unknown_item_row(&item).contains("SECRET"));
         // Ordinary discovery text crosses verbatim.
         let ordinary = UnknownItemRecord {
             reason: "target repository is not project/package".to_string(),
