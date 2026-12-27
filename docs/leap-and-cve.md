@@ -318,7 +318,13 @@ change, not in the gates:
   neither maintained-instance discovery for an SLE update
   project nor an SLE maintenance target is proven live (see
   the caveat below), so the refusal with the redirect named
-  is the routing, not a claimed SLE filing. The forward hop
+  is the routing, not a claimed SLE filing. The incident
+  target proof is fail-closed (`sle_incident_target`): only
+  a server-recorded `OBS:UpdateProject` matching the derived
+  sibling proves a target — no recorded value, a mismatch,
+  or an unproven project shape refuses, and a proven target
+  alone still files nothing until discovery and the incident
+  shape are proven live. The forward hop
   to Factory carries geectl's own live SLE/SLFO filing
   refusal.
   - **Live verification caveat (2026-11-21).** The path is
