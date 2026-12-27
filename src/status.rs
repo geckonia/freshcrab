@@ -4,7 +4,8 @@
 //! STALE checks on the OBS rows. Store-read sections stream
 //! first, before any forge read; then the live view. First, a
 //! held-filings section lists the testing-mode filings the
-//! submitter held for human review, and a batches section lists
+//! submitter held for human review (solo filings and held
+//! batch filings alike), and a batches section lists
 //! the batched coordinated-release records (members, branch
 //! subproject, stamp, combined verdict, pending filing, SR id)
 //! the batch proof evidence record is read from:
@@ -13,10 +14,16 @@
 //! state. Below it, an escalated section lists the entries the
 //! daemon parked for human triage, with the escalation reason —
 //! so a content-silence escalation shows its frozen step there —
-//! alongside escalated review records. `--packages` narrows the
-//! entries only: review records carry no package, so they render
+//! alongside escalated review records and escalated batches
+//! (a batch escalation leaves member state untouched, so the
+//! batch record is the only place it stands). `--packages`
+//! narrows the entries and batches (a batch matches through any
+//! member): review records carry no package, so they render
 //! unfiltered. Below it, an in-progress section lists the items
-//! holding a live assignment lock with the lock's step and refs,
+//! holding a live assignment lock with the lock's step and refs
+//! (a batch run holds its lock on the batch record, member
+//! locks empty, and an unfinished spawn with no lock stands
+//! there too),
 //! and a parked section lists the escalated review records with
 //! their reconciliation state.
 //! Below it, an orphaned section lists the review records whose
@@ -1699,6 +1706,8 @@ fn open_item_json(entry: &QueueEntry, now: u64) -> serde_json::Value {
     serde_json::json!({
         "package": entry.package,
         "batch_id": entry.batch_id,
+        "sr_id": entry.sr_id,
+        "filed_at": entry.filed_at,
         "instance": entry.instance,
         "status": entry.status,
         "phase": Queue::board_phase(entry),
@@ -1756,9 +1765,12 @@ fn open_item_json(entry: &QueueEntry, now: u64) -> serde_json::Value {
 /// named packages, and `batches` lists the batched
 /// coordinated-release records with a member in the filter
 /// (every batch unfiltered): the batch proof evidence record
-/// (batch id, branch subproject, member stamps' combined
-/// stamp, verdict, pending filing, SR id, budget-charged
-/// members) reads from here, never from the raw queue store;
+/// (batch id, branch subproject, per-member filing trees the
+/// combined stamp recomputes from, verdict, pending filing,
+/// the one worker run, the daily-SR-cap count, the scaled
+/// observer reservation amount and its committed portion, and
+/// the SR id mirrored onto every member, done members
+/// included) reads from here, never from the raw queue store;
 /// the budget and in-flight answers are global
 /// and ignore it. `queue_error` names the queue load failure, or
 /// is `null` when the store read — an unreadable store reads as
@@ -1806,6 +1818,18 @@ pub fn run_status_json(
     };
     let counts = serde_json::json!({
         "batches": batches.len(),
+        "batches_in_progress": batches
+            .iter()
+            .filter(|batch| batch_in_progress(batch))
+            .count(),
+        "batches_escalated": batches
+            .iter()
+            .filter(|batch| batch.status == "escalated")
+            .count(),
+        "batches_held_filings": batches
+            .iter()
+            .filter(|batch| batch_held_filing(batch))
+            .count(),
         "open": open.len(),
         "pending": open.iter().filter(|entry| entry.status == "pending").count(),
         "in_progress": open.iter().filter(|entry| entry.status == "in_progress").count(),
@@ -1841,7 +1865,10 @@ pub fn run_status_json(
         || !in_flight.is_empty();
     let verdict = data.verdict();
     let mut doc = serde_json::json!({
-        "batches": batches.iter().map(|batch| batch_json(batch)).collect::<Vec<_>>(),
+        "batches": batches
+            .iter()
+            .map(|batch| batch_json(batch, &data))
+            .collect::<Vec<_>>(),
         "open": null,
         "counts": counts,
         "budget": budget,
@@ -2113,6 +2140,57 @@ pub fn in_progress_records(reviews: &[ReviewRecord]) -> Vec<(&ReviewRecord, &Ite
         .collect()
 }
 
+/// Whether a batch filing is held for testing review: the
+/// batch testing mark stands and its one pending filing is
+/// still recorded. Members carry no pending filing of their
+/// own while batched, so the held-filings predicate over
+/// entries alone reads a held batch as "none held".
+pub fn batch_held_filing(batch: &BatchRecord) -> bool {
+    batch.testing && batch.pending_filing.is_some()
+}
+
+/// The testing-held batch filings, with their filing.
+pub fn held_batch_filings(batches: &[BatchRecord]) -> Vec<(&BatchRecord, &PendingFiling)> {
+    batches
+        .iter()
+        .filter(|batch| batch_held_filing(batch))
+        .filter_map(|batch| batch.pending_filing.as_ref().map(|filing| (batch, filing)))
+        .collect()
+}
+
+/// The batches the daemon parked for human triage.
+/// `escalate_batch` leaves member state untouched, so the
+/// escalated predicate over entries alone reads an escalated
+/// batch as "none escalated".
+pub fn escalated_batches(batches: &[BatchRecord]) -> Vec<&BatchRecord> {
+    batches
+        .iter()
+        .filter(|batch| batch.status == "escalated")
+        .collect()
+}
+
+/// Whether a batch run is in progress: its assignment lock
+/// stands (member locks stay empty while batched) or its one
+/// worker spawn is unfinished beside no lock — the same two
+/// legs the in-flight gate counts, so the in-progress section
+/// and the restart gate cannot disagree mid-batch.
+pub fn batch_in_progress(batch: &BatchRecord) -> bool {
+    batch.lock.is_some()
+        || batch
+            .spawn_record
+            .as_ref()
+            .is_some_and(|spawn| !spawn.finished)
+}
+
+/// The batches with a run in progress (see
+/// `batch_in_progress`).
+pub fn in_progress_batches(batches: &[BatchRecord]) -> Vec<&BatchRecord> {
+    batches
+        .iter()
+        .filter(|batch| batch_in_progress(batch))
+        .collect()
+}
+
 /// The parked review records: the escalated records with their
 /// reconciliation state. Parked is the same set as
 /// `escalated_records` — the two sections render the same records
@@ -2169,7 +2247,17 @@ fn held_filings_section(data: &StatusData, packages: Option<&[String]>) -> Strin
             })
         })
         .collect();
-    if held.is_empty() {
+    // A testing-held batch pending filing is the same review
+    // surface: members carry no pending filing of their own,
+    // so without the batch rows the section reads "none held"
+    // over a held coordinated release. The packages filter
+    // reaches a batch through any member, like the batches
+    // section.
+    let held_batches: Vec<(&BatchRecord, &PendingFiling)> = held_batch_filings(queue.batches())
+        .into_iter()
+        .filter(|(batch, _)| batch_matches_filter(batch, filter.as_ref()))
+        .collect();
+    if held.is_empty() && held_batches.is_empty() {
         out.push_str(&format!(
             "== held filings (store-read from {}): none held\n",
             strip_newlines(&data.queue_path)
@@ -2179,12 +2267,76 @@ fn held_filings_section(data: &StatusData, packages: Option<&[String]>) -> Strin
     out.push_str(&format!(
         "== held filings (store-read from {}): {} held\n",
         strip_newlines(&data.queue_path),
-        held.len()
+        held.len() + held_batches.len()
     ));
     for (entry, filing) in held {
         out.push_str(&format!("{}\n", held_row(entry, filing)));
     }
+    for (batch, filing) in held_batches {
+        out.push_str(&format!("{}\n", held_batch_row(batch, filing)));
+    }
     out
+}
+
+/// The gate verdict of a held batch filing, judged from the
+/// store alone like `held_gate_verdict`: no batch stamp reads
+/// "no stamp", a stamp that does not bind the filing tree (or
+/// no combined verdict on it) reads STALE, a combined NO-GO
+/// reads NO-GO, and a clean GO reads GREEN with its
+/// provenance — attested evidence never reads as proven.
+fn held_batch_gate_verdict(batch: &BatchRecord, filing: &PendingFiling) -> String {
+    let Some(stamp) = &batch.batch_stamp else {
+        return "no stamp".to_string();
+    };
+    if stamp != &filing.tree {
+        return "STALE".to_string();
+    }
+    match &batch.ocr_verdict {
+        Some(verdict) if verdict.tree() == filing.tree => match verdict.kind() {
+            crate::worker::OcrVerdictKind::Go => format!(
+                "GREEN/{}",
+                if verdict.is_daemon_proven() {
+                    "daemon-proven"
+                } else {
+                    "attested"
+                }
+            ),
+            crate::worker::OcrVerdictKind::NoGo => "NO-GO".to_string(),
+        },
+        _ => "STALE".to_string(),
+    }
+}
+
+/// One held batch filing, one line, in the held-row shape: the
+/// `batch:<id>` fingerprint `freshcrab decide` answers, kind,
+/// target, tree (first 12 hex), gate verdict, branch
+/// subproject, the member set, and whether the exact stamp is
+/// already approved or still awaiting review. Store-controlled
+/// fields render stripped, like the solo held rows.
+fn held_batch_row(batch: &BatchRecord, filing: &PendingFiling) -> String {
+    let tree = filing.tree.get(..12).unwrap_or(&filing.tree);
+    let state = if batch.testing_approved_stamp.as_deref() == Some(filing.tree.as_str()) {
+        "approved"
+    } else {
+        "awaiting review"
+    };
+    format!(
+        "batch:{} {} {} tree {} gate {} branch {} members [{}] fingerprint batch:{} {}",
+        strip_newlines(&batch.id),
+        strip_newlines(&filing.kind),
+        strip_newlines(&filing.target_project),
+        strip_newlines(tree),
+        held_batch_gate_verdict(batch, filing),
+        strip_newlines(&filing.source_project),
+        batch
+            .members
+            .iter()
+            .map(|member| strip_newlines(member))
+            .collect::<Vec<_>>()
+            .join(","),
+        strip_newlines(&batch.id),
+        state
+    )
 }
 
 /// Whether a batch renders under the `--packages` filter: no
@@ -2235,29 +2387,88 @@ fn batches_section(data: &StatusData, packages: Option<&[String]>) -> String {
         batches.len()
     );
     for batch in batches {
-        out.push_str(&format!("{}\n", batch_row(batch)));
+        out.push_str(&format!("{}\n", batch_row(batch, data)));
     }
     out
+}
+
+/// The daily-SR-cap evidence beside a batch: the configured
+/// cap, the distinct SRs filed today (the counter the cap
+/// gates read, so a filed batch moving it by exactly one is
+/// visible), the slots reserved in this store read, and the
+/// slots remaining. One computation for the text row and the
+/// JSON record, so the two surfaces cannot disagree.
+struct BatchCapEvidence {
+    cap: Option<u32>,
+    filed_today: usize,
+    reserved_slots: usize,
+    remaining: Option<u32>,
+}
+
+fn batch_cap_evidence(data: &StatusData) -> Option<BatchCapEvidence> {
+    let queue = data.queue.as_ref()?;
+    let cap = data.config.daily_sr_cap;
+    Some(BatchCapEvidence {
+        cap,
+        filed_today: queue.srs_filed_today(),
+        reserved_slots: queue.reserved_sr_slots(),
+        remaining: queue.cap_remaining(cap),
+    })
+}
+
+/// The scaled observer reservation evidence beside a batch:
+/// the members whose scaled estimate already committed, the
+/// whole scaled estimate for the member set, and the
+/// committed portion for the charged members. Priced from the
+/// config settings through the same estimate math the
+/// dispatcher reserves and commits
+/// (`ObserverSettings::batch_estimate_portion`), so the
+/// amount movement reads from status without the ledger or
+/// the raw queue store. Charged names outside the standing
+/// member set (a split-out member charged before it left) do
+/// not price this batch's portion.
+struct BatchReservationEvidence {
+    charged_members: Vec<String>,
+    scaled: crate::observer::TokenUsage,
+    committed: crate::observer::TokenUsage,
+}
+
+fn batch_reservation_evidence(batch: &BatchRecord, data: &StatusData) -> BatchReservationEvidence {
+    let charged_members: Vec<String> = batch
+        .budget_charged
+        .iter()
+        .filter(|member| batch.members.contains(member))
+        .cloned()
+        .collect();
+    let settings = &data.config.observer;
+    BatchReservationEvidence {
+        scaled: settings.batch_action_unit_estimate(batch.members.len()),
+        committed: settings.batch_estimate_portion(0, charged_members.len()),
+        charged_members,
+    }
 }
 
 /// One batch, one line. Store-controlled fields render
 /// stripped, like the held-filings rows: a newline in a member
 /// or project name would forge rows in the operator view.
 /// Absent legs read as a dash, never as proven: no stamp, no
-/// verdict, no pending filing and no SR id are exactly the
-/// NOT-PROVEN shape the proof record must state.
-fn batch_row(batch: &BatchRecord) -> String {
+/// verdict, no pending filing, no spawn and no SR id are
+/// exactly the NOT-PROVEN shape the proof record must state.
+/// The escalation reason renders on the row, like the
+/// escalated section: the status word alone does not say why
+/// the batch waits on a human.
+fn batch_row(batch: &BatchRecord, data: &StatusData) -> String {
     let dash = |value: &Option<String>| {
         value
             .as_deref()
             .map(strip_newlines)
-            .unwrap_or_else(|| "—".to_string())
+            .unwrap_or_else(|| "\u{2014}".to_string())
     };
     let stamp = batch
         .batch_stamp
         .as_deref()
         .map(|stamp| strip_newlines(stamp.get(..12).unwrap_or(stamp)))
-        .unwrap_or_else(|| "—".to_string());
+        .unwrap_or_else(|| "\u{2014}".to_string());
     let verdict = match &batch.ocr_verdict {
         Some(verdict) => format!(
             "{}/{}{}",
@@ -2272,7 +2483,7 @@ fn batch_row(batch: &BatchRecord) -> String {
                 "/attested"
             }
         ),
-        None => "—".to_string(),
+        None => "\u{2014}".to_string(),
     };
     let filing = match &batch.pending_filing {
         Some(filing) => format!(
@@ -2287,15 +2498,38 @@ fn batch_row(batch: &BatchRecord) -> String {
                 .join(","),
             strip_newlines(&filing.target_project)
         ),
-        None => "—".to_string(),
+        None => "\u{2014}".to_string(),
     };
     let proven: Vec<String> = batch
         .member_filings
         .iter()
         .map(|filing| strip_newlines(&filing.package))
         .collect();
+    let spawn = match &batch.spawn_record {
+        Some(spawn) => format!(
+            "{}/{}",
+            strip_newlines(&spawn.run_id),
+            if spawn.finished {
+                "finished"
+            } else {
+                "unfinished"
+            }
+        ),
+        None => "\u{2014}".to_string(),
+    };
+    let reservation = batch_reservation_evidence(batch, data);
+    let cap = match batch_cap_evidence(data) {
+        Some(cap) => format!(
+            "{}/{}",
+            cap.filed_today,
+            cap.cap
+                .map(|cap| cap.to_string())
+                .unwrap_or_else(|| "unlimited".to_string())
+        ),
+        None => "\u{2014}".to_string(),
+    };
     format!(
-        "batch {} {} {} {} members [{}] proven [{}] branch {} stamp {} verdict {} filing {} testing {} sr {} fingerprint batch:{}{}",
+        "batch {} {} {} {} members [{}] proven [{}] branch {} stamp {} verdict {} filing {} testing {} sr {} fingerprint batch:{} spawn {} charged [{}] cap {} reservation {}/{} tokens{}{}",
         strip_newlines(&batch.id),
         strip_newlines(&batch.status),
         strip_newlines(&batch.release_key()),
@@ -2314,17 +2548,36 @@ fn batch_row(batch: &BatchRecord) -> String {
         if batch.testing { "held" } else { "no" },
         dash(&batch.sr_id),
         strip_newlines(&batch.id),
+        spawn,
+        reservation
+            .charged_members
+            .iter()
+            .map(|member| strip_newlines(member))
+            .collect::<Vec<_>>()
+            .join(","),
+        cap,
+        reservation.committed.input,
+        reservation.committed.output,
         match &batch.blocking_member {
             Some(member) => format!(" blocked-by {}", strip_newlines(member)),
             None => String::new(),
-        }
+        },
+        escalation_reason_suffix(batch.escalation_reason.as_deref())
     )
 }
 
 /// One batch as the `status --json` evidence record: every leg
 /// the batch proof names, with absent legs `null` — never an
-/// attested stand-in for a leg that has not run.
-fn batch_json(batch: &BatchRecord) -> serde_json::Value {
+/// attested stand-in for a leg that has not run. The member
+/// filing trees let the combined `batch_stamp` recompute from
+/// this document alone; `member_sr_ids` carries the SR id
+/// mirrored onto every member (done members included, who
+/// leave the open list); `spawn_record` names the one worker
+/// run; `daily_sr_cap` and `observer_reservation` carry the
+/// cap count and the scaled reservation amount movement.
+fn batch_json(batch: &BatchRecord, data: &StatusData) -> serde_json::Value {
+    let cap = batch_cap_evidence(data);
+    let reservation = batch_reservation_evidence(batch, data);
     serde_json::json!({
         "id": batch.id,
         "status": batch.status,
@@ -2337,6 +2590,31 @@ fn batch_json(batch: &BatchRecord) -> serde_json::Value {
             .iter()
             .map(|filing| filing.package.clone())
             .collect::<Vec<_>>(),
+        "member_filings": batch.member_filings.iter().map(|filing| {
+            serde_json::json!({
+                "package": filing.package,
+                "filing": {
+                    "kind": filing.filing.kind,
+                    "source_project": filing.filing.source_project,
+                    "source_packages": filing.filing.source_packages,
+                    "target_project": filing.filing.target_project,
+                    "tree": filing.filing.tree,
+                },
+            })
+        }).collect::<Vec<_>>(),
+        "member_sr_ids": batch.members.iter().map(|member| {
+            let entry = data.queue.as_ref().and_then(|queue| {
+                queue.entries().iter().find(|entry| {
+                    &entry.package == member && entry.batch_id.as_deref() == Some(batch.id.as_str())
+                })
+            });
+            serde_json::json!({
+                "package": member,
+                "sr_id": entry.and_then(|entry| entry.sr_id.clone()),
+                "filed_at": entry.and_then(|entry| entry.filed_at.clone()),
+                "status": entry.map(|entry| entry.status.clone()),
+            })
+        }).collect::<Vec<_>>(),
         "member_outcomes": batch.member_outcomes.iter().map(|outcome| {
             serde_json::json!({
                 "package": outcome.package,
@@ -2371,8 +2649,31 @@ fn batch_json(batch: &BatchRecord) -> serde_json::Value {
         "testing_approved_stamp": batch.testing_approved_stamp,
         "sr_id": batch.sr_id,
         "filed_at": batch.filed_at,
+        "spawn_record": batch.spawn_record.as_ref().map(|spawn| {
+            serde_json::json!({
+                "run_id": spawn.run_id,
+                "finished": spawn.finished,
+                "started_at": spawn.started_at,
+                "backend": spawn.backend.as_str(),
+            })
+        }),
         "attempts": batch.attempts,
         "budget_charged": batch.budget_charged,
+        "daily_sr_cap": cap.as_ref().map(|cap| {
+            serde_json::json!({
+                "cap": cap.cap,
+                "filed_today": cap.filed_today,
+                "reserved_slots": cap.reserved_slots,
+                "remaining": cap.remaining,
+            })
+        }),
+        "observer_reservation": {
+            "charged_members": reservation.charged_members,
+            "scaled_input_tokens": reservation.scaled.input,
+            "scaled_output_tokens": reservation.scaled.output,
+            "committed_input_tokens": reservation.committed.input,
+            "committed_output_tokens": reservation.committed.output,
+        },
         "blocking_member": batch.blocking_member,
         "escalation_reason": batch.escalation_reason,
         "decision": batch.decision,
@@ -2967,7 +3268,16 @@ fn escalated_section(data: &StatusData, packages: Option<&[String]>) -> String {
     // entry. Records carry no package, so the package filter
     // narrows entries only.
     let escalated_records: Vec<&ReviewRecord> = escalated_records(queue.reviews());
-    if escalated.is_empty() && escalated_records.is_empty() {
+    // A batch escalation stands on the batch record alone
+    // (member state untouched): without the batch rows the
+    // section reads "none escalated" over a batch waiting on
+    // a human. The packages filter reaches a batch through
+    // any member, like the batches section.
+    let escalated_batches: Vec<&BatchRecord> = escalated_batches(queue.batches())
+        .into_iter()
+        .filter(|batch| batch_matches_filter(batch, filter.as_ref()))
+        .collect();
+    if escalated.is_empty() && escalated_records.is_empty() && escalated_batches.is_empty() {
         out.push_str(&format!(
             "== escalated (store-read from {}): none escalated\n",
             strip_newlines(&data.queue_path)
@@ -2977,7 +3287,7 @@ fn escalated_section(data: &StatusData, packages: Option<&[String]>) -> String {
     out.push_str(&format!(
         "== escalated (store-read from {}): {} escalated\n",
         strip_newlines(&data.queue_path),
-        escalated.len() + escalated_records.len()
+        escalated.len() + escalated_records.len() + escalated_batches.len()
     ));
     for entry in escalated {
         out.push_str(&format!("{}\n", escalated_row(entry)));
@@ -2985,7 +3295,21 @@ fn escalated_section(data: &StatusData, packages: Option<&[String]>) -> String {
     for record in escalated_records {
         out.push_str(&format!("{}\n", escalated_record_row(record)));
     }
+    for batch in escalated_batches {
+        out.push_str(&format!("{}\n", escalated_batch_row(batch)));
+    }
     out
+}
+
+/// One escalated batch, one line: the `batch:<id>`
+/// fingerprint and the escalation reason (which names the
+/// release, the member count and the blocking member).
+/// Store-controlled fields render stripped, like the entry
+/// rows. A batch without a reason renders `batch:<id>
+/// escalated`, defensive like the entry rows.
+fn escalated_batch_row(batch: &BatchRecord) -> String {
+    let reason = escalation_reason_suffix(batch.escalation_reason.as_deref());
+    format!("batch:{} escalated{}", strip_newlines(&batch.id), reason)
 }
 
 /// The escalation reason as a row suffix: ` — <reason>` when the
@@ -3130,6 +3454,35 @@ fn in_progress_record_row(record: &ReviewRecord, lock: &ItemLock, now: u64) -> S
     )
 }
 
+/// One in-progress batch, one line: the `batch:<id>`
+/// fingerprint, the lock holder and the lock's step and refs
+/// while the batch lock stands; a spawn-only batch (lock
+/// released, worker possibly still running) names the
+/// unfinished spawn run instead.
+fn in_progress_batch_row(batch: &BatchRecord, now: u64) -> String {
+    match &batch.lock {
+        Some(lock) => format!(
+            "batch:{} in progress \u{2014} held by {} \u{2014} {}{}",
+            strip_newlines(&batch.id),
+            strip_newlines(&lock.locked_by),
+            lock_progress_text(lock),
+            lock_staleness_suffix(lock, now)
+        ),
+        None => {
+            let spawn = batch
+                .spawn_record
+                .as_ref()
+                .expect("in-progress batch without a lock carries a spawn");
+            format!(
+                "batch:{} in progress \u{2014} spawn run {} unfinished \u{2014} started {}",
+                strip_newlines(&batch.id),
+                strip_newlines(&spawn.run_id),
+                strip_newlines(&format_cycle_time(&spawn.started_at))
+            )
+        }
+    }
+}
+
 /// The in-progress section: items holding a live assignment lock
 /// and dispatch-intent orphans (a worker may run beside them),
 /// read from the queue store (never the forges). Each row is the
@@ -3162,6 +3515,37 @@ fn in_progress_section(data: &StatusData, packages: Option<&[String]>) -> String
     }
     for (record, lock) in in_progress_records(queue.reviews()) {
         rows.push(in_progress_record_row(record, lock, now));
+    }
+    // A batch run holds its lock (and spawn mirror) on the
+    // batch record with member locks empty: without the batch
+    // rows the section reads "none in progress" mid-batch,
+    // contradicting the in-flight gate. The packages filter
+    // reaches a batch through any member, like the batches
+    // section.
+    for batch in in_progress_batches(queue.batches()) {
+        if batch_matches_filter(batch, filter.as_ref()) {
+            rows.push(in_progress_batch_row(batch, now));
+        }
+    }
+    // An unfinished spawn beside no lock is a worker possibly
+    // still running (the in-flight gate counts it): the
+    // section lists it too, or it reads idle over live work.
+    // A locked entry already rendered its assignment row
+    // above; one assignment is one row.
+    for entry in queue.entries() {
+        if entry.lock.is_none()
+            && let Some(spawn) = entry.unfinished_spawn()
+            && filter
+                .as_ref()
+                .is_none_or(|filter| filter.contains(entry.package.as_str()))
+        {
+            rows.push(format!(
+                "{} in progress \u{2014} spawn run {} unfinished \u{2014} started {}",
+                strip_newlines(&entry.package),
+                strip_newlines(&spawn.run_id),
+                strip_newlines(&format_cycle_time(&spawn.started_at))
+            ));
+        }
     }
     for (entry, intent) in dispatch_orphan_entries(queue.entries()) {
         if filter
@@ -6526,7 +6910,7 @@ mod tests {
         );
         assert!(
             view.contains(&format!(
-                "batch {id} pending KDE:Gear 1.0 -> 2.0 3 members [bar,baz,foo] proven [] branch — stamp — verdict — filing — testing no sr — fingerprint batch:{id}"
+                "batch {id} pending KDE:Gear 1.0 -> 2.0 3 members [bar,baz,foo] proven [] branch — stamp — verdict — filing — testing no sr — fingerprint batch:{id} spawn — charged [] cap 0/10 reservation 0/0 tokens"
             )),
             "view was: {view}"
         );
@@ -6615,15 +6999,305 @@ mod tests {
             "verdict",
             "pending_filing",
             "sr_id",
+            "spawn_record",
         ] {
             assert!(batch[leg].is_null(), "{leg} must read null: {batch}");
         }
         assert_eq!(batch["fingerprint"], format!("batch:{id}"));
+        assert_eq!(batch["member_filings"], serde_json::json!([]));
+        assert!(
+            batch["member_sr_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|member| member["sr_id"].is_null()),
+            "batch was: {batch}"
+        );
+        assert_eq!(batch["daily_sr_cap"]["filed_today"], 0);
+        assert_eq!(batch["observer_reservation"]["committed_input_tokens"], 0);
         // Member entries name their batch.
         let open = doc["open"].as_array().unwrap();
         assert_eq!(open.len(), 3);
         assert!(open.iter().all(|entry| entry["batch_id"] == id));
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A store holding one fully proven batch of foo/bar/baz
+    /// moving 1.0 -> 2.0: member gate stamps, clean GO verdicts,
+    /// member filings, branch subproject and the one pending
+    /// batch filing recorded (testing-held when `testing`).
+    fn store_with_proven_batch(path: &str, testing: bool) -> String {
+        let mut queue = Queue::open(path).unwrap();
+        for package in ["foo", "bar", "baz"] {
+            let mut entry = QueueEntry::new(
+                package,
+                "1.0",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            );
+            entry.gate_stamp = Some(crate::queue::GateStamp {
+                tree: format!("tree-{package}"),
+                files: [("x.spec".to_string(), "b".repeat(32))].into(),
+                identity: crate::queue::StampIdentity::obs(package, &"a".repeat(32)),
+                review: None,
+                build: None,
+                rpms: None,
+                provenance: Default::default(),
+                checks: Vec::new(),
+                recorded_at: "100".to_string(),
+            });
+            queue.add(entry, DedupChecks::none(), &live()).unwrap();
+        }
+        let report = queue.regroup_batches(3, &live(), &std::collections::BTreeSet::new(), |_| {
+            crate::batch::DevelResolution::Resolved("KDE:Gear".into())
+        });
+        assert_eq!(report.formed, 1);
+        let id = queue.batches()[0].id.clone();
+        queue.set_batch_branch_project(&id, "home:alice:branches:kde-gear-2.0", &live());
+        for package in ["foo", "bar", "baz"] {
+            let tree = format!("tree-{package}");
+            queue
+                .record_ocr_verdict(
+                    package,
+                    "",
+                    OcrVerdict::go(tree.clone(), "grader".to_string(), None, "100".to_string())
+                        .unwrap(),
+                    &tree,
+                    &live(),
+                )
+                .unwrap();
+            let mut filing = submit_filing(tree);
+            filing.source_project = "home:alice:branches:kde-gear-2.0".to_string();
+            filing.source_packages = vec![package.to_string()];
+            filing.target_project = "KDE:Gear".to_string();
+            filing.identity = crate::queue::StampIdentity::obs(package, &"a".repeat(32));
+            queue
+                .record_batch_member_filing(&id, package, filing, &live())
+                .unwrap();
+        }
+        queue
+            .record_batch_pending_filing(&id, testing, &live())
+            .unwrap();
+        queue.save(&live()).unwrap();
+        id
+    }
+
+    fn batch_view(path: &str, packages: Option<&[String]>) -> String {
+        run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            packages,
+            40,
+            &empty_scan(),
+            path,
+            &missing_config_path(),
+            &shipped_ruleset_path(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn batch_lock_shows_in_the_in_progress_section() {
+        // Mid-batch the lock stands on the batch record with
+        // member locks empty: the in-progress section must not
+        // read "none in progress" beside the batches row.
+        let path = missing_queue_path();
+        let id = store_with_batch(&path);
+        let mut queue = Queue::open(&path).unwrap();
+        queue
+            .lock_batch(&id, "dispatcher", crate::queue::now_unix(), &live())
+            .unwrap();
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let view = batch_view(&path, None);
+        assert!(
+            view.contains(&format!(
+                "== in progress (store-read from {path}): 1 in progress"
+            )),
+            "view was: {view}"
+        );
+        assert!(
+            view.contains(&format!("batch:{id} in progress")),
+            "view was: {view}"
+        );
+        assert!(!view.contains("none in progress"), "view was: {view}");
+        let (text, _verdict) =
+            run_status_json(None, &path, &missing_config_path(), &shipped_ruleset_path()).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["counts"]["batches_in_progress"], 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn escalated_batch_shows_in_the_escalated_section_with_its_reason() {
+        // escalate_batch leaves member state untouched: the
+        // escalated section and the batches row must both carry
+        // the batch and its reason, never "none escalated".
+        let path = missing_queue_path();
+        let id = store_with_batch(&path);
+        let mut queue = Queue::open(&path).unwrap();
+        queue.escalate_batch(&id, "member build failed", Some("bar"), None, &live());
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let view = batch_view(&path, None);
+        assert!(
+            view.contains(&format!(
+                "== escalated (store-read from {path}): 1 escalated"
+            )),
+            "view was: {view}"
+        );
+        assert!(
+            view.contains(&format!(
+                "batch:{id} escalated \u{2014} batch KDE:Gear 1.0 -> 2.0 (3 members) blocked by bar: member build failed"
+            )),
+            "view was: {view}"
+        );
+        // The batches row renders the reason too, not only the
+        // status word and the blocking member.
+        assert!(
+            view.matches("blocked by bar: member build failed").count() >= 2,
+            "view was: {view}"
+        );
+        assert!(!view.contains("none escalated"), "view was: {view}");
+        // The packages filter reaches the batch through a member.
+        let member = vec!["foo".to_string()];
+        assert!(batch_view(&path, Some(&member)).contains("1 escalated"));
+        let other = vec!["unrelated".to_string()];
+        assert!(batch_view(&path, Some(&other)).contains("none escalated"));
+        let (text, _verdict) =
+            run_status_json(None, &path, &missing_config_path(), &shipped_ruleset_path()).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["counts"]["batches_escalated"], 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn testing_held_batch_shows_in_the_held_filings_section() {
+        // A testing-held batch pending filing is the human
+        // review surface: held filings must list it beside the
+        // held solo filings, never "none held".
+        let path = missing_queue_path();
+        let id = store_with_proven_batch(&path, true);
+        let view = batch_view(&path, None);
+        assert!(
+            view.contains(&format!("== held filings (store-read from {path}): 1 held")),
+            "view was: {view}"
+        );
+        assert!(
+            view.contains(&format!("batch:{id} submit KDE:Gear tree ")),
+            "view was: {view}"
+        );
+        assert!(
+            view.contains(&format!("fingerprint batch:{id}")),
+            "view was: {view}"
+        );
+        assert!(
+            !view.contains(&format!(
+                "== held filings (store-read from {path}): none held"
+            )),
+            "view was: {view}"
+        );
+        let (text, _verdict) =
+            run_status_json(None, &path, &missing_config_path(), &shipped_ruleset_path()).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["counts"]["batches_held_filings"], 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn status_json_batch_evidence_carries_every_proof_leg() {
+        // Every #1184 leg reads from status output alone:
+        // per-package member filing trees (the batch stamp
+        // recomputes from them), the one worker run, the cap
+        // count, the scaled reservation amount, and the SR id
+        // mirrored onto every member, done members included.
+        let path = missing_queue_path();
+        let id = store_with_proven_batch(&path, true);
+        let config_path = format!("{path}.config.yaml");
+        std::fs::write(
+            &config_path,
+            "daily_sr_cap: 1\nobserver:\n  prices:\n    - test-model=1.00:2.00\n  action_unit_model: test-model\n  action_unit_estimate_input_tokens: 1000\n  action_unit_estimate_output_tokens: 500\n  batch_per_package_estimate_input_tokens: 100\n  batch_per_package_estimate_output_tokens: 50\n",
+        )
+        .unwrap();
+        let mut queue = Queue::open(&path).unwrap();
+        let mut spawn = crate::queue::SpawnRecord::new("run-1", "c1", "worker", "/srv/work/run-1");
+        spawn.finished = true;
+        queue.set_batch_spawn(&id, Some(spawn), &live());
+        queue.mark_batch_budget_charged(
+            &id,
+            &["bar".to_string(), "baz".to_string(), "foo".to_string()],
+            &live(),
+        );
+        queue.save(&live()).unwrap();
+        drop(queue);
+        // Before filing: open members carry their (absent) SR id.
+        let (text, _verdict) =
+            run_status_json(None, &path, &config_path, &shipped_ruleset_path()).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let open = doc["open"].as_array().unwrap();
+        assert_eq!(open.len(), 3);
+        assert!(open.iter().all(|entry| entry["sr_id"].is_null()));
+        let batch = &doc["batches"][0];
+        assert_eq!(batch["daily_sr_cap"]["cap"], 1);
+        assert_eq!(batch["daily_sr_cap"]["filed_today"], 0);
+        assert_eq!(batch["daily_sr_cap"]["remaining"], 1);
+        // File it: the SR mirrors onto every member and the cap
+        // moves by exactly one.
+        let mut queue = Queue::open(&path).unwrap();
+        queue.mark_batch_filed(&id, "4242", "", &live()).unwrap();
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let (text, _verdict) =
+            run_status_json(None, &path, &config_path, &shipped_ruleset_path()).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let batch = &doc["batches"][0];
+        let member_filings = batch["member_filings"].as_array().unwrap();
+        assert_eq!(member_filings.len(), 3);
+        let member_trees: Vec<(String, String)> = member_filings
+            .iter()
+            .map(|filing| {
+                (
+                    filing["package"].as_str().unwrap().to_string(),
+                    filing["filing"]["tree"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            crate::batch::batch_stamp(&member_trees),
+            batch["batch_stamp"].as_str().unwrap()
+        );
+        let member_sr_ids = batch["member_sr_ids"].as_array().unwrap();
+        assert_eq!(member_sr_ids.len(), 3);
+        assert!(
+            member_sr_ids
+                .iter()
+                .all(|member| member["sr_id"] == "4242" && member["status"] == "done"),
+            "member_sr_ids was: {member_sr_ids:?}"
+        );
+        assert_eq!(batch["spawn_record"]["run_id"], "run-1");
+        assert_eq!(batch["spawn_record"]["finished"], true);
+        assert_eq!(batch["daily_sr_cap"]["cap"], 1);
+        assert_eq!(batch["daily_sr_cap"]["filed_today"], 1);
+        assert_eq!(batch["daily_sr_cap"]["remaining"], 0);
+        // Scaled reservation: base 1000/500 plus 100/50 per
+        // additional member, committed for all three charged.
+        assert_eq!(batch["observer_reservation"]["scaled_input_tokens"], 1200);
+        assert_eq!(batch["observer_reservation"]["scaled_output_tokens"], 600);
+        assert_eq!(
+            batch["observer_reservation"]["committed_input_tokens"],
+            1200
+        );
+        assert_eq!(
+            batch["observer_reservation"]["committed_output_tokens"],
+            600
+        );
+        assert_eq!(
+            batch["observer_reservation"]["charged_members"],
+            serde_json::json!(["bar", "baz", "foo"])
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&config_path);
     }
 
     #[test]

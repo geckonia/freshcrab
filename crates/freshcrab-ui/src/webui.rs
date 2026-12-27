@@ -34,9 +34,10 @@ use freshcrab::notify::submission_url;
 use freshcrab::queue::{day_key, now_unix};
 use freshcrab::review_queue::{format_cap, format_cap_with};
 use freshcrab::status::{
-    credential_sources, dispatch_orphan_entries, escalated_entries, escalated_records,
-    format_micros, held_filings, in_progress_entries, in_progress_records, lock_staleness_label,
-    orphaned_records, parked_records,
+    credential_sources, dispatch_orphan_entries, escalated_batches, escalated_entries,
+    escalated_records, format_micros, held_batch_filings, held_filings, in_progress_batches,
+    in_progress_entries, in_progress_records, lock_staleness_label, orphaned_records,
+    parked_records,
 };
 use freshcrab_api::{
     ConfigViewDto, EfficiencyMetricsDto, EntryViewDto, PollCounters, PollLatestOutcome, PollState,
@@ -87,6 +88,7 @@ pub fn config_from_view(view: &ConfigViewDto) -> Config {
 pub fn dashboard_from_state(state: &StateDto) -> DashboardSnapshot {
     DashboardSnapshot {
         snapshot: Arc::new(QueueSnapshot {
+            batches: state.snapshot.batches.clone(),
             shadow: state.config_view.dry_run,
             check_instance: state.snapshot.check_instance.clone(),
             update_checks: state.snapshot.update_checks.clone(),
@@ -1061,8 +1063,15 @@ pub fn cooldown_text(row: &QueueRow) -> String {
 /// (`status::held_filings`), so the two surfaces cannot drift.
 fn render_held_section(snapshot: &QueueSnapshot) -> String {
     let held = held_filings(&snapshot.entries);
-    let mut out = format!("<h2>Held filings (store-read): {}</h2>\n", held.len());
-    if held.is_empty() {
+    // A testing-held batch filing stands on the batch record:
+    // beside the solo held filings, or the section reads
+    // "none held" over a held coordinated release.
+    let held_batches = held_batch_filings(&snapshot.batches);
+    let mut out = format!(
+        "<h2>Held filings (store-read): {}</h2>\n",
+        held.len() + held_batches.len()
+    );
+    if held.is_empty() && held_batches.is_empty() {
         out.push_str("<p>none held</p>\n");
         return out;
     }
@@ -1078,6 +1087,17 @@ fn render_held_section(snapshot: &QueueSnapshot) -> String {
             escape_html(&filing_json),
         ));
     }
+    for (batch, filing) in held_batches {
+        let filing_json = serde_json::to_string_pretty(filing).unwrap_or_else(|_| "{}".to_string());
+        out.push_str(&format!(
+            "<li>batch:{} &mdash; held, members [{}], pending filing: \
+             <pre tabindex=\"0\" role=\"region\" aria-label=\"Pending filing for batch {}\" translate=\"no\">{}</pre></li>\n",
+            escape_html(&batch.id),
+            escape_html(&batch.members.join(",")),
+            escape_html(&batch.id),
+            escape_html(&filing_json),
+        ));
+    }
     out.push_str("</ul>\n");
     out
 }
@@ -1088,11 +1108,14 @@ fn render_held_section(snapshot: &QueueSnapshot) -> String {
 fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
     let entries = escalated_entries(&snapshot.entries);
     let records = escalated_records(&snapshot.reviews);
+    // A batch escalation leaves member state untouched: the
+    // batch rows stand beside the entries and records.
+    let batches = escalated_batches(&snapshot.batches);
     let mut out = format!(
         "<h2>Escalated (store-read): {}</h2>\n",
-        entries.len() + records.len()
+        entries.len() + records.len() + batches.len()
     );
-    if entries.is_empty() && records.is_empty() {
+    if entries.is_empty() && records.is_empty() && batches.is_empty() {
         out.push_str("<p>none escalated</p>\n");
         return out;
     }
@@ -1130,6 +1153,17 @@ fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
             escape_html(reason),
         ));
     }
+    for batch in batches {
+        let reason = batch
+            .escalation_reason
+            .as_deref()
+            .unwrap_or("no reason recorded");
+        out.push_str(&format!(
+            "<li>batch:{} escalated &mdash; {}</li>\n",
+            escape_html(&batch.id),
+            escape_html(reason),
+        ));
+    }
     out.push_str("</ul>\n");
     out
 }
@@ -1141,11 +1175,28 @@ fn render_in_progress_at(snapshot: &QueueSnapshot, now: u64) -> String {
     let entries = in_progress_entries(&snapshot.entries);
     let records = in_progress_records(&snapshot.reviews);
     let orphans = dispatch_orphan_entries(&snapshot.entries);
+    // A batch run holds its lock on the batch record with
+    // member locks empty: the batch rows stand beside the
+    // entries and records, or the section reads idle
+    // mid-batch. An unfinished entry spawn beside no lock
+    // stands too, like the status view.
+    let batches = in_progress_batches(&snapshot.batches);
+    let spawn_only: Vec<_> = snapshot
+        .entries
+        .iter()
+        .filter(|entry| entry.lock.is_none())
+        .filter_map(|entry| entry.unfinished_spawn().map(|spawn| (entry, spawn)))
+        .collect();
     let mut out = format!(
         "<h2>In progress (store-read): {}</h2>\n",
-        entries.len() + records.len() + orphans.len()
+        entries.len() + records.len() + orphans.len() + batches.len() + spawn_only.len()
     );
-    if entries.is_empty() && records.is_empty() && orphans.is_empty() {
+    if entries.is_empty()
+        && records.is_empty()
+        && orphans.is_empty()
+        && batches.is_empty()
+        && spawn_only.is_empty()
+    {
         out.push_str("<p>none in progress</p>\n");
         return out;
     }
@@ -1187,6 +1238,42 @@ fn render_in_progress_at(snapshot: &QueueSnapshot, now: u64) -> String {
             escape_html(&intent.run_id),
             intent.backend.as_str().unwrap_or("none"),
             escape_html(&format_cycle_time(&intent.recorded_at)),
+        ));
+    }
+    for batch in batches {
+        match &batch.lock {
+            Some(lock) => {
+                let step = lock.step.as_deref().unwrap_or("no step yet");
+                let staleness = lock_staleness_label(lock, now)
+                    .map(|label| format!(" &mdash; {}", escape_html(&label)))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "<li>batch:{} in progress &mdash; {} &mdash; {}{}</li>\n",
+                    escape_html(&batch.id),
+                    escape_html(&lock.locked_by),
+                    escape_html(step),
+                    staleness,
+                ));
+            }
+            None => {
+                let spawn = batch
+                    .spawn_record
+                    .as_ref()
+                    .expect("in-progress batch without a lock carries a spawn");
+                out.push_str(&format!(
+                    "<li>batch:{} in progress &mdash; spawn run {} unfinished</li>\n",
+                    escape_html(&batch.id),
+                    escape_html(&spawn.run_id),
+                ));
+            }
+        }
+    }
+    for (entry, spawn) in spawn_only {
+        out.push_str(&format!(
+            "<li><a href=\"{}\">{}</a> in progress &mdash; spawn run {} unfinished</li>\n",
+            escape_html(&item_href_updater(entry)),
+            escape_html(&entry.package),
+            escape_html(&spawn.run_id),
         ));
     }
     out.push_str("</ul>\n");

@@ -40,6 +40,7 @@ fn dashboard_with_records(
 ) -> DashboardSnapshot {
     DashboardSnapshot {
         snapshot: Arc::new(QueueSnapshot {
+            batches: Vec::new(),
             shadow: false,
             check_instance: Some("obs/https/api.opensuse.org".into()),
             update_checks: vec![freshcrab_api::UpdateCheckDto {

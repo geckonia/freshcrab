@@ -120,6 +120,7 @@ mod tests {
                 update_checks: Vec::new(),
                 entries: vec![entry()],
                 reviews: vec![review()],
+                batches: Vec::new(),
                 last_cycle_dispatch: Some(LastCycleDispatch {
                     at: "1700000300".to_string(),
                     by_forge,

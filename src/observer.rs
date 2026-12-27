@@ -1139,6 +1139,77 @@ fn budget_ledger_refusal(path: &Path, refusal: crate::atomic::FilePresenceRefusa
     }
 }
 
+impl ObserverSettings {
+    /// The token estimate for one action unit: the configured
+    /// input/output tokens, or zero when no estimate is
+    /// configured. The estimate math lives on the settings, so
+    /// a reader with only the config (the status evidence
+    /// record pricing a batch reservation) computes the same
+    /// amounts the observer reserves and commits, without
+    /// opening the ledger.
+    pub fn action_unit_estimate(&self) -> TokenUsage {
+        TokenUsage {
+            input: self.action_unit_estimate_input_tokens,
+            output: self.action_unit_estimate_output_tokens,
+        }
+    }
+
+    /// The per-additional-member increment of the scaled
+    /// batch estimate.
+    fn batch_member_increment(&self) -> TokenUsage {
+        let base = self.action_unit_estimate();
+        TokenUsage {
+            input: if self.batch_per_package_estimate_input_tokens > 0 {
+                self.batch_per_package_estimate_input_tokens
+            } else {
+                base.input
+            },
+            output: if self.batch_per_package_estimate_output_tokens > 0 {
+                self.batch_per_package_estimate_output_tokens
+            } else {
+                base.output
+            },
+        }
+    }
+
+    /// The scaled estimate portion for `count` members when
+    /// `already_charged` members of the same batch already
+    /// committed theirs: the base covers the batch's first
+    /// charged member, the increment each other. Portions
+    /// across cycles sum to the whole scaled estimate
+    /// exactly once.
+    pub fn batch_estimate_portion(&self, already_charged: usize, count: usize) -> TokenUsage {
+        if count == 0 {
+            return TokenUsage::default();
+        }
+        let base = self.action_unit_estimate();
+        let increment = self.batch_member_increment();
+        if already_charged == 0 {
+            let additional = count.saturating_sub(1) as u64;
+            TokenUsage {
+                input: base
+                    .input
+                    .saturating_add(increment.input.saturating_mul(additional)),
+                output: base
+                    .output
+                    .saturating_add(increment.output.saturating_mul(additional)),
+            }
+        } else {
+            let n = count as u64;
+            TokenUsage {
+                input: increment.input.saturating_mul(n),
+                output: increment.output.saturating_mul(n),
+            }
+        }
+    }
+
+    /// The scaled estimate for one batched coordinated
+    /// release of `members` packages.
+    pub fn batch_action_unit_estimate(&self, members: usize) -> TokenUsage {
+        self.batch_estimate_portion(0, members)
+    }
+}
+
 impl Observer {
     /// The ledger path: the configured `budget_file`, or
     /// `budget.json` beside the queue file.
@@ -2246,10 +2317,7 @@ impl Observer {
     /// reports no real usage yet — the estimate is the recorded
     /// spend until the live executor meters it).
     pub fn action_unit_estimate(&self) -> TokenUsage {
-        TokenUsage {
-            input: self.settings.action_unit_estimate_input_tokens,
-            output: self.settings.action_unit_estimate_output_tokens,
-        }
+        self.settings.action_unit_estimate()
     }
 
     /// The model the action-unit estimate was committed at: the
@@ -2279,58 +2347,17 @@ impl Observer {
     /// increment (or the action-unit estimate itself when no
     /// increment is configured) covers each additional member.
     pub fn batch_action_unit_estimate(&self, members: usize) -> TokenUsage {
-        self.batch_estimate_portion(0, members)
-    }
-
-    /// The per-additional-member increment of the scaled
-    /// batch estimate.
-    fn batch_member_increment(&self) -> TokenUsage {
-        let base = self.action_unit_estimate();
-        TokenUsage {
-            input: if self.settings.batch_per_package_estimate_input_tokens > 0 {
-                self.settings.batch_per_package_estimate_input_tokens
-            } else {
-                base.input
-            },
-            output: if self.settings.batch_per_package_estimate_output_tokens > 0 {
-                self.settings.batch_per_package_estimate_output_tokens
-            } else {
-                base.output
-            },
-        }
+        self.settings.batch_action_unit_estimate(members)
     }
 
     /// The scaled estimate portion for `count` members when
     /// `already_charged` members of the same batch already
-    /// committed theirs: the base covers the batch's first
-    /// charged member, the increment each other. Portions
-    /// across cycles sum to the whole scaled estimate
-    /// exactly once — reserving and committing the whole
-    /// remaining estimate per member spawn charged a batch
-    /// quadratically.
+    /// committed theirs (see
+    /// `ObserverSettings::batch_estimate_portion`): reserving
+    /// and committing the whole remaining estimate per member
+    /// spawn charged a batch quadratically.
     pub fn batch_estimate_portion(&self, already_charged: usize, count: usize) -> TokenUsage {
-        if count == 0 {
-            return TokenUsage::default();
-        }
-        let base = self.action_unit_estimate();
-        let increment = self.batch_member_increment();
-        if already_charged == 0 {
-            let additional = count.saturating_sub(1) as u64;
-            TokenUsage {
-                input: base
-                    .input
-                    .saturating_add(increment.input.saturating_mul(additional)),
-                output: base
-                    .output
-                    .saturating_add(increment.output.saturating_mul(additional)),
-            }
-        } else {
-            let n = count as u64;
-            TokenUsage {
-                input: increment.input.saturating_mul(n),
-                output: increment.output.saturating_mul(n),
-            }
-        }
+        self.settings.batch_estimate_portion(already_charged, count)
     }
 
     /// Reserve the scaled batch estimate whole or not at all:

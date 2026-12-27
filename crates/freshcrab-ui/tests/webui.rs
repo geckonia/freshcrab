@@ -313,6 +313,7 @@ fn canned_snapshot() -> QueueSnapshot {
     nine.updated_at = "900".to_string();
 
     QueueSnapshot {
+        batches: Vec::new(),
         shadow: false,
         check_instance: None,
         update_checks: vec![],
@@ -787,6 +788,7 @@ fn canned_activity_snapshot(now: u64) -> QueueSnapshot {
     e2.updated_at = (day1 + 100).to_string();
 
     QueueSnapshot {
+        batches: Vec::new(),
         shadow: false,
         check_instance: None,
         update_checks: vec![],
@@ -1120,6 +1122,87 @@ fn cycle_tab_renders_tool_metrics() {
 }
 
 #[test]
+fn dashboard_sections_carry_batches_beside_entries() {
+    // A batch lock, escalation and testing hold stand on the
+    // batch record with member state untouched: the held,
+    // escalated and in-progress tabs must list the batch
+    // beside the solo items, never read false none.
+    let mut snapshot = canned_snapshot();
+    let batch = |value: serde_json::Value| -> freshcrab::batch::BatchRecord {
+        serde_json::from_value(value).unwrap()
+    };
+    snapshot.batches = vec![
+        batch(serde_json::json!({
+            "id": "batch-held",
+            "devel_project": "KDE:Gear",
+            "factory_version": "1.0",
+            "upstream_version": "2.0",
+            "members": ["foo", "bar"],
+            "status": "pending",
+            "testing": true,
+            "pending_filing": {
+                "kind": "submit",
+                "source_project": "home:alice:branches:kde-gear-2.0",
+                "source_packages": ["foo", "bar"],
+                "target_project": "KDE:Gear",
+                "description": "Coordinated release",
+                "tree": "tree-batch"
+            },
+            "created_at": "100",
+            "updated_at": "100"
+        })),
+        batch(serde_json::json!({
+            "id": "batch-escalated",
+            "devel_project": "KDE:Gear",
+            "factory_version": "1.0",
+            "upstream_version": "2.0",
+            "members": ["foo", "bar"],
+            "status": "escalated",
+            "escalation_reason": "batch KDE:Gear 1.0 -> 2.0 (2 members) blocked by bar: build failed",
+            "created_at": "100",
+            "updated_at": "100"
+        })),
+        batch(serde_json::json!({
+            "id": "batch-running",
+            "devel_project": "KDE:Gear",
+            "factory_version": "1.0",
+            "upstream_version": "2.0",
+            "members": ["foo", "bar"],
+            "status": "in_progress",
+            "lock": {
+                "locked_by": "dispatcher",
+                "locked_at": "100",
+                "last_progress_at": "100"
+            },
+            "created_at": "100",
+            "updated_at": "100"
+        })),
+    ];
+    let config = canned_config();
+    for (tab, text) in [
+        ("held", "batch:batch-held"),
+        ("escalated", "batch:batch-escalated escalated"),
+        ("in-progress", "batch:batch-running in progress"),
+    ] {
+        let query = ListQuery::from_dashboard(&[("tab".into(), tab.into())]);
+        let html = freshcrab_ui::webui::render_dashboard(
+            &snapshot,
+            &canned_panel(&snapshot, &config),
+            &config,
+            &query,
+            Some(&HashSet::from(["default".into()])),
+            &CycleStatus::default(),
+            None,
+            &freshcrab::api_dto::ToolMetricsDto::default(),
+            &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+            true,
+            "",
+        );
+        assert!(html.contains(text), "tab {tab} missing {text}: {html}");
+    }
+}
+
+#[test]
 fn expired_cooldown_renders_expired_not_a_dash() {
     // The canned snapshot's obs:4 record has a cooldown that
     // lapsed a minute ago: its cooldown cell must say so, not
@@ -1241,6 +1324,7 @@ fn dashboard_rows_with_the_same_updated_at_render_the_same_age() {
     let mut two = test_entry("two", UpdateKind::Routine);
     two.updated_at = "1699999941".to_string();
     let snapshot = QueueSnapshot {
+        batches: Vec::new(),
         shadow: false,
         check_instance: None,
         update_checks: vec![],
