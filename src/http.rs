@@ -3039,6 +3039,15 @@ mod tests {
     /// blocking mode and bounds the I/O before reading —
     /// every socket these servers write to has been read here
     /// first, so the bound applies before any write.
+    ///
+    /// The request body is drained (by `Content-Length`, under
+    /// the same deadline) before returning: a server that writes
+    /// its reply and closes with unread body bytes in the
+    /// receive buffer resets the connection, and the client can
+    /// lose the reply to the RST — a scripted 302 surfacing as
+    /// "connection reset by peer" instead of the status. Body
+    /// bytes already read past the head terminator count toward
+    /// the length; only the remainder is read.
     fn read_request_headers(
         socket: &std::net::TcpStream,
         deadline: std::time::Instant,
@@ -3078,6 +3087,29 @@ mod tests {
             }
         };
         let text = String::from_utf8(head[..head_end].to_vec()).unwrap();
+        let content_length = text
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        assert!(
+            content_length <= MAX_HEADER_BYTES,
+            "scripted request body exceeded {MAX_HEADER_BYTES} bytes"
+        );
+        let mut remaining = content_length.saturating_sub(head.len() - head_end);
+        while remaining > 0 {
+            let want = remaining.min(chunk.len());
+            let n = reader.read(&mut chunk[..want]).unwrap();
+            if n == 0 {
+                panic!("scripted request closed before sending a complete body");
+            }
+            remaining -= n;
+        }
         text.lines()
             .take_while(|line| !line.is_empty())
             .collect::<Vec<_>>()
@@ -3698,6 +3730,14 @@ mod tests {
             assert!(!error.to_string().contains("secret-9"));
         });
         assert_eq!(requests.len(), 1);
+
+        let requests = scripted_gets(&[reply], |client, url| {
+            let error = client.post_json_bearer(url, "{}", "tok-9").unwrap_err();
+            assert!(error.to_string().contains("302"), "error was: {error}");
+            assert!(!error.to_string().contains("tok-9"));
+        });
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains("authorization: bearer tok-9"));
     }
 
     #[test]
@@ -4321,6 +4361,44 @@ mod tests {
                 && elapsed < std::time::Duration::from_secs(5),
             "silent read took {elapsed:?}, expected around the 1 s inactivity cap"
         );
+    }
+
+    #[test]
+    fn scripted_head_drains_the_request_body() {
+        // A POST body that arrives after the head must be read
+        // before the server replies: closing with unread body
+        // bytes in the receive buffer resets the connection, and
+        // the client can lose the scripted reply to the RST.
+        // The peer sends the head alone first — the reader must
+        // still be waiting — then the body, and only then may
+        // the reader return.
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let socket = accept_with_deadline(&listener);
+            let deadline = std::time::Instant::now() + ACCEPTED_SOCKET_TIMEOUT;
+            let request = read_request_headers(&socket, deadline, ACCEPTED_SOCKET_TIMEOUT);
+            done_tx.send(request).unwrap();
+        });
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        write!(
+            stream,
+            "POST /pkg HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n"
+        )
+        .unwrap();
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "reader returned before the request body arrived"
+        );
+        stream.write_all(b"<x/>").unwrap();
+        let request = done_rx.recv_timeout(ACCEPTED_SOCKET_TIMEOUT).unwrap();
+        assert!(request.contains("POST /pkg"), "request was: {request}");
+        reader.join().unwrap();
     }
 
     #[test]
