@@ -704,7 +704,7 @@ pub fn discover(
     let mut newest: Option<String> = None;
     let mut previous: Option<String> = None;
     let mut oldest_judged: Option<String> = None;
-    let mut fetch_failed = false;
+    let mut fetch_failures = 0usize;
     let mut reached_watermark = false;
     let mut state_dirty = false;
     loop {
@@ -817,7 +817,7 @@ pub fn discover(
                             },
                         }
                     }
-                    Err(error) if error.to_string().contains("exceeds") => {
+                    Err(error) if error.is_body_too_large() => {
                         // Oversized at this changed timestamp:
                         // deterministic, cached unjudgeable,
                         // charged at the cap.
@@ -832,7 +832,7 @@ pub fn discover(
                         // Transient-shaped: not cached, the
                         // scan stays incomplete and the
                         // watermark does not advance.
-                        fetch_failed = true;
+                        fetch_failures += 1;
                         oldest_judged = Some(changed);
                         continue;
                     }
@@ -857,16 +857,34 @@ pub fn discover(
     }
     report.hits.sort();
     report.hits.dedup();
+    if fetch_failures > 0 && report.error.is_none() {
+        report.error = Some(format!(
+            "{fetch_failures} CSAF document fetch(es) failed; scan incomplete, watermark not advanced"
+        ));
+    }
+    // A rolled-back or truncated index whose newest entry is
+    // older than the watermark proves nothing about the
+    // changes since it: refuse rather than regress the
+    // watermark and rescan history as new.
+    if let (Some(before), Some(newest)) = (&watermark_before, &newest)
+        && newest < before
+        && report.error.is_none()
+    {
+        report.error = Some(format!(
+            "CSAF changes index newest entry {newest} is older than the watermark {before}; index unjudgeable, watermark kept"
+        ));
+        reached_watermark = false;
+    }
     if newest.is_none() && report.error.is_none() {
         report.error = Some("CSAF changes index is empty; nothing judged".to_string());
         reached_watermark = false;
     }
     report.complete =
-        reached_watermark && !fetch_failed && report.error.is_none() && newest.is_some();
+        reached_watermark && fetch_failures == 0 && report.error.is_none() && newest.is_some();
     if report.complete {
         report.watermark_after = newest.clone();
     } else if watermark_before.is_none()
-        && !fetch_failed
+        && fetch_failures == 0
         && report.error.is_none()
         && let Some(oldest) = &oldest_judged
     {
@@ -1295,5 +1313,55 @@ mod tests {
         assert!(report.complete, "{report:?}");
         assert_eq!(report.cache_hits, MAX_DISCOVERY_DOCS_PER_SWEEP);
         assert_eq!(report.fetched, 5, "{report:?}");
+    }
+
+    #[test]
+    fn discover_oversized_document_is_cached_unjudgeable() {
+        // A document past the per-document cap is
+        // deterministic at its changed timestamp: cached
+        // unjudgeable and counted, never a fetch failure
+        // blocking the watermark forever.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let state = dir.path().join("csaf.json");
+        let big = "x".repeat(MAX_CSAF_BYTES + 1);
+        let http = FakeHttpClient::new()
+            .with(
+                CSAF_CHANGES_URL,
+                "\"2026/cve-2026-22222.json\",\"2026-12-27T00:43:33Z\"\n",
+            )
+            .with(
+                "https://ftp.suse.com/pub/projects/security/csaf-vex/2026/cve-2026-22222.json",
+                &big,
+            );
+        let report = discover(&http, &state, &BTreeSet::new());
+        assert!(report.complete, "{report:?}");
+        assert_eq!(report.unjudgeable, 1, "{report:?}");
+        assert!(report.error.is_none(), "{report:?}");
+    }
+
+    #[test]
+    fn discover_rolled_back_index_keeps_watermark() {
+        // An index whose newest entry is older than the
+        // watermark is unjudgeable: the watermark never
+        // regresses and history is not rescanned as new.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let state = dir.path().join("csaf.json");
+        std::fs::write(
+            &state,
+            r#"{"version":1,"watermark":"2026-12-27T00:00:00Z","cache":{}}"#,
+        )
+        .unwrap();
+        let http = FakeHttpClient::new().with(
+            CSAF_CHANGES_URL,
+            "\"2026/cve-2026-22222.json\",\"2026-12-20T00:43:33Z\"\n",
+        );
+        let report = discover(&http, &state, &BTreeSet::new());
+        assert!(!report.complete, "{report:?}");
+        assert!(report.error.is_some(), "{report:?}");
+        assert_eq!(
+            report.watermark_after.as_deref(),
+            Some("2026-12-27T00:00:00Z")
+        );
+        assert_eq!(report.fetched, 0, "{report:?}");
     }
 }

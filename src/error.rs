@@ -246,6 +246,7 @@ pub(crate) fn http_to_geectl(e: &HttpError) -> geectl::error::GeectlError {
         }
         HttpError::Timeout(msg) => GeectlError::new(ErrorKind::Timeout, msg.clone()),
         HttpError::Transient(msg) => GeectlError::new(ErrorKind::NetworkError, msg.clone()),
+        HttpError::BodyTooLarge(msg) => GeectlError::new(ErrorKind::ContentTooLarge, msg.clone()),
         HttpError::Other(msg) => GeectlError::new(ErrorKind::NetworkError, msg.clone()),
     }
 }
