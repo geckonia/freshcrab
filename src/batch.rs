@@ -1504,4 +1504,282 @@ mod tests {
             "{section}"
         );
     }
+
+    fn live() -> crate::dry_run::DryRun {
+        crate::dry_run::DryRun::new(false)
+    }
+
+    fn member_tree(package: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(package.as_bytes());
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn member_filing(package: &str) -> crate::queue::PendingFiling {
+        crate::queue::PendingFiling {
+            kind: "submit".to_string(),
+            source_project: "home:alice:branches:kde-gear-24.12".to_string(),
+            source_packages: vec![package.to_string()],
+            target_project: "KDE:Gear".to_string(),
+            target_releaseproject: None,
+            description: format!("Update {package} to 24.12"),
+            changes_entry: format!("- Update to 24.12 ({package})"),
+            cves: Vec::new(),
+            tree: member_tree(package),
+            identity: crate::queue::StampIdentity::obs(package, &"a".repeat(32)),
+            gitea_owner: None,
+            gitea_repo: None,
+            gitea_head: None,
+            gitea_base: None,
+            gitea_title: None,
+            retry_after: None,
+            validator_refusal_rule: None,
+            validator_refusal_count: 0,
+        }
+    }
+
+    /// A queue holding one 3-member batch, every member
+    /// proven (gate stamp + clean GO + member filing on the
+    /// batch), branch project set.
+    fn proven_batch_queue() -> (Queue, crate::test_support::TestTempDir, String) {
+        let (mut queue, dir) = tmp_queue();
+        for mut e in entries(3) {
+            e.gate_stamp = Some(crate::queue::GateStamp {
+                tree: member_tree(&e.package),
+                files: [("x.spec".to_string(), "b".repeat(32))].into(),
+                identity: crate::queue::StampIdentity::obs(&e.package, &"a".repeat(32)),
+                review: None,
+                build: None,
+                rpms: None,
+                provenance: Default::default(),
+                checks: Vec::new(),
+                recorded_at: "100".to_string(),
+            });
+            queue.add(e, DedupChecks::none(), &live()).unwrap();
+        }
+        queue.regroup_batches(3, &live(), |_| DevelResolution::Resolved("KDE:Gear".into()));
+        let batch_id = queue.batches()[0].id.clone();
+        queue.set_batch_branch_project(&batch_id, "home:alice:branches:kde-gear-24.12", &live());
+        for member in ["pkg0", "pkg1", "pkg2"] {
+            let tree = member_tree(member);
+            queue
+                .record_ocr_verdict(
+                    member,
+                    "",
+                    crate::worker::OcrVerdict::go(
+                        tree.clone(),
+                        "grader".to_string(),
+                        None,
+                        "100".to_string(),
+                    )
+                    .unwrap(),
+                    &tree,
+                    &live(),
+                )
+                .unwrap();
+            queue
+                .record_batch_member_filing(&batch_id, member, member_filing(member), &live())
+                .unwrap();
+        }
+        (queue, dir, batch_id)
+    }
+
+    #[test]
+    fn batch_lock_bumps_only_batch_attempts() {
+        let (mut queue, _dir, batch_id) = proven_batch_queue();
+        queue
+            .lock_batch(&batch_id, "dispatcher", 1000, &live())
+            .unwrap();
+        assert_eq!(queue.batch(&batch_id).unwrap().attempts, 1);
+        assert!(
+            queue
+                .entries()
+                .iter()
+                .all(|e| e.attempts == 0 && e.lock.is_none())
+        );
+        // A foreign lock refuses; the same owner heartbeats.
+        assert!(queue.lock_batch(&batch_id, "other", 1001, &live()).is_err());
+        queue
+            .lock_batch(&batch_id, "dispatcher", 1002, &live())
+            .unwrap();
+        assert_eq!(queue.batch(&batch_id).unwrap().attempts, 1);
+        queue.unlock_batch(&batch_id, &live());
+        assert_eq!(queue.batch(&batch_id).unwrap().status, "pending");
+    }
+
+    #[test]
+    fn batch_filing_builds_stamp_verdict_and_mirrors_sr() {
+        let (mut queue, _dir, batch_id) = proven_batch_queue();
+        let filed = queue
+            .record_batch_pending_filing(&batch_id, false, &live())
+            .unwrap();
+        assert_eq!(filed, vec!["pkg0", "pkg1", "pkg2"]);
+        let batch = queue.batch(&batch_id).unwrap().clone();
+        let filing = batch.pending_filing.clone().unwrap();
+        assert_eq!(filing.source_packages, vec!["pkg0", "pkg1", "pkg2"]);
+        assert_eq!(filing.identity.source_revs.len(), 3);
+        assert_eq!(batch.batch_stamp.as_deref(), Some(filing.tree.as_str()));
+        let verdict = batch.ocr_verdict.clone().unwrap();
+        assert_eq!(verdict.tree(), filing.tree);
+        assert!(verdict.findings().is_empty());
+        assert!(filing.description.contains("Coordinated release"));
+        // Members carry no pending filing of their own.
+        assert!(queue.entries().iter().all(|e| e.pending_filing.is_none()));
+        // One cap slot for the batch.
+        assert!(queue.reserve_sr_slot_batch(Some(1), &batch_id));
+        assert!(!queue.reserve_sr_slot_batch(Some(1), "batch-other"));
+        queue.release_sr_slot_batch(&batch_id);
+        // Filing mirrors the SR id and one filed_at everywhere.
+        queue
+            .mark_batch_filed(&batch_id, "4242", "", &live())
+            .unwrap();
+        let batch = queue.batch(&batch_id).unwrap();
+        assert_eq!(batch.sr_id.as_deref(), Some("4242"));
+        assert_eq!(batch.status, "done");
+        let filed_at = batch.filed_at.clone().unwrap();
+        for entry in queue.entries() {
+            assert_eq!(entry.sr_id.as_deref(), Some("4242"));
+            assert_eq!(entry.filed_at.as_deref(), Some(filed_at.as_str()));
+            assert_eq!(entry.status, "done");
+        }
+        // The shared SR spends one cap slot, not three.
+        assert!(queue.no_sr_slot_left(Some(1)));
+        assert!(!queue.no_sr_slot_left(Some(2)));
+    }
+
+    #[test]
+    fn member_tree_move_invalidates_batch_filing() {
+        let (mut queue, _dir, batch_id) = proven_batch_queue();
+        queue
+            .record_batch_pending_filing(&batch_id, false, &live())
+            .unwrap();
+        let mut moved = member_filing("pkg1");
+        moved.tree = member_tree("pkg1-moved");
+        queue
+            .record_batch_member_filing(&batch_id, "pkg1", moved, &live())
+            .unwrap();
+        let batch = queue.batch(&batch_id).unwrap();
+        assert!(batch.pending_filing.is_none());
+        assert!(batch.batch_stamp.is_none());
+        assert!(batch.ocr_verdict.is_none());
+    }
+
+    #[test]
+    fn split_and_dissolve_return_members_to_solo() {
+        let (mut queue, _dir, batch_id) = proven_batch_queue();
+        assert!(!queue.split_batch_member(&batch_id, "pkg2", &live()));
+        assert_eq!(queue.batch(&batch_id).unwrap().members.len(), 2);
+        let split = queue
+            .entries()
+            .iter()
+            .find(|e| e.package == "pkg2")
+            .unwrap();
+        assert!(split.batch_id.is_none());
+        // Below two the batch dissolves; the last member is solo.
+        assert!(queue.split_batch_member(&batch_id, "pkg1", &live()));
+        assert!(queue.batches().is_empty());
+        assert!(queue.entries().iter().all(|e| e.batch_id.is_none()));
+    }
+
+    #[test]
+    fn batch_decide_hold_retry_partial_and_testing_approval() {
+        let (mut queue, _dir, batch_id) = proven_batch_queue();
+        // approve-testing needs a standing batch stamp.
+        assert!(
+            queue
+                .record_batch_decision(&batch_id, "approve-testing", "tom", &live())
+                .is_err()
+        );
+        queue
+            .record_batch_pending_filing(&batch_id, true, &live())
+            .unwrap();
+        queue
+            .record_batch_decision(&batch_id, "approve-testing", "tom", &live())
+            .unwrap();
+        let batch = queue.batch(&batch_id).unwrap();
+        assert_eq!(
+            batch.testing_approved_stamp.as_deref(),
+            batch.batch_stamp.as_deref()
+        );
+        // Escalate, then file-partial with every member proven.
+        queue.escalate_batch(&batch_id, "blocked", Some("pkg0"), None, &live());
+        assert!(
+            queue
+                .batch(&batch_id)
+                .unwrap()
+                .escalation_reason
+                .as_deref()
+                .unwrap()
+                .contains("3 members")
+        );
+        queue
+            .record_batch_decision(&batch_id, "hold", "tom", &live())
+            .unwrap();
+        assert_eq!(queue.batch(&batch_id).unwrap().status, "escalated");
+        queue
+            .record_batch_decision(&batch_id, "file-partial", "tom", &live())
+            .unwrap();
+        let batch = queue.batch(&batch_id).unwrap();
+        assert!(batch.partial_approved);
+        assert_eq!(batch.status, "pending");
+        // Unknown decisions refuse.
+        assert!(
+            queue
+                .record_batch_decision(&batch_id, "whatever", "tom", &live())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn batch_stamp_is_order_insensitive_and_tree_sensitive() {
+        let a = batch_stamp(&[("pkg0".into(), "t0".into()), ("pkg1".into(), "t1".into())]);
+        let b = batch_stamp(&[("pkg1".into(), "t1".into()), ("pkg0".into(), "t0".into())]);
+        assert_eq!(a, b);
+        let c = batch_stamp(&[
+            ("pkg0".into(), "t0".into()),
+            ("pkg1".into(), "t1-moved".into()),
+        ]);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn split_decision_holds_all_with_dependents_or_unknown_graph() {
+        let mut deps: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+            std::collections::BTreeMap::new();
+        deps.insert("pkg1".into(), ["pkg0".to_string()].into());
+        assert_eq!(
+            split_decision("pkg0", Some(&deps)),
+            SplitDecision::HoldAll {
+                dependents: vec!["pkg1".to_string()]
+            }
+        );
+        assert_eq!(
+            split_decision("pkg1", Some(&deps)),
+            SplitDecision::SafeSplit
+        );
+        assert_eq!(split_decision("pkg0", None), SplitDecision::HoldAllUnknown);
+    }
+
+    #[test]
+    fn batch_description_stays_inside_validator_bounds() {
+        let batches = group_batches(
+            &entries(40),
+            2,
+            |_| DevelResolution::Resolved("KDE:Gear".into()),
+            "100",
+        );
+        let description = batch_description(&batches[0], &batches[0].members);
+        assert!(description.chars().count() <= 1000, "{description}");
+        for line in description.lines() {
+            if line.starts_with("- ") {
+                assert!(line.chars().count() <= 100, "{line}");
+            }
+        }
+        assert!(description.lines().next().unwrap().chars().count() <= 160);
+    }
 }

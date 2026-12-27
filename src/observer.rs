@@ -7116,4 +7116,52 @@ mod tests {
         let observer = observer_in(dir.path(), s);
         (dir, observer)
     }
+
+    #[test]
+    fn batch_estimate_scales_and_reserves_whole_or_not_at_all() {
+        // Derived increment: members times the base estimate.
+        let (_dir, mut observer) = observer_with_estimate(100, 10);
+        observer.settings.action_unit_model = "test-model".to_string();
+        assert_eq!(observer.batch_action_unit_estimate(1).input, 100);
+        assert_eq!(observer.batch_action_unit_estimate(8).input, 800);
+        assert_eq!(observer.batch_action_unit_estimate(8).output, 80);
+        // Configured increment: base plus per-package.
+        observer.settings.batch_per_package_estimate_input_tokens = 25;
+        observer.settings.batch_per_package_estimate_output_tokens = 5;
+        assert_eq!(observer.batch_action_unit_estimate(8).input, 275);
+        assert_eq!(observer.batch_action_unit_estimate(8).output, 45);
+        observer.settings.batch_per_package_estimate_input_tokens = 0;
+        observer.settings.batch_per_package_estimate_output_tokens = 0;
+        // Whole-or-not: a cap that fits a solo unit but not
+        // the scaled batch refuses the batch whole.
+        let dir = tmpdir();
+        let mut cfg = settings(500, u64::MAX / 2);
+        cfg.action_unit_model = "test-model".to_string();
+        cfg.action_unit_estimate_input_tokens = 100;
+        cfg.action_unit_estimate_output_tokens = 0;
+        let mut capped = observer_in(dir.path(), cfg);
+        match capped.check_batch_action_unit(8).unwrap() {
+            BudgetDecision::Proceed(_) => panic!("scaled batch must not fit a 500 cap"),
+            BudgetDecision::Throttled { .. } | BudgetDecision::BudgetExhausted { .. } => {}
+        }
+        // The solo unit still fits the same cap.
+        match capped.check_action_unit().unwrap() {
+            BudgetDecision::Proceed(reservation) => {
+                capped.release(reservation.id);
+            }
+            other => panic!("solo unit fits: {other:?}"),
+        }
+        // Commit records the scaled reservation spend.
+        match observer.check_batch_action_unit(3).unwrap() {
+            BudgetDecision::Proceed(reservation) => {
+                let before = observer.snapshot().spent_today.0;
+                observer
+                    .commit_estimate(reservation.id, &DryRun::new(false))
+                    .unwrap();
+                let after = observer.snapshot().spent_today.0;
+                assert_eq!(after - before, 330);
+            }
+            other => panic!("batch reservation proceeds: {other:?}"),
+        }
+    }
 }

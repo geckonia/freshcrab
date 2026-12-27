@@ -17485,4 +17485,262 @@ pub(crate) mod tests {
         );
         assert_eq!(report.skipped, 1);
     }
+
+    /// Batch stub runner: records solo runs (must stay empty
+    /// while a batch dispatches) and answers member runs from
+    /// a per-package script.
+    struct BatchStubWorker {
+        solo: Mutex<Vec<String>>,
+        members: Mutex<Vec<String>>,
+        fail: Mutex<std::collections::BTreeMap<String, String>>,
+        graph: Option<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
+    }
+
+    impl BatchStubWorker {
+        fn new() -> Self {
+            BatchStubWorker {
+                solo: Mutex::new(Vec::new()),
+                members: Mutex::new(Vec::new()),
+                fail: Mutex::new(std::collections::BTreeMap::new()),
+                graph: Some(std::collections::BTreeMap::new()),
+            }
+        }
+    }
+
+    fn batch_member_tree(package: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(package.as_bytes());
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    impl WorkerRunner for BatchStubWorker {
+        fn run(&self, entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+            self.solo.lock().unwrap().push(entry.package.clone());
+            WorkerOutcome::Skipped {
+                reason: "solo stub".to_string(),
+            }
+        }
+        fn run_batch_member(
+            &self,
+            entry: &QueueEntry,
+            _queue: &mut Queue,
+            batch: &crate::worker::BatchDrive,
+        ) -> WorkerOutcome {
+            self.members.lock().unwrap().push(entry.package.clone());
+            if let Some(reason) = self.fail.lock().unwrap().get(&entry.package) {
+                return WorkerOutcome::Escalated {
+                    reason: reason.clone(),
+                    handoff: None,
+                };
+            }
+            let tree = batch_member_tree(&entry.package);
+            let mut plan = factory_plan_with_instance("");
+            plan.package = entry.package.clone();
+            plan.factory_version = entry.factory_version.clone();
+            plan.upstream_version = entry.upstream_version.clone();
+            plan.devel_project = Some("KDE:Gear".to_string());
+            plan.devel_package = Some(entry.package.clone());
+            plan.branch_project = Some(batch.branch_project.clone());
+            WorkerOutcome::ReadyToFile {
+                plan,
+                filing: Box::new(PendingFiling {
+                    kind: "submit".to_string(),
+                    source_project: batch.branch_project.clone(),
+                    source_packages: vec![entry.package.clone()],
+                    target_project: "KDE:Gear".to_string(),
+                    target_releaseproject: None,
+                    description: format!("Update {} to 24.12", entry.package),
+                    changes_entry: "- Update to 24.12".to_string(),
+                    cves: Vec::new(),
+                    tree: tree.clone(),
+                    identity: crate::queue::StampIdentity::obs(&entry.package, &"a".repeat(32)),
+                    gitea_owner: None,
+                    gitea_repo: None,
+                    gitea_head: None,
+                    gitea_base: None,
+                    gitea_title: None,
+                    retry_after: None,
+                    validator_refusal_rule: None,
+                    validator_refusal_count: 0,
+                }),
+                ocr_verdict: Box::new(
+                    OcrVerdict::go(tree, "grader".to_string(), None, "100".to_string()).unwrap(),
+                ),
+            }
+        }
+        fn batch_branch_project(
+            &self,
+            _batch: &crate::batch::BatchRecord,
+            _branch_packages: &[String],
+            _member: &QueueEntry,
+        ) -> Result<Option<String>, WorkerOutcome> {
+            Ok(Some("home:alice:branches:kde-gear-24.12".to_string()))
+        }
+        fn batch_dependency_graph(
+            &self,
+            _batch: &crate::batch::BatchRecord,
+            _member: &QueueEntry,
+        ) -> Option<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>
+        {
+            self.graph.clone()
+        }
+        fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+            true
+        }
+        fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+            None
+        }
+    }
+
+    fn batch_queue() -> (Queue, String) {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        for i in 0..3 {
+            let package = format!("pkg{i}");
+            let mut e = QueueEntry::new(
+                &package,
+                "24.08",
+                "24.12",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            );
+            e.gate_stamp = Some(crate::queue::GateStamp {
+                tree: batch_member_tree(&package),
+                files: [("x.spec".to_string(), "b".repeat(32))].into(),
+                identity: crate::queue::StampIdentity::obs(&package, &"a".repeat(32)),
+                review: None,
+                build: None,
+                rpms: None,
+                provenance: Default::default(),
+                checks: Vec::new(),
+                recorded_at: "100".to_string(),
+            });
+            queue.add(e, DedupChecks::none(), &live).unwrap();
+        }
+        queue.regroup_batches(3, &live, |_| {
+            crate::batch::DevelResolution::Resolved("KDE:Gear".into())
+        });
+        queue.save(&live).unwrap();
+        (queue, path)
+    }
+
+    #[test]
+    fn batch_dispatches_exclusively_and_files_one_pending_filing() {
+        let (mut queue, _path) = batch_queue();
+        let live = DryRun::new(false);
+        let worker = BatchStubWorker::new();
+        let cfg = config(4, Some(1));
+        let gate = allow_gate();
+        let report = Dispatcher::new(&worker, &cfg, &live, false, &gate)
+            .dispatch(&mut queue, None)
+            .unwrap();
+        assert!(worker.solo.lock().unwrap().is_empty(), "no solo dispatch");
+        assert_eq!(worker.members.lock().unwrap().len(), 3);
+        assert_eq!(report.dispatched, 1, "one operation counts once");
+        assert_eq!(report.outcomes.len(), 3);
+        let batch = &queue.batches()[0];
+        assert!(batch.pending_filing.is_some());
+        assert_eq!(batch.member_filings.len(), 3);
+        assert!(queue.entries().iter().all(|e| e.pending_filing.is_none()));
+        assert!(
+            queue
+                .entries()
+                .iter()
+                .all(|e| e.attempts == 0 && e.lock.is_none())
+        );
+        // The one reserved cap slot is the batch's.
+        assert!(queue.no_sr_slot_left(Some(1)));
+    }
+
+    #[test]
+    fn batch_safe_split_escalates_only_the_blocking_member() {
+        let (mut queue, _path) = batch_queue();
+        let live = DryRun::new(false);
+        let worker = BatchStubWorker::new();
+        worker
+            .fail
+            .lock()
+            .unwrap()
+            .insert("pkg1".to_string(), "build failed".to_string());
+        let cfg = config(4, Some(20));
+        let gate = allow_gate();
+        let report = Dispatcher::new(&worker, &cfg, &live, false, &gate)
+            .dispatch(&mut queue, None)
+            .unwrap();
+        assert_eq!(report.escalated, 1);
+        assert_eq!(queue.batches()[0].members, vec!["pkg0", "pkg2"]);
+        // The next cycle drives the remaining member and the
+        // rest file together.
+        let _report = Dispatcher::new(&worker, &cfg, &live, false, &gate)
+            .dispatch(&mut queue, None)
+            .unwrap();
+        let batch = &queue.batches()[0];
+        assert!(batch.pending_filing.is_some(), "the rest file together");
+        let split = queue.find("pkg1").unwrap();
+        assert!(split.batch_id.is_none());
+        assert_eq!(split.status, "escalated");
+    }
+
+    #[test]
+    fn batch_holds_all_when_a_dependent_stands() {
+        let (mut queue, _path) = batch_queue();
+        let live = DryRun::new(false);
+        let mut worker = BatchStubWorker::new();
+        let mut graph = std::collections::BTreeMap::new();
+        graph.insert(
+            "pkg2".to_string(),
+            ["pkg1".to_string()].into_iter().collect(),
+        );
+        worker.graph = Some(graph);
+        worker
+            .fail
+            .lock()
+            .unwrap()
+            .insert("pkg1".to_string(), "build failed".to_string());
+        let cfg = config(4, Some(20));
+        let gate = allow_gate();
+        let report = Dispatcher::new(&worker, &cfg, &live, false, &gate)
+            .dispatch(&mut queue, None)
+            .unwrap();
+        assert_eq!(report.escalated, 1);
+        let batch = &queue.batches()[0];
+        assert_eq!(batch.status, "escalated");
+        assert_eq!(batch.members.len(), 3, "nobody splits off");
+        assert!(batch.pending_filing.is_none(), "partial never automatic");
+        let reason = batch.escalation_reason.clone().unwrap();
+        assert!(reason.contains("3 members"), "{reason}");
+        assert!(reason.contains("blocked by pkg1"), "{reason}");
+    }
+
+    #[test]
+    fn batch_waits_whole_behind_security_work() {
+        let (mut queue, _path) = batch_queue();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("sec-pkg", UpdateKind::Security)
+                    .with_cves(vec!["CVE-2026-12345".to_string()]),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        let worker = BatchStubWorker::new();
+        let cfg = config(4, Some(20));
+        let gate = allow_gate();
+        let _report = Dispatcher::new(&worker, &cfg, &live, false, &gate)
+            .dispatch(&mut queue, None)
+            .unwrap();
+        assert!(
+            worker.members.lock().unwrap().is_empty(),
+            "security goes first, the batch waits whole"
+        );
+        assert!(queue.batches()[0].pending_filing.is_none());
+    }
 }
