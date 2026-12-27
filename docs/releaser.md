@@ -45,17 +45,33 @@ one path from a decision to an outcome refuses while
 disabled, would-does in dry-run, and refuses live as not
 proven.
 
-## Status
+## Audit
+
+Every judged decision is an audit record: when it was
+recorded, the mode it was judged under, the typed decision,
+the gate verdicts it was judged with (pass, fail, or
+not-proven per gate), and the outcome — a dry-run would-do
+line or the refusal reason. There is no executed outcome to
+record until live execution is proven. Records persist
+append-only, one JSON object per line, fsynced on append;
+reading the store back refuses whole on a malformed line or
+a record whose outcome does not match its mode and
+decision, so forged or partial history never reads as the
+trail.
+
+## Status and UI
 
 `freshcrab status` carries a releaser section naming the
 configured mode and what execution does under it, disabled
-included. The section is a config read; it never contacts a
-forge.
+included. The API config view carries `releaser_mode`, and
+the dashboard's Releaser tab renders the same mode and
+execution wording. Both are config reads; neither contacts
+a forge, and the tab offers no action the daemon would
+refuse.
 
 ## Not proven
 
-Execution against a forge, the gate checks a decision needs
-before it may act, decision persistence and audit, and a UI
-surface do not exist yet. Each lands as its own change with
-its own proof; until then the refusals above are the
-behaviour.
+Execution against a forge and the gate checks a decision
+needs before it may act do not exist yet. Each lands as its
+own change with its own proof; until then the refusals
+above are the behaviour, and the audit trail records them.

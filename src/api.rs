@@ -5223,6 +5223,7 @@ pub const DASHBOARD_TABS: &[(&str, &str)] = &[
     ("in-progress", "In progress"),
     ("parked", "Parked"),
     ("orphaned", "Orphaned"),
+    ("releaser", "Releaser"),
 ];
 pub const QUEUE_FILTER_VALUES: &[&str] = &["updater", "reviewer", "submitter", "hotfix", "cleanup"];
 /// The kind values the dashboard filter offers.
@@ -7315,6 +7316,7 @@ pub fn state_dto(
                 effective_dry_run(dry_run_override, config.dry_run) || snapshot.shadow,
                 effective_testing(testing_override, config.testing),
             ),
+            releaser_mode: config.releaser_mode,
         },
         instances,
         tool_metrics: dashboard.tool_metrics.clone(),
