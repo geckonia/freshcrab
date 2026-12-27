@@ -2029,34 +2029,32 @@ pub(crate) fn measure_workdir(
 /// tables — rootless uid mapping puts them under a subuid
 /// the daemon is not — so the accounting runs where the
 /// fds are readable, as the container user, and prints
-/// numbers only. `$1` is the line cap, `$2` the workdir
-/// mount. One line per held deleted inode, whatever path
-/// it was opened by — an agent that bind-mounts the
-/// workdir elsewhere in its own mount namespace opens
-/// deleted files under that path, so the daemon charges
-/// by the workdir's device, never by the path spelling:
-/// `F <dev> <ino> <blocks> <nlink> <mode-hex>` for an fd
-/// on a deleted path, `D ...` for an fd under a deleted
-/// directory component, `W ...` for an entry walked
-/// under a deleted directory fd on the workdir device
-/// (files a filesystem let stand linked inside a deleted
-/// directory), and `M <major-hex> <minor-hex> <ino>
-/// <extent>` for a deleted mapping (the mmap-then-close
-/// shape, whose blocks no fd can stat any more). `OVER`
-/// past the
-/// line cap, `UNPROVABLE` when a process hides its fd
-/// table or maps (a non-dumpable process: the accounting
-/// cannot prove itself, so it says so instead of
-/// reporting zero), and `END` only on a complete scan —
-/// a scanner the agent kills or stops never prints it.
-/// The script is fixed text with no agent input in it;
-/// the worker image's `/bin/sh` and coreutils are the
-/// requirement, and a scan that cannot run fails closed
-/// in the watchdog, never open.
+/// numbers only. `$1` is the line cap. One line per held
+/// deleted inode, whatever path it was opened by — an
+/// agent that bind-mounts the workdir elsewhere in its
+/// own mount namespace opens deleted files under that
+/// path, so the daemon charges by the workdir's device,
+/// never by the path spelling: `F <dev> <ino> <blocks>
+/// <nlink>` for an fd on a deleted path, and `M
+/// <major-hex> <minor-hex> <ino>` for a deleted mapping
+/// (the mmap-then-close shape, whose blocks no fd can
+/// stat any more). No line names an entry under a
+/// deleted directory: a nonempty directory cannot be
+/// removed and nothing can be created under a deleted
+/// directory fd, so a deleted directory stands empty
+/// and every held deleted inode presents as one of the
+/// two shapes above. `OVER` past the line cap,
+/// `UNPROVABLE` when a process hides its fd table or
+/// maps (a non-dumpable process: the accounting cannot
+/// prove itself, so it says so instead of reporting
+/// zero), and `END` only on a complete scan — a scanner
+/// the agent kills or stops never prints it. The script
+/// is fixed text with no agent input in it; the worker
+/// image's `/bin/sh` and coreutils are the requirement,
+/// and a scan that cannot run fails closed in the
+/// watchdog, never open.
 const DELETED_WORKDIR_SCAN_SCRIPT: &str = r#"
 cap=$1
-prefix=$2
-workdev=$(stat -c %d "$prefix" 2>/dev/null)
 count=0
 emit() {
   count=$((count + 1))
@@ -2072,18 +2070,6 @@ unprovable() {
   echo END
   exit 0
 }
-walk() {
-  local dir=$1 e
-  for e in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
-    [ -e "$e" ] || [ -L "$e" ] || continue
-    set -- $(stat -c '%d %i %b %h %f' "$e" 2>/dev/null)
-    [ $# -eq 5 ] || continue
-    emit W "$1" "$2" "$3" "$4" "$5"
-    if [ -d "$e" ] && [ ! -L "$e" ]; then
-      walk "$e"
-    fi
-  done
-}
 for proc in /proc/[0-9]*; do
   [ -d "$proc" ] || continue
   if [ ! -r "$proc/fd" ] || [ ! -r "$proc/maps" ]; then
@@ -2094,31 +2080,19 @@ for proc in /proc/[0-9]*; do
     [ -L "$fd" ] || continue
     target=$(readlink "$fd" 2>/dev/null) || continue
     case "$target" in
-      *" (deleted)") kind=F ;;
-      *" (deleted)/"*) kind=D ;;
+      *" (deleted)") ;;
       *) continue ;;
     esac
-    set -- $(stat -L -c '%d %i %b %h %f' "$fd" 2>/dev/null)
-    [ $# -eq 5 ] || continue
-    emit "$kind" "$1" "$2" "$3" "$4" "$5"
-    mode=$((0x$5))
-    if [ $((mode & 61440)) -eq 16384 ] && [ "$1" = "$workdev" ]; then
-      case "$target" in
-        *" (deleted)") walk "$fd" ;;
-      esac
-    fi
+    set -- $(stat -L -c '%d %i %b %h' "$fd" 2>/dev/null)
+    [ $# -eq 4 ] || continue
+    emit F "$1" "$2" "$3" "$4"
   done
   while read -r addr perms offset dev ino path; do
     case "$path" in
-      *" (deleted)" | *" (deleted)/"*) ;;
+      *" (deleted)") ;;
       *) continue ;;
     esac
-    major=${dev%%:*}
-    minor=${dev##*:}
-    start=${addr%%-*}
-    end=${addr##*-}
-    extent=$((0x$end - 0x$start + 0x$offset))
-    emit M "$major" "$minor" "$ino" "$extent"
+    emit M "${dev%%:*}" "${dev##*:}" "$ino"
   done <"$proc/maps" 2>/dev/null
 done
 echo END
@@ -2126,8 +2100,8 @@ echo END
 
 /// The `podman exec` argv for the deleted-open scan, as a
 /// pure function so the shape is pinned by a unit test:
-/// the fixed scanner script, the line cap, and the workdir
-/// mount — no agent-controlled value rides in it.
+/// the fixed scanner script and the line cap — no
+/// agent-controlled value rides in it.
 pub(crate) fn podman_deleted_scan_argv(container_id: &str, max_lines: u64) -> Vec<String> {
     vec![
         "exec".to_string(),
@@ -2137,7 +2111,6 @@ pub(crate) fn podman_deleted_scan_argv(container_id: &str, max_lines: u64) -> Ve
         DELETED_WORKDIR_SCAN_SCRIPT.to_string(),
         "freshcrab-workdir-scan".to_string(),
         max_lines.to_string(),
-        WORK_MOUNT.to_string(),
     ]
 }
 
@@ -2232,28 +2205,29 @@ pub(crate) enum DeletedWorkdirScan {
 /// their own bounds. `None` (the workdir itself already
 /// removed under the watchdog, its device unstatable)
 /// charges every deleted inode, the fail-closed side.
-/// `Err` is unprovable
-/// accounting — a missing `END` (the scanner died or was
-/// stopped mid-scan), the scanner's `UNPROVABLE` marker,
-/// or any malformed line — never zero usage. Inodes are
-/// deduplicated by (device, inode): many fds, mappings,
-/// or walk entries on one inode charge its blocks once.
-/// An `F` line with links standing is a still-linked file
-/// whose name merely ends in ` (deleted)`; the tree walk
-/// charges it, so the scan does not. A mapping whose
-/// inode no fd stats any more charges its mapped extent:
-/// allocation past the extent needed an fd the earlier
-/// polls accounted, and growth after the close is bounded
-/// by the mapping — a sparse deleted mapping larger than
-/// the ceiling charges the extent and breaches, the
-/// fail-closed side of an unstatable inode.
+/// `Err` is unprovable accounting — a missing `END` (the
+/// scanner died or was stopped mid-scan), the scanner's
+/// `UNPROVABLE` marker, any malformed line, or a deleted
+/// mapping no fd stats — never zero usage. Inodes are
+/// deduplicated by (device, inode): many fds or mappings
+/// on one inode charge its blocks once. An `F` line with
+/// links standing is a still-linked file whose name
+/// merely ends in ` (deleted)`; the tree walk charges
+/// it, so the scan does not. A mapping whose inode an
+/// `F` line stats (deleted or still-linked) is proven
+/// by that line; a mapping-only deleted inode is
+/// unprovable, because the mapped extent bounds its
+/// allocation not at all — a tiny window mapped on a
+/// huge allocated file, closed and unlinked between
+/// polls, would charge the window and hide the fill.
 pub(crate) fn parse_deleted_workdir_scan(
     output: &str,
     workdir_dev: Option<u64>,
 ) -> Result<DeletedWorkdirScan, String> {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     let mut charged: BTreeMap<(u64, u64), u64> = BTreeMap::new();
-    let mut mapped: BTreeMap<(u64, u64), u64> = BTreeMap::new();
+    let mut linked: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let mut mapped: BTreeSet<(u64, u64)> = BTreeSet::new();
     let mut ended = false;
     let mut over = false;
     for line in output.lines() {
@@ -2280,34 +2254,29 @@ pub(crate) fn parse_deleted_workdir_scan(
                         .to_string(),
                 );
             }
-            Some(kind @ ("F" | "D" | "W")) if fields.len() == 6 => {
+            Some("F") if fields.len() == 5 => {
                 let dev = parse_u64(fields.get(1))?;
                 let ino = parse_u64(fields.get(2))?;
                 let blocks = parse_u64(fields.get(3))?;
                 let nlink = parse_u64(fields.get(4))?;
-                // The mode is validated, not judged: every
-                // held inode type charges its blocks.
-                parse_hex(fields.get(5))?;
                 if workdir_dev.is_some_and(|workdev| dev != workdev) {
                     continue;
                 }
-                // A still-linked `F` is a file whose name
+                // A still-linked inode is a file whose name
                 // merely ends in ` (deleted)`; the tree
-                // walk charges it. `D`/`W` inodes stand
-                // under a deleted directory the tree walk
-                // cannot reach, links or not.
-                if kind == "F" && nlink > 0 {
+                // walk charges it.
+                if nlink > 0 {
+                    linked.insert((dev, ino));
                     continue;
                 }
                 let bytes = blocks.saturating_mul(512);
                 let slot = charged.entry((dev, ino)).or_insert(0);
                 *slot = (*slot).max(bytes);
             }
-            Some("M") if fields.len() == 5 => {
+            Some("M") if fields.len() == 4 => {
                 let major = parse_hex(fields.get(1))?;
                 let minor = parse_hex(fields.get(2))?;
                 let ino = parse_u64(fields.get(3))?;
-                let extent = parse_u64(fields.get(4))?;
                 // The maps device major:minor in the dev_t
                 // encoding `stat %d` prints, so a mapping
                 // keys beside the fd lines for its inode.
@@ -2318,8 +2287,7 @@ pub(crate) fn parse_deleted_workdir_scan(
                 if workdir_dev.is_some_and(|workdev| dev != workdev) {
                     continue;
                 }
-                let slot = mapped.entry((dev, ino)).or_insert(0);
-                *slot = (*slot).max(extent);
+                mapped.insert((dev, ino));
             }
             _ => {
                 return Err(format!("deleted-workdir scan line {line:?} is malformed"));
@@ -2332,17 +2300,19 @@ pub(crate) fn parse_deleted_workdir_scan(
     if over {
         return Ok(DeletedWorkdirScan::OverEntries);
     }
+    if mapped
+        .iter()
+        .any(|key| !charged.contains_key(key) && !linked.contains(key))
+    {
+        return Err(
+            "a deleted mapping stands without an fd to stat its inode; deleted-open accounting cannot prove itself"
+                .to_string(),
+        );
+    }
     let mut usage = WorkdirUsage::default();
     for bytes in charged.values() {
         usage.entries += 1;
         usage.bytes = usage.bytes.saturating_add(*bytes);
-    }
-    for (key, extent) in &mapped {
-        if charged.contains_key(key) {
-            continue;
-        }
-        usage.entries += 1;
-        usage.bytes = usage.bytes.saturating_add(*extent);
     }
     Ok(DeletedWorkdirScan::Usage(usage))
 }
@@ -4261,20 +4231,19 @@ mod tests {
     fn deleted_scan_parse_dedupes_and_charges_held_inodes() {
         // One deleted inode under three fds and a mapping
         // charges its blocks once; a still-linked file named
-        // `x (deleted)` (nlink standing) is the tree walk's,
-        // not the scan's; a deleted-directory walk entry and
-        // an fd-less mapping charge beside them.
+        // `x (deleted)` (nlink standing) under an fd and a
+        // mapping is the tree walk's, not the scan's, and
+        // the fd line proves the mapping; inodes on other
+        // devices stand under their own bounds.
         let scan = parse_deleted_workdir_scan(
-            "F 66306 100 16384 0 81a4\n\
-             F 66306 100 16384 0 81a4\n\
-             F 66306 100 16384 0 81a4\n\
-             M 103 02 100 8388608\n\
-             F 66306 200 8192 1 81a4\n\
-             W 66306 300 4096 1 81a4\n\
-             D 66306 500 2048 1 81a4\n\
-             F 999 600 999999 0 81a4\n\
-             M 103 02 400 1048576\n\
-             M 00 40 700 999999999\n\
+            "F 66306 100 16384 0\n\
+             F 66306 100 16384 0\n\
+             F 66306 100 16384 0\n\
+             M 103 02 100\n\
+             F 66306 200 8192 1\n\
+             M 103 02 200\n\
+             F 999 600 999999 0\n\
+             M 00 40 700\n\
              END\n",
             Some(66306),
         )
@@ -4282,8 +4251,8 @@ mod tests {
         assert_eq!(
             scan,
             DeletedWorkdirScan::Usage(WorkdirUsage {
-                bytes: 16384 * 512 + 4096 * 512 + 2048 * 512 + 1048576,
-                entries: 4,
+                bytes: 16384 * 512,
+                entries: 1,
             })
         );
         assert_eq!(
@@ -4298,11 +4267,22 @@ mod tests {
         // (UNPROVABLE), and malformed output all read
         // unprovable, never as zero deleted bytes.
         for output in [
-            "F 66306 100 16384 0 81a4\n",
+            "F 66306 100 16384 0\n",
             "UNPROVABLE\nEND\n",
-            "F 66306 100 lots 0 81a4\nEND\n",
+            // A mapping-only deleted inode: the mapped
+            // extent bounds nothing (a tiny window on a
+            // huge allocated file), so accounting that
+            // cannot stat the inode is unprovable, never
+            // charged by extent.
+            "M 103 02 400\nEND\n",
+            // The scanner emits no D/W lines (a deleted
+            // directory stands empty); either kind is
+            // malformed output, unprovable.
+            "D 66306 500 2048 1\nEND\n",
+            "W 66306 300 4096 1\nEND\n",
+            "F 66306 100 lots 0\nEND\n",
             "surprise\nEND\n",
-            "END\nF 66306 100 16384 0 81a4\n",
+            "END\nF 66306 100 16384 0\n",
             "",
         ] {
             assert!(
@@ -4331,7 +4311,7 @@ mod tests {
         let (dev, _, _) = workdir_dev_spellings(dir.path());
         let inspector = WatchdogInspector::with_scans(
             vec![Ok(ContainerState::Running)],
-            vec![Ok(format!("F {dev} 100 16384 0 81a4\nEND\n"))],
+            vec![Ok(format!("F {dev} 100 16384 0\nEND\n"))],
         );
         run_watchdog(dir.path(), 4096, &inspector);
         assert_eq!(inspector.kills.borrow().as_slice(), ["force:container-1"]);
@@ -4339,16 +4319,23 @@ mod tests {
 
     #[test]
     fn watchdog_kills_mmap_deleted_over_the_ceiling() {
-        // Mmap-then-close: no fd stands to stat, the mapping
-        // extent charges beside the empty tree.
+        // Mmap-then-close: no fd stands to stat the inode,
+        // and the mapped extent bounds its allocation not
+        // at all, so the scan is unprovable and the
+        // watchdog kills on the unprovable streak, never
+        // charges the extent as the inode's usage.
         let dir = crate::test_support::test_tempdir().unwrap();
         let (_, major, minor) = workdir_dev_spellings(dir.path());
         let inspector = WatchdogInspector::with_scans(
             vec![Ok(ContainerState::Running)],
-            vec![Ok(format!("M {major} {minor} 100 8388608\nEND\n"))],
+            vec![Ok(format!("M {major} {minor} 100\nEND\n"))],
         );
         run_watchdog(dir.path(), 4096, &inspector);
         assert_eq!(inspector.kills.borrow().as_slice(), ["force:container-1"]);
+        assert_eq!(
+            inspector.scan_calls.get(),
+            WORKDIR_WATCHDOG_MAX_UNPROVABLE_SCANS
+        );
     }
 
     #[test]
@@ -4405,7 +4392,7 @@ mod tests {
             vec![Ok(ContainerState::Running)],
             vec![
                 Ok("END\n".to_string()),
-                Ok(format!("F {dev} 100 16384 0 81a4\nEND\n")),
+                Ok(format!("F {dev} 100 16384 0\nEND\n")),
             ],
         );
         run_watchdog_unprovable(dir.path(), 4096, &inspector, std::time::Duration::ZERO);
@@ -4505,7 +4492,7 @@ mod tests {
         assert!(argv[4].contains("/proc/[0-9]*"), "{}", argv[4]);
         assert_eq!(argv[5], "freshcrab-workdir-scan");
         assert_eq!(argv[6], "1000000");
-        assert_eq!(argv[7], WORK_MOUNT);
+        assert_eq!(argv.len(), 7);
     }
 
     #[test]

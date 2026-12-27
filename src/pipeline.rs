@@ -1363,9 +1363,14 @@ fn collect_runs(
             };
             // A cancelling container collect leaves alive
             // (uncertain, parked) keeps its disk bound:
-            // re-arm beside the cancellation handling.
-            if let IdentityResolution::Container(container) = spawn.identity_resolution() {
-                rearm_workdir_watchdog(inspector, entry, spawn, container);
+            // re-arm beside the cancellation handling,
+            // beside every container target the spawn may
+            // stand under — a cancelling mixed union
+            // resolves no single container identity, and
+            // its containers stand exactly as unbounded
+            // past a restart as the mixed park's.
+            for target in spawn_container_targets(spawn) {
+                rearm_workdir_watchdog(inspector, entry, spawn, &target);
             }
             let mut phase = cancellation::inspect(
                 queue,
@@ -27022,8 +27027,35 @@ pub(crate) mod tests {
         intent.container_id = Some("cid-extra".to_string());
         intent.container_name = Some("renamed-extra".to_string());
         queue.add_dispatch_intent_for("foo", "", intent);
-        let report = muse_collect(&mut queue, &dry, &mut None);
+        // The cancelling mixed union may stand beside the
+        // intent's container past a daemon restart: collect
+        // re-arms the workdir watchdog beside every
+        // container target the union may stand under, like
+        // the non-cancelling mixed park, never only a
+        // single resolved container identity.
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+            crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
+        )
+        .unwrap();
         assert_eq!(report.escalated, 0);
+        for target in ["cid-extra", "renamed-extra"] {
+            assert!(
+                inspector.armed.borrow().iter().any(|armed| armed == target),
+                "cancelling mixed union left {target} without a re-armed watchdog: {:?}",
+                inspector.armed.borrow()
+            );
+        }
         let stored = queue.find("foo").unwrap();
         assert_eq!(
             stored.cancellation.as_ref().unwrap().phase,
