@@ -4198,7 +4198,8 @@ impl<'a> Worker<'a> {
         if verdict.kind() != OcrVerdictKind::NoGo {
             return None;
         }
-        if let Err(e) = queue.record_ocr_verdict(
+        if let Err(e) = queue.record_ocr_verdict_target(
+            &entry.target,
             &entry.package,
             &entry.instance,
             verdict.clone(),
@@ -4293,7 +4294,8 @@ impl<'a> Worker<'a> {
     ) -> impl FnMut(&str, HandoffProgress) -> Result<(), String> + 'b {
         move |step: &str, progress: HandoffProgress| {
             queue
-                .heartbeat_entry_for(
+                .heartbeat_entry_for_target(
+                    &entry.target,
                     &entry.package,
                     &entry.instance,
                     Some(step.to_string()),
@@ -4947,7 +4949,9 @@ impl<'a> Worker<'a> {
     }
 
     fn fresh_pool_entry(queue: &Queue, entry: &QueueEntry) -> Option<QueueEntry> {
-        queue.find_for(&entry.package, &entry.instance).cloned()
+        queue
+            .find_for_target(&entry.target, &entry.package, &entry.instance)
+            .cloned()
     }
 
     /// The maintenance finish (the `Completed` tail of
@@ -6486,7 +6490,7 @@ impl<'a> Worker<'a> {
                     // already: reuse it instead of spending a
                     // second grader run on a re-collect.
                     let reused = queue
-                        .find_for(&plan.package, &plan.instance)
+                        .find_for_target(&plan.target, &plan.package, &plan.instance)
                         .and_then(|entry| entry.ocr_verdict.clone())
                         .filter(|verdict| {
                             verdict.is_daemon_proven()
@@ -6617,6 +6621,7 @@ impl<'a> Worker<'a> {
         let mut run = evaluate_gate(outcomes);
         run.identity = identity;
         let record = queue.stamp_gate_run_for(
+            &plan.target,
             &plan.package,
             &plan.instance,
             files,
@@ -6636,7 +6641,8 @@ impl<'a> Worker<'a> {
             && verdict.kind() == OcrVerdictKind::NoGo
             && verdict.is_daemon_proven()
         {
-            if let Err(e) = queue.record_daemon_ocr_verdict(
+            if let Err(e) = queue.record_daemon_ocr_verdict_target(
+                &plan.target,
                 &plan.package,
                 &plan.instance,
                 verdict.clone(),
@@ -6652,7 +6658,7 @@ impl<'a> Worker<'a> {
         }
         match record {
             GateRecord::Stamped => {
-                let entry = queue.find_for(&plan.package, &plan.instance);
+                let entry = queue.find_for_target(&plan.target, &plan.package, &plan.instance);
                 let tree = entry
                     .and_then(|e| e.gate_stamp.as_ref())
                     .map(|stamp| stamp.tree.clone());

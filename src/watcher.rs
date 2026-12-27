@@ -407,8 +407,10 @@ impl ForgeTokens {
 /// an optional upstream checker for direct confirmation, and the dry-run
 /// mode (in dry-run it records what it WOULD queue in the shadow).
 ///
-/// The target defaults to Factory; `with_target` selects a
-/// Leap release and `with_leap_cves` supplies its listed CVEs.
+/// The targets default to Factory alone; `with_targets`
+/// selects the distributions swept together (Factory beside
+/// Leap, two Leap releases) and `with_leap_cves` supplies
+/// the listed CVEs every Leap target checks.
 /// The update policy defaults per target (Factory version
 /// comparison, Leap backport-aware); `with_policy` replaces it.
 pub struct Watcher<'a> {
@@ -417,7 +419,7 @@ pub struct Watcher<'a> {
     factory: FactoryClient<'a>,
     upstream: Option<Box<dyn UpstreamChecker + 'a>>,
     dry_run: &'a DryRun,
-    target: Target,
+    targets: Vec<Target>,
     policy: Option<Box<dyn UpdatePolicy + 'a>>,
     leap_cves: Vec<LeapCve>,
     forge_tokens: ForgeTokens,
@@ -436,7 +438,7 @@ impl<'a> Watcher<'a> {
             factory,
             upstream,
             dry_run,
-            target: Target::Factory,
+            targets: vec![Target::Factory],
             policy: None,
             leap_cves: Vec::new(),
             forge_tokens: ForgeTokens::None,
@@ -461,12 +463,28 @@ impl<'a> Watcher<'a> {
         self
     }
 
-    /// Set the distribution target (Factory by default). A
-    /// maintained Leap target produces security entries for
-    /// the listed CVEs; an unmaintained release is refused at
-    /// check time.
+    /// Set the single distribution target (Factory by
+    /// default). A maintained Leap target produces security
+    /// entries for the listed CVEs; an unmaintained release
+    /// is refused at check time.
     pub fn with_target(mut self, target: Target) -> Self {
-        self.target = target;
+        self.targets = vec![target];
+        self
+    }
+
+    /// Set the distribution targets swept together: each
+    /// package is checked once per target, and entries are
+    /// keyed by (target, package, instance), so a Factory
+    /// routine entry and a Leap security entry for one
+    /// package coexist. An empty list falls back to Factory
+    /// alone rather than sweeping nothing silently; the
+    /// config loader refuses an empty list before this.
+    pub fn with_targets(mut self, targets: Vec<Target>) -> Self {
+        self.targets = if targets.is_empty() {
+            vec![Target::Factory]
+        } else {
+            targets
+        };
         self
     }
 
@@ -557,7 +575,9 @@ impl<'a> Watcher<'a> {
     /// check has no sweep to read them from and no lockstep partner
     /// to compare against. The sweep (`check_packages`) applies them.
     pub fn check_package(&self, package: &str) -> Result<PackageCheck, WatchError> {
+        let target = self.targets.first().cloned().unwrap_or_default();
         let check = self.check_in_sweep(
+            &target,
             package,
             &DistrowatchSweep::default(),
             None,
@@ -576,6 +596,7 @@ impl<'a> Watcher<'a> {
 
     fn check_in_sweep(
         &self,
+        target: &Target,
         package: &str,
         sweep: &DistrowatchSweep,
         package_override: Option<&PackageOverride>,
@@ -588,14 +609,14 @@ impl<'a> Watcher<'a> {
         // with a listed CVE: routine bumps are not Leap
         // maintenance, so an unlisted package is not probed and
         // the suppression notes instead of passing silently.
-        let project = self.target.obs_project();
-        let shipped_label = match &self.target {
+        let project = target.obs_project();
+        let shipped_label = match target {
             Target::Factory => "Factory".to_string(),
             Target::Leap { version } => format!("Leap {version}"),
         };
         let mut listed_cves: Vec<CveId> = Vec::new();
-        if self.target.is_leap() {
-            if !self.target.is_implemented() {
+        if target.is_leap() {
+            if !target.is_implemented() {
                 return Err(WatchError::LeapNotMaintained);
             }
             for entry in self.leap_cves.iter().filter(|e| e.package == package) {
@@ -656,7 +677,7 @@ impl<'a> Watcher<'a> {
         // nothing, never a security entry on unknown state.
         // The per-target policy is built here, per package;
         // a policy set through `with_policy` replaces it.
-        let leap_policy = if self.target.is_leap() {
+        let leap_policy = if target.is_leap() {
             let changelog = self.factory.get_changes_from(&project, package)?;
             Some(LeapPolicy::new(listed_cves, changelog))
         } else {
@@ -1204,7 +1225,7 @@ impl<'a> Watcher<'a> {
                 &upstream_version,
                 candidate.collector,
             );
-            entry.target = self.target.clone();
+            entry.target = target.clone();
             if self.policy.is_none()
                 && let Some(leap_policy) = &leap_policy
             {
@@ -1308,7 +1329,7 @@ impl<'a> Watcher<'a> {
         let mut rejected = None;
         let mut entries = Vec::new();
         let mut notes: Vec<WatcherNote> = Vec::new();
-        let mut held_notes: Vec<(String, Vec<WatcherNote>)> = Vec::new();
+        let mut held_notes: Vec<((Target, String), Vec<WatcherNote>)> = Vec::new();
         let mut checked = 0usize;
         let mut failed: Vec<String> = Vec::new();
         let mut covered = Vec::new();
@@ -1354,135 +1375,145 @@ impl<'a> Watcher<'a> {
                 notes.push(note);
                 continue;
             }
-            match self.check_in_sweep(package, &sweep, override_for(overrides, package), &settle) {
-                Ok(check) => {
-                    if let Some(entry) = check.entry {
-                        entries.push(entry);
-                    }
-                    notes.extend(check.notes);
-                    if !check.held_notes.is_empty() {
-                        held_notes.push((package.to_string(), check.held_notes));
-                    }
-                    if !check.probed {
-                        // Not probed: the spec carries no Version
-                        // field, so no collector ran for this
-                        // package. Skipped, not covered — and not
-                        // failed either, never conflated with
-                        // a check that errored. (A missing spec
-                        // 404s and takes the Err arm below, never
-                        // this branch.) The date veto returns after
-                        // probing, so a vetoed package counts as
-                        // checked.
-                        continue;
-                    }
-                    checked += 1;
-                    // An upstream confirm that errored is a coverage
-                    // failure, not a clean unconfirmed read: the
-                    // candidate could not be confirmed, so the sweep
-                    // reports Partial with the failure named — a run
-                    // where single-source candidates cannot confirm
-                    // never reads Complete with zero entries.
-                    let confirm_failed = check.confirm_error.is_some();
-                    if let Some(error) = &check.confirm_error {
-                        if check.confirm_auth_rejected {
-                            crate::error::note_auth_rejection(error.clone());
+            for target in &self.targets {
+                match self.check_in_sweep(
+                    target,
+                    package,
+                    &sweep,
+                    override_for(overrides, package),
+                    &settle,
+                ) {
+                    Ok(check) => {
+                        if let Some(entry) = check.entry {
+                            entries.push(entry);
                         }
-                        warnings.push(format!(
-                            "WARNING: upstream confirm failed for {package}: {error}"
-                        ));
-                    }
-                    let mut sources = Vec::new();
-                    let mut lost = Vec::new();
-                    let mut determined = false;
-                    for outcome in &check.outcomes {
-                        match &outcome.read {
-                            CollectorRead::Ok => {
-                                sources.push((outcome.name.to_string(), SourceState::Ok));
-                                determined = true;
+                        notes.extend(check.notes);
+                        if !check.held_notes.is_empty() {
+                            held_notes
+                                .push(((target.clone(), package.to_string()), check.held_notes));
+                        }
+                        if !check.probed {
+                            // Not probed: the spec carries no Version
+                            // field, so no collector ran for this
+                            // package. Skipped, not covered — and not
+                            // failed either, never conflated with
+                            // a check that errored. (A missing spec
+                            // 404s and takes the Err arm below, never
+                            // this branch.) The date veto returns after
+                            // probing, so a vetoed package counts as
+                            // checked.
+                            continue;
+                        }
+                        checked += 1;
+                        // An upstream confirm that errored is a coverage
+                        // failure, not a clean unconfirmed read: the
+                        // candidate could not be confirmed, so the sweep
+                        // reports Partial with the failure named — a run
+                        // where single-source candidates cannot confirm
+                        // never reads Complete with zero entries.
+                        let confirm_failed = check.confirm_error.is_some();
+                        if let Some(error) = &check.confirm_error {
+                            if check.confirm_auth_rejected {
+                                crate::error::note_auth_rejection(error.clone());
                             }
-                            // A 404 is a fact about the source, not a
-                            // loss — and not a version: it records Ok
-                            // without determining the package.
-                            CollectorRead::NotFound => {
-                                sources.push((outcome.name.to_string(), SourceState::Ok));
-                            }
-                            // Present but no stable release: the source
-                            // answered, so it records Ok — and not a
-                            // version, so it does not determine the
-                            // package, like NotFound.
-                            CollectorRead::NoStable => {
-                                sources.push((outcome.name.to_string(), SourceState::Ok));
-                            }
-                            CollectorRead::Lost(error) => {
-                                if error.is_auth_rejected() {
-                                    crate::error::note_auth_rejection(error.to_string());
+                            warnings.push(format!(
+                                "WARNING: upstream confirm failed for {package}: {error}"
+                            ));
+                        }
+                        let mut sources = Vec::new();
+                        let mut lost = Vec::new();
+                        let mut determined = false;
+                        for outcome in &check.outcomes {
+                            match &outcome.read {
+                                CollectorRead::Ok => {
+                                    sources.push((outcome.name.to_string(), SourceState::Ok));
+                                    determined = true;
                                 }
-                                sources.push((outcome.name.to_string(), SourceState::Lost));
-                                lost.push(outcome.name.to_string());
-                                if !lost_sources.iter().any(|name| name == outcome.name) {
-                                    lost_sources.push(outcome.name.to_string());
+                                // A 404 is a fact about the source, not a
+                                // loss — and not a version: it records Ok
+                                // without determining the package.
+                                CollectorRead::NotFound => {
+                                    sources.push((outcome.name.to_string(), SourceState::Ok));
                                 }
-                                match lost_warnings.iter_mut().find(|(name, reason, _)| {
-                                    name == outcome.name && reason == &error.to_string()
-                                }) {
-                                    Some((_, _, packages)) => {
-                                        packages.push(package.to_string());
+                                // Present but no stable release: the source
+                                // answered, so it records Ok — and not a
+                                // version, so it does not determine the
+                                // package, like NotFound.
+                                CollectorRead::NoStable => {
+                                    sources.push((outcome.name.to_string(), SourceState::Ok));
+                                }
+                                CollectorRead::Lost(error) => {
+                                    if error.is_auth_rejected() {
+                                        crate::error::note_auth_rejection(error.to_string());
                                     }
-                                    None => lost_warnings.push((
-                                        outcome.name.to_string(),
-                                        error.to_string(),
-                                        vec![package.to_string()],
-                                    )),
+                                    sources.push((outcome.name.to_string(), SourceState::Lost));
+                                    lost.push(outcome.name.to_string());
+                                    if !lost_sources.iter().any(|name| name == outcome.name) {
+                                        lost_sources.push(outcome.name.to_string());
+                                    }
+                                    match lost_warnings.iter_mut().find(|(name, reason, _)| {
+                                        name == outcome.name && reason == &error.to_string()
+                                    }) {
+                                        Some((_, _, packages)) => {
+                                            packages.push(package.to_string());
+                                        }
+                                        None => lost_warnings.push((
+                                            outcome.name.to_string(),
+                                            error.to_string(),
+                                            vec![package.to_string()],
+                                        )),
+                                    }
                                 }
                             }
                         }
-                    }
-                    // A lost authoritative registry leaves the package
-                    // undetermined even when another collector answered:
-                    // the registry's version is the only consumable one.
-                    // A registry that answered present-but-no-stable
-                    // determines the package the other way: the
-                    // authority said there is no stable release, so
-                    // there is nothing to queue and nothing unknown —
-                    // even when no other source returned a version.
-                    if (!determined && !check.authoritative_no_stable)
-                        || confirm_failed
-                        || check.authoritative_lost
-                    {
-                        undetermined.push(package.to_string());
-                    }
-                    covered.push(PackageCoverage {
-                        package: package.to_string(),
-                        sources,
-                        lost,
-                    });
-                }
-                Err(e) => {
-                    // Typed only: an OBS auth failure notes
-                    // here (the guarded read already noted
-                    // it; first note wins), a typed HTTP
-                    // auth rejection notes, and no other
-                    // error text is re-classified — a plain
-                    // failure carrying a 401 status string
-                    // presented no credential.
-                    match &e {
-                        WatchError::Obs(error) => {
-                            crate::error::note_geectl_auth_rejection(error);
+                        // A lost authoritative registry leaves the package
+                        // undetermined even when another collector answered:
+                        // the registry's version is the only consumable one.
+                        // A registry that answered present-but-no-stable
+                        // determines the package the other way: the
+                        // authority said there is no stable release, so
+                        // there is nothing to queue and nothing unknown —
+                        // even when no other source returned a version.
+                        if (!determined && !check.authoritative_no_stable)
+                            || confirm_failed
+                            || check.authoritative_lost
+                        {
+                            undetermined.push(package.to_string());
                         }
-                        WatchError::Http(error) if error.is_auth_rejected() => {
-                            crate::error::note_auth_rejection(error.to_string());
-                        }
-                        WatchError::Http(_)
-                        | WatchError::LeapNotMaintained
-                        | WatchError::InvalidLeapCve(_) => {}
+                        covered.push(PackageCoverage {
+                            target: target.clone(),
+                            package: package.to_string(),
+                            sources,
+                            lost,
+                        });
                     }
-                    eprintln!("warning: check failed for {package}: {e}; skipping");
-                    failed.push(package.to_string());
+                    Err(e) => {
+                        // Typed only: an OBS auth failure notes
+                        // here (the guarded read already noted
+                        // it; first note wins), a typed HTTP
+                        // auth rejection notes, and no other
+                        // error text is re-classified — a plain
+                        // failure carrying a 401 status string
+                        // presented no credential.
+                        match &e {
+                            WatchError::Obs(error) => {
+                                crate::error::note_geectl_auth_rejection(error);
+                            }
+                            WatchError::Http(error) if error.is_auth_rejected() => {
+                                crate::error::note_auth_rejection(error.to_string());
+                            }
+                            WatchError::Http(_)
+                            | WatchError::LeapNotMaintained
+                            | WatchError::InvalidLeapCve(_) => {}
+                        }
+                        eprintln!("warning: check failed for {package}: {e}; skipping");
+                        failed.push(package.to_string());
+                    }
                 }
-            }
-            if crate::error::auth_rejection_noted() {
-                rejected = Some(*package);
-                break;
+                if crate::error::auth_rejection_noted() {
+                    rejected = Some(*package);
+                    break;
+                }
             }
         }
         // A sweep that checked nothing and failed nothing has
@@ -1516,17 +1547,19 @@ impl<'a> Watcher<'a> {
         // prints them with the lockstep skip.
         let mut emitted_held: Vec<WatcherNote> = Vec::new();
         loop {
-            let have: std::collections::HashSet<String> =
-                entries.iter().map(|entry| entry.package.clone()).collect();
+            let have: std::collections::HashSet<(Target, String)> = entries
+                .iter()
+                .map(|entry| (entry.target.clone(), entry.package.clone()))
+                .collect();
             let mut dropped = false;
-            let mut dropped_packages: Vec<String> = Vec::new();
+            let mut dropped_packages: Vec<(Target, String)> = Vec::new();
             entries.retain(|entry| {
                 let Some(partner) = override_for(overrides, &entry.package)
                     .and_then(|entry| entry.lockstep_with.as_ref())
                 else {
                     return true;
                 };
-                if have.contains(partner) {
+                if have.contains(&(entry.target.clone(), partner.clone())) {
                     return true;
                 }
                 notes.push(WatcherNote {
@@ -1537,7 +1570,7 @@ impl<'a> Watcher<'a> {
                     ),
                 });
                 dropped = true;
-                dropped_packages.push(entry.package.clone());
+                dropped_packages.push((entry.target.clone(), entry.package.clone()));
                 false
             });
             // A dropped entry held its suppression notes back
@@ -2775,6 +2808,56 @@ mod tests {
     }
 
     #[test]
+    fn multi_target_sweep_checks_each_target() {
+        // Factory beside two Leap releases: one sweep checks
+        // the package once per target and produces the routine
+        // Factory entry plus a security entry per Leap release.
+        let http = leap_http(Some("- Update to 1.9.\n"))
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:15.6/foo/foo.spec",
+                "Name: foo\nVersion: 1.8\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:15.6/foo/foo.changes",
+                "- Update to 1.8.\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let leap16 = Target::Leap {
+            version: "16.0".to_string(),
+        };
+        let leap156 = Target::Leap {
+            version: "15.6".to_string(),
+        };
+        let watcher = watcher_with_http(http, live())
+            .with_targets(vec![Target::Factory, leap16.clone(), leap156.clone()])
+            .with_leap_cves(vec![crate::config::LeapCve {
+                package: "foo".to_string(),
+                cve: "CVE-2026-12345".to_string(),
+            }]);
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert_eq!(entries.len(), 3, "{entries:?}");
+        let by_target = |target: &Target| {
+            entries
+                .iter()
+                .find(|entry| &entry.target == target)
+                .unwrap_or_else(|| panic!("no entry for {target}: {entries:?}"))
+        };
+        assert_eq!(by_target(&Target::Factory).kind, UpdateKind::Routine);
+        assert!(by_target(&Target::Factory).cves.is_empty());
+        for target in [&leap16, &leap156] {
+            assert_eq!(by_target(target).kind, UpdateKind::Security);
+            assert_eq!(by_target(target).cves, vec!["CVE-2026-12345".to_string()]);
+        }
+        assert_eq!(coverage.checked, 3);
+        let covered: Vec<&Target> = coverage.packages.iter().map(|p| &p.target).collect();
+        assert_eq!(covered, vec![&Target::Factory, &leap16, &leap156]);
+    }
+
+    #[test]
     fn leap_target_not_maintained_fails_loudly() {
         let http = source0_http("foo", "2.0", "Name: foo\nVersion: 1.9\n");
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -3116,6 +3199,7 @@ mod tests {
         // package lands in undetermined.
         let mut coverage = coverage_with(CoverageVerdict::Complete);
         coverage.packages.push(crate::discovery::PackageCoverage {
+            target: crate::target::Target::Factory,
             package: "foo".to_string(),
             sources: vec![],
             lost: vec![],

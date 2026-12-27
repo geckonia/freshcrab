@@ -4709,7 +4709,7 @@ pub fn run_daemon(
                 .set_ui_base_url(current.ui_base_url.clone());
             let factory = FactoryClient::new(&obs);
             let mut watcher = Watcher::new(http, FactoryClient::new(&obs), None, dry_run)
-                .with_target(current.target())
+                .with_targets(current.targets.clone())
                 .with_leap_cves(current.leap_cves.clone());
             if let Some((dir, dump)) = &repology_dump {
                 watcher =

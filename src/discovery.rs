@@ -2336,6 +2336,9 @@ pub enum CoverageVerdict {
 /// Per-package coverage: the per-source state for the package.
 #[derive(Debug, Clone)]
 pub struct PackageCoverage {
+    /// The distribution target this coverage was swept for:
+    /// source states land on that target's entry only.
+    pub target: crate::target::Target,
     pub package: String,
     pub sources: Vec<(String, SourceState)>,
     /// Sources lost for this package.
@@ -2434,6 +2437,7 @@ impl UpdaterDiscovery {
                 undetermined.push(package.clone());
             }
             covered.push(PackageCoverage {
+                target: crate::target::Target::Factory,
                 package: package.clone(),
                 sources,
                 lost,

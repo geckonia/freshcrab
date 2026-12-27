@@ -344,13 +344,26 @@ fn record_coverage_states(queue: &mut Queue, coverage: &WatchCoverage, dry_run: 
     // per package, never re-scanning every entry per package.
     let entries = EntryIndex::prepare(queue);
     for package_coverage in &coverage.packages {
-        if entries.get(queue, &package_coverage.package, "").is_none() {
+        if entries
+            .get(
+                queue,
+                &package_coverage.target,
+                &package_coverage.package,
+                "",
+            )
+            .is_none()
+        {
             continue;
         }
         for (source, state) in &package_coverage.sources {
-            if let Err(e) =
-                queue.set_source_state_for(&package_coverage.package, "", source, *state, dry_run)
-            {
+            if let Err(e) = queue.set_source_state_for_target(
+                &package_coverage.target,
+                &package_coverage.package,
+                "",
+                source,
+                *state,
+                dry_run,
+            ) {
                 eprintln!(
                     "updater discovery: cannot record source {source} state for {}: {e}",
                     package_coverage.package
@@ -656,7 +669,7 @@ fn kill_reclaimable_spawns(
     if !dry_run.live() || queue.is_shadow() {
         return;
     }
-    for (package, instance, spawn) in queue.reclaimable_spawns(now) {
+    for (target, package, instance, spawn) in queue.reclaimable_spawns(now) {
         if !spawn.container_bearing() {
             continue;
         }
@@ -673,7 +686,7 @@ fn kill_reclaimable_spawns(
                 "reclaim: {package}: run id {:?} is not a valid container component; deferring reclaim",
                 spawn.run_id
             );
-            defer_reclaim(queue, &package, &instance, now, dry_run);
+            defer_reclaim(queue, &target, &package, &instance, now, dry_run);
             continue;
         };
         for container in &targets {
@@ -682,7 +695,7 @@ fn kill_reclaimable_spawns(
                 Ok(_) => false,
                 Err(e) => {
                     eprintln!("reclaim: {package}: podman inspect failed: {e}; deferring reclaim");
-                    defer_reclaim(queue, &package, &instance, now, dry_run);
+                    defer_reclaim(queue, &target, &package, &instance, now, dry_run);
                     continue;
                 }
             };
@@ -702,7 +715,7 @@ fn kill_reclaimable_spawns(
                 }
                 Err(e) => {
                     eprintln!("reclaim: {package}: podman kill failed: {e}; deferring reclaim");
-                    defer_reclaim(queue, &package, &instance, now, dry_run);
+                    defer_reclaim(queue, &target, &package, &instance, now, dry_run);
                 }
             }
         }
@@ -715,8 +728,16 @@ fn kill_reclaimable_spawns(
 /// the kill. A heartbeat that fails (no lock — impossible for a
 /// reclaimable entry) is logged loudly: the entry may still be
 /// reclaimed below with its container alive.
-fn defer_reclaim(queue: &mut Queue, package: &str, instance: &str, now: u64, dry_run: &DryRun) {
-    if let Err(e) = queue.heartbeat_entry_for(
+fn defer_reclaim(
+    queue: &mut Queue,
+    target: &crate::target::Target,
+    package: &str,
+    instance: &str,
+    now: u64,
+    dry_run: &DryRun,
+) {
+    if let Err(e) = queue.heartbeat_entry_for_target(
+        target,
         package,
         instance,
         None,
@@ -828,7 +849,8 @@ fn heartbeat_parked(
     if !entry.lock.as_ref().is_some_and(|lock| lock.is_stale(now)) {
         return Ok(());
     }
-    if let Err(e) = queue.heartbeat_entry_for(
+    if let Err(e) = queue.heartbeat_entry_for_target(
+        &entry.target,
         &entry.package,
         &entry.instance,
         None,
@@ -1018,7 +1040,13 @@ fn park_or_escalate(
     );
     eprintln!("collect: {}: {reason}", entry.package);
     queue
-        .escalate_for(&entry.package, &entry.instance, &reason, dry_run)
+        .escalate_for_target(
+            &entry.target,
+            &entry.package,
+            &entry.instance,
+            &reason,
+            dry_run,
+        )
         .map_err(|e| format!("collect: {}: park escalation failed: {e}", entry.package))?;
     report.escalated += 1;
     report.outcomes.push(DispatchEntryOutcome {
@@ -1621,7 +1649,7 @@ fn collect_runs(
             ContainerState::Exited { .. }
                 if cancellation_run
                     && queue
-                        .find_for(&entry.package, &entry.instance)
+                        .find_for_target(&entry.target, &entry.package, &entry.instance)
                         .and_then(|e| e.cancellation.as_ref())
                         .is_some_and(|c| c.phase == CancelPhase::Completed) =>
             {
@@ -1641,7 +1669,7 @@ fn collect_runs(
         // the race, like the derived reason above.
         let cancellation_completed = cancellation_run
             && queue
-                .find_for(&entry.package, &entry.instance)
+                .find_for_target(&entry.target, &entry.package, &entry.instance)
                 .and_then(|e| e.cancellation.as_ref())
                 .is_some_and(|c| c.phase == CancelPhase::Completed);
         let crash_reason = if cancellation_completed {
@@ -1651,6 +1679,7 @@ fn collect_runs(
         };
         if let Some(reason) = &crash_reason {
             cleared_any |= queue.record_spawn_crash_reason(
+                &entry.target,
                 &entry.package,
                 &entry.instance,
                 &spawn.run_id,
@@ -2147,6 +2176,7 @@ fn collect_handover_entry(
                 // survives daemon restarts.
                 let elapsed = queue
                     .revoked_sidecar_wait_elapsed_secs(
+                        &entry.target,
                         &entry.package,
                         &entry.instance,
                         &spawn.run_id,
@@ -2322,6 +2352,7 @@ fn collect_handover_entry(
         // the liveness signal, and when it goes stale the next
         // cycle crashes (or reclaims) as before.
         if queue.handover_is_live_unclaimed_request(
+            &entry.target,
             &entry.package,
             &entry.instance,
             spawn.backend,
@@ -2957,7 +2988,8 @@ fn route_collected_outcome(
         // no-op: without it reclaim (later this run) would
         // clear the spawn and requeue the entry while the
         // filing waits for the cap.
-        if let Err(e) = queue.heartbeat_entry_for(
+        if let Err(e) = queue.heartbeat_entry_for_target(
+            &entry.target,
             &entry.package,
             &entry.instance,
             None,
@@ -3059,7 +3091,7 @@ fn route_collected_outcome(
     )
     .map_err(|e| {
         if queue
-            .find_for(&entry.package, &entry.instance)
+            .find_for_target(&entry.target, &entry.package, &entry.instance)
             .is_some_and(|e| e.spawn_record.is_some())
         {
             if journal {
@@ -3200,7 +3232,7 @@ fn route_and_clear_spawn(
         crate::obs_build::finish(queue, entry, crate::queue::now_unix(), dry_run);
     }
     let original = queue
-        .find_for(&entry.package, &entry.instance)
+        .find_for_target(&entry.target, &entry.package, &entry.instance)
         .cloned()
         .map(|mut live| {
             // Undo staged OCR evidence without undoing a cancellation reconciled since the snapshot.
@@ -3213,7 +3245,12 @@ fn route_and_clear_spawn(
             }
             live
         });
-    let taken = match queue.take_spawn_for_route(&entry.package, &entry.instance, dry_run)? {
+    let taken = match queue.take_spawn_for_route(
+        &entry.target,
+        &entry.package,
+        &entry.instance,
+        dry_run,
+    )? {
         crate::queue::SpawnTake::Taken(spawn, revoked_at) => Some((*spawn, revoked_at)),
         crate::queue::SpawnTake::Absent => None,
         // A broker operation is still in flight past the
@@ -3231,10 +3268,15 @@ fn route_and_clear_spawn(
     // The baseline is the post-clear state: the clear itself
     // takes the spawn and the revocation timestamp, so a
     // pre-clear snapshot would read the clear as a mutation.
-    let cleared = queue.find_for(&entry.package, &entry.instance).cloned();
+    let cleared = queue
+        .find_for_target(&entry.target, &entry.package, &entry.instance)
+        .cloned();
     let result = router.route(queue, observer, entry, outcome, report);
     if let Err(e) = &result {
-        let mutated = match (&cleared, queue.find_for(&entry.package, &entry.instance)) {
+        let mutated = match (
+            &cleared,
+            queue.find_for_target(&entry.target, &entry.package, &entry.instance),
+        ) {
             (Some(baseline), Some(after)) => {
                 let mut baseline = baseline.clone();
                 let mut after = after.clone();
@@ -9385,7 +9427,7 @@ pub(crate) fn discover_updates(
             .entry(check.package.as_str())
             .or_insert(index);
     }
-    let mut handled = BTreeSet::new();
+    let mut handled: BTreeSet<(usize, crate::target::Target)> = BTreeSet::new();
     let mut auth_error = None;
     // The by-package entry index prepared once: the requested
     // sweep asks per entry, never re-scanning every entry per
@@ -9410,7 +9452,7 @@ pub(crate) fn discover_updates(
             .copied()
             .filter(|_| requested_set.contains(package));
         if let Some(i) = check {
-            if !handled.insert(i) || results[i].1 == Outcome::InFlight {
+            if !handled.insert((i, entry.target.clone())) || results[i].1 == Outcome::InFlight {
                 continue;
             }
             // Scheduled polls always use Queue::add, including its late-decline handling.
@@ -9418,7 +9460,7 @@ pub(crate) fn discover_updates(
                 && entry_index.any_for_package(queue, package, |old| {
                     declined(old)
                         || (old.target == entry.target
-                            && old.matches_work_item(package, "")
+                            && old.matches_work_item_target(&entry.target, package, "")
                             && old.sr_id.is_some()
                             && !crate::version::is_newer(
                                 &entry.upstream_version,
@@ -9426,7 +9468,9 @@ pub(crate) fn discover_updates(
                             ))
                 })
             {
-                results[i].1 = Outcome::Filed;
+                if results[i].1 != Outcome::Queued {
+                    results[i].1 = Outcome::Filed;
+                }
                 continue;
             }
         }
@@ -9487,34 +9531,10 @@ pub(crate) fn discover_updates(
                 Ok(None)
             }
         };
-        // Queue entries are keyed by package: a live entry for
-        // another target (a Factory entry left from a previous
-        // run, or the reverse) must never refresh into this
-        // target's work. Skip loudly; the operator clears the
-        // old entry or restarts on its target. A terminal
-        // (done/cancelled) entry is finished work and does not
-        // block: `Queue::add` refreshes it in place, replacing
-        // target, kind, and CVEs, under the same parks a
-        // same-target rediscovery gets.
-        let mut blocking_target = None;
-        entry_index.any_for_package(queue, package, |old| {
-            if old.target != entry.target && !matches!(old.status.as_str(), "done" | "cancelled") {
-                blocking_target = Some(old.target.clone());
-                true
-            } else {
-                false
-            }
-        });
-        if let Some(old_target) = blocking_target {
-            eprintln!(
-                "warning: discovery: {package} is already queued for {old_target}; skipping the {} entry",
-                entry.target
-            );
-            if let Some(i) = check {
-                results[i].1 = Outcome::Deferred;
-            }
-            continue;
-        }
+        // Queue entries are keyed by (target, package,
+        // instance): a live entry for another target coexists
+        // with this one, and `Queue::add` dedups within the
+        // target only.
         // The devel/open-SR dedup is Factory filing dedup: a
         // Leap entry files a maintenance update, and its dedup
         // is the changelog policy that produced it plus the
@@ -9552,7 +9572,7 @@ pub(crate) fn discover_updates(
             Ok(added) => {
                 if let Some(i) = check {
                     entry_index.refresh(queue);
-                    results[i].1 = if added.is_some() {
+                    let outcome = if added.is_some() {
                         Outcome::Queued
                     } else if entry_index.any_for_package(queue, package, |old| {
                         old.status == "escalated" && declined(old)
@@ -9561,6 +9581,12 @@ pub(crate) fn discover_updates(
                     } else {
                         skipped.get()
                     };
+                    // One check can queue several targets; a
+                    // queued target is the check's outcome even
+                    // when a sibling target deferred.
+                    if results[i].1 != Outcome::Queued || outcome == Outcome::Queued {
+                        results[i].1 = outcome;
+                    }
                 }
             }
             Err(e) => {
@@ -14977,10 +15003,11 @@ mod discovery_tests {
     }
 
     #[test]
-    fn leap_discovery_skips_package_queued_for_factory() {
-        // Queue entries are keyed by package: a Factory entry
-        // left from a previous run must not refresh into Leap
-        // work.
+    fn leap_discovery_queues_beside_factory_entry() {
+        // Queue entries are keyed by (target, package,
+        // instance): a Factory entry left from a previous run
+        // stands, and the Leap security entry queues beside
+        // it instead of refreshing into it or being skipped.
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
@@ -15055,24 +15082,36 @@ mod discovery_tests {
             &[],
         )
         .unwrap();
-        assert_eq!(queue.entries().len(), 1);
-        assert_eq!(queue.entries()[0].target, Target::Factory);
-        assert!(queue.entries()[0].cves.is_empty());
+        assert_eq!(queue.entries().len(), 2);
+        let factory = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.target == Target::Factory)
+            .unwrap();
+        assert!(factory.cves.is_empty());
+        assert_eq!(factory.kind, UpdateKind::Routine);
+        let leap = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.target.is_leap())
+            .unwrap();
+        assert_eq!(leap.kind, UpdateKind::Security);
+        assert_eq!(leap.cves, vec!["CVE-2026-12345".to_string()]);
+        assert!(leap.testing);
     }
 
     #[test]
     fn leap_discovery_queues_past_terminal_factory_entry() {
         // A terminal Factory entry is finished work, not a
-        // cross-target block: the Leap entry refreshes it in
-        // place (target, kind, and CVEs replaced) instead of
-        // being skipped forever — at the same upstream version
-        // too: cancelling the Factory update does not park the
-        // Leap security entry. Graduation earned filing Factory
-        // does not carry across: the Leap entry starts its
-        // testing streak over, and discovery admits it marked
-        // testing so it holds even in a non-testing run (a Leap
-        // entry left across a restart onto Factory must not
-        // file live).
+        // cross-target block: the Leap entry queues beside it
+        // instead of being skipped forever — at the same
+        // upstream version too: cancelling the Factory update
+        // does not park the Leap security entry. Graduation
+        // earned filing Factory does not carry across: the
+        // Leap entry starts its testing streak over, and
+        // discovery admits it marked testing so it holds even
+        // in a non-testing run (a Leap entry left across a
+        // restart onto Factory must not file live).
         for status in ["done", "cancelled"] {
             let dir = crate::test_support::test_tempdir().unwrap();
             let path = dir.path().join("queue.json");
@@ -15150,8 +15189,18 @@ mod discovery_tests {
                 &[],
             )
             .unwrap();
-            assert_eq!(queue.entries().len(), 1, "status {status}");
-            let queued = &queue.entries()[0];
+            assert_eq!(queue.entries().len(), 2, "status {status}");
+            let terminal = queue
+                .entries()
+                .iter()
+                .find(|entry| entry.target == Target::Factory)
+                .unwrap();
+            assert_eq!(terminal.status, status, "status {status}");
+            let queued = queue
+                .entries()
+                .iter()
+                .find(|entry| entry.target.is_leap())
+                .unwrap();
             assert_eq!(
                 queued.target,
                 Target::Leap {
@@ -15180,11 +15229,10 @@ mod discovery_tests {
     fn requested_check_ignores_foreign_target_sr() {
         // The requested-sweep filed shortcut is target-bound:
         // a Leap SR at the same version does not report a
-        // Factory request as filed. A live Leap entry defers
-        // the Factory entry at the cross-target guard; a
-        // terminal one lets discovery refresh it into the
-        // Factory entry.
-        for (status, expected) in [("blocked", Outcome::Deferred), ("done", Outcome::Queued)] {
+        // Factory request as filed. The Factory entry queues
+        // beside the Leap entry whatever its status; the Leap
+        // entry stands untouched.
+        for status in ["blocked", "done"] {
             let dir = crate::test_support::test_tempdir().unwrap();
             let path = dir.path().join("queue.json");
             let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
@@ -15235,20 +15283,24 @@ mod discovery_tests {
                 &[],
             )
             .unwrap();
-            assert_eq!(queue.update_checks[0].outcome, expected, "status {status}");
-            let entry = &queue.entries()[0];
-            if status == "blocked" {
-                assert_eq!(
-                    entry.target,
-                    Target::Leap {
-                        version: "16.0".to_string()
-                    },
-                    "status {status}"
-                );
-            } else {
-                assert_eq!(entry.target, Target::Factory, "status {status}");
-                assert_eq!(entry.status, "pending", "status {status}");
-            }
+            assert_eq!(
+                queue.update_checks[0].outcome,
+                Outcome::Queued,
+                "status {status}"
+            );
+            assert_eq!(queue.entries().len(), 2, "status {status}");
+            let leap = queue
+                .entries()
+                .iter()
+                .find(|entry| entry.target.is_leap())
+                .unwrap();
+            assert_eq!(leap.status, status, "status {status}");
+            let factory = queue
+                .entries()
+                .iter()
+                .find(|entry| entry.target == Target::Factory)
+                .unwrap();
+            assert_eq!(factory.status, "pending", "status {status}");
         }
     }
 
@@ -19386,11 +19438,13 @@ mod discovery_tests {
             checked: 2,
             packages: vec![
                 PackageCoverage {
+                    target: crate::target::Target::Factory,
                     package: "foo".to_string(),
                     sources: vec![("repology".to_string(), SourceState::Ok)],
                     lost: Vec::new(),
                 },
                 PackageCoverage {
+                    target: crate::target::Target::Factory,
                     package: "bar".to_string(),
                     sources: vec![("repology".to_string(), SourceState::Ok)],
                     lost: Vec::new(),
@@ -26864,7 +26918,14 @@ pub(crate) mod tests {
         let mut intent = crate::queue::DispatchIntent::new("run-1", "1000");
         intent.container_id = Some("cid-extra".to_string());
         intent.container_name = Some("renamed-extra".to_string());
-        queue.add_dispatch_intent_for("foo", "", intent);
+        queue.add_dispatch_intent_for(
+            &crate::target::Target::Leap {
+                version: "15.6".to_string(),
+            },
+            "foo",
+            "",
+            intent,
+        );
         let gateway = leap_gateway();
         let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
         let inspector = FakeInspector::new();
@@ -26903,7 +26964,14 @@ pub(crate) mod tests {
         std::fs::write(&second, serde_json::to_string(&second_file).unwrap()).unwrap();
         let mut intent = crate::queue::DispatchIntent::new("run-1", "1000");
         intent.handover_path = Some(second.to_string_lossy().to_string());
-        queue.add_dispatch_intent_for("foo", "", intent);
+        queue.add_dispatch_intent_for(
+            &crate::target::Target::Leap {
+                version: "15.6".to_string(),
+            },
+            "foo",
+            "",
+            intent,
+        );
         let gateway = leap_gateway();
         let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
         let report = collect_finished_runs(
@@ -26946,7 +27014,14 @@ pub(crate) mod tests {
                 .to_string_lossy()
                 .to_string(),
         );
-        queue.add_dispatch_intent_for("foo", "", intent);
+        queue.add_dispatch_intent_for(
+            &crate::target::Target::Leap {
+                version: "15.6".to_string(),
+            },
+            "foo",
+            "",
+            intent,
+        );
         let gateway = leap_gateway();
         let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
         let inspector = FakeInspector::new();
@@ -26980,7 +27055,14 @@ pub(crate) mod tests {
         write_completion(&workdir, &completion);
         let mut intent = crate::queue::DispatchIntent::new("run-1", "1000");
         intent.extra_container_targets = vec!["cid-extra".to_string()];
-        queue.add_dispatch_intent_for("foo", "", intent);
+        queue.add_dispatch_intent_for(
+            &crate::target::Target::Leap {
+                version: "15.6".to_string(),
+            },
+            "foo",
+            "",
+            intent,
+        );
         let gateway = leap_gateway();
         let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
         let inspector = FakeInspector::new();
@@ -27026,7 +27108,14 @@ pub(crate) mod tests {
         let mut intent = crate::queue::DispatchIntent::new("run-1", "1000");
         intent.container_id = Some("cid-extra".to_string());
         intent.container_name = Some("renamed-extra".to_string());
-        queue.add_dispatch_intent_for("foo", "", intent);
+        queue.add_dispatch_intent_for(
+            &crate::target::Target::Leap {
+                version: "15.6".to_string(),
+            },
+            "foo",
+            "",
+            intent,
+        );
         // The cancelling mixed union may stand beside the
         // intent's container past a daemon restart: collect
         // re-arms the workdir watchdog beside every
@@ -27096,7 +27185,14 @@ pub(crate) mod tests {
             request_cancel(&mut queue, &dry);
             let mut intent = crate::queue::DispatchIntent::new("run-1", "1000");
             intent.container_id = Some("cid-extra".to_string());
-            queue.add_dispatch_intent_for("foo", "", intent);
+            queue.add_dispatch_intent_for(
+                &crate::target::Target::Leap {
+                    version: "15.6".to_string(),
+                },
+                "foo",
+                "",
+                intent,
+            );
             queue.save(&dry).unwrap();
             let store = queue.path().to_owned();
             drop(queue);
@@ -32592,7 +32688,8 @@ pub(crate) mod tests {
             }
         );
         queue
-            .record_spawn_for(
+            .record_spawn_for_target(
+                &entry.target,
                 &entry.package,
                 &entry.instance,
                 SpawnRecord::new("run-2", "c2", "c2", workdir.to_str().unwrap()),
@@ -32610,7 +32707,17 @@ pub(crate) mod tests {
         let (dir, mut queue, dry, _) = crashed_setup("route-clear-rollback");
         queue.set_status("foo", "in_progress", &dry).unwrap();
         queue
-            .revoked_sidecar_wait_elapsed_secs("foo", "", "run-1", 0, 4600, &dry)
+            .revoked_sidecar_wait_elapsed_secs(
+                &crate::target::Target::Leap {
+                    version: "15.6".to_string(),
+                },
+                "foo",
+                "",
+                "run-1",
+                0,
+                4600,
+                &dry,
+            )
             .unwrap();
         queue.save(&dry).unwrap();
         let entry = queue.find("foo").unwrap().clone();
@@ -33402,7 +33509,14 @@ pub(crate) mod tests {
         queue.lock_entry("foo", "dispatcher", 1000, &dry).unwrap();
         let mut spawn = SpawnRecord::new("orphan-run", "cid-x", "renamed-orphan", "/srv/work/x");
         spawn.container_id = None;
-        queue.add_dispatch_intent_for("foo", "", crate::queue::DispatchIntent::from_spawn(&spawn));
+        queue.add_dispatch_intent_for(
+            &crate::target::Target::Leap {
+                version: "15.6".to_string(),
+            },
+            "foo",
+            "",
+            crate::queue::DispatchIntent::from_spawn(&spawn),
+        );
         let inspector = FakeInspector::new();
         inspector.state("renamed-orphan", ContainerState::Running);
         let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {

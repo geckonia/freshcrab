@@ -297,7 +297,7 @@ impl Queue {
             self.submission_baseline()
                 .is_some_and(|b| b.filing_unresolved(&f.instance, &f.sr_id))
         }) || any_for_package(&|other: &QueueEntry| {
-            other.matches_work_item(&entry.package, &entry.instance)
+            other.matches_work_item_target(&entry.target, &entry.package, &entry.instance)
                 && other.declined_filing.as_ref().is_some_and(|d| {
                     compare_evr(&d.upstream_version, &entry.upstream_version) == Ordering::Equal
                 })
@@ -383,24 +383,25 @@ impl Queue {
         {
             return Ok(None);
         }
-        let Some(persisted) = disk
-            .loaded_entries
-            .get(&(body.package.clone(), body.instance.clone()))
-        else {
-            return Ok(None);
-        };
-        if persisted.run_request(action).as_ref() != Some(body) {
-            return Ok(None);
-        }
         let mut matches = self
             .entries
             .iter()
             .enumerate()
             .filter(|(_, e)| e.matches_identity(&body.package, &body.instance));
-        let Some((at, _)) = matches.next() else {
+        let Some((at, matched)) = matches.next() else {
             return Ok(None);
         };
         if matches.next().is_some() {
+            return Ok(None);
+        }
+        let target = matched.target.clone();
+        let Some(persisted) =
+            disk.loaded_entries
+                .get(&(target, body.package.clone(), body.instance.clone()))
+        else {
+            return Ok(None);
+        };
+        if persisted.run_request(action).as_ref() != Some(body) {
             return Ok(None);
         }
         let entry = &mut self.entries[at];
@@ -501,7 +502,7 @@ impl Queue {
         let at = self
             .entries
             .iter()
-            .position(|e| e.matches_identity(&item.package, &item.instance))
+            .position(|e| e.matches_identity_target(&item.target, &item.package, &item.instance))
             .ok_or_else(|| Self::no_entry_error(&item.package, &item.instance))?;
         let entry = &mut self.entries[at];
         if !dry.live()
@@ -536,7 +537,7 @@ impl Queue {
         let entry = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_identity(&item.package, &item.instance))
+            .find(|e| e.matches_identity_target(&item.target, &item.package, &item.instance))
             .ok_or_else(|| Self::no_entry_error(&item.package, &item.instance))?;
         if !dry.live()
             || self.shadow
@@ -589,7 +590,7 @@ impl Queue {
         }
         if phase == CancelPhase::Cancelled {
             crate::obs_build::finish(self, item, now, dry);
-            match self.clear_spawn_deferrable(&item.package, &item.instance, dry)? {
+            match self.clear_spawn_deferrable(&item.target, &item.package, &item.instance, dry)? {
                 SpawnClear::Cleared(_) => {}
                 // An operation that started after the
                 // pre-quiesce is still executing: roll the
@@ -601,11 +602,9 @@ impl Queue {
                         "cancel: {}: broker operation for run {run_id} still in flight; cancellation stays retryable",
                         item.package
                     );
-                    if let Some(entry) = self
-                        .entries
-                        .iter_mut()
-                        .find(|e| e.matches_identity(&item.package, &item.instance))
-                    {
+                    if let Some(entry) = self.entries.iter_mut().find(|e| {
+                        e.matches_identity_target(&item.target, &item.package, &item.instance)
+                    }) {
                         entry.cancellation = previous;
                         entry.updated_at = previous_updated_at;
                     }
@@ -613,7 +612,13 @@ impl Queue {
                 }
             }
             self.finish_run(item, crate::outcomes::Run::Cancelled, dry);
-            self.set_status_for(&item.package, &item.instance, "cancelled", dry)?;
+            self.set_status_for_target(
+                &item.target,
+                &item.package,
+                &item.instance,
+                "cancelled",
+                dry,
+            )?;
         }
         Ok(true)
     }

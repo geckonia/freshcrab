@@ -433,7 +433,7 @@ fn targets_parse_and_gate() {
     )
     .unwrap();
     assert!(cfg.validate_targets(false).is_err());
-    assert_eq!(cfg.validate_targets(true).unwrap(), cfg.target());
+    assert_eq!(cfg.validate_targets(true).unwrap(), cfg.targets);
 
     assert!(load_config_text("targets:\n  - sles\n").is_err());
     assert!(load_config_text("targets: factory\n").is_err());

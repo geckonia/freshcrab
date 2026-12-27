@@ -1775,7 +1775,7 @@ fn heartbeat_live_on_locked_record_writes_the_report() {
 
 #[test]
 fn heartbeat_ambiguous_package_needs_an_instance() {
-    // The entry identity is (package, instance): the same package
+    // The entry identity is (target, package, instance): the same package
     // on two instances is two items, so the report refuses instead
     // of guessing the first match.
     let dir = heartbeat_fixture(
@@ -1790,7 +1790,7 @@ fn heartbeat_ambiguous_package_needs_an_instance() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(stderr.contains("several instances"), "{stderr}");
+    assert!(stderr.contains("several targets/instances"), "{stderr}");
     assert!(stderr.contains("other"), "{stderr}");
 }
 

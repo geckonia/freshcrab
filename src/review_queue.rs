@@ -14081,10 +14081,13 @@ pub fn route_hotfix_fix_work(
         // pending entry for another instance while this instance
         // has no fix work routed.
         let blocked = entry_index.any_for_package(queue, &candidate.package, |existing| {
-            existing.matches_work_item(&candidate.package, &candidate.instance)
-                && (existing.status == "pending"
-                    || existing.status == "in_progress"
-                    || (existing.status == "escalated" && existing.kind != UpdateKind::Hotfix))
+            existing.matches_work_item_target(
+                &Target::Factory,
+                &candidate.package,
+                &candidate.instance,
+            ) && (existing.status == "pending"
+                || existing.status == "in_progress"
+                || (existing.status == "escalated" && existing.kind != UpdateKind::Hotfix))
         });
         if blocked {
             report.already_routed += 1;
