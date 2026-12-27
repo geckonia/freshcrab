@@ -10159,6 +10159,68 @@ impl Queue {
         dedup: DedupChecks<'_>,
         dry_run: &DryRun,
     ) -> Result<Option<QueueEntry>, GeectlError> {
+        // A same-version security entry whose CVE set moved
+        // (a listed CVE added while the upstream version stands
+        // still, or one the changelog now names dropping out)
+        // refreshes the queued entry's CVE set in place, and
+        // nothing else: the in-flight skip and the escalated
+        // park below would otherwise keep the stale set until a
+        // newer upstream version arrives, and the full refresh
+        // further down would reset status, attempts, lock,
+        // pending filing, and batch membership for what is the
+        // same update. Queue position and in-flight state stand.
+        // A declined same-version filing that has not escalated
+        // yet is excluded: the decline gate below owns that
+        // transition (escalate, notify, journal) and a CVE-only
+        // refresh must not swallow it; once escalated, the set
+        // refreshes here like any parked entry. Terminal entries
+        // keep their paths: done refreshes as new work below,
+        // cancelled parks. An empty incoming set never
+        // refreshes: the watcher produces no entry when every
+        // listed CVE is named in the changelog, so an empty set
+        // here is not a judged CVE state.
+        if entry.kind == UpdateKind::Security
+            && !entry.cves.is_empty()
+            && let Some(at) = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    e.matches_work_item(&entry.package, &entry.instance)
+                        && e.target == entry.target
+                        && e.kind == UpdateKind::Security
+                        && compare_evr(&e.upstream_version, &entry.upstream_version)
+                            == Ordering::Equal
+                        && matches!(
+                            e.status.as_str(),
+                            "pending" | "in_progress" | "blocked" | "escalated"
+                        )
+                        && e.cves != entry.cves
+                        && !(e.status != "escalated"
+                            && e.declined_filing.as_ref().is_some_and(|declined| {
+                                compare_evr(&declined.upstream_version, &entry.upstream_version)
+                                    == Ordering::Equal
+                            }))
+                })
+                .min_by_key(|(_, e)| !e.matches_identity(&entry.package, &entry.instance))
+                .map(|(at, _)| at)
+        {
+            if !self.state_allowed(
+                dry_run,
+                &format!(
+                    "refresh {} CVE set to {}",
+                    entry.package,
+                    entry.cves.join(", ")
+                ),
+            ) {
+                return Ok(None);
+            }
+            let existing = &mut self.entries[at];
+            existing.cves = entry.cves.clone();
+            existing.factory_version = entry.factory_version.clone();
+            existing.updated_at = now_iso();
+            return Ok(Some(existing.clone()));
+        }
         if self.in_flight_for(&entry.package, &entry.instance) {
             dry_run.note(&format!(
                 "would-skip {}: task already in flight",
@@ -26678,6 +26740,130 @@ mod tests {
         assert_eq!(refreshed.cves, vec!["CVE-2026-99999".to_string()]);
         // The cleared SR id does not count toward the daily cap.
         assert_eq!(q.srs_filed_today(), 0);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    fn leap_security_entry(cves: Vec<&str>) -> QueueEntry {
+        QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Leap {
+                version: "15.6".to_string(),
+            },
+            UpdateKind::Security,
+        )
+        .with_cves(cves.iter().map(|cve| cve.to_string()).collect())
+    }
+
+    #[test]
+    fn same_version_cve_set_grows_and_shrinks_in_place() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            leap_security_entry(vec!["CVE-2026-12345"]),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        // Queue position and attempts stand across the refresh:
+        // a second pending entry stays behind, and the refreshed
+        // entry keeps its place and its attempt count.
+        q.add(
+            QueueEntry::new(
+                "bar",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.entries[0].attempts = 3;
+        let grown = q
+            .add(
+                leap_security_entry(vec!["CVE-2026-12345", "CVE-2026-99999"]),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(grown.cves, vec!["CVE-2026-12345", "CVE-2026-99999"]);
+        assert_eq!(grown.status, "pending");
+        assert_eq!(grown.attempts, 3);
+        assert_eq!(q.entries[0].package, "foo");
+        assert_eq!(q.entries[0].cves, grown.cves);
+        // A CVE the changelog now names drops out the same way.
+        let shrunk = q
+            .add(
+                leap_security_entry(vec!["CVE-2026-99999"]),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(shrunk.cves, vec!["CVE-2026-99999"]);
+        assert_eq!(shrunk.attempts, 3);
+        // An unchanged set is the ordinary in-flight skip.
+        assert!(
+            q.add(
+                leap_security_entry(vec!["CVE-2026-99999"]),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap()
+            .is_none()
+        );
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn same_version_cve_set_refresh_preserves_in_flight_and_escalated() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            leap_security_entry(vec!["CVE-2026-12345"]),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        let refreshed = q
+            .add(
+                leap_security_entry(vec!["CVE-2026-12345", "CVE-2026-99999"]),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.cves, vec!["CVE-2026-12345", "CVE-2026-99999"]);
+        assert_eq!(refreshed.status, "in_progress");
+        assert!(refreshed.lock.is_some());
+        // Escalated: the park stands, the CVE set still moves.
+        q.entries[0].status = "escalated".to_string();
+        q.entries[0].lock = None;
+        q.entries[0].escalation_reason = Some("needs a human".to_string());
+        let refreshed = q
+            .add(
+                leap_security_entry(vec!["CVE-2026-99999"]),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.cves, vec!["CVE-2026-99999"]);
+        assert_eq!(refreshed.status, "escalated");
+        assert_eq!(
+            refreshed.escalation_reason.as_deref(),
+            Some("needs a human")
+        );
         drop(q);
         let _ = fs::remove_file(&path);
     }

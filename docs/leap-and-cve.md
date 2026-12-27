@@ -368,7 +368,11 @@ change, not in the gates:
   through; the Factory forms wrap them.
 - `src/queue.rs` — entries carry `target`, `kind`
   (`UpdateKind::Routine` / `UpdateKind::Security`), and `cves`;
-  `pending()` orders security first. Queue files without
+  `pending()` orders security first. A same-version security
+  re-check whose CVE set moved refreshes the queued entry's
+  set in place (grow or shrink), preserving queue position,
+  status, attempts, lock, and pending filing; an unchanged
+  set is the ordinary in-flight skip. Queue files without
   target/kind fields load with Factory/Routine defaults.
 - `src/config.rs` / `config.yaml` — the `targets:` list (default
   `[factory]`) and `leap_cves:`; `Config::validate_targets` is
@@ -394,5 +398,3 @@ change, not in the gates:
   target first.
 - A maintained-only Leap scope: the explicit `packages:` list
   is the Leap sweep scope.
-- A same-version CVE-set refresh: a queued entry whose listed
-  CVE set grows while the upstream version stands still.
