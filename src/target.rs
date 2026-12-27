@@ -153,15 +153,21 @@ pub enum MaintenanceRoute {
 /// in the entry target is known (geectl's `sle_membership` leaf,
 /// mirroring check_source's routing decline). Only `Community`
 /// may file through freshcrab's Factory submit or community Leap
-/// maintenance routes. An SLE-base package routes through the
-/// SLE workflow and an SLFO package through a Leap feature
-/// request; freshcrab files neither itself — the existing
-/// maintenance payload targets `openSUSE:Maintenance` with the
-/// Leap release project derived from the entry target, and no
-/// maintained-instance discovery or SLE maintenance target is
-/// proven live (see `docs/leap-and-cve.md`) — so both refuse
-/// before any listing, branch, or filing, naming the redirect
-/// instead of filing a request check_source would decline.
+/// maintenance routes. An SLE-base package routes to the SLE
+/// maintenance incident arm and an SLFO package through a Leap
+/// feature request. The incident arm is discovery-gated
+/// fail-closed: it files only when the maintained-instances
+/// listing proves an instance whose source project is the SLE
+/// update project, and the incident then targets
+/// `openSUSE:Maintenance` (the one maintenance-kind project;
+/// there is no `SUSE:Maintenance`) with that instance's source
+/// project as the release project. Live discovery returns no
+/// instance for real SLE-base packages (the update projects
+/// carry no `OBS:Maintained` attribute; see
+/// `docs/leap-and-cve.md`), so today the arm refuses naming
+/// that blocker — never a guessed update project, never a
+/// community-filing fallback. An SLFO package refuses naming
+/// the feature-request redirect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SleRouting {
     /// Neither decline applies: the community route stands.
@@ -238,7 +244,7 @@ impl SleRouting {
                 sle_project,
                 update_project: Some(update_project),
             } => Some(format!(
-                "{package} is an SLE-base package on {target} (it exists in {sle_project}): no Factory or community Leap filing; route it through the SLE workflow, as a maintenance incident to {update_project}, instead"
+                "{package} is an SLE-base package on {target} (it exists in {sle_project}): no Factory or community Leap filing; route it through the SLE workflow as a maintenance incident releasing into {update_project}, which files only when maintained-instance discovery proves an instance on {update_project}"
             )),
             SleRouting::SleWorkflow {
                 sle_project,
@@ -253,6 +259,24 @@ impl SleRouting {
             } => Some(format!(
                 "{package} is an SLFO package on {target} (listed in {pseudometa_project}/{pseudometa_package}/{packagelist_file}): no Factory or community Leap filing; create a feature request at https://code.opensuse.org/leap/features/issues for updating it from SLFO instead"
             )),
+        }
+    }
+
+    /// The exact blocker when the SLE incident arm's discovery
+    /// proves no instance on the SLE update project, or `None`
+    /// when this routing has no incident arm to block. The
+    /// listing is the proof: without an instance naming the
+    /// branch and the release project, the incident target
+    /// shape is unproven and nothing files.
+    pub fn incident_discovery_blocker(&self, target: &Target, package: &str) -> Option<String> {
+        match self {
+            SleRouting::SleWorkflow {
+                sle_project,
+                update_project: Some(update_project),
+            } => Some(format!(
+                "{package} is an SLE-base package on {target} (it exists in {sle_project}): maintained-instance discovery proves no instance on {update_project}, so the SLE maintenance incident cannot file; no community Leap or Factory fallback"
+            )),
+            _ => None,
         }
     }
 }

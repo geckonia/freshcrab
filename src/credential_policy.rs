@@ -300,6 +300,31 @@ impl<'a> SshObsClient<'a> {
     ) -> Result<Option<(String, String)>, geectl::error::GeectlError> {
         self.inner.devel_packages_lookup(package)
     }
+    /// Strict Factory devel-project membership (the target
+    /// `OSRT:Config` `devel-whitelist` or a devel-packages
+    /// mapping value). The config read presents the OBS
+    /// credential, so the auth guard applies like the
+    /// membership read; a read failure is an error, never a
+    /// guessed membership verdict.
+    pub fn factory_devel_membership_allows(
+        &self,
+        source_project: &str,
+    ) -> Result<bool, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            // Mirror geectl's filing guard exactly: with
+            // `devel-project-enforce` off in Factory's config,
+            // upstream ignores devel membership and so does
+            // the gate; with it on, only a known devel
+            // project proceeds.
+            let config = self
+                .inner
+                .sle_routing_config(geectl::obs::FACTORY_PROJECT)?;
+            if !config.devel_project_enforce {
+                return Ok(true);
+            }
+            self.inner.is_known_factory_devel_project(source_project)
+        })
+    }
     pub fn add_repository(
         &self,
         project: &str,

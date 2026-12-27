@@ -96,7 +96,7 @@ use crate::scope::{
     RepositoryArm, ValidationContext, repository_arm, repository_identity, specified_repository,
 };
 use crate::signing_delta::SigningState;
-use crate::target::{MaintenanceRoute, Target, sle_routing};
+use crate::target::{MaintenanceRoute, SleRouting, Target, sle_routing};
 use crate::version::landed_at_or_past;
 use crate::waits::{BuildMatrix, JudgedCellDisposition, judged_main_cells};
 use geectl::changelog::{ExpectedRefs, PackageSnapshot, ValidateOptions};
@@ -191,6 +191,16 @@ pub struct UpdatePlan {
     /// plans built without a dispatch stamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<crate::live_gate::LiveGate>,
+    /// The maintained project the OBS maintenance incident
+    /// releases into, proven by the matched maintained
+    /// instance: the Leap update project on the community
+    /// arm, the SLE update project on the SLE incident arm.
+    /// `None` on Factory and Gitea plans, and on plans built
+    /// before the field existed — the executor then derives
+    /// the Leap update project from the target as before,
+    /// which can never name an SLE project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance_release_project: Option<String>,
 }
 
 /// The filing payload a plan carries: a submit request for Factory,
@@ -4624,21 +4634,21 @@ impl<'a> Worker<'a> {
             });
         }
         // SLE/SLFO membership before the listing, the pool, or
-        // any branch: an SLE-base package belongs to the SLE
-        // workflow (maintenance incident to the SLE update
-        // project) and an SLFO package to a Leap feature
-        // request, so neither files through the community Leap
-        // route. A membership read that fails escalates
-        // fail-closed — unjudgeable is never NotSle and never
-        // defaults to community filing.
-        match gateway.sle_membership_kind(&entry.target.obs_project(), &entry.package) {
-            Ok(kind) => {
-                if let Some(reason) =
-                    sle_routing(&kind).refusal_reason(&entry.target, &entry.package)
-                {
-                    return Err(WorkerOutcome::NotMaintained { reason });
-                }
-            }
+        // any branch: an SLFO package belongs to a Leap feature
+        // request and never files through the community Leap
+        // route. An SLE-base package on the OBS arm routes to
+        // the SLE incident arm: the maintained project the
+        // listing must prove is the SLE update project, not
+        // the Leap one, and no proven instance means no filing
+        // (the blocker is named at instance selection below).
+        // An SLE-base package with no proven update project,
+        // or on the Gitea arm (no OBS incident shape there),
+        // refuses naming the redirect. A membership read that
+        // fails escalates fail-closed — unjudgeable is never
+        // NotSle and never defaults to community filing.
+        let routing = match gateway.sle_membership_kind(&entry.target.obs_project(), &entry.package)
+        {
+            Ok(kind) => sle_routing(&kind),
             Err(e) => {
                 return Err(self.escalate_failure(
                     entry,
@@ -4649,7 +4659,23 @@ impl<'a> Worker<'a> {
                     None,
                 ));
             }
-        }
+        };
+        let sle_incident_project = match (&routing, entry.target.maintenance_route()) {
+            (
+                SleRouting::SleWorkflow {
+                    update_project: Some(update_project),
+                    ..
+                },
+                MaintenanceRoute::Obs { .. },
+            ) => Some(update_project.clone()),
+            (SleRouting::Community, _) => None,
+            _ => {
+                let reason = routing
+                    .refusal_reason(&entry.target, &entry.package)
+                    .expect("a non-community routing without an incident arm refuses");
+                return Err(WorkerOutcome::NotMaintained { reason });
+            }
+        };
         let (maintained_project, instances) = match entry.target.maintenance_route() {
             MaintenanceRoute::Obs { update_project } => {
                 let instances = match gateway
@@ -4667,7 +4693,10 @@ impl<'a> Worker<'a> {
                         ));
                     }
                 };
-                (Some(update_project), instances)
+                (
+                    Some(sle_incident_project.unwrap_or(update_project)),
+                    instances,
+                )
             }
             // No known update project: the Gitea arm, which reads
             // the pool, not the OBS listing.
@@ -4688,12 +4717,19 @@ impl<'a> Worker<'a> {
                     .iter()
                     .find(|i| i.source_project == *maintained_project)
                 else {
-                    return Err(WorkerOutcome::NotMaintained {
-                        reason: format!(
-                            "no maintained instance for {} on {}: the package is not maintained on this target",
-                            entry.package, entry.target
-                        ),
-                    });
+                    // On the SLE incident arm the missing
+                    // instance is the exact blocker: discovery
+                    // proved no SLE instance, so nothing files
+                    // and no community route substitutes.
+                    let reason = routing
+                        .incident_discovery_blocker(&entry.target, &entry.package)
+                        .unwrap_or_else(|| {
+                            format!(
+                                "no maintained instance for {} on {}: the package is not maintained on this target",
+                                entry.package, entry.target
+                            )
+                        });
+                    return Err(WorkerOutcome::NotMaintained { reason });
                 };
                 Some(instance)
             }
@@ -4723,12 +4759,17 @@ impl<'a> Worker<'a> {
         };
         // 3. Build the plan (validates the CVE changelog rule for
         // security entries). A Leap plan has no devel project.
-        let plan = match self.build_plan(entry, None, None, branch_project.clone()) {
+        // The plan carries the proven maintained project so
+        // the executor stamps the same release project the
+        // instance proved — the SLE update project on the
+        // incident arm, never a target-derived Leap project.
+        let mut plan = match self.build_plan(entry, None, None, branch_project.clone()) {
             Ok(plan) => plan,
             Err(e) => {
                 return Err(self.escalate(entry, "plan", e.0, branch_project.as_deref()));
             }
         };
+        plan.maintenance_release_project = maintained_project.clone();
         // 4. Build the maintenance target from the plan. Only the
         // deterministic missing-arm refusal takes the payload path:
         // in dry-run it is a planned outcome with a note, in live
@@ -8021,6 +8062,7 @@ impl<'a> Worker<'a> {
             // matching intent, primary intent only without
             // a spawn (see `QueueEntry::stamped_mode`).
             mode: entry.stamped_mode(),
+            maintenance_release_project: None,
         })
     }
 }
@@ -8273,13 +8315,10 @@ fn payload_from_plan(plan: &UpdatePlan, own_home: Option<&str>) -> Result<SrPayl
 /// package name from the listing (`foo.openSUSE_Leap_15.6_Update`),
 /// not the plain package — that dotted name is the package that
 /// lands in the branch project. The target is the maintenance
-/// project; the release project is the target's update project when
-/// known (see `Target::update_project`), and otherwise omitted —
-/// geectl documents the server stores a filing-time-resolved value
-/// when none is filed. What it resolves from for a release with no
-/// `:Update` project is unverified (see `docs/leap-and-cve.md`); the
-/// omit is unreachable via `run_maintenance` today (unknown versions
-/// are refused first) and exists for a future release mapping.
+/// project; the release project is the instance's source project
+/// — the Leap update project on the community arm, the SLE update
+/// project on the discovery-gated SLE incident arm — never derived
+/// from the entry target.
 /// Cleanup is opted in: OBS deletes the branch package (and its
 /// project when it was the last package) when the incident is
 /// accepted, so accepted branches never pile up.
@@ -8313,17 +8352,20 @@ fn maintenance_incident_payload_from_plan(
     if let Some(refusal) = cleanup_source_refusal(&source_project, None) {
         return Err(GeectlError::new(ErrorKind::InvalidInput, refusal));
     }
-    let mut payload = MaintenanceIncidentPayload::new(
+    // The release project is the matched instance's source
+    // project — the Leap update project on the community arm,
+    // the SLE update project on the SLE incident arm — never
+    // derived from the entry target, which cannot name the
+    // SLE project and would file the incident against the
+    // wrong release.
+    MaintenanceIncidentPayload::new(
         &source_project,
         &[instance.target_package.as_str()],
         MAINTENANCE_PROJECT,
         &plan.description,
     )?
-    .with_cleanup()?;
-    if let Some(release_project) = plan.target.update_project() {
-        payload = payload.with_release_project(&release_project)?;
-    }
-    Ok(payload)
+    .with_cleanup()?
+    .with_release_project(&instance.source_project)
 }
 
 /// The first field where a completion's pending filing differs
@@ -8522,7 +8564,7 @@ fn filing_for_maintenance_obs(
             .unwrap_or_else(|| instance.target_project.clone()),
         source_packages: vec![instance.target_package.clone()],
         target_project: MAINTENANCE_PROJECT.to_string(),
-        target_releaseproject: plan.target.update_project(),
+        target_releaseproject: Some(instance.source_project.clone()),
         description: plan.description.clone(),
         changes_entry: String::new(),
         cves: Vec::new(),
@@ -19298,11 +19340,11 @@ mod tests {
     }
 
     #[test]
-    fn run_maintenance_sle_base_refuses_before_listing() {
-        // Leap 15.6 bash is SLE-base (live: SUSE:SLE-15-SP6:GA):
-        // the community incident route refuses naming the SLE
-        // update project, before any maintained-instances
-        // listing is spent on it.
+    fn run_maintenance_sle_base_without_instance_names_blocker() {
+        // Leap 15.6 bash is SLE-base (live: SUSE:SLE-15-SP6:GA)
+        // and live discovery proves no instance on the SLE
+        // update project: the incident arm refuses naming that
+        // exact blocker, with no community fallback.
         let dry = DryRun::new(true);
         let mut gateway = FakeObsGateway::new();
         gateway.sle_membership = Ok(geectl::obs::SleMembershipKind::SleBase {
@@ -19313,7 +19355,10 @@ mod tests {
         match worker.run(&leap_entry("bash"), &mut test_queue()) {
             WorkerOutcome::NotMaintained { reason } => {
                 assert!(reason.contains("SLE-base"), "{reason}");
-                assert!(reason.contains("SUSE:SLE-15-SP6:Update"), "{reason}");
+                assert!(
+                    reason.contains("discovery proves no instance on SUSE:SLE-15-SP6:Update"),
+                    "{reason}"
+                );
             }
             other => panic!("expected NotMaintained, got {other:?}"),
         }
@@ -19321,7 +19366,54 @@ mod tests {
             gateway.sle_membership_calls(),
             vec![("openSUSE:Leap:15.6".to_string(), "bash".to_string())]
         );
-        assert!(gateway.maintained_instances_calls().is_empty());
+        assert_eq!(
+            gateway.maintained_instances_calls(),
+            vec!["bash".to_string()]
+        );
+    }
+
+    #[test]
+    fn run_maintenance_sle_base_with_instance_plans_sle_incident() {
+        // Discovery proving an instance on the SLE update
+        // project: the incident arm plans an incident targeting
+        // openSUSE:Maintenance releasing into the SLE update
+        // project, and the plan carries that proven project.
+        let dry = DryRun::new(true);
+        let mut gateway = FakeObsGateway::new();
+        gateway.sle_membership = Ok(geectl::obs::SleMembershipKind::SleBase {
+            sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
+        });
+        gateway.maintained_instances = Ok(vec![MaintainedInstance {
+            source_project: "SUSE:SLE-15-SP6:Update".to_string(),
+            source_package: "bash".to_string(),
+            devel_project: None,
+            devel_package: None,
+            target_project: "home:scarabeus_iv:branches:OBS_Maintained:bash".to_string(),
+            target_package: "bash.SUSE_SLE-15-SP6_Update".to_string(),
+        }]);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        match worker.run(&leap_entry("bash"), &mut test_queue()) {
+            WorkerOutcome::Planned { plan, payload } => {
+                assert_eq!(
+                    plan.maintenance_release_project.as_deref(),
+                    Some("SUSE:SLE-15-SP6:Update")
+                );
+                let payload = payload.expect("payload built in dry-run");
+                match &payload {
+                    FilingPayload::Maintenance(MaintenanceTarget::Obs(payload)) => {
+                        assert_eq!(payload.target_project(), "openSUSE:Maintenance");
+                        assert_eq!(
+                            payload.target_releaseproject(),
+                            Some("SUSE:SLE-15-SP6:Update")
+                        );
+                        assert_eq!(payload.source_packages()[0], "bash.SUSE_SLE-15-SP6_Update");
+                    }
+                    other => panic!("expected OBS maintenance payload, got {other:?}"),
+                }
+            }
+            other => panic!("expected Planned, got {other:?}"),
+        }
     }
 
     #[test]
@@ -19390,14 +19482,13 @@ mod tests {
     }
 
     #[test]
-    fn maintenance_incident_payload_16_0_omits_release_project() {
-        // 16.0 has no `:Update` project: the incident
-        // omits the release project. This pins the payload layer
-        // only — discovery never yields a 16.0 instance (see
-        // `run_maintenance_16_0_has_no_known_update_project`), so
-        // the omit path is hypothetical until a 16.x release project
-        // exists; geectl documents the server stores a
-        // filing-time-resolved value when none is filed.
+    fn maintenance_incident_payload_releases_into_instance_source() {
+        // The release project is the matched instance's source
+        // project. This pins the payload layer only — discovery
+        // never yields a 16.0 instance (see
+        // `run_maintenance_16_0_has_no_known_update_project`) —
+        // and the same derivation names the SLE update project
+        // on the SLE incident arm.
         let dry = DryRun::new(true);
         let gateway = FakeObsGateway::new();
         let executor = DryRunExecutor;
@@ -19428,7 +19519,12 @@ mod tests {
         assert!(format!("{err}").contains("GEECTL_OBS_SSH_KEY"), "{err}");
         assert!(format!("{err}").contains("SSH-only"), "{err}");
         let payload = maintenance_incident_payload_from_plan(&plan, &instance).unwrap();
-        assert_eq!(payload.target_releaseproject(), None);
+        // The release project is the instance's proven source
+        // project, never target-derived or omitted.
+        assert_eq!(
+            payload.target_releaseproject(),
+            Some("openSUSE:Leap:16.0:Update")
+        );
         assert_eq!(
             payload.source_packages()[0],
             "foo.openSUSE_Leap_16.0_Update"

@@ -269,12 +269,21 @@ pub enum DevelRelation {
     /// develops it elsewhere, or under another spelling).
     NotFactoryDevel,
     /// No contradiction: the package is not in Factory, or Factory
-    /// names no devel project for it (`devel-of.sh` exits 3/4) —
-    /// the gate proceeds as if the project were the devel project,
-    /// unless the project could never be a devel project (a home,
-    /// branch, staging, release, or maintenance project), which
-    /// upstream check_source declines: that reads WrongDevel.
+    /// names no devel project for it (`devel-of.sh` exits 3/4),
+    /// and the project is a known Factory devel project (a value
+    /// in the devel-packages mapping or the `devel-whitelist`) —
+    /// the gate proceeds as if the project were the devel project.
+    /// A project that could never be a devel project (a home,
+    /// branch, staging, release, or maintenance project) still
+    /// reads WrongDevel: upstream check_source declines it.
     NoContradiction,
+    /// No recorded devel, and the project is not a known Factory
+    /// devel project: a plausible devel-shaped name is not
+    /// membership, and upstream check_source declines a Factory
+    /// filing from it. Reads WrongDevel, link exception or not —
+    /// the exception covers a recorded devel elsewhere, never an
+    /// unknown source project.
+    UnknownDevelProject,
 }
 
 /// The input to the autoforward gate.
@@ -325,6 +334,9 @@ pub fn autoforward_gate(input: &AutoforwardInput) -> AutoforwardVerdict {
         return AutoforwardVerdict::Unreadable;
     }
     if input.devel == DevelRelation::NotFactoryDevel && !input.link_exception {
+        return AutoforwardVerdict::WrongDevel;
+    }
+    if input.devel == DevelRelation::UnknownDevelProject {
         return AutoforwardVerdict::WrongDevel;
     }
     if input.devel == DevelRelation::NoContradiction && !is_plausible_devel_target(&input.project) {
@@ -903,6 +915,12 @@ pub fn gate_reason(input: &AutoforwardInput) -> String {
             input.project, input.package
         );
     }
+    if input.devel == DevelRelation::UnknownDevelProject {
+        return format!(
+            "no devel project is recorded for {} and {} is not a known Factory devel project",
+            input.package, input.project
+        );
+    }
     if input.devel == DevelRelation::NoContradiction && !is_plausible_devel_target(&input.project) {
         return format!(
             "no devel project is recorded for {} and {} could never be one",
@@ -1168,6 +1186,23 @@ mod tests {
                 "{project}"
             );
         }
+    }
+
+    #[test]
+    fn gate_refuses_unknown_devel_project_without_recorded_devel() {
+        // Strict membership: a plausible devel-shaped project
+        // that is no known Factory devel project reads
+        // WrongDevel, and the link exception does not rescue it.
+        let mut input = gate_input();
+        input.devel = DevelRelation::UnknownDevelProject;
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::WrongDevel);
+        assert!(
+            gate_reason(&input).contains("not a known Factory devel project"),
+            "{}",
+            gate_reason(&input)
+        );
+        input.link_exception = true;
+        assert_eq!(autoforward_gate(&input), AutoforwardVerdict::WrongDevel);
     }
 
     #[test]
