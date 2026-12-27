@@ -71,8 +71,10 @@ pub struct BatchRecord {
     /// batched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock: Option<ItemLock>,
-    /// How many times the batch was assigned. Member attempts do
-    /// not move while batched.
+    /// How many batch failures routed (the retry budget
+    /// count): lock takes, member spawns, budget holds and
+    /// submitter locks never bump it. Member attempts do not
+    /// move while batched.
     #[serde(default)]
     pub attempts: u32,
     /// The mutating action recorded before the filing POST: the
@@ -157,6 +159,19 @@ pub struct BatchRecord {
     /// move re-holds the batch for review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub testing_approved_stamp: Option<String>,
+    /// The batch stamp a human waived the GO-with-nits
+    /// findings on (the `waive-nits` decide action): binds
+    /// exactly that stamp, like the testing approval, so any
+    /// member tree move re-holds the batch for the fix loop
+    /// or a fresh waiver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nits_waived_stamp: Option<String>,
+    /// Members whose scaled observer estimate already
+    /// committed: the scaled reservation commits once per
+    /// member across every dispatch cycle, never once per
+    /// cycle per remaining member.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub budget_charged: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -326,17 +341,24 @@ pub fn batch_description(batch: &BatchRecord, filed: &[String]) -> String {
     description
 }
 
-/// Classify one member failure for the batch failure rules:
-/// an OCR-review stop is scoped to the named member, an
-/// LLM-kind handoff (the backend stopped mid-item) is
-/// transient and retries, and everything else — a human
-/// handoff, a deterministic check, an unknown escalation —
-/// is deterministic and goes through the split/hold decision.
-/// Unknown shapes fail closed as deterministic: they hold or
-/// split on proven dependency evidence, never retry forever.
+/// Classify one member failure for the batch failure rules,
+/// by the outcome kind and the failure reason/step — never by
+/// the handoff kind alone: the worker attaches an LLM-kind
+/// handoff to deterministic failures too, so kind alone would
+/// retry a broken member until the budget spent and never
+/// reach the split/hold decision. An OCR-review stop is
+/// scoped to the named member; an already-landed skip is
+/// landed, not a failure; a stuck backend stop and
+/// transport-shaped reasons are transient; everything else —
+/// a human handoff, a deterministic check, an unknown
+/// escalation — is deterministic and goes through the
+/// split/hold decision. Unknown shapes fail closed as
+/// deterministic: they hold or split on proven dependency
+/// evidence, never retry forever.
 pub fn classify_failure(
     handoff: Option<&crate::queue::HandoffRecord>,
     reason: &str,
+    stuck: bool,
 ) -> BatchFailureClass {
     if handoff.is_some_and(|h| h.step == "ocr-review")
         || reason.contains("OCR NO-GO")
@@ -344,7 +366,30 @@ pub fn classify_failure(
     {
         return BatchFailureClass::OcrNoGo;
     }
-    if handoff.is_some_and(|h| h.kind == crate::queue::HandoffKind::Llm) {
+    if reason.starts_with("devel already has")
+        || reason.starts_with("open submit request already targets")
+    {
+        return BatchFailureClass::AlreadyLanded;
+    }
+    let lower = reason.to_lowercase();
+    let transient_reason = [
+        "network",
+        "transport",
+        "timed out",
+        "timeout",
+        "connection",
+        "temporarily",
+        "backend stopped",
+        "spawn failed",
+        "502",
+        "503",
+        "429",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker));
+    if transient_reason
+        || (stuck && handoff.is_some_and(|h| h.kind == crate::queue::HandoffKind::Llm))
+    {
         return BatchFailureClass::Transient;
     }
     BatchFailureClass::Deterministic
@@ -401,7 +446,7 @@ pub fn dependents_of(blocking: &str, deps: &BTreeMap<String, BTreeSet<String>>) 
 /// Why a batch member stopped, by the handling it gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatchFailureClass {
-    /// Infrastructure, network or an LLM-kind handoff: the
+    /// Infrastructure, network or a stuck backend stop: the
     /// batch retries as one item, proven members keeping their
     /// stamps.
     Transient,
@@ -411,6 +456,11 @@ pub enum BatchFailureClass {
     /// The OCR verdict refused: the fix round re-runs only the
     /// named members.
     OcrNoGo,
+    /// The member update already landed (devel already has
+    /// the version, or an open SR targets it): the member
+    /// leaves the batch done, the rest file together — never
+    /// a split-escalation.
+    AlreadyLanded,
 }
 
 /// What a deterministically broken member does to the batch.
@@ -428,11 +478,15 @@ pub enum SplitDecision {
 
 pub fn split_decision(
     blocking: &str,
+    members: &[String],
     deps: Option<&BTreeMap<String, BTreeSet<String>>>,
 ) -> SplitDecision {
     match deps {
-        None => SplitDecision::HoldAllUnknown,
-        Some(deps) => {
+        // A graph that does not name every member is
+        // incomplete evidence (an absent, arch-excluded or
+        // renamed member reads as no dependent): hold all,
+        // never split on it.
+        Some(deps) if members.iter().all(|m| deps.contains_key(m)) => {
             let dependents = dependents_of(blocking, deps);
             if dependents.is_empty() {
                 SplitDecision::SafeSplit
@@ -440,6 +494,7 @@ pub fn split_decision(
                 SplitDecision::HoldAll { dependents }
             }
         }
+        _ => SplitDecision::HoldAllUnknown,
     }
 }
 
@@ -457,6 +512,11 @@ pub struct BatchPlanContext {
     pub upstream_version: String,
     /// Every member, in dependency order.
     pub members: Vec<String>,
+    /// The batch handoff a stopped run left, carried into
+    /// the member brief on retry so the re-drive sees why
+    /// the batch stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<HandoffRecord>,
 }
 
 impl BatchPlanContext {
@@ -468,6 +528,7 @@ impl BatchPlanContext {
             factory_version: batch.factory_version.clone(),
             upstream_version: batch.upstream_version.clone(),
             members: ordered.to_vec(),
+            handoff: batch.handoff.clone(),
         }
     }
 
@@ -489,6 +550,15 @@ impl BatchPlanContext {
         out.push_str(
             "\nPer-package checklist for this member: branch into the shared              subproject, bump, clean, build against the subproject's updated              siblings, validate.\n",
         );
+        if let Some(handoff) = &self.handoff {
+            out.push_str(&format!(
+                "\nRetry context: the previous batch run stopped at step {}: {}\n",
+                handoff.step, handoff.unknown
+            ));
+            if !handoff.evidence.is_empty() {
+                out.push_str(&format!("Evidence: {}\n", handoff.evidence));
+            }
+        }
         out
     }
 }
@@ -716,6 +786,8 @@ pub fn group_batches(
                     decision: None,
                     decided_by: None,
                     testing_approved_stamp: None,
+                    nits_waived_stamp: None,
+                    budget_charged: Vec::new(),
                     created_at: now.to_string(),
                     updated_at: now.to_string(),
                 }
@@ -1460,18 +1532,21 @@ mod tests {
         );
         // lib has a dependent: hold all, naming it.
         assert_eq!(
-            split_decision("lib", Some(&deps)),
+            split_decision("lib", &members, Some(&deps)),
             SplitDecision::HoldAll {
                 dependents: vec!["app".to_string()]
             }
         );
         // tool has none: safe split.
         assert_eq!(
-            split_decision("tool", Some(&deps)),
+            split_decision("tool", &members, Some(&deps)),
             SplitDecision::SafeSplit
         );
         // Unread graph: never split.
-        assert_eq!(split_decision("tool", None), SplitDecision::HoldAllUnknown);
+        assert_eq!(
+            split_decision("tool", &members, None),
+            SplitDecision::HoldAllUnknown
+        );
         // A cycle still orders deterministically.
         let mut cyclic = deps.clone();
         cyclic.insert("lib".to_string(), ["app".to_string()].into_iter().collect());
@@ -1590,12 +1665,15 @@ mod tests {
     }
 
     #[test]
-    fn batch_lock_bumps_only_batch_attempts() {
+    fn batch_lock_never_bumps_attempts() {
         let (mut queue, _dir, batch_id) = proven_batch_queue();
         queue
             .lock_batch(&batch_id, "dispatcher", 1000, &live())
             .unwrap();
-        assert_eq!(queue.batch(&batch_id).unwrap().attempts, 1);
+        // Lock takes are not failures: attempts count routed
+        // failures only, so member-spawn cycles, budget holds
+        // and submitter locks cannot burn the retry budget.
+        assert_eq!(queue.batch(&batch_id).unwrap().attempts, 0);
         assert!(
             queue
                 .entries()
@@ -1607,8 +1685,17 @@ mod tests {
         queue
             .lock_batch(&batch_id, "dispatcher", 1002, &live())
             .unwrap();
-        assert_eq!(queue.batch(&batch_id).unwrap().attempts, 1);
+        assert_eq!(queue.batch(&batch_id).unwrap().attempts, 0);
         queue.unlock_batch(&batch_id, &live());
+        // A fresh take after unlock still does not bump; a
+        // routed failure does, once.
+        queue
+            .lock_batch(&batch_id, "submitter", 1003, &live())
+            .unwrap();
+        queue.unlock_batch(&batch_id, &live());
+        assert_eq!(queue.batch(&batch_id).unwrap().attempts, 0);
+        assert_eq!(queue.record_batch_failure(&batch_id, &live()), 1);
+        assert_eq!(queue.batch(&batch_id).unwrap().attempts, 1);
         assert_eq!(queue.batch(&batch_id).unwrap().status, "pending");
     }
 
@@ -1749,20 +1836,244 @@ mod tests {
 
     #[test]
     fn split_decision_holds_all_with_dependents_or_unknown_graph() {
+        let members = vec!["pkg0".to_string(), "pkg1".to_string(), "pkg2".to_string()];
         let mut deps: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
             std::collections::BTreeMap::new();
+        deps.insert("pkg0".into(), Default::default());
         deps.insert("pkg1".into(), ["pkg0".to_string()].into());
+        deps.insert("pkg2".into(), Default::default());
         assert_eq!(
-            split_decision("pkg0", Some(&deps)),
+            split_decision("pkg0", &members, Some(&deps)),
             SplitDecision::HoldAll {
                 dependents: vec!["pkg1".to_string()]
             }
         );
         assert_eq!(
-            split_decision("pkg1", Some(&deps)),
+            split_decision("pkg1", &members, Some(&deps)),
             SplitDecision::SafeSplit
         );
-        assert_eq!(split_decision("pkg0", None), SplitDecision::HoldAllUnknown);
+        assert_eq!(
+            split_decision("pkg0", &members, None),
+            SplitDecision::HoldAllUnknown
+        );
+        // An incomplete graph (a member absent) never splits.
+        let mut incomplete = deps.clone();
+        incomplete.remove("pkg2");
+        assert_eq!(
+            split_decision("pkg1", &members, Some(&incomplete)),
+            SplitDecision::HoldAllUnknown
+        );
+    }
+
+    #[test]
+    fn classify_failure_by_kind_and_reason_not_handoff_kind() {
+        // The worker attaches LLM handoffs to deterministic
+        // failures: kind alone must not read transient.
+        let entry = entry("pkg0", "24.08", "24.12");
+        let llm = HandoffRecord::from_entry(
+            &entry,
+            crate::queue::HandoffKind::Llm,
+            "plan",
+            Vec::new(),
+            "build failed: spec error",
+            "",
+            None,
+        );
+        assert_eq!(
+            classify_failure(Some(&llm), "build failed: spec error", false),
+            BatchFailureClass::Deterministic
+        );
+        // A stuck backend stop is transient; transport too.
+        assert_eq!(
+            classify_failure(Some(&llm), "backend stopped mid-item", true),
+            BatchFailureClass::Transient
+        );
+        assert_eq!(
+            classify_failure(None, "network transport error", false),
+            BatchFailureClass::Transient
+        );
+        // Already-landed skips are landed, not failures.
+        assert_eq!(
+            classify_failure(None, "devel already has 24.12", false),
+            BatchFailureClass::AlreadyLanded
+        );
+        assert_eq!(
+            classify_failure(None, "open submit request already targets it", false),
+            BatchFailureClass::AlreadyLanded
+        );
+    }
+
+    #[test]
+    fn go_with_nits_member_records_filing_and_waives_by_stamp() {
+        let (mut queue, _dir, batch_id) = proven_batch_queue();
+        // Re-prove pkg1 with a GO-with-nits verdict.
+        let tree = member_tree("pkg1");
+        queue
+            .record_ocr_verdict(
+                "pkg1",
+                "",
+                crate::worker::OcrVerdict::go_with_nits(
+                    tree.clone(),
+                    "grader".to_string(),
+                    None,
+                    "100".to_string(),
+                    vec![crate::worker::OcrFinding {
+                        file: "pkg1.spec".to_string(),
+                        line: 3,
+                        evidence: "nit".to_string(),
+                        grade: crate::worker::OcrGrade::Nit,
+                    }],
+                )
+                .unwrap(),
+                &tree,
+                &live(),
+            )
+            .unwrap();
+        // The filing records (no error loop, no lock standing)
+        // carrying the nits in the combined verdict.
+        let filed = queue
+            .record_batch_pending_filing(&batch_id, false, &live())
+            .unwrap();
+        assert_eq!(filed.len(), 3);
+        let batch = queue.batch(&batch_id).unwrap();
+        assert!(batch.lock.is_none());
+        assert_eq!(batch.ocr_verdict.as_ref().unwrap().findings().len(), 1);
+        // Waive-nits needs the escalated hold; then binds the stamp.
+        assert!(
+            queue
+                .record_batch_decision(&batch_id, "waive-nits", "tom", &live())
+                .is_err()
+        );
+        queue.escalate_batch(&batch_id, "nits hold", Some("pkg1"), None, &live());
+        queue
+            .record_batch_decision(&batch_id, "waive-nits", "tom", &live())
+            .unwrap();
+        let batch = queue.batch(&batch_id).unwrap();
+        assert_eq!(batch.status, "pending");
+        assert_eq!(
+            batch.nits_waived_stamp.as_deref(),
+            batch.batch_stamp.as_deref()
+        );
+        // Retry instead is the fix round: only the nits
+        // member's proof clears.
+        queue.escalate_batch(&batch_id, "nits hold", Some("pkg1"), None, &live());
+        queue
+            .record_batch_decision(&batch_id, "retry", "tom", &live())
+            .unwrap();
+        let batch = queue.batch(&batch_id).unwrap();
+        assert!(!batch.member_proven("pkg1"));
+        assert!(batch.member_proven("pkg0"));
+        assert!(batch.pending_filing.is_none());
+        assert_eq!(batch.attempts, 0, "human retry resets the budget");
+    }
+
+    #[test]
+    fn member_testing_stamp_holds_batch_and_partial_filing_releases_unfiled() {
+        let (mut queue, _dir, batch_id) = proven_batch_queue();
+        // pkg2 blocks; pkg0/pkg1 proven subset, pkg0 proven in
+        // testing. Drop pkg2's proof and approve partial.
+        queue.clear_batch_member_proof(&batch_id, "pkg2", &live());
+        queue.mark_testing_for("pkg0", "", &live()).unwrap();
+        queue.escalate_batch(&batch_id, "blocked", Some("pkg2"), None, &live());
+        queue
+            .record_batch_decision(&batch_id, "file-partial", "tom", &live())
+            .unwrap();
+        let filed = queue
+            .record_batch_pending_filing(&batch_id, false, &live())
+            .unwrap();
+        assert_eq!(filed, vec!["pkg0", "pkg1"]);
+        assert!(
+            queue.batch(&batch_id).unwrap().testing,
+            "a testing-stamped member holds the batch live-flip or not"
+        );
+        queue
+            .mark_batch_filed(&batch_id, "4242", "", &live())
+            .unwrap();
+        let batch = queue.batch(&batch_id).unwrap();
+        assert_eq!(batch.members, vec!["pkg0", "pkg1"]);
+        let unfiled = queue.find("pkg2").unwrap();
+        assert!(unfiled.batch_id.is_none(), "unfiled member released");
+        assert_eq!(unfiled.status, "escalated");
+        assert!(
+            unfiled
+                .escalation_reason
+                .as_deref()
+                .unwrap()
+                .contains("solo handling")
+        );
+    }
+
+    #[test]
+    fn stale_submitter_batch_lock_reclaims_with_intent_standing() {
+        let (mut queue, _dir, batch_id) = proven_batch_queue();
+        queue
+            .record_batch_pending_filing(&batch_id, false, &live())
+            .unwrap();
+        queue.set_batch_action_intent(&batch_id, "file batch", &live());
+        queue
+            .lock_batch(&batch_id, "submitter", 1000, &live())
+            .unwrap();
+        assert_eq!(queue.batch(&batch_id).unwrap().status, "in_progress");
+        // Fresh lock: no reclaim. Stale (reclaimable): drops,
+        // filing and intent stand for exact reconciliation.
+        assert!(!queue.reclaim_stale_batch_lock(&batch_id, 1001, &live()));
+        let later = 1000 + 7200;
+        assert!(queue.reclaim_stale_batch_lock(&batch_id, later, &live()));
+        let batch = queue.batch(&batch_id).unwrap();
+        assert_eq!(batch.status, "pending");
+        assert!(batch.lock.is_none());
+        assert!(batch.pending_filing.is_some());
+        assert!(batch.action_intent.is_some());
+    }
+
+    #[test]
+    fn disk_merge_adopts_cli_batch_decision() {
+        let (mut queue, dir, batch_id) = proven_batch_queue();
+        queue.escalate_batch(&batch_id, "blocked", Some("pkg0"), None, &live());
+        queue.save(&live()).unwrap();
+        let path = dir.path().join("queue.json");
+        // A CLI writer records file-partial on disk while the
+        // daemon holds the escalated copy in memory.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value["batches"][0]["decision"] = "file-partial".into();
+        value["batches"][0]["decided_by"] = "tom".into();
+        value["batches"][0]["partial_approved"] = true.into();
+        value["batches"][0]["status"] = "pending".into();
+        value["batches"][0]["escalation_reason"] = serde_json::Value::Null;
+        value["batches"][0]["blocking_member"] = serde_json::Value::Null;
+        std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+        queue.merge_disk_changes().unwrap();
+        let batch = queue.batch(&batch_id).unwrap();
+        assert_eq!(batch.decision.as_deref(), Some("file-partial"));
+        assert!(batch.partial_approved);
+        assert_eq!(batch.status, "pending");
+        assert!(batch.escalation_reason.is_none());
+        // And the daemon save does not overwrite it back.
+        queue.save(&live()).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("file-partial"), "{text}");
+    }
+
+    #[test]
+    fn batch_brief_carries_handoff_retry_context() {
+        let (mut queue, _dir, batch_id) = proven_batch_queue();
+        let entry = entry("pkg0", "24.08", "24.12");
+        let handoff = HandoffRecord::from_entry(
+            &entry,
+            crate::queue::HandoffKind::Llm,
+            "build",
+            Vec::new(),
+            "sibling library not yet built",
+            "evidence-pointer",
+            None,
+        );
+        queue.set_batch_handoff(&batch_id, Some(handoff), &live());
+        let batch = queue.batch(&batch_id).unwrap().clone();
+        let context = BatchPlanContext::from_batch(&batch, "home:alice:branches:x", &batch.members);
+        let brief = context.brief_section("pkg0");
+        assert!(brief.contains("Retry context"), "{brief}");
+        assert!(brief.contains("sibling library not yet built"), "{brief}");
     }
 
     #[test]

@@ -906,10 +906,16 @@ fn run_batch_filings(
     broker_state: Option<&std::sync::Arc<crate::worker_broker::BrokerState>>,
     report: &mut SubmitterReport,
 ) -> Result<(), GeectlError> {
+    // Pending filings, plus in_progress ones a crashed
+    // submitter left locked: the stale lock reclaims in
+    // file_batch_filing and the intent reconciles exactly,
+    // instead of the batch stranding locked forever.
     let batch_ids: Vec<String> = queue
         .batches()
         .iter()
-        .filter(|b| b.status == "pending" && b.pending_filing.is_some())
+        .filter(|b| {
+            (b.status == "pending" || b.status == "in_progress") && b.pending_filing.is_some()
+        })
         .map(|b| b.id.clone())
         .collect();
     for batch_id in batch_ids {
@@ -1019,10 +1025,16 @@ fn file_batch_filing(
     // graduated with no explicit decline. A held batch spends
     // no cap slot.
     let approved = batch.testing_approved_stamp.as_deref() == Some(filing.tree.as_str());
-    let graduated = member_entries
-        .iter()
-        .all(|e| e.testing_graduated && !e.testing_review_declined());
-    if dry_run.live() && (testing || batch.testing) && !approved && !graduated {
+    // A member proven in testing holds the whole batch
+    // until the stamp-bound approval, even after the mode
+    // flips live and even for graduated members: the stamp
+    // is on the member, the approval binds the batch stamp.
+    let member_testing = member_entries.iter().any(|e| e.testing);
+    let graduated = !member_testing
+        && member_entries
+            .iter()
+            .all(|e| e.testing_graduated && !e.testing_review_declined());
+    if dry_run.live() && (testing || batch.testing || member_testing) && !approved && !graduated {
         queue.set_batch_testing(batch_id, true, dry_run);
         queue.release_sr_slot_batch(batch_id);
         report.direct_held += 1;
@@ -1049,6 +1061,14 @@ fn file_batch_filing(
             None,
         );
         return Ok(());
+    }
+    // A stale lock from a crashed submitter reclaims here
+    // (mirroring entry reclaim); a fresh foreign lock skips
+    // this cycle through the lock error below.
+    if queue.reclaim_stale_batch_lock(batch_id, now_unix(), dry_run) {
+        queue
+            .save(dry_run)
+            .map_err(|e| store_error(&format!("cannot save batch lock reclaim: {e}")))?;
     }
     if let Err(err) = queue.lock_batch(batch_id, SUBMITTER_LOCK_OWNER, now_unix(), dry_run) {
         report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
@@ -1112,11 +1132,13 @@ fn file_batch_locked(
         })
         .collect();
     let stamp = crate::batch::batch_stamp(&member_trees);
-    let verdict_ok = batch.ocr_verdict.as_ref().is_some_and(|v| {
-        v.tree() == stamp
-            && v.kind() == crate::worker::OcrVerdictKind::Go
-            && v.findings().is_empty()
-    });
+    // A GO-with-nits combined verdict is a legitimate
+    // filing shape: it holds below for the fix loop or a
+    // stamp-bound waiver, mirroring solo.
+    let verdict_ok = batch
+        .ocr_verdict
+        .as_ref()
+        .is_some_and(|v| v.tree() == stamp && v.kind() == crate::worker::OcrVerdictKind::Go);
     if stamp != filing.tree || batch.batch_stamp.as_deref() != Some(stamp.as_str()) || !verdict_ok {
         queue.clear_batch_pending_filing(batch_id, dry_run);
         report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
@@ -1209,7 +1231,41 @@ fn file_batch_locked(
         }
         match stamp_proves_tree(gateway, entry, &member_filing) {
             Ok(StampProof::Proved) => {}
-            Ok(StampProof::WaitNits(reason)) | Ok(StampProof::NoGo(reason)) => {
+            Ok(StampProof::WaitNits(reason)) => {
+                // GO-with-nits mirrors solo: a stamp-bound
+                // waiver files it; otherwise the batch holds
+                // escalated with the ocr-review handoff for
+                // the waive-nits / retry (fix round) decide —
+                // never a clear-and-redrive loop and never a
+                // filing past unwaived nits.
+                if batch.nits_waived_stamp.as_deref() == Some(filing.tree.as_str()) {
+                    // Waived on this exact batch stamp: proved.
+                } else {
+                    let evidence = entry
+                        .ocr_verdict
+                        .as_ref()
+                        .map(ocr_findings_list)
+                        .unwrap_or_default();
+                    let handoff = HandoffRecord::from_entry(
+                        entry,
+                        HandoffKind::Llm,
+                        OCR_REVIEW_STEP,
+                        vec![],
+                        &filing.tree,
+                        &evidence,
+                        Some(&filing.source_project),
+                    );
+                    let cause = format!(
+                        "{reason}; the batch holds for the OCR fix loop (decide: waive-nits to file these nits on this stamp, or retry to re-run {member})"
+                    );
+                    queue.escalate_batch(batch_id, &cause, Some(member), Some(handoff), dry_run);
+                    report.direct_waiting_nits += 1;
+                    report.escalated += 1;
+                    outcomes(report, filed, "escalated", &cause, None);
+                    return Ok(());
+                }
+            }
+            Ok(StampProof::NoGo(reason)) => {
                 // Scoped to the named member: only its proof
                 // clears and only it re-runs.
                 queue.clear_batch_member_proof(batch_id, member, dry_run);
@@ -1354,16 +1410,27 @@ fn file_batch_locked(
             }
         }
     }
-    // The shared subproject holds only filed members (plus
-    // their flavors) at filing time.
+    // The shared subproject holds only known batch-member
+    // packages (plus their flavors) at filing time: a
+    // partial filing's blocker or a split-out member branched
+    // in the shared subproject is known batch residue, not
+    // foreign — refusing on it stranded every partial filing
+    // past a branched blocker.
+    let mut known_packages: Vec<String> = filing.source_packages.clone();
+    known_packages.extend(batch.members.iter().cloned());
+    known_packages.extend(
+        batch
+            .member_filings
+            .iter()
+            .map(|f| f.filing.source_packages[0].clone()),
+    );
     match gateway.branch_subproject_packages(&filing.source_project) {
         Ok(packages) => {
             let foreign: Vec<String> = packages
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|p| {
-                    !filing
-                        .source_packages
+                    !known_packages
                         .iter()
                         .any(|member| p == member || p.starts_with(&format!("{member}:")))
                 })
@@ -25958,6 +26025,116 @@ Update foo to 2.0</description>
             run_submitter(&mut queue, &gateway, &cfg, None, &dry, false).expect("submitter run");
         assert_eq!(report.direct_filed, 0);
         assert!(gateway.file_create_request_payloads.borrow().is_empty());
+    }
+
+    #[test]
+    fn batch_go_with_nits_holds_then_waive_nits_files() {
+        let dry = live();
+        let (mut queue, batch_id) = batch_submit_queue(false);
+        // Re-prove pkg1 GO-with-nits and rebuild the filing.
+        let tree = queue
+            .find("pkg1")
+            .unwrap()
+            .gate_stamp
+            .as_ref()
+            .unwrap()
+            .tree
+            .clone();
+        let verdict = daemon_nits(&queue, "pkg1");
+        record_verdict(&mut queue, "pkg1", verdict, &tree, &dry);
+        queue
+            .record_batch_pending_filing(&batch_id, false, &dry)
+            .unwrap();
+        let gateway = batch_gateway();
+        let mut cfg = config(Some(10));
+        cfg.home_project = "home:alice".to_string();
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, None, &dry, false).expect("submitter run");
+        assert_eq!(report.direct_filed, 0, "unwaived nits never file");
+        assert!(gateway.file_create_request_payloads.borrow().is_empty());
+        let batch = queue.batch(&batch_id).unwrap();
+        assert_eq!(batch.status, "escalated");
+        assert_eq!(batch.handoff.as_ref().unwrap().step, "ocr-review");
+        // Stamp-bound waiver releases exactly these nits.
+        queue
+            .record_batch_decision(&batch_id, "waive-nits", "tom", &dry)
+            .unwrap();
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, None, &dry, false).expect("submitter run");
+        assert_eq!(report.direct_filed, 1);
+        assert_eq!(
+            queue.batch(&batch_id).unwrap().sr_id.as_deref(),
+            Some("4242")
+        );
+    }
+
+    #[test]
+    fn batch_partial_filing_past_branched_blocker_files_and_releases_it() {
+        let dry = live();
+        let (mut queue, batch_id) = batch_submit_queue(false);
+        queue.clear_batch_member_proof(&batch_id, "pkg2", &dry);
+        queue.escalate_batch(&batch_id, "blocked", Some("pkg2"), None, &dry);
+        queue
+            .record_batch_decision(&batch_id, "file-partial", "tom", &dry)
+            .unwrap();
+        queue
+            .record_batch_pending_filing(&batch_id, false, &dry)
+            .unwrap();
+        // The blocker's branch package stands in the shared
+        // subproject: known batch residue, not foreign.
+        let gateway = batch_gateway();
+        let mut cfg = config(Some(10));
+        cfg.home_project = "home:alice".to_string();
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, None, &dry, false).expect("submitter run");
+        assert_eq!(report.direct_filed, 1, "{:?}", report.outcomes);
+        let payloads = gateway.file_create_request_payloads.borrow();
+        assert_eq!(payloads[0].actions().len(), 2, "proven subset only");
+        drop(payloads);
+        let blocker = queue.find("pkg2").unwrap();
+        assert!(blocker.batch_id.is_none());
+        assert_eq!(blocker.status, "escalated");
+    }
+
+    #[test]
+    fn batch_stale_submitter_lock_reclaims_and_files() {
+        let dry = live();
+        let (mut queue, batch_id) = batch_submit_queue(false);
+        // A crashed submitter left the batch locked
+        // in_progress long past the reclaim window.
+        queue
+            .lock_batch(&batch_id, "submitter", now_unix() - 7200, &dry)
+            .unwrap();
+        assert_eq!(queue.batch(&batch_id).unwrap().status, "in_progress");
+        let gateway = batch_gateway();
+        let mut cfg = config(Some(10));
+        cfg.home_project = "home:alice".to_string();
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, None, &dry, false).expect("submitter run");
+        assert_eq!(report.direct_filed, 1, "{:?}", report.outcomes);
+        assert_eq!(queue.batch(&batch_id).unwrap().status, "done");
+    }
+
+    #[test]
+    fn batch_member_testing_stamp_holds_after_live_flip() {
+        let dry = live();
+        let (mut queue, batch_id) = batch_submit_queue(false);
+        queue.mark_testing_for("pkg0", "", &dry).unwrap();
+        let gateway = batch_gateway();
+        let mut cfg = config(Some(10));
+        cfg.home_project = "home:alice".to_string();
+        // Live run, batch recorded live, one member proven in
+        // testing: held until the stamp-bound approval.
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, None, &dry, false).expect("submitter run");
+        assert_eq!(report.direct_held, 1);
+        assert_eq!(report.direct_filed, 0);
+        queue
+            .record_batch_decision(&batch_id, "approve-testing", "tom", &dry)
+            .unwrap();
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, None, &dry, false).expect("submitter run");
+        assert_eq!(report.direct_filed, 1);
     }
 
     #[test]

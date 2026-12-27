@@ -250,8 +250,10 @@ packages for caps that count work:
   the single-unit estimate a solo entry reserves
   (`src/observer.rs:1226`). The reservation is taken whole or not at
   all: a batch that does not fit the remaining monthly cap waits, and
-  is never split to fit under the cap. The committed spend records the
-  scaled estimate, as the solo route records its estimate.
+  is never split to fit under the cap. The scaled estimate commits
+  once per member across dispatch cycles (the base for the first
+  charged member, the increment for each other), never the whole
+  remaining estimate per member spawn.
 - Concurrency (`src/config.rs:378`, default 3): a batch run is
   exclusive — it takes the whole remaining dispatch set
   (`src/dispatcher.rs:1237`) — so a hundred-package build does not
@@ -287,6 +289,35 @@ decision, never an automatic fallback. By failure class:
   re-run scoped to the named members, with a fresh verdict over the new
   combined diff. A tree move in any member clears the batch stamp and
   verdict, as a tree move clears a solo entry's.
+- OCR GO-with-nits: the member proves, its nits ride the combined
+  verdict, and the batch holds at filing for the fix loop or a
+  stamp-bound `waive-nits` decision, mirroring solo — never an error
+  loop. `retry` on the hold is the fix round: only the nits members
+  re-run.
+- Already landed (devel already has the version, or an open SR
+  targets the member): the member leaves the batch done and the rest
+  file together; it is not a failure and never split-escalates.
+- Failure classification reads the outcome kind and reason, never
+  the handoff kind alone (the worker attaches LLM handoffs to
+  deterministic failures too). Batch `attempts` count routed failures
+  only — lock takes, member spawns, budget holds and submitter locks
+  never bump them — and a human `retry` resets the budget.
+- A safe split reads only a complete proven dependency graph: every
+  member resolved to its devel name, every repository/arch cell read,
+  every member present in every cell, every dependency known.
+  Anything less holds all.
+- A partial filing files the proven subset without re-driving the
+  blocker; the blocker's branch package in the shared subproject is
+  known batch residue, not foreign. Unfiled members leave the filed
+  batch escalated to solo handling.
+- A crashed submitter's stale batch lock reclaims like an entry
+  lock, with the pending filing and action intent standing for exact
+  reconciliation.
+- A member proven in testing holds the whole batch until the
+  stamp-bound `approve-testing`, even after the mode flips live.
+- Human batch decisions recorded through the CLI/API while the
+  daemon runs are adopted on the daemon's save merge, never
+  overwritten by the in-memory copy.
 
 Every escalation and decide action on a batch names the release key,
 the member count, and the blocking member where there is one, so triage

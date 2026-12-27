@@ -5559,12 +5559,17 @@ impl<'a> Worker<'a> {
             .metrics
             .as_ref()
             .map(|metrics| metrics.timer_quiet(STAGE_SPAWN));
+        // The batch handoff reaches the member run on retry:
+        // the member entry carries no handoff while batched,
+        // so without this the re-drive brief never sees why
+        // the batch stopped.
+        let batch_handoff = batch.and_then(|b| b.context.handoff.as_ref());
         let execution = self.executor.execute(
             &plan,
             gateway,
             self.dry_run,
             &mut report,
-            entry.handoff.as_ref(),
+            entry.handoff.as_ref().or(batch_handoff),
             entry.handoff_decision.as_ref(),
         );
         drop(report);
@@ -8135,62 +8140,112 @@ impl<'a> Worker<'a> {
 
     /// The batch members' build-dependency graph, member ->
     /// members it build-requires, read from the devel
-    /// project's solver graph. `None` when the graph cannot be
-    /// read: ordering falls back to sorted and a split decision
-    /// holds all, never splits on an unproven graph.
+    /// project's solver graph. Fail-closed completeness: a
+    /// split decision may only read a graph proven complete
+    /// — every member resolved to its devel name in the
+    /// batch's devel project (a renamed member maps by its
+    /// devel name, never the Factory name), every
+    /// repository/arch cell read, every member present in
+    /// every cell, and every dependency name the graph
+    /// knows. Anything absent, arch-excluded, renamed away
+    /// or newly introduced reads as unknown (`None`):
+    /// ordering falls back to sorted and a split holds all,
+    /// never splits on an unproven graph.
     pub fn batch_dependency_graph(
         &self,
         gateway: &dyn ObsGateway,
         batch: &crate::batch::BatchRecord,
     ) -> Option<BTreeMap<String, BTreeSet<String>>> {
-        let repositories = gateway.list_repositories(&batch.devel_project).ok()?;
-        let repository = repositories
-            .iter()
-            .find(|repo| repo.arch.iter().any(|arch| arch == "x86_64"))
-            .or_else(|| repositories.first())?;
-        let arch = if repository.arch.iter().any(|a| a == "x86_64") {
-            "x86_64"
-        } else {
-            repository.arch.first()?
-        };
-        let graph = gateway
-            .build_dependencies(&batch.devel_project, &repository.name, arch, None)
-            .ok()?;
-        // Map every name the graph knows (package, source,
-        // subpackages) to the batch member it belongs to.
-        let members: BTreeSet<&str> = batch.members.iter().map(String::as_str).collect();
-        let mut owner: BTreeMap<String, String> = BTreeMap::new();
-        for entry in &graph {
-            let member = [Some(entry.name.as_str()), entry.source.as_deref()]
-                .into_iter()
-                .flatten()
-                .find(|name| members.contains(name))
-                .map(str::to_string);
-            if let Some(member) = member {
-                owner.insert(entry.name.clone(), member.clone());
-                for sub in &entry.subpackages {
-                    owner.insert(sub.clone(), member.clone());
-                }
+        // Resolve each member's devel package name.
+        let mut devel_names: BTreeMap<String, String> = BTreeMap::new();
+        for member in &batch.members {
+            let (project, package) = gateway
+                .devel_project(geectl::obs::FACTORY_PROJECT, member)
+                .ok()??;
+            if project != batch.devel_project {
+                return None;
             }
+            devel_names.insert(member.clone(), package);
+        }
+        let repositories = gateway.list_repositories(&batch.devel_project).ok()?;
+        if repositories.is_empty() {
+            return None;
         }
         let mut deps: BTreeMap<String, BTreeSet<String>> = batch
             .members
             .iter()
             .map(|member| (member.clone(), BTreeSet::new()))
             .collect();
-        for entry in &graph {
-            let Some(member) = owner.get(&entry.name) else {
-                continue;
-            };
-            for dep in &entry.dependencies {
-                if let Some(dep_member) = owner.get(dep)
-                    && dep_member != member
+        let mut cells = 0usize;
+        for repository in &repositories {
+            if repository.arch.is_empty() {
+                return None;
+            }
+            for arch in &repository.arch {
+                cells += 1;
+                let graph = gateway
+                    .build_dependencies(&batch.devel_project, &repository.name, arch, None)
+                    .ok()?;
+                // Map every name the graph knows (package,
+                // source, subpackages) to the batch member it
+                // belongs to, by devel name.
+                let mut owner: BTreeMap<String, String> = BTreeMap::new();
+                for entry in &graph {
+                    let member = [Some(entry.name.as_str()), entry.source.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .find_map(|name| {
+                            devel_names
+                                .iter()
+                                .find(|(_, devel)| devel.as_str() == name)
+                                .map(|(member, _)| member.clone())
+                        });
+                    if let Some(member) = member {
+                        owner.insert(entry.name.clone(), member.clone());
+                        for sub in &entry.subpackages {
+                            owner.insert(sub.clone(), member.clone());
+                        }
+                    }
+                }
+                // Every member present in this cell.
+                if batch
+                    .members
+                    .iter()
+                    .any(|m| !owner.values().any(|o| o == m))
                 {
-                    deps.entry(member.clone())
-                        .or_default()
-                        .insert(dep_member.clone());
+                    return None;
+                }
+                let known: BTreeSet<&str> = graph
+                    .iter()
+                    .flat_map(|entry| {
+                        std::iter::once(entry.name.as_str())
+                            .chain(entry.subpackages.iter().map(String::as_str))
+                    })
+                    .collect();
+                for entry in &graph {
+                    let Some(member) = owner.get(&entry.name) else {
+                        continue;
+                    };
+                    for dep in &entry.dependencies {
+                        if !known.contains(dep.as_str()) {
+                            // A dependency the graph does not
+                            // know (newly introduced, renamed
+                            // away): the graph is incomplete.
+                            return None;
+                        }
+                        if let Some(dep_member) = owner.get(dep)
+                            && dep_member != member
+                        {
+                            deps.entry(member.clone())
+                                .or_default()
+                                .insert(dep_member.clone());
+                        }
+                    }
                 }
             }
+        }
+        if cells == 0 {
+            return None;
         }
         Some(deps)
     }
@@ -15334,6 +15389,117 @@ mod tests {
     }
 
     #[test]
+    fn batch_dependency_graph_requires_complete_proven_graph() {
+        let dry = DryRun::new(true);
+        let mut gateway = FakeObsGateway::new();
+        // pkg-a is renamed in devel: the graph knows it as
+        // pkg-a-devel, and only the devel name maps it.
+        gateway.devel_project_by_key.insert(
+            "pkg-a".to_string(),
+            ("KDE:Gear".to_string(), "pkg-a-devel".to_string()),
+        );
+        gateway.devel_project_by_key.insert(
+            "pkg-b".to_string(),
+            ("KDE:Gear".to_string(), "pkg-b".to_string()),
+        );
+        gateway.repositories_by_project.borrow_mut().insert(
+            "KDE:Gear".to_string(),
+            Ok(vec![crate::test_support::repository(
+                "openSUSE_Factory",
+                &["x86_64", "aarch64"],
+                &[],
+            )]),
+        );
+        let deps = |name: &str, dependencies: &[&str]| geectl::obs::PackageDeps {
+            name: name.to_string(),
+            source: None,
+            dependencies: dependencies.iter().map(|d| d.to_string()).collect(),
+            subpackages: vec![name.to_string()],
+        };
+        for arch in ["x86_64", "aarch64"] {
+            gateway.build_dependencies_by_key.insert(
+                (
+                    "KDE:Gear".to_string(),
+                    "openSUSE_Factory".to_string(),
+                    arch.to_string(),
+                    None,
+                ),
+                Ok(vec![
+                    deps("pkg-a-devel", &[]),
+                    deps("pkg-b", &["pkg-a-devel"]),
+                ]),
+            );
+        }
+        let batch = crate::batch::BatchRecord {
+            id: "batch-graph".to_string(),
+            devel_project: "KDE:Gear".to_string(),
+            factory_version: "24.08".to_string(),
+            upstream_version: "24.12".to_string(),
+            target: Target::Factory,
+            members: vec!["pkg-a".to_string(), "pkg-b".to_string()],
+            release_identity: None,
+            status: "pending".to_string(),
+            lock: None,
+            attempts: 0,
+            action_intent: None,
+            pending_filing: None,
+            member_filings: Vec::new(),
+            member_outcomes: Vec::new(),
+            sr_id: None,
+            filed_at: None,
+            branch_project: None,
+            handoff: None,
+            spawn_record: None,
+            ocr_verdict: None,
+            batch_stamp: None,
+            testing: false,
+            escalation_reason: None,
+            blocking_member: None,
+            partial_approved: false,
+            decision: None,
+            decided_by: None,
+            testing_approved_stamp: None,
+            nits_waived_stamp: None,
+            budget_charged: Vec::new(),
+            created_at: "100".to_string(),
+            updated_at: "100".to_string(),
+        };
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:alice", &dry);
+        let graph = worker
+            .batch_dependency_graph(&gateway, &batch)
+            .expect("complete graph across both cells");
+        assert!(graph["pkg-b"].contains("pkg-a"), "renamed devel dep maps");
+        // A member absent from one cell: incomplete, unknown.
+        gateway.build_dependencies_by_key.insert(
+            (
+                "KDE:Gear".to_string(),
+                "openSUSE_Factory".to_string(),
+                "aarch64".to_string(),
+                None,
+            ),
+            Ok(vec![deps("pkg-b", &[])]),
+        );
+        let worker = Worker::new(&gateway, &executor, "home:alice", &dry);
+        assert!(worker.batch_dependency_graph(&gateway, &batch).is_none());
+        // A dependency the graph does not know: incomplete.
+        gateway.build_dependencies_by_key.insert(
+            (
+                "KDE:Gear".to_string(),
+                "openSUSE_Factory".to_string(),
+                "aarch64".to_string(),
+                None,
+            ),
+            Ok(vec![
+                deps("pkg-a-devel", &[]),
+                deps("pkg-b", &["newly-introduced"]),
+            ]),
+        );
+        let worker = Worker::new(&gateway, &executor, "home:alice", &dry);
+        assert!(worker.batch_dependency_graph(&gateway, &batch).is_none());
+    }
+
+    #[test]
     fn resolve_branch_project_falls_back_on_foreign_occupancy() {
         let dry = DryRun::new(true);
         let mut gateway = FakeObsGateway::new();
@@ -15416,6 +15582,8 @@ mod tests {
             decision: None,
             decided_by: None,
             testing_approved_stamp: None,
+            nits_waived_stamp: None,
+            budget_charged: Vec::new(),
             created_at: "100".to_string(),
             updated_at: "100".to_string(),
         };

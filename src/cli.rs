@@ -251,7 +251,7 @@ pub enum Commands {
         #[arg(value_name = "package")]
         package: String,
 
-        /// the fingerprint of the unknown the decision answers (step + question, as recorded on the entry) — a testing review is `testing-review:<tree>`, a graduation decision is `testing-graduation:<package>`, a batched coordinated release is `batch:<batch-id>` with the batch id as the package and decision hold / retry / file-partial / approve-testing
+        /// the fingerprint of the unknown the decision answers (step + question, as recorded on the entry) — a testing review is `testing-review:<tree>`, a graduation decision is `testing-graduation:<package>`, a batched coordinated release is `batch:<batch-id>` with the batch id as the package and decision hold / retry / file-partial / approve-testing / waive-nits
         #[arg(long, value_name = "fingerprint")]
         fingerprint: String,
 
