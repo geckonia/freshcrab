@@ -1637,7 +1637,7 @@ pub enum ItemResponseDto {
 
 #[cfg(test)]
 mod coverage_tests {
-    use super::{CoverageHealthDto, ReviewClassificationHealthDto};
+    use super::{ConfigViewDto, CoverageHealthDto, ReviewClassificationHealthDto};
 
     #[test]
     fn coverage_bounds_every_list_and_failed_sweep_is_partial() {
@@ -1665,6 +1665,35 @@ mod coverage_tests {
         assert_eq!(failed.at, 43);
         assert_eq!(failed.warnings.len(), 1);
         assert_eq!(failed.warnings[0].chars().count(), 300);
+    }
+
+    #[test]
+    fn config_view_omitted_releaser_mode_decodes_disabled() {
+        // An older daemon omits the field: the UI decodes
+        // the refuse-by-default mode, never a permissive one.
+        let view: ConfigViewDto = serde_json::from_value(serde_json::json!({
+            "kill_switch": false,
+            "config_error": null,
+            "daily_sr_cap": null,
+            "max_review_actions_per_day": null,
+            "max_comment_actions_per_day": null,
+            "max_request_changes_actions_per_day": null,
+            "max_follow_up_actions_per_day": null,
+            "max_accept_actions_per_day": null,
+            "poll_interval_seconds": 600,
+            "testing_graduate_after": null,
+            "priority_overrides": [],
+            "dry_run": false,
+            "report_only": false,
+            "testing": false,
+            "mode": "live",
+        }))
+        .unwrap();
+        assert_eq!(view.releaser_mode, crate::releaser::ReleaserMode::Disabled);
+        let mut value = serde_json::to_value(&view).unwrap();
+        value["releaser_mode"] = serde_json::json!("dry-run");
+        let view: ConfigViewDto = serde_json::from_value(value).unwrap();
+        assert_eq!(view.releaser_mode, crate::releaser::ReleaserMode::DryRun);
     }
 
     #[test]

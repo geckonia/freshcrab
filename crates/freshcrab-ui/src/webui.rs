@@ -635,9 +635,9 @@ pub fn render_dashboard(
 
 /// The releaser tab: the configured mode and what execution
 /// does under it, from the same status wording the CLI
-/// serves, plus the audit bound. Decisions are typed and
-/// auditable; none executes, and the tab says so instead of
-/// offering an action the daemon would refuse.
+/// serves. Decisions are typed; none executes and nothing
+/// records them yet, and the tab says so instead of offering
+/// an action the daemon would refuse.
 fn render_releaser_section(config: &Config) -> String {
     let mode = config.releaser_mode;
     let execution = match mode {
@@ -649,7 +649,7 @@ fn render_releaser_section(config: &Config) -> String {
         "<h2>Releaser</h2>\n<dl><dt>Role</dt><dd>releaser</dd>\
          <dt>Mode</dt><dd>{}</dd><dt>Execution</dt><dd>{execution}</dd>\
          <dt>Decisions</dt><dd>accept, decline, supersede, rebuild \
-         (typed, audited with their gate verdicts, not executed)</dd></dl>\n",
+         (typed, not executed, nothing recorded yet)</dd></dl>\n",
         mode.label(),
     )
 }
@@ -2414,4 +2414,35 @@ fn activity_page(
     ));
     out.push_str(PAGE_END);
     out
+}
+
+#[cfg(test)]
+mod releaser_tab_tests {
+    use super::*;
+
+    #[test]
+    fn releaser_tab_states_mode_and_no_execution() {
+        let section = render_releaser_section(&Config::default());
+        assert!(section.contains("<h2>Releaser</h2>"), "{section}");
+        assert!(
+            section.contains("<dt>Mode</dt><dd>disabled</dd>"),
+            "{section}"
+        );
+        assert!(section.contains("refused (role disabled)"), "{section}");
+        assert!(section.contains("not executed"), "{section}");
+        assert!(section.contains("nothing recorded yet"), "{section}");
+        let config = Config {
+            releaser_mode: freshcrab::releaser::ReleaserMode::DryRun,
+            ..Config::default()
+        };
+        let section = render_releaser_section(&config);
+        assert!(
+            section.contains("<dt>Mode</dt><dd>dry-run</dd>"),
+            "{section}"
+        );
+        assert!(
+            section.contains("dry-run only (would-do, no writes)"),
+            "{section}"
+        );
+    }
 }
