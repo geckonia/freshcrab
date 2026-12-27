@@ -2397,8 +2397,14 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     if !pairs.is_empty() {
         // A proven red on the bytes read stays Fail whatever
         // comparison could not run beside it; the unjudged
-        // signing comparison is named beside it.
-        let unknowns: Vec<&str> = signing_delta.unknowns.iter().map(String::as_str).collect();
+        // source-policy and signing comparisons are named
+        // beside it, as on the spec-less and unread paths.
+        let unknowns: Vec<&str> = policy
+            .unknowns
+            .iter()
+            .chain(signing_delta.unknowns.iter())
+            .map(String::as_str)
+            .collect();
         return CheckOutcome::Fail {
             reason: fail_reason(&pairs, &unknowns),
         };
@@ -4812,6 +4818,35 @@ mod tests {
             matches!(&outcome, CheckOutcome::Fail { reason }
                 if reason.contains("signing-keyring-dropped")
                     && reason.contains("signing-signature-dropped")),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn source_validator_fail_names_unjudged_policy_beside_refusal() {
+        // A proven refusal (dropped signing) beside an
+        // unjudged source-policy rule (unread baselibs.conf
+        // bytes) stays Fail, and the reason names the
+        // unjudged policy comparison beside the refusal, as
+        // the spec-less and unread Fail paths do — never a
+        // Fail that silently drops what could not be judged.
+        let (mut listing, local) = clean_listing_and_snapshot();
+        listing.insert("baselibs.conf".to_string(), "l".repeat(32));
+        let previous = SigningState::from_names(["foo.keyring", "foo-1.0.tar.gz.asc"], |_| {
+            Some(SIGNING_KEYRING.to_vec())
+        });
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.target_signing = Some(&previous);
+        let outcome = source_validator_outcome(&evidence);
+        assert!(
+            matches!(&outcome, CheckOutcome::Fail { reason }
+                if reason.contains("signing-keyring-dropped")
+                    && reason.contains("baselibs.conf bytes were not read")),
             "{outcome:?}"
         );
     }

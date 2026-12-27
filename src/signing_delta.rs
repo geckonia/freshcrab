@@ -95,7 +95,18 @@ impl SigningState {
     /// Whether every keyring present has its bytes read, so
     /// the identity comparison can run.
     fn keyring_bytes_complete(&self) -> bool {
-        self.keyring_bytes.len() == self.keyring_names.len()
+        self.missing_keyring_bytes().is_empty()
+    }
+
+    /// The keyring names whose bytes were not read, so an
+    /// incomplete identity comparison names the side (and
+    /// the files) it could not judge.
+    fn missing_keyring_bytes(&self) -> Vec<&str> {
+        self.keyring_names
+            .iter()
+            .filter(|name| !self.keyring_bytes.contains_key(*name))
+            .map(String::as_str)
+            .collect()
     }
 }
 
@@ -216,11 +227,29 @@ pub fn judge_signing_delta(
                 ));
             }
         } else {
-            delta.unknowns.push(
-                "keyring bytes were not read on both sides, so the keyring identity \
-                 comparison did not run"
-                    .to_string(),
-            );
+            // Name the incomplete side(s): "not read on both
+            // sides" reads as neither side read, when either
+            // one alone leaves the comparison unjudged.
+            let mut missing: Vec<String> = Vec::new();
+            let previous_missing = previous.missing_keyring_bytes();
+            if !previous_missing.is_empty() {
+                missing.push(format!(
+                    "the previous package's ({})",
+                    previous_missing.join(", ")
+                ));
+            }
+            let current_missing = current.missing_keyring_bytes();
+            if !current_missing.is_empty() {
+                missing.push(format!(
+                    "the candidate package's ({})",
+                    current_missing.join(", ")
+                ));
+            }
+            delta.unknowns.push(format!(
+                "keyring bytes are missing on at least one side — {} — so the keyring \
+                 identity comparison did not run",
+                missing.join(" and ")
+            ));
         }
     }
     delta
@@ -321,10 +350,39 @@ mod tests {
         assert_eq!(delta.unknowns.len(), 1);
         assert!(delta.unknowns[0].contains("candidate package's signing state"));
         // Keyring present both sides but bytes unread on one:
-        // identity unjudged, never assumed unchanged.
+        // identity unjudged, never assumed unchanged, and the
+        // unknown names the incomplete side.
         let previous = SigningState::from_names(["foo.keyring"], |_| None);
         let delta = judge_signing_delta(Some(&previous), Some(&current));
         assert!(delta.findings.is_empty());
         assert_eq!(delta.unknowns.len(), 1);
+        assert!(
+            delta.unknowns[0].contains("missing on at least one side")
+                && delta.unknowns[0].contains("the previous package's (foo.keyring)")
+                && !delta.unknowns[0].contains("candidate"),
+            "unknown names the previous side: {}",
+            delta.unknowns[0]
+        );
+        // Bytes missing on the candidate side alone name the
+        // candidate; missing on both name both.
+        let previous = state(Some(b"key"), &["foo-1.0.tar.gz.asc"]);
+        let current_unread = SigningState::from_names(["foo.keyring"], |_| None);
+        let delta = judge_signing_delta(Some(&previous), Some(&current_unread));
+        assert_eq!(delta.unknowns.len(), 1);
+        assert!(
+            delta.unknowns[0].contains("the candidate package's (foo.keyring)")
+                && !delta.unknowns[0].contains("previous"),
+            "unknown names the candidate side: {}",
+            delta.unknowns[0]
+        );
+        let previous_unread = SigningState::from_names(["foo.keyring"], |_| None);
+        let delta = judge_signing_delta(Some(&previous_unread), Some(&current_unread));
+        assert_eq!(delta.unknowns.len(), 1);
+        assert!(
+            delta.unknowns[0].contains("the previous package's (foo.keyring)")
+                && delta.unknowns[0].contains("the candidate package's (foo.keyring)"),
+            "unknown names both sides: {}",
+            delta.unknowns[0]
+        );
     }
 }
