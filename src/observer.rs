@@ -2261,6 +2261,48 @@ impl Observer {
         self.check(BudgetClient::Obs, &model, estimate)
     }
 
+    /// The scaled estimate for one batched coordinated
+    /// release of `members` packages: the action-unit estimate
+    /// covers the first member, the configured per-package
+    /// increment (or the action-unit estimate itself when no
+    /// increment is configured) covers each additional member.
+    pub fn batch_action_unit_estimate(&self, members: usize) -> TokenUsage {
+        let base = self.action_unit_estimate();
+        let increment = TokenUsage {
+            input: if self.settings.batch_per_package_estimate_input_tokens > 0 {
+                self.settings.batch_per_package_estimate_input_tokens
+            } else {
+                base.input
+            },
+            output: if self.settings.batch_per_package_estimate_output_tokens > 0 {
+                self.settings.batch_per_package_estimate_output_tokens
+            } else {
+                base.output
+            },
+        };
+        let additional = members.saturating_sub(1) as u64;
+        TokenUsage {
+            input: base
+                .input
+                .saturating_add(increment.input.saturating_mul(additional)),
+            output: base
+                .output
+                .saturating_add(increment.output.saturating_mul(additional)),
+        }
+    }
+
+    /// Reserve the scaled batch estimate whole or not at all:
+    /// a batch that does not fit the remaining budget waits
+    /// whole — it is never split to fit under the cap.
+    pub fn check_batch_action_unit(
+        &mut self,
+        members: usize,
+    ) -> Result<BudgetDecision, BudgetError> {
+        let model = self.settings.action_unit_model.clone();
+        let estimate = self.batch_action_unit_estimate(members);
+        self.check(BudgetClient::Obs, &model, estimate)
+    }
+
     /// Finish a reserved action unit: record the actual spend in
     /// today's ledger, persist it, then release the reservation.
     /// The actual spend is recorded even when it exceeds the
@@ -2533,7 +2575,16 @@ impl Observer {
         reservation_id: u64,
         dry_run: &DryRun,
     ) -> Result<u64, BudgetError> {
-        let actual = self.action_unit_estimate();
+        // The reservation's own estimate is the recorded spend:
+        // a solo reservation carries the action-unit estimate,
+        // a batch reservation its scaled estimate, so the
+        // commit records what was reserved either way.
+        let actual = self
+            .reservations
+            .iter()
+            .find(|r| r.id == reservation_id)
+            .map(|r| r.estimate)
+            .unwrap_or_else(|| self.action_unit_estimate());
         self.commit(reservation_id, actual, dry_run)
     }
 
@@ -3128,6 +3179,8 @@ mod tests {
             action_unit_model: String::new(),
             action_unit_estimate_input_tokens: 0,
             action_unit_estimate_output_tokens: 0,
+            batch_per_package_estimate_input_tokens: 0,
+            batch_per_package_estimate_output_tokens: 0,
         }
     }
 
@@ -5813,6 +5866,8 @@ mod tests {
             action_unit_model: String::new(),
             action_unit_estimate_input_tokens: 0,
             action_unit_estimate_output_tokens: 0,
+            batch_per_package_estimate_input_tokens: 0,
+            batch_per_package_estimate_output_tokens: 0,
         };
         let mut observer = observer_in(dir.path(), settings);
         let dry = DryRun::new(false);
@@ -5875,6 +5930,8 @@ mod tests {
             action_unit_model: String::new(),
             action_unit_estimate_input_tokens: 0,
             action_unit_estimate_output_tokens: 0,
+            batch_per_package_estimate_input_tokens: 0,
+            batch_per_package_estimate_output_tokens: 0,
         };
         let dry = DryRun::new(false);
         let mut observer = Observer::initialize(&settings, queue.to_str().unwrap(), &dry).unwrap();
@@ -5924,6 +5981,8 @@ mod tests {
             action_unit_model: String::new(),
             action_unit_estimate_input_tokens: 0,
             action_unit_estimate_output_tokens: 0,
+            batch_per_package_estimate_input_tokens: 0,
+            batch_per_package_estimate_output_tokens: 0,
         };
         let dry = DryRun::new(false);
         // A ledger whose carry predates today: half a micro-dollar

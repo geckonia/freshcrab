@@ -4265,7 +4265,7 @@ impl<'a> Worker<'a> {
     /// A missing client escalates the entry instead of routing
     /// its work through another instance's credentials.
     #[allow(clippy::result_large_err)]
-    fn gateway_for(&self, entry: &QueueEntry) -> Result<&dyn ObsGateway, WorkerOutcome> {
+    pub(crate) fn gateway_for(&self, entry: &QueueEntry) -> Result<&dyn ObsGateway, WorkerOutcome> {
         self.gateway.for_instance(&entry.instance).map_err(|e| {
             self.escalate_failure(
                 entry,
@@ -4278,7 +4278,7 @@ impl<'a> Worker<'a> {
         })
     }
 
-    fn escalate_failure(
+    pub(crate) fn escalate_failure(
         &self,
         entry: &QueueEntry,
         e: &GeectlError,
@@ -15413,6 +15413,9 @@ mod tests {
             escalation_reason: None,
             blocking_member: None,
             partial_approved: false,
+            decision: None,
+            decided_by: None,
+            testing_approved_stamp: None,
             created_at: "100".to_string(),
             updated_at: "100".to_string(),
         };

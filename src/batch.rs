@@ -144,6 +144,19 @@ pub struct BatchRecord {
     /// automatically.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial_approved: bool,
+    /// The last human batch decision (`hold`, `retry`,
+    /// `file-partial`, `approve-testing`) and who recorded it:
+    /// partial filing and testing approval are human decide
+    /// actions, never automatic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+    /// The batch stamp a human approved in testing mode: the
+    /// approval binds exactly that stamp, so any member tree
+    /// move re-holds the batch for review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub testing_approved_stamp: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -262,6 +275,79 @@ pub fn release_segment(devel_project: &str, upstream_version: &str) -> String {
         segment = "release".to_string();
     }
     segment
+}
+
+/// The one SR description every batch action carries: the
+/// coordinated release headline plus the filed members and
+/// their version move, bounded to the request text caps (a
+/// headline under 160 chars, list lines under 100, under 1000
+/// in all): a large release lists as many members as fit and
+/// counts the rest, never overflowing into a refused filing.
+pub fn batch_description(batch: &BatchRecord, filed: &[String]) -> String {
+    let mut headline = format!(
+        "Coordinated release: {} {} -> {} ({} packages)",
+        batch.devel_project,
+        batch.factory_version,
+        batch.upstream_version,
+        filed.len()
+    );
+    if headline.chars().count() > 160 {
+        headline = format!(
+            "Coordinated release update {} -> {} ({} packages)",
+            batch.factory_version,
+            batch.upstream_version,
+            filed.len()
+        );
+    }
+    let mut description = headline;
+    let mut listed = 0usize;
+    for member in filed {
+        let mut line = format!(
+            "- {member} {} -> {}",
+            batch.factory_version, batch.upstream_version
+        );
+        if line.chars().count() > 100 {
+            line = format!("- {member}");
+        }
+        if line.chars().count() > 100 {
+            continue;
+        }
+        // Reserve room for a possible "+N more" line.
+        if description.chars().count() + 1 + line.chars().count() > 960 {
+            break;
+        }
+        description.push('\n');
+        description.push_str(&line);
+        listed += 1;
+    }
+    if listed < filed.len() {
+        description.push_str(&format!("\n- +{} more packages", filed.len() - listed));
+    }
+    description
+}
+
+/// Classify one member failure for the batch failure rules:
+/// an OCR-review stop is scoped to the named member, an
+/// LLM-kind handoff (the backend stopped mid-item) is
+/// transient and retries, and everything else — a human
+/// handoff, a deterministic check, an unknown escalation —
+/// is deterministic and goes through the split/hold decision.
+/// Unknown shapes fail closed as deterministic: they hold or
+/// split on proven dependency evidence, never retry forever.
+pub fn classify_failure(
+    handoff: Option<&crate::queue::HandoffRecord>,
+    reason: &str,
+) -> BatchFailureClass {
+    if handoff.is_some_and(|h| h.step == "ocr-review")
+        || reason.contains("OCR NO-GO")
+        || reason.contains("OCR verdict")
+    {
+        return BatchFailureClass::OcrNoGo;
+    }
+    if handoff.is_some_and(|h| h.kind == crate::queue::HandoffKind::Llm) {
+        return BatchFailureClass::Transient;
+    }
+    BatchFailureClass::Deterministic
 }
 
 /// Members in dependency order — libraries before their
@@ -627,6 +713,9 @@ pub fn group_batches(
                     escalation_reason: None,
                     blocking_member: None,
                     partial_approved: false,
+                    decision: None,
+                    decided_by: None,
+                    testing_approved_stamp: None,
                     created_at: now.to_string(),
                     updated_at: now.to_string(),
                 }
