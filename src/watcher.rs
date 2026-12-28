@@ -289,6 +289,14 @@ pub struct PackageCheck {
     pub held_notes: Vec<WatcherNote>,
     pub authoritative_lost: bool,
     pub authoritative_no_stable: bool,
+    /// True when an embargoed listing's state went unread
+    /// (the Leap spec carries no Version field, so the
+    /// check returned before the changelog read): the held
+    /// entry still queues, and the sweep records the
+    /// package failed — coverage Partial, as the check
+    /// error arm records it — never a Complete sweep over
+    /// unread embargo state.
+    pub unread_embargo: bool,
     /// CSAF corroboration evidence for the listed public
     /// CVEs this Leap check judged unfixed (empty for
     /// Factory, for a landed backport, under a custom
@@ -307,7 +315,9 @@ pub struct PackageCheck {
 /// 404) is skipped, not counted as covered or undetermined.
 /// `failed` names those errored packages. A package whose spec
 /// carries no Version field runs no collector — skipped, not
-/// failed, and not counted as checked. The verdict folds `failed` into
+/// failed, and not counted as checked — unless an embargoed
+/// listing's state went unread on that return, which records
+/// failed like a check error (see `unread_embargo`). The verdict folds `failed` into
 /// `undetermined` (a failed package was determined by no source)
 /// and reads Complete when nothing was checked and nothing failed:
 /// an empty sweep — or one where every package was simply not
@@ -1233,6 +1243,7 @@ impl<'a> Watcher<'a> {
                 held_notes: Vec::new(),
                 authoritative_lost: false,
                 authoritative_no_stable: false,
+                unread_embargo: false,
                 csaf: Vec::new(),
             });
         }
@@ -1284,6 +1295,7 @@ impl<'a> Watcher<'a> {
                     held_notes: Vec::new(),
                     authoritative_lost: false,
                     authoritative_no_stable: false,
+                    unread_embargo: false,
                     csaf: Vec::new(),
                 });
             }
@@ -1341,6 +1353,7 @@ impl<'a> Watcher<'a> {
                     held_notes: Vec::new(),
                     authoritative_lost: false,
                     authoritative_no_stable: false,
+                    unread_embargo: !listed_embargoed_cves.is_empty(),
                     csaf: Vec::new(),
                 });
             }
@@ -1408,6 +1421,7 @@ impl<'a> Watcher<'a> {
                 held_notes: Vec::new(),
                 authoritative_lost: false,
                 authoritative_no_stable: false,
+                unread_embargo: false,
                 csaf: Vec::new(),
             });
         }
@@ -1427,6 +1441,7 @@ impl<'a> Watcher<'a> {
                 held_notes: Vec::new(),
                 authoritative_lost: false,
                 authoritative_no_stable: false,
+                unread_embargo: false,
                 csaf: Vec::new(),
             });
         }
@@ -1755,6 +1770,7 @@ impl<'a> Watcher<'a> {
                     held_notes,
                     authoritative_lost: true,
                     authoritative_no_stable: false,
+                    unread_embargo: false,
                     csaf: csaf_corroborations.clone(),
                 });
             }
@@ -1807,6 +1823,7 @@ impl<'a> Watcher<'a> {
                     held_notes,
                     authoritative_lost: false,
                     authoritative_no_stable: true,
+                    unread_embargo: false,
                     csaf: csaf_corroborations.clone(),
                 });
             }
@@ -1923,6 +1940,7 @@ impl<'a> Watcher<'a> {
                         held_notes,
                         authoritative_lost: false,
                         authoritative_no_stable: false,
+                        unread_embargo: false,
                         csaf: csaf_corroborations.clone(),
                     });
                 }
@@ -1978,6 +1996,7 @@ impl<'a> Watcher<'a> {
                             held_notes,
                             authoritative_lost: false,
                             authoritative_no_stable: false,
+                            unread_embargo: false,
                             csaf: csaf_corroborations.clone(),
                         });
                     }
@@ -2047,6 +2066,7 @@ impl<'a> Watcher<'a> {
                     held_notes,
                     authoritative_lost: false,
                     authoritative_no_stable: false,
+                    unread_embargo: false,
                     csaf: csaf_corroborations.clone(),
                 });
             }
@@ -2085,6 +2105,7 @@ impl<'a> Watcher<'a> {
                 held_notes: tag_note.into_iter().chain(registry_note).collect(),
                 authoritative_lost: false,
                 authoritative_no_stable: false,
+                unread_embargo: false,
                 csaf: csaf_corroborations.clone(),
             })
         } else {
@@ -2120,6 +2141,7 @@ impl<'a> Watcher<'a> {
                 held_notes,
                 authoritative_lost: false,
                 authoritative_no_stable: false,
+                unread_embargo: false,
                 csaf: csaf_corroborations.clone(),
             })
         }
@@ -2414,6 +2436,15 @@ impl<'a> Watcher<'a> {
                         if !check.held_notes.is_empty() {
                             held_notes
                                 .push(((target.clone(), package.to_string()), check.held_notes));
+                        }
+                        if check.unread_embargo {
+                            // Unread embargo state (versionless
+                            // Leap spec): the held entry queued
+                            // above, and the package records
+                            // failed like the check error arm —
+                            // coverage Partial, never Complete
+                            // over state nobody read.
+                            failed.push(package.to_string());
                         }
                         if !check.probed {
                             // Not probed: the spec carries no Version
@@ -4993,6 +5024,12 @@ mod tests {
         assert_eq!(entries[0].factory_version, "");
         assert_eq!(entries[0].upstream_version, "");
         assert!(entries[0].cves.is_empty());
+        assert_eq!(coverage.failed, vec!["foo".to_string()]);
+        assert!(
+            matches!(coverage.verdict, CoverageVerdict::Partial { .. }),
+            "{:?}",
+            coverage.verdict
+        );
         assert_eq!(
             coverage
                 .notes
@@ -5086,6 +5123,12 @@ mod tests {
         assert_eq!(entries[0].factory_version, "");
         assert_eq!(entries[0].upstream_version, "");
         assert!(entries[0].cves.is_empty());
+        assert_eq!(coverage.failed, vec!["foo".to_string()]);
+        assert!(
+            matches!(coverage.verdict, CoverageVerdict::Partial { .. }),
+            "{:?}",
+            coverage.verdict
+        );
         assert_eq!(
             coverage
                 .notes
@@ -5152,6 +5195,12 @@ mod tests {
         assert_eq!(entries[0].factory_version, "");
         assert_eq!(entries[0].upstream_version, "");
         assert!(entries[0].cves.is_empty());
+        assert_eq!(coverage.failed, vec!["foo".to_string()]);
+        assert!(
+            matches!(coverage.verdict, CoverageVerdict::Partial { .. }),
+            "{:?}",
+            coverage.verdict
+        );
         assert_eq!(
             coverage
                 .notes
