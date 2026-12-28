@@ -1368,9 +1368,9 @@ pub struct GeectlObsGateway<'a> {
     /// decisions: a filing whose exact package, target, and
     /// EVR pair one names earns a waiver scoped to that
     /// downgrade's own validator findings (see
-    /// `downgrade_waiver`), so the filing-time version-only
-    /// validator does not refuse what the gate already
-    /// allowed on the recorded decision — and no other
+    /// `downgrade_waiver`), so the filing-time validator
+    /// does not refuse what the gate already allowed on
+    /// the recorded decision — and no other
     /// finding is waived with it. Empty waives nothing.
     downgrade_overrides: Vec<DowngradeOverride>,
 }
@@ -1387,7 +1387,7 @@ fn downgrade_waiver_for(
     downgrade_overrides: &[DowngradeOverride],
     payload: &SrPayload,
     announce: bool,
-) -> Option<Vec<crate::downgrade_guard::AuthorizedDowngradeSpec>> {
+) -> Option<Vec<crate::downgrade_policy::DowngradeSpec>> {
     if downgrade_overrides.is_empty() {
         return None;
     }
@@ -1421,27 +1421,25 @@ fn downgrade_waiver_for(
         source_rev,
     )?;
     let target = read_specs(payload.target_project(), payload.target_package(), None)?;
-    let message = crate::downgrade_guard::filing_force_authorized(
-        &source,
-        &target,
-        payload.target_package(),
-        payload.target_project(),
-        downgrade_overrides,
-    )?;
-    if announce {
-        eprintln!(
-            "filing {} to {} on a recorded downgrade decision: {message}",
-            payload.target_package(),
-            payload.target_project(),
-        );
-    }
-    Some(crate::downgrade_guard::authorized_downgrade_specs(
+    let judgement = crate::downgrade_policy::judge_downgrade(
         &source,
         Some(&target),
         Some(payload.target_package()),
         Some(payload.target_project()),
         downgrade_overrides,
-    ))
+    );
+    if !judgement.fully_authorized() {
+        return None;
+    }
+    if announce {
+        eprintln!(
+            "filing {} to {} on a recorded downgrade decision: {}",
+            payload.target_package(),
+            payload.target_project(),
+            judgement.allowed.join("; "),
+        );
+    }
+    Some(judgement.authorized_specs)
 }
 
 /// The version an EVR spelling names: epoch and release
@@ -1470,11 +1468,12 @@ fn evr_version(evr: &str) -> &str {
 /// refuses) instead of waiving by rule alone.
 fn authorized_downgrade_finding(
     finding: &geectl::validators::Finding,
-    specs: &[crate::downgrade_guard::AuthorizedDowngradeSpec],
+    specs: &[crate::downgrade_policy::DowngradeSpec],
 ) -> bool {
-    // The validator spells an explicit epoch in the EVR it
-    // renders, zero included; the guard's EVR omits a zero
-    // epoch. Both spellings of the same pair match.
+    // Both spellings of a zero epoch match: the authorized
+    // pair carries the validator's spelling, and a finding
+    // rendering the other spelling of the same pair is
+    // still its own.
     let variants = |evr: &str| {
         if evr.contains(':') {
             vec![evr.to_string()]
@@ -1511,7 +1510,7 @@ fn authorized_downgrade_finding(
 /// is not waived.
 fn refusal_is_only_authorized_downgrade(
     findings: &[geectl::validators::Finding],
-    specs: &[crate::downgrade_guard::AuthorizedDowngradeSpec],
+    specs: &[crate::downgrade_policy::DowngradeSpec],
 ) -> bool {
     let mut errors = findings
         .iter()
@@ -1531,7 +1530,7 @@ fn refusal_is_only_authorized_downgrade(
 fn unwaived_forced_findings<'f>(
     first: &[geectl::validators::Finding],
     forced: &'f [geectl::validators::Finding],
-    specs: &[crate::downgrade_guard::AuthorizedDowngradeSpec],
+    specs: &[crate::downgrade_policy::DowngradeSpec],
 ) -> Vec<&'f geectl::validators::Finding> {
     forced
         .iter()
@@ -1832,12 +1831,12 @@ impl<'a> GeectlObsGateway<'a> {
         self
     }
 
-    /// The authorized version-lower specs of this filing,
-    /// when it is the exact downgrade (or epoch-bump
-    /// version-lower sibling) a recorded entry authorizes:
-    /// package, target project, and both EVRs read live from
-    /// the source (at its pinned revision) and target specs,
-    /// judged by the shared guard. The source specs are read
+    /// The authorized downgrade specs of this filing, when
+    /// it is the exact downgrade a recorded entry
+    /// authorizes: package, target project, and both EVRs
+    /// read live from the source (at its pinned revision)
+    /// and target specs, judged by the shared policy over
+    /// the validator's full-EVR verdict. The source specs are read
     /// at the payload's pinned revision (listing and
     /// content); the target reads current, as the filing's
     /// own reads do. Any read failure, or a pinned revision
@@ -1846,7 +1845,7 @@ impl<'a> GeectlObsGateway<'a> {
     fn downgrade_waiver(
         &self,
         payload: &SrPayload,
-    ) -> Option<Vec<crate::downgrade_guard::AuthorizedDowngradeSpec>> {
+    ) -> Option<Vec<crate::downgrade_policy::DowngradeSpec>> {
         downgrade_waiver_for(self, &self.downgrade_overrides, payload, true)
     }
 
@@ -1856,7 +1855,7 @@ impl<'a> GeectlObsGateway<'a> {
     fn downgrade_waiver_quiet(
         &self,
         payload: &SrPayload,
-    ) -> Option<Vec<crate::downgrade_guard::AuthorizedDowngradeSpec>> {
+    ) -> Option<Vec<crate::downgrade_policy::DowngradeSpec>> {
         downgrade_waiver_for(self, &self.downgrade_overrides, payload, false)
     }
 
@@ -7650,7 +7649,7 @@ mod tests {
     #[test]
     fn authorized_downgrade_finding_matches_only_the_authorized_pair() {
         use geectl::validators::Finding;
-        let specs = vec![crate::downgrade_guard::AuthorizedDowngradeSpec {
+        let specs = vec![crate::downgrade_policy::DowngradeSpec {
             file: "foo.spec".to_string(),
             filed_evr: "1.0-0".to_string(),
             target_evr: "2.0-0".to_string(),
@@ -7725,7 +7724,7 @@ mod tests {
     #[test]
     fn unwaived_forced_findings_names_only_new_unrelated() {
         use geectl::validators::Finding;
-        let specs = vec![crate::downgrade_guard::AuthorizedDowngradeSpec {
+        let specs = vec![crate::downgrade_policy::DowngradeSpec {
             file: "foo.spec".to_string(),
             filed_evr: "1.0-0".to_string(),
             target_evr: "2.0-0".to_string(),

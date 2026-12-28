@@ -1811,9 +1811,9 @@ pub fn parse_spec_evr(spec_text: &str) -> Result<SpecEvr, SpecEvrError> {
 /// The `Name:` of one spec text, macro-expanded where the
 /// tag stands, or `None` when absent, present-but-empty,
 /// guarded, duplicated, or not a plain package name. The
-/// downgrade guard matches a renamed spec against the base
-/// spec carrying the same name through this reader, and
-/// reads `None` as an identity it cannot establish.
+/// spec-identity readers match a renamed spec against the
+/// base spec carrying the same name, and read `None` as an
+/// identity they cannot establish.
 pub fn parse_spec_name(spec_text: &str) -> Option<String> {
     let lines = spec_preamble_lines(spec_text);
     let (_defs, tag_values) = collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
