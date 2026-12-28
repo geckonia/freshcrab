@@ -12285,10 +12285,14 @@ mod tests {
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let id = "reload-parked";
         let pending = "reload-in-flight";
-        let mount = dir.path().join("mount");
-        std::fs::create_dir(&mount).unwrap();
+        // ShortWorkdirs: the worker-log socket addresses must
+        // fit sockaddr_un however long the checkout path is;
+        // the queue store itself stays in the test tempdir.
+        let mount_dir = crate::test_support::ShortWorkdir::new("mount");
+        let mount = mount_dir.path().to_path_buf();
+        let pending_dir = crate::test_support::ShortWorkdir::new("pending");
         assert!(worker_log::listen(&mount, id));
-        assert!(worker_log::listen(dir.path(), pending));
+        assert!(worker_log::listen(pending_dir.path(), pending));
         queued_entry(&mut queue, "foo");
         queue
             .record_spawn_for(

@@ -527,7 +527,7 @@ mod tests {
 
     #[test]
     fn full_step_socket_signals_loss_out_of_band() {
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("log");
         let sockets = bind(dir.path()).unwrap();
         let path = dir.path().join(SOCKET);
         // The queue is private until registration. No drain thread can race this send.
@@ -699,7 +699,7 @@ mod tests {
 
     #[test]
     fn datagrams_are_complete_reports_and_survive_mount_removal() {
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("log");
         let path = dir.path().join(SOCKET);
         let socket = UnixDatagram::bind(&path).unwrap();
         socket.set_nonblocking(true).unwrap();

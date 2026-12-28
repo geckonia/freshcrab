@@ -2633,7 +2633,7 @@ mod proxy_tests {
 
     #[test]
     fn connect_allowlisted_tunnels_and_denied_targets_never_connect() {
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("egress");
         let upstream = upstream_echo();
         let handle = serve_test_proxy(
             dir.path(),
@@ -2696,7 +2696,7 @@ mod proxy_tests {
 
     #[test]
     fn proxy_requires_the_broker_token() {
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("egress");
         let upstream = upstream_echo();
         let handle = serve_test_proxy(
             dir.path(),
@@ -2725,7 +2725,7 @@ mod proxy_tests {
 
     #[test]
     fn mixed_dns_answer_denies_before_connecting() {
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("egress");
         let upstream = upstream_echo();
         let handle = serve_test_proxy(
             dir.path(),
@@ -2750,7 +2750,7 @@ mod proxy_tests {
 
     #[test]
     fn http_absolute_form_forwards_origin_form_without_proxy_headers() {
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("egress");
         // One-shot upstream that records the forwarded head.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let upstream_addr = listener.local_addr().unwrap();
@@ -2811,7 +2811,7 @@ mod proxy_tests {
 
     #[test]
     fn http_other_schemes_forms_and_methods_deny() {
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("egress");
         let upstream = upstream_echo();
         let handle = serve_test_proxy(
             dir.path(),
@@ -2862,7 +2862,7 @@ mod proxy_tests {
 
     #[test]
     fn serve_refuses_empty_allowlist_and_abandon_stops_the_proxy() {
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("egress");
         let err = serve(
             dir.path(),
             "egress-test-run",
@@ -2893,7 +2893,7 @@ mod proxy_tests {
 
     #[test]
     fn forwarder_injects_auth_sets_proxy_env_and_returns_child_code() {
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("egress");
         let upstream = upstream_echo();
         let handle = serve_test_proxy(
             dir.path(),
@@ -2995,7 +2995,7 @@ mod proxy_tests {
 
     #[test]
     fn http_pipelined_second_request_never_reaches_upstream() {
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("egress");
         let (upstream_addr, rx) = upstream_capture(3);
         let handle = serve_test_proxy(
             dir.path(),
@@ -3048,7 +3048,7 @@ mod proxy_tests {
 
     #[test]
     fn forwarder_pipelined_second_request_never_reaches_daemon() {
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("egress");
         // Fake daemon socket capturing what the forwarder sends.
         let socket = dir.path().join(EGRESS_SOCKET_FILE);
         let listener = UnixListener::bind(&socket).unwrap();
@@ -3120,7 +3120,7 @@ mod proxy_tests {
     fn header_drip_is_cut_at_the_total_deadline_and_on_abandon() {
         // Run deadline 1s: a 1-byte-per-200ms drip must not
         // hold the connection past it.
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("egress");
         let upstream = upstream_echo();
         let handle = serve_test_proxy_deadline(
             dir.path(),
@@ -3150,7 +3150,7 @@ mod proxy_tests {
         handle.stop();
 
         // Abandon during the header phase cuts the drip too.
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("egress");
         let upstream = upstream_echo();
         let handle = serve_test_proxy(
             dir.path(),
@@ -3185,7 +3185,7 @@ mod proxy_tests {
 
     #[test]
     fn serve_huge_deadline_caps_instead_of_panicking() {
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("egress");
         let handle = serve(
             dir.path(),
             "egress-huge-deadline",
@@ -3201,7 +3201,7 @@ mod proxy_tests {
 
     #[test]
     fn forwarder_header_drip_is_cut_at_the_total_deadline() {
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("egress");
         let socket = dir.path().join(EGRESS_SOCKET_FILE);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3276,7 +3276,7 @@ mod proxy_tests {
             panic!("poison the egress registry");
         });
         assert!(poisoner.join().is_err());
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("egress");
         let upstream = upstream_echo();
         let handle = serve_test_proxy(
             dir.path(),
@@ -3295,7 +3295,7 @@ mod proxy_tests {
 
     #[test]
     fn forwarder_refuses_non_loopback_empty_token_and_no_command() {
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("egress");
         let socket = dir.path().join(EGRESS_SOCKET_FILE);
         assert!(
             run_forwarder(
@@ -3324,7 +3324,7 @@ mod proxy_tests {
         // slot past the run deadline or an abandon: the handler
         // answers (fail-closed) promptly either way.
         for abandon_first in [false, true] {
-            let dir = crate::test_support::test_tempdir().unwrap();
+            let dir = crate::test_support::ShortWorkdir::new("egress");
             let upstream = upstream_echo();
             let resolver: Resolver = Arc::new(|_, _| {
                 std::thread::sleep(Duration::from_secs(3));
@@ -3392,7 +3392,7 @@ mod proxy_tests {
             ("http-abandon", true, true),
             ("connect-deadline", false, false),
         ] {
-            let dir = crate::test_support::test_tempdir().unwrap();
+            let dir = crate::test_support::ShortWorkdir::new("egress");
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let upstream_addr = listener.local_addr().unwrap();
             let received = Arc::new(Mutex::new(Vec::new()));
@@ -3491,7 +3491,7 @@ mod proxy_tests {
         // Sequential attempts draw down one total connect
         // budget: each later attempt gets strictly less time
         // than the one before, never a fresh full timeout.
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("egress");
         let resolved: Vec<IpAddr> = [
             "93.184.216.34",
             "93.184.216.35",
@@ -3679,7 +3679,7 @@ mod proxy_tests {
 
     #[test]
     fn resolver_failure_is_a_gateway_error_not_a_refusal() {
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("egress");
         let upstream = upstream_echo();
         let resolver: Resolver = Arc::new(|host, _| {
             Err(std::io::Error::new(

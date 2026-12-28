@@ -9933,7 +9933,9 @@ mod tests {
     fn worker_log_retains_only_public_steps_after_container_removal() {
         use crate::worker_log;
         let snapshot = canned_snapshot();
-        let dir = crate::test_support::test_tempdir().unwrap();
+        // ShortWorkdir: the worker-log socket address must fit
+        // sockaddr_un however long the checkout path is.
+        let dir = crate::test_support::ShortWorkdir::new("log");
         let id = "test-worker-log-retention";
         assert!(worker_log::listen(dir.path(), id));
         for step in [
@@ -17391,7 +17393,7 @@ mod tests {
             let queue = state.queue.lock().unwrap();
             let observer = state.observer.lock().unwrap();
             state.publish(&queue, &observer, None, CycleStatus::default());
-            let dir = crate::test_support::test_tempdir().unwrap();
+            let dir = crate::test_support::ShortWorkdir::new("log");
             assert!(crate::worker_log::listen(dir.path(), "smoke-run"));
             let poll = || {
                 let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();

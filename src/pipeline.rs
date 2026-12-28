@@ -27033,9 +27033,10 @@ pub(crate) mod tests {
         ));
         queue.add(bar, DedupChecks::none(), &dry).expect("add bar");
         queue.set_status("bar", "in_progress", &dry).unwrap();
-        // The broker socket path must fit SUN_LEN: a short
-        // tempdir, not the test dir under target/.
-        let broker_tmp = crate::test_support::test_tempdir().unwrap();
+        // The broker socket path must fit sockaddr_un: a
+        // ShortWorkdir, not a test tempdir under target/,
+        // whose length follows the checkout path.
+        let broker_tmp = crate::test_support::ShortWorkdir::new("busy-broker");
         let (handle, socket, token, started, release) =
             crate::worker_broker::serve_slow_test_broker(broker_tmp.path(), busy_run);
         let caller = std::thread::spawn(move || {
@@ -27149,7 +27150,7 @@ pub(crate) mod tests {
         queue
             .save_kill_progress(&cancelling, crate::queue::KillProgress::Accepted, &dry)
             .unwrap();
-        let broker_tmp = crate::test_support::test_tempdir().unwrap();
+        let broker_tmp = crate::test_support::ShortWorkdir::new("busy-broker");
         let (handle, socket, token, started, release) =
             crate::worker_broker::serve_slow_test_broker(broker_tmp.path(), busy_run);
         let caller = std::thread::spawn(move || {
@@ -27163,7 +27164,7 @@ pub(crate) mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let egress_tmp = crate::test_support::test_tempdir().unwrap();
+        let egress_tmp = crate::test_support::ShortWorkdir::new("busy-egress");
         let egress = crate::worker_egress::serve(
             egress_tmp.path(),
             busy_run,
@@ -27254,7 +27255,7 @@ pub(crate) mod tests {
             spawn.run_id = tag.to_string();
             queue.clear_spawn_for("foo", "", &dry).unwrap();
             queue.record_spawn_for("foo", "", spawn, &dry).unwrap();
-            let broker_tmp = crate::test_support::test_tempdir().unwrap();
+            let broker_tmp = crate::test_support::ShortWorkdir::new("busy-broker");
             let (handle, socket, token, started, release) =
                 crate::worker_broker::serve_slow_test_broker(broker_tmp.path(), tag);
             let caller = std::thread::spawn(move || {
@@ -27272,7 +27273,7 @@ pub(crate) mod tests {
                 );
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            let egress_tmp = crate::test_support::test_tempdir().unwrap();
+            let egress_tmp = crate::test_support::ShortWorkdir::new("busy-egress");
             let egress = crate::worker_egress::serve(
                 egress_tmp.path(),
                 tag,
@@ -27359,7 +27360,7 @@ pub(crate) mod tests {
         spawn.run_id = tag.to_string();
         queue.clear_spawn_for("foo", "", &dry).unwrap();
         queue.record_spawn_for("foo", "", spawn, &dry).unwrap();
-        let broker_tmp = crate::test_support::test_tempdir().unwrap();
+        let broker_tmp = crate::test_support::ShortWorkdir::new("busy-broker");
         let (handle, socket, token, started, release) =
             crate::worker_broker::serve_slow_test_broker(broker_tmp.path(), tag);
         let caller = std::thread::spawn(move || {
