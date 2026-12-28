@@ -145,8 +145,13 @@ assert_in "${validate_job}" '^      build: \$\{\{ steps\.gate\.outputs\.build \}
 # condition below always builds.
 assert_in "${build_job}" '^    needs: validate([[:space:]]+#.*)?$' \
   "${workflow}: build job does not need validate"
-assert_in "${build_job}" "^    if: needs\.validate\.outputs\.build != 'false'([[:space:]]+#.*)?$" \
-  "${workflow}: build job does not skip only on false"
+# Draft pull requests skip the build too; ready_for_review
+# re-triggers it. The name expression keeps the skipped job
+# from reporting under the plain build name.
+assert_in "${build_job}" "^    if: needs\.validate\.outputs\.build != 'false' && !github\.event\.pull_request\.draft([[:space:]]+#.*)?$" \
+  "${workflow}: build job does not skip only on false or draft"
+assert_in "${build_job}" "^    name: \\$\{\{ github\.event\.pull_request\.draft && 'build \(draft\)' \|\| 'build' \}\}([[:space:]]+#.*)?$" \
+  "${workflow}: build job name is not draft-suffixed on draft"
 # The gate script is a workflow input: the trigger path list
 # and the paths-filter list each name it once, so a gate
 # change retriggers this workflow and the main-push gate.
