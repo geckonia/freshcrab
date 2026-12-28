@@ -1,12 +1,23 @@
 import unittest
 
 from harness import (
+    FACTORY_PROJECT,
+    MARKER_TITLE,
+    StubWatcher,
+    bump_spec,
     child_environment,
     evidence_from_status,
+    gate_tree,
     merge_legs,
+    parse_build_result,
     parse_env_file,
+    prepend_changes,
     refuse_stale_workdir,
+    register_ssh_key,
     render_config,
+    decline_seed_sr,
+    seed_devel_fixture,
+    seed_factory,
     subprocess_outcome,
     validate_loopback_url,
     worker_grader_label,
@@ -37,6 +48,12 @@ class EnvAndConfig(unittest.TestCase):
             "CONSUMER_HARNESS_SEED_PACKAGES='a,b,c'\nbad line\n")
         self.assertEqual(env["GEECTL_OBS_URL"], "http://127.0.0.1:3120")
         self.assertEqual(env["CONSUMER_HARNESS_SEED_PACKAGES"], "a,b,c")
+        escaped = parse_env_file(
+            "CONSUMER_HARNESS_SEED_PROJECTS="
+            "consumer-home\\,consumer-devel\\,consumer-target\n")
+        self.assertEqual(
+            escaped["CONSUMER_HARNESS_SEED_PROJECTS"],
+            "consumer-home,consumer-devel,consumer-target")
 
     def test_config_is_testing_small_batch(self):
         cfg = render_config(PKGS)
@@ -173,7 +190,320 @@ class StaleWorkdirAndOutcomes(unittest.TestCase):
         self.assertIn("boom", detail)
 
     def test_worker_grader_label_from_config(self):
-        self.assertIn("no agent section",
+        self.assertIn("mechanics-only, no model",
                       worker_grader_label(render_config(PKGS)))
         self.assertIn("agent section present",
                       worker_grader_label("agent:\n  model: x\n"))
+        self.assertIn("no agent section",
+                      worker_grader_label("targets:\n  - factory\n"))
+
+
+class FakeObs:
+    def __init__(self):
+        self.metas = {}
+        self.files = {}
+        self.mutations = []
+        self.ssh_get = (404, b"not found")
+        self.ssh_post = (201, b"<ssh_key><id>7</id>"
+                               b"<fingerprint>SHA256:abc</fingerprint>"
+                               b"</ssh_key>")
+
+    def get_meta(self, project, package=None):
+        body = self.metas.get((project, package))
+        return (200, body.encode()) if body else (404, b"unknown")
+
+    def put_meta(self, project, package, xml):
+        self.mutations.append(("put_meta", project, package))
+        self.metas[(project, package)] = xml
+        return 200, b"<status/>"
+
+    def get_file(self, project, package, name, expand=False):
+        body = self.files.get((project, package, name))
+        return (200, body.encode()) if body is not None else (404, b"")
+
+    def put_file(self, project, package, name, text):
+        self.mutations.append(("put_file", project, package, name))
+        self.files[(project, package, name)] = text
+        return 200, b"<status/>"
+
+    def request(self, method, path, body=None, content_type=None,
+                query=None):
+        if method == "GET":
+            return self.ssh_get
+        self.mutations.append(("ssh_post", path))
+        return self.ssh_post
+
+
+class FactorySeed(unittest.TestCase):
+    def test_foreign_factory_refuses_before_mutation(self):
+        fake = FakeObs()
+        fake.metas[(FACTORY_PROJECT, None)] = (
+            "<project><title>someone else</title></project>")
+        with self.assertRaises(ValueError):
+            seed_factory(fake, PKGS, "consumer-devel", "Admin")
+        self.assertEqual(fake.mutations, [])
+
+    def test_foreign_package_refuses_before_mutation(self):
+        fake = FakeObs()
+        fake.metas[(FACTORY_PROJECT, PKGS[1])] = (
+            "<package><title>foreign</title></package>")
+        with self.assertRaises(ValueError):
+            seed_factory(fake, PKGS, "consumer-devel", "Admin")
+        self.assertEqual(fake.mutations, [])
+
+    def test_seed_creates_factory_with_devel_linkage(self):
+        fake = FakeObs()
+        result = seed_factory(fake, PKGS, "consumer-devel", "Admin")
+        self.assertEqual(result["state"], "proven")
+        for package in PKGS:
+            meta = fake.metas[(FACTORY_PROJECT, package)]
+            self.assertIn(MARKER_TITLE, meta)
+            self.assertIn(
+                f'<devel project="consumer-devel" package="{package}"/>',
+                meta)
+            self.assertIn("Version:        1.0",
+                          fake.files[(FACTORY_PROJECT, package,
+                                      f"{package}.spec")])
+        again = seed_factory(fake, PKGS, "consumer-devel", "Admin")
+        self.assertEqual(again["state"], "proven")
+
+
+class DevelFixture(unittest.TestCase):
+    def _seeded(self):
+        fake = FakeObs()
+        fake.metas[("consumer-devel", None)] = (
+            f"<project><title>{MARKER_TITLE}</title></project>")
+        for package in PKGS:
+            fake.files[("consumer-devel", package,
+                        f"{package}.spec")] = (
+                f"Name: {package}\nSummary: Consumer harness "
+                "fixture package\n")
+        return fake
+
+    def test_clean_spec_and_rpmlintrc_seeded(self):
+        fake = self._seeded()
+        result = seed_devel_fixture(fake, PKGS, "consumer-devel")
+        self.assertEqual(result["state"], "proven")
+        for package in PKGS:
+            spec = fake.files[("consumer-devel", package,
+                               f"{package}.spec")]
+            self.assertIn("URL:", spec)
+            self.assertIn("%check", spec)
+            rc = fake.files[("consumer-devel", package,
+                             f"{package}-rpmlintrc")]
+            self.assertIn('addFilter("unknown-key")', rc)
+        self.assertIn(
+            '<repository name="openSUSE_Tumbleweed">',
+            fake.metas[("consumer-devel", None)])
+        again = seed_devel_fixture(fake, PKGS, "consumer-devel")
+        self.assertEqual(again["state"], "proven")
+
+    def test_foreign_devel_spec_refuses_before_mutation(self):
+        fake = self._seeded()
+        fake.files[("consumer-devel", PKGS[1],
+                    f"{PKGS[1]}.spec")] = "Name: real\n"
+        with self.assertRaises(ValueError):
+            seed_devel_fixture(fake, PKGS, "consumer-devel")
+        self.assertEqual(fake.mutations, [])
+
+
+class SshKeyRegistration(unittest.TestCase):
+    KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFake local"
+
+    def test_missing_endpoint_is_not_proven(self):
+        result = register_ssh_key(FakeObs(), "Admin", self.KEY)
+        self.assertEqual(result["state"], "NOT-PROVEN")
+        self.assertIn("ssh_keys", result["detail"])
+
+    def test_existing_key_reused(self):
+        fake = FakeObs()
+        fake.ssh_get = (200, (
+            "<ssh_keys><ssh_key><id>3</id><title>x</title>"
+            "<fingerprint>SHA256:abc</fingerprint>"
+            f"<public_key>{self.KEY}</public_key>"
+            "</ssh_key></ssh_keys>").encode())
+        result = register_ssh_key(fake, "Admin", self.KEY)
+        self.assertEqual(result["state"], "proven")
+        self.assertEqual(result["id"], "3")
+        self.assertEqual(fake.mutations, [])
+
+    def test_new_key_registered(self):
+        fake = FakeObs()
+        fake.ssh_get = (200, b"<ssh_keys/>")
+        result = register_ssh_key(fake, "Admin", self.KEY)
+        self.assertEqual(result["state"], "proven")
+        self.assertEqual(result["fingerprint"], "SHA256:abc")
+
+
+class StubConfigAndHelpers(unittest.TestCase):
+    def test_config_carries_home_and_stub_agent(self):
+        cfg = render_config(PKGS, login="Admin")
+        self.assertIn("home_project: home:Admin", cfg)
+        self.assertIn("backend: external", cfg)
+        self.assertIn("grader_prefix: local-obs-batch-stub", cfg)
+        with self.assertRaises(ValueError):
+            render_config(PKGS, login="bad login")
+
+    def test_child_env_carries_ssh_key_never_password(self):
+        child = child_environment(
+            {"GEECTL_OBS_USERNAME": "Admin",
+             "GEECTL_OBS_PASSWORD": "opensuse"},
+            "http://127.0.0.1:3120", "http://127.0.0.1:3121",
+            ssh_key_path="/tmp/key")
+        self.assertEqual(child["GEECTL_OBS_SSH_KEY"], "/tmp/key")
+        self.assertNotIn("GEECTL_OBS_PASSWORD", child)
+
+    def test_bump_changes_tree_and_build_parse(self):
+        self.assertIn("Version:        1.1",
+                      bump_spec("Version:        1.0\n", "1.1"))
+        self.assertTrue(prepend_changes("old\n", "entry").startswith(
+            "entry"))
+        files = {"a.spec": "aa", "_link": "bb", "_service:x": "cc"}
+        self.assertEqual(gate_tree(files), gate_tree({"a.spec": "aa"}))
+        import hashlib
+        self.assertEqual(
+            gate_tree({"a.spec": "aa"}),
+            hashlib.sha256(b"aa  a.spec\n").hexdigest())
+        rows = parse_build_result(
+            b'<resultlist><result repository="standard" arch="x86_64">'
+            b'<status package="consumer-pkg-a" code="succeeded"/>'
+            b"</result></resultlist>", "consumer-pkg-a")
+        self.assertEqual(rows[0]["code"], "succeeded")
+
+
+class StubDriveFake(FakeObs):
+    def get_meta(self, project, package=None):
+        if package is None:
+            return 200, (b'<project><repository '
+                         b'name="openSUSE_Tumbleweed"/></project>')
+        return 200, b"<package><title>x</title></package>"
+
+    def branch_package(self, source_project, package, target_project):
+        return 200, b"<status/>"
+
+    def delete_package(self, project, package):
+        return 200, b"<status/>"
+
+    def list_files(self, project, package, expand=False):
+        if project == "consumer-devel":
+            body = (f'<directory srcmd5="{"a" * 32}">'
+                    f'<entry name="{package}.spec" md5="{"1" * 32}"/>'
+                    f'<entry name="{package}.changes" md5="{"2" * 32}"/>'
+                    "</directory>")
+        else:
+            body = (f'<directory srcmd5="{"b" * 32}">'
+                    f'<entry name="{package}.spec" md5="{"3" * 32}"/>'
+                    f'<entry name="{package}.changes" md5="{"4" * 32}"/>'
+                    f'<entry name="_link" md5="{"5" * 32}"/>'
+                    "</directory>")
+        return 200, body.encode()
+
+    def get_file(self, project, package, name, expand=False):
+        if name.endswith(".spec"):
+            return 200, b"Name: x\nVersion:        1.0\n"
+        return 200, b"old changes\n"
+
+    def build_result(self, project, package):
+        return 200, (
+            '<resultlist><result repository="standard" arch="x86_64">'
+            f'<status package="{package}" code="succeeded"/>'
+            "</result></resultlist>").encode()
+
+    def delete_file(self, project, package, name):
+        self.mutations.append(("delete_file", project, package, name))
+        return 200, b"<status/>"
+
+
+class StubWatcherDrive(unittest.TestCase):
+    def test_drive_writes_completion_and_stub_verdict(self):
+        import json
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            handover_dir = os.path.join(root, "handover")
+            workdir = os.path.join(handover_dir, "work", "run-1")
+            os.makedirs(workdir)
+            watcher = StubWatcher(handover_dir, StubDriveFake(),
+                                  "freshcrab", {})
+            watcher._heartbeat = lambda *a, **k: None
+            watcher._spec_cleaner = lambda wd, name, text: text
+            watcher._rpmcrab = lambda *a: (None, "rpmcrab 0.4.8")
+            watcher._gate_identity = lambda *a: {
+                "source_revs": {"consumer-pkg-a": "b" * 32}}
+            handover = {
+                "run_id": "run-1",
+                "package": "consumer-pkg-a",
+                "expected_grader": "local-obs-batch-stub:run-1",
+                "completion_path": os.path.join(workdir, "completion.json"),
+                "verdict_path": os.path.join(workdir, "verdict.json"),
+                "log_path": os.path.join(workdir, "log.txt"),
+                "plan": {
+                    "devel_project": "consumer-devel",
+                    "devel_package": "consumer-pkg-a",
+                    "branch_project": "home:Admin:branches:consumer-1.1",
+                    "upstream_version": "1.1",
+                    "changes_entry": "- Update to 1.1.",
+                    "description": "Update consumer-pkg-a to 1.1.",
+                    "cves": [],
+                },
+            }
+            watcher._drive(handover)
+            with open(handover["completion_path"], encoding="utf-8") as fh:
+                completion = json.load(fh)
+            with open(handover["verdict_path"], encoding="utf-8") as fh:
+                verdict = json.load(fh)
+            self.assertTrue(all(completion["steps"].values()))
+            self.assertIn("mechanics-only", completion["model"])
+            self.assertEqual(verdict["grader"],
+                             "local-obs-batch-stub:run-1")
+            self.assertEqual(
+                completion["pending_filing"]["source_revs"],
+                {"consumer-pkg-a": "b" * 32})
+
+    def test_failed_handover_marked_failed(self):
+        import json
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            claimed = os.path.join(root, "run-1.claimed.json")
+            with open(claimed, "w", encoding="utf-8") as fh:
+                json.dump({"run_id": "run-1", "package": "x",
+                           "plan": {}, "state": "requested"}, fh)
+            watcher = StubWatcher(root, FakeObs(), "freshcrab", {})
+            watcher._process_claimed(claimed)
+            with open(claimed, encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["state"], "failed")
+            self.assertEqual(watcher.events[0]["kind"], "failed")
+
+
+class SeedSrDecline(unittest.TestCase):
+    class Fake:
+        def __init__(self, state="new", target="consumer-devel"):
+            self.state = state
+            self.target = target
+            self.posts = []
+
+        def request(self, method, path, body=None, content_type=None,
+                    query=None):
+            if method == "POST":
+                self.posts.append((path, query))
+                return 200, b"<status/>"
+            return 200, (
+                f'<request id="1"><action type="submit">'
+                f'<source project="consumer-home" '
+                f'package="consumer-pkg-a"/>'
+                f'<target project="{self.target}" '
+                f'package="consumer-pkg-a"/></action>'
+                f'<state name="{self.state}"/></request>').encode()
+
+    def test_seed_sr_declined(self):
+        fake = self.Fake()
+        result = decline_seed_sr(fake, "1", PKGS, "consumer-devel")
+        self.assertEqual(result["state"], "proven")
+        self.assertEqual(fake.posts[0][1]["newstate"], "declined")
+
+    def test_foreign_sr_left_untouched(self):
+        fake = self.Fake(target="devel:tools")
+        result = decline_seed_sr(fake, "1", PKGS, "consumer-devel")
+        self.assertEqual(result["state"], "NOT-PROVEN")
+        self.assertEqual(fake.posts, [])
