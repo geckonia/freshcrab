@@ -151,31 +151,35 @@
 //!   cases unproven on capability text alone; the shapes
 //!   above are the plausible recorded forms it found,
 //!   and anything outside them still fails closed. The
-//!   rich requirement shapes judged are the recorded
-//!   version range `(name >= lo with name < hi)`, a
-//!   parenthesised plain requirement, alternatives
-//!   `(alt or alt ...)`, and a conditional
-//!   `(required if trigger)`, whose sides are plain
-//!   capabilities, optionally versioned: both range
-//!   bounds must be satisfied by one provider binary,
-//!   never by two provider versions separately, one
-//!   alternative satisfied by a co-installable provider
-//!   resolves an alternatives requirement while no
-//!   alternative satisfied is a proven unresolved or
-//!   dropped Fail, and a conditional resolves when its
-//!   required capability resolves through a
-//!   co-installable provider or no provider of its
-//!   trigger exists in the judged set, and fails proven
-//!   only when the required capability is proven
-//!   unresolvable and the trigger definitely fires (the
-//!   requirer itself, or the candidate replacement
-//!   against a survivor requirer); a trigger provider
-//!   merely existing beside an unresolvable required
+//!   rich requirement shapes judged are a
+//!   parenthesised plain requirement, `with`
+//!   `(A with B)`, alternatives `(alt or alt ...)`,
+//!   and a conditional `(required if trigger)`, whose
+//!   sides are plain capabilities, optionally
+//!   versioned: both `with` sides must be satisfied
+//!   by one provider binary together, never split
+//!   across two providers (the recorded version range
+//!   `(name >= lo with name < hi)` is the same-name
+//!   subcase), one alternative satisfied by a
+//!   co-installable provider resolves an alternatives
+//!   requirement while no alternative satisfied is a
+//!   proven unresolved or dropped Fail, and a
+//!   conditional resolves when its required
+//!   capability resolves through a co-installable
+//!   provider or no provider of its trigger exists in
+//!   the judged set, and fails proven only when the
+//!   required capability is proven unresolvable and
+//!   the trigger definitely fires (the requirer
+//!   itself, or the candidate replacement against a
+//!   survivor requirer); a trigger provider merely
+//!   existing beside an unresolvable required
 //!   capability is Unknown, never a guessed verdict,
 //!   because the trigger may not be installed beside
-//!   the requirer. Every other rich shape (`and`, an
-//!   `else` arm, a different-name `with`, nesting, an
-//!   unversioned range bound, a mixed shape) is
+//!   the requirer. An equality `with` side binds its
+//!   provider, so it is an exact-EVR pin; an
+//!   alternative or a conditional trigger binds
+//!   nothing. Every other rich shape (`and`, an
+//!   `else` arm, nesting, a mixed shape) is
 //!   unparsable text the same way and fails closed, as
 //!   are rich provides, conflicts and obsoletes.
 //!
@@ -371,19 +375,21 @@ impl Capability {
 }
 
 /// One requirement as the judge reads it: a plain
-/// capability, a parenthesised plain capability, the
-/// recorded rich version range `(name op evr with name
-/// op evr)`, rich alternatives `(alt or alt ...)`, or
-/// a rich conditional `(required if trigger)`, whose
-/// sides are plain capabilities, optionally versioned.
+/// capability, a parenthesised plain capability, rich
+/// `with` `(A with B)`, rich alternatives
+/// `(alt or alt ...)`, or a rich conditional
+/// `(required if trigger)`, whose sides are plain
+/// capabilities, optionally versioned.
 /// `alternatives` carries one entry per alternative;
 /// an entry's bounds must all be satisfied by one
-/// provider binary together (the range bounds share
-/// one name, and two provider versions satisfying them
-/// separately do not resolve it, which is exactly the
-/// false Pass expanding `with` into two plain
-/// requirements would earn), and one satisfied
-/// alternative resolves the requirement. A conditional
+/// provider binary together (a `with` requirement is
+/// one entry carrying both sides, the recorded
+/// same-name version range included, and two
+/// providers satisfying the sides separately do not
+/// resolve it, which is exactly the false Pass
+/// expanding `with` into two plain requirements
+/// would earn), and one satisfied alternative
+/// resolves the requirement. A conditional
 /// carries its required capability as the sole
 /// alternative and its trigger apart: the required
 /// capability resolving resolves it, no trigger
@@ -410,6 +416,11 @@ impl Requirement {
         let tokens: Vec<&str> = inner.split_whitespace().collect();
         let bound =
             |name: &str, op: &str, evr: &str| Capability::parse(&format!("{name} {op} {evr}"));
+        let plain = |segment: &[&str]| match segment {
+            [name] => Capability::parse(name),
+            [name, op, evr] => bound(name, op, evr),
+            _ => None,
+        };
         if tokens.contains(&"or") {
             // Alternatives: each segment between `or`
             // keywords is one plain capability,
@@ -441,11 +452,6 @@ impl Requirement {
             // a side carrying any other boolean shape is
             // not a plain capability and fails the whole
             // parse.
-            let plain = |segment: &[&str]| match segment {
-                [name] => Capability::parse(name),
-                [name, op, evr] => bound(name, op, evr),
-                _ => None,
-            };
             let mut sides = tokens.split(|token| *token == "if");
             let required = plain(sides.next()?)?;
             let trigger = plain(sides.next()?)?;
@@ -457,6 +463,27 @@ impl Requirement {
                 trigger: Some(trigger),
             });
         }
+        if tokens.contains(&"with") {
+            // With: each side of the one `with` keyword
+            // is one plain capability, optionally
+            // versioned, same or different name. A
+            // second `with`, or a side carrying any
+            // other boolean shape, is not a plain
+            // capability and fails the whole parse. Both
+            // sides ride one alternative, so one
+            // provider binary must satisfy them
+            // together.
+            let mut sides = tokens.split(|token| *token == "with");
+            let left = plain(sides.next()?)?;
+            let right = plain(sides.next()?)?;
+            if sides.next().is_some() {
+                return None;
+            }
+            return Some(Self {
+                alternatives: vec![vec![left, right]],
+                trigger: None,
+            });
+        }
         match tokens.as_slice() {
             [name] => Some(Self {
                 alternatives: vec![vec![Capability::parse(name)?]],
@@ -464,13 +491,6 @@ impl Requirement {
             }),
             [name, op, evr] => Some(Self {
                 alternatives: vec![vec![bound(name, op, evr)?]],
-                trigger: None,
-            }),
-            [name, op, evr, "with", other, other_op, other_evr] if name == other => Some(Self {
-                alternatives: vec![vec![
-                    bound(name, op, evr)?,
-                    bound(other, other_op, other_evr)?,
-                ]],
                 trigger: None,
             }),
             _ => None,
@@ -491,25 +511,29 @@ impl Requirement {
             .chain(self.trigger.iter())
     }
 
-    /// The exact-EVR pin a plain equality requirement
-    /// carries. A range is not a pin, however narrow,
-    /// and neither is an alternatives or conditional
-    /// requirement: the other alternative may satisfy
-    /// it, or the trigger may never fire, so it pins
-    /// nothing to the old build.
-    fn exact_pin(&self) -> Option<(&str, &str)> {
-        if self.trigger.is_some() {
-            return None;
-        }
-        match self.alternatives.as_slice() {
-            [bounds] => match bounds.as_slice() {
-                [cap] if cap.op == Some(CapOp::Equal) => {
-                    cap.evr.as_deref().map(|evr| (cap.name.as_str(), evr))
-                }
-                _ => None,
-            },
-            _ => None,
-        }
+    /// The exact-EVR pins an equality requirement
+    /// carries: a plain equality, and each equality
+    /// side of a `with`, whose sides both bind the one
+    /// provider binary. An alternatives or conditional
+    /// requirement carries none: the other alternative
+    /// may satisfy it, or the trigger may never fire,
+    /// so it pins nothing to the old build.
+    fn exact_pins(&self) -> impl Iterator<Item = (&str, &str)> {
+        // Borrowing, never a temporary Vec: the survivor
+        // scan asks this per requirement and short-circuits
+        // on the first pin that binds.
+        let bounds: &[Capability] = if self.trigger.is_some() {
+            &[]
+        } else {
+            match self.alternatives.as_slice() {
+                [bounds] => bounds,
+                _ => &[],
+            }
+        };
+        bounds
+            .iter()
+            .filter(|cap| cap.op == Some(CapOp::Equal))
+            .filter_map(|cap| cap.evr.as_deref().map(|evr| (cap.name.as_str(), evr)))
     }
 
     /// Whether one provider binary's provides satisfy
@@ -2120,11 +2144,12 @@ impl<'a> ProviderLookup<'a> {
     /// Every provider of any name `req` names, in the
     /// merged set (`merged`) or the target set before
     /// the candidate: an alternatives requirement
-    /// resolves through a provider of any alternative
-    /// and a conditional's trigger presence is judged
-    /// over its providers, so the lookup unions its
-    /// names (grouping by binary downstream merges a
-    /// provider of two names into one entry).
+    /// resolves through a provider of any alternative,
+    /// a `with` requirement through a provider of both
+    /// sides, and a conditional's trigger presence is
+    /// judged over its providers, so the lookup unions
+    /// its names (grouping by binary downstream merges
+    /// a provider of two names into one entry).
     fn providers_for(&self, req: &Requirement, merged: bool) -> Vec<(&'a Parsed<'a>, Capability)> {
         let mut seen: Vec<&str> = Vec::new();
         let mut providers = Vec::new();
@@ -2139,9 +2164,9 @@ impl<'a> ProviderLookup<'a> {
 }
 
 /// Provider entries grouped by binary, first-seen
-/// order: a range requirement's bounds must be
+/// order: a `with` requirement's sides must be
 /// satisfied by one provider binary together, never
-/// split across two provider versions. Indexed by
+/// split across two providers. Indexed by
 /// binary pointer so grouping a ubiquitous name's
 /// provider list stays linear.
 fn group_providers<'p, 'a>(
@@ -3233,7 +3258,7 @@ fn judge_cell_inner(
     let pinned_by_old: HashSet<(&str, &str)> = replaced_in_cell
         .iter()
         .flat_map(|old| old.requires.iter())
-        .filter_map(|req| req.exact_pin())
+        .flat_map(|req| req.exact_pins())
         .collect();
     let mut plausible_dropped: Vec<&Parsed<'_>> = Vec::new();
     let mut plausible_dropped_providers: Vec<&Parsed<'_>> = Vec::new();
@@ -3402,9 +3427,8 @@ fn judge_cell_inner(
         // an unrelated name: it needs no name relation.
         let same_evr = replaced_evrs.contains(surv.pkg.evr.as_str());
         let pin_to_old = surv.requires.iter().any(|req| {
-            req.exact_pin().is_some_and(|(name, evr)| {
-                output_bases.contains(name) && replaced_evrs.contains(evr)
-            })
+            req.exact_pins()
+                .any(|(name, evr)| output_bases.contains(name) && replaced_evrs.contains(evr))
         });
         let pinned_by_old =
             pinned_by_old.contains(&(surv.pkg.name.as_str(), surv.pkg.evr.as_str()));
@@ -5078,18 +5102,16 @@ mod tests {
             outcome(vec![pkg("foo", "1.6-1")], vec![pkg("foo", "1.5-1"), user]),
             CheckOutcome::Pass
         );
-        // Every other rich shape stays unjudged: a
-        // different-name with, and, an else arm, a
-        // nested group, and an unversioned bound all
-        // read Unknown on the candidate, never a guessed
-        // verdict.
+        // Every other rich shape stays unjudged: and,
+        // an else arm, a nested group, and a mixed
+        // shape all read Unknown on the candidate,
+        // never a guessed verdict. A different-name
+        // `with` and unversioned `with` sides are
+        // judged in `with_requirement_judges_same_provider`.
         for bad in [
-            "(bar >= 1.0 with baz < 2.0)",
             "(bar >= 1.0 and bar < 2.0)",
             "(bar if baz else qux)",
             "((bar >= 1.0 with bar < 2.0))",
-            "(bar with bar < 2.0)",
-            "(bar >= 1.0 with bar)",
             "(bar >= 1.0 with bar < 2.0 or baz)",
         ] {
             let mut cand = pkg("foo", "2.0-1");
@@ -5671,6 +5693,358 @@ mod tests {
             "(bar if)",
             "(if baz)",
             "(bar if baz >= )",
+        ] {
+            let mut cand = pkg("foo", "2.0-1");
+            cand.requires = vec![bad.to_string()];
+            assert!(
+                matches!(
+                    outcome(
+                        vec![cand],
+                        vec![
+                            pkg("foo", "1.0-1"),
+                            pkg("bar", "1.0-1"),
+                            pkg("baz", "1.0-1"),
+                            pkg("qux", "1.0-1")
+                        ]
+                    ),
+                    CheckOutcome::Unknown { .. }
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn with_requirement_judges_same_provider() {
+        // The rich `with` shape: both sides must be
+        // provided by one provider binary together. One
+        // co-installable joint provider resolves it;
+        // split providers are a proven unresolved Fail,
+        // never the false Pass expanding `with` into two
+        // plain requirements would earn, and a joint
+        // provider failing one side's version test does
+        // not resolve it beside a separate provider of
+        // that side.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(bar >= 2.0 with baz)".to_string()];
+        let mut joint = pkg("bar", "2.5-1");
+        joint.provides = vec!["baz".to_string()];
+        assert_eq!(
+            outcome(vec![cand.clone()], vec![pkg("foo", "1.0-1"), joint]),
+            CheckOutcome::Pass
+        );
+        assert!(matches!(
+            outcome(
+                vec![cand.clone()],
+                vec![
+                    pkg("foo", "1.0-1"),
+                    pkg("bar", "2.5-1"),
+                    pkg("baz", "1.0-1")
+                ]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+        let mut low_joint = pkg("provider", "1.0-1");
+        low_joint.provides = vec!["bar = 1.0".to_string(), "baz".to_string()];
+        assert!(matches!(
+            outcome(
+                vec![cand],
+                vec![pkg("foo", "1.0-1"), low_joint, pkg("bar", "2.5-1")]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+        // Unversioned sides are the same shape, on
+        // different names and on one name alike.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(bar with baz >= 1.0)".to_string()];
+        let mut joint = pkg("provider", "1.0-1");
+        joint.provides = vec!["bar".to_string(), "baz = 1.5".to_string()];
+        assert_eq!(
+            outcome(vec![cand.clone()], vec![pkg("foo", "1.0-1"), joint]),
+            CheckOutcome::Pass
+        );
+        assert!(matches!(
+            outcome(
+                vec![cand],
+                vec![
+                    pkg("foo", "1.0-1"),
+                    pkg("bar", "1.0-1"),
+                    pkg("baz", "1.5-1")
+                ]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(bar >= 1.0 with bar)".to_string()];
+        assert_eq!(
+            outcome(
+                vec![cand.clone()],
+                vec![pkg("foo", "1.0-1"), pkg("bar", "1.5-1")]
+            ),
+            CheckOutcome::Pass
+        );
+        assert!(matches!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1"), pkg("bar", "0.5-1")]),
+            CheckOutcome::Fail { .. }
+        ));
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(bar with bar)".to_string()];
+        assert_eq!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1"), pkg("bar", "1.0-1")]),
+            CheckOutcome::Pass
+        );
+        // A file-path side, a sibling provider, a
+        // conflicting sole joint provider, and a
+        // foreign-arch joint provider judge as their
+        // plain forms do.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(/usr/bin/bar with baz)".to_string()];
+        let mut joint = pkg("provider", "1.0-1");
+        joint.files = vec![file("/usr/bin/bar")];
+        joint.provides = vec!["baz".to_string()];
+        assert_eq!(
+            outcome(vec![cand.clone()], vec![pkg("foo", "1.0-1"), joint]),
+            CheckOutcome::Pass
+        );
+        let mut owner = pkg("owner", "1.0-1");
+        owner.files = vec![file("/usr/bin/bar")];
+        assert!(matches!(
+            outcome(
+                vec![cand],
+                vec![pkg("foo", "1.0-1"), owner, pkg("baz", "1.0-1")]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(bar with baz)".to_string()];
+        let mut sibling = pkg("foo-lib", "2.0-1");
+        sibling.provides = vec!["bar".to_string(), "baz".to_string()];
+        assert_eq!(
+            outcome(
+                vec![cand.clone(), sibling],
+                vec![pkg("foo", "1.0-1"), pkg("foo-lib", "1.0-1")]
+            ),
+            CheckOutcome::Pass
+        );
+        let mut joint = pkg("provider", "1.0-1");
+        joint.provides = vec!["bar".to_string(), "baz".to_string()];
+        joint.conflicts = vec!["foo".to_string()];
+        assert!(matches!(
+            outcome(vec![cand.clone()], vec![pkg("foo", "1.0-1"), joint.clone()]),
+            CheckOutcome::Fail { .. }
+        ));
+        joint.conflicts = Vec::new();
+        joint.arch = "aarch64".to_string();
+        assert!(matches!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1"), joint]),
+            CheckOutcome::Fail { .. }
+        ));
+        // A survivor `with` requirement the replacement
+        // splits across two providers is a proven
+        // dropped Fail, whichever side names the
+        // replaced capability; the replacement still
+        // providing both sides passes.
+        let mut old = pkg("foo", "1.5-1");
+        old.provides = vec!["qux".to_string()];
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["(foo >= 1.0 with qux)".to_string()];
+        assert!(matches!(
+            outcome(
+                vec![pkg("foo", "2.0-1")],
+                vec![old.clone(), pkg("qux", "1.0-1"), user.clone()]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+        let mut user_swapped = pkg("user", "1.0-1");
+        user_swapped.requires = vec!["(qux with foo >= 1.0)".to_string()];
+        assert!(matches!(
+            outcome(
+                vec![pkg("foo", "2.0-1")],
+                vec![old.clone(), pkg("qux", "1.0-1"), user_swapped]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+        let mut cand = pkg("foo", "2.0-1");
+        cand.provides = vec!["qux".to_string()];
+        assert_eq!(
+            outcome(vec![cand], vec![old, pkg("qux", "1.0-1"), user]),
+            CheckOutcome::Pass
+        );
+        // Sole satisfaction by a plausible dropped
+        // output is unproven for a `with` requirement
+        // too; a clean joint provider resolves it.
+        let mut dropped = pkg("foo-tools", "1.0-1");
+        dropped.provides = vec!["baz".to_string()];
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["(foo-tools with baz)".to_string()];
+        let result = outcome(
+            vec![pkg("foo", "2.0-1")],
+            vec![pkg("foo", "1.0-1"), dropped.clone(), user.clone()],
+        );
+        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        let mut clean = pkg("tools-provider", "1.0-1");
+        clean.provides = vec!["foo-tools".to_string(), "baz".to_string()];
+        assert_eq!(
+            outcome(
+                vec![pkg("foo", "2.0-1")],
+                vec![pkg("foo", "1.0-1"), dropped, clean, user]
+            ),
+            CheckOutcome::Pass
+        );
+        // Unparsable survivor text naming the second
+        // side touches the candidate requirement and
+        // poisons the cell; text naming neither side
+        // stays lenient.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(bar with baz)".to_string()];
+        let mut joint = pkg("bar", "1.0-1");
+        joint.provides = vec!["baz".to_string()];
+        let mut other = pkg("other", "1.0-1");
+        other.requires = vec!["(baz and qux)".to_string()];
+        assert!(matches!(
+            outcome(
+                vec![cand.clone()],
+                vec![pkg("foo", "1.0-1"), joint.clone(), other]
+            ),
+            CheckOutcome::Unknown { .. }
+        ));
+        let mut other = pkg("other", "1.0-1");
+        other.requires = vec!["(qux and zap)".to_string()];
+        assert_eq!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1"), joint, other]),
+            CheckOutcome::Pass
+        );
+        // The requirer itself as joint provider
+        // resolves it, and unparsable co-installability
+        // text beside the surviving joint provider of a
+        // replaced capability poisons the cell: the
+        // pair-scoped arm reads both sides too.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(bar with baz)".to_string()];
+        cand.provides = vec!["bar".to_string(), "baz".to_string()];
+        assert_eq!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1")]),
+            CheckOutcome::Pass
+        );
+        let mut old = pkg("foo", "1.0-1");
+        old.provides = vec!["baz".to_string()];
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["(baz with qux)".to_string()];
+        let mut joint = pkg("provider", "1.0-1");
+        joint.provides = vec!["baz".to_string(), "qux".to_string()];
+        assert_eq!(
+            outcome(
+                vec![pkg("foo", "2.0-1")],
+                vec![old.clone(), user.clone(), joint.clone()]
+            ),
+            CheckOutcome::Pass
+        );
+        joint.conflicts = vec!["(user and zap)".to_string()];
+        assert!(matches!(
+            outcome(vec![pkg("foo", "2.0-1")], vec![old, user, joint]),
+            CheckOutcome::Unknown { .. }
+        ));
+        // Replay classification: a `with` requirement
+        // recorded on a snapshot row that only split
+        // providers name in the snapshot counts
+        // snapshot-broken; the same requirement on a
+        // candidate the snapshot does not carry stays a
+        // false positive.
+        let mut broken = pkg("foo", "1.0-1");
+        broken.requires = vec!["(bar with baz)".to_string()];
+        let mut broken_cand = pkg("foo", "2.0-1");
+        broken_cand.requires = vec!["(bar with baz)".to_string()];
+        let mut missing_cand = pkg("newpkg", "2.0-1");
+        missing_cand.requires = vec!["(bar with baz)".to_string()];
+        let report = replay_candidate_set(
+            "openSUSE:Factory",
+            "standard",
+            "x86_64",
+            Some(identity("replay-with")),
+            vec![
+                broken,
+                pkg("newpkg", "1.0-1"),
+                pkg("bar", "1.0-1"),
+                pkg("baz", "1.0-1"),
+            ],
+            &[
+                ReplayCase {
+                    name: "broken-with".to_string(),
+                    source_package: "foo".to_string(),
+                    candidate: vec![broken_cand],
+                    expected: ReplayExpectation::Pass,
+                },
+                ReplayCase {
+                    name: "missing-with".to_string(),
+                    source_package: "newpkg".to_string(),
+                    candidate: vec![missing_cand],
+                    expected: ReplayExpectation::Pass,
+                },
+            ],
+        );
+        assert_eq!(
+            (report.snapshot_broken, report.false_positives),
+            (1, 1),
+            "{report:?}"
+        );
+        // An equality side binds, so a `with`
+        // requirement is an exact-EVR pin in both
+        // directions, unlike an alternative or a
+        // conditional trigger: the old build naming the
+        // survivor in a `with` binds it as a plausible
+        // dropped output, and a derived survivor pinning
+        // the old build in a `with` reads its broken
+        // requirement Unknown, never a proven Fail.
+        let mut old = pkg("foo", "1.0-1");
+        old.requires = vec!["(otherlib = 1.0-1 with baz)".to_string()];
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["otherlib".to_string()];
+        let result = outcome(
+            vec![pkg("foo", "2.0-1")],
+            vec![old, pkg("otherlib", "1.0-1"), pkg("baz", "1.0-1"), user],
+        );
+        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        // Both equality sides pin: the second side
+        // binds its survivor the same way.
+        let mut old = pkg("foo", "1.0-1");
+        old.requires = vec!["(otherlib = 1.0-1 with bazlib = 1.0-1)".to_string()];
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["bazlib".to_string()];
+        let result = outcome(
+            vec![pkg("foo", "2.0-1")],
+            vec![old, pkg("otherlib", "1.0-1"), pkg("bazlib", "1.0-1"), user],
+        );
+        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        let mut old = pkg("foo", "1.0-1");
+        old.provides = vec!["baz".to_string()];
+        let mut tools = pkg("foo-tools", "0.9-1");
+        tools.requires = vec!["(foo = 1.0-1 with baz)".to_string()];
+        let mut cand = pkg("foo", "2.0-1");
+        cand.provides = vec!["baz".to_string()];
+        let result = outcome(vec![cand], vec![old, tools]);
+        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        // Rich `with` in conflicts stays unparsable:
+        // the judged shape is a requirement shape only.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.conflicts = vec!["(bar with baz)".to_string()];
+        assert!(matches!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1")]),
+            CheckOutcome::Unknown { .. }
+        ));
+        // Mixed and nested rich shapes stay unjudged: a
+        // side carrying its own boolean operator reads
+        // Unknown on the candidate, never a guessed
+        // verdict.
+        for bad in [
+            "(bar and baz)",
+            "(bar if baz else qux)",
+            "(bar with baz with qux)",
+            "(bar with baz or qux)",
+            "(bar with baz if qux)",
+            "((bar with baz))",
+            "(bar with)",
+            "(with baz)",
+            "(bar with baz >= )",
         ] {
             let mut cand = pkg("foo", "2.0-1");
             cand.requires = vec![bad.to_string()];

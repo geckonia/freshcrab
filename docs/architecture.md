@@ -1641,20 +1641,23 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   an unversioned provide satisfies a versioned
   requirement by name, and an intra-source sibling
   requirement resolves on the sibling provider. The
-  recorded rich version range `(name >= lo with
-  name < hi)` (2,370 of the snapshot's rich
-  requirements) is judged as one requirement both of
-  whose bounds a single provider binary must satisfy,
-  never split across two provider versions, beside a
+  rich `with` `(A with B)`, whose sides are plain
+  capabilities, optionally versioned, is judged as
+  one requirement both of whose sides a single
+  provider binary must satisfy, never split across
+  two providers (the recorded same-name version
+  range `(name >= lo with name < hi)` is 2,370 of
+  the snapshot's rich requirements), beside a
   parenthesised plain requirement, rich alternatives
   `(alt or alt ...)` (250 recorded), and a rich
-  conditional `(required if trigger)` (414 recorded),
-  whose sides are plain capabilities, optionally
-  versioned: one alternative satisfied by a
-  co-installable provider resolves an alternatives
-  requirement, no alternative satisfied is a proven
-  unresolved or dropped Fail, a conditional resolves
-  when its required capability resolves through a
+  conditional `(required if trigger)` (414
+  recorded), whose sides are likewise plain
+  capabilities, optionally versioned: one
+  alternative satisfied by a co-installable provider
+  resolves an alternatives requirement, no
+  alternative satisfied is a proven unresolved or
+  dropped Fail, a conditional resolves when its
+  required capability resolves through a
   co-installable provider or no provider of its
   trigger exists in the judged set, and fails proven
   only when the required capability is proven
@@ -1662,10 +1665,11 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   requirer itself, or the candidate replacement
   against a survivor requirer), a trigger provider
   merely existing beside an unresolvable required
-  capability reading Unknown, and neither shape is
-  an exact-EVR pin. Every other rich shape (`and`,
-  an `else` arm, a different-name `with`, nesting, an
-  unversioned range bound, a mixed shape) still fails
+  capability reading Unknown. An equality `with`
+  side binds its provider, so it is an exact-EVR
+  pin; an alternative or a conditional trigger
+  binds nothing. Every other rich shape (`and`, an
+  `else` arm, nesting, a mixed shape) still fails
   closed as unparsable text, as do rich provides,
   conflicts and obsoletes. The
   live grader
