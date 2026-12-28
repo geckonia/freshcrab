@@ -1647,7 +1647,13 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   alias spelling is the same file and fills where no
   exact spelling was supplied. A candidate file
   co-owned by a co-installable survivor fails only
-  when the evidence proves the files different,
+  when the evidence proves the files different
+  (an unversioned `Conflicts:
+  otherproviders(<capability>)` names every other
+  provider of the capability, so the wine and
+  branding provider families are not co-installable;
+  the same text versioned, malformed, or outside
+  Conflicts fails closed),
   passes on the co-ownership shapes a published
   repository carries by construction (ghost against
   ghost — the update-alternatives managed link — an
