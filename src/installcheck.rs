@@ -1104,7 +1104,7 @@ fn snapshot_broken_reason(
             let segment = format!(
                 ": {} requires {}, which nothing co-installable in the merged repo provides",
                 view.pkg.name,
-                cap_text(req)
+                req.text()
             );
             let named = reason.match_indices(&segment).any(|(at, _)| {
                 let rest = &reason[at + segment.len()..];
@@ -1113,13 +1113,13 @@ fn snapshot_broken_reason(
             if !named {
                 continue;
             }
-            if requirement_satisfied(arch, view, req, &lookup.providers(&req.name, false), index)
+            if requirement_satisfied(arch, view, req, &lookup.providers(req.name(), false), index)
                 == Some(false)
             {
                 return Some(format!(
                     "{} requires {}, unsatisfied in the unmodified snapshot",
                     view.pkg.name,
-                    cap_text(req)
+                    req.text()
                 ));
             }
         }
