@@ -4081,15 +4081,28 @@ fn finish_cycle_without_obs_client(
     breaker_path: &std::path::Path,
     requested: bool,
 ) {
+    let shadow;
     {
         let observer = lock_observer(&api_state.observer);
         let reloaded = maybe_reload_queue(&mut queue, queue_clean, dry_run);
+        shadow = queue.is_shadow();
         queue.check_instance = None;
         api_state.watch_cycle(&mut queue, reloaded);
         // The notification link line follows the reloaded
         // config, like a cycle that runs.
         queue.notifier().set_ui_base_url(ui_base_url);
         queue.on_progress = None;
+        drop(observer);
+    }
+    // The audit trail loads outside both locks: reading
+    // and validating it must never hold queue mutations
+    // hostage to disk I/O. A mutation landing during the
+    // load rides the publish snapshot below.
+    drop(queue);
+    let releaser_audit = api_state.load_releaser_audit(shadow);
+    {
+        let queue = lock_queue(&api_state.queue);
+        let observer = lock_observer(&api_state.observer);
         api_state.publish(
             &queue,
             &observer,
@@ -4102,9 +4115,9 @@ fn finish_cycle_without_obs_client(
                 started_at: Some(cycle_started),
                 finished_at: Some(now_unix()),
             },
+            releaser_audit,
         );
     }
-    drop(queue);
     persist_auth_breaker(auth_breaker, breaker_path, dry_run);
 }
 
@@ -4513,11 +4526,17 @@ pub fn run_daemon(
     // queue and observer, so the first request already renders the
     // daemon's state as-is instead of 503ing until a request
     // lands between cycles.
+    // Capture the namespace, then load outside the lock:
+    // a temporary guard in the load argument would hold
+    // the queue lock for the whole trail read.
+    let shadow = lock_queue(&shared_queue).is_shadow();
+    let releaser_audit = api_state.load_releaser_audit(shadow);
     api_state.publish(
         &lock_queue(&shared_queue),
         &lock_observer(&shared_observer),
         None,
         CycleStatus::default(),
+        releaser_audit,
     );
     // Seed the classification health from a ruleset load, so
     // a missing or invalid ruleset banners from startup —
@@ -4810,6 +4829,17 @@ pub fn run_daemon(
             }
             api_state.record_coverage(coverage);
             api_state.record_review_classification(review_classification);
+            // The audit trail loads outside both locks:
+            // reading and validating it must never hold
+            // queue mutations hostage to disk I/O. A
+            // mutation landing during the load rides the
+            // publish snapshot below.
+            let shadow = queue.is_shadow();
+            drop(observer);
+            drop(queue);
+            let releaser_audit = api_state.load_releaser_audit(shadow);
+            queue = lock_queue(&shared_queue);
+            observer = lock_observer(&shared_observer);
             api_state.publish(
                 &queue,
                 &observer,
@@ -4819,6 +4849,7 @@ pub fn run_daemon(
                     started_at: Some(cycle_started),
                     finished_at: Some(now_unix()),
                 },
+                releaser_audit,
             );
             (outcome, clean)
         };
@@ -12413,6 +12444,7 @@ mod tests {
         // Seed a prior successful poll: the OBS-unavailable
         // cycle below must retain its counters, not clear them.
         let prior_poll_at = now_unix() - 60;
+        let releaser_audit = state.load_releaser_audit(lock_queue(&state.queue).is_shadow());
         state.publish(
             &lock_queue(&state.queue),
             &lock_observer(&state.observer),
@@ -12426,6 +12458,7 @@ mod tests {
                 },
             )),
             CycleStatus::default(),
+            releaser_audit,
         );
         let cycle_started = now_unix();
         state.mark_cycle_started(cycle_started);
@@ -12496,6 +12529,7 @@ mod tests {
         // just-stamped skipped state, recording the same skip
         // again within the same second would be invisible, so
         // equality there would not pin the guard.
+        let releaser_audit = state.load_releaser_audit(lock_queue(&state.queue).is_shadow());
         state.publish(
             &lock_queue(&state.queue),
             &lock_observer(&state.observer),
@@ -12509,6 +12543,7 @@ mod tests {
                 },
             )),
             CycleStatus::default(),
+            releaser_audit,
         );
         let seeded_poll = state.read_published().unwrap().poll.unwrap();
         {

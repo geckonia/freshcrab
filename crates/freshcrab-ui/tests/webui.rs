@@ -113,6 +113,7 @@ fn route_decide_published_test(
             poll: published.poll,
             coverage: published.coverage,
             review_classification: published.review_classification,
+            releaser_audit: published.releaser_audit,
             tool_metrics: published.tool_metrics,
             efficiency_metrics: published.efficiency_metrics,
         })
@@ -718,6 +719,7 @@ fn dashboard_for(snapshot: &QueueSnapshot, budget: &BudgetTake) -> DashboardSnap
         poll: None,
         coverage: None,
         review_classification: None,
+        releaser_audit: None,
         tool_metrics: freshcrab::api_dto::ToolMetricsDto::default(),
         efficiency_metrics: freshcrab::api_dto::EfficiencyMetricsDto::default(),
     }
@@ -916,7 +918,13 @@ fn seed_state(queue: Mutex<Queue>, path: &std::path::Path) -> Arc<ApiState> {
     {
         let queue_guard = state.queue.lock().unwrap();
         let observer_guard = state.observer.lock().unwrap();
-        state.publish(&queue_guard, &observer_guard, None, CycleStatus::default());
+        state.publish(
+            &queue_guard,
+            &observer_guard,
+            None,
+            CycleStatus::default(),
+            state.load_releaser_audit(queue_guard.is_shadow()),
+        );
     }
     state
 }
@@ -1076,6 +1084,7 @@ fn cycle_tab_renders_tool_metrics() {
         },
         true,
         "",
+        None,
     );
     assert!(html.contains("<div id=\"tool-metrics\"><h2>Tool metrics</h2>"));
     assert!(html.contains("<div id=\"efficiency-metrics\"><h2>Efficiency metrics</h2>"));
@@ -1117,6 +1126,7 @@ fn cycle_tab_renders_tool_metrics() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        None,
     );
     assert!(html.contains("rpmcrab</th><td>no metrics reported yet</td>"));
 }
@@ -1197,6 +1207,7 @@ fn dashboard_sections_carry_batches_beside_entries() {
             &freshcrab::api_dto::EfficiencyMetricsDto::default(),
             true,
             "",
+            None,
         );
         assert!(html.contains(text), "tab {tab} missing {text}: {html}");
     }
@@ -1221,6 +1232,7 @@ fn expired_cooldown_renders_expired_not_a_dash() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        None,
     );
     assert!(
         html.contains("<dt>Cooldown</dt><dd>expired</dd>"),
@@ -1261,6 +1273,7 @@ fn dashboard_tabs_are_shareable_and_only_render_the_selected_section() {
             &freshcrab::api_dto::EfficiencyMetricsDto::default(),
             true,
             "",
+            None,
         );
         assert!(html.contains(text), "missing {text}");
         assert!(html.contains("Store-read snapshot:"));
@@ -1353,6 +1366,7 @@ fn dashboard_rows_with_the_same_updated_at_render_the_same_age() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        None,
     );
     let age_of = |handle: &str| -> String {
         let row = html
@@ -1630,6 +1644,7 @@ fn dashboard_suppresses_orphaned_section_on_unreadable_config() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        None,
     );
     assert!(
         html.contains("instance scan unavailable, orphaned state unknown"),
@@ -1654,6 +1669,7 @@ fn dashboard_suppresses_orphaned_section_on_unreadable_config() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        None,
     );
     assert!(
         html.contains("orphaned instance gone: 2 record(s)"),
@@ -1759,6 +1775,7 @@ fn dashboard_shows_last_good_config_banner_on_unreadable_config() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         &banner,
+        None,
     );
     // The banner names the last good config and the live
     // pause, not an unknown kill-switch state on defaults.
@@ -1781,6 +1798,7 @@ fn dashboard_shows_last_good_config_banner_on_unreadable_config() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        None,
     );
     assert!(!html.contains("Kill switch"), "got: {html}");
 }
@@ -1820,6 +1838,7 @@ fn dashboard_shows_kill_switch_banner() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         &banner,
+        None,
     );
     assert!(html.contains("Kill switch is ON"), "got: {html}");
     assert!(
@@ -1885,6 +1904,7 @@ fn dashboard_escapes_store_values() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        None,
     );
     assert!(html.contains("&lt;b&gt;evil&lt;/b&gt;"), "got: {html}");
     assert!(!html.contains("<b>evil</b>"), "got: {html}");
@@ -2002,6 +2022,7 @@ fn dashboard_browser() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        None,
     );
     std::fs::write(dir.path().join("index.html"), html).unwrap();
     let mut paged = canned_snapshot();
@@ -2065,6 +2086,7 @@ fn dashboard_browser() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        None,
     );
     std::fs::write(dir.path().join("cycle.html"), cycle_html).unwrap();
     let capture = |name| {
@@ -2073,6 +2095,7 @@ fn dashboard_browser() {
         assert_eq!(response.status, 200);
         std::fs::write(dir.path().join(format!("{name}.json")), response.body).unwrap();
     };
+    let releaser_audit = state.load_releaser_audit(state.queue.lock().unwrap().is_shadow());
     state.publish(
         &state.queue.lock().unwrap(),
         &state.observer.lock().unwrap(),
@@ -2085,6 +2108,7 @@ fn dashboard_browser() {
             },
         )),
         CycleStatus::default(),
+        releaser_audit,
     );
     let live = DryRun::new(false);
     state.mark_cycle_started(123);
@@ -2106,6 +2130,7 @@ fn dashboard_browser() {
             &state.observer.lock().unwrap(),
             None,
             CycleStatus::default(),
+            state.load_releaser_audit(queue.is_shadow()),
         );
     }
     let response = route_decide_published_test(
@@ -2295,6 +2320,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        None,
     );
     // The client refresh matches the server fallback for a
     // failed/skipped poll without a reason.
@@ -2334,6 +2360,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        None,
     );
     let html = html.split("<script>").next().unwrap();
     assert!(html.contains("Cycle in progress"), "got: {html}");
@@ -2358,6 +2385,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        None,
     );
     let html = html.split("<script>").next().unwrap();
     assert!(html.contains("Cycle in progress since"), "got: {html}");
@@ -2378,6 +2406,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        None,
     );
     let html = html.split("<script>").next().unwrap();
     assert!(html.contains("No cycle completed yet."), "got: {html}");
@@ -2423,6 +2452,7 @@ fn dashboard_shows_cycle_and_poll_status() {
             &freshcrab::api_dto::EfficiencyMetricsDto::default(),
             true,
             "",
+            None,
         );
         let html = html.split("<script>").next().unwrap();
         assert!(html.contains(label), "outcome label: {html}");
@@ -2466,6 +2496,7 @@ fn dashboard_shows_cycle_and_poll_status() {
             &freshcrab::api_dto::EfficiencyMetricsDto::default(),
             true,
             "",
+            None,
         );
         let html = html.split("<script>").next().unwrap();
         assert!(html.contains(label), "outcome label: {html}");
@@ -2721,6 +2752,7 @@ fn huge_page_number_does_not_panic_and_renders_empty() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        None,
     );
     assert!(
         html.contains("Page 99 is past the end of the list"),
@@ -4001,6 +4033,7 @@ fn remote_dashboard_disables_loopback_only_controls() {
             &freshcrab::api_dto::EfficiencyMetricsDto::default(),
             loopback_caller,
             "",
+            None,
         )
     };
     let remote = render(false);

@@ -155,11 +155,13 @@ fn api_fixture(f: Fixture) -> (Arc<ApiState>, Config, crate::test_support::TestT
         published: ArcSwap::from_pointee(PublishedState::default()),
         mutation_token: None,
     });
+    let releaser_audit = state.load_releaser_audit(state.queue.lock().unwrap().is_shadow());
     state.publish(
         &state.queue.lock().unwrap(),
         &state.observer.lock().unwrap(),
         None,
         CycleStatus::default(),
+        releaser_audit,
     );
     (state, config, f._dir)
 }

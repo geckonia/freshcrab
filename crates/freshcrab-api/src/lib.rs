@@ -230,6 +230,11 @@ mod tests {
                 1_700_000_300,
                 "cannot read ruleset file review_ruleset.json: missing".to_string(),
             )),
+            releaser_audit: Some(ReleaserAuditDto {
+                total: 0,
+                records: Vec::new(),
+                error: None,
+            }),
             tool_metrics: ToolMetricsDto {
                 geectl: GeectlMetricsDto {
                     http_requests: 100,
@@ -382,6 +387,12 @@ mod tests {
         let json = serde_json::to_value(&state).expect("serialize");
         assert_eq!(json["instances"]["stale"], true);
         assert_eq!(round_trip(&state), state);
+        // An older daemon omits the audit trail: it decodes
+        // as not served, never as an empty trail.
+        let mut json = serde_json::to_value(&state).expect("serialize");
+        json.as_object_mut().unwrap().remove("releaser_audit");
+        let decoded: StateDto = serde_json::from_value(json).expect("decode");
+        assert_eq!(decoded.releaser_audit, None);
     }
 
     #[test]
