@@ -183,6 +183,40 @@ impl fmt::Display for OverrideKind {
     }
 }
 
+/// A refusal of a package's public Leap work that an
+/// embargoed listing still checks through, so the embargoed
+/// hold lands: the maintained-bound refusal (unmaintained,
+/// unjudgeable, or excluded) or the operator `skip`
+/// override. The public listings — operator and discovered
+/// — are suppressed under the refusal; only the embargoed
+/// part is judged. The note carries the refusal's kind and
+/// reason; the dry-run line is redacted, naming no package
+/// carrying an undisclosed CVE.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PublicRefusal {
+    kind: OverrideKind,
+    reason: String,
+    dry_note: &'static str,
+}
+
+impl PublicRefusal {
+    fn maintained(reason: String) -> Self {
+        Self {
+            kind: OverrideKind::Leap,
+            reason,
+            dry_note: "would-skip: public Leap work suppressed under the maintained bound (redacted)",
+        }
+    }
+
+    fn skip(reason: String) -> Self {
+        Self {
+            kind: OverrideKind::Skip,
+            reason,
+            dry_note: "would-skip: public Leap work suppressed under the operator skip (redacted)",
+        }
+    }
+}
+
 /// One override application: the package, which override applied,
 /// and why. The sweep collects these on its coverage and the
 /// report-only feed carries them, so an override never silently
@@ -1132,15 +1166,16 @@ impl<'a> Watcher<'a> {
         package_override: Option<&PackageOverride>,
         settle: &CredentialSettle,
         discovered: &[LeapCve],
-        // The maintained-bound refusal for this package's
-        // public Leap work, when the sweep gate refused it
-        // but an embargoed listing still checks so its hold
-        // lands: the public listings (operator and
-        // discovered) are suppressed under the refusal, and
-        // the reason rides a note. `None` on every other
-        // path — a refused package with no embargoed
-        // listing never reaches the check at all.
-        public_refusal: Option<&str>,
+        // The refusal of this package's public Leap work
+        // (the maintained bound, or the operator skip), when
+        // the sweep gate refused it but an embargoed listing
+        // still checks so its hold lands: the public
+        // listings (operator and discovered) are suppressed
+        // under the refusal, and the reason rides a note.
+        // `None` on every other path — a refused package
+        // with no embargoed listing never reaches the check
+        // at all.
+        public_refusal: Option<&PublicRefusal>,
     ) -> Result<PackageCheck, WatchError> {
         // An unmaintained Leap release fails loudly before any
         // network I/O, so no rate-limited collector requests are
@@ -1283,18 +1318,16 @@ impl<'a> Watcher<'a> {
         } else {
             None
         };
-        // The maintained-bound refusal note for the
-        // suppressed public part, when one stands. The
-        // dry-run line is redacted: the package carries an
-        // embargoed listing, so no log surface names it.
-        let refusal_note = public_refusal.map(|reason| {
-            self.dry_run.note(
-                "would-skip: public Leap work suppressed under the maintained bound (redacted)",
-            );
+        // The refusal note for the suppressed public part,
+        // when one stands. The dry-run line is redacted:
+        // the package carries an embargoed listing, so no
+        // log surface names it.
+        let refusal_note = public_refusal.map(|refusal| {
+            self.dry_run.note(refusal.dry_note);
             WatcherNote {
                 package: package.to_string(),
-                override_applied: OverrideKind::Leap,
-                reason: reason.to_string(),
+                override_applied: refusal.kind,
+                reason: refusal.reason.clone(),
             }
         });
         // An embargoed CVE the changelog does not name holds
@@ -1338,12 +1371,11 @@ impl<'a> Watcher<'a> {
                 csaf: Vec::new(),
             });
         }
-        // Under a maintained-bound refusal with the
-        // embargoed CVE already named in the changelog, no
-        // hold fires and the public part stays suppressed:
-        // nothing queues and no collector probes a public
-        // source for a package outside the maintained
-        // scope.
+        // Under a public refusal with the embargoed CVE
+        // already named in the changelog, no hold fires and
+        // the public part stays suppressed: nothing queues
+        // and no collector probes a public source for the
+        // refused package.
         if let Some(note) = refusal_note {
             return Ok(PackageCheck {
                 entry: None,
@@ -2061,7 +2093,10 @@ impl<'a> Watcher<'a> {
     ///
     /// `overrides` are the config's per-package watcher overrides
     /// (see `PackageOverride`): a skipped package is never probed
-    /// and yields a note, never an entry; a pinned or tracked
+    /// and yields a note, never an entry — except that a skip
+    /// never suppresses an embargoed listing: the embargoed
+    /// hold still lands, with the public part suppressed under
+    /// the skip; a pinned or tracked
     /// package notes instead of queueing; a lockstep entry survives
     /// only when its partner also has a surviving entry in this sweep.
     /// In dry-run the sweep's queue decisions print only after the
@@ -2202,8 +2237,13 @@ impl<'a> Watcher<'a> {
             // A skip never suppresses an embargoed listing:
             // the held entry must land (and the Factory check
             // must hold) while the marking stands, skip or not.
-            if let Some(reason) =
-                override_for(overrides, package).and_then(|entry| entry.skip.as_ref())
+            // The embargoed check does not carry the package's
+            // public part past the skip either: the skip rides
+            // into the Leap check as its public refusal below,
+            // suppressing the public listings there.
+            let skip_reason: Option<String> =
+                override_for(overrides, package).and_then(|entry| entry.skip.clone());
+            if let Some(reason) = &skip_reason
                 && !self.embargoed_listing(package)
             {
                 let note = WatcherNote {
@@ -2220,6 +2260,21 @@ impl<'a> Watcher<'a> {
                 Some(only) => only.iter().collect(),
                 None => self.targets.iter().collect(),
             };
+            // A skipped embargoed package with no Leap target
+            // in this sweep has no Leap check to carry the
+            // skip note: it rides here instead, redacted —
+            // the dry-run plan names no embargoed package.
+            if let Some(reason) = &skip_reason
+                && !targets.iter().any(|target| target.is_leap())
+            {
+                self.dry_run
+                    .note("would-skip: public work suppressed under the operator skip (redacted)");
+                notes.push(WatcherNote {
+                    package: package.to_string(),
+                    override_applied: OverrideKind::Skip,
+                    reason: reason.clone(),
+                });
+            }
             for target in targets {
                 let target_discovered: &[LeapCve] = discovered
                     .iter()
@@ -2239,7 +2294,17 @@ impl<'a> Watcher<'a> {
                 // is not Leap work either way and skips
                 // silently here instead of noting per sweep
                 // package.
-                let mut public_refusal: Option<String> = None;
+                // The operator skip is the public refusal on
+                // a Leap target (the embargoed listing is
+                // what let the package reach the check at
+                // all); it wins over a maintained-bound
+                // refusal below, as skip wins over every
+                // other override field.
+                let mut public_refusal: Option<PublicRefusal> = if target.is_leap() {
+                    skip_reason.clone().map(PublicRefusal::skip)
+                } else {
+                    None
+                };
                 if maintained_bound && target.is_leap() {
                     let listed = self
                         .leap_cves
@@ -2274,7 +2339,9 @@ impl<'a> Watcher<'a> {
                     };
                     if let Some(reason) = refusal {
                         if self.embargoed_listing(package) {
-                            public_refusal = Some(reason);
+                            if public_refusal.is_none() {
+                                public_refusal = Some(PublicRefusal::maintained(reason));
+                            }
                         } else {
                             if listed {
                                 self.dry_run
@@ -2296,7 +2363,7 @@ impl<'a> Watcher<'a> {
                     override_for(overrides, package),
                     &settle,
                     target_discovered,
-                    public_refusal.as_deref(),
+                    public_refusal.as_ref(),
                 ) {
                     Ok(check) => {
                         if let Some(entry) = check.entry {
@@ -4465,6 +4532,225 @@ mod tests {
         assert_eq!(entries[0].package, "foo");
         assert!(entries[0].embargoed);
         assert!(entries[0].cves.is_empty());
+        assert!(
+            http.gets()
+                .iter()
+                .all(|url| !url.contains("ftp.suse.com") && !url.contains("repology.org")),
+            "{:?}",
+            http.gets()
+        );
+    }
+
+    #[test]
+    fn skip_public_embargoed_same_package_suppresses_public() {
+        // A package carrying both a public and an embargoed
+        // listing does not bypass the operator skip through
+        // the embargoed listing: when the embargoed CVE is
+        // already named in the changelog (no hold fires) the
+        // public part is suppressed under the skip — no
+        // public entry on either target, no CSAF fetch, no
+        // collector probe, and the dry-run plan names no
+        // embargoed package.
+        let dry_run = dry();
+        let http: &'static FakeHttpClient =
+            Box::leak(Box::new(leap_http(Some("- Fix CVE-2026-99999.\n"))));
+        let watcher = watcher_with_http(http, dry_run)
+            .with_targets(vec![
+                Target::Factory,
+                Target::Leap {
+                    version: "16.0".to_string(),
+                },
+            ])
+            .with_leap_cves(vec![
+                crate::config::LeapCve {
+                    package: "foo".to_string(),
+                    cve: "CVE-2026-12345".to_string(),
+                    embargoed: false,
+                },
+                crate::config::LeapCve {
+                    package: "foo".to_string(),
+                    cve: "CVE-2026-99999".to_string(),
+                    embargoed: true,
+                },
+            ]);
+        let overrides =
+            overrides_for("package_overrides:\n  foo:\n    skip: deliberately pinned upstream\n");
+        let (entries, coverage) = watcher.check_packages(&["foo"], &overrides);
+        assert!(entries.is_empty(), "{entries:?}");
+        assert!(
+            coverage.notes.iter().any(|note| {
+                note.override_applied == OverrideKind::Skip
+                    && note.reason == "deliberately pinned upstream"
+            }),
+            "{:?}",
+            coverage.notes
+        );
+        assert!(coverage.csaf.is_empty(), "{:?}", coverage.csaf);
+        assert!(
+            http.gets()
+                .iter()
+                .all(|url| !url.contains("ftp.suse.com") && !url.contains("repology.org")),
+            "{:?}",
+            http.gets()
+        );
+        assert!(
+            dry_run.plan().iter().all(|line| !line.contains("foo")),
+            "{:?}",
+            dry_run.plan()
+        );
+    }
+
+    #[test]
+    fn skip_embargoed_same_package_hold_still_lands() {
+        // The same package shape with the embargoed CVE
+        // absent from the changelog: the skip does not
+        // suppress the embargoed hold, the public part
+        // queues nothing beside it, no public source is
+        // fetched, and the dry-run plan stays redacted.
+        let dry_run = dry();
+        let http: &'static FakeHttpClient =
+            Box::leak(Box::new(leap_http(Some("- Update to 1.9.\n"))));
+        let watcher = watcher_with_http(http, dry_run)
+            .with_targets(vec![
+                Target::Factory,
+                Target::Leap {
+                    version: "16.0".to_string(),
+                },
+            ])
+            .with_leap_cves(vec![
+                crate::config::LeapCve {
+                    package: "foo".to_string(),
+                    cve: "CVE-2026-12345".to_string(),
+                    embargoed: false,
+                },
+                crate::config::LeapCve {
+                    package: "foo".to_string(),
+                    cve: "CVE-2026-99999".to_string(),
+                    embargoed: true,
+                },
+            ]);
+        let overrides =
+            overrides_for("package_overrides:\n  foo:\n    skip: deliberately pinned upstream\n");
+        let (entries, coverage) = watcher.check_packages(&["foo"], &overrides);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].package, "foo");
+        assert!(entries[0].embargoed);
+        assert!(entries[0].cves.is_empty());
+        assert!(
+            coverage.notes.iter().any(|note| {
+                note.override_applied == OverrideKind::Skip
+                    && note.reason == "deliberately pinned upstream"
+            }),
+            "{:?}",
+            coverage.notes
+        );
+        assert!(coverage.csaf.is_empty(), "{:?}", coverage.csaf);
+        assert!(
+            http.gets()
+                .iter()
+                .all(|url| !url.contains("ftp.suse.com") && !url.contains("repology.org")),
+            "{:?}",
+            http.gets()
+        );
+        assert!(
+            dry_run.plan().iter().all(|line| !line.contains("foo")),
+            "{:?}",
+            dry_run.plan()
+        );
+    }
+
+    #[test]
+    fn skip_embargoed_factory_only_still_notes_skip_redacted() {
+        // No Leap target in the sweep: the Factory check
+        // holds, nothing queues or probes, and the skip
+        // note still rides the coverage with a redacted
+        // dry-run line.
+        let dry_run = dry();
+        let http: &'static FakeHttpClient =
+            Box::leak(Box::new(leap_http(Some("- Fix CVE-2026-99999.\n"))));
+        let watcher = watcher_with_http(http, dry_run).with_leap_cves(vec![
+            crate::config::LeapCve {
+                package: "foo".to_string(),
+                cve: "CVE-2026-12345".to_string(),
+                embargoed: false,
+            },
+            crate::config::LeapCve {
+                package: "foo".to_string(),
+                cve: "CVE-2026-99999".to_string(),
+                embargoed: true,
+            },
+        ]);
+        let overrides =
+            overrides_for("package_overrides:\n  foo:\n    skip: deliberately pinned upstream\n");
+        let (entries, coverage) = watcher.check_packages(&["foo"], &overrides);
+        assert!(entries.is_empty(), "{entries:?}");
+        assert!(
+            coverage.notes.iter().any(|note| {
+                note.override_applied == OverrideKind::Skip
+                    && note.reason == "deliberately pinned upstream"
+            }),
+            "{:?}",
+            coverage.notes
+        );
+        assert!(http.gets().is_empty(), "{:?}", http.gets());
+        assert!(
+            dry_run.plan().iter().all(|line| !line.contains("foo")),
+            "{:?}",
+            dry_run.plan()
+        );
+    }
+
+    #[test]
+    fn skip_wins_over_maintained_bound_refusal_for_embargoed_package() {
+        // Skip and an unmaintained refusal both stand: the
+        // public part is suppressed under the skip (skip
+        // wins over every other field), so the note is the
+        // skip, not the maintained-bound refusal.
+        let http = with_maintained_set(
+            leap_http(Some("- Fix CVE-2026-99999.\n")),
+            &["bar"],
+            &["baz"],
+        );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live())
+            .with_target(Target::Leap {
+                version: "16.0".to_string(),
+            })
+            .with_leap_cves(vec![
+                crate::config::LeapCve {
+                    package: "foo".to_string(),
+                    cve: "CVE-2026-12345".to_string(),
+                    embargoed: false,
+                },
+                crate::config::LeapCve {
+                    package: "foo".to_string(),
+                    cve: "CVE-2026-99999".to_string(),
+                    embargoed: true,
+                },
+            ])
+            .with_testing_mode(true)
+            .with_leap_scope_bound(LeapScopeBound::Maintained { exclusions: vec![] })
+            .with_leap_gitea_client(Some(leap_gitea(http)));
+        let overrides =
+            overrides_for("package_overrides:\n  foo:\n    skip: deliberately pinned upstream\n");
+        let (entries, coverage) = watcher.check_packages(&["foo"], &overrides);
+        assert!(entries.is_empty(), "{entries:?}");
+        assert!(
+            coverage.notes.iter().any(|note| {
+                note.override_applied == OverrideKind::Skip
+                    && note.reason == "deliberately pinned upstream"
+            }),
+            "{:?}",
+            coverage.notes
+        );
+        assert!(
+            coverage
+                .notes
+                .iter()
+                .all(|note| !note.reason.contains("not maintained")),
+            "{:?}",
+            coverage.notes
+        );
         assert!(
             http.gets()
                 .iter()

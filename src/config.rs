@@ -305,9 +305,11 @@ impl PreparedPriorityOverrides {
 /// that apply to it. One override per package — a duplicate
 /// package key is a config error — and the fields combine
 /// conjunctively, except `skip`, which wins over every other
-/// field for that package: a skipped package never yields an
-/// entry, whatever else its override says. The watcher applies
-/// these; the scope predicates (`Config::watched`,
+/// field for that package: a skipped package never yields a
+/// public entry, whatever else its override says — an
+/// embargoed listing beside it still lands its held entry,
+/// with the public part suppressed under the skip. The watcher
+/// applies these; the scope predicates (`Config::watched`,
 /// `watched_repository`, `watched_bug`) do not — a skipped
 /// package still reaches the watcher, so its note reaches the
 /// feed instead of the package silently leaving the scope.
@@ -324,8 +326,10 @@ pub struct PackageOverride {
     /// entry only when the partner also has a surviving entry in the
     /// same sweep.
     pub lockstep_with: Option<String>,
-    /// Skip the package: the reason it never yields an entry. The
-    /// reason rides the feed note, so the skip is never silent.
+    /// Skip the package: the reason it never yields a public
+    /// entry (an embargoed listing's held entry still lands).
+    /// The reason rides the feed note, so the skip is never
+    /// silent.
     pub skip: Option<String>,
     /// Exact source file names the daemon `source-binaries` gate
     /// leg allows for this package (a legitimately shipped

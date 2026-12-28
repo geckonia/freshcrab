@@ -56,6 +56,13 @@ of the same devel package, whose bump or forward carries
 the same source tree under the devel name; removing the
 marking after disclosure (a restart — the reload boundary
 holds `leap_cves`) lets the public path queue and file it.
+An operator `package_overrides` `skip` on such a package
+suppresses its public part the same way the maintained
+bound does: only the embargoed hold lands, and when the
+embargoed CVE is already named in the changelog the public
+listing beside it queues nothing, fetches no CSAF document,
+and probes no collector — the skip note rides the coverage
+and the dry-run line stays redacted.
 Leap maintenance filing is implemented in the worker
 (see "Worker brief changes for Leap" below): the forge routes by
 release (`Target::maintenance_route`, one helper shared by the
