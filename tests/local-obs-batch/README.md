@@ -46,7 +46,14 @@ per-package stamps, combined verdict, pending filing held by
 testing, approve-testing filing one multi-action SR, daily cap
 moving by one, scaled observer reservation, SR id on every member,
 no solo dispatch. A leg with no evidence reads NOT-PROVEN with the
-reason; nothing is attested from the fake proof.
+reason; nothing is attested from the fake proof. Evidence binds to
+the one held batch: the filed capture must name that batch id, the
+pending filing must name its branch subproject, devel target and
+approved stamp, the observer reservation must be the exact scaled
+estimate committed for exactly the members, and the multi-action
+leg is proven only by reading the filed request back from the
+local instance — exactly one submit action per member, branch to
+devel — never from the SR id in status alone.
 
 Fail-closed bounds:
 

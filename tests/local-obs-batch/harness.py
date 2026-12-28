@@ -37,6 +37,13 @@ FACTORY_PROJECT = "openSUSE:Factory"
 MARKER_TITLE = "geectl consumer harness fixture"
 STUB_GRADER_PREFIX = "local-obs-batch-stub"
 STUB_MODEL = "local-obs-batch-stub (mechanics-only, no model)"
+# Observer estimates written into the lab config; the scaled
+# reservation leg judges the exact scaled amount from these, so
+# config and evidence can never drift apart.
+ACTION_UNIT_INPUT_TOKENS = 1000
+ACTION_UNIT_OUTPUT_TOKENS = 500
+BATCH_PER_PACKAGE_INPUT_TOKENS = 100
+BATCH_PER_PACKAGE_OUTPUT_TOKENS = 50
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:+-]*$")
 _LOGIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 LEGS = [
@@ -141,10 +148,10 @@ observer:
   prices:
     - test-model=1.00:2.00
   action_unit_model: test-model
-  action_unit_estimate_input_tokens: 1000
-  action_unit_estimate_output_tokens: 500
-  batch_per_package_estimate_input_tokens: 100
-  batch_per_package_estimate_output_tokens: 50
+  action_unit_estimate_input_tokens: {ACTION_UNIT_INPUT_TOKENS}
+  action_unit_estimate_output_tokens: {ACTION_UNIT_OUTPUT_TOKENS}
+  batch_per_package_estimate_input_tokens: {BATCH_PER_PACKAGE_INPUT_TOKENS}
+  batch_per_package_estimate_output_tokens: {BATCH_PER_PACKAGE_OUTPUT_TOKENS}
 """
 
 
@@ -152,78 +159,248 @@ def _leg(proven, detail):
     return {"state": "proven" if proven else "NOT-PROVEN", "detail": detail}
 
 
-def evidence_from_status(status, packages, cap_before=None):
+def _dict_list(value):
+    """A status list of objects, or [] for any other shape: a
+    malformed list proves nothing instead of crashing the judge
+    or being filtered into an exact-looking subset."""
+    if isinstance(value, list) and all(
+            isinstance(item, dict) for item in value):
+        return value
+    return []
+
+
+def _as_dict(value):
+    """A status object, or {} for any other shape: a malformed
+    nested object proves nothing instead of crashing the judge."""
+    return value if isinstance(value, dict) else {}
+
+
+def _exact_names(value, packages):
+    return (isinstance(value, list)
+            and all(isinstance(name, str) for name in value)
+            and sorted(value) == sorted(packages))
+
+
+def evidence_from_status(status, packages, cap_before=None,
+                         batch_id=None):
     """Judge every leg from one status --json document.
 
     Absent evidence is NOT-PROVEN with the reason, never a pass.
+    The batch must hold exactly the proof packages (and, when
+    batch_id names the held batch, be that batch): legs merged
+    across captures must never combine two batches into one
+    proof. The approve-testing leg is never proven here: status
+    carries an SR id, not the request, so only
+    verify_filed_sr reading the local request can prove one
+    multi-action SR.
     """
-    batches = status.get("batches") or []
+    if not isinstance(status, dict):
+        status = {}
+    batches = _dict_list(status.get("batches"))
     batch = next(
-        (b for b in batches if set(packages) <= set(b.get("members") or [])),
+        (b for b in batches
+         if _exact_names(b.get("members"), packages)
+         and (batch_id is None or b.get("id") == batch_id)),
         None,
     )
     if batch is None:
-        return {leg: _leg(False, "no batch holding the proof packages")
+        return {leg: _leg(False, "no batch holding exactly the "
+                                 "proof packages"
+                                 + (f" as {batch_id}" if batch_id else ""))
                 for leg in LEGS}
     members = batch.get("members") or []
-    filings = batch.get("member_filings") or []
-    pending = batch.get("pending_filing") or {}
-    verdict = batch.get("verdict") or {}
-    spawn = batch.get("spawn_record") or {}
-    cap = batch.get("daily_sr_cap") or {}
-    reservation = batch.get("observer_reservation") or {}
-    member_srs = batch.get("member_sr_ids") or []
+    filings = _dict_list(batch.get("member_filings"))
+    pending = batch.get("pending_filing")
+    pending = pending if isinstance(pending, dict) else {}
+    verdict = batch.get("verdict")
+    verdict = verdict if isinstance(verdict, dict) else {}
+    spawn = batch.get("spawn_record")
+    spawn = spawn if isinstance(spawn, dict) else {}
+    cap = batch.get("daily_sr_cap")
+    cap = cap if isinstance(cap, dict) else {}
+    reservation = batch.get("observer_reservation")
+    reservation = reservation if isinstance(reservation, dict) else {}
+    member_srs = _dict_list(batch.get("member_sr_ids"))
     sr_id = batch.get("sr_id")
+    branch = batch.get("branch_project")
+    devel = batch.get("devel_project")
+    stamp = batch.get("batch_stamp")
+    open_items = status.get("open")
+    if open_items is None:
+        open_items = []
     solo = [
-        item for item in (status.get("open") or [])
+        item for item in _dict_list(open_items)
         if item.get("package") in packages and not item.get("batch_id")
         and (item.get("status") == "in_progress" or item.get("step"))
     ]
+    if _dict_list(open_items) != open_items:
+        # A malformed open list cannot prove no solo dispatch.
+        solo.append({"malformed_open_list": True})
+    filed_today = cap.get("filed_today")
     cap_moved = (
-        cap_before is not None
-        and cap.get("filed_today") is not None
-        and cap["filed_today"] - cap_before == 1
+        isinstance(cap_before, int) and not isinstance(cap_before, bool)
+        and isinstance(filed_today, int)
+        and not isinstance(filed_today, bool)
+        and filed_today - cap_before == 1
+    )
+    # Scaled estimate: base action unit plus the per-package
+    # increment for each additional member, committed whole for
+    # exactly the standing members (a split-out charge is a
+    # different route and does not prove this leg).
+    scaled_input = (ACTION_UNIT_INPUT_TOKENS
+                    + BATCH_PER_PACKAGE_INPUT_TOKENS * (len(members) - 1))
+    scaled_output = (ACTION_UNIT_OUTPUT_TOKENS
+                     + BATCH_PER_PACKAGE_OUTPUT_TOKENS * (len(members) - 1))
+    reservation_exact = (
+        reservation.get("scaled_input_tokens") == scaled_input
+        and reservation.get("scaled_output_tokens") == scaled_output
+        and reservation.get("committed_input_tokens") == scaled_input
+        and reservation.get("committed_output_tokens") == scaled_output
+        and _exact_names(reservation.get("charged_members"), members)
+        and reservation.get("split_out_charged_members") == []
+    )
+    filings_exact = (
+        _exact_names(batch.get("proven_members"), packages)
+        and _exact_names([f.get("package") for f in filings], packages)
+        and len(filings) == len(packages)
+        and all(
+            _as_dict(f.get("filing")).get("kind") == "submit"
+            and _as_dict(f.get("filing")).get("source_project") == branch
+            and _as_dict(f.get("filing")).get("source_packages")
+            == [f.get("package")]
+            and _as_dict(f.get("filing")).get("target_project") == devel
+            and _as_dict(f.get("filing")).get("tree")
+            for f in filings)
+        and isinstance(branch, str) and bool(branch) and bool(devel)
+    )
+    pending_exact = (
+        bool(pending) and batch.get("testing") is True
+        and pending.get("kind") == "submit"
+        and isinstance(branch, str) and bool(branch)
+        and pending.get("source_project") == branch
+        and bool(devel) and pending.get("target_project") == devel
+        and _exact_names(pending.get("source_packages"), packages)
+        and bool(stamp) and pending.get("tree") == stamp
     )
     return {
         "batch_formed": _leg(True, f"batch {batch.get('id')} members {members}"),
         "one_branch_subproject": _leg(
-            bool(batch.get("branch_project")),
-            f"branch_project={batch.get('branch_project')!r}"),
+            isinstance(branch, str) and bool(branch)
+            and ":branches:" in branch
+            and not branch.endswith(":branches:"),
+            f"branch_project={branch!r}"),
         "one_worker_run": _leg(
-            bool(spawn.get("run_id")) and bool(spawn.get("finished")),
+            bool(spawn.get("run_id")) and spawn.get("finished") is True
+            and spawn.get("backend") == "external",
             f"spawn={spawn!r}"),
         "per_package_stamps": _leg(
-            set(packages) <= {f.get("package") for f in filings}
-            and all((f.get("filing") or {}).get("tree") for f in filings),
-            f"proven={batch.get('proven_members')!r}"),
+            filings_exact,
+            f"proven={batch.get('proven_members')!r} filings={filings!r}"),
         "combined_verdict": _leg(
-            verdict.get("kind") == "GO" and bool(batch.get("batch_stamp"))
-            and verdict.get("tree") == batch.get("batch_stamp"),
-            f"verdict={verdict!r} stamp={batch.get('batch_stamp')!r}"),
+            verdict.get("kind") == "GO" and bool(stamp)
+            and verdict.get("tree") == stamp,
+            f"verdict={verdict!r} stamp={stamp!r}"),
         "pending_filing_held_by_testing": _leg(
-            bool(pending) and batch.get("testing") is True
-            and set(packages) <= set(pending.get("source_packages") or []),
+            pending_exact,
             f"testing={batch.get('testing')!r} pending={pending!r}"),
         "approve_testing_files_one_multi_action_sr": _leg(
-            bool(sr_id) and bool(batch.get("testing_approved_stamp"))
-            and batch.get("testing_approved_stamp") == batch.get("batch_stamp"),
+            False,
             f"sr_id={sr_id!r} approved_stamp="
-            f"{batch.get('testing_approved_stamp')!r}"),
+            f"{batch.get('testing_approved_stamp')!r}; status alone "
+            "does not prove one multi-action SR, the local request "
+            "read (verify_filed_sr) decides this leg"),
         "daily_cap_moves_by_one": _leg(
             cap_moved, f"cap_before={cap_before!r} cap={cap!r}"),
         "scaled_observer_reservation": _leg(
-            (reservation.get("scaled_input_tokens") or 0) > 1000
-            and set(packages) <= set(reservation.get("charged_members") or []),
+            reservation_exact,
+            f"expected scaled/committed {scaled_input}/{scaled_output} "
             f"reservation={reservation!r}"),
         "sr_id_on_every_member": _leg(
             bool(sr_id)
-            and {row.get("package") for row in member_srs} >= set(packages)
+            and _exact_names(
+                [row.get("package") for row in member_srs], packages)
+            and len(member_srs) == len(packages)
             and all(str(row.get("sr_id")) == str(sr_id)
-                    for row in member_srs
-                    if row.get("package") in packages),
+                    and row.get("status") == "done"
+                    for row in member_srs),
             f"member_sr_ids={member_srs!r}"),
         "no_solo_dispatch": _leg(not solo, f"solo in-progress={solo!r}"),
     }
+
+
+def verify_filed_sr(client, batch, packages):
+    """Prove the approve-testing leg from the local request itself.
+
+    Status carries only an SR id; a single-action or wrong-target
+    request behind that id must not read as the one multi-action
+    batch SR. Read the request on the local instance and require
+    exactly one submit action per proof package, from the batch
+    branch subproject to the batch devel project, under the
+    stamp the human approved. Anything else is NOT-PROVEN.
+    """
+    batch = batch or {}
+    sr_id = batch.get("sr_id")
+    branch = batch.get("branch_project")
+    devel = batch.get("devel_project")
+    stamp = batch.get("batch_stamp")
+    if not sr_id or not str(sr_id).isdigit():
+        return _leg(False, f"batch sr_id is not numeric: {sr_id!r}")
+    if not stamp or batch.get("testing_approved_stamp") != stamp:
+        return _leg(False, "approved stamp does not name the batch "
+                           f"stamp: approved="
+                           f"{batch.get('testing_approved_stamp')!r} "
+                           f"stamp={stamp!r}")
+    if not branch or not devel:
+        return _leg(False, f"batch branch/devel missing: "
+                           f"branch={branch!r} devel={devel!r}")
+    try:
+        status, body = client.request("GET", f"/request/{sr_id}")
+    except (OSError, ValueError) as exc:
+        return _leg(False, f"local SR {sr_id} read failed: {exc}")
+    if status != 200:
+        return _leg(False, f"local SR {sr_id} read failed: HTTP {status}")
+    try:
+        root = _xml_root(body)
+    except (TypeError, ValueError) as exc:
+        return _leg(False, f"local SR {sr_id} does not parse: {exc}")
+    if root.tag != "request" or root.get("id") not in (None, str(sr_id)):
+        return _leg(False, f"local SR {sr_id} read returned "
+                           f"<{root.tag} id={root.get('id')!r}>")
+    state = root.find("state")
+    state_name = state.get("name") if state is not None else None
+    if state_name not in ("new", "review", "accepted"):
+        return _leg(False, f"local SR {sr_id} state is {state_name!r}, "
+                           "not a standing filed request")
+    actions = root.findall("action")
+    seen = []
+    for action in actions:
+        source = action.find("source")
+        target = action.find("target")
+        source_project = source.get("project") if source is not None else None
+        source_package = source.get("package") if source is not None else None
+        target_project = target.get("project") if target is not None else None
+        target_package = target.get("package") if target is not None else None
+        if (action.get("type") != "submit"
+                or source_project != branch
+                or target_project != devel
+                or (target_package or source_package) != source_package):
+            return _leg(False, f"local SR {sr_id} action is "
+                               f"{action.get('type')!r} "
+                               f"{source_project}/{source_package} -> "
+                               f"{target_project}/{target_package}, not "
+                               f"{branch} -> {devel} submit")
+        if source_package not in packages:
+            return _leg(False, f"local SR {sr_id} action package "
+                               f"{source_package!r} is not a proof "
+                               "package")
+        seen.append(source_package)
+    if sorted(seen) != sorted(packages):
+        return _leg(False, f"local SR {sr_id} actions {sorted(seen)} "
+                           f"are not exactly the proof packages "
+                           f"{sorted(packages)}")
+    return _leg(True, f"local SR {sr_id} state={state_name} carries "
+                      f"{len(actions)} submit actions "
+                      f"{branch} -> {devel} for {sorted(seen)}")
 
 
 def merge_legs(*leg_sets):
@@ -1584,7 +1761,8 @@ def run(argv=None):
         return _run_daemon_stages(
             args, stage, stages, status_json, base_args, daemon_args,
             child_env, packages, config_path, config_text, obs_url,
-            projects, factory_seed, devel_fixture, seed_sr, ssh_key, watcher)
+            projects, factory_seed, devel_fixture, seed_sr, ssh_key,
+            watcher, client)
     finally:
         watcher.stop()
         watcher.join(timeout=5)
@@ -1603,7 +1781,7 @@ def _write_daemon_log(workdir, name, proc):
 def _run_daemon_stages(args, stage, stages, status_json, base_args,
                        daemon_args, child_env, packages, config_path,
                        config_text, obs_url, projects, factory_seed,
-                       devel_fixture, seed_sr, ssh_key, watcher):
+                       devel_fixture, seed_sr, ssh_key, watcher, client):
     before = status_json("before")
     cap_before = 0 if before.get("queue_missing") else None
     for batch in before.get("batches") or []:
@@ -1651,10 +1829,13 @@ def _run_daemon_stages(args, stage, stages, status_json, base_args,
 
     held = status_json("held")
     legs = evidence_from_status(held, packages, cap_before)
+    filed_sr = _leg(False, "approve-testing not run; the local "
+                           "request read did not run")
 
     if args.approve_testing:
-        batch = next((b for b in held.get("batches") or []
-                      if set(packages) <= set(b.get("members") or [])), None)
+        batch = next((b for b in _dict_list(held.get("batches"))
+                      if _exact_names(b.get("members"), packages)),
+                     None)
         if batch and legs["pending_filing_held_by_testing"]["state"] == "proven":
             stage("approve-testing", f"batch {batch['id']}")
             try:
@@ -1691,8 +1872,18 @@ def _run_daemon_stages(args, stage, stages, status_json, base_args,
             except OSError as exc:
                 stage("approve-testing", f"unavailable: {exc}")
             filed = status_json("filed")
+            # Same batch only: a re-formed batch behind the filed
+            # capture must not complete the held batch's proof.
             legs = merge_legs(
-                legs, evidence_from_status(filed, packages, cap_before))
+                legs, evidence_from_status(
+                    filed, packages, cap_before, batch_id=batch["id"]))
+            filed_batch = next(
+                (b for b in _dict_list(filed.get("batches"))
+                 if b.get("id") == batch["id"]), None)
+            filed_sr = verify_filed_sr(client, filed_batch, packages)
+            legs["approve_testing_files_one_multi_action_sr"] = filed_sr
+            stage("filed-sr",
+                  f"{filed_sr['state']}: {filed_sr['detail']}")
         else:
             stage("approve-testing",
                   "no held batch; leg stays NOT-PROVEN")
@@ -1704,6 +1895,7 @@ def _run_daemon_stages(args, stage, stages, status_json, base_args,
         "factory_seed": factory_seed,
         "devel_fixture": devel_fixture,
         "seed_sr": seed_sr,
+        "filed_sr": filed_sr,
         "ssh_key": ssh_key,
         "agent_stub_events": watcher.events,
         "worker_grader": worker_grader_label(config_text),

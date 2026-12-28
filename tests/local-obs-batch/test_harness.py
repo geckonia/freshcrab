@@ -21,6 +21,7 @@ from harness import (
     seed_factory,
     subprocess_outcome,
     validate_loopback_url,
+    verify_filed_sr,
     worker_grader_label,
 )
 
@@ -76,23 +77,42 @@ def full_status():
             "id": "batch-1",
             "members": PKGS,
             "proven_members": PKGS,
+            "devel_project": "consumer-devel",
             "member_filings": [
-                {"package": p, "filing": {"tree": f"tree-{p}"}}
+                {"package": p, "filing": {
+                    "kind": "submit",
+                    "source_project": "home:Admin:branches:consumer-1.2",
+                    "source_packages": [p],
+                    "target_project": "consumer-devel",
+                    "tree": f"tree-{p}"}}
                 for p in PKGS],
             "member_sr_ids": [
-                {"package": p, "sr_id": "7"} for p in PKGS],
-            "branch_project": "home:Admin:branches:consumer-1.1",
+                {"package": p, "sr_id": "7", "status": "done"}
+                for p in PKGS],
+            "branch_project": "home:Admin:branches:consumer-1.2",
             "batch_stamp": "stamp",
             "verdict": {"kind": "GO", "tree": "stamp"},
-            "pending_filing": {"source_packages": PKGS},
+            "pending_filing": {
+                "kind": "submit",
+                "source_project": "home:Admin:branches:consumer-1.2",
+                "source_packages": PKGS,
+                "target_project": "consumer-devel",
+                "tree": "stamp"},
             "testing": True,
             "testing_approved_stamp": "stamp",
             "sr_id": "7",
-            "spawn_record": {"run_id": "run-1", "finished": True},
+            "spawn_record": {"run_id": "run-1", "finished": True,
+                             "backend": "external"},
             "daily_sr_cap": {"filed_today": 1},
             "observer_reservation": {
-                "scaled_input_tokens": 1300,
+                # Base 1000/500 plus 100/50 per additional member,
+                # committed whole for exactly the three members.
+                "scaled_input_tokens": 1200,
+                "scaled_output_tokens": 600,
+                "committed_input_tokens": 1200,
+                "committed_output_tokens": 600,
                 "charged_members": PKGS,
+                "split_out_charged_members": [],
             },
         }],
         "open": [],
@@ -100,10 +120,15 @@ def full_status():
 
 
 class Evidence(unittest.TestCase):
-    def test_full_record_proves_every_leg(self):
+    def test_full_record_proves_every_status_leg(self):
+        # Every leg status can prove; the multi-action SR leg
+        # needs the local request read, never status alone.
         legs = evidence_from_status(full_status(), PKGS, cap_before=0)
-        self.assertTrue(
-            all(v["state"] == "proven" for v in legs.values()), legs)
+        for leg, result in legs.items():
+            expected = ("NOT-PROVEN" if leg ==
+                        "approve_testing_files_one_multi_action_sr"
+                        else "proven")
+            self.assertEqual(result["state"], expected, (leg, legs))
 
     def test_no_batch_is_not_proven_never_pass(self):
         legs = evidence_from_status({"batches": []}, PKGS)
@@ -145,6 +170,57 @@ class FixRoundRegressions(unittest.TestCase):
         merged = merge_legs(held, filed)
         self.assertEqual(
             merged["pending_filing_held_by_testing"]["state"], "proven")
+
+    def test_filed_capture_of_another_batch_completes_nothing(self):
+        held_status = full_status()
+        held_status["batches"][0]["sr_id"] = None
+        held_status["batches"][0]["testing_approved_stamp"] = None
+        held_status["batches"][0]["daily_sr_cap"] = {"filed_today": 0}
+        held_status["batches"][0]["member_sr_ids"] = [
+            {"package": p, "sr_id": None, "status": "held"}
+            for p in PKGS]
+        held = evidence_from_status(held_status, PKGS, cap_before=0)
+        filed_status = full_status()
+        filed_status["batches"][0]["id"] = "batch-2"
+        filed_status["batches"][0]["pending_filing"] = None
+        filed_status["batches"][0]["testing"] = False
+        filed = evidence_from_status(
+            filed_status, PKGS, cap_before=0, batch_id="batch-1")
+        self.assertTrue(
+            all(v["state"] == "NOT-PROVEN" for v in filed.values()), filed)
+        merged = merge_legs(held, filed)
+        self.assertEqual(
+            merged["sr_id_on_every_member"]["state"], "NOT-PROVEN")
+        self.assertEqual(
+            merged["daily_cap_moves_by_one"]["state"], "NOT-PROVEN")
+
+    def test_reservation_must_be_exact_scaled_and_committed(self):
+        for mutate in (
+                {"scaled_input_tokens": 1300},
+                {"scaled_output_tokens": 650},
+                {"committed_input_tokens": 1100},
+                {"charged_members": PKGS[:2]},
+                {"split_out_charged_members": [PKGS[0]]}):
+            status = full_status()
+            status["batches"][0]["observer_reservation"].update(mutate)
+            legs = evidence_from_status(status, PKGS, cap_before=0)
+            self.assertEqual(
+                legs["scaled_observer_reservation"]["state"],
+                "NOT-PROVEN", mutate)
+
+    def test_pending_filing_must_name_branch_devel_and_stamp(self):
+        for mutate in (
+                {"source_project": "home:Admin:branches:other"},
+                {"target_project": "openSUSE:Factory"},
+                {"tree": "other-stamp"},
+                {"source_packages": PKGS[:2]},
+                {"kind": "maintenance"}):
+            status = full_status()
+            status["batches"][0]["pending_filing"].update(mutate)
+            legs = evidence_from_status(status, PKGS, cap_before=0)
+            self.assertEqual(
+                legs["pending_filing_held_by_testing"]["state"],
+                "NOT-PROVEN", mutate)
 
     def test_child_env_pins_local_and_strips_overrides(self):
         import os
@@ -568,3 +644,94 @@ class SeedSrDecline(unittest.TestCase):
         result = decline_seed_sr(fake, "1", PKGS, "consumer-devel")
         self.assertEqual(result["state"], "NOT-PROVEN")
         self.assertEqual(fake.posts, [])
+
+
+class FiledSrVerification(unittest.TestCase):
+    def _client(self, actions, state="new", sr_id="7"):
+        xml = (
+            f'<request id="{sr_id}">' + "".join(
+                f'<action type="submit"><source '
+                f'project="home:Admin:branches:consumer-1.2" '
+                f'package="{pkg}"/><target '
+                f'project="consumer-devel" package="{pkg}"/>'
+                f'</action>' for pkg in actions)
+            + f'<state name="{state}"/></request>').encode()
+
+        class Client:
+            def request(self, method, path, body=None,
+                        content_type=None, query=None):
+                assert method == "GET" and path == "/request/7"
+                return 200, xml
+        return Client()
+
+    def test_one_multi_action_sr_proves(self):
+        batch = full_status()["batches"][0]
+        result = verify_filed_sr(self._client(PKGS), batch, PKGS)
+        self.assertEqual(result["state"], "proven", result)
+
+    def test_single_action_or_wrong_set_is_not_proven(self):
+        batch = full_status()["batches"][0]
+        for actions in (PKGS[:1], PKGS[:2], PKGS + ["extra"],
+                        [PKGS[0], PKGS[0], PKGS[1]]):
+            result = verify_filed_sr(self._client(actions), batch, PKGS)
+            self.assertEqual(result["state"], "NOT-PROVEN", actions)
+
+    def test_declined_or_unapproved_stamp_is_not_proven(self):
+        batch = full_status()["batches"][0]
+        result = verify_filed_sr(
+            self._client(PKGS, state="declined"), batch, PKGS)
+        self.assertEqual(result["state"], "NOT-PROVEN", result)
+        batch["testing_approved_stamp"] = "other"
+        result = verify_filed_sr(self._client(PKGS), batch, PKGS)
+        self.assertEqual(result["state"], "NOT-PROVEN", result)
+
+
+class MalformedStatusShapes(unittest.TestCase):
+    def test_dict_members_and_string_cap_prove_nothing(self):
+        status = full_status()
+        status["batches"][0]["members"] = {p: 1 for p in PKGS}
+        legs = evidence_from_status(status, PKGS, cap_before=0)
+        self.assertTrue(
+            all(v["state"] == "NOT-PROVEN" for v in legs.values()), legs)
+        status = full_status()
+        status["batches"][0]["daily_sr_cap"] = {"filed_today": "1"}
+        legs = evidence_from_status(status, PKGS, cap_before=0)
+        self.assertEqual(
+            legs["daily_cap_moves_by_one"]["state"], "NOT-PROVEN")
+
+    def test_malformed_nested_filing_and_branch_prove_nothing(self):
+        status = full_status()
+        status["batches"][0]["member_filings"][0]["filing"] = "junk"
+        legs = evidence_from_status(status, PKGS, cap_before=0)
+        self.assertEqual(
+            legs["per_package_stamps"]["state"], "NOT-PROVEN")
+        status = full_status()
+        status["batches"][0]["branch_project"] = 123
+        legs = evidence_from_status(status, PKGS, cap_before=0)
+        self.assertEqual(
+            legs["one_branch_subproject"]["state"], "NOT-PROVEN")
+        self.assertEqual(
+            legs["per_package_stamps"]["state"], "NOT-PROVEN")
+        self.assertEqual(
+            legs["pending_filing_held_by_testing"]["state"],
+            "NOT-PROVEN")
+        # Unhashable package names in filing/SR rows are the same
+        # malformed shape: NOT-PROVEN, never a crash.
+        status = full_status()
+        status["batches"][0]["member_filings"][0]["package"] = ["junk"]
+        status["batches"][0]["member_sr_ids"][0]["package"] = {"junk": 1}
+        legs = evidence_from_status(status, PKGS, cap_before=0)
+        self.assertEqual(
+            legs["per_package_stamps"]["state"], "NOT-PROVEN")
+        self.assertEqual(
+            legs["sr_id_on_every_member"]["state"], "NOT-PROVEN")
+
+    def test_malformed_filings_and_open_list_prove_nothing(self):
+        status = full_status()
+        status["batches"][0]["member_filings"] = ["junk"]
+        status["open"] = ["junk"]
+        legs = evidence_from_status(status, PKGS, cap_before=0)
+        self.assertEqual(
+            legs["per_package_stamps"]["state"], "NOT-PROVEN")
+        self.assertEqual(
+            legs["no_solo_dispatch"]["state"], "NOT-PROVEN")
