@@ -9881,8 +9881,8 @@ pub(crate) use tests::factory_gateway;
 /// identity the leg judges against the cached index with
 /// no target re-read. On a cache miss the merged leaf reads
 /// the target whole and the judge caches its index for the
-/// next submission. A cached verdict unproven only
-/// on co-owned file identity falls through to the merged
+/// next submission. A cached verdict unproven on
+/// co-owned file identity alone falls through to the merged
 /// read, whose identity read covers this candidate's
 /// co-owners. No judged cell, an unbound snapshot, or
 /// a failed read reads Unknown and the run stays
@@ -9929,11 +9929,9 @@ fn installcheck_leg(
         // are. That one bucket falls through to the
         // merged read, whose bounded identity read covers
         // this candidate's co-owners; every other cached
-        // verdict stands without re-reading the target.
-        let co_owned_unproven = matches!(
-            &outcome,
-            CheckOutcome::Unknown { reason } if reason.contains("no per-file identity")
-        );
+        // verdict, a mixed Unknown included, stands
+        // without re-reading the target.
+        let co_owned_unproven = crate::installcheck::unknown_only_co_owned_identity(&outcome);
         if !co_owned_unproven {
             return Ok(outcome);
         }
@@ -10190,6 +10188,108 @@ mod tests {
             CheckOutcome::Unknown { .. }
         ));
         assert_eq!(gateway.merged_repo_cells_calls.get(), 1);
+    }
+
+    #[test]
+    fn installcheck_leg_keeps_mixed_unknown_without_merged_read() {
+        // A cached Unknown mixing co-owned identity with
+        // another unproven bucket is not unproven only on
+        // co-owned identity: the merged read cannot settle
+        // the other bucket, so the leg keeps the cached
+        // verdict without re-reading the target.
+        use crate::installcheck::{
+            BinaryPackage, PackageFile, RepoCell, SnapshotChecksum, SnapshotIdentity,
+            SnapshotSource, SourceIdentity,
+        };
+        let binary = |name: &str, evr: &str, digest: Option<&str>| BinaryPackage {
+            name: name.to_string(),
+            arch: "x86_64".to_string(),
+            evr: evr.to_string(),
+            source: None,
+            provides: vec![],
+            requires: vec![],
+            conflicts: vec![],
+            obsoletes: vec![],
+            files: vec![PackageFile {
+                path: "/usr/share/data".to_string(),
+                is_dir: false,
+                ghost: false,
+                digest: digest.map(str::to_string),
+                link_target: None,
+                mode: digest.map(|_| "0100644".to_string()),
+                owner: digest.map(|_| "root:root".to_string()),
+            }],
+        };
+        let cell = |target: Vec<BinaryPackage>| {
+            let mut cand = binary("foo", "2.0-1", Some("shared-bytes"));
+            cand.requires = vec!["baz".to_string()];
+            RepoCell {
+                project: "openSUSE:Factory".to_string(),
+                source_package: "foo".to_string(),
+                repository: "standard".to_string(),
+                arch: "x86_64".to_string(),
+                complete: true,
+                judged: true,
+                target_identity: Some(SnapshotIdentity {
+                    project: "openSUSE:Factory".to_string(),
+                    repository: "standard".to_string(),
+                    arch: "x86_64".to_string(),
+                    sources: vec![SnapshotSource {
+                        url: "https://example.invalid/worker-leg-mixed".to_string(),
+                        arch: Some("x86_64".to_string()),
+                        archfilter: None,
+                        repomd_revision: Some("mixed".to_string()),
+                        primary_checksum: SnapshotChecksum {
+                            algorithm: "sha256".to_string(),
+                            value: "c".repeat(64),
+                        },
+                        filelists_checksum: SnapshotChecksum {
+                            algorithm: "sha256".to_string(),
+                            value: "d".repeat(64),
+                        },
+                    }],
+                }),
+                candidate: vec![cand],
+                target,
+            }
+        };
+        // Plausible dropped output of another build of
+        // the candidate source overlapping a candidate
+        // file, beside a co-owner with no per-file
+        // identity: two unproven buckets in one reason.
+        let mut tools = binary("foo-tools", "1.0-1", Some("tools-bytes"));
+        tools.source = Some(SourceIdentity {
+            name: "foo".to_string(),
+            version: Some("0.9".to_string()),
+            release: Some("1".to_string()),
+        });
+        tools.provides = vec!["baz".to_string()];
+        assert!(matches!(
+            crate::installcheck::installcheck_outcome(Some(&[cell(vec![
+                binary("foo", "1.0-1", Some("old-bytes")),
+                binary("other", "1.0-1", None),
+                tools,
+            ])])),
+            CheckOutcome::Unknown { .. }
+        ));
+        let mut gateway = FakeObsGateway::new();
+        gateway.candidate_repo_cells = Some(Ok(vec![cell(Vec::new())]));
+        gateway.merged_repo_cells = Some(Ok(vec![cell(vec![
+            binary("foo", "1.0-1", Some("old-bytes")),
+            binary("other", "1.0-1", Some("shared-bytes")),
+        ])]));
+        assert!(matches!(
+            installcheck_leg(
+                &gateway,
+                "home:alice:branches:devel:foo",
+                "foo",
+                "openSUSE:Factory",
+                "foo",
+            )
+            .expect("leg"),
+            CheckOutcome::Unknown { .. }
+        ));
+        assert_eq!(gateway.merged_repo_cells_calls.get(), 0);
     }
 
     #[test]
