@@ -9881,7 +9881,10 @@ pub(crate) use tests::factory_gateway;
 /// identity the leg judges against the cached index with
 /// no target re-read. On a cache miss the merged leaf reads
 /// the target whole and the judge caches its index for the
-/// next submission. No judged cell, an unbound snapshot, or
+/// next submission. A cached verdict unproven only
+/// on co-owned file identity falls through to the merged
+/// read, whose identity read covers this candidate's
+/// co-owners. No judged cell, an unbound snapshot, or
 /// a failed read reads Unknown and the run stays
 /// NOT-PROVEN — never a defaulted Pass. An auth failure
 /// propagates, like the build read.
@@ -9918,7 +9921,31 @@ fn installcheck_leg(
         return Ok(crate::installcheck::installcheck_outcome(Some(&candidate)));
     }
     if let Some(outcome) = crate::installcheck::installcheck_outcome_if_cached(&candidate) {
-        return Ok(outcome);
+        // A cached index carries per-file identity only
+        // for the co-owners of the submission whose
+        // merged read built it, so a co-owned file this
+        // candidate shares with a survivor reads Unknown
+        // on the cache hit however identical the files
+        // are. That one bucket falls through to the
+        // merged read, whose bounded identity read covers
+        // this candidate's co-owners; every other cached
+        // verdict stands without re-reading the target.
+        let co_owned_unproven = matches!(
+            &outcome,
+            CheckOutcome::Unknown { reason } if reason.contains("no per-file identity")
+        );
+        if !co_owned_unproven {
+            return Ok(outcome);
+        }
+        return match gateway.merged_repo_cells(candidate_project, build_package, target_project) {
+            Ok(cells) if !bound(&cells) => Ok(unbound()),
+            Ok(cells) => Ok(crate::installcheck::installcheck_outcome(Some(&cells))),
+            Err(e) if e.kind() == ErrorKind::AuthFailed => Err(e),
+            // The merged read failed: the cached verdict
+            // is still the honest Unknown, and its reason
+            // names the unproven co-ownership.
+            Err(_) => Ok(outcome),
+        };
     }
     match gateway.merged_repo_cells(candidate_project, build_package, target_project) {
         Ok(cells) if !bound(&cells) => Ok(unbound()),
@@ -9968,6 +9995,7 @@ mod tests {
             name: "foo".to_string(),
             arch: "x86_64".to_string(),
             evr: evr.to_string(),
+            source: None,
             provides: vec![],
             requires: vec![],
             conflicts: vec![],
@@ -10054,6 +10082,113 @@ mod tests {
             .expect("leg"),
             CheckOutcome::Pass
         );
+        assert_eq!(gateway.merged_repo_cells_calls.get(), 1);
+    }
+
+    #[test]
+    fn installcheck_leg_falls_through_on_co_owned_identity_unknown() {
+        // A cache hit unproven only on co-owned file
+        // identity reads the merged cells once, whose
+        // identity read covers this candidate's co-owner;
+        // a failed merged read keeps the cached Unknown.
+        use crate::installcheck::{
+            BinaryPackage, PackageFile, RepoCell, SnapshotChecksum, SnapshotIdentity,
+            SnapshotSource,
+        };
+        let file = |digest: Option<&str>| PackageFile {
+            path: "/usr/share/data".to_string(),
+            is_dir: false,
+            ghost: false,
+            digest: digest.map(str::to_string),
+            link_target: None,
+            mode: digest.map(|_| "0100644".to_string()),
+            owner: digest.map(|_| "root:root".to_string()),
+        };
+        let binary = |name: &str, evr: &str, digest: Option<&str>| BinaryPackage {
+            name: name.to_string(),
+            arch: "x86_64".to_string(),
+            evr: evr.to_string(),
+            source: None,
+            provides: vec![],
+            requires: vec![],
+            conflicts: vec![],
+            obsoletes: vec![],
+            files: vec![file(digest)],
+        };
+        let cell = |target: Vec<BinaryPackage>| RepoCell {
+            project: "openSUSE:Factory".to_string(),
+            source_package: "foo".to_string(),
+            repository: "standard".to_string(),
+            arch: "x86_64".to_string(),
+            complete: true,
+            judged: true,
+            target_identity: Some(SnapshotIdentity {
+                project: "openSUSE:Factory".to_string(),
+                repository: "standard".to_string(),
+                arch: "x86_64".to_string(),
+                sources: vec![SnapshotSource {
+                    url: "https://example.invalid/worker-leg-co-owned".to_string(),
+                    arch: Some("x86_64".to_string()),
+                    archfilter: None,
+                    repomd_revision: Some("co-owned".to_string()),
+                    primary_checksum: SnapshotChecksum {
+                        algorithm: "sha256".to_string(),
+                        value: "a".repeat(64),
+                    },
+                    filelists_checksum: SnapshotChecksum {
+                        algorithm: "sha256".to_string(),
+                        value: "b".repeat(64),
+                    },
+                }],
+            }),
+            candidate: vec![binary("foo", "2.0-1", Some("shared-bytes"))],
+            target,
+        };
+        // Populate the global snapshot cache with a target
+        // whose co-owner carries no per-file identity.
+        assert!(matches!(
+            crate::installcheck::installcheck_outcome(Some(&[cell(vec![
+                binary("foo", "1.0-1", Some("old-bytes")),
+                binary("other", "1.0-1", None),
+            ])])),
+            CheckOutcome::Unknown { .. }
+        ));
+        let mut gateway = FakeObsGateway::new();
+        gateway.candidate_repo_cells = Some(Ok(vec![cell(Vec::new())]));
+        gateway.merged_repo_cells = Some(Ok(vec![cell(vec![
+            binary("foo", "1.0-1", Some("old-bytes")),
+            binary("other", "1.0-1", Some("shared-bytes")),
+        ])]));
+        assert_eq!(
+            installcheck_leg(
+                &gateway,
+                "home:alice:branches:devel:foo",
+                "foo",
+                "openSUSE:Factory",
+                "foo",
+            )
+            .expect("leg"),
+            CheckOutcome::Pass
+        );
+        assert_eq!(gateway.merged_repo_cells_calls.get(), 1);
+
+        let mut gateway = FakeObsGateway::new();
+        gateway.candidate_repo_cells = Some(Ok(vec![cell(Vec::new())]));
+        gateway.merged_repo_cells = Some(Err(GeectlError::new(
+            ErrorKind::ServerError,
+            "merged read failed",
+        )));
+        assert!(matches!(
+            installcheck_leg(
+                &gateway,
+                "home:alice:branches:devel:foo",
+                "foo",
+                "openSUSE:Factory",
+                "foo",
+            )
+            .expect("leg"),
+            CheckOutcome::Unknown { .. }
+        ));
         assert_eq!(gateway.merged_repo_cells_calls.get(), 1);
     }
 

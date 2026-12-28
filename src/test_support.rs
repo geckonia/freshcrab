@@ -3636,6 +3636,7 @@ impl ObsGateway for FakeObsGateway {
             name: package.to_string(),
             arch: "x86_64".to_string(),
             evr: evr.to_string(),
+            source: None,
             provides: vec![],
             requires: vec![],
             conflicts: vec![],
