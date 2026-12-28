@@ -76,6 +76,9 @@ use crate::diagnostic::{bounded_message, sampled_join};
 use crate::validate::{generated_entry, has_suffix_ignore_case};
 use geectl::local_build::{ServiceUrlOutcome, UrlDownloader};
 use geectl::validators::{CommittedFiles, EffectivePackage};
+use opensuse_source_validator::baselibs::{
+    BaselibsReferenceLine, BaselibsUnjudgedReason, baselibs_package_references,
+};
 use opensuse_source_validator::error::Error as ValidatorError;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -653,13 +656,16 @@ fn judge_stale_changes(
     }
 }
 
-/// Upstream `70-baselibs`: every column-0 reference in
-/// `baselibs.conf` (the `arch`/`targetname`/`targettype`
-/// keywords aside) names a built (sub)package. Unread
-/// `baselibs.conf` bytes are unknown, never a pass, and a
-/// reference a `_multibuild` flavour could build — a name
-/// the spec text does not literally name — is unknown,
-/// as in the stale-changes rule.
+/// Upstream `70-baselibs`: every package reference in
+/// `baselibs.conf` names a built (sub)package. The literal
+/// reference grammar is the spec model's
+/// (`baselibs_package_references`, re-exported by the
+/// validator); the submission-context policy stays here:
+/// unread `baselibs.conf` bytes are unknown, never a pass,
+/// a reference a `_multibuild` flavour could build — a name
+/// the spec text does not literally name — is unknown, as
+/// in the stale-changes rule, and a line the grammar cannot
+/// judge is unknown with its line, never silently passed.
 fn judge_baselibs(
     kind: ListingKind,
     names: &BTreeSet<String>,
@@ -719,38 +725,62 @@ fn judge_baselibs(
         return;
     };
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    for line in text.lines() {
-        let reference: String = line
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '_' | '-'))
-            .collect();
-        if reference.is_empty()
-            || matches!(reference.as_str(), "arch" | "targetname" | "targettype")
-            || !seen.insert(reference.clone())
-        {
-            continue;
+    for reference_line in baselibs_package_references(text) {
+        match reference_line {
+            BaselibsReferenceLine::Unjudged(unjudged) => {
+                if verdict.unknowns_truncated() {
+                    break;
+                }
+                let reason = match &unjudged.reason {
+                    BaselibsUnjudgedReason::PackageSegmentNamesNoPlainPackage => {
+                        "the package segment names no plain package".to_string()
+                    }
+                    BaselibsUnjudgedReason::TokensAfterPackageSegment => {
+                        "tokens after the package segment were not judged".to_string()
+                    }
+                    BaselibsUnjudgedReason::NotPlainPackageName(token) => {
+                        format!("'{token}' is not a plain package name")
+                    }
+                    BaselibsUnjudgedReason::MultiTokenLine => {
+                        "a multi-token line outside the arch/targettype/targetarch/targetname directives was not judged".to_string()
+                    }
+                };
+                verdict.unknown(format!(
+                    "baselibs.conf:{}: {reason}, so the baselibs rule is unjudged for it",
+                    unjudged.line
+                ));
+            }
+            BaselibsReferenceLine::Reference(reference) => {
+                if !seen.insert(reference.name.clone()) {
+                    continue;
+                }
+                if (names.contains("_multibuild") && verdict.unknowns_truncated())
+                    || (!names.contains("_multibuild") && verdict.findings_truncated())
+                {
+                    break;
+                }
+                if built
+                    .iter()
+                    .any(|built| git_normalize(built) == git_normalize(&reference.name))
+                {
+                    continue;
+                }
+                if names.contains("_multibuild") {
+                    verdict.unknown(format!(
+                        "'{}' referenced in baselibs.conf names no built (sub)package in the spec text, and _multibuild flavour names are unjudged, so the baselibs rule is unjudged for it",
+                        reference.name
+                    ));
+                    continue;
+                }
+                verdict.finding(
+                    "baselibs-reference-not-built",
+                    format!(
+                        "'{}' referenced in baselibs.conf is not being built",
+                        reference.name
+                    ),
+                );
+            }
         }
-        if (names.contains("_multibuild") && verdict.unknowns_truncated())
-            || (!names.contains("_multibuild") && verdict.findings_truncated())
-        {
-            break;
-        }
-        if built
-            .iter()
-            .any(|built| git_normalize(built) == git_normalize(&reference))
-        {
-            continue;
-        }
-        if names.contains("_multibuild") {
-            verdict.unknown(format!(
-                "'{reference}' referenced in baselibs.conf names no built (sub)package in the spec text, and _multibuild flavour names are unjudged, so the baselibs rule is unjudged for it"
-            ));
-            continue;
-        }
-        verdict.finding(
-            "baselibs-reference-not-built",
-            format!("'{reference}' referenced in baselibs.conf is not being built"),
-        );
     }
 }
 
@@ -1996,6 +2026,44 @@ mod tests {
         let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
         assert!(
             verdict.unknowns.iter().any(|u| u.contains("baselibs")),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn baselibs_reference_grammar_shapes_are_judged() {
+        // The spec-model reference grammar: `package <name>`
+        // segments and `+name` are references, `targetarch`
+        // configuration is not, and an exotic line is unknown,
+        // never a silent pass.
+        let (mut names, mut contents) = clean_view();
+        contents.insert(
+            "foo.spec".to_string(),
+            "Name: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\n%package -n libfoo1\nSummary: l\n"
+                .to_string(),
+        );
+        names.insert("baselibs.conf".to_string());
+        contents.insert(
+            "baselibs.conf".to_string(),
+            "targetarch x86_64\narch ppc package libfoo1\n+libfoo1\n".to_string(),
+        );
+        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
+        assert_eq!(verdict, SourcePolicyVerdict::default(), "{verdict:?}");
+        contents.insert(
+            "baselibs.conf".to_string(),
+            "arch ppc package libgone\nfoo-<targettype>\n".to_string(),
+        );
+        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
+        assert_eq!(verdict.findings.len(), 1, "{verdict:?}");
+        assert!(
+            verdict.findings[0].message.contains("libgone"),
+            "{verdict:?}"
+        );
+        assert!(
+            verdict
+                .unknowns
+                .iter()
+                .any(|u| u.contains("baselibs.conf:2:")),
             "{verdict:?}"
         );
     }
