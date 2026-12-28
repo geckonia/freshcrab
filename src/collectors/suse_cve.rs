@@ -781,9 +781,12 @@ fn save_discovery_state(path: &Path, state: &DiscoveryState) -> Result<(), Strin
 /// with no vulnerability entries at all — the live shape
 /// for a public CVE with no SUSE product status yet, which
 /// also carries no product tree — judges clean with no
-/// hits only when its tracking id names the path CVE; a
-/// missing or mismatched tracking id, and vulnerability
-/// entries naming only a different CVE, stay unjudgeable.
+/// hits only when its tracking id names the path CVE and
+/// the product tree carries no Leap discovery candidate
+/// left unjudged by the absent entry; a missing or
+/// mismatched tracking id, a Leap candidate beside no
+/// vulnerability entry, and vulnerability entries naming
+/// only a different CVE, stay unjudgeable.
 fn judge_discovery_document(body: &str, cve: &CveId) -> Result<Vec<CachedHit>, ()> {
     let document: CsafDocument = serde_json::from_str(body).map_err(|_| ())?;
     if document.document.category != "csaf_vex" || document.document.csaf_version != "2.0" {
@@ -816,7 +819,7 @@ fn judge_discovery_document(body: &str, cve: &CveId) -> Result<Vec<CachedHit>, (
             .as_ref()
             .and_then(|tracking| tracking.id.as_deref())
             .is_some_and(|id| id.eq_ignore_ascii_case(cve.as_str()));
-        return if tracking_matches {
+        return if tracking_matches && candidates.is_empty() {
             Ok(Vec::new())
         } else {
             Err(())
@@ -1906,6 +1909,21 @@ mod tests {
   "document": {"category": "csaf_vex", "csaf_version": "2.0"}
 }"#;
         assert!(judge_discovery_document(body, &cve).is_err());
+        // A Leap discovery candidate in the product tree
+        // with no vulnerability entry judging it is not
+        // the live no-status shape (which carries no
+        // product tree): unjudgeable, never a clean
+        // no-hit masking a shape break.
+        let body = r#"{
+  "document": {"category": "csaf_vex", "csaf_version": "2.0",
+    "tracking": {"id": "CVE-2026-22222", "status": "interim"}},
+  "product_tree": {"relationships": [
+    {"category": "default_component_of",
+      "full_product_name": {"name": "foo as component of openSUSE Leap 16.0", "product_id": "openSUSE Leap 16.0:foo"},
+      "product_reference": "foo",
+      "relates_to_product_reference": "openSUSE Leap 16.0"}]}
+}"#;
+        assert!(judge_discovery_document(body, &cve).is_err(), "{body}");
     }
 
     #[test]
