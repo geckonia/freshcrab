@@ -2121,10 +2121,10 @@ The agent invokes the tools by name:
 | `spec-cleaner` | the spec cleaner | `spec-cleaner -i --remove-groups --suse-copyright <spec>` (full mode, final step) |
 | `geectl` | the OBS client | branch, build, and commit — through the daemon broker (`freshcrab worker-obs …`) in the opencode container, which holds no OBS credential, and through the geectl equivalents on a trusted Muse/external host; the worker never files (`geectl request file` is the submitter's, daemon-side) |
 | `ocr` | the review grader (open-code-review) | the agent runs it over the final diff |
-| opensuse-packaging-skill docs | the packaging skill (fetched at build time, tag v4.10.2) | read at `/usr/share/doc/freshcrab/opensuse-packaging-skill/` — `SKILL.md` first, then the `references/` section for the block in progress |
+| opensuse-packaging-skill docs | the packaging skill (fetched at build time, tag v4.12.1) | read at `/usr/share/doc/freshcrab/opensuse-packaging-skill/` — `SKILL.md` first, then the `references/` section for the block in progress |
 
 The skill docs are NOT in this repo. They are fetched at image build
-time from tag v4.10.2 of openSUSE/openSUSE-packaging-skill (see the
+time from tag v4.12.1 of openSUSE/openSUSE-packaging-skill (see the
 `ARG PACKAGING_SKILL_TAG` / `ARG PACKAGING_SKILL_SHA` in the Dockerfile —
 the build verifies the clone matches the pinned SHA, so a tag that moves
 fails the build) and copied into the image.
