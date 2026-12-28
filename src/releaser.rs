@@ -4,18 +4,20 @@
 //! Scaffold only. The role exists beside the updater and the
 //! maintainer so config, status, and decision types have one
 //! home, but no decision executes: the mode is disabled by
-//! default, dry-run records a would-do line, and live mode
-//! refuses at config load and again in [`execute`]. There is
-//! no OBS client in this module, so a decision cannot reach a
-//! forge from here. The audit record shape exists before
-//! execution does: [`record_decision`] pairs a decision with
-//! the gate verdicts it was judged under and the outcome,
-//! and the append-only audit store is the shape that record
-//! persists in. Nothing writes the store yet — no decision
-//! path records through it, and wiring a caller lands with
-//! execution. Execution and the gate checks themselves are
-//! unproven seams, tracked from the releaser issue; nothing
-//! here claims them.
+//! default, dry-run records a would-do line only when every
+//! gate verdict passed, and live mode refuses at config load
+//! and again in [`execute`]. There is no OBS client in this
+//! module, so a decision cannot reach a forge from here.
+//! [`judge_and_record`] is the one caller seam a decision
+//! path records through: it judges under the gate verdicts
+//! and appends the audit record; invalid data and an
+//! unreadable trail refuse before anything is written, and
+//! a write or fsync failure after that may leave the record
+//! written, whole or torn, with its durability unconfirmed,
+//! reported as an error, never a clean no-record. No daemon
+//! decision source calls it yet, and the gate checks
+//! themselves are unproven seams, tracked from the releaser
+//! issue; nothing here claims them.
 //! Deserializing a mode or a decision authorizes nothing:
 //! config load still refuses live, and [`execute`] still
 //! refuses live and invalid data, however the values were
@@ -53,8 +55,11 @@ impl Role {
 
 /// How far the releaser role may go. Disabled is the
 /// default and refuses every decision. Dry-run turns a
-/// decision into a would-do line and writes nothing. Live
-/// is named so the refusal is typed, not a missing variant:
+/// decision every gate passed into a would-do line — a
+/// failed or unproven gate refuses — and writes nothing
+/// itself; recording that outcome is [`judge_and_record`]'s
+/// audit append. Live is named so the refusal is typed,
+/// not a missing variant:
 /// config load refuses it and [`execute`] refuses it, until
 /// execution is proven and the refusal is lifted in code.
 #[derive(
@@ -293,6 +298,13 @@ pub enum ReleaserRefusal {
     Disabled,
     /// Live execution is not proven.
     NotProven,
+    /// A gate judged the decision and it failed; the
+    /// detail names the gate and its verdict detail.
+    GateFailed(String),
+    /// A gate could not judge the decision; the detail
+    /// names the gate and its verdict detail. Unproven is
+    /// a refusal, never a silent pass.
+    GateNotProven(String),
     /// The decision data is invalid; the detail names why.
     Invalid(String),
 }
@@ -303,6 +315,12 @@ impl fmt::Display for ReleaserRefusal {
             ReleaserRefusal::Disabled => write!(f, "releaser role is disabled"),
             ReleaserRefusal::NotProven => {
                 write!(f, "releaser live execution is not proven; refusing")
+            }
+            ReleaserRefusal::GateFailed(detail) => {
+                write!(f, "releaser gate failed: {detail}")
+            }
+            ReleaserRefusal::GateNotProven(detail) => {
+                write!(f, "releaser gate not proven: {detail}")
             }
             ReleaserRefusal::Invalid(detail) => write!(f, "invalid releaser decision: {detail}"),
         }
@@ -322,24 +340,74 @@ pub struct ReleaserWouldDo {
     pub(crate) line: String,
 }
 
-/// Decide what a decision may do under `mode`. Pure: no
-/// client, no file, no state. Disabled refuses, dry-run
-/// would-does, live refuses as not proven, and invalid
-/// data refuses under every mode. A caller that records
-/// the would-do line does so through the dry-run plan,
-/// which is the only write a dry run makes here.
+/// Decide what a decision may do under `mode`, judged by
+/// `gates`. Pure: no client, no file, no state. Invalid
+/// decision or gate data refuses under every mode, and a
+/// decision judged by no gate refuses as invalid data:
+/// unjudged never reads as judged. Disabled refuses and
+/// live refuses as not proven whatever the gates said.
+/// Dry-run would-does only when every gate passed: a
+/// failed gate refuses as failed and an unproven gate
+/// refuses as not proven, fail first when both stand, so
+/// no would-do line exists for a decision a gate did not
+/// pass. A caller that records the outcome does so
+/// through [`judge_and_record`].
 pub fn execute(
     mode: ReleaserMode,
     decision: &ReleaserDecision,
+    gates: &[GateVerdict],
 ) -> Result<ReleaserWouldDo, ReleaserRefusal> {
     decision.validate()?;
+    validate_gates(gates)?;
     match mode {
         ReleaserMode::Disabled => Err(ReleaserRefusal::Disabled),
-        ReleaserMode::DryRun => Ok(ReleaserWouldDo {
-            line: decision.plan_line(),
-        }),
         ReleaserMode::Live => Err(ReleaserRefusal::NotProven),
+        ReleaserMode::DryRun => {
+            for wanted in [GateVerdictKind::Fail, GateVerdictKind::NotProven] {
+                if let Some(gate) = gates.iter().find(|gate| gate.verdict == wanted) {
+                    let detail = format!("{}: {}", gate.gate, gate.detail.trim());
+                    return Err(match wanted {
+                        GateVerdictKind::Fail => ReleaserRefusal::GateFailed(detail),
+                        _ => ReleaserRefusal::GateNotProven(detail),
+                    });
+                }
+            }
+            Ok(ReleaserWouldDo {
+                line: decision.plan_line(),
+            })
+        }
     }
+}
+
+/// The gate-verdict shape bound, shared by [`execute`] and
+/// the audit record: at least one verdict, at most
+/// [`MAX_GATE_VERDICTS`], one per gate, each field bounded
+/// like a decision field.
+fn validate_gates(gates: &[GateVerdict]) -> Result<(), ReleaserRefusal> {
+    // A record with no gate verdicts reads as judged when
+    // nothing judged it; the trail records verdicts or it
+    // does not record.
+    if gates.is_empty() {
+        return Err(ReleaserRefusal::Invalid(
+            "a decision must carry at least one gate verdict".to_string(),
+        ));
+    }
+    if gates.len() > MAX_GATE_VERDICTS {
+        return Err(ReleaserRefusal::Invalid(format!(
+            "a decision must carry at most {MAX_GATE_VERDICTS} gate verdicts"
+        )));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for gate in gates {
+        gate.validate()?;
+        if !seen.insert(gate.gate.as_str()) {
+            return Err(ReleaserRefusal::Invalid(format!(
+                "duplicate gate verdict for {}",
+                gate.gate
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// One gate's verdict on a decision, as recorded in the
@@ -451,36 +519,18 @@ pub struct AuditRecord {
 
 impl AuditRecord {
     fn validate(&self) -> Result<(), ReleaserRefusal> {
-        self.decision.validate()?;
-        // A record with no gate verdicts reads as judged
-        // when nothing judged it; the trail records verdicts
-        // or it does not record.
-        if self.gates.is_empty() {
-            return Err(ReleaserRefusal::Invalid(
-                "audit record must carry at least one gate verdict".to_string(),
-            ));
-        }
-        if self.gates.len() > MAX_GATE_VERDICTS {
-            return Err(ReleaserRefusal::Invalid(format!(
-                "audit record must carry at most {MAX_GATE_VERDICTS} gate verdicts"
-            )));
-        }
-        let mut seen = std::collections::HashSet::new();
-        for gate in &self.gates {
-            gate.validate()?;
-            if !seen.insert(gate.gate.as_str()) {
-                return Err(ReleaserRefusal::Invalid(format!(
-                    "duplicate gate verdict for {}",
-                    gate.gate
-                )));
-            }
-        }
         // The outcome must be the one `execute` derives for
-        // this mode and decision: a record claiming a
-        // would-do while disabled, or a refusal dry-run
+        // this mode, decision, and gate verdicts: a record
+        // claiming a would-do while disabled or under a
+        // failed or unproven gate, or a refusal dry-run
         // would not make, is forged history and refuses.
-        let expected = match execute(self.mode, &self.decision) {
+        // Invalid decision or gate data refuses here too,
+        // through the same derivation.
+        let expected = match execute(self.mode, &self.decision, &self.gates) {
             Ok(would) => DecisionOutcome::WouldDo { line: would.line },
+            Err(ReleaserRefusal::Invalid(detail)) => {
+                return Err(ReleaserRefusal::Invalid(detail));
+            }
             Err(refusal) => DecisionOutcome::Refused {
                 reason: refusal.to_string(),
             },
@@ -506,7 +556,7 @@ pub fn record_decision(
     decision: ReleaserDecision,
     gates: Vec<GateVerdict>,
 ) -> Result<AuditRecord, ReleaserRefusal> {
-    let outcome = match execute(mode, &decision) {
+    let outcome = match execute(mode, &decision, &gates) {
         Ok(would) => DecisionOutcome::WouldDo { line: would.line },
         Err(ReleaserRefusal::Invalid(detail)) => {
             return Err(ReleaserRefusal::Invalid(detail));
@@ -529,13 +579,16 @@ pub fn record_decision(
 /// Append one audit record as a JSON line, fsynced before
 /// returning: an audit trail that loses its last record to a
 /// crash is worse than none. The file is created `0600` on
-/// Unix and its parent directory fsynced on creation;
+/// Unix and its parent directory fsynced on the first record;
 /// existing content is never rewritten. The existing store
 /// is validated first — a torn, malformed, forged, or
 /// oversized trail refuses the append loud, never an `Ok`
 /// into a store [`load_audit_records`] would refuse whole,
 /// and a record older than the trail's last refuses so the
-/// trail stays in recorded order. Appends are the single
+/// trail stays in recorded order. A write or fsync failure
+/// after validation may leave the record written, whole or
+/// torn, with its durability unconfirmed; it is reported
+/// as an error, never as no record. Appends are the single
 /// writer's step: a caller serializes them, as the daemon
 /// will when a decision path records.
 pub fn append_audit_record(path: &Path, record: &AuditRecord) -> Result<(), String> {
@@ -688,6 +741,86 @@ pub fn load_audit_records(path: &Path) -> Result<Vec<AuditRecord>, String> {
     Ok(records)
 }
 
+/// Judge `decision` under `mode` and `gates` and append
+/// the audit record to the store at `path`, returning the
+/// record persisted. The one caller seam a decision path
+/// records through, so a decision cannot be judged
+/// without being recorded or recorded without being
+/// judged: invalid data records nothing, a refusal is
+/// recorded as the refusal it is, and a torn, malformed,
+/// forged, or oversized trail refuses before anything is
+/// written, so no caller reports a decision recorded into
+/// a store that cannot be read back. A failure during or
+/// after the write itself — a partial write, the file
+/// fsync, or the parent-directory fsync on the first
+/// record — is different: the record may already stand in
+/// the trail, whole or torn, with its durability
+/// unconfirmed, so a caller must read the trail back
+/// before retrying, never retry blind and duplicate it.
+/// Appends are the single writer's step: a caller
+/// serializes them. Nothing here contacts a forge; a
+/// would-do record is a dry-run plan line, not an action.
+pub fn judge_and_record(
+    path: &Path,
+    recorded_at: u64,
+    mode: ReleaserMode,
+    decision: ReleaserDecision,
+    gates: Vec<GateVerdict>,
+) -> Result<AuditRecord, String> {
+    let record = record_decision(recorded_at, mode, decision, gates)
+        .map_err(|refusal| refusal.to_string())?;
+    append_audit_record(path, &record)?;
+    Ok(record)
+}
+
+/// The audit store path beside the queue store: a sibling
+/// `releaser-audit.jsonl`, in the `.dry-run` shadow fork
+/// when `shadow` selects that namespace, like the queue
+/// store and the budget ledger beside it. One spelling,
+/// shared by the status read and any decision path that
+/// records, so the trail read is the trail written.
+pub fn audit_path_for_mode(queue_path: &str, shadow: bool) -> std::path::PathBuf {
+    let live = Path::new(queue_path).with_file_name("releaser-audit.jsonl");
+    if shadow {
+        crate::dry_run::shadow_path(&live)
+    } else {
+        live
+    }
+}
+
+/// The audit line the status section carries: how many
+/// decisions the trail records and what the last one did,
+/// or the unreadable trail named as such — never an empty
+/// trail presented where a torn one stands. Both the error
+/// text and the last outcome flatten through
+/// `notify::strip_newlines`, the status verdict's strip:
+/// validated fields are control- and format-free but may
+/// carry U+2028/U+2029 line separators (a decline reason, a
+/// gate detail), and a path in the error may carry
+/// anything, so neither can forge a status line.
+pub fn audit_status_line(trail: &Result<Vec<AuditRecord>, String>) -> String {
+    match trail {
+        Err(error) => format!(
+            "audit: unreadable: {}\n",
+            crate::notify::strip_newlines(error)
+        ),
+        Ok(records) if records.is_empty() => "audit: no records recorded\n".to_string(),
+        Ok(records) => {
+            let last = records.last().expect("non-empty trail checked above");
+            let outcome = crate::notify::strip_newlines(&match &last.outcome {
+                DecisionOutcome::WouldDo { line } => line.clone(),
+                DecisionOutcome::Refused { reason } => format!("refused: {reason}"),
+            });
+            format!(
+                "audit: {} record(s); last: {} at {}: {outcome}\n",
+                records.len(),
+                last.decision.kind(),
+                last.recorded_at,
+            )
+        }
+    }
+}
+
 /// The status section for the role: the configured mode
 /// and what execution does under it, stated plainly. The
 /// section renders under every mode, disabled included,
@@ -729,6 +862,14 @@ mod tests {
         ]
     }
 
+    fn passing_gates() -> Vec<GateVerdict> {
+        vec![GateVerdict {
+            gate: "installcheck".to_string(),
+            verdict: GateVerdictKind::Pass,
+            detail: "merged repo installs clean".to_string(),
+        }]
+    }
+
     #[test]
     fn roles_label_in_pipeline_order() {
         let labels: Vec<&str> = Role::ALL.iter().map(|role| role.label()).collect();
@@ -740,7 +881,7 @@ mod tests {
         assert_eq!(ReleaserMode::default(), ReleaserMode::Disabled);
         for decision in sample_decisions() {
             assert_eq!(
-                execute(ReleaserMode::Disabled, &decision),
+                execute(ReleaserMode::Disabled, &decision, &passing_gates()),
                 Err(ReleaserRefusal::Disabled),
                 "{} must refuse while disabled",
                 decision.kind()
@@ -752,7 +893,7 @@ mod tests {
     fn live_mode_refuses_every_decision_as_not_proven() {
         for decision in sample_decisions() {
             assert_eq!(
-                execute(ReleaserMode::Live, &decision),
+                execute(ReleaserMode::Live, &decision, &passing_gates()),
                 Err(ReleaserRefusal::NotProven),
                 "{} must refuse live",
                 decision.kind()
@@ -785,7 +926,7 @@ mod tests {
         let before = entries(dir.path());
         let dry = crate::dry_run::DryRun::new(true);
         for decision in sample_decisions() {
-            let would = execute(ReleaserMode::DryRun, &decision).unwrap();
+            let would = execute(ReleaserMode::DryRun, &decision, &passing_gates()).unwrap();
             assert_eq!(would.line, decision.plan_line());
             assert!(would.line.starts_with("releaser would "), "{}", would.line);
             dry.note(&would.line);
@@ -828,7 +969,10 @@ mod tests {
                 ReleaserMode::Live,
             ] {
                 assert!(
-                    matches!(execute(mode, &decision), Err(ReleaserRefusal::Invalid(_))),
+                    matches!(
+                        execute(mode, &decision, &passing_gates()),
+                        Err(ReleaserRefusal::Invalid(_))
+                    ),
                     "{decision:?} must refuse under {}",
                     mode.label()
                 );
@@ -926,7 +1070,10 @@ mod tests {
                 ReleaserMode::Live,
             ] {
                 assert!(
-                    matches!(execute(mode, &decision), Err(ReleaserRefusal::Invalid(_))),
+                    matches!(
+                        execute(mode, &decision, &passing_gates()),
+                        Err(ReleaserRefusal::Invalid(_))
+                    ),
                     "{decision:?} must refuse under {}",
                     mode.label()
                 );
@@ -946,7 +1093,7 @@ mod tests {
         for decision in overlong {
             assert!(
                 matches!(
-                    execute(ReleaserMode::DryRun, &decision),
+                    execute(ReleaserMode::DryRun, &decision, &passing_gates()),
                     Err(ReleaserRefusal::Invalid(_))
                 ),
                 "{decision:?} must refuse as overlong"
@@ -957,7 +1104,7 @@ mod tests {
             request: "1".repeat(256),
             reason: "x".repeat(4096),
         };
-        assert!(execute(ReleaserMode::DryRun, &at_bound).is_ok());
+        assert!(execute(ReleaserMode::DryRun, &at_bound, &passing_gates()).is_ok());
     }
 
     #[test]
@@ -983,7 +1130,10 @@ mod tests {
         let mode: ReleaserMode = serde_json::from_str(r#""live""#).unwrap();
         assert_eq!(mode, ReleaserMode::Live);
         assert!(mode.validate_config().is_err());
-        assert_eq!(execute(mode, &decision), Err(ReleaserRefusal::NotProven));
+        assert_eq!(
+            execute(mode, &decision, &passing_gates()),
+            Err(ReleaserRefusal::NotProven)
+        );
         assert!(serde_json::from_str::<ReleaserMode>(r#""enabled""#).is_err());
         assert!(serde_json::from_str::<Role>(r#""admin""#).is_err());
     }
@@ -1009,7 +1159,7 @@ mod tests {
             1_700_000_000,
             ReleaserMode::DryRun,
             sample_decisions().remove(0),
-            gates.clone(),
+            passing_gates(),
         )
         .unwrap();
         assert!(matches!(dry.outcome, DecisionOutcome::WouldDo { .. }));
@@ -1194,6 +1344,211 @@ mod tests {
         )
         .unwrap();
         assert!(load_audit_records(&path).is_err());
+    }
+
+    #[test]
+    fn dry_run_refuses_when_a_gate_fails_or_is_not_proven() {
+        // A would-do under a failed or unproven gate is
+        // fail-open: dry-run judges only when every gate
+        // passed, and the refusal is what the trail records.
+        for verdict in [GateVerdictKind::Fail, GateVerdictKind::NotProven] {
+            let record = record_decision(
+                1,
+                ReleaserMode::DryRun,
+                sample_decisions().remove(0),
+                vec![GateVerdict {
+                    gate: "installcheck".to_string(),
+                    verdict,
+                    detail: "merged repo does not install".to_string(),
+                }],
+            )
+            .unwrap();
+            assert!(
+                matches!(record.outcome, DecisionOutcome::Refused { .. }),
+                "{verdict:?} must refuse, got {:?}",
+                record.outcome
+            );
+        }
+        // Fail stands before not-proven whatever the order,
+        // and the recorded reason names the failing gate.
+        let record = record_decision(
+            2,
+            ReleaserMode::DryRun,
+            sample_decisions().remove(0),
+            vec![
+                GateVerdict {
+                    gate: "build-cycles".to_string(),
+                    verdict: GateVerdictKind::NotProven,
+                    detail: "no cycle evidence yet".to_string(),
+                },
+                GateVerdict {
+                    gate: "installcheck".to_string(),
+                    verdict: GateVerdictKind::Fail,
+                    detail: "merged repo does not install".to_string(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            record.outcome,
+            DecisionOutcome::Refused {
+                reason: "releaser gate failed: installcheck: merged repo does not install"
+                    .to_string(),
+            }
+        );
+        // A would-do claimed under a failed gate is forged
+        // history: the append refuses it and writes nothing.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("releaser-audit.jsonl");
+        let forged = AuditRecord {
+            outcome: DecisionOutcome::WouldDo {
+                line: "releaser would accept request 123".to_string(),
+            },
+            ..record
+        };
+        assert!(append_audit_record(&path, &forged).is_err());
+        assert_eq!(load_audit_records(&path).unwrap(), Vec::new());
+        // Ungated is unjudged: no verdicts refuses as
+        // invalid data under dry-run too, never a would-do.
+        assert!(matches!(
+            execute(ReleaserMode::DryRun, &sample_decisions().remove(0), &[]),
+            Err(ReleaserRefusal::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn judge_and_record_persists_the_outcome_or_refuses_before_writing() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("releaser-audit.jsonl");
+        // Dry-run all-pass: the would-do record persists
+        // and reads back as the trail.
+        let would = judge_and_record(
+            &path,
+            100,
+            ReleaserMode::DryRun,
+            sample_decisions().remove(0),
+            passing_gates(),
+        )
+        .unwrap();
+        assert!(matches!(would.outcome, DecisionOutcome::WouldDo { .. }));
+        // Disabled: the refusal persists as a refusal.
+        let refused = judge_and_record(
+            &path,
+            160,
+            ReleaserMode::Disabled,
+            sample_decisions().remove(3),
+            passing_gates(),
+        )
+        .unwrap();
+        assert!(matches!(refused.outcome, DecisionOutcome::Refused { .. }));
+        assert_eq!(load_audit_records(&path).unwrap(), vec![would, refused]);
+        let good = std::fs::read(&path).unwrap();
+        // Invalid data records nothing, byte-identical.
+        assert!(
+            judge_and_record(
+                &path,
+                200,
+                ReleaserMode::DryRun,
+                ReleaserDecision::Accept {
+                    request: String::new(),
+                },
+                passing_gates(),
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), good);
+        // A torn trail refuses before writing: no record
+        // reported recorded into a store that cannot be
+        // read back, and the trail stands untouched.
+        std::fs::write(&path, "{torn").unwrap();
+        assert!(
+            judge_and_record(
+                &path,
+                200,
+                ReleaserMode::DryRun,
+                sample_decisions().remove(0),
+                passing_gates(),
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{torn");
+    }
+
+    #[test]
+    fn audit_path_sits_beside_the_queue_store_and_shadows_with_it() {
+        assert_eq!(
+            audit_path_for_mode("/state/queue.json", false),
+            std::path::PathBuf::from("/state/releaser-audit.jsonl")
+        );
+        assert_eq!(
+            audit_path_for_mode("/state/queue.json", true),
+            std::path::PathBuf::from("/state/releaser-audit.jsonl.dry-run")
+        );
+        assert_eq!(
+            audit_path_for_mode("queue.json", false),
+            std::path::PathBuf::from("releaser-audit.jsonl")
+        );
+    }
+
+    #[test]
+    fn audit_status_line_names_empty_last_and_unreadable_trails() {
+        assert_eq!(
+            audit_status_line(&Ok(Vec::new())),
+            "audit: no records recorded\n"
+        );
+        let record = record_decision(
+            100,
+            ReleaserMode::DryRun,
+            sample_decisions().remove(0),
+            passing_gates(),
+        )
+        .unwrap();
+        assert_eq!(
+            audit_status_line(&Ok(vec![record])),
+            "audit: 1 record(s); last: accept at 100: releaser would accept request 123\n"
+        );
+        // An unreadable trail never reads as an empty one,
+        // and its error cannot forge a status line: line
+        // separators U+2028/U+2029 flatten with the controls
+        // and bidi overrides, not only the latter.
+        let line = audit_status_line(&Err(
+            "torn\nforged\u{202e}\u{2028}still\u{2029}: ok".to_string()
+        ));
+        assert_eq!(line, "audit: unreadable: tornforgedstill: ok\n");
+        // A validated decline reason may carry U+2028/U+2029
+        // (neither control nor format), so the last outcome
+        // flattens them too, would-do and refused alike.
+        let decline = record_decision(
+            100,
+            ReleaserMode::DryRun,
+            ReleaserDecision::Decline {
+                request: "123".to_string(),
+                reason: "not\u{2028}ready\u{2029}yet".to_string(),
+            },
+            passing_gates(),
+        )
+        .unwrap();
+        assert_eq!(
+            audit_status_line(&Ok(vec![decline])),
+            "audit: 1 record(s); last: decline at 100: \
+             releaser would decline request 123: notreadyyet\n"
+        );
+        let refused = record_decision(
+            100,
+            ReleaserMode::DryRun,
+            sample_decisions().remove(0),
+            vec![GateVerdict {
+                gate: "installcheck".to_string(),
+                verdict: GateVerdictKind::Fail,
+                detail: "broken\u{2028}repo\u{2029}here".to_string(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            audit_status_line(&Ok(vec![refused])),
+            "audit: 1 record(s); last: accept at 100: refused: \
+             releaser gate failed: installcheck: brokenrepohere\n"
+        );
     }
 
     #[test]
