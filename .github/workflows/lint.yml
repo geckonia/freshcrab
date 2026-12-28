@@ -4,19 +4,27 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
 
-# Pull request and non-main, non-tag push runs cancel
-# superseded runs on the same ref. Main-push runs get a
-# per-run group, so they are never cancelled or queued
-# behind another run.
+# A newer pull request or branch run, main included, cancels
+# the superseded run on the same ref: the newest main tree
+# contains every earlier merge, so adjudicating it alone is
+# enough. Scheduled, tag, and release runs get a per-run
+# group, so they never cancel or queue behind another run.
 concurrency:
   group: >-
     ${{ github.workflow }}-${{ github.ref }}${{
-    !(github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/'))) && format('-{0}', github.run_id) || '' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/')) }}
+    !(github.event_name == 'pull_request' ||
+    (github.event_name == 'push' &&
+    !startsWith(github.ref, 'refs/tags/'))) &&
+    format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request' ||
+    (github.event_name == 'push' &&
+    !startsWith(github.ref, 'refs/tags/')) }}
 
 jobs:
   # One lint job: actionlint with shellcheck, typos, the narration
@@ -49,7 +57,7 @@ jobs:
       # reads added comment lines in the diff and every comment in
       # the tree. Generated man pages and shell completions are
       # listed in .narration-allowlist.
-      - uses: geckonia/shared-ci-actions/lint@8f58d2dc8ae6ba5a636d95e5dc8ca436df10a67d # v3.3.1
+      - uses: geckonia/shared-ci-actions/lint@9ce6c5a0d8d8fa15b961e4dd05f2f1540d71ce8b # v3.4.0
         with:
           checks: actionlint,typos,narration,dependency-review
           shellcheck-globs: "scripts/*.sh .github/workflows/*.sh"

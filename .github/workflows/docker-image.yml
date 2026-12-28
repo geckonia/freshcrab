@@ -52,6 +52,7 @@ on:
       - '!v*.*.*-*'
       - '!v*.*.*.*'
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     # Every path the Dockerfile copies, plus this workflow: a
     # change to the build job itself must retrigger it. The
     # validate job gates main pushes on the same list.
@@ -75,15 +76,22 @@ on:
 permissions:
   contents: read
 
-# Pull request and non-main, non-tag push runs cancel
-# superseded runs on the same ref. Main-push and tag
-# runs get a per-run group, so they are never cancelled
-# or queued behind another run.
+# A newer pull request or branch run, main included, cancels
+# the superseded run on the same ref: the newest main tree
+# contains every earlier merge, so adjudicating it alone is
+# enough. Scheduled, tag, and release runs get a per-run
+# group, so they never cancel or queue behind another run.
 concurrency:
   group: >-
     ${{ github.workflow }}-${{ github.ref }}${{
-    !(github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/'))) && format('-{0}', github.run_id) || '' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/')) }}
+    !(github.event_name == 'pull_request' ||
+    (github.event_name == 'push' &&
+    !startsWith(github.ref, 'refs/tags/'))) &&
+    format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request' ||
+    (github.event_name == 'push' &&
+    !startsWith(github.ref, 'refs/tags/')) }}
 
 jobs:
   # The same release validation release.yml's check-version runs, so
@@ -180,7 +188,7 @@ jobs:
       # inheriting it, so no member can ship beside a root it does
       # not match, and requires the tag commit to be main's tip.
       # Tag pushes only: other events have no version.
-      - uses: geckonia/shared-ci-actions/check-version@8f58d2dc8ae6ba5a636d95e5dc8ca436df10a67d # v3.3.1
+      - uses: geckonia/shared-ci-actions/check-version@9ce6c5a0d8d8fa15b961e4dd05f2f1540d71ce8b # v3.4.0
         if: github.ref_type == 'tag'
         with:
           version: ${{ steps.version.outputs.version }}
@@ -194,10 +202,13 @@ jobs:
           sha: ${{ github.sha }}
 
   build:
+    name: ${{ github.event.pull_request.draft && 'build (draft)' || 'build' }}
     needs: validate
-    # Skip only on the gate's explicit false: a missing or
-    # unexpected build output builds, never silently skips.
-    if: needs.validate.outputs.build != 'false'
+    # Skip only on the gate's explicit false or a draft pull
+    # request: a missing or unexpected build output builds,
+    # never silently skips. ready_for_review re-triggers the
+    # build under the plain name.
+    if: needs.validate.outputs.build != 'false' && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -215,7 +226,7 @@ jobs:
       # runs restore nothing, so the published image builds
       # cold.
       - name: Build image
-        uses: geckonia/shared-ci-actions/docker-build@8f58d2dc8ae6ba5a636d95e5dc8ca436df10a67d # v3.3.1
+        uses: geckonia/shared-ci-actions/docker-build@9ce6c5a0d8d8fa15b961e4dd05f2f1540d71ce8b # v3.4.0
         with:
           context: .
           tags: freshcrab:ci
@@ -313,7 +324,7 @@ jobs:
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       # Attest the pushed image's build provenance and push the
       # bundle to the registry beside it.
-      - uses: geckonia/shared-ci-actions/attest-provenance@8f58d2dc8ae6ba5a636d95e5dc8ca436df10a67d # v3.3.1
+      - uses: geckonia/shared-ci-actions/attest-provenance@9ce6c5a0d8d8fa15b961e4dd05f2f1540d71ce8b # v3.4.0
         with:
           subject-name: ghcr.io/geckonia/freshcrab
           subject-digest: ${{ steps.push.outputs.digest }}

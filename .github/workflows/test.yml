@@ -2,6 +2,7 @@ name: test
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   # Manual dispatch for ad-hoc runs. The skill-tag-bump job
@@ -12,20 +13,31 @@ on:
 permissions:
   contents: read
 
-# Pull request, non-main non-tag push, and non-main workflow
-# dispatch runs cancel superseded runs on the same ref.
-# Main-push and main dispatch runs get a per-run group, so
-# they are never cancelled or queued behind another run. A
-# re-dispatch off main supersedes the earlier dispatch run on
-# the same branch ref. Dispatch runs use the branch ref while
-# pull request runs use the merge ref, so a dispatch run and a
-# later pull request run execute side by side and both report
-# checks.
+# A newer pull request or branch run, main included, cancels
+# the superseded run on the same ref: the newest main tree
+# contains every earlier merge, so adjudicating it alone is
+# enough. A non-main workflow dispatch run cancels the
+# superseded dispatch run on the same branch ref; a main
+# dispatch run gets a per-run group, so it never cancels or
+# queues behind the main push run sharing its ref. Dispatch
+# runs use the branch ref while pull request runs use the
+# merge ref, so a dispatch run and a later pull request run
+# execute side by side and both report checks.
 concurrency:
   group: >-
     ${{ github.workflow }}-${{ github.ref }}${{
-    !(github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main')) && format('-{0}', github.run_id) || '' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main') }}
+    !(github.event_name == 'pull_request' ||
+    (github.event_name == 'push' &&
+    !startsWith(github.ref, 'refs/tags/')) ||
+    (github.event_name == 'workflow_dispatch' &&
+    github.ref != 'refs/heads/main')) &&
+    format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request' ||
+    (github.event_name == 'push' &&
+    !startsWith(github.ref, 'refs/tags/')) ||
+    (github.event_name == 'workflow_dispatch' &&
+    github.ref != 'refs/heads/main') }}
 
 jobs:
   test:
@@ -82,7 +94,7 @@ jobs:
         run: python3 scripts/check-image-paths-test.py
       - name: Check the image path lists stay aligned
         run: python3 scripts/check-image-paths.py
-      - uses: geckonia/shared-ci-actions/rust-checks@8f58d2dc8ae6ba5a636d95e5dc8ca436df10a67d # v3.3.1
+      - uses: geckonia/shared-ci-actions/rust-checks@9ce6c5a0d8d8fa15b961e4dd05f2f1540d71ce8b # v3.4.0
         with:
           toolchain: stable
           components: rustfmt, clippy
@@ -99,7 +111,7 @@ jobs:
       # mask the policy result.
       - name: rust-deny
         if: ${{ !cancelled() }}
-        uses: geckonia/shared-ci-actions/rust-deny@8f58d2dc8ae6ba5a636d95e5dc8ca436df10a67d # v3.3.1
+        uses: geckonia/shared-ci-actions/rust-deny@9ce6c5a0d8d8fa15b961e4dd05f2f1540d71ce8b # v3.4.0
       # The man pages and shell completions are checked in under
       # {man,completions}; regenerate them from the clap Command and
       # fail if the committed assets drifted. Matches geectl's
@@ -108,13 +120,13 @@ jobs:
       # read-rust-version step, which also exports RUSTUP_TOOLCHAIN so
       # the derived version outranks the `stable` channel in
       # rust-toolchain.toml.
-      - uses: geckonia/shared-ci-actions/read-rust-version@8f58d2dc8ae6ba5a636d95e5dc8ca436df10a67d # v3.3.1
+      - uses: geckonia/shared-ci-actions/read-rust-version@9ce6c5a0d8d8fa15b961e4dd05f2f1540d71ce8b # v3.4.0
         if: ${{ !cancelled() }}
         id: toolchain
       # The generator tests only exist behind `--features gen`, and no
       # other job enables it: run them here, and lint the bin, so the
       # generator stays covered in CI.
-      - uses: geckonia/shared-ci-actions/rust-checks@8f58d2dc8ae6ba5a636d95e5dc8ca436df10a67d # v3.3.1
+      - uses: geckonia/shared-ci-actions/rust-checks@9ce6c5a0d8d8fa15b961e4dd05f2f1540d71ce8b # v3.4.0
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         env:
           RUSTFLAGS: -D warnings
@@ -129,7 +141,7 @@ jobs:
       # assets differ: a clap change must regenerate man/ and
       # completions/ in the same PR. Regenerate locally with
       # `cargo run --features gen --bin freshcrab-gen` and commit the result.
-      - uses: geckonia/shared-ci-actions/assets-drift@8f58d2dc8ae6ba5a636d95e5dc8ca436df10a67d # v3.3.1
+      - uses: geckonia/shared-ci-actions/assets-drift@9ce6c5a0d8d8fa15b961e4dd05f2f1540d71ce8b # v3.4.0
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         env:
           RUSTFLAGS: -D warnings
@@ -140,7 +152,12 @@ jobs:
   # toolchain breaks. rust-toolchain.toml outranks the dtolnay default, so
   # the beta toolchain is selected via RUSTUP_TOOLCHAIN at job level and
   # asserted by the shared action. Matches rpmcrab's rust-beta job.
+  # Draft pull requests skip this leg; ready_for_review re-triggers
+  # the full matrix, and the name expression keeps the skipped leg
+  # from reporting under the plain name.
   rust-beta:
+    name: ${{ github.event.pull_request.draft && 'rust-beta (draft)' || 'rust-beta' }}
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     continue-on-error: true
@@ -150,7 +167,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/rust-checks@8f58d2dc8ae6ba5a636d95e5dc8ca436df10a67d # v3.3.1
+      - uses: geckonia/shared-ci-actions/rust-checks@9ce6c5a0d8d8fa15b961e4dd05f2f1540d71ce8b # v3.4.0
         with:
           toolchain: beta
           components: rustfmt, clippy
@@ -161,22 +178,27 @@ jobs:
 
   # Minimum supported Rust version, read from Cargo.toml `rust-version`
   # and enforced here. Matches rpmcrab's rust-msrv job (minus its RPM
-  # toolchain install, which freshcrab does not need).
+  # toolchain install, which freshcrab does not need). Draft pull
+  # requests skip this leg; ready_for_review re-triggers the full
+  # matrix, and the name expression keeps the skipped leg from
+  # reporting under the required name.
   rust-msrv:
+    name: ${{ github.event.pull_request.draft && 'rust-msrv (draft)' || 'rust-msrv' }}
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/read-rust-version@8f58d2dc8ae6ba5a636d95e5dc8ca436df10a67d # v3.3.1
+      - uses: geckonia/shared-ci-actions/read-rust-version@9ce6c5a0d8d8fa15b961e4dd05f2f1540d71ce8b # v3.4.0
         id: msrv
       # cargo check, not build, over --all-targets: an MSRV break in test
       # code or a dev-dependency otherwise passes here and only bites a
       # contributor. --locked is intentional: the check runs against the
       # exact locked dependency set, so a failure is a real MSRV break
       # (the lockfile is version 4, readable by cargo 1.100.1).
-      - uses: geckonia/shared-ci-actions/rust-checks@8f58d2dc8ae6ba5a636d95e5dc8ca436df10a67d # v3.3.1
+      - uses: geckonia/shared-ci-actions/rust-checks@9ce6c5a0d8d8fa15b961e4dd05f2f1540d71ce8b # v3.4.0
         with:
           toolchain: ${{ steps.msrv.outputs.value }}
           checks: check
@@ -190,8 +212,11 @@ jobs:
   # which fails when the checks ran and failed and warns when they did
   # not run. The distinct display name keeps this raw leg out of the
   # required rust-macos status context, which the verdict job carries.
+  # Draft pull requests skip this leg and its verdict;
+  # ready_for_review re-triggers the full matrix.
   rust-macos:
-    name: rust-macos-leg
+    name: ${{ github.event.pull_request.draft && 'rust-macos-leg (draft)' || 'rust-macos-leg' }}
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: macos-latest
     timeout-minutes: 30
     continue-on-error: true
@@ -201,7 +226,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/rust-checks@8f58d2dc8ae6ba5a636d95e5dc8ca436df10a67d # v3.3.1
+      - uses: geckonia/shared-ci-actions/rust-checks@9ce6c5a0d8d8fa15b961e4dd05f2f1540d71ce8b # v3.4.0
         id: checks
         with:
           toolchain: stable
@@ -219,13 +244,13 @@ jobs:
   # macOS leg under the existing rust-macos context: a checks
   # failure fails it, a runner cancellation warns and passes.
   rust-macos-verdict:
-    name: rust-macos
+    name: ${{ github.event.pull_request.draft && 'rust-macos (draft)' || 'rust-macos' }}
     needs: rust-macos
-    if: always()
+    if: always() && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: geckonia/shared-ci-actions/gate@8f58d2dc8ae6ba5a636d95e5dc8ca436df10a67d # v3.3.1
+      - uses: geckonia/shared-ci-actions/gate@9ce6c5a0d8d8fa15b961e4dd05f2f1540d71ce8b # v3.4.0
         with:
           results: success
           infra-results: >-
