@@ -607,7 +607,46 @@ pub fn append_audit_record(path: &Path, record: &AuditRecord) -> Result<(), Stri
     record.validate().map_err(|refusal| refusal.to_string())?;
     let mut line = serde_json::to_string(record).map_err(|err| err.to_string())?;
     line.push('\n');
-    let existing = load_audit_records(path)?;
+    // One opened fd carries validation and the append: the
+    // path is never reopened between checking the trail and
+    // writing to it, so an entry swapped in the state
+    // directory after validation (a symlink to a file
+    // elsewhere, a FIFO) cannot redirect the record or its
+    // chmod. `O_NOFOLLOW` refuses a symlink at open,
+    // `O_NONBLOCK` keeps a FIFO from blocking it, and the
+    // fstat re-check judges the opened file, not the name.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|err| format!("open releaser audit {}: {err}", path.display()))?;
+    let opened = file
+        .metadata()
+        .map_err(|err| format!("stat releaser audit {}: {err}", path.display()))?;
+    if !opened.file_type().is_file() {
+        return Err(format!(
+            "releaser audit {} is not a regular file",
+            path.display()
+        ));
+    }
+    let existing_len = opened.len();
+    if existing_len > MAX_AUDIT_BYTES {
+        return Err(format!(
+            "releaser audit {} exceeds {MAX_AUDIT_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::take(&mut file, MAX_AUDIT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("read releaser audit {}: {err}", path.display()))?;
+    let existing = parse_audit_records(path, bytes)?;
     if let Some(last) = existing.last()
         && record.recorded_at < last.recorded_at
     {
@@ -618,13 +657,6 @@ pub fn append_audit_record(path: &Path, record: &AuditRecord) -> Result<(), Stri
             last.recorded_at
         ));
     }
-    let existing_len = match std::fs::metadata(path) {
-        Ok(metadata) => metadata.len(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(err) => {
-            return Err(format!("stat releaser audit {}: {err}", path.display()));
-        }
-    };
     if existing_len + line.len() as u64 > MAX_AUDIT_BYTES {
         return Err(format!(
             "releaser audit {} would exceed {MAX_AUDIT_BYTES} bytes; refusing to append",
@@ -635,16 +667,6 @@ pub fn append_audit_record(path: &Path, record: &AuditRecord) -> Result<(), Stri
     // as much as a created one: its first record is the
     // one a crash could lose with the directory entry.
     let first_record = existing_len == 0;
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
-        .map_err(|err| format!("open releaser audit {}: {err}", path.display()))?;
     // A pre-existing store with looser permissions is
     // tightened to the creation mode, never left readable.
     #[cfg(unix)]
@@ -701,12 +723,47 @@ pub fn load_audit_records(path: &Path) -> Result<Vec<AuditRecord>, String> {
             path.display()
         ));
     }
-    let file = std::fs::File::open(path)
+    // The pre-check above judges the name; the open must
+    // judge the file: `O_NOFOLLOW` refuses an entry swapped
+    // for a symlink after the check, `O_NONBLOCK` keeps a
+    // swapped-in FIFO from blocking, and the fstat re-check
+    // refuses anything the swap left non-regular.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
         .map_err(|err| format!("open releaser audit {}: {err}", path.display()))?;
+    let opened = file
+        .metadata()
+        .map_err(|err| format!("stat releaser audit {}: {err}", path.display()))?;
+    if !opened.file_type().is_file() {
+        return Err(format!(
+            "releaser audit {} is not a regular file",
+            path.display()
+        ));
+    }
+    if opened.len() > MAX_AUDIT_BYTES {
+        return Err(format!(
+            "releaser audit {} exceeds {MAX_AUDIT_BYTES} bytes",
+            path.display()
+        ));
+    }
     let mut bytes = Vec::new();
     std::io::Read::take(file, MAX_AUDIT_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|err| format!("read releaser audit {}: {err}", path.display()))?;
+    parse_audit_records(path, bytes)
+}
+
+/// Parse and validate audit-store bytes read from an opened
+/// regular file: torn, malformed, forged, oversized, or
+/// out-of-order trails refuse whole.
+fn parse_audit_records(path: &Path, bytes: Vec<u8>) -> Result<Vec<AuditRecord>, String> {
     if bytes.len() as u64 > MAX_AUDIT_BYTES {
         return Err(format!(
             "releaser audit {} exceeds {MAX_AUDIT_BYTES} bytes",
@@ -1186,6 +1243,40 @@ mod tests {
         append_audit_record(&path, &dry).unwrap();
         append_audit_record(&path, &refused).unwrap();
         assert_eq!(load_audit_records(&path).unwrap(), vec![dry, refused]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_store_refuses_a_symlink_or_fifo_entry() {
+        // The audit path sits in the state directory: an
+        // entry swapped for a symlink must never redirect
+        // the append (or its chmod) to the link target, and
+        // a FIFO must refuse instead of blocking the open.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, "untouched\n").unwrap();
+        let path = dir.path().join("releaser-audit.jsonl");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let record = record_decision(
+            100,
+            ReleaserMode::DryRun,
+            sample_decisions().remove(0),
+            passing_gates(),
+        )
+        .unwrap();
+        assert!(append_audit_record(&path, &record).is_err());
+        assert!(load_audit_records(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched\n");
+        std::fs::remove_file(&path).unwrap();
+        //  has no safe std wrapper; coreutils is
+        // the test fixture, as elsewhere in the crate.
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+        assert!(append_audit_record(&path, &record).is_err());
+        assert!(load_audit_records(&path).is_err());
     }
 
     #[test]
