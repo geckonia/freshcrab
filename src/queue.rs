@@ -22840,6 +22840,202 @@ mod tests {
     }
 
     #[test]
+    fn stamped_mode_judges_spawn_pair_or_primary_intent() {
+        // With a spawn, the stamp is the union of the spawn and
+        // its matching intent only: a distinct orphan's more
+        // restrictive stamp belongs to another run. Without a
+        // spawn, the primary intent (merged across stored
+        // duplicates) judges, never a distinct orphan.
+        use crate::live_gate::LiveGate;
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert_eq!(entry.stamped_mode(), None);
+        entry.dispatch_intent =
+            Some(DispatchIntent::new("run-a", "1000").with_mode(Some(LiveGate::Live)));
+        entry.dispatch_orphans = vec![
+            DispatchIntent::new("run-a", "1000").with_mode(Some(LiveGate::DryRun)),
+            DispatchIntent::new("run-b", "1000").with_mode(Some(LiveGate::KillSwitch)),
+        ];
+        assert_eq!(
+            entry.stamped_mode(),
+            Some(LiveGate::DryRun),
+            "the primary run's merged duplicate stamp judges, not run-b"
+        );
+        entry.dispatch_orphans =
+            vec![DispatchIntent::new("run-b", "1000").with_mode(Some(LiveGate::KillSwitch))];
+        let mut spawn = SpawnRecord::new_muse("run-a", "/srv/handover/run-a.json", "/srv/work");
+        spawn.mode = Some(LiveGate::Testing);
+        entry.spawn_record = Some(spawn);
+        assert_eq!(
+            entry.stamped_mode(),
+            Some(LiveGate::Testing),
+            "spawn Testing union matching Live, distinct KillSwitch ignored"
+        );
+        entry.spawn_record.as_mut().unwrap().mode = None;
+        assert_eq!(entry.stamped_mode(), Some(LiveGate::Live));
+    }
+
+    #[test]
+    fn dispatch_intents_mut_walks_primary_then_orphans() {
+        // The mutable traversal is the identity-scrubbing walk:
+        // primary first, then every orphan, and a write through
+        // it lands on each stored record.
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert_eq!(entry.dispatch_intents_mut().count(), 0);
+        entry.dispatch_intent = Some(DispatchIntent::new("run-a", "1000"));
+        entry.dispatch_orphans = vec![
+            DispatchIntent::new("run-b", "1000"),
+            DispatchIntent::new("run-c", "1000"),
+        ];
+        let runs: Vec<String> = entry
+            .dispatch_intents_mut()
+            .map(|intent| intent.run_id.clone())
+            .collect();
+        assert_eq!(runs, vec!["run-a", "run-b", "run-c"]);
+        for intent in entry.dispatch_intents_mut() {
+            intent.revoked_at = Some("2000".to_string());
+        }
+        assert_eq!(
+            entry
+                .dispatch_intent
+                .as_ref()
+                .unwrap()
+                .revoked_at
+                .as_deref(),
+            Some("2000")
+        );
+        assert!(
+            entry
+                .dispatch_orphans
+                .iter()
+                .all(|intent| intent.revoked_at.as_deref() == Some("2000"))
+        );
+    }
+
+    #[test]
+    fn intent_container_bearing_reads_each_identity_leg() {
+        // A handover intent bears a container exactly when a
+        // non-empty id, name, or extra target stands; each leg
+        // alone bears, and empties name nothing.
+        let mut intent =
+            DispatchIntent::new("run-a", "1000").with_backend(Some(AgentBackend::Muse));
+        assert!(!intent.container_bearing());
+        intent.container_id = Some(String::new());
+        assert!(!intent.container_bearing(), "an empty id names nothing");
+        intent.container_id = Some("cid-a".to_string());
+        assert!(intent.container_bearing(), "an id alone bears");
+        intent.container_id = None;
+        intent.container_name = Some(String::new());
+        assert!(!intent.container_bearing(), "an empty name names nothing");
+        intent.container_name = Some("renamed-a".to_string());
+        assert!(intent.container_bearing(), "a name alone bears");
+        intent.container_name = None;
+        intent.extra_container_targets = vec![String::new()];
+        assert!(
+            !intent.container_bearing(),
+            "an empty extra target names nothing"
+        );
+        intent.extra_container_targets = vec!["target-a".to_string()];
+        assert!(intent.container_bearing(), "an extra target alone bears");
+        intent.extra_container_targets = vec![String::new(), "target-a".to_string()];
+        assert!(intent.container_bearing());
+    }
+
+    #[test]
+    fn union_spawn_identity_marker_only_when_intent_not_bearing() {
+        // A container-bearing spawn beside a non-bearing intent
+        // leaves the derived marker so the surviving intent
+        // stays bearing; beside an already-bearing intent no
+        // marker is added, and a handover spawn adds none.
+        let spawn = SpawnRecord::new("run-a", "", "", "/srv/work/run-a");
+        let mut intent =
+            DispatchIntent::new("run-a", "1000").with_backend(Some(AgentBackend::Muse));
+        intent.union_spawn_identity(&spawn);
+        assert_eq!(
+            intent.extra_container_targets,
+            vec!["freshcrab-worker-run-a".to_string()]
+        );
+        assert!(intent.container_bearing());
+
+        let mut bearing =
+            DispatchIntent::new("run-a", "1000").with_backend(Some(AgentBackend::Muse));
+        bearing.container_id = Some("cid-a".to_string());
+        bearing.union_spawn_identity(&spawn);
+        assert!(
+            bearing.extra_container_targets.is_empty(),
+            "already bearing: no derived marker"
+        );
+
+        let handover = SpawnRecord::new_muse("run-a", "/srv/handover/run-a.json", "/srv/work");
+        let mut plain = DispatchIntent::new("run-a", "1000").with_backend(Some(AgentBackend::Muse));
+        plain.union_spawn_identity(&handover);
+        assert!(plain.extra_container_targets.is_empty());
+        assert!(!plain.container_bearing());
+    }
+
+    #[test]
+    fn backend_union_keeps_standing_handover() {
+        // Two handover halves keep the standing backend; a
+        // container-bearing half dominates either way round.
+        let merged = |standing: AgentBackend, other: AgentBackend| {
+            let mut intent = DispatchIntent::new("run-a", "1000").with_backend(Some(standing));
+            intent.merge_identity(&DispatchIntent::new("run-a", "1000").with_backend(Some(other)));
+            intent.backend
+        };
+        assert_eq!(
+            merged(AgentBackend::Muse, AgentBackend::External),
+            IntentBackend::Named(AgentBackend::Muse)
+        );
+        assert_eq!(
+            merged(AgentBackend::External, AgentBackend::Muse),
+            IntentBackend::Named(AgentBackend::External)
+        );
+        assert_eq!(
+            merged(AgentBackend::Muse, AgentBackend::Auto),
+            IntentBackend::Named(AgentBackend::Auto)
+        );
+        assert_eq!(
+            merged(AgentBackend::Auto, AgentBackend::Muse),
+            IntentBackend::Named(AgentBackend::Auto)
+        );
+    }
+
+    #[test]
+    fn spawn_union_finished_and_settlement_stay_set() {
+        // A finished or settlement-deferred half proves the
+        // pair finished/deferred: unioning two set halves (or
+        // a set half either way round) never clears the flag.
+        let unioned = |finished: (bool, bool), deferred: (bool, bool)| {
+            let mut standing =
+                SpawnRecord::new_muse("run-a", "/srv/handover/run-a.json", "/srv/work");
+            standing.finished = finished.0;
+            standing.settlement_deferred = deferred.0;
+            let mut other = SpawnRecord::new_muse("run-a", "/srv/handover/run-a.json", "/srv/work");
+            other.finished = finished.1;
+            other.settlement_deferred = deferred.1;
+            standing.union_spawn_identity(&other);
+            (standing.finished, standing.settlement_deferred)
+        };
+        assert_eq!(unioned((true, true), (true, true)), (true, true));
+        assert_eq!(unioned((true, false), (false, true)), (true, true));
+        assert_eq!(unioned((false, true), (true, false)), (true, true));
+        assert_eq!(unioned((false, false), (false, false)), (false, false));
+    }
+
+    #[test]
     fn dedup_carry_preserves_every_distinct_run() {
         let mut kept = QueueEntry::new(
             "foo",
