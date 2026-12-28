@@ -1646,18 +1646,28 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   requirements) is judged as one requirement both of
   whose bounds a single provider binary must satisfy,
   never split across two provider versions, beside a
-  parenthesised plain requirement and rich
-  alternatives `(alt or alt ...)` (250 recorded)
-  whose alternatives are plain capabilities,
-  optionally versioned: one alternative satisfied by
-  a co-installable provider resolves the requirement,
-  no alternative satisfied is a proven unresolved or
-  dropped Fail, and an alternatives requirement is
-  not an exact-EVR pin. Every other rich shape
-  (`and`, `if`, a different-name `with`, nesting, an
-  unversioned range bound, a mixed `with ... or ...`)
-  still fails closed as unparsable text, as do rich
-  provides, conflicts and obsoletes. The
+  parenthesised plain requirement, rich alternatives
+  `(alt or alt ...)` (250 recorded), and a rich
+  conditional `(required if trigger)` (414 recorded),
+  whose sides are plain capabilities, optionally
+  versioned: one alternative satisfied by a
+  co-installable provider resolves an alternatives
+  requirement, no alternative satisfied is a proven
+  unresolved or dropped Fail, a conditional resolves
+  when its required capability resolves through a
+  co-installable provider or no provider of its
+  trigger exists in the judged set, and fails proven
+  only when the required capability is proven
+  unresolvable and the trigger definitely fires (the
+  requirer itself, or the candidate replacement
+  against a survivor requirer), a trigger provider
+  merely existing beside an unresolvable required
+  capability reading Unknown, and neither shape is
+  an exact-EVR pin. Every other rich shape (`and`,
+  an `else` arm, a different-name `with`, nesting, an
+  unversioned range bound, a mixed shape) still fails
+  closed as unparsable text, as do rich provides,
+  conflicts and obsoletes. The
   live grader
   container proof is the on-demand
   `live_container_grader_proof` test in `src/grader.rs`,
