@@ -75,16 +75,18 @@ use std::hash::Hash;
 use std::sync::LazyLock;
 
 /// Factory repos: `openSUSE_Factory`, `openSUSE_Factory_<word>`,
-/// `openSUSE_Tumbleweed`. Full match.
+/// `openSUSE_Tumbleweed`. Full match, ASCII only: repository
+/// names carry no Unicode word characters, and the case fold
+/// is the ASCII one.
 static FACTORY_REPO: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\AopenSUSE_(?:Factory(?:_\w+)?|Tumbleweed)\z")
+    Regex::new(r"(?-u)(?i)\AopenSUSE_(?:Factory(?:_[A-Za-z0-9_]+)?|Tumbleweed)\z")
         .expect("literal Factory repo pattern")
 });
 
 /// Leap 16 repos: `16.<digits>`, with optional `openSUSE_Leap_` prefix.
-/// Full match.
+/// Full match, ASCII only, like [`FACTORY_REPO`].
 static LEAP16_REPO: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\A(?:openSUSE_Leap_)?16\.\d+\z").expect("literal Leap 16 repo pattern")
+    Regex::new(r"(?-u)(?i)\A(?:openSUSE_Leap_)?16\.[0-9]+\z").expect("literal Leap 16 repo pattern")
 });
 
 /// Architectures that count by default.
@@ -760,6 +762,11 @@ mod tests {
         assert!(!factory("openSUSE:Factory", "openSUSE_Factory_ARM-extra"));
         assert!(!factory("openSUSE:Factory", "openSUSE_FactoryX"));
         assert!(!factory("openSUSE:Slowroll", "openSUSE_Slowroll"));
+        // Repository names are ASCII: a Unicode word character
+        // in the suffix, or a Unicode case fold of the literal
+        // name, is no Factory repository.
+        assert!(!factory("openSUSE:Factory", "openSUSE_Factory_\u{c4}RM"));
+        assert!(!factory("openSUSE:Factory", "openSU\u{17f}E_Factory"));
     }
 
     #[test]
@@ -794,6 +801,9 @@ mod tests {
         assert!(!is_leap16_repo("16.0.1"));
         assert!(!is_leap16_repo("openSUSE_Leap_16"));
         assert!(!is_leap16_repo("openSUSE_Slowroll"));
+        // A Unicode digit is no Leap minor version.
+        assert!(!is_leap16_repo("16.\u{661}"));
+        assert!(!is_leap16_repo("openSUSE_Leap_16.\u{661}"));
     }
 
     #[test]
