@@ -349,6 +349,21 @@ def _quote(value):
     return urllib.parse.quote(value, safe="")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: a 3xx from the loopback endpoint must
+    never carry the request or its Authorization header to
+    another host. The 3xx surfaces as an HTTPError refusal."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def loopback_opener():
+    """Proxy-free, redirect-free opener for loopback requests."""
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _NoRedirect())
+
+
 class ObsClient:
     """Loopback OBS client for the local seed/registration stages.
 
@@ -364,8 +379,7 @@ class ObsClient:
         self.username = username
         self.password = password
         self.timeout = timeout
-        self.opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}))
+        self.opener = loopback_opener()
 
     def request(self, method, path, body=None, content_type=None,
                 query=None):
@@ -1018,8 +1032,17 @@ class StubWatcher(threading.Thread):
                 args += ["--gate-stamp-source-rev", f"{package}={rev}"]
         if pending:
             args.append("--pending-filing")
-        subprocess.run(args, capture_output=True, text=True,
-                       env=self.child_env, timeout=60)
+        try:
+            proc = subprocess.run(args, capture_output=True, text=True,
+                                  env=self.child_env, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self._event("heartbeat-failed", f"{step}: {exc}")
+            return
+        if proc.returncode != 0:
+            self._event(
+                "heartbeat-failed",
+                f"{step}: exit={proc.returncode} "
+                + (proc.stderr or proc.stdout).strip()[:200])
 
     def _mark(self, claimed_path, handover, state):
         handover["state"] = state
@@ -1364,6 +1387,15 @@ class StubWatcher(threading.Thread):
                 tool = f"{report['program']} {report['version']}"
         except (json.JSONDecodeError, AttributeError):
             pass
+        if metrics is None or tool is None:
+            # A crashed or unparsable rpmcrab run attests
+            # nothing: fail the handover rather than writing a
+            # Go verdict over an unrun step. A findings-bearing
+            # report with metrics still completes; the daemon
+            # gate judges the counters itself.
+            raise ValueError(
+                f"rpmcrab exit={proc.returncode} produced no "
+                "parseable report with metrics/tool identity")
         return metrics, tool
 
     def _gate_identity(self, branch, package, tree):
@@ -1394,8 +1426,7 @@ def preflight(obs_url, projects, packages, timeout=10, auth=None):
         if auth:
             token = base64.b64encode(auth.encode()).decode()
             req.add_header("Authorization", f"Basic {token}")
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}))
+        opener = loopback_opener()
         try:
             with opener.open(req, timeout=timeout) as resp:
                 body = resp.read().decode("utf-8", "replace")
