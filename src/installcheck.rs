@@ -46,10 +46,15 @@
 //!   name binds proven only for a candidate carrying no
 //!   source identity at all, exact or by the
 //!   dotted/multibuild prefix reading, and a
-//!   malformed-only candidate source or a cell name the
-//!   recorded candidate source contradicts binds only
-//!   plausibly. A survivor recorded under another source
-//!   is an ordinary survivor, and one recorded under the
+//!   malformed-only candidate source binds only
+//!   plausibly, under its own usable name where it
+//!   carries one and under the cell name, as does a
+//!   cell name the recorded candidate source
+//!   contradicts; a survivor recorded under a usable
+//!   source name with a malformed version or release
+//!   binds plausibly under that name too. A survivor
+//!   recorded under another source is an ordinary
+//!   survivor, and one recorded under the
 //!   candidate's source at any build the proven arm did
 //!   not remove - another build, a name-only identity, or
 //!   the candidate build itself with the output absent
@@ -963,17 +968,27 @@ pub struct SourceIdentity {
     pub release: Option<String>,
 }
 
+/// Whether a recorded source name is usable material:
+/// empty or whitespace/control-bearing material binds
+/// no source, however it is spelled.
+fn source_name_usable(name: &str) -> bool {
+    !name.is_empty()
+        && name.trim() == name
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 impl SourceIdentity {
     /// Whether this identity carries a usable source
-    /// name: empty or whitespace/control-bearing material
-    /// binds no source, however it is spelled.
+    /// name, whatever its version and release carry.
+    fn name_usable(&self) -> bool {
+        source_name_usable(&self.name)
+    }
+
+    /// Whether this identity is well-formed whole: a
+    /// usable name and no malformed version or release
+    /// part.
     fn well_formed(&self) -> bool {
-        !self.name.is_empty()
-            && self.name.trim() == self.name
-            && !self
-                .name
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
+        self.name_usable()
             && [&self.version, &self.release].iter().all(|part| {
                 part.as_deref().is_none_or(|part| {
                     !part.is_empty()
@@ -3460,6 +3475,17 @@ fn judge_cell_inner(
         .map(|source| source.name.as_str())
         .collect();
     let candidate_has_source = candidate.iter().any(|cand| cand.pkg.source.is_some());
+    // A malformed candidate source identity whose name
+    // is still usable (its version or release is the
+    // malformed part) binds plausibly under its own
+    // name below, never proven: the name is recorded
+    // evidence, the exact build is not.
+    let candidate_plausible_source_names: HashSet<&str> = candidate
+        .iter()
+        .filter_map(|cand| cand.pkg.source.as_ref())
+        .filter(|source| !source.well_formed() && source.name_usable())
+        .map(|source| source.name.as_str())
+        .collect();
     // The candidate's recorded source names are
     // authoritative for a proven bind once it carries
     // any: the cell source name binds proven only as a
@@ -3472,8 +3498,10 @@ fn judge_cell_inner(
     // identity enables no proven fallback, and a cell
     // source name the recorded candidate source
     // contradicts proves no drop either; both bind only
-    // plausibly below, so ownership reads Unknown rather
-    // than a proven drop or an ordinary-survivor Pass.
+    // plausibly below - the malformed identity under
+    // its own usable name as well as the cell name - so
+    // ownership reads Unknown rather than a proven
+    // drop or an ordinary-survivor Pass.
     let cell_prefix_binds = |name: &str| {
         cell.source_package
             .strip_prefix(name)
@@ -3485,6 +3513,7 @@ fn judge_cell_inner(
     };
     let source_plausibly_binds_cell = |name: &str| {
         source_binds_cell(name)
+            || candidate_plausible_source_names.contains(name)
             || (candidate_has_source
                 && candidate_source_names.is_empty()
                 && (name == cell.source_package || cell_prefix_binds(name)))
@@ -3622,17 +3651,24 @@ fn judge_cell_inner(
         // this is another build of the source, or the
         // candidate build itself with the output absent
         // from the candidate set, and neither proves
-        // whether publishing removes it. Only a survivor
-        // with no usable source identity falls through
-        // to the name/EVR/pin plausibility below.
-        if let Some(source) = surv.pkg.source.as_ref().filter(|s| s.well_formed()) {
+        // whether publishing removes it. A usable source
+        // name with a malformed version or release binds
+        // plausibly under that name the same way, but a
+        // malformed foreign name proves no ordinary
+        // ownership: it falls through to the name/EVR/pin
+        // plausibility below, as does a survivor with no
+        // usable source name at all.
+        if let Some(source) = surv.pkg.source.as_ref().filter(|s| s.name_usable()) {
             if source_plausibly_binds_cell(&source.name)
                 || old_build_source_names.contains(source.name.as_str())
             {
                 plausible_dropped.push(surv);
                 plausible_dropped_providers.push(surv);
+                continue;
             }
-            continue;
+            if source.well_formed() {
+                continue;
+            }
         }
         // Derived subpackage names are not all `<base>-*`:
         // `libfoo1`, `libfoo1_0`, `libfoo-devel`,
@@ -4234,7 +4270,7 @@ fn judge_cell_inner(
         if !overlay_needed || cell.target.is_empty() {
             HashMap::new()
         } else {
-            let mut needed: HashSet<(RowKey<'_>, String)> = HashSet::new();
+            let mut needed: HashMap<RowKey<'_>, HashSet<String>> = HashMap::new();
             for path in &candidate_paths {
                 let alias =
                     usrmerge_alias(path).filter(|alias| !candidate_paths.contains(alias.as_str()));
@@ -4254,14 +4290,14 @@ fn judge_cell_inner(
                             index.binaries[idx].source.as_ref(),
                         );
                         let owned_path = index.entry_path(entry);
+                        let needed_paths = needed.entry(row).or_default();
                         if let Some(alias) = usrmerge_alias(&owned_path) {
-                            needed.insert((row, alias));
+                            needed_paths.insert(alias);
                         }
-                        needed.insert((row, owned_path));
+                        needed_paths.insert(owned_path);
                     }
                 }
             }
-            let needed_rows: HashSet<RowKey<'_>> = needed.iter().map(|(row, _path)| *row).collect();
             fn row_of<'a>(pkg: &'a BinaryPackage) -> RowKey<'a> {
                 (
                     pkg.name.as_str(),
@@ -4274,16 +4310,24 @@ fn judge_cell_inner(
             let mut duplicate_rows: HashSet<RowKey<'_>> = HashSet::new();
             for pkg in &cell.target {
                 let row = row_of(pkg);
-                if needed_rows.contains(&row) && !seen_rows.insert(row) {
+                if needed.contains_key(&row) && !seen_rows.insert(row) {
                     duplicate_rows.insert(row);
                 }
             }
             let mut overlay: HashMap<(RowKey<'_>, &str), Option<&PackageFile>> = HashMap::new();
             for pkg in &cell.target {
                 let row = row_of(pkg);
-                if duplicate_rows.contains(&row) || !needed_rows.contains(&row) {
+                if duplicate_rows.contains(&row) {
                     continue;
                 }
+                // Needed paths grouped by row: the scan
+                // looks each supplied path up borrowed in
+                // its row's set, so a miss - every other
+                // file of a large co-owner package -
+                // allocates no temporary path.
+                let Some(needed_paths) = needed.get(&row) else {
+                    continue;
+                };
                 for file in &pkg.files {
                     if file.digest.is_none()
                         && file.link_target.is_none()
@@ -4292,7 +4336,7 @@ fn judge_cell_inner(
                     {
                         continue;
                     }
-                    if !needed.contains(&(row, file.path.clone())) {
+                    if !needed_paths.contains(file.path.as_str()) {
                         continue;
                     }
                     match overlay.entry((row, file.path.as_str())) {
@@ -4316,8 +4360,7 @@ fn judge_cell_inner(
         // candidate owns the alias spelling itself: the
         // exact lookup for that path already pairs them.
         let alias = usrmerge_alias(path).filter(|alias| !candidate_paths.contains(alias.as_str()));
-        let lookups: Vec<&str> = std::iter::once(*path).chain(alias.as_deref()).collect();
-        for lookup in lookups {
+        for lookup in std::iter::once(*path).chain(alias.as_deref()) {
             for entry in index.files_for_path(lookup) {
                 let idx = entry.pkg as usize;
                 // A foreign-arch survivor cannot co-install in
@@ -4341,12 +4384,15 @@ fn judge_cell_inner(
                 // the usrmerge alias spelling is the same
                 // file and fills only where no exact entry
                 // was supplied. A supplied file whose kind
-                // (directory, ghost) disagrees with the
-                // cached entry overlays nothing: filling
-                // its digest, link, mode or owner over the
-                // cached kind would prove an identity the
-                // evidence does not carry, so the co-owned
-                // identity stays unproven.
+                // disagrees with the cached entry -
+                // directory, ghost, or symlink against a
+                // proven real file either way - overlays
+                // nothing: filling its digest, link, mode
+                // or owner over the cached kind would
+                // composite an identity no single read
+                // carried and prove what the evidence does
+                // not, so the co-owned identity stays
+                // unproven on the cached entry alone.
                 let row = (
                     index.binaries[idx].name.as_str(),
                     index.binaries[idx].arch.as_str(),
@@ -4360,7 +4406,10 @@ fn judge_cell_inner(
                         .flatten(),
                 };
                 if let Some(overlay) = overlay.filter(|overlay| {
-                    overlay.is_dir == owned.is_dir && overlay.ghost == owned.ghost
+                    overlay.is_dir == owned.is_dir
+                        && overlay.ghost == owned.ghost
+                        && !(overlay.link_target.is_some() && proven_real_file(&owned))
+                        && !(proven_real_file(overlay) && owned.link_target.is_some())
                 }) {
                     if owned.digest.is_none() {
                         owned.digest = overlay.digest.clone();
@@ -10036,6 +10085,81 @@ mod tests {
     }
 
     #[test]
+    fn supplied_co_owner_identity_requires_symlink_real_agreement() {
+        // Symlink against real file is a kind
+        // disagreement like directory/ghost: a cached
+        // link target with a supplied digest-only
+        // identity, and a cached digest with a supplied
+        // link target, composite neither. The first
+        // stays unproven Unknown (the cached link
+        // carries no mode/owner for the supplied real
+        // file to fill); the second leaves the cached
+        // real file standing against the candidate
+        // symlink, a proven clash. Neither passes on a
+        // composite identity no single read carried.
+        let cache = SnapshotCache::new();
+        let mut cand = pkg("foo", "2.0-1");
+        cand.files = vec![PackageFile {
+            digest: None,
+            link_target: Some("/usr/share/target".to_string()),
+            mode: Some("0120777".to_string()),
+            ..file("/usr/share/data")
+        }];
+        let cached_link = PackageFile {
+            digest: None,
+            link_target: Some("/usr/share/target".to_string()),
+            mode: None,
+            owner: None,
+            ..file("/usr/share/data")
+        };
+        let supplied_real = PackageFile {
+            digest: Some("shared-bytes".to_string()),
+            link_target: None,
+            mode: Some("0120777".to_string()),
+            ..file("/usr/share/data")
+        };
+        let cached_real = PackageFile {
+            digest: Some("shared-bytes".to_string()),
+            link_target: None,
+            mode: None,
+            owner: None,
+            ..file("/usr/share/data")
+        };
+        let supplied_link = PackageFile {
+            digest: None,
+            link_target: Some("/usr/share/target".to_string()),
+            mode: Some("0120777".to_string()),
+            ..file("/usr/share/data")
+        };
+        for (tag, cached, supplied, stays_unknown) in [
+            ("co-owner-link-real", cached_link, supplied_real, true),
+            ("co-owner-real-link", cached_real, supplied_link, false),
+        ] {
+            let mut other = pkg("other", "1.0-1");
+            other.files = vec![cached];
+            let mut first = cell(vec![cand.clone()], vec![pkg("foo", "1.0-1"), other.clone()]);
+            first.target_identity = Some(identity(tag));
+            let _ = installcheck_outcome_with_cache(Some(std::slice::from_ref(&first)), &cache);
+            other.files = vec![supplied];
+            let mut merged = cell(vec![cand.clone()], vec![pkg("foo", "1.0-1"), other]);
+            merged.target_identity = Some(identity(tag));
+            let outcome = installcheck_outcome_with_cache(Some(&[merged]), &cache);
+            if stays_unknown {
+                assert!(
+                    matches!(outcome, CheckOutcome::Unknown { .. }),
+                    "{tag}: {outcome:?}"
+                );
+            } else {
+                assert!(
+                    matches!(outcome, CheckOutcome::Fail { .. }),
+                    "{tag}: {outcome:?}"
+                );
+            }
+        }
+        assert_eq!(cache.stats().0, 2, "the overlay builds no second index");
+    }
+
+    #[test]
     fn duplicate_co_owner_rows_overlay_nothing() {
         // Duplicate supplied rows for one co-owner NEVRA
         // disagree on identity: neither reading may fill
@@ -10204,6 +10328,76 @@ mod tests {
                 "{candidate_source} vs {source_package}"
             );
         }
+    }
+
+    #[test]
+    fn malformed_candidate_source_version_binds_plausibly_under_its_name() {
+        // A candidate source identity whose name is
+        // usable but whose version or release is
+        // malformed binds plausibly under its own name,
+        // never proven and never ordinary: sole
+        // satisfaction by a survivor recorded under
+        // that name reads Unknown, not a proven-drop
+        // Fail and not an ordinary-survivor Pass. The
+        // mirror shape - a survivor whose own source
+        // version is malformed under the candidate's
+        // source name - reads Unknown too, and a
+        // malformed foreign survivor name does not
+        // prove ordinary ownership over derived-name
+        // evidence either.
+        for (version, release) in [
+            (Some(""), Some("1")),
+            (Some("2.0"), Some("")),
+            (Some(" "), Some("1")),
+            (Some("2.0"), Some("1 ")),
+        ] {
+            let mut cand = sourced(pkg("foo", "2.0-1"), "baz", version, release);
+            cand.requires = vec!["baz-cap".to_string()];
+            let old = sourced(pkg("foo", "1.0-1"), "baz", Some("1.0"), Some("1"));
+            let mut tools = sourced(pkg("tools", "1.0-1"), "baz", Some("1.0"), Some("1"));
+            tools.provides = vec!["baz-cap".to_string()];
+            assert!(
+                matches!(
+                    outcome(vec![cand], vec![old, tools]),
+                    CheckOutcome::Unknown { .. }
+                ),
+                "{version:?} {release:?}"
+            );
+        }
+        // A well-formed sibling candidate source does
+        // not erase the malformed one's plausible bind.
+        let mut cand = sourced(pkg("foo", "2.0-1"), "baz", Some(""), Some("1"));
+        cand.requires = vec!["baz-cap".to_string()];
+        let sibling = sourced(pkg("bar", "2.0-1"), "foo", Some("2.0"), Some("1"));
+        let old = sourced(pkg("foo", "1.0-1"), "baz", Some("1.0"), Some("1"));
+        let mut tools = sourced(pkg("tools", "1.0-1"), "baz", Some("1.0"), Some("1"));
+        tools.provides = vec!["baz-cap".to_string()];
+        assert!(matches!(
+            outcome(vec![cand, sibling], vec![old, tools]),
+            CheckOutcome::Unknown { .. }
+        ));
+        // Survivor-side mirror: the survivor's source
+        // name is the candidate's, its version malformed.
+        let mut cand = sourced(pkg("foo", "2.0-1"), "baz", Some("2.0"), Some("1"));
+        cand.requires = vec!["baz-cap".to_string()];
+        let old = sourced(pkg("foo", "1.0-1"), "baz", Some("1.0"), Some("1"));
+        let mut tools = sourced(pkg("tools", "1.0-1"), "baz", Some(""), Some("1"));
+        tools.provides = vec!["baz-cap".to_string()];
+        assert!(matches!(
+            outcome(vec![cand], vec![old, tools]),
+            CheckOutcome::Unknown { .. }
+        ));
+        // A malformed foreign survivor name proves no
+        // ordinary ownership over derived-name evidence.
+        let mut cand = sourced(pkg("foo", "2.0-1"), "foo", Some("2.0"), Some("1"));
+        cand.requires = vec!["baz-cap".to_string()];
+        let old = sourced(pkg("foo", "1.0-1"), "foo", Some("1.0"), Some("1"));
+        let mut tools = sourced(pkg("foo-tools", "1.0-1"), "other", Some(""), Some("1"));
+        tools.provides = vec!["baz-cap".to_string()];
+        assert!(matches!(
+            outcome(vec![cand], vec![old, tools]),
+            CheckOutcome::Unknown { .. }
+        ));
     }
 
     #[test]
@@ -10552,13 +10746,15 @@ mod tests {
     }
 
     /// The recorded source name of one snapshot replay
-    /// row: `src` when the dump carries it, unknown
-    /// otherwise - never a name guessed from the binary
-    /// name.
+    /// row: `src` when the dump carries a usable one,
+    /// unknown otherwise - empty, whitespace-only or
+    /// otherwise malformed material is no recorded
+    /// source, and the name is never guessed from the
+    /// binary name.
     fn replay_source_name(row: &serde_json::Value) -> Option<String> {
         row["src"]
             .as_str()
-            .filter(|source| !source.is_empty())
+            .filter(|source| source_name_usable(source))
             .map(str::to_string)
     }
 
@@ -10567,6 +10763,10 @@ mod tests {
         let row = |text: &str| serde_json::from_str::<serde_json::Value>(text).expect("row parses");
         assert_eq!(replay_source_name(&row(r#"{"name":"foo"}"#)), None);
         assert_eq!(replay_source_name(&row(r#"{"name":"foo","src":""}"#)), None);
+        for src in [" ", "\t\n", " foo-src", "foo src", "foo\u{1}src"] {
+            let text = serde_json::json!({"name": "foo", "src": src}).to_string();
+            assert_eq!(replay_source_name(&row(&text)), None, "{src:?}");
+        }
         assert_eq!(
             replay_source_name(&row(r#"{"name":"foo","src":"foo-src"}"#)),
             Some("foo-src".to_string())
