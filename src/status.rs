@@ -7195,6 +7195,55 @@ mod tests {
     }
 
     #[test]
+    fn batch_spawn_counts_in_flight_without_a_live_lock() {
+        // The batch spawn leg beside the lock leg: an
+        // unfinished batch spawn with no lock is in flight
+        // (the restart gate must not read idle mid-batch), a
+        // finished spawn is not, and a live lock beside an
+        // unfinished spawn is one row, not two.
+        let path = missing_queue_path();
+        let id = store_with_batch(&path);
+        let spawn = |finished: bool| {
+            let mut spawn =
+                crate::queue::SpawnRecord::new("run-batch", "container", "container", "workdir");
+            spawn.finished = finished;
+            spawn
+        };
+        let mut queue = Queue::open(&path).unwrap();
+        queue.set_batch_spawn(&id, Some(spawn(false)), &live());
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let data = StatusData::load(&path, &missing_config_path(), &shipped_ruleset_path());
+        let in_flight = in_flight_entries(&data, crate::queue::now_unix());
+        assert_eq!(in_flight.len(), 1);
+        assert_eq!(in_flight[0].package, format!("batch:{id}"));
+        assert_eq!(in_flight[0].locked_by, "run-batch");
+        assert_eq!(in_flight[0].step, None);
+        drop(data);
+
+        let mut queue = Queue::open(&path).unwrap();
+        queue.set_batch_spawn(&id, Some(spawn(true)), &live());
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let data = StatusData::load(&path, &missing_config_path(), &shipped_ruleset_path());
+        assert!(in_flight_entries(&data, crate::queue::now_unix()).is_empty());
+        drop(data);
+
+        let mut queue = Queue::open(&path).unwrap();
+        queue.set_batch_spawn(&id, Some(spawn(false)), &live());
+        queue
+            .lock_batch(&id, "dispatcher", crate::queue::now_unix(), &live())
+            .unwrap();
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let data = StatusData::load(&path, &missing_config_path(), &shipped_ruleset_path());
+        let in_flight = in_flight_entries(&data, crate::queue::now_unix());
+        assert_eq!(in_flight.len(), 1);
+        assert_eq!(in_flight[0].locked_by, "dispatcher");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn batches_section_respects_the_packages_filter() {
         let path = missing_queue_path();
         store_with_batch(&path);
