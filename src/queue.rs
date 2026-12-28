@@ -22954,6 +22954,183 @@ mod tests {
         assert!(intent.container_bearing());
     }
 
+    /// One recorded identity set as `union_recorded_identity`
+    /// reads it: container id, container name, handover path,
+    /// extra container targets, extra handover paths.
+    type RecordedIdentity<'a> = (
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Vec<&'a str>,
+        Vec<&'a str>,
+    );
+
+    type OwnedRecordedIdentity = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Vec<String>,
+        Vec<String>,
+    );
+
+    fn union_identity(
+        standing: RecordedIdentity<'_>,
+        other: RecordedIdentity<'_>,
+    ) -> OwnedRecordedIdentity {
+        let mut container_id = standing.0.map(str::to_string);
+        let mut container_name = standing.1.map(str::to_string);
+        let mut handover_path = standing.2.map(str::to_string);
+        let mut extra_container_targets: Vec<String> =
+            standing.3.iter().map(|value| value.to_string()).collect();
+        let mut extra_handover_paths: Vec<String> =
+            standing.4.iter().map(|value| value.to_string()).collect();
+        let other_extra_container_targets: Vec<String> =
+            other.3.iter().map(|value| value.to_string()).collect();
+        let other_extra_handover_paths: Vec<String> =
+            other.4.iter().map(|value| value.to_string()).collect();
+        union_recorded_identity(
+            &mut container_id,
+            &mut container_name,
+            &mut handover_path,
+            &mut extra_container_targets,
+            &mut extra_handover_paths,
+            other.0,
+            other.1,
+            other.2,
+            &other_extra_container_targets,
+            &other_extra_handover_paths,
+        );
+        (
+            container_id,
+            container_name,
+            handover_path,
+            extra_container_targets,
+            extra_handover_paths,
+        )
+    }
+
+    fn owned(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn union_recorded_identity_differing_identities_ride_extra_set() {
+        // A differing recorded identity from the other record
+        // is never dropped and never overwrites a standing
+        // slot: it rides the extra set, beside whatever extra
+        // identities already stand, deduplicated.
+        // Id-only standing, a differing other id rides extra
+        // and the name slot stays empty.
+        let merged = union_identity(
+            (Some("cid-a"), None, None, vec![], vec![]),
+            (Some("cid-b"), None, None, vec![], vec![]),
+        );
+        assert_eq!(merged.0.as_deref(), Some("cid-a"));
+        assert_eq!(merged.1, None);
+        assert_eq!(merged.3, owned(&["cid-b"]));
+        // Name-only standing, a differing other name rides
+        // extra and the id slot stays empty.
+        let merged = union_identity(
+            (None, Some("renamed-a"), None, vec![], vec![]),
+            (None, Some("renamed-b"), None, vec![], vec![]),
+        );
+        assert_eq!(merged.0, None);
+        assert_eq!(merged.1.as_deref(), Some("renamed-a"));
+        assert_eq!(merged.3, owned(&["renamed-b"]));
+        // Both slots standing: a differing other id and a
+        // differing other name each ride extra, in order.
+        let merged = union_identity(
+            (Some("cid-a"), Some("renamed-a"), None, vec![], vec![]),
+            (Some("cid-b"), Some("renamed-b"), None, vec![], vec![]),
+        );
+        assert_eq!(merged.0.as_deref(), Some("cid-a"));
+        assert_eq!(merged.1.as_deref(), Some("renamed-a"));
+        assert_eq!(merged.3, owned(&["cid-b", "renamed-b"]));
+        // A differing identity lands beside a standing extra
+        // identity, and an identity already in the extra set
+        // is not duplicated.
+        let merged = union_identity(
+            (Some("cid-a"), None, None, vec!["cid-x"], vec![]),
+            (Some("cid-b"), None, None, vec![], vec![]),
+        );
+        assert_eq!(merged.3, owned(&["cid-x", "cid-b"]));
+        let merged = union_identity(
+            (Some("cid-a"), None, None, vec!["cid-b"], vec![]),
+            (Some("cid-b"), None, None, vec![], vec![]),
+        );
+        assert_eq!(merged.3, owned(&["cid-b"]));
+    }
+
+    #[test]
+    fn union_recorded_identity_extra_sets_dedupe_and_drop_slot_aliases() {
+        // The extra sets are deduplicated against themselves
+        // and against the slots: an empty extra target names
+        // nothing, a duplicate extra identity stands once,
+        // and an extra naming a slot value is dropped, never
+        // read as a second identity.
+        // A differing handover path lands beside a standing
+        // extra path, and one already in the extra set is
+        // not duplicated.
+        let merged = union_identity(
+            (None, None, Some("a.json"), vec![], vec!["b.json"]),
+            (None, None, Some("c.json"), vec![], vec![]),
+        );
+        assert_eq!(merged.2.as_deref(), Some("a.json"));
+        assert_eq!(merged.4, owned(&["b.json", "c.json"]));
+        let merged = union_identity(
+            (None, None, Some("a.json"), vec![], vec!["c.json"]),
+            (None, None, Some("c.json"), vec![], vec![]),
+        );
+        assert_eq!(merged.4, owned(&["c.json"]));
+        // An empty extra target beside no standing identity
+        // fills no slot and stands nowhere.
+        let merged = union_identity(
+            (None, None, None, vec![], vec![]),
+            (None, None, None, vec![""], vec![]),
+        );
+        assert_eq!(merged.0, None);
+        assert_eq!(merged.1, None);
+        assert!(merged.3.is_empty());
+        // A duplicate extra target stands once; a distinct
+        // one lands beside the standing extra set.
+        let merged = union_identity(
+            (
+                Some("cid-a"),
+                Some("renamed-a"),
+                None,
+                vec!["cid-x"],
+                vec![],
+            ),
+            (None, None, None, vec!["cid-x"], vec![]),
+        );
+        assert_eq!(merged.3, owned(&["cid-x"]));
+        let merged = union_identity(
+            (
+                Some("cid-a"),
+                Some("renamed-a"),
+                None,
+                vec!["cid-x"],
+                vec![],
+            ),
+            (None, None, None, vec!["cid-y"], vec![]),
+        );
+        assert_eq!(merged.3, owned(&["cid-x", "cid-y"]));
+        // Standing extras naming a slot value drop out; only
+        // the distinct extra identities stand.
+        let merged = union_identity(
+            (
+                Some("cid-a"),
+                Some("renamed-a"),
+                Some("a.json"),
+                vec!["cid-a", "renamed-a", "cid-x"],
+                vec!["a.json", "b.json"],
+            ),
+            (None, None, None, vec![], vec![]),
+        );
+        assert_eq!(merged.3, owned(&["cid-x"]));
+        assert_eq!(merged.4, owned(&["b.json"]));
+    }
+
     #[test]
     fn union_spawn_identity_marker_only_when_intent_not_bearing() {
         // A container-bearing spawn beside a non-bearing intent
