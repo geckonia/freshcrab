@@ -5494,7 +5494,8 @@ mod tests {
         let (spawner, _spawned) = FakeSpawner::new("fake-id");
         let killed = spawner.killed();
         let executor = test_executor(Some(agent), Box::new(spawner));
-        assert!(crate::worker_log::listen(dir.path(), "rejected-run"));
+        let log_dir = crate::test_support::ShortWorkdir::new("log");
+        assert!(crate::worker_log::listen(log_dir.path(), "rejected-run"));
         assert!(executor.stop_spawn(&SpawnRecord::new(
             "rejected-run",
             "cid-1",

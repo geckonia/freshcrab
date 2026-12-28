@@ -27851,8 +27851,9 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         );
-        let workdir = dir.path().join("run-1");
-        std::fs::create_dir_all(&workdir).unwrap();
+        // ShortWorkdir: the broker socket path must fit
+        // sockaddr_un however long the checkout path is.
+        let workdir = crate::test_support::ShortWorkdir::new("shadow-take");
         let scope = crate::worker_broker::BrokerScope {
             run_id: run_id.clone(),
             package: "foo".to_string(),
@@ -27870,7 +27871,7 @@ mod tests {
             mode: Some(crate::live_gate::LiveGate::Live),
         };
         let handle = crate::worker_broker::serve(
-            &workdir,
+            workdir.path(),
             scope,
             "token-1".to_string(),
             std::time::Duration::from_secs(30),
@@ -27878,7 +27879,9 @@ mod tests {
         )
         .unwrap();
         crate::worker_broker::register(&run_id, &handle);
-        let socket = workdir.join(crate::worker_broker::BROKER_SOCKET_FILE);
+        let socket = workdir
+            .path()
+            .join(crate::worker_broker::BROKER_SOCKET_FILE);
         let call = || {
             crate::worker_broker::call_at(
                 &socket,
@@ -27890,7 +27893,7 @@ mod tests {
         q.record_spawn_for(
             "foo",
             "",
-            SpawnRecord::new(&run_id, "cid", "cname", workdir.to_str().unwrap()),
+            SpawnRecord::new(&run_id, "cid", "cname", workdir.path().to_str().unwrap()),
             &dry_run,
         )
         .unwrap();
@@ -36369,8 +36372,7 @@ third"
                 .unwrap()
                 .as_nanos()
         );
-        let workdir = dir.join("run-1");
-        std::fs::create_dir_all(&workdir).unwrap();
+        let workdir = crate::test_support::ShortWorkdir::new("take-spawn");
         let scope = crate::worker_broker::BrokerScope {
             run_id: run_id.clone(),
             package: "foo".to_string(),
@@ -36388,7 +36390,7 @@ third"
             mode: Some(crate::live_gate::LiveGate::Live),
         };
         let handle = crate::worker_broker::serve(
-            &workdir,
+            workdir.path(),
             scope,
             "token-1".to_string(),
             std::time::Duration::from_secs(30),
@@ -36396,7 +36398,9 @@ third"
         )
         .unwrap();
         crate::worker_broker::register(&run_id, &handle);
-        let socket = workdir.join(crate::worker_broker::BROKER_SOCKET_FILE);
+        let socket = workdir
+            .path()
+            .join(crate::worker_broker::BROKER_SOCKET_FILE);
         let call = || {
             crate::worker_broker::call_at(
                 &socket,
@@ -36408,7 +36412,7 @@ third"
         q.record_spawn_for(
             "foo",
             "",
-            SpawnRecord::new(&run_id, "cid", "cname", workdir.to_str().unwrap()),
+            SpawnRecord::new(&run_id, "cid", "cname", workdir.path().to_str().unwrap()),
             &live(),
         )
         .unwrap();
@@ -36472,10 +36476,12 @@ third"
             .unwrap()
             .as_nanos();
         let mut handles = Vec::new();
+        let mut workdirs = Vec::new();
         let mut serve = |q: &mut Queue, label: &str| {
             let run_id = format!("run-merged-{label}-{}-{stamp}", std::process::id());
-            let workdir = dir.join(format!("run-{label}"));
-            std::fs::create_dir_all(&workdir).unwrap();
+            // ShortWorkdir: the broker socket path must fit
+            // sockaddr_un however long the checkout path is.
+            let workdir = crate::test_support::ShortWorkdir::new(&format!("merged-{label}"));
             let scope = crate::worker_broker::BrokerScope {
                 run_id: run_id.clone(),
                 package: "foo".to_string(),
@@ -36493,7 +36499,7 @@ third"
                 mode: Some(crate::live_gate::LiveGate::Live),
             };
             let handle = crate::worker_broker::serve(
-                &workdir,
+                workdir.path(),
                 scope,
                 "token-1".to_string(),
                 std::time::Duration::from_secs(30),
@@ -36505,11 +36511,15 @@ third"
             q.record_spawn_for(
                 "foo",
                 "",
-                SpawnRecord::new(&run_id, "cid", "cname", workdir.to_str().unwrap()),
+                SpawnRecord::new(&run_id, "cid", "cname", workdir.path().to_str().unwrap()),
                 &live(),
             )
             .unwrap();
-            workdir.join(crate::worker_broker::BROKER_SOCKET_FILE)
+            let socket = workdir
+                .path()
+                .join(crate::worker_broker::BROKER_SOCKET_FILE);
+            workdirs.push(workdir);
+            socket
         };
         let call = |socket: &std::path::Path| {
             crate::worker_broker::call_at(
@@ -38020,7 +38030,7 @@ third"
             )
             .unwrap();
         }
-        let broker_tmp = crate::test_support::test_tempdir().unwrap();
+        let broker_tmp = crate::test_support::ShortWorkdir::new("broker");
         let (handle, socket, token, started, release) =
             crate::worker_broker::serve_slow_test_broker(broker_tmp.path(), busy_run);
         let caller = std::thread::spawn(move || {
@@ -38037,7 +38047,7 @@ third"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let egress_tmp = crate::test_support::test_tempdir().unwrap();
+        let egress_tmp = crate::test_support::ShortWorkdir::new("egress");
         let egress = crate::worker_egress::serve(
             egress_tmp.path(),
             busy_run,
@@ -38089,7 +38099,7 @@ third"
             "",
             DispatchIntent::new(busy_run, "1000"),
         );
-        let broker_tmp = crate::test_support::test_tempdir().unwrap();
+        let broker_tmp = crate::test_support::ShortWorkdir::new("broker");
         let (handle, socket, token, started, release) =
             crate::worker_broker::serve_slow_test_broker(broker_tmp.path(), busy_run);
         let caller = std::thread::spawn(move || {
@@ -38103,7 +38113,7 @@ third"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let egress_tmp = crate::test_support::test_tempdir().unwrap();
+        let egress_tmp = crate::test_support::ShortWorkdir::new("egress");
         let egress = crate::worker_egress::serve(
             egress_tmp.path(),
             busy_run,

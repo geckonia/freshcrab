@@ -12285,16 +12285,18 @@ mod tests {
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let id = "reload-parked";
         let pending = "reload-in-flight";
-        let mount = dir.path().join("mount");
-        std::fs::create_dir(&mount).unwrap();
-        assert!(worker_log::listen(&mount, id));
-        assert!(worker_log::listen(dir.path(), pending));
+        // ShortWorkdir: the log socket paths must fit
+        // sockaddr_un however long the checkout path is.
+        let mount = crate::test_support::ShortWorkdir::new("mount");
+        let pending_dir = crate::test_support::ShortWorkdir::new("pending");
+        assert!(worker_log::listen(mount.path(), id));
+        assert!(worker_log::listen(pending_dir.path(), pending));
         queued_entry(&mut queue, "foo");
         queue
             .record_spawn_for(
                 "foo",
                 "",
-                crate::queue::SpawnRecord::new(id, "cid", "worker", mount.to_str().unwrap()),
+                crate::queue::SpawnRecord::new(id, "cid", "worker", mount.path().to_str().unwrap()),
                 &live(),
             )
             .unwrap();
@@ -12322,7 +12324,7 @@ mod tests {
         maybe_reload_queue(&mut queue, true, &DryRun::new(true));
         assert!(!sample(id).stopped);
         assert!(queue.find("foo").unwrap().spawn_record.is_some());
-        worker_log::send(&mount, Some("build"));
+        worker_log::send(mount.path(), Some("build"));
         maybe_reload_queue(&mut queue, true, &live());
         assert!(queue.find("foo").unwrap().spawn_record.is_none());
         let retired = sample(id);
