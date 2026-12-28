@@ -60,9 +60,13 @@ An operator `package_overrides` `skip` on such a package
 suppresses its public part the same way the maintained
 bound does: only the embargoed hold lands, and when the
 embargoed CVE is already named in the changelog the public
-listing beside it queues nothing, fetches no CSAF document,
-and probes no collector — the skip note rides the coverage
-and the dry-run line stays redacted.
+listing beside it queues nothing, fetches no CSAF
+corroboration document for it, and probes no collector —
+the skip note rides the coverage and the dry-run line
+stays redacted. (The pre-sweep CSAF discovery scan still
+reads public CSAF documents in testing mode; admission
+excludes embargoed packages, their hits counted redacted
+and never named.)
 Leap maintenance filing is implemented in the worker
 (see "Worker brief changes for Leap" below): the forge routes by
 release (`Target::maintenance_route`, one helper shared by the
