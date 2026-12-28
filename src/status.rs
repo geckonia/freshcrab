@@ -121,7 +121,8 @@ impl SourceHead for NoHeads {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DegradedReason {
     /// The failing surface: `queue`, `config`, `mode`,
-    /// `budget`, `review-ruleset`, `instance`, or `forge`.
+    /// `budget`, `review-ruleset`, `releaser-audit`,
+    /// `instance`, or `forge`.
     pub source: String,
     /// The file the surface read, when it read one.
     pub path: Option<String>,
@@ -280,6 +281,14 @@ pub(crate) struct StatusData {
     /// review classification is dead, however healthy the
     /// rest of the view reads.
     pub(crate) review_ruleset_error: Option<String>,
+    /// The releaser audit store path beside the queue
+    /// store, shadow-resolved like it, named in the
+    /// verdict when the trail cannot be read.
+    pub(crate) releaser_audit_path: std::path::PathBuf,
+    /// The releaser audit trail, or the read error: a torn
+    /// or forged trail degrades the view instead of
+    /// reading as no decisions recorded.
+    pub(crate) releaser_audit: Result<Vec<crate::releaser::AuditRecord>, String>,
 }
 
 impl StatusData {
@@ -376,6 +385,14 @@ impl StatusData {
         let review_ruleset_error = crate::review_queue::Ruleset::load(review_ruleset_path)
             .err()
             .map(|e| e.to_string().chars().take(300).collect());
+        let releaser_audit_path = crate::releaser::audit_path_for_mode(queue_path, shadow);
+        let releaser_audit = crate::releaser::load_audit_records(&releaser_audit_path);
+        if let Err(error) = &releaser_audit {
+            eprintln!(
+                "status: cannot read releaser audit {}: {error}",
+                releaser_audit_path.display()
+            );
+        }
         StatusData {
             queue_path: display_queue_path,
             queue,
@@ -392,6 +409,8 @@ impl StatusData {
             env_selected_namespace,
             review_ruleset_path: review_ruleset_path.to_string(),
             review_ruleset_error,
+            releaser_audit_path,
+            releaser_audit,
         }
     }
 
@@ -449,6 +468,13 @@ impl StatusData {
                 detail: format!("review classification dead: {error}"),
             });
         }
+        if let Err(error) = &self.releaser_audit {
+            reasons.push(DegradedReason {
+                source: "releaser-audit".to_string(),
+                path: Some(self.releaser_audit_path.display().to_string()),
+                detail: format!("releaser audit trail unreadable: {error}"),
+            });
+        }
         reasons
     }
 
@@ -467,7 +493,9 @@ impl StatusData {
     /// provable from the fork that was read. A budget-ledger
     /// failure names no namespace and is not one either: it
     /// must not block a restart. A review-ruleset failure
-    /// names no namespace either and is not one.
+    /// names no namespace either and is not one. A
+    /// releaser-audit failure names no namespace either
+    /// and is not one.
     pub(crate) fn namespace_reasons(&self) -> Vec<DegradedReason> {
         self.degraded_reasons()
             .into_iter()
@@ -3204,13 +3232,18 @@ fn render_redmine_source_section(config: &Config, api_key: &Option<String>) -> S
 }
 
 /// The releaser section: the configured role mode and
-/// what execution does under it, from the loaded config.
-/// A config read, never a forge read, so the view stays
+/// what execution does under it, from the loaded config,
+/// and the audit trail beside the queue store. Store
+/// reads, never a forge read, so the view stays
 /// read-only. The section renders always, disabled
 /// included, like the source sections: the scaffold state
-/// reads as its refusal, never as a missing section.
+/// reads as its refusal, never as a missing section, and
+/// an unreadable trail reads as unreadable, never as no
+/// decisions recorded.
 fn releaser_section(data: &StatusData) -> String {
-    crate::releaser::status_section(data.config.releaser_mode)
+    let mut section = crate::releaser::status_section(data.config.releaser_mode);
+    section.push_str(&crate::releaser::audit_status_line(&data.releaser_audit));
+    section
 }
 
 /// The gate verdict for a held filing, judged from the store
@@ -4202,6 +4235,38 @@ mod tests {
             section.contains("execution: refused (role disabled)\n"),
             "section was: {section}"
         );
+        assert!(
+            section.contains("audit: no records recorded\n"),
+            "section was: {section}"
+        );
+    }
+
+    #[test]
+    fn releaser_section_names_a_torn_audit_trail_and_degrades() {
+        // A torn trail beside the queue store reads as
+        // unreadable in the section and degrades the
+        // verdict: never as no decisions recorded.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let queue_path = dir.path().join("queue.json");
+        std::fs::write(dir.path().join("releaser-audit.jsonl"), "{torn\n").unwrap();
+        let data = StatusData::load_with_env(
+            queue_path.to_str().unwrap(),
+            &missing_config_path(),
+            &shipped_ruleset_path(),
+            Some("false".to_string()),
+        );
+        let section = releaser_section(&data);
+        assert!(
+            section.contains("audit: unreadable: "),
+            "section was: {section}"
+        );
+        assert!(
+            data.degraded_reasons()
+                .iter()
+                .any(|reason| reason.source == "releaser-audit"),
+            "reasons were: {:?}",
+            data.degraded_reasons()
+        );
     }
 
     #[test]
@@ -4368,12 +4433,13 @@ mod tests {
         // not configured: no Jira selection in the missing
         // config), the Redmine section (header, health,
         // assignees — not configured likewise), the releaser
-        // section (header, role, mode, execution, decisions —
-        // disabled in the missing config), and the config
+        // section (header, role, mode, execution, decisions,
+        // audit — disabled in the missing config, no trail
+        // beside the missing store), and the config
         // warning twice — once for the
         // default caps, once for the default budget (no config
         // file, so both sections warn).
-        assert_eq!(view.lines().count(), 30, "view was: {view}");
+        assert_eq!(view.lines().count(), 31, "view was: {view}");
         assert!(
             view.contains("== badalias (https://example.invalidforged): 0 row(s)"),
             "view was: {view}"
