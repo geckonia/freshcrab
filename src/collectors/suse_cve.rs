@@ -203,6 +203,14 @@ struct CsafDocument {
 struct DocumentMeta {
     category: String,
     csaf_version: String,
+    #[serde(default)]
+    tracking: Option<DocumentTracking>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DocumentTracking {
+    #[serde(default)]
+    id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -769,7 +777,13 @@ fn save_discovery_state(path: &Path, state: &DiscoveryState) -> Result<(), Strin
 /// unknown status on a Leap product/package, or more hits
 /// than the bound). A hit needs the product-tree
 /// relationship and `known_affected` as its only status,
-/// exactly as corroboration judges one package.
+/// exactly as corroboration judges one package. A document
+/// with no vulnerability entries at all — the live shape
+/// for a public CVE with no SUSE product status yet, which
+/// also carries no product tree — judges clean with no
+/// hits only when its tracking id names the path CVE; a
+/// missing or mismatched tracking id, and vulnerability
+/// entries naming only a different CVE, stay unjudgeable.
 fn judge_discovery_document(body: &str, cve: &CveId) -> Result<Vec<CachedHit>, ()> {
     let document: CsafDocument = serde_json::from_str(body).map_err(|_| ())?;
     if document.document.category != "csaf_vex" || document.document.csaf_version != "2.0" {
@@ -794,6 +808,19 @@ fn judge_discovery_document(body: &str, cve: &CveId) -> Result<Vec<CachedHit>, (
             return Err(());
         }
         candidates.insert((package.clone(), (*version).to_string()));
+    }
+    if document.vulnerabilities.is_empty() {
+        let tracking_matches = document
+            .document
+            .tracking
+            .as_ref()
+            .and_then(|tracking| tracking.id.as_deref())
+            .is_some_and(|id| id.eq_ignore_ascii_case(cve.as_str()));
+        return if tracking_matches {
+            Ok(Vec::new())
+        } else {
+            Err(())
+        };
     }
     let mut judged: Option<BTreeSet<(String, String)>> = None;
     for vulnerability in &document.vulnerabilities {
@@ -1854,6 +1881,31 @@ mod tests {
         // Recommended alone judges clean with no hits.
         let body = discovery_document("CVE-2026-22222", "bar-2.0-160000.1.1", "recommended");
         assert_eq!(judge_discovery_document(&body, &cve).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn judge_discovery_document_no_vulnerabilities_is_no_hit() {
+        // Live shape: a public CVE with no SUSE product
+        // status yet carries no product_tree and no
+        // vulnerabilities section; the document tracking
+        // id names the path CVE. That is a clean no-hit,
+        // not an unjudgeable document masking real shape
+        // breaks in the unjudgeable count.
+        let cve = CveId::parse("CVE-2026-22222").unwrap();
+        let body = r#"{
+  "document": {"category": "csaf_vex", "csaf_version": "2.0",
+    "tracking": {"id": "CVE-2026-22222", "status": "interim"}}
+}"#;
+        assert_eq!(judge_discovery_document(body, &cve).unwrap(), Vec::new());
+        // A tracking id naming a different CVE, or no
+        // tracking id at all, proves nothing about this
+        // path: unjudgeable, never a clean no-hit.
+        let body = body.replace("CVE-2026-22222", "CVE-2026-99999");
+        assert!(judge_discovery_document(&body, &cve).is_err(), "{body}");
+        let body = r#"{
+  "document": {"category": "csaf_vex", "csaf_version": "2.0"}
+}"#;
+        assert!(judge_discovery_document(body, &cve).is_err());
     }
 
     #[test]

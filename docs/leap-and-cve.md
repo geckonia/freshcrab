@@ -331,7 +331,13 @@ CVE validation needs two inputs per (Leap release, package):
   make the document unjudgeable and lose the
   `known_affected` hits beside it; conflicting
   `known_affected` + `recommended` on one exact id stays
-  unjudgeable. Beside discovery, the
+  unjudgeable. A document with no vulnerability entries
+  at all — the shape for a public CVE with no SUSE
+  product status yet, carrying no product tree either —
+  judges clean with no hits only when its tracking id
+  names the path CVE; a missing or mismatched tracking
+  id stays unjudgeable, so the unjudgeable count keeps
+  meaning a shape break. Beside discovery, the
   integrated shape is per-listed-CVE corroboration
   (`src/collectors/suse_cve.rs`): for each operator-listed
   public CVE the Leap changelog does not name, the watcher
@@ -668,10 +674,15 @@ change, not in the gates:
   component-project read: the maintained set is proven
   and consumed for git-maintained 16.0/16.1 (the explicit
   `packages:` list is a narrowing override there, not a
-  requirement). Leap 15.6 has no proven maintained set —
+  requirement). Leap 15.6 has no proven maintained set:
   no scmsync composition, the update projects carry no
-  `OBS:Maintained` attribute — so its sweep stays on the
-  explicit list and discovery does not run for it. The
+  `OBS:Maintained` attribute, the public Gitea codestream
+  repos carry no leap-15.6 branch, and the public
+  download metadata records shipped and updated
+  binaries, not a maintained source set — so its sweep
+  stays on the explicit list and discovery does not run
+  for it. No maintained set is invented from the shipped
+  binary pool or the updated-package subset. The
   Leap watcher still reads the spec and changelog from
   the Leap project; a maintained row whose component is
   Backports or SLFO is checked through that project, and
