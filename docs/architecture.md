@@ -1605,13 +1605,26 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   merged set when its recorded source identity is the
   exact source build a replaced binary came from and
   that source is the candidate's own (a proven dropped
-  output); a survivor recorded under another source is
-  an ordinary survivor, and one recorded under the
-  candidate's source at another build, or under no
-  usable source identity where name/EVR/pin evidence
-  plausibly binds it to the old build, is a plausible
-  dropped output whose sole satisfaction, own broken
-  requirement or file overlap reads UNKNOWN.
+  output): the candidate's recorded source names are
+  authoritative once it carries any, and the cell
+  source name binds proven only for a candidate
+  carrying no source identity at all, exact or by the
+  dotted/multibuild prefix reading. A survivor recorded
+  under another source is an ordinary survivor. One
+  recorded under the candidate's source at any build
+  the proven arm did not remove - another build, a
+  name-only identity, or the candidate build itself
+  with the output absent from the candidate set - or
+  under no usable source identity where name/EVR/pin
+  evidence plausibly binds it to the old build, is a
+  plausible dropped output: its sole satisfaction of a
+  requirement reads UNKNOWN, as do its own broken
+  requirement and file overlap, except a survivor bound
+  only by the old build pinning it, with no name
+  relation, which is judged on the satisfaction arm
+  alone. A malformed-only candidate source identity,
+  or a cell source name the recorded candidate source
+  contradicts, binds only plausibly, never proven.
   File co-ownership is judged on proven identity:
   repodata carries no per-file digest, link target, mode
   or owner for the target side, so geectl's merged read
@@ -1620,11 +1633,16 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   unproven on co-owned identity alone falls through to
   that read, the supplied identity overlaying the cached
   index keyed by the co-owner row and its recorded
-  source identity; duplicate co-owner rows overlay
-  nothing. A candidate file co-owned by a co-installable
-  survivor fails only when the evidence proves the
-  files different, passes on the co-ownership shapes a
-  published repository carries by construction (ghost
+  source identity, for the co-owner rows and paths the
+  candidate touches only, and only where the supplied
+  file kind (directory, ghost) agrees with the cached
+  entry - a kind disagreement, like a duplicate co-owner
+  row, overlays nothing and stays unproven; the usrmerge
+  alias spelling is the same file and fills where no
+  exact spelling was supplied. A candidate file
+  co-owned by a co-installable survivor fails only when
+  the evidence proves the files different, passes on
+  the co-ownership shapes a published repository carries by construction (ghost
   against ghost — the update-alternatives managed
   link — an alternatives link against an unproven
   co-owner, and a `-32bit` pair at one EVR), and
