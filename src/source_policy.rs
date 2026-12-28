@@ -1482,7 +1482,10 @@ fn host_is_internal(url: &str) -> bool {
             ".localdomain",
             ".test",
             // De-facto internal naming under non-delegated
-            // TLDs (router/home/corp defaults).
+            // TLDs (router/home/corp defaults). `.home`,
+            // `.corp` and `.mail` are the undelegated
+            // name-collision strings: no public host ends in
+            // them, and internal naming under them is common.
             ".lan",
             ".home",
             ".corp",
@@ -3002,6 +3005,8 @@ mod tests {
             "http://10.in-addr.arpa/foo.tar.gz",
             "http://nas.lan/foo.tar.gz",
             "http://host.corp/foo.tar.gz",
+            "http://host.home/foo.tar.gz",
+            "http://host.mail/foo.tar.gz",
             "http://[::ffff:0:127.0.0.1]/foo.tar.gz",
             "http://fritz.box/foo.tar.gz",
             "http://nas.fritz.box/foo.tar.gz",
@@ -3018,6 +3023,13 @@ mod tests {
             assert!(host_is_internal(url), "{url}");
         }
         for url in [
+            // The internal suffixes match whole trailing
+            // labels only: a public host carrying one as a
+            // subdomain label, or merely ending in its
+            // letters, stays fetchable.
+            "https://host.mail.example.org/foo.tar.gz",
+            "https://mail.example.org/foo.tar.gz",
+            "https://gmail.com/foo.tar.gz",
             "https://[2606:4700:4700::1111]/foo.tar.gz",
             "http://192.0.0.9/foo.tar.gz",
             "http://192.31.196.1/foo.tar.gz",
