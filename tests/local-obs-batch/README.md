@@ -23,7 +23,11 @@ python3 tests/local-obs-batch/harness.py \
 Stages, each logged as it runs: loopback preflight, seed check,
 local `openSUSE:Factory` seed (marker-checked; the three packages
 at 1.0 with devel linkage to `consumer-devel`, so batch grouping
-can resolve the devel project), bringing the `consumer-devel`
+can resolve the devel project), waiting for the seeded
+previous surface to build (every package succeeded in both
+repositories of `consumer-devel` and the local Factory, so
+the daemon gate never judges against an existing previous
+package with no binaries), bringing the `consumer-devel`
 fixture specs to the warning-clean seed shape (fixture-shape
 checked; foreign specs refuse) with a package rpmlintrc filtering
 only `unknown-key` — the local OBS development signing key is

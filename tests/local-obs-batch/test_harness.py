@@ -22,6 +22,7 @@ from harness import (
     subprocess_outcome,
     validate_loopback_url,
     verify_filed_sr,
+    wait_seed_builds,
     worker_grader_label,
 )
 
@@ -343,6 +344,54 @@ class FactorySeed(unittest.TestCase):
                                       f"{package}.spec")])
         again = seed_factory(fake, PKGS, "consumer-devel", "Admin")
         self.assertEqual(again["state"], "proven")
+
+
+class SeedBuilds(unittest.TestCase):
+    def _result(self, code, package="consumer-pkg-a"):
+        rows = "".join(
+            f'<result repository="{repo}" arch="x86_64">'
+            f'<status package="{package}" code="{code}"/></result>'
+            for repo in ("standard", "openSUSE_Tumbleweed"))
+        return 200, f"<resultlist>{rows}</resultlist>".encode()
+
+    def test_waits_until_every_seed_cell_succeeds(self):
+        calls = []
+
+        class Fake:
+            def build_result(self, project, package):
+                calls.append((project, package))
+                # First sweep still building, then settled.
+                code = "building" if len(calls) <= 6 else "succeeded"
+                return SeedBuilds()._result(code, package)
+
+        result = wait_seed_builds(
+            Fake(), PKGS, "consumer-devel", 60,
+            sleep=lambda _s: None, clock=lambda: 0)
+        self.assertEqual(result["state"], "proven")
+
+    def test_failed_seed_cell_is_not_proven(self):
+        class Fake:
+            def build_result(self, project, package):
+                return SeedBuilds()._result("failed", package)
+
+        result = wait_seed_builds(
+            Fake(), PKGS, "consumer-devel", 60,
+            sleep=lambda _s: None, clock=lambda: 0)
+        self.assertEqual(result["state"], "NOT-PROVEN")
+        self.assertIn("failed", result["detail"])
+
+    def test_timeout_is_not_proven(self):
+        ticks = iter([0, 0, 100])
+
+        class Fake:
+            def build_result(self, project, package):
+                return SeedBuilds()._result("scheduled", package)
+
+        result = wait_seed_builds(
+            Fake(), PKGS, "consumer-devel", 60,
+            sleep=lambda _s: None, clock=lambda: next(ticks))
+        self.assertEqual(result["state"], "NOT-PROVEN")
+        self.assertIn("did not succeed", result["detail"])
 
 
 class LoopbackRedirectRefusal(unittest.TestCase):
