@@ -49,7 +49,7 @@ jobs:
       # reads added comment lines in the diff and every comment in
       # the tree. Generated man pages and shell completions are
       # listed in .narration-allowlist.
-      - uses: geckonia/shared-ci-actions/lint@a7424b4f38157a68e557bfd982ba442940e747ff # v3.2.0
+      - uses: geckonia/shared-ci-actions/lint@8f58d2dc8ae6ba5a636d95e5dc8ca436df10a67d # v3.3.1
         with:
           checks: actionlint,typos,narration,dependency-review
           shellcheck-globs: "scripts/*.sh .github/workflows/*.sh"
