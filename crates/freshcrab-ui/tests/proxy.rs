@@ -77,6 +77,7 @@ fn dashboard_with_records(
         poll: None,
         coverage: None,
         review_classification: None,
+        releaser_audit: None,
         tool_metrics: freshcrab::api_dto::ToolMetricsDto::default(),
         efficiency_metrics: freshcrab::api_dto::EfficiencyMetricsDto::default(),
     }

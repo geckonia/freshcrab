@@ -202,6 +202,12 @@ pub struct StateDto {
     /// mixed peers: an older daemon omits it.
     #[serde(default)]
     pub review_classification: Option<ReviewClassificationHealthDto>,
+    /// The releaser audit trail as last published: the
+    /// bounded decision list the releaser tab renders.
+    /// `None` when the daemon published none (an older
+    /// daemon omits it): not served, never an empty trail.
+    #[serde(default)]
+    pub releaser_audit: Option<ReleaserAuditDto>,
 }
 
 /// One discovery sweep's coverage as the operator banner reads
@@ -313,6 +319,98 @@ impl ReviewClassificationHealthDto {
             ruleset_path: ruleset_path.to_string(),
             error: Some(error.chars().take(300).collect()),
             at,
+        }
+    }
+}
+
+/// The most releaser audit records one state DTO carries:
+/// the latest window of the trail, with `total` naming the
+/// whole count so a truncated list never reads as complete.
+pub const MAX_RELEASER_AUDIT_RECORDS_SERVED: usize = 50;
+
+/// The most serialized releaser audit bytes one state DTO
+/// carries, on top of the record-count cap: a validated
+/// record can hold 64 gates of a 256-char name and a
+/// 4096-char detail plus a 4096-char decline reason
+/// repeated in the outcome (~290k ASCII bytes, more
+/// multibyte), so the count cap
+/// alone would serve ~14.5MB in every state read. The
+/// window walks newest first and stops at the first record
+/// that does not fit; the latest record always serves
+/// whole, even alone over the cap, and no record field
+/// ever truncates — a served record is the trail record.
+pub const MAX_RELEASER_AUDIT_BYTES_SERVED: usize = 256 * 1024;
+
+/// The releaser audit trail as served: how many decisions
+/// the trail records in total, the latest bounded window of
+/// them in trail order (oldest first), and the unreadable
+/// marker when the store could not be read. The error text
+/// is fixed: the raw read error names the store path and
+/// stays daemon-side, where `freshcrab status` names it
+/// locally. With `error` set, `total` is unknown, not zero
+/// decisions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaserAuditDto {
+    /// Decisions in the whole trail; unknown (0) when
+    /// `error` is set.
+    pub total: usize,
+    /// The latest records, at most
+    /// [`MAX_RELEASER_AUDIT_RECORDS_SERVED`] and within
+    /// [`MAX_RELEASER_AUDIT_BYTES_SERVED`] serialized bytes
+    /// (the latest record always whole), oldest first.
+    pub records: Vec<crate::releaser::AuditRecord>,
+    /// Fixed unreadable marker; `None` when the trail read.
+    pub error: Option<String>,
+}
+
+impl ReleaserAuditDto {
+    /// Bound one trail read for serving: the latest window
+    /// plus the total, or the fixed unreadable marker with
+    /// no records — a torn or forged trail never serves as
+    /// a partial or empty history. The window is bounded in
+    /// count and in serialized bytes, newest first, and
+    /// stays contiguous: it stops at the first record that
+    /// does not fit instead of cherry-picking a smaller
+    /// older one past it, so the served list is always the
+    /// latest records and `total` names the whole trail.
+    pub fn from_trail(trail: Result<Vec<crate::releaser::AuditRecord>, String>) -> Self {
+        match trail {
+            Ok(records) => {
+                let total = records.len();
+                let mut served = Vec::new();
+                let mut served_bytes = 0usize;
+                for record in records.into_iter().rev() {
+                    if served.len() >= MAX_RELEASER_AUDIT_RECORDS_SERVED {
+                        break;
+                    }
+                    // The wire size is what the state read
+                    // pays; a record that cannot serialize
+                    // counts as unbounded, so only the latest
+                    // (always served whole) can carry it.
+                    let record_bytes = serde_json::to_vec(&record)
+                        .map(|bytes| bytes.len())
+                        .unwrap_or(usize::MAX);
+                    if !served.is_empty()
+                        && served_bytes.saturating_add(record_bytes)
+                            > MAX_RELEASER_AUDIT_BYTES_SERVED
+                    {
+                        break;
+                    }
+                    served_bytes = served_bytes.saturating_add(record_bytes);
+                    served.push(record);
+                }
+                served.reverse();
+                ReleaserAuditDto {
+                    total,
+                    records: served,
+                    error: None,
+                }
+            }
+            Err(_) => ReleaserAuditDto {
+                total: 0,
+                records: Vec::new(),
+                error: Some("releaser audit trail unreadable".to_string()),
+            },
         }
     }
 }
@@ -1637,7 +1735,10 @@ pub enum ItemResponseDto {
 
 #[cfg(test)]
 mod coverage_tests {
-    use super::{ConfigViewDto, CoverageHealthDto, ReviewClassificationHealthDto};
+    use super::{
+        ConfigViewDto, CoverageHealthDto, MAX_RELEASER_AUDIT_RECORDS_SERVED, ReleaserAuditDto,
+        ReviewClassificationHealthDto,
+    };
 
     #[test]
     fn coverage_bounds_every_list_and_failed_sweep_is_partial() {
@@ -1665,6 +1766,134 @@ mod coverage_tests {
         assert_eq!(failed.at, 43);
         assert_eq!(failed.warnings.len(), 1);
         assert_eq!(failed.warnings[0].chars().count(), 300);
+    }
+
+    #[test]
+    fn releaser_audit_serves_latest_window_and_scrubs_the_error() {
+        let record = |at: u64| {
+            crate::releaser::record_decision(
+                at,
+                crate::releaser::ReleaserMode::DryRun,
+                crate::releaser::ReleaserDecision::Accept {
+                    request: format!("{at}"),
+                },
+                vec![crate::releaser::GateVerdict {
+                    gate: "installcheck".to_string(),
+                    verdict: crate::releaser::GateVerdictKind::Pass,
+                    detail: "clean".to_string(),
+                }],
+            )
+            .unwrap()
+        };
+        let total = MAX_RELEASER_AUDIT_RECORDS_SERVED + 2;
+        let dto = ReleaserAuditDto::from_trail(Ok((0..total as u64).map(record).collect()));
+        assert_eq!(dto.total, total);
+        assert_eq!(dto.records.len(), MAX_RELEASER_AUDIT_RECORDS_SERVED);
+        assert_eq!(dto.records[0].recorded_at, 2);
+        assert_eq!(dto.records.last().unwrap().recorded_at, total as u64 - 1);
+        assert_eq!(dto.error, None);
+        // The raw error names the store path; the served
+        // marker is fixed text with no path in it.
+        let dto = ReleaserAuditDto::from_trail(Err(
+            "releaser audit /home/operator/state/releaser-audit.jsonl line 1: torn".to_string(),
+        ));
+        assert_eq!(
+            dto.error.as_deref(),
+            Some("releaser audit trail unreadable")
+        );
+        assert!(dto.records.is_empty());
+    }
+
+    #[test]
+    fn releaser_audit_served_window_is_byte_capped_whole_records() {
+        // A validated record can carry 64 gates of a
+        // 256-char name and a 4096-char detail plus a
+        // 4096-char decline reason repeated in the outcome:
+        // ~290k served ASCII bytes each, so the count cap alone
+        // would serve ~14.5MB in every state DTO. The
+        // window is byte-capped too, whole records only:
+        // the latest always serves, fields never truncate,
+        // and `total` still names the whole trail.
+        let max_record = |at: u64| {
+            crate::releaser::record_decision(
+                at,
+                crate::releaser::ReleaserMode::DryRun,
+                crate::releaser::ReleaserDecision::Decline {
+                    request: "r".repeat(256),
+                    reason: "x".repeat(4096),
+                },
+                (0..64)
+                    .map(|gate| crate::releaser::GateVerdict {
+                        gate: format!("gate-{gate}-{}", "g".repeat(240)),
+                        verdict: crate::releaser::GateVerdictKind::Pass,
+                        detail: "d".repeat(4096),
+                    })
+                    .collect(),
+            )
+            .unwrap()
+        };
+        let dto = ReleaserAuditDto::from_trail(Ok((0..50).map(max_record).collect()));
+        assert_eq!(dto.total, 50);
+        assert_eq!(dto.records.len(), 1);
+        let latest = &dto.records[0];
+        assert_eq!(latest.recorded_at, 49);
+        assert_eq!(latest.gates.len(), 64);
+        assert!(latest.gates.iter().all(|gate| gate.detail.len() == 4096));
+        match &latest.decision {
+            crate::releaser::ReleaserDecision::Decline { reason, .. } => {
+                assert_eq!(reason.len(), 4096);
+            }
+            other => panic!("latest record is the decline, got {other:?}"),
+        }
+        // Mid-size records accumulate against the byte cap:
+        // ~103k served bytes each, so two fit the window
+        // and the third-oldest does not.
+        let mid_record = |at: u64| {
+            crate::releaser::record_decision(
+                at,
+                crate::releaser::ReleaserMode::DryRun,
+                crate::releaser::ReleaserDecision::Accept {
+                    request: at.to_string(),
+                },
+                (0..25)
+                    .map(|gate| crate::releaser::GateVerdict {
+                        gate: format!("gate-{gate}"),
+                        verdict: crate::releaser::GateVerdictKind::Pass,
+                        detail: "d".repeat(4096),
+                    })
+                    .collect(),
+            )
+            .unwrap()
+        };
+        let dto = ReleaserAuditDto::from_trail(Ok((0..3).map(mid_record).collect()));
+        assert_eq!(dto.total, 3);
+        assert_eq!(
+            dto.records
+                .iter()
+                .map(|record| record.recorded_at)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        // The window stays the contiguous latest records: a
+        // small older record is not cherry-picked past a
+        // max-shape record that does not fit.
+        let small = crate::releaser::record_decision(
+            0,
+            crate::releaser::ReleaserMode::DryRun,
+            crate::releaser::ReleaserDecision::Accept {
+                request: "1".to_string(),
+            },
+            vec![crate::releaser::GateVerdict {
+                gate: "installcheck".to_string(),
+                verdict: crate::releaser::GateVerdictKind::Pass,
+                detail: "clean".to_string(),
+            }],
+        )
+        .unwrap();
+        let dto = ReleaserAuditDto::from_trail(Ok(vec![small, max_record(1), max_record(2)]));
+        assert_eq!(dto.total, 3);
+        assert_eq!(dto.records.len(), 1);
+        assert_eq!(dto.records[0].recorded_at, 2);
     }
 
     #[test]

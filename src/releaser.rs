@@ -428,6 +428,18 @@ pub enum GateVerdictKind {
     NotProven,
 }
 
+impl GateVerdictKind {
+    /// The stable label the audit rendering uses, matching
+    /// the wire spelling.
+    pub fn label(self) -> &'static str {
+        match self {
+            GateVerdictKind::Pass => "pass",
+            GateVerdictKind::Fail => "fail",
+            GateVerdictKind::NotProven => "not-proven",
+        }
+    }
+}
+
 /// A named gate verdict with the detail an auditor reads.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

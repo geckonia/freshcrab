@@ -94,20 +94,27 @@ deleted lines are not detectable.
 `freshcrab status` carries a releaser section naming the
 configured mode, what execution does under it, disabled
 included, and the audit trail beside the queue store: how
-many decisions it records and what the last one did, or
-the trail named unreadable — which also degrades the
-status verdict — never an empty trail where a torn one
-stands. The API config view carries `releaser_mode`, and
-the dashboard's Releaser tab renders the same mode and
-execution wording. These are config and store reads;
-none contacts a forge, and the tab offers no action the
-daemon would refuse.
+many decisions it records and what the last one did, or the
+trail named unreadable — which also degrades the status
+verdict — never an empty trail where a torn one stands. The
+API config view carries `releaser_mode`, and the published
+state carries the audit trail as of the last publish: the
+total count and the latest records — at most 50, within a
+256 KiB serialized window, the latest record always whole —
+or a fixed unreadable marker: the raw read error names the
+store path and stays daemon-side, where status names it
+locally. The dashboard's Releaser tab renders the same mode
+and execution wording plus that decision list, newest first,
+each record's decision, gate verdicts, and outcome escaped;
+a trail the daemon did not serve, could not read, or has not
+recorded into each read as what they are. These are config
+and store reads; none contacts a forge, and the tab offers
+no action the daemon would refuse.
 
 ## Not proven
 
 Execution against a forge, the gate checks a decision
-needs before it may act, a daemon decision source
-calling the recording seam, and a decision list in the
-UI/API do not exist yet. Each lands as its own change
-with its own proof; until then the refusals above are
-the behaviour, and no audit history accumulates.
+needs before it may act, and a daemon decision source
+calling the recording seam do not exist yet. Each lands
+as its own change with its own proof; until then the
+refusals above are the behaviour, and no audit history accumulates.

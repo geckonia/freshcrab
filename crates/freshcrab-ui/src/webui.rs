@@ -41,7 +41,7 @@ use freshcrab::status::{
 };
 use freshcrab_api::{
     ConfigViewDto, EfficiencyMetricsDto, EntryViewDto, PollCounters, PollLatestOutcome, PollState,
-    StateDto, ToolMetricsDto, WorkerLogPageDto,
+    ReleaserAuditDto, StateDto, ToolMetricsDto, WorkerLogPageDto,
 };
 
 /// The disabled attribute and hint for a loopback-only
@@ -111,6 +111,7 @@ pub fn dashboard_from_state(state: &StateDto) -> DashboardSnapshot {
         poll: state.poll.clone(),
         coverage: state.coverage.clone(),
         review_classification: state.review_classification.clone(),
+        releaser_audit: state.releaser_audit.clone(),
         tool_metrics: state.tool_metrics.clone(),
         efficiency_metrics: state.efficiency_metrics.clone(),
     }
@@ -383,6 +384,7 @@ pub fn route_html(
                     &dashboard.efficiency_metrics,
                     loopback_caller,
                     &banner,
+                    dashboard.releaser_audit.as_ref(),
                 ),
             )
         }
@@ -556,6 +558,7 @@ pub fn render_dashboard(
     efficiency_metrics: &EfficiencyMetricsDto,
     loopback_caller: bool,
     banner: &str,
+    releaser_audit: Option<&ReleaserAuditDto>,
 ) -> String {
     let tab = query.tab.unwrap_or("queue");
     let mut out = page_start(tab);
@@ -615,7 +618,7 @@ pub fn render_dashboard(
         "escalated" => out.push_str(&render_escalated_section(snapshot)),
         "in-progress" => out.push_str(&render_in_progress_at(snapshot, now_unix())),
         "parked" => out.push_str(&render_parked_section(snapshot)),
-        "releaser" => out.push_str(&render_releaser_section(config)),
+        "releaser" => out.push_str(&render_releaser_section(config, releaser_audit)),
         "orphaned" => {
             // An unreadable config makes the present set incomplete.
             let present = if panel.config_warning.is_some() {
@@ -635,23 +638,108 @@ pub fn render_dashboard(
 
 /// The releaser tab: the configured mode and what execution
 /// does under it, from the same status wording the CLI
-/// serves. Decisions are typed; none executes and nothing
-/// records them yet, and the tab says so instead of offering
-/// an action the daemon would refuse.
-fn render_releaser_section(config: &Config) -> String {
+/// serves, plus the audit decision list as published.
+/// Decisions are typed; none executes, and the tab offers
+/// no action the daemon would refuse. An audit trail the
+/// daemon did not serve, could not read, or has not
+/// recorded into each read as what they are — never as
+/// one another.
+fn render_releaser_section(config: &Config, audit: Option<&ReleaserAuditDto>) -> String {
     let mode = config.releaser_mode;
     let execution = match mode {
         freshcrab::releaser::ReleaserMode::Disabled => "refused (role disabled)",
         freshcrab::releaser::ReleaserMode::DryRun => "dry-run only (would-do, no writes)",
         freshcrab::releaser::ReleaserMode::Live => "refused (live execution not proven)",
     };
-    format!(
+    let mut out = format!(
         "<h2>Releaser</h2>\n<dl><dt>Role</dt><dd>releaser</dd>\
          <dt>Mode</dt><dd>{}</dd><dt>Execution</dt><dd>{execution}</dd>\
          <dt>Decisions</dt><dd>accept, decline, supersede, rebuild \
-         (typed, not executed, nothing recorded yet)</dd></dl>\n",
+         (typed, not executed)</dd></dl>\n<h3>Audit</h3>\n",
         mode.label(),
-    )
+    );
+    let Some(audit) = audit else {
+        out.push_str("<p>Audit trail not served by this daemon.</p>\n");
+        return out;
+    };
+    if let Some(error) = &audit.error {
+        out.push_str(&format!(
+            "<p>Audit trail unreadable: {}.</p>\n",
+            escape_html(error)
+        ));
+        return out;
+    }
+    if audit.records.is_empty() {
+        out.push_str("<p>No decisions recorded.</p>\n");
+        return out;
+    }
+    if audit.records.len() < audit.total {
+        out.push_str(&format!(
+            "<p>Showing the latest {} of {} recorded decision(s), newest first.</p>\n",
+            audit.records.len(),
+            audit.total
+        ));
+    } else {
+        out.push_str(&format!(
+            "<p>{} recorded decision(s), newest first.</p>\n",
+            audit.total
+        ));
+    }
+    out.push_str("<ol>\n");
+    for record in audit.records.iter().rev() {
+        let decision = match &record.decision {
+            freshcrab::releaser::ReleaserDecision::Accept { request } => {
+                format!("accept request {}", escape_html(request))
+            }
+            freshcrab::releaser::ReleaserDecision::Decline { request, reason } => format!(
+                "decline request {}: {}",
+                escape_html(request),
+                escape_html(reason.trim())
+            ),
+            freshcrab::releaser::ReleaserDecision::Supersede {
+                request,
+                superseded_by,
+            } => format!(
+                "supersede request {} with {}",
+                escape_html(request),
+                escape_html(superseded_by)
+            ),
+            freshcrab::releaser::ReleaserDecision::Rebuild { project, package } => format!(
+                "rebuild {} in {}",
+                escape_html(package),
+                escape_html(project)
+            ),
+        };
+        let gates = record
+            .gates
+            .iter()
+            .map(|gate| {
+                format!(
+                    "{}: {} ({})",
+                    escape_html(&gate.gate),
+                    gate.verdict.label(),
+                    escape_html(gate.detail.trim())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let outcome = match &record.outcome {
+            freshcrab::releaser::DecisionOutcome::WouldDo { line } => escape_html(line),
+            freshcrab::releaser::DecisionOutcome::Refused { reason } => {
+                format!("refused: {}", escape_html(reason))
+            }
+        };
+        out.push_str(&format!(
+            "<li>{} · {} · mode {}<br>Gates: {}<br>Outcome: {}</li>\n",
+            utc_time(&record.recorded_at.to_string()),
+            decision,
+            record.mode.label(),
+            gates,
+            outcome,
+        ));
+    }
+    out.push_str("</ol>\n");
+    out
 }
 
 /// One retained-success counters line, labelled with the
@@ -2420,9 +2508,26 @@ fn activity_page(
 mod releaser_tab_tests {
     use super::*;
 
+    fn audit_record() -> freshcrab::releaser::AuditRecord {
+        freshcrab::releaser::record_decision(
+            1_700_000_000,
+            freshcrab::releaser::ReleaserMode::DryRun,
+            freshcrab::releaser::ReleaserDecision::Decline {
+                request: "123".to_string(),
+                reason: "<b>does not build</b>".to_string(),
+            },
+            vec![freshcrab::releaser::GateVerdict {
+                gate: "installcheck".to_string(),
+                verdict: freshcrab::releaser::GateVerdictKind::Pass,
+                detail: "clean <i>tree</i>".to_string(),
+            }],
+        )
+        .unwrap()
+    }
+
     #[test]
     fn releaser_tab_states_mode_and_no_execution() {
-        let section = render_releaser_section(&Config::default());
+        let section = render_releaser_section(&Config::default(), None);
         assert!(section.contains("<h2>Releaser</h2>"), "{section}");
         assert!(
             section.contains("<dt>Mode</dt><dd>disabled</dd>"),
@@ -2430,12 +2535,18 @@ mod releaser_tab_tests {
         );
         assert!(section.contains("refused (role disabled)"), "{section}");
         assert!(section.contains("not executed"), "{section}");
-        assert!(section.contains("nothing recorded yet"), "{section}");
+        assert!(section.contains("<h3>Audit</h3>"), "{section}");
+        // Not served is its own state, never an empty trail.
+        assert!(
+            section.contains("Audit trail not served by this daemon."),
+            "{section}"
+        );
         let config = Config {
             releaser_mode: freshcrab::releaser::ReleaserMode::DryRun,
             ..Config::default()
         };
-        let section = render_releaser_section(&config);
+        let empty = ReleaserAuditDto::from_trail(Ok(Vec::new()));
+        let section = render_releaser_section(&config, Some(&empty));
         assert!(
             section.contains("<dt>Mode</dt><dd>dry-run</dd>"),
             "{section}"
@@ -2444,5 +2555,135 @@ mod releaser_tab_tests {
             section.contains("dry-run only (would-do, no writes)"),
             "{section}"
         );
+        assert!(section.contains("No decisions recorded."), "{section}");
+    }
+
+    #[test]
+    fn releaser_tab_lists_decisions_escaped_and_names_unreadable() {
+        let audit = ReleaserAuditDto::from_trail(Ok(vec![audit_record()]));
+        let section = render_releaser_section(&Config::default(), Some(&audit));
+        assert!(
+            section.contains("1 recorded decision(s), newest first."),
+            "{section}"
+        );
+        assert!(
+            section.contains("decline request 123: &lt;b&gt;does not build&lt;/b&gt;"),
+            "{section}"
+        );
+        assert!(
+            section.contains("installcheck: pass (clean &lt;i&gt;tree&lt;/i&gt;)"),
+            "{section}"
+        );
+        assert!(
+            section.contains(
+                "Outcome: releaser would decline request 123: &lt;b&gt;does not build&lt;/b&gt;"
+            ),
+            "{section}"
+        );
+        assert!(!section.contains("<b>does not build</b>"), "{section}");
+        // A truncated window names the whole trail.
+        let audit = ReleaserAuditDto {
+            total: 51,
+            records: vec![audit_record()],
+            error: None,
+        };
+        let section = render_releaser_section(&Config::default(), Some(&audit));
+        assert!(
+            section.contains("Showing the latest 1 of 51 recorded decision(s), newest first."),
+            "{section}"
+        );
+        // Unreadable never reads as empty.
+        let audit = ReleaserAuditDto::from_trail(Err("torn".to_string()));
+        let section = render_releaser_section(&Config::default(), Some(&audit));
+        assert!(
+            section.contains("Audit trail unreadable: releaser audit trail unreadable."),
+            "{section}"
+        );
+        assert!(!section.contains("No decisions recorded."), "{section}");
+    }
+
+    #[test]
+    fn releaser_tab_escapes_every_decision_kind_and_refused_reason() {
+        let record = |at: u64,
+                      decision: freshcrab::releaser::ReleaserDecision,
+                      verdict: freshcrab::releaser::GateVerdictKind,
+                      detail: &str| {
+            freshcrab::releaser::record_decision(
+                at,
+                freshcrab::releaser::ReleaserMode::DryRun,
+                decision,
+                vec![freshcrab::releaser::GateVerdict {
+                    gate: "installcheck".to_string(),
+                    verdict,
+                    detail: detail.to_string(),
+                }],
+            )
+            .unwrap()
+        };
+        use freshcrab::releaser::{GateVerdictKind, ReleaserDecision};
+        let audit = ReleaserAuditDto::from_trail(Ok(vec![
+            record(
+                1,
+                ReleaserDecision::Accept {
+                    request: "<b>accept</b>".to_string(),
+                },
+                GateVerdictKind::Pass,
+                "clean",
+            ),
+            record(
+                2,
+                ReleaserDecision::Supersede {
+                    request: "<i>old</i>".to_string(),
+                    superseded_by: "<u>new</u>".to_string(),
+                },
+                GateVerdictKind::Pass,
+                "clean",
+            ),
+            record(
+                3,
+                ReleaserDecision::Rebuild {
+                    project: "<s>proj</s>".to_string(),
+                    package: "<em>pkg</em>".to_string(),
+                },
+                GateVerdictKind::Pass,
+                "clean",
+            ),
+            // A failed gate refuses, and the refusal reason
+            // carries the gate detail: markup in either the
+            // decision id or the reason must not render raw.
+            record(
+                4,
+                ReleaserDecision::Accept {
+                    request: "<strong>refused</strong>".to_string(),
+                },
+                GateVerdictKind::Fail,
+                "<mark>bad</mark>",
+            ),
+        ]));
+        let section = render_releaser_section(&Config::default(), Some(&audit));
+        let missing: Vec<&str> = [
+            "accept request &lt;b&gt;accept&lt;/b&gt;",
+            "supersede request &lt;i&gt;old&lt;/i&gt; with &lt;u&gt;new&lt;/u&gt;",
+            "rebuild &lt;em&gt;pkg&lt;/em&gt; in &lt;s&gt;proj&lt;/s&gt;",
+            "accept request &lt;strong&gt;refused&lt;/strong&gt;",
+            "Outcome: refused: releaser gate failed: installcheck: &lt;mark&gt;bad&lt;/mark&gt;",
+        ]
+        .into_iter()
+        .filter(|escaped| !section.contains(escaped))
+        .collect();
+        assert!(missing.is_empty(), "missing {missing:?} in {section}");
+        let raw_present: Vec<&str> = [
+            "<b>accept</b>",
+            "<i>old</i>",
+            "<u>new</u>",
+            "<s>proj</s>",
+            "<em>pkg</em>",
+            "<strong>refused</strong>",
+            "<mark>bad</mark>",
+        ]
+        .into_iter()
+        .filter(|raw| section.contains(raw))
+        .collect();
+        assert!(raw_present.is_empty(), "raw {raw_present:?} in {section}");
     }
 }

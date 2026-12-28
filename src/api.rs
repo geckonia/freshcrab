@@ -513,6 +513,10 @@ pub struct PublishedState {
     /// The last review classification's health, retained
     /// across publishes like the coverage.
     pub review_classification: Option<crate::api_dto::ReviewClassificationHealthDto>,
+    /// The releaser audit trail as of the last publish,
+    /// retained across stage refreshes like the coverage.
+    /// `None` before the first publish names a queue store.
+    pub releaser_audit: Option<crate::api_dto::ReleaserAuditDto>,
     pub tool_metrics: ToolMetricsDto,
     pub efficiency_metrics: EfficiencyMetricsDto,
 }
@@ -528,6 +532,7 @@ pub struct PublishedRead {
     pub poll: Option<PollState>,
     pub coverage: Option<crate::api_dto::CoverageHealthDto>,
     pub review_classification: Option<crate::api_dto::ReviewClassificationHealthDto>,
+    pub releaser_audit: Option<crate::api_dto::ReleaserAuditDto>,
     pub tool_metrics: ToolMetricsDto,
     pub efficiency_metrics: EfficiencyMetricsDto,
 }
@@ -619,6 +624,24 @@ impl ApiState {
         }));
     }
 
+    /// The releaser audit trail beside the queue store, in
+    /// the queue's own namespace (`shadow` copied from the
+    /// queue under its lock), loaded for `publish`. The
+    /// caller loads it outside the queue and observer
+    /// locks: reading and validating the trail (up to
+    /// 16 MiB) must never hold queue mutations hostage to
+    /// disk I/O. An unnamed store (no queue path) loads
+    /// none: a relative audit path would read whatever
+    /// the working directory holds. An unreadable trail
+    /// loads the fixed marker, never an empty history.
+    pub fn load_releaser_audit(&self, shadow: bool) -> Option<crate::api_dto::ReleaserAuditDto> {
+        (!self.queue_path.is_empty()).then(|| {
+            crate::api_dto::ReleaserAuditDto::from_trail(crate::releaser::load_audit_records(
+                &crate::releaser::audit_path_for_mode(&self.queue_path, shadow),
+            ))
+        })
+    }
+
     /// Publish the dashboard state at the end of a cycle (or the
     /// startup seed): a fresh snapshot and budget take from the
     /// queue and observer the daemon holds, plus the cycle's poll
@@ -637,6 +660,7 @@ impl ApiState {
         observer: &Observer,
         poll: Option<PollAttempt>,
         cycle: CycleStatus,
+        releaser_audit: Option<crate::api_dto::ReleaserAuditDto>,
     ) {
         // Build the takes before the swap: the clones run while
         // the daemon holds the queue and observer locks, and a
@@ -681,6 +705,7 @@ impl ApiState {
                 });
             }
             next.cycle = cycle.clone();
+            next.releaser_audit = releaser_audit.clone();
             next.tool_metrics = tool_metrics.clone();
             next.efficiency_metrics = efficiency_metrics.clone();
             Arc::new(next)
@@ -756,6 +781,7 @@ impl ApiState {
             poll: published.poll.clone(),
             coverage: published.coverage.clone(),
             review_classification: published.review_classification.clone(),
+            releaser_audit: published.releaser_audit.clone(),
             tool_metrics: published.tool_metrics.clone(),
             efficiency_metrics: published.efficiency_metrics.clone(),
         })
@@ -1992,6 +2018,7 @@ impl FallbackCache {
             poll: None,
             coverage: state.published.load().coverage.clone(),
             review_classification: state.published.load().review_classification.clone(),
+            releaser_audit: state.published.load().releaser_audit.clone(),
             tool_metrics: tool_metrics(&state.metrics),
             efficiency_metrics: EfficiencyMetricsDto::from(&state.metrics.snapshot()),
         })
@@ -2099,6 +2126,7 @@ pub struct DashboardSnapshot {
     pub poll: Option<PollState>,
     pub coverage: Option<crate::api_dto::CoverageHealthDto>,
     pub review_classification: Option<crate::api_dto::ReviewClassificationHealthDto>,
+    pub releaser_audit: Option<crate::api_dto::ReleaserAuditDto>,
     pub tool_metrics: ToolMetricsDto,
     pub efficiency_metrics: EfficiencyMetricsDto,
 }
@@ -6940,6 +6968,7 @@ fn route_connection(
             poll: published.poll,
             coverage: published.coverage,
             review_classification: published.review_classification,
+            releaser_audit: published.releaser_audit,
             tool_metrics: published.tool_metrics,
             efficiency_metrics: published.efficiency_metrics,
         },
@@ -7324,6 +7353,7 @@ pub fn state_dto(
         mutation_token_configured,
         coverage: dashboard.coverage.clone(),
         review_classification: dashboard.review_classification.clone(),
+        releaser_audit: dashboard.releaser_audit.clone(),
     }
 }
 
@@ -8785,7 +8815,13 @@ mod tests {
         {
             let queue = state.queue.lock().unwrap();
             let observer = observer.lock().unwrap();
-            state.publish(&queue, &observer, None, CycleStatus::default());
+            state.publish(
+                &queue,
+                &observer,
+                None,
+                CycleStatus::default(),
+                state.load_releaser_audit(queue.is_shadow()),
+            );
         }
         state
             .metrics
@@ -8795,7 +8831,13 @@ mod tests {
         {
             let queue = state.queue.lock().unwrap();
             let observer = observer.lock().unwrap();
-            state.publish(&queue, &observer, None, CycleStatus::default());
+            state.publish(
+                &queue,
+                &observer,
+                None,
+                CycleStatus::default(),
+                state.load_releaser_audit(queue.is_shadow()),
+            );
         }
         let body = request();
         assert_eq!(body["stages"]["collect"]["count"], 3);
@@ -8816,7 +8858,13 @@ mod tests {
         {
             let queue = state.queue.lock().unwrap();
             let observer = state.observer.lock().unwrap();
-            state.publish(&queue, &observer, None, CycleStatus::default());
+            state.publish(
+                &queue,
+                &observer,
+                None,
+                CycleStatus::default(),
+                state.load_releaser_audit(queue.is_shadow()),
+            );
         }
         let request = |raw: &[u8]| -> String {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -8935,6 +8983,7 @@ mod tests {
             poll: None,
             coverage: None,
             review_classification: None,
+            releaser_audit: None,
             tool_metrics: ToolMetricsDto::default(),
             efficiency_metrics: EfficiencyMetricsDto::default(),
         }
@@ -12677,6 +12726,7 @@ mod tests {
                 started_at: None,
                 finished_at: Some(now_unix()),
             },
+            state.load_releaser_audit(held.is_shadow()),
         );
         drop(observer);
         assert_recorded("cycle-end publish");
@@ -13573,6 +13623,7 @@ mod tests {
                 poll: published.poll,
                 coverage: published.coverage,
                 review_classification: published.review_classification,
+                releaser_audit: published.releaser_audit,
                 tool_metrics: published.tool_metrics,
                 efficiency_metrics: published.efficiency_metrics,
             })
@@ -13623,9 +13674,129 @@ mod tests {
         {
             let queue_guard = state.queue.lock().unwrap();
             let observer_guard = state.observer.lock().unwrap();
-            state.publish(&queue_guard, &observer_guard, None, CycleStatus::default());
+            state.publish(
+                &queue_guard,
+                &observer_guard,
+                None,
+                CycleStatus::default(),
+                state.load_releaser_audit(queue_guard.is_shadow()),
+            );
         }
         state
+    }
+
+    #[test]
+    fn publish_serves_the_releaser_audit_trail_beside_the_queue() {
+        let (queue, dir, path) = decide_test_queue();
+        let audit_path = dir.path().join("releaser-audit.jsonl");
+        crate::releaser::judge_and_record(
+            &audit_path,
+            1_700_000_000,
+            crate::releaser::ReleaserMode::DryRun,
+            crate::releaser::ReleaserDecision::Accept {
+                request: "123".to_string(),
+            },
+            vec![crate::releaser::GateVerdict {
+                gate: "installcheck".to_string(),
+                verdict: crate::releaser::GateVerdictKind::Pass,
+                detail: "clean".to_string(),
+            }],
+        )
+        .unwrap();
+        let state = seed_state(queue, &path);
+        let audit = state
+            .read_published()
+            .unwrap()
+            .releaser_audit
+            .expect("publish names the audit trail");
+        assert_eq!(audit.total, 1);
+        assert_eq!(audit.records.len(), 1);
+        assert_eq!(audit.error, None);
+        // A torn trail republishes as the unreadable
+        // marker, never as the empty history it is not.
+        std::fs::write(&audit_path, "{torn\n").unwrap();
+        {
+            let queue_guard = state.queue.lock().unwrap();
+            let observer_guard = state.observer.lock().unwrap();
+            state.publish(
+                &queue_guard,
+                &observer_guard,
+                None,
+                CycleStatus::default(),
+                state.load_releaser_audit(queue_guard.is_shadow()),
+            );
+        }
+        let audit = state.read_published().unwrap().releaser_audit.unwrap();
+        assert_eq!(
+            audit.error.as_deref(),
+            Some("releaser audit trail unreadable")
+        );
+        assert!(audit.records.is_empty());
+    }
+
+    #[test]
+    fn publish_serves_shadow_audit_and_none_for_empty_queue_path() {
+        let record = |path: &std::path::Path, request: &str| {
+            crate::releaser::judge_and_record(
+                path,
+                1_700_000_000,
+                crate::releaser::ReleaserMode::DryRun,
+                crate::releaser::ReleaserDecision::Accept {
+                    request: request.to_string(),
+                },
+                vec![crate::releaser::GateVerdict {
+                    gate: "installcheck".to_string(),
+                    verdict: crate::releaser::GateVerdictKind::Pass,
+                    detail: "clean".to_string(),
+                }],
+            )
+            .unwrap();
+        };
+        // A shadow queue serves the shadow trail, never the
+        // live trail beside it.
+        let (queue, dir, path) = decide_test_queue_shadow();
+        record(&dir.path().join("releaser-audit.jsonl"), "live-only");
+        record(
+            &dir.path().join("releaser-audit.jsonl.dry-run"),
+            "shadow-only",
+        );
+        let state = seed_state(queue, &path);
+        let audit = state
+            .read_published()
+            .unwrap()
+            .releaser_audit
+            .expect("shadow publish names the audit trail");
+        assert_eq!(audit.total, 1);
+        match &audit.records[0].decision {
+            crate::releaser::ReleaserDecision::Accept { request } => {
+                assert_eq!(request, "shadow-only");
+            }
+            other => panic!("shadow trail served, got {other:?}"),
+        }
+        // An empty queue path publishes none: a relative
+        // audit path would read whatever the working
+        // directory holds, and a stale named publication
+        // must not stand.
+        let (queue, dir, path) = decide_test_queue();
+        record(&dir.path().join("releaser-audit.jsonl"), "named");
+        let mut state = seed_state(queue, &path);
+        assert!(state.read_published().unwrap().releaser_audit.is_some());
+        Arc::get_mut(&mut state)
+            .expect("seeded state is unshared")
+            .queue_path
+            .clear();
+        {
+            let queue_guard = state.queue.lock().unwrap();
+            let observer_guard = state.observer.lock().unwrap();
+            state.publish(
+                &queue_guard,
+                &observer_guard,
+                None,
+                CycleStatus::default(),
+                state.load_releaser_audit(queue_guard.is_shadow()),
+            );
+        }
+        assert_eq!(state.read_published().unwrap().releaser_audit, None);
     }
 
     pub(crate) fn watch_test_cycle(queue: Queue, path: &std::path::Path) -> Arc<ApiState> {
@@ -13724,6 +13895,7 @@ mod tests {
                 },
             )),
             CycleStatus::default(),
+            state.load_releaser_audit(queue.is_shadow()),
         );
         let before = state.read_published().unwrap();
         state.mark_cycle_started(123);
@@ -13770,6 +13942,7 @@ mod tests {
                 },
             )),
             CycleStatus::default(),
+            state.load_releaser_audit(queue.is_shadow()),
         );
         drop(observer);
         state.mark_cycle_started(123);
@@ -13930,6 +14103,7 @@ mod tests {
                 &state.observer.lock().unwrap(),
                 None,
                 CycleStatus::default(),
+                state.load_releaser_audit(queue.is_shadow()),
             );
             check();
         }
@@ -14087,6 +14261,7 @@ mod tests {
                         started_at: Some(1_700_000_000),
                         finished_at: Some(1_700_000_001),
                     },
+                    state.load_releaser_audit(queue.is_shadow()),
                 );
                 published_tx
                     .send(())
@@ -14505,7 +14680,13 @@ mod tests {
         {
             let queue_guard = state.queue.lock().unwrap();
             let observer_guard = state.observer.lock().unwrap();
-            state.publish(&queue_guard, &observer_guard, None, CycleStatus::default());
+            state.publish(
+                &queue_guard,
+                &observer_guard,
+                None,
+                CycleStatus::default(),
+                state.load_releaser_audit(queue_guard.is_shadow()),
+            );
         }
         let published = state.read_published().expect("published state");
         assert_eq!(published.snapshot.snapshot_at, 1_797_465_599);
@@ -14569,6 +14750,7 @@ mod tests {
                 &state.observer.lock().unwrap(),
                 None,
                 CycleStatus::default(),
+                state.load_releaser_audit(queue.is_shadow()),
             );
         }
         let _after = crate::observer::PinnedToday::pin_at_instant(1_797_465_630);
@@ -16376,6 +16558,7 @@ mod tests {
                     started_at: Some(1_700_000_000),
                     finished_at: Some(1_700_000_300),
                 },
+                state.load_releaser_audit(queue_guard.is_shadow()),
             );
         }
         let published = state.read_published().expect("published state");
@@ -16403,6 +16586,7 @@ mod tests {
         assert_eq!(published.cycle.started_at, Some(1_700_000_600));
         assert_eq!(published.cycle.finished_at, Some(1_700_000_300));
         // A cycle with no poll attempt keeps the last state.
+        let releaser_audit = state.load_releaser_audit(state.queue.lock().unwrap().is_shadow());
         state.publish(
             &state.queue.lock().unwrap(),
             &observer.lock().unwrap(),
@@ -16412,6 +16596,7 @@ mod tests {
                 started_at: Some(1_700_000_900),
                 finished_at: Some(1_700_001_200),
             },
+            releaser_audit,
         );
         let published = state.read_published().expect("published state");
         assert_eq!(
@@ -16441,11 +16626,13 @@ mod tests {
                 reason: "kill switch on",
             },
         ] {
+            let releaser_audit = state.load_releaser_audit(state.queue.lock().unwrap().is_shadow());
             state.publish(
                 &state.queue.lock().unwrap(),
                 &observer.lock().unwrap(),
                 Some(attempt),
                 CycleStatus::default(),
+                releaser_audit,
             );
             let published = state.read_published().expect("published state");
             let poll = published.poll.as_ref().unwrap();
@@ -16458,6 +16645,7 @@ mod tests {
             assert_eq!(success.at, 1_700_000_300);
             assert_eq!(success.counters.items, 7);
         }
+        let releaser_audit = state.load_releaser_audit(state.queue.lock().unwrap().is_shadow());
         state.publish(
             &state.queue.lock().unwrap(),
             &observer.lock().unwrap(),
@@ -16469,6 +16657,7 @@ mod tests {
                 },
             )),
             CycleStatus::default(),
+            releaser_audit,
         );
         let published = state.read_published().expect("published state");
         let poll = published.poll.as_ref().unwrap();
@@ -16516,11 +16705,13 @@ mod tests {
         geectl::metrics::global().record_http_error();
         geectl::metrics::global().record_cache_hit();
         geectl::metrics::global().record_cache_miss();
+        let releaser_audit = state.load_releaser_audit(state.queue.lock().unwrap().is_shadow());
         state.publish(
             &state.queue.lock().unwrap(),
             &observer.lock().unwrap(),
             None,
             CycleStatus::default(),
+            releaser_audit,
         );
         let published = state.read_published().expect("published state");
         assert_eq!(published.tool_metrics.rpmcrab, Some(reported));
@@ -16541,11 +16732,13 @@ mod tests {
         state
             .metrics
             .record_observation(crate::metrics::STAGE_POLL, 250, 1_700_000_000);
+        let releaser_audit = state.load_releaser_audit(state.queue.lock().unwrap().is_shadow());
         state.publish(
             &state.queue.lock().unwrap(),
             &observer.lock().unwrap(),
             None,
             CycleStatus::default(),
+            releaser_audit,
         );
         let published = state.read_published().expect("published state");
         assert_eq!(published.efficiency_metrics.cycle, 1);
@@ -16613,7 +16806,13 @@ mod tests {
         {
             let queue_guard = state.queue.lock().unwrap();
             let observer_guard = state.observer.lock().unwrap();
-            state.publish(&queue_guard, &observer_guard, None, CycleStatus::default());
+            state.publish(
+                &queue_guard,
+                &observer_guard,
+                None,
+                CycleStatus::default(),
+                state.load_releaser_audit(queue_guard.is_shadow()),
+            );
         }
         let (_server, port) = spawn_api_on_free_port(Arc::clone(&state), "127.0.0.1");
         // Both GETs land with the cycle's locks held: the first
@@ -16698,6 +16897,7 @@ mod tests {
                     started_at: Some(1_700_000_000),
                     finished_at: None,
                 },
+                state.load_releaser_audit(queue_guard.is_shadow()),
             );
         }
         let (_server, port) = spawn_api_on_free_port(Arc::clone(&state), "127.0.0.1");
@@ -17392,7 +17592,13 @@ mod tests {
             // A cycle owns both stores. The published item still follows fresh reports.
             let queue = state.queue.lock().unwrap();
             let observer = state.observer.lock().unwrap();
-            state.publish(&queue, &observer, None, CycleStatus::default());
+            state.publish(
+                &queue,
+                &observer,
+                None,
+                CycleStatus::default(),
+                state.load_releaser_audit(queue.is_shadow()),
+            );
             let dir = crate::test_support::ShortWorkdir::new("log");
             assert!(crate::worker_log::listen(dir.path(), "smoke-run"));
             let poll = || {
@@ -19194,6 +19400,7 @@ mod tests {
             &state.observer.lock().unwrap(),
             None,
             CycleStatus::default(),
+            state.load_releaser_audit(queue.is_shadow()),
         );
         drop(queue);
         let (_server, port) = spawn_api_on_free_port(Arc::clone(&state), "127.0.0.1");
