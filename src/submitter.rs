@@ -26767,6 +26767,425 @@ Update foo to 2.0</description>
         assert!(reason.contains("foreign"), "{reason}");
     }
 
+    #[test]
+    fn batch_filing_escalates_unproven_and_inconsistent_members() {
+        // A standing batch filing whose members are no longer
+        // all proven escalates (counted once), never files the
+        // proven subset without a partial decision.
+        let dry = live();
+        let (mut queue, batch_id) = batch_submit_queue(false);
+        let filing = queue
+            .batch(&batch_id)
+            .unwrap()
+            .pending_filing
+            .clone()
+            .unwrap();
+        queue.clear_batch_member_proof(&batch_id, "pkg2", &dry);
+        queue.record_batch_filing_retry(&batch_id, filing, &dry);
+        let gateway = batch_gateway();
+        let mut cfg = config(Some(10));
+        cfg.home_project = "home:alice".to_string();
+        let mut report = SubmitterReport::default();
+        file_batch_filing(
+            &mut queue,
+            &gateway,
+            &cfg,
+            None,
+            &dry,
+            false,
+            &batch_id,
+            &mut report,
+        )
+        .expect("batch filing judgement");
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(
+            report
+                .outcomes
+                .iter()
+                .filter(|o| o.outcome == "escalated")
+                .count(),
+            3
+        );
+        assert!(gateway.file_create_request_payloads.borrow().is_empty());
+        assert_eq!(queue.batch(&batch_id).unwrap().status, "escalated");
+
+        // A member carrying its own pending filing beside the
+        // batch filing is inconsistent even when every member
+        // entry stands: the member must never file solo, so
+        // the batch escalates instead of filing.
+        let (mut queue, batch_id) = batch_submit_queue(false);
+        let tree = queue
+            .find("pkg0")
+            .unwrap()
+            .gate_stamp
+            .as_ref()
+            .unwrap()
+            .tree
+            .clone();
+        queue
+            .record_pending_filing("pkg0", submit_filing_for("pkg0", tree), &dry)
+            .expect("member filing");
+        let gateway = batch_gateway();
+        let mut report = SubmitterReport::default();
+        file_batch_filing(
+            &mut queue,
+            &gateway,
+            &cfg,
+            None,
+            &dry,
+            false,
+            &batch_id,
+            &mut report,
+        )
+        .expect("batch filing judgement");
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.direct_filed, 0);
+        assert!(gateway.file_create_request_payloads.borrow().is_empty());
+        assert_eq!(queue.batch(&batch_id).unwrap().status, "escalated");
+    }
+
+    #[test]
+    fn batch_filing_embargo_legs_each_hold_alone() {
+        // Each embargo leg holds the whole batch on its own:
+        // an embargoed member entry, a config embargo marking
+        // on a member, and the shared-devel alias leg. The
+        // first two rename the filing sources away from the
+        // marked name so the alias leg cannot carry them.
+        let dry = live();
+        for leg in ["entry", "config", "alias"] {
+            let (mut queue, batch_id) = batch_submit_queue(false);
+            let mut filing = queue
+                .batch(&batch_id)
+                .unwrap()
+                .pending_filing
+                .clone()
+                .unwrap();
+            let mut cfg = config(Some(10));
+            cfg.home_project = "home:alice".to_string();
+            match leg {
+                "entry" => {
+                    filing.source_packages = vec![
+                        "renamed0".to_string(),
+                        "renamed1".to_string(),
+                        "renamed2".to_string(),
+                    ];
+                    let entry = QueueEntry::new(
+                        "pkg0",
+                        "1.9",
+                        "1.9",
+                        "leap-cves",
+                        &Target::Leap {
+                            version: "15.6".to_string(),
+                        },
+                        crate::queue::UpdateKind::Security,
+                    )
+                    .with_embargoed(true);
+                    queue.add(entry, DedupChecks::none(), &dry).unwrap();
+                    assert!(
+                        queue
+                            .entries()
+                            .iter()
+                            .any(|e| e.embargoed && e.package == "pkg0"),
+                        "entry leg stands"
+                    );
+                }
+                "config" => {
+                    filing.source_packages = vec![
+                        "renamed0".to_string(),
+                        "renamed1".to_string(),
+                        "renamed2".to_string(),
+                    ];
+                    cfg.leap_cves = vec![crate::config::LeapCve {
+                        package: "pkg1".to_string(),
+                        cve: "CVE-2026-12345".to_string(),
+                        embargoed: true,
+                    }];
+                }
+                _ => {
+                    filing.source_packages = vec!["other-pkg".to_string()];
+                    cfg.leap_cves = vec![crate::config::LeapCve {
+                        package: "other-pkg".to_string(),
+                        cve: "CVE-2026-12345".to_string(),
+                        embargoed: true,
+                    }];
+                }
+            }
+            queue.record_batch_filing_retry(&batch_id, filing, &dry);
+            let gateway = batch_gateway();
+            let mut report = SubmitterReport::default();
+            file_batch_filing(
+                &mut queue,
+                &gateway,
+                &cfg,
+                None,
+                &dry,
+                false,
+                &batch_id,
+                &mut report,
+            )
+            .expect("batch filing judgement");
+            assert_eq!(report.direct_held, 1, "{leg} leg holds alone");
+            assert_eq!(report.direct_filed, 0, "{leg}");
+            assert_eq!(
+                report
+                    .outcomes
+                    .iter()
+                    .filter(|o| o.outcome == "held")
+                    .count(),
+                3,
+                "{leg}"
+            );
+            assert!(
+                gateway.file_create_request_payloads.borrow().is_empty(),
+                "{leg}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_testing_hold_and_graduated_release() {
+        // Testing mode alone (batch and members recorded
+        // live) holds the batch for human review.
+        let dry = live();
+        let (mut queue, batch_id) = batch_submit_queue(false);
+        let gateway = batch_gateway();
+        let mut cfg = config(Some(10));
+        cfg.home_project = "home:alice".to_string();
+        let mut report = SubmitterReport::default();
+        file_batch_filing(
+            &mut queue,
+            &gateway,
+            &cfg,
+            None,
+            &dry,
+            true,
+            &batch_id,
+            &mut report,
+        )
+        .expect("batch filing judgement");
+        assert_eq!(report.direct_held, 1);
+        assert_eq!(report.direct_filed, 0);
+        assert!(gateway.file_create_request_payloads.borrow().is_empty());
+
+        // Every member graduated with no declined review and
+        // no member proven in testing: the batch files in
+        // testing mode without a stamp approval.
+        let (mut queue, batch_id) = batch_submit_queue(false);
+        for package in ["pkg0", "pkg1", "pkg2"] {
+            let tree = queue
+                .find(package)
+                .unwrap()
+                .gate_stamp
+                .as_ref()
+                .unwrap()
+                .tree
+                .clone();
+            queue
+                .record_pending_filing(package, submit_filing_for(package, tree), &dry)
+                .expect("member filing");
+            queue.mark_testing_for(package, "", &dry).expect("testing");
+            let fingerprint = queue
+                .find(package)
+                .unwrap()
+                .testing_review_fingerprint()
+                .expect("filing present");
+            queue
+                .record_handoff_decision(
+                    package,
+                    HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+                    &dry,
+                )
+                .expect("approve records");
+            let graduation = queue
+                .find(package)
+                .unwrap()
+                .testing_graduation_fingerprint();
+            queue
+                .record_graduation_decision(
+                    package,
+                    HandoffDecision::new(&graduation, "approve", "tom", None, None),
+                    None,
+                    &dry,
+                )
+                .expect("graduation records");
+            assert!(queue.find(package).unwrap().testing_graduated);
+            queue.clear_pending_filing(package, &dry);
+            assert!(!queue.find(package).unwrap().testing);
+        }
+        let gateway = batch_gateway();
+        let mut report = SubmitterReport::default();
+        file_batch_filing(
+            &mut queue,
+            &gateway,
+            &cfg,
+            None,
+            &dry,
+            true,
+            &batch_id,
+            &mut report,
+        )
+        .expect("batch filing judgement");
+        assert_eq!(report.direct_filed, 1, "{:?}", report.outcomes);
+        assert_eq!(report.direct_held, 0);
+        assert_eq!(gateway.file_create_request_payloads.borrow().len(), 1);
+    }
+
+    #[test]
+    fn batch_run_selection_auth_latch_and_gate_hold() {
+        let dry = live();
+        let mut cfg = config(Some(10));
+        cfg.home_project = "home:alice".to_string();
+
+        // An escalated batch carrying a pending filing is not
+        // selected: only pending/in-progress batches file.
+        let (mut queue, batch_id) = batch_submit_queue(false);
+        let filing = queue
+            .batch(&batch_id)
+            .unwrap()
+            .pending_filing
+            .clone()
+            .unwrap();
+        queue.escalate_batch(&batch_id, "held for a human", None, None, &dry);
+        queue.record_batch_filing_retry(&batch_id, filing, &dry);
+        let gateway = batch_gateway();
+        let mut report = SubmitterReport::default();
+        run_batch_filings(
+            &mut queue,
+            &gateway,
+            &cfg,
+            None,
+            &dry,
+            crate::live_gate::MayAct::resolve(&cfg, &dry, false),
+            None,
+            &mut report,
+        )
+        .expect("batch run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_held, 0);
+        assert_eq!(report.direct_skipped, 0);
+        assert!(report.outcomes.is_empty(), "not selected at all");
+        assert!(gateway.file_create_request_payloads.borrow().is_empty());
+
+        // A latched broker auth failure alone stops the batch
+        // run before anything is presented.
+        let (mut queue, _batch_id) = batch_submit_queue(false);
+        let gateway = batch_gateway();
+        let state = std::sync::Arc::new(crate::worker_broker::BrokerState::default());
+        state.trip_auth_latch();
+        let mut report = SubmitterReport::default();
+        run_batch_filings(
+            &mut queue,
+            &gateway,
+            &cfg,
+            None,
+            &dry,
+            crate::live_gate::MayAct::resolve(&cfg, &dry, false),
+            Some(&state),
+            &mut report,
+        )
+        .expect("batch run");
+        assert_eq!(report.direct_filed, 0);
+        assert!(gateway.file_create_request_payloads.borrow().is_empty());
+
+        // A filing-holding gate (report-only) that is not
+        // effective testing still holds the batch.
+        let (mut queue, _batch_id) = batch_submit_queue(false);
+        let gateway = batch_gateway();
+        let mut held_cfg = cfg.clone();
+        held_cfg.report_only = true;
+        let mut report = SubmitterReport::default();
+        run_batch_filings(
+            &mut queue,
+            &gateway,
+            &held_cfg,
+            None,
+            &dry,
+            crate::live_gate::MayAct::resolve(&held_cfg, &dry, false),
+            None,
+            &mut report,
+        )
+        .expect("batch run");
+        assert_eq!(report.direct_held, 1);
+        assert_eq!(report.direct_filed, 0);
+        assert!(gateway.file_create_request_payloads.borrow().is_empty());
+    }
+
+    #[test]
+    fn batch_defer_sets_retry_and_stamp_mismatch_unlocks() {
+        let dry = live();
+        let (mut queue, batch_id) = batch_submit_queue(false);
+        let filing = queue
+            .batch(&batch_id)
+            .unwrap()
+            .pending_filing
+            .clone()
+            .unwrap();
+        let before = now_unix();
+        defer_batch_filing(&mut queue, &batch_id, &filing, &dry);
+        let retry_after: u64 = queue
+            .batch(&batch_id)
+            .unwrap()
+            .pending_filing
+            .as_ref()
+            .unwrap()
+            .retry_after
+            .as_deref()
+            .expect("retry stamped")
+            .parse()
+            .expect("retry is a timestamp");
+        assert!(
+            (before + RETRY_DELAY_SECS..=now_unix() + RETRY_DELAY_SECS).contains(&retry_after),
+            "retry {retry_after} is one delay out"
+        );
+
+        // A stamp mismatch under the batch lock clears the
+        // filing and releases the lock: the batch returns to
+        // pending, never stranded in_progress.
+        let (mut queue, batch_id) = batch_submit_queue(false);
+        let filing = queue
+            .batch(&batch_id)
+            .unwrap()
+            .pending_filing
+            .clone()
+            .unwrap();
+        let mut moved = queue
+            .batch(&batch_id)
+            .unwrap()
+            .member_filings
+            .iter()
+            .find(|f| f.package == "pkg1")
+            .unwrap()
+            .filing
+            .clone();
+        moved.tree = "f".repeat(64);
+        queue
+            .record_batch_member_filing(&batch_id, "pkg1", moved, &dry)
+            .unwrap();
+        queue.record_batch_filing_retry(&batch_id, filing, &dry);
+        let gateway = batch_gateway();
+        let mut cfg = config(Some(10));
+        cfg.home_project = "home:alice".to_string();
+        let mut report = SubmitterReport::default();
+        file_batch_filing(
+            &mut queue,
+            &gateway,
+            &cfg,
+            None,
+            &dry,
+            false,
+            &batch_id,
+            &mut report,
+        )
+        .expect("batch filing judgement");
+        assert_eq!(report.direct_filed, 0);
+        let batch = queue.batch(&batch_id).unwrap();
+        assert_eq!(batch.status, "pending");
+        assert!(batch.lock.is_none());
+        assert!(batch.pending_filing.is_none());
+        assert!(gateway.file_create_request_payloads.borrow().is_empty());
+    }
+
     /// The proven batch, its one pending filing, and the filed
     /// member set, for the exact-adoption judgement.
     fn exact_batch_parts() -> (crate::batch::BatchRecord, PendingFiling, Vec<String>) {
