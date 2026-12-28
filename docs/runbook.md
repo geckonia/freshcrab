@@ -1864,7 +1864,11 @@ reporting an unchecked result.
   buckets. Integrated and partial packages are dated from job
   history up to 32 per project each; the rest are listed undated
   and counted in `dating_truncated` / `partial_dating_truncated`,
-  with no age claimed. Partial packages feed no enforcement.
+  with no age claimed. Not-sustained packages are dated
+  completely past the sustained-duration veto up to 32 per
+  project; past that their dating stops at the veto, counted in
+  `not_sustained_dating_truncated`, with no age claimed.
+  Partial packages feed no enforcement.
 
 ## Check a forward with `freshcrab forward-check`
 
