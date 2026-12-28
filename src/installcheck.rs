@@ -151,14 +151,21 @@
 //!   cases unproven on capability text alone; the shapes
 //!   above are the plausible recorded forms it found,
 //!   and anything outside them still fails closed. The
-//!   one rich requirement shape judged is the recorded
-//!   version range `(name >= lo with name < hi)` (and a
-//!   parenthesised plain requirement): both bounds must
-//!   be satisfied by one provider binary, never by two
-//!   provider versions separately. Every other rich
-//!   shape (`or`, `and`, `if`, a different-name `with`,
-//!   nesting, an unversioned bound) is unparsable text
-//!   the same way and fails closed.
+//!   rich requirement shapes judged are the recorded
+//!   version range `(name >= lo with name < hi)`, a
+//!   parenthesised plain requirement, and alternatives
+//!   `(alt or alt ...)` whose alternatives are plain
+//!   capabilities, optionally versioned: both range
+//!   bounds must be satisfied by one provider binary,
+//!   never by two provider versions separately, and one
+//!   alternative satisfied by a co-installable provider
+//!   resolves an alternatives requirement while no
+//!   alternative satisfied is a proven unresolved or
+//!   dropped Fail. Every other rich shape (`and`, `if`,
+//!   a different-name `with`, nesting, an unversioned
+//!   range bound, a mixed `with ... or ...`) is
+//!   unparsable text the same way and fails closed, as
+//!   are rich provides, conflicts and obsoletes.
 //!
 //! Touch matrix, capability kinds against roles: every
 //! pair whose satisfaction, replacement or
@@ -352,96 +359,170 @@ impl Capability {
 }
 
 /// One requirement as the judge reads it: a plain
-/// capability, a parenthesised plain capability, or the
+/// capability, a parenthesised plain capability, the
 /// recorded rich version range `(name op evr with name
-/// op evr)`. The range bounds share one name and must
-/// be satisfied by one provider binary together: two
-/// provider versions satisfying the bounds separately
-/// do not resolve it, which is exactly the false Pass
-/// expanding `with` into two plain requirements would
-/// earn. Every other rich shape is unparsable and fails
-/// closed.
+/// op evr)`, or rich alternatives `(alt or alt ...)`
+/// whose alternatives are plain capabilities,
+/// optionally versioned. `alternatives` carries one
+/// entry per alternative; an entry's bounds must all
+/// be satisfied by one provider binary together (the
+/// range bounds share one name, and two provider
+/// versions satisfying them separately do not resolve
+/// it, which is exactly the false Pass expanding
+/// `with` into two plain requirements would earn),
+/// and one satisfied alternative resolves the
+/// requirement. Every other rich shape is unparsable
+/// and fails closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Requirement {
-    bounds: Vec<Capability>,
+    alternatives: Vec<Vec<Capability>>,
 }
 
 impl Requirement {
     fn parse(text: &str) -> Option<Self> {
         if let Some(cap) = Capability::parse(text) {
-            return Some(Self { bounds: vec![cap] });
+            return Some(Self {
+                alternatives: vec![vec![cap]],
+            });
         }
         let inner = text.trim().strip_prefix('(')?.strip_suffix(')')?;
         let tokens: Vec<&str> = inner.split_whitespace().collect();
         let bound =
             |name: &str, op: &str, evr: &str| Capability::parse(&format!("{name} {op} {evr}"));
+        if tokens.contains(&"or") {
+            // Alternatives: each segment between `or`
+            // keywords is one plain capability,
+            // optionally versioned. A segment carrying
+            // any other boolean shape (a `with` range, an
+            // `and`/`if` arm, a nested group) is not a
+            // plain capability and fails the whole parse.
+            let mut alternatives = Vec::new();
+            for segment in tokens.split(|token| *token == "or") {
+                let cap = match segment {
+                    [name] => Capability::parse(name)?,
+                    [name, op, evr] => bound(name, op, evr)?,
+                    _ => return None,
+                };
+                alternatives.push(vec![cap]);
+            }
+            if alternatives.len() < 2 {
+                return None;
+            }
+            return Some(Self { alternatives });
+        }
         match tokens.as_slice() {
             [name] => Some(Self {
-                bounds: vec![Capability::parse(name)?],
+                alternatives: vec![vec![Capability::parse(name)?]],
             }),
             [name, op, evr] => Some(Self {
-                bounds: vec![bound(name, op, evr)?],
+                alternatives: vec![vec![bound(name, op, evr)?]],
             }),
             [name, op, evr, "with", other, other_op, other_evr] if name == other => Some(Self {
-                bounds: vec![bound(name, op, evr)?, bound(other, other_op, other_evr)?],
+                alternatives: vec![vec![
+                    bound(name, op, evr)?,
+                    bound(other, other_op, other_evr)?,
+                ]],
             }),
             _ => None,
         }
     }
 
-    fn name(&self) -> &str {
-        &self.bounds[0].name
+    /// Every capability the requirement names, across
+    /// all alternatives: the touch and provider-lookup
+    /// arms judge all of them, so an alternative past
+    /// the first is never invisible to the replacement
+    /// arms. A range names its one name twice; set and
+    /// any-of callers read that as the one name it is.
+    fn caps(&self) -> impl Iterator<Item = &Capability> {
+        self.alternatives.iter().flatten()
     }
 
     /// The exact-EVR pin a plain equality requirement
-    /// carries. A range is not a pin, however narrow.
+    /// carries. A range is not a pin, however narrow,
+    /// and neither is an alternatives requirement: the
+    /// other alternative may satisfy it, so it pins
+    /// nothing to the old build.
     fn exact_pin(&self) -> Option<(&str, &str)> {
-        match self.bounds.as_slice() {
-            [cap] if cap.op == Some(CapOp::Equal) => {
-                cap.evr.as_deref().map(|evr| (cap.name.as_str(), evr))
-            }
+        match self.alternatives.as_slice() {
+            [bounds] => match bounds.as_slice() {
+                [cap] if cap.op == Some(CapOp::Equal) => {
+                    cap.evr.as_deref().map(|evr| (cap.name.as_str(), evr))
+                }
+                _ => None,
+            },
             _ => None,
         }
     }
 
-    /// Whether one provider binary's provides of this
-    /// name satisfy every bound: each bound by some
-    /// provide of that same binary. `None` when a bound
-    /// comparison is unparsable and no provide of the
-    /// binary satisfies that bound.
+    /// Whether one provider binary's provides satisfy
+    /// this requirement: some alternative whose every
+    /// bound some provide of that same binary satisfies.
+    /// `None` when no alternative is satisfied and a
+    /// bound comparison of an unsatisfied alternative is
+    /// unparsable, so that alternative could still
+    /// resolve it: unknown, never a guessed refusal.
     fn satisfied_by_provider(&self, provides: &[Capability]) -> Option<bool> {
         let mut unknown = false;
-        for bound in &self.bounds {
-            let mut bound_unknown = false;
-            let mut bound_satisfied = false;
-            for provide in provides {
-                match bound.satisfied_by(provide) {
-                    Some(true) => bound_satisfied = true,
-                    Some(false) => {}
-                    None => bound_unknown = true,
+        for bounds in &self.alternatives {
+            let mut alternative_unknown = false;
+            let mut alternative_satisfied = true;
+            for bound in bounds {
+                let mut bound_unknown = false;
+                let mut bound_satisfied = false;
+                for provide in provides {
+                    match bound.satisfied_by(provide) {
+                        Some(true) => bound_satisfied = true,
+                        Some(false) => {}
+                        None => bound_unknown = true,
+                    }
+                }
+                if !bound_satisfied {
+                    alternative_satisfied = false;
+                    if bound_unknown {
+                        alternative_unknown = true;
+                    } else {
+                        // A bound proven unsatisfied kills
+                        // the alternative however an earlier
+                        // bound's comparison read.
+                        alternative_unknown = false;
+                        break;
+                    }
                 }
             }
-            if !bound_satisfied {
-                if bound_unknown {
-                    unknown = true;
-                } else {
-                    return Some(false);
-                }
+            if alternative_satisfied {
+                return Some(true);
+            }
+            if alternative_unknown {
+                unknown = true;
             }
         }
-        if unknown { None } else { Some(true) }
+        if unknown { None } else { Some(false) }
     }
 
     fn text(&self) -> String {
-        match self.bounds.as_slice() {
-            [cap] => cap_text(cap),
-            bounds => format!(
+        match self.alternatives.as_slice() {
+            [bounds] => match bounds.as_slice() {
+                [cap] => cap_text(cap),
+                bounds => format!(
+                    "({})",
+                    bounds
+                        .iter()
+                        .map(cap_text)
+                        .collect::<Vec<_>>()
+                        .join(" with ")
+                ),
+            },
+            alternatives => format!(
                 "({})",
-                bounds
+                alternatives
                     .iter()
-                    .map(cap_text)
+                    .map(|bounds| bounds
+                        .iter()
+                        .map(cap_text)
+                        .collect::<Vec<_>>()
+                        .join(" with "))
                     .collect::<Vec<_>>()
-                    .join(" with ")
+                    .join(" or ")
             ),
         }
     }
@@ -1113,7 +1194,7 @@ fn snapshot_broken_reason(
             if !named {
                 continue;
             }
-            if requirement_satisfied(arch, view, req, &lookup.providers(req.name(), false), index)
+            if requirement_satisfied(arch, view, req, &lookup.providers_for(req, false), index)
                 == Some(false)
             {
                 return Some(format!(
@@ -1965,6 +2046,25 @@ impl<'a> ProviderLookup<'a> {
         }
         providers
     }
+
+    /// Every provider of any name `req` names, in the
+    /// merged set (`merged`) or the target set before
+    /// the candidate: an alternatives requirement
+    /// resolves through a provider of any alternative,
+    /// so the lookup unions its names (grouping by
+    /// binary downstream merges a provider of two
+    /// alternatives into one entry).
+    fn providers_for(&self, req: &Requirement, merged: bool) -> Vec<(&'a Parsed<'a>, Capability)> {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut providers = Vec::new();
+        for cap in req.caps() {
+            if !seen.contains(&cap.name.as_str()) {
+                seen.push(cap.name.as_str());
+                providers.extend(self.providers(&cap.name, merged));
+            }
+        }
+        providers
+    }
 }
 
 /// Provider entries grouped by binary, first-seen
@@ -2450,7 +2550,7 @@ impl TargetIndex {
                     + caps
                         .requires
                         .iter()
-                        .flat_map(|req| req.bounds.iter())
+                        .flat_map(|req| req.alternatives.iter().flatten())
                         .map(cap_bytes)
                         .sum::<usize>()
                     + caps.conflicts.iter().map(cap_bytes).sum::<usize>()
@@ -3207,10 +3307,13 @@ fn judge_cell_inner(
                     .flat_map(|surv| surv.requires.iter().map(move |req| (surv, req))),
             )
         {
-            if !provided_names.contains(req.name()) {
+            if !req
+                .caps()
+                .any(|cap| provided_names.contains(cap.name.as_str()))
+            {
                 continue;
             }
-            let entries = lookup.providers(req.name(), true);
+            let entries = lookup.providers_for(req, true);
             let grouped = group_providers(&entries);
             let satisfying: Vec<&Parsed<'_>> = grouped
                 .iter()
@@ -3258,7 +3361,11 @@ fn judge_cell_inner(
     // in the cell and its text poisons nothing here.
     let candidate_req_names: BTreeSet<&str> = candidate
         .iter()
-        .flat_map(|cand| cand.requires.iter().map(|req| req.name()))
+        .flat_map(|cand| {
+            cand.requires
+                .iter()
+                .flat_map(|req| req.caps().map(|cap| cap.name.as_str()))
+        })
         .collect();
     let candidate_obsoletes_names: BTreeSet<&str> = candidate
         .iter()
@@ -3280,10 +3387,10 @@ fn judge_cell_inner(
         .copied()
         .filter(|surv| {
             arch_in_cell(&cell.arch, &surv.pkg.arch)
-                && surv
-                    .requires
-                    .iter()
-                    .any(|req| replaced_names.contains(req.name()))
+                && surv.requires.iter().any(|req| {
+                    req.caps()
+                        .any(|cap| replaced_names.contains(cap.name.as_str()))
+                })
         })
         .collect();
     // The touch sets, indexed once for the whole cell:
@@ -3365,12 +3472,11 @@ fn judge_cell_inner(
     let mut identity_cache: HashMap<usize, TouchNames> = HashMap::new();
     for requirer in &requirers {
         let mut providers: Vec<&Parsed<'_>> = Vec::new();
-        for req in requirer
-            .requires
-            .iter()
-            .filter(|req| replaced_names.contains(req.name()))
-        {
-            let entries = lookup.providers(req.name(), true);
+        for req in requirer.requires.iter().filter(|req| {
+            req.caps()
+                .any(|cap| replaced_names.contains(cap.name.as_str()))
+        }) {
+            let entries = lookup.providers_for(req, true);
             let grouped = group_providers(&entries);
             for (provider, caps) in &grouped {
                 if req.satisfied_by_provider(caps) == Some(true)
@@ -3415,7 +3521,7 @@ fn judge_cell_inner(
                 &cell.arch,
                 cand,
                 req,
-                &lookup.providers(req.name(), true),
+                &lookup.providers_for(req, true),
                 &index,
             ) {
                 Some(true) => {}
@@ -3440,7 +3546,10 @@ fn judge_cell_inner(
             continue;
         }
         for req in surv.requires {
-            if !replaced_names.contains(req.name()) {
+            if !req
+                .caps()
+                .any(|cap| replaced_names.contains(cap.name.as_str()))
+            {
                 continue;
             }
             match (
@@ -3448,14 +3557,14 @@ fn judge_cell_inner(
                     &cell.arch,
                     surv,
                     req,
-                    &lookup.providers(req.name(), false),
+                    &lookup.providers_for(req, false),
                     &index,
                 ),
                 requirement_satisfied(
                     &cell.arch,
                     surv,
                     req,
-                    &lookup.providers(req.name(), true),
+                    &lookup.providers_for(req, true),
                     &index,
                 ),
             ) {
@@ -3687,7 +3796,7 @@ fn judge_cell_inner(
             .flat_map(|surv| {
                 surv.requires
                     .iter()
-                    .map(|req| req.name())
+                    .flat_map(|req| req.caps().map(|cap| cap.name.as_str()))
                     .chain(surv.conflicts.iter().map(|cap| cap.name.as_str()))
                     .chain(surv.obsoletes.iter().map(|cap| cap.name.as_str()))
             })
@@ -4606,7 +4715,7 @@ mod tests {
     #[test]
     fn unparsable_inputs_are_unknown() {
         for bad in [
-            "(foo or bar)",
+            "(foo if bar)",
             "foo >=",
             "foo >= ",
             "foo => 1.0",
@@ -4785,7 +4894,7 @@ mod tests {
         for bad in [
             "(bar >= 1.0 with baz < 2.0)",
             "(bar >= 1.0 and bar < 2.0)",
-            "(bar or baz)",
+            "(bar if baz)",
             "((bar >= 1.0 with bar < 2.0))",
             "(bar with bar < 2.0)",
             "(bar >= 1.0 with bar)",
@@ -4801,6 +4910,227 @@ mod tests {
                             pkg("foo", "1.0-1"),
                             pkg("bar", "1.5-1"),
                             pkg("baz", "1.0-1")
+                        ]
+                    ),
+                    CheckOutcome::Unknown { .. }
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn or_requirement_judges_alternatives() {
+        // The recorded rich alternative shape: one
+        // alternative satisfied by a co-installable
+        // provider resolves the requirement, versioned
+        // alternatives take the version test, and no
+        // alternative satisfied is a proven unresolved
+        // Fail, never an unparsable Unknown.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(bar >= 2.0 or baz)".to_string()];
+        assert_eq!(
+            outcome(
+                vec![cand.clone()],
+                vec![
+                    pkg("foo", "1.0-1"),
+                    pkg("bar", "1.0-1"),
+                    pkg("baz", "1.0-1")
+                ]
+            ),
+            CheckOutcome::Pass
+        );
+        assert_eq!(
+            outcome(
+                vec![cand.clone()],
+                vec![pkg("foo", "1.0-1"), pkg("bar", "2.5-1")]
+            ),
+            CheckOutcome::Pass
+        );
+        assert!(matches!(
+            outcome(
+                vec![cand.clone()],
+                vec![pkg("foo", "1.0-1"), pkg("bar", "1.0-1")]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+        // Three alternatives, a file-path alternative, and
+        // a sibling provider judge as their plain forms do.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(bar or /usr/bin/baz or qux >= 1.0)".to_string()];
+        let mut provider = pkg("provider", "1.0-1");
+        provider.files = vec![file("/usr/bin/baz")];
+        assert_eq!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1"), provider]),
+            CheckOutcome::Pass
+        );
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(bar or baz)".to_string()];
+        let mut sibling = pkg("foo-lib", "2.0-1");
+        sibling.provides = vec!["baz = 1.0".to_string()];
+        assert_eq!(
+            outcome(
+                vec![cand, sibling],
+                vec![pkg("foo", "1.0-1"), pkg("foo-lib", "1.0-1")]
+            ),
+            CheckOutcome::Pass
+        );
+        // A conflicting sole provider of one alternative
+        // does not resolve it; the other alternative's
+        // clean provider still does.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(bar or baz)".to_string()];
+        let mut bar = pkg("bar", "1.0-1");
+        bar.conflicts = vec!["foo".to_string()];
+        assert!(matches!(
+            outcome(vec![cand.clone()], vec![pkg("foo", "1.0-1"), bar.clone()]),
+            CheckOutcome::Fail { .. }
+        ));
+        assert_eq!(
+            outcome(
+                vec![cand],
+                vec![pkg("foo", "1.0-1"), bar, pkg("baz", "1.0-1")]
+            ),
+            CheckOutcome::Pass
+        );
+        // A survivor alternative requirement the
+        // replacement drops one side of still resolves on
+        // the other; dropping both is a proven Fail.
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["(foo >= 2.0 or baz)".to_string()];
+        assert_eq!(
+            outcome(
+                vec![pkg("foo", "1.5-1")],
+                vec![pkg("foo", "2.5-1"), pkg("baz", "1.0-1"), user.clone()]
+            ),
+            CheckOutcome::Pass
+        );
+        assert!(matches!(
+            outcome(vec![pkg("foo", "1.5-1")], vec![pkg("foo", "2.5-1"), user]),
+            CheckOutcome::Fail { .. }
+        ));
+        // Sole satisfaction by a plausible dropped
+        // output is unproven for an alternatives
+        // requirement too; the other alternative's clean
+        // provider resolves it.
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["(foo-tools or baz)".to_string()];
+        let result = outcome(
+            vec![pkg("foo", "2.0-1")],
+            vec![pkg("foo", "1.0-1"), pkg("foo-tools", "1.0-1"), user.clone()],
+        );
+        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        assert_eq!(
+            outcome(
+                vec![pkg("foo", "2.0-1")],
+                vec![
+                    pkg("foo", "1.0-1"),
+                    pkg("foo-tools", "1.0-1"),
+                    pkg("baz", "1.0-1"),
+                    user
+                ],
+            ),
+            CheckOutcome::Pass
+        );
+        // Replay classification: an alternatives
+        // requirement recorded on a snapshot row that
+        // neither alternative satisfies in the snapshot
+        // counts snapshot-broken; the same requirement on
+        // a candidate the snapshot does not carry stays a
+        // false positive.
+        let mut broken = pkg("foo", "1.0-1");
+        broken.requires = vec!["(bar or baz)".to_string()];
+        let mut broken_cand = pkg("foo", "2.0-1");
+        broken_cand.requires = vec!["(bar or baz)".to_string()];
+        let mut missing_cand = pkg("newpkg", "2.0-1");
+        missing_cand.requires = vec!["(bar or baz)".to_string()];
+        let report = replay_candidate_set(
+            "openSUSE:Factory",
+            "standard",
+            "x86_64",
+            Some(identity("replay-or")),
+            vec![broken, pkg("newpkg", "1.0-1")],
+            &[
+                ReplayCase {
+                    name: "broken-or".to_string(),
+                    source_package: "foo".to_string(),
+                    candidate: vec![broken_cand],
+                    expected: ReplayExpectation::Pass,
+                },
+                ReplayCase {
+                    name: "missing-or".to_string(),
+                    source_package: "newpkg".to_string(),
+                    candidate: vec![missing_cand],
+                    expected: ReplayExpectation::Pass,
+                },
+            ],
+        );
+        assert_eq!(
+            (report.snapshot_broken, report.false_positives),
+            (1, 1),
+            "{report:?}"
+        );
+        // Same-name alternatives judge per provider
+        // version: a version between them satisfies
+        // neither, either side satisfies one.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(bar < 1.0 or bar >= 2.0)".to_string()];
+        assert!(matches!(
+            outcome(
+                vec![cand.clone()],
+                vec![pkg("foo", "1.0-1"), pkg("bar", "1.5-1")]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+        assert_eq!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1"), pkg("bar", "2.5-1")]),
+            CheckOutcome::Pass
+        );
+        // An alternatives requirement is not an exact-EVR
+        // pin: the old build naming the survivor only as
+        // one alternative does not bind it as a plausible
+        // dropped output.
+        let mut old = pkg("foo", "1.0-1");
+        old.requires = vec!["(otherlib = 1.0-1 or baz)".to_string()];
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["otherlib".to_string()];
+        assert_eq!(
+            outcome(
+                vec![pkg("foo", "2.0-1")],
+                vec![old, pkg("otherlib", "1.0-1"), user],
+            ),
+            CheckOutcome::Pass
+        );
+        // Rich alternatives in conflicts stay unparsable:
+        // the judged shape is a requirement shape only.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.conflicts = vec!["(bar or baz)".to_string()];
+        assert!(matches!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1")]),
+            CheckOutcome::Unknown { .. }
+        ));
+        // Mixed and nested rich shapes stay unjudged: an
+        // alternative carrying its own boolean operator
+        // reads Unknown on the candidate, never a guessed
+        // verdict.
+        for bad in [
+            "(bar or baz and qux)",
+            "(bar or (baz or qux))",
+            "(bar or)",
+            "(or bar)",
+            "(bar or baz >= )",
+        ] {
+            let mut cand = pkg("foo", "2.0-1");
+            cand.requires = vec![bad.to_string()];
+            assert!(
+                matches!(
+                    outcome(
+                        vec![cand],
+                        vec![
+                            pkg("foo", "1.0-1"),
+                            pkg("bar", "1.0-1"),
+                            pkg("baz", "1.0-1"),
+                            pkg("qux", "1.0-1")
                         ]
                     ),
                     CheckOutcome::Unknown { .. }
@@ -6453,13 +6783,15 @@ mod tests {
             );
         }
         // The same provide on the replaced in-cell binary
-        // does touch the rich requirement.
+        // is judged: the requirement resolved through it
+        // before and neither alternative resolves after,
+        // a proven dropped Fail.
         let mut old = pkg("foo", "1.0-1");
         old.provides = vec!["libforeign.so.1()(64bit)".to_string()];
         let mut user = pkg("user", "1.0-1");
         user.requires = vec!["(libforeign.so.1()(64bit) or fallback)".to_string()];
         let result = outcome(vec![pkg("foo", "2.0-1")], vec![old, user]);
-        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        assert!(matches!(result, CheckOutcome::Fail { .. }), "{result:?}");
         // A foreign binary obsoleted by a provide does not
         // put its name in the replacement touch set either:
         // a malformed survivor collapsing to that name alone
@@ -6494,12 +6826,15 @@ mod tests {
                 "{req:?}"
             );
         }
-        // The whole atom itself still touches, in any
-        // position.
+        // The whole atom itself is judged in any
+        // position: the candidate satisfies the second
+        // alternative, so the requirement resolves.
         let mut user = pkg("user", "1.0-1");
         user.requires = vec!["(fallback or foo)".to_string()];
-        let result = outcome(vec![pkg("foo", "2.0-1")], vec![pkg("foo", "1.0-1"), user]);
-        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        assert_eq!(
+            outcome(vec![pkg("foo", "2.0-1")], vec![pkg("foo", "1.0-1"), user]),
+            CheckOutcome::Pass
+        );
         // Malformed spellings of the whole atom still touch:
         // a split soname, and a charset spelling.
         let mut old = pkg("foo", "1.0-1");
@@ -6879,7 +7214,7 @@ mod tests {
         judged.target_identity = Some(identity("dup-cand"));
         invalid.push(judged);
         let mut unparsable = pkg("foo", "2.0-1");
-        unparsable.requires = vec!["(a or b)".to_string()];
+        unparsable.requires = vec!["(a if b)".to_string()];
         let mut judged = cell(vec![unparsable], vec![pkg("foo", "1.0-1")]);
         judged.target_identity = Some(identity("unparsable-cand"));
         invalid.push(judged);
@@ -7975,9 +8310,11 @@ mod tests {
             installcheck_outcome_with_cache(Some(std::slice::from_ref(&lookup_cell)), &cache);
         println!("scale cached judge: {:?} {second:?}", started.elapsed());
         assert_eq!(second, CheckOutcome::Pass);
-        // A rich dep naming a replaced file still
-        // touches at this scale: Unknown, never a Pass
-        // the indexed lookup waved through.
+        // A rich dep naming a replaced file is judged
+        // at this scale: it resolved through the replaced
+        // file before and neither alternative resolves
+        // after, a proven dropped Fail, never a Pass the
+        // indexed lookup waved through.
         let mut touching = pkg("touching", "1.0-1");
         touching.requires = vec!["(/usr/share/bigpkg/file4999 or libfoo)".to_string()];
         let mut target = vec![touching];
@@ -7988,7 +8325,7 @@ mod tests {
         target.push(old);
         assert!(matches!(
             outcome(vec![cand], target),
-            CheckOutcome::Unknown { .. }
+            CheckOutcome::Fail { .. }
         ));
     }
 }
