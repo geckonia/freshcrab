@@ -742,7 +742,7 @@ fn judge_baselibs(
                         format!("'{token}' is not a plain package name")
                     }
                     BaselibsUnjudgedReason::MultiTokenLine => {
-                        "a multi-token line outside the arch/targettype/targetarch/targetname directives was not judged".to_string()
+                        "a multi-token line that names no plain package was not judged".to_string()
                     }
                 };
                 verdict.unknown(format!(
@@ -2033,9 +2033,11 @@ mod tests {
     #[test]
     fn baselibs_reference_grammar_shapes_are_judged() {
         // The spec-model reference grammar: `package <name>`
-        // segments and `+name` are references, `targetarch`
-        // configuration is not, and an exotic line is unknown,
-        // never a silent pass.
+        // segments, prefixed bare naming, indented naming,
+        // and `+name` are references, header configuration
+        // (`targetarch` alone, the `arch <src> <dst>` pair)
+        // is not, and an exotic line is unknown, never a
+        // silent pass.
         let (mut names, mut contents) = clean_view();
         contents.insert(
             "foo.spec".to_string(),
@@ -2045,16 +2047,16 @@ mod tests {
         names.insert("baselibs.conf".to_string());
         contents.insert(
             "baselibs.conf".to_string(),
-            "targetarch x86_64\narch ppc package libfoo1\n+libfoo1\n".to_string(),
+            "targetarch x86_64\narch i586 x86_64\narch ppc package libfoo1\n+libfoo1\npackage libfoo1\n  libfoo1\n".to_string(),
         );
         let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
         assert_eq!(verdict, SourcePolicyVerdict::default(), "{verdict:?}");
         contents.insert(
             "baselibs.conf".to_string(),
-            "arch ppc package libgone\nfoo-<targettype>\n".to_string(),
+            "arch ppc package libgone\narch i586 alsogone\nfoo-<targettype>\n".to_string(),
         );
         let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
-        assert_eq!(verdict.findings.len(), 1, "{verdict:?}");
+        assert_eq!(verdict.findings.len(), 2, "{verdict:?}");
         assert!(
             verdict.findings[0].message.contains("libgone"),
             "{verdict:?}"
@@ -2063,7 +2065,7 @@ mod tests {
             verdict
                 .unknowns
                 .iter()
-                .any(|u| u.contains("baselibs.conf:2:")),
+                .any(|u| u.contains("baselibs.conf:3:")),
             "{verdict:?}"
         );
     }
