@@ -14266,6 +14266,36 @@ mod tests {
     }
 
     #[test]
+    fn submitted_id_records_bare_obs_number_and_gitea_handle() {
+        // The filed id the queue records (and the daily cap
+        // counts): an OBS filing records its bare request
+        // number, a Gitea filing its `gitea:owner/repo#number`
+        // handle — never an empty or placeholder id, which
+        // would lose the filed evidence the delta watch tracks.
+        let submitted = |reference| Submitted {
+            reference,
+            superseded: Vec::new(),
+            warnings: Vec::new(),
+            validator_findings: Vec::new(),
+            validator_skipped: Vec::new(),
+            provenance: None,
+            freshness: None,
+        };
+        assert_eq!(
+            submitted_id(&submitted(PullRequestRef::Obs(1400002))),
+            "1400002"
+        );
+        assert_eq!(
+            submitted_id(&submitted(PullRequestRef::Gitea {
+                owner: "pool".to_string(),
+                repo: "foo".to_string(),
+                number: 7,
+            })),
+            "gitea:pool/foo#7"
+        );
+    }
+
+    #[test]
     fn restore_attempt_on_pre_failure_gives_back_one_attempt_when_fresh() {
         // The one pre-failure restore: a fresh lock gives back
         // the attempt the lock take spent; a stale lock gives
