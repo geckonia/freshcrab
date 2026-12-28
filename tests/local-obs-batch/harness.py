@@ -1070,6 +1070,59 @@ def parse_build_result(body, package):
     return rows
 
 
+def wait_seed_builds(client, packages, devel_project, timeout,
+                     sleep=time.sleep, clock=time.time):
+    """Wait for the seeded previous surface to build.
+
+    The daemon gate judges the candidate against the shipped
+    previous build (Factory `standard`) and the devel build;
+    seeding uploads the fixture specs but builds settle
+    asynchronously, so a daemon started at once reads an
+    existing previous package with no binaries and escalates
+    the first batch member on soname-abi/abi-symbols
+    Unknown, dissolving the batch. Every seeded package must
+    read succeeded in both repositories of both projects
+    before the daemon starts. Bounded by the build timeout;
+    a failed/unresolvable/broken cell or a timeout is
+    NOT-PROVEN with the last rows, never a silent pass.
+    """
+    projects = [devel_project, FACTORY_PROJECT]
+    repositories = {"standard", "openSUSE_Tumbleweed"}
+    deadline = clock() + timeout
+    last = {}
+    while True:
+        pending = []
+        for project in projects:
+            for package in packages:
+                try:
+                    status, body = client.build_result(project, package)
+                except ValueError:
+                    status, body = 0, b""
+                if status != 200:
+                    pending.append(f"{project}/{package}: HTTP {status}")
+                    continue
+                rows = parse_build_result(body, package)
+                last[f"{project}/{package}"] = rows
+                seen = {row["repository"] for row in rows}
+                codes = {row["code"] for row in rows}
+                if codes & {"failed", "unresolvable", "broken"}:
+                    return {"state": "NOT-PROVEN",
+                            "detail": f"seed build not succeeded: "
+                                      f"{project}/{package} {rows}"}
+                if seen != repositories or codes != {"succeeded"}:
+                    pending.append(f"{project}/{package}: {rows}")
+        if not pending:
+            return {"state": "proven",
+                    "detail": "seed builds succeeded in "
+                              f"{projects} {sorted(repositories)} "
+                              f"for {sorted(packages)}"}
+        if clock() >= deadline:
+            return {"state": "NOT-PROVEN",
+                    "detail": f"seed builds did not succeed within "
+                              f"{timeout}s: {pending}"}
+        sleep(2)
+
+
 def decline_seed_sr(client, sr_id, packages, devel_project):
     """Decline the consumer seed's open SR on the local instance.
 
@@ -1689,6 +1742,11 @@ def run(argv=None):
     stage("factory-seed",
           f"{FACTORY_PROJECT} seeded, devel -> consumer-devel: "
           f"{sorted(factory_seed['packages'])}")
+    seed_builds = wait_seed_builds(
+        client, packages, "consumer-devel",
+        args.build_timeout_seconds)
+    stage("seed-builds",
+          f"{seed_builds['state']}: {seed_builds['detail']}")
     seed_sr = decline_seed_sr(
         client, env.get("CONSUMER_HARNESS_SR_ID"), packages,
         "consumer-devel")
