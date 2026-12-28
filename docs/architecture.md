@@ -1835,8 +1835,11 @@ runs the same body on its weekly timer by default.
   success/failure — is listed neither way. Integrated and partial
   packages are dated from job history under per-project caps (32
   each); past a cap they are listed undated and counted in
-  `dating_truncated` / `partial_dating_truncated`. Partial or
-  capped dating claims no age. The aging view feeds no enforcement
+  `dating_truncated` / `partial_dating_truncated`. Not-sustained
+  packages are dated completely past the sustained-duration veto
+  under the same per-project cap; past it their dating stops at
+  the veto and is counted in `not_sustained_dating_truncated`.
+  Partial or capped dating claims no age. The aging view feeds no enforcement
   decision; the long-broken subset above is what enforcement
   reads.
 - **Delete reverse dependencies.** Enforcement deletes a qualified

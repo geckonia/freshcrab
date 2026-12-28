@@ -1202,6 +1202,7 @@ mod tests {
                 broken_packages: Vec::new(),
                 dating_truncated: 0,
                 partial_dating_truncated: 0,
+                not_sustained_dating_truncated: 0,
             }],
         );
         let plan = plan_cleanup(&report, &[]);
@@ -1251,6 +1252,7 @@ mod tests {
                 broken_packages: Vec::new(),
                 dating_truncated: 0,
                 partial_dating_truncated: 0,
+                not_sustained_dating_truncated: 0,
             }],
         );
         let validation = validate_stale_packages(&report);
@@ -1291,6 +1293,7 @@ mod tests {
                 broken_packages: Vec::new(),
                 dating_truncated: 0,
                 partial_dating_truncated: 0,
+                not_sustained_dating_truncated: 0,
             }],
         );
         plan_cleanup(&report, &[])
@@ -1504,6 +1507,7 @@ mod tests {
                 broken_packages: Vec::new(),
                 dating_truncated: 0,
                 partial_dating_truncated: 0,
+                not_sustained_dating_truncated: 0,
             }],
         );
         plan_cleanup(&report, &[])
@@ -1561,6 +1565,7 @@ mod tests {
                 broken_packages: Vec::new(),
                 dating_truncated: 0,
                 partial_dating_truncated: 0,
+                not_sustained_dating_truncated: 0,
             }],
         );
         let plan = plan_cleanup(&report, &[]);
@@ -1610,6 +1615,7 @@ mod tests {
                 broken_packages: Vec::new(),
                 dating_truncated: 0,
                 partial_dating_truncated: 0,
+                not_sustained_dating_truncated: 0,
             }],
         )
     }
