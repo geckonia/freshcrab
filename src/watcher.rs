@@ -1302,15 +1302,37 @@ impl<'a> Watcher<'a> {
                 // drop the reason its public work was
                 // suppressed. Dry-run redacted, as everywhere
                 // the refusal notes.
-                let notes = public_refusal
+                let mut notes: Vec<WatcherNote> = public_refusal
                     .map(|refusal| {
                         self.dry_run.note(refusal.dry_note);
                         refusal.note(package)
                     })
                     .into_iter()
                     .collect();
+                // An embargoed listing fails closed here too:
+                // the return runs before the changelog read,
+                // so the embargoed state is unread and the
+                // held entry still lands — empty versions and
+                // no CVE ids, as the sweep error arm queues
+                // it — beside its hold note. A refusal never
+                // suppresses the hold, and a versionless spec
+                // never drops it.
+                let entry = if listed_embargoed_cves.is_empty() {
+                    None
+                } else {
+                    notes.push(WatcherNote {
+                        package: package.to_string(),
+                        override_applied: OverrideKind::Leap,
+                        reason: crate::queue::EMBARGO_HOLD_REASON.to_string(),
+                    });
+                    let mut entry = QueueEntry::new(package, "", "", "leap-cves");
+                    entry.target = target.clone();
+                    entry.kind = UpdateKind::Security;
+                    entry.embargoed = true;
+                    Some(entry)
+                };
                 return Ok(PackageCheck {
-                    entry: None,
+                    entry,
                     outcomes: Vec::new(),
                     probed: false,
                     confirm_error: None,
@@ -4919,6 +4941,232 @@ mod tests {
         );
         assert!(
             dry_run.plan().iter().all(|line| !line.contains("foo")),
+            "{:?}",
+            dry_run.plan()
+        );
+    }
+
+    #[test]
+    fn skip_embargoed_versionless_leap_spec_still_queues_held() {
+        // The Leap spec carries no Version field, so the
+        // check returns before the changelog read: the
+        // embargoed state is unread, and the held entry
+        // still lands (empty versions, no CVE ids, as the
+        // sweep error arm queues it) beside the skip note,
+        // dry-run redacted. The Factory target holds.
+        let dry_run = dry();
+        let http = leap_http(Some("- Fix CVE-2026-99999.\n")).with(
+            "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.spec",
+            "Name: foo\nRelease: 1\n",
+        );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, dry_run)
+            .with_targets(vec![
+                Target::Factory,
+                Target::Leap {
+                    version: "16.0".to_string(),
+                },
+            ])
+            .with_leap_cves(vec![
+                crate::config::LeapCve {
+                    package: "foo".to_string(),
+                    cve: "CVE-2026-12345".to_string(),
+                    embargoed: false,
+                },
+                crate::config::LeapCve {
+                    package: "foo".to_string(),
+                    cve: "CVE-2026-99999".to_string(),
+                    embargoed: true,
+                },
+            ]);
+        let overrides =
+            overrides_for("package_overrides:\n  foo:\n    skip: deliberately pinned upstream\n");
+        let (entries, coverage) = watcher.check_packages(&["foo"], &overrides);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(
+            entries[0].target,
+            Target::Leap {
+                version: "16.0".to_string()
+            }
+        );
+        assert!(entries[0].embargoed);
+        assert_eq!(entries[0].factory_version, "");
+        assert_eq!(entries[0].upstream_version, "");
+        assert!(entries[0].cves.is_empty());
+        assert_eq!(
+            coverage
+                .notes
+                .iter()
+                .filter(|note| note.override_applied == OverrideKind::Skip
+                    && note.reason == "deliberately pinned upstream")
+                .count(),
+            1,
+            "{:?}",
+            coverage.notes
+        );
+        assert_eq!(
+            coverage
+                .notes
+                .iter()
+                .filter(|note| note.reason == crate::queue::EMBARGO_HOLD_REASON)
+                .count(),
+            1,
+            "{:?}",
+            coverage.notes
+        );
+        // No public source and no changelog read: the
+        // versionless return precedes both.
+        assert!(
+            http.gets().iter().all(|url| !url.contains("ftp.suse.com")
+                && !url.contains("repology.org")
+                && !url.ends_with(".changes")),
+            "{:?}",
+            http.gets()
+        );
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|line| line.contains("operator skip (redacted)")),
+            "{:?}",
+            dry_run.plan()
+        );
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|line| line.contains("would queue: embargoed security update held")),
+            "{:?}",
+            dry_run.plan()
+        );
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .all(|line| !line.contains("foo") && !line.contains("99999")),
+            "{:?}",
+            dry_run.plan()
+        );
+    }
+
+    #[test]
+    fn maintained_bound_embargoed_versionless_leap_spec_still_queues_held() {
+        // The maintained-bound sibling: an unjudgeable
+        // maintained set refuses the public part, the Leap
+        // spec then carries no Version field, and the held
+        // entry still lands beside the refusal note,
+        // dry-run redacted.
+        let dry_run = dry();
+        let http = leap_http(Some("- Fix CVE-2026-99999.\n")).with(
+            "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.spec",
+            "Name: foo\nRelease: 1\n",
+        );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, dry_run)
+            .with_target(Target::Leap {
+                version: "16.0".to_string(),
+            })
+            .with_leap_cves(vec![
+                crate::config::LeapCve {
+                    package: "foo".to_string(),
+                    cve: "CVE-2026-12345".to_string(),
+                    embargoed: false,
+                },
+                crate::config::LeapCve {
+                    package: "foo".to_string(),
+                    cve: "CVE-2026-99999".to_string(),
+                    embargoed: true,
+                },
+            ])
+            .with_testing_mode(true)
+            .with_leap_scope_bound(LeapScopeBound::Maintained { exclusions: vec![] });
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(entries[0].embargoed);
+        assert_eq!(entries[0].factory_version, "");
+        assert_eq!(entries[0].upstream_version, "");
+        assert!(entries[0].cves.is_empty());
+        assert_eq!(
+            coverage
+                .notes
+                .iter()
+                .filter(|note| note.reason.contains("unjudgeable"))
+                .count(),
+            1,
+            "{:?}",
+            coverage.notes
+        );
+        assert_eq!(
+            coverage
+                .notes
+                .iter()
+                .filter(|note| note.reason == crate::queue::EMBARGO_HOLD_REASON)
+                .count(),
+            1,
+            "{:?}",
+            coverage.notes
+        );
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|line| line.contains("maintained bound (redacted)")),
+            "{:?}",
+            dry_run.plan()
+        );
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .all(|line| !line.contains("foo") && !line.contains("99999")),
+            "{:?}",
+            dry_run.plan()
+        );
+    }
+
+    #[test]
+    fn embargoed_versionless_leap_spec_still_queues_held() {
+        // No refusal standing: a plain embargoed listing
+        // whose Leap spec carries no Version field still
+        // queues the held entry — unread embargo state
+        // fails closed, never a silent Complete sweep with
+        // no hold.
+        let dry_run = dry();
+        let http = leap_http(Some("- Fix CVE-2026-99999.\n")).with(
+            "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.spec",
+            "Name: foo\nRelease: 1\n",
+        );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, dry_run)
+            .with_target(Target::Leap {
+                version: "16.0".to_string(),
+            })
+            .with_leap_cves(vec![crate::config::LeapCve {
+                package: "foo".to_string(),
+                cve: "CVE-2026-99999".to_string(),
+                embargoed: true,
+            }]);
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(entries[0].embargoed);
+        assert_eq!(entries[0].factory_version, "");
+        assert_eq!(entries[0].upstream_version, "");
+        assert!(entries[0].cves.is_empty());
+        assert_eq!(
+            coverage
+                .notes
+                .iter()
+                .filter(|note| note.reason == crate::queue::EMBARGO_HOLD_REASON)
+                .count(),
+            1,
+            "{:?}",
+            coverage.notes
+        );
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .all(|line| !line.contains("foo") && !line.contains("99999")),
             "{:?}",
             dry_run.plan()
         );
