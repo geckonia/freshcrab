@@ -178,28 +178,42 @@ const MAX_PACKAGES_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Read a `--packages-file` file: one package per line, `#`
 /// comments and blank lines skipped, duplicates dropped in
-/// first-seen order. An unreadable or oversized file fails
-/// loudly with the path and the error; a line that is not a
-/// bare package name fails with the file and the line number,
-/// so a long file's bad entry is findable. The reader only
-/// splits lines — the watcher-run validation
-/// (`check_packages`) still re-checks the merged scope.
+/// first-seen order. The file itself must be a regular file:
+/// a symlink, FIFO, directory or device at the path refuses
+/// instead of being followed or blocking the open, the same
+/// guarded read the state files use. An unreadable or
+/// oversized file fails loudly with the path and the error;
+/// a line that is not a bare package name fails with the
+/// file and the line number, so a long file's bad entry is
+/// findable. The reader only splits lines — the watcher-run
+/// validation (`check_packages`) still re-checks the merged
+/// scope.
 pub fn read_packages_file(path: &str) -> Result<Vec<String>, String> {
-    use std::io::Read;
-    let file = std::fs::File::open(path)
-        .map_err(|e| format!("cannot read --packages-file {path:?}: {e}"))?;
     // Bytes first, bound before decoding: an oversized file
     // reads as oversized even when the cutoff lands inside a
     // multi-byte character or the body is not UTF-8 at all.
-    let mut bytes = Vec::new();
-    file.take(MAX_PACKAGES_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("cannot read --packages-file {path:?}: {e}"))?;
-    if bytes.len() as u64 > MAX_PACKAGES_FILE_BYTES {
-        return Err(format!(
-            "cannot read --packages-file {path:?}: exceeds the {MAX_PACKAGES_FILE_BYTES}-byte bound"
-        ));
-    }
+    let bytes = match crate::atomic::read_guarded_bytes(
+        std::path::Path::new(path),
+        Some(MAX_PACKAGES_FILE_BYTES),
+    ) {
+        Ok(Some((bytes, _mtime))) => bytes,
+        Ok(None) => {
+            return Err(format!(
+                "cannot read --packages-file {path:?}: no such file"
+            ));
+        }
+        Err(e) if e.contains("not a regular file") => {
+            return Err(format!(
+                "cannot read --packages-file {path:?}: not a regular file"
+            ));
+        }
+        Err(e) if e.contains("over the") && e.contains("-byte cap") => {
+            return Err(format!(
+                "cannot read --packages-file {path:?}: exceeds the {MAX_PACKAGES_FILE_BYTES}-byte bound"
+            ));
+        }
+        Err(e) => return Err(format!("cannot read --packages-file {path:?}: {e}")),
+    };
     let text = String::from_utf8(bytes)
         .map_err(|e| format!("cannot read --packages-file {path:?}: {e}"))?;
     let mut packages = Vec::new();
@@ -530,6 +544,40 @@ mod tests {
         let err = read_packages_file(path.to_str().unwrap()).unwrap_err();
         std::fs::remove_file(&path).unwrap();
         assert!(err.contains("bound"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_packages_file_refuses_symlink_fifo_and_directory() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let target = dir.path().join("pkgs.txt");
+        std::fs::write(&target, "foo\n").unwrap();
+        let link = dir.path().join("linked.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for path in [&link, dir.path()] {
+            let err = read_packages_file(path.to_str().unwrap()).unwrap_err();
+            assert!(
+                err.contains("cannot read --packages-file") && err.contains("not a regular file"),
+                "{path:?}: {err}"
+            );
+        }
+        // A FIFO refuses at once instead of blocking the open
+        // until a writer appears.
+        let fifo = dir.path().join("fifo.txt");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_packages_file(fifo.to_str().unwrap()));
+        });
+        let err = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("a FIFO packages file blocks the read")
+            .unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
     }
 
     /// The OBS membership search for `bob`, canned by every
