@@ -40,19 +40,31 @@
 //!   recorded source identity is the exact source build
 //!   a replaced binary came from and that source is the
 //!   candidate's own, it is a proven dropped output and
-//!   leaves the merged set with the replaced binaries;
-//!   a survivor recorded under another source is an
-//!   ordinary survivor, and one recorded under the
-//!   candidate's source at another build, or under no
-//!   usable source identity where the evidence plausibly
-//!   binds it to the old build (its name under the
-//!   source, candidate or replaced name at the replaced
-//!   build's EVR, or pinned to or by the old build at an
-//!   exact EVR), is a plausible dropped output: a
-//!   verdict resting on it - sole satisfaction of a
-//!   requirement, its own broken requirement, a file
-//!   overlap - reads Unknown, never a Pass on the stale
-//!   copy and never a proven Fail on unproven ownership.
+//!   leaves the merged set with the replaced binaries.
+//!   The candidate's recorded source names are
+//!   authoritative once it carries any; the cell source
+//!   name binds proven only for a candidate carrying no
+//!   source identity at all, exact or by the
+//!   dotted/multibuild prefix reading, and a
+//!   malformed-only candidate source or a cell name the
+//!   recorded candidate source contradicts binds only
+//!   plausibly. A survivor recorded under another source
+//!   is an ordinary survivor, and one recorded under the
+//!   candidate's source at any build the proven arm did
+//!   not remove - another build, a name-only identity, or
+//!   the candidate build itself with the output absent
+//!   from the candidate set - or under no usable source
+//!   identity where the evidence plausibly binds it to
+//!   the old build (its name under the source, candidate
+//!   or replaced name at the replaced build's EVR, or
+//!   pinned to or by the old build at an exact EVR), is a
+//!   plausible dropped output: a verdict resting on it -
+//!   sole satisfaction of a requirement, its own broken
+//!   requirement, a file overlap - reads Unknown, never a
+//!   Pass on the stale copy and never a proven Fail on
+//!   unproven ownership, except a survivor bound only by
+//!   the old build pinning it, with no name relation,
+//!   judged on the satisfaction arm alone.
 //!   A well-formed foreign or
 //!   source row contributes no replacement names at all:
 //!   its provides were never installable in the cell.
@@ -2920,7 +2932,8 @@ impl TargetIndex {
     /// scale measurement: every resident structure - file
     /// array and owner grouping, interned directories and
     /// basenames (and the directory lookup duplicating
-    /// them), binary rows, parsed capabilities with their
+    /// them), binary rows with their recorded source
+    /// identities, parsed capabilities with their
     /// recorded raw texts, the provides name index,
     /// normalized-spelling index, per-file metadata and
     /// the identity. String and map overhead is counted
@@ -2947,6 +2960,11 @@ impl TargetIndex {
                     + string_bytes(&pkg.name)
                     + string_bytes(&pkg.arch)
                     + string_bytes(&pkg.evr)
+                    + pkg.source.as_ref().map_or(0, |source| {
+                        string_bytes(&source.name)
+                            + source.version.as_deref().map_or(0, string_bytes)
+                            + source.release.as_deref().map_or(0, string_bytes)
+                    })
             })
             .sum();
         let caps: usize = self
@@ -3185,14 +3203,18 @@ impl SnapshotCache {
     /// The index for `identity`: the cached one on a hit
     /// (the supplied target, when present, is the same
     /// snapshot by identity and is not re-indexed), built
-    /// from the supplied target on a miss. `None` on a
-    /// miss with no supplied target: that snapshot was
-    /// not read, and the cell reads Unknown.
+    /// from the supplied target on a miss. The flag says
+    /// whether this call built the index from the supplied
+    /// target: only a hit (or a waited-for build) can need
+    /// the supplied target's per-file identity overlaid,
+    /// a build from that same target already carries it.
+    /// `None` on a miss with no supplied target: that
+    /// snapshot was not read, and the cell reads Unknown.
     fn index_for(
         &self,
         identity: &SnapshotIdentity,
         target: &[BinaryPackage],
-    ) -> Option<Arc<TargetIndex>> {
+    ) -> Option<(Arc<TargetIndex>, bool)> {
         let mut guard = BuildingGuard {
             cache: self,
             identity: None,
@@ -3208,7 +3230,7 @@ impl SnapshotCache {
                     inner.hits += 1;
                     let entry = inner.entries.remove(at);
                     inner.entries.push(entry.clone());
-                    return Some(entry);
+                    return Some((entry, false));
                 }
                 if inner.building.contains(identity) {
                     // Another submission is building this
@@ -3261,7 +3283,7 @@ impl SnapshotCache {
         }
         drop(inner);
         self.built.notify_all();
-        Some(built)
+        Some((built, true))
     }
 }
 
@@ -3341,8 +3363,8 @@ fn judge_cell_inner(
     // not bind this cell, or names a snapshot neither
     // cached nor supplied, is unread evidence: Unknown,
     // never a Pass on a stale index.
-    let index: Arc<TargetIndex> = match pinned {
-        Some(index) => index,
+    let (index, overlay_needed): (Arc<TargetIndex>, bool) = match pinned {
+        Some(index) => (index, !cell.target.is_empty()),
         None => match &cell.target_identity {
             Some(identity) => {
                 if !identity.binds(cell) {
@@ -3355,7 +3377,7 @@ fn judge_cell_inner(
                     .expect("unpinned judge carries the cache")
                     .index_for(identity, &cell.target)
                 {
-                    Some(index) => index,
+                    Some((index, built_from_supplied)) => (index, !built_from_supplied),
                     None => {
                         return CellVerdict::Unknown(
                         "target repository set is empty and no cached snapshot index names this identity, so the merged repo was not read"
@@ -3371,7 +3393,10 @@ fn judge_cell_inner(
                             .to_string(),
                     );
                 }
-                Arc::new(TargetIndex::build(None, cell.target.clone()))
+                (
+                    Arc::new(TargetIndex::build(None, cell.target.clone())),
+                    false,
+                )
             }
         },
     };
@@ -3379,66 +3404,6 @@ fn judge_cell_inner(
         return CellVerdict::Unknown(
             "target repository set is empty, so the merged repo was not read".to_string(),
         );
-    }
-    // Per-file identity the supplied target carries for
-    // co-owning rows, keyed by the row, its recorded
-    // source identity and the path it was read for. A
-    // cached index was built from an earlier
-    // submission's merged read, whose bounded identity
-    // read covered that candidate's co-owners only, so
-    // this candidate's co-owner identity arrives with
-    // the supplied target and fills the cached entries'
-    // missing identity below; identity the index already
-    // carries stands. Duplicate supplied rows for one
-    // key are ambiguous - which row the cached entry is
-    // cannot be told apart - so they overlay nothing,
-    // never last-row-wins. On a cache miss the index was
-    // built from this same target and the overlay fills
-    // nothing. A candidate-only cell supplies no target
-    // and overlays nothing.
-    type RowKey<'a> = (&'a str, &'a str, &'a str, Option<&'a SourceIdentity>);
-    let mut seen_rows: HashSet<RowKey<'_>> = HashSet::new();
-    let mut duplicate_rows: HashSet<RowKey<'_>> = HashSet::new();
-    for pkg in &cell.target {
-        let row = (
-            pkg.name.as_str(),
-            pkg.arch.as_str(),
-            pkg.evr.as_str(),
-            pkg.source.as_ref(),
-        );
-        if !seen_rows.insert(row) {
-            duplicate_rows.insert(row);
-        }
-    }
-    let mut identity_overlay: HashMap<(RowKey<'_>, &str), Option<&PackageFile>> = HashMap::new();
-    for pkg in &cell.target {
-        let row = (
-            pkg.name.as_str(),
-            pkg.arch.as_str(),
-            pkg.evr.as_str(),
-            pkg.source.as_ref(),
-        );
-        if duplicate_rows.contains(&row) {
-            continue;
-        }
-        for file in &pkg.files {
-            if file.digest.is_none()
-                && file.link_target.is_none()
-                && file.mode.is_none()
-                && file.owner.is_none()
-            {
-                continue;
-            }
-            let key = (row, file.path.as_str());
-            match identity_overlay.entry(key) {
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(Some(file));
-                }
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    entry.insert(None);
-                }
-            }
-        }
     }
     let candidate: Vec<Parsed<'_>> = cell
         .candidate
@@ -3494,20 +3459,40 @@ fn judge_cell_inner(
         .filter(|source| source.well_formed())
         .map(|source| source.name.as_str())
         .collect();
-    // The dotted/multibuild prefix reading is a fallback
-    // for a candidate carrying no source identity: once
-    // the candidate names its own source, that name
-    // decides, and a dotted source in its own right
-    // (foo.bar) never binds the foreign base (foo) by
-    // prefix.
+    let candidate_has_source = candidate.iter().any(|cand| cand.pkg.source.is_some());
+    // The candidate's recorded source names are
+    // authoritative for a proven bind once it carries
+    // any: the cell source name binds proven only as a
+    // fallback for a candidate carrying no source
+    // identity at all, exact or by the dotted/multibuild
+    // prefix reading (foo.openSUSE_Leap_16.0_Update and
+    // foo:flavor bind foo), so a dotted source in its
+    // own right (foo.bar) never binds the foreign base
+    // (foo) by prefix. A malformed-only candidate source
+    // identity enables no proven fallback, and a cell
+    // source name the recorded candidate source
+    // contradicts proves no drop either; both bind only
+    // plausibly below, so ownership reads Unknown rather
+    // than a proven drop or an ordinary-survivor Pass.
+    let cell_prefix_binds = |name: &str| {
+        cell.source_package
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with(['.', ':']))
+    };
     let source_binds_cell = |name: &str| {
-        name == cell.source_package
-            || candidate_source_names.contains(name)
-            || (candidate_source_names.is_empty()
-                && cell
-                    .source_package
-                    .strip_prefix(name)
-                    .is_some_and(|rest| rest.starts_with(['.', ':'])))
+        candidate_source_names.contains(name)
+            || (!candidate_has_source && (name == cell.source_package || cell_prefix_binds(name)))
+    };
+    let source_plausibly_binds_cell = |name: &str| {
+        source_binds_cell(name)
+            || (candidate_has_source
+                && candidate_source_names.is_empty()
+                && (name == cell.source_package || cell_prefix_binds(name)))
+            || (!candidate_source_names.is_empty()
+                && !candidate_source_names.contains(name)
+                && (name == cell.source_package
+                    || (cell_prefix_binds(name)
+                        && !candidate_source_names.contains(cell.source_package.as_str()))))
     };
     let old_build_sources: HashSet<&SourceIdentity> = target
         .iter()
@@ -3641,7 +3626,7 @@ fn judge_cell_inner(
         // with no usable source identity falls through
         // to the name/EVR/pin plausibility below.
         if let Some(source) = surv.pkg.source.as_ref().filter(|s| s.well_formed()) {
-            if source_binds_cell(&source.name)
+            if source_plausibly_binds_cell(&source.name)
                 || old_build_source_names.contains(source.name.as_str())
             {
                 plausible_dropped.push(surv);
@@ -4225,6 +4210,103 @@ fn judge_cell_inner(
         .iter()
         .flat_map(|cand| cand.pkg.files.iter().map(|file| file.path.as_str()))
         .collect();
+    // Per-file identity the supplied target carries for
+    // co-owning rows, keyed by the row, its recorded
+    // source identity and the path it was read for. A
+    // cached index was built from an earlier
+    // submission's merged read, whose bounded identity
+    // read covered that candidate's co-owners only, so
+    // this candidate's co-owner identity arrives with
+    // the supplied target and fills the cached entries'
+    // missing identity below; identity the index already
+    // carries stands. The overlay is built only when the
+    // index was not built from this same supplied target
+    // (a cache miss already carries its identity, a
+    // candidate-only cell supplies none), and only for
+    // the co-owner rows and paths the candidate touches:
+    // supplied rows are scanned by row key, never every
+    // supplied file. Duplicate supplied rows for one
+    // needed key are ambiguous - which row the cached
+    // entry is cannot be told apart - so they overlay
+    // nothing, never last-row-wins.
+    type RowKey<'a> = (&'a str, &'a str, &'a str, Option<&'a SourceIdentity>);
+    let identity_overlay: HashMap<(RowKey<'_>, &str), Option<&PackageFile>> =
+        if !overlay_needed || cell.target.is_empty() {
+            HashMap::new()
+        } else {
+            let mut needed: HashSet<(RowKey<'_>, String)> = HashSet::new();
+            for path in &candidate_paths {
+                let alias =
+                    usrmerge_alias(path).filter(|alias| !candidate_paths.contains(alias.as_str()));
+                for lookup in std::iter::once(*path).chain(alias.as_deref()) {
+                    for entry in index.files_for_path(lookup) {
+                        let idx = entry.pkg as usize;
+                        if !survivor[idx]
+                            || !arch_in_cell(&cell.arch, &index.binaries[idx].arch)
+                            || malformed_identity(&index.binaries[idx])
+                        {
+                            continue;
+                        }
+                        let row = (
+                            index.binaries[idx].name.as_str(),
+                            index.binaries[idx].arch.as_str(),
+                            index.binaries[idx].evr.as_str(),
+                            index.binaries[idx].source.as_ref(),
+                        );
+                        let owned_path = index.entry_path(entry);
+                        if let Some(alias) = usrmerge_alias(&owned_path) {
+                            needed.insert((row, alias));
+                        }
+                        needed.insert((row, owned_path));
+                    }
+                }
+            }
+            let needed_rows: HashSet<RowKey<'_>> = needed.iter().map(|(row, _path)| *row).collect();
+            fn row_of<'a>(pkg: &'a BinaryPackage) -> RowKey<'a> {
+                (
+                    pkg.name.as_str(),
+                    pkg.arch.as_str(),
+                    pkg.evr.as_str(),
+                    pkg.source.as_ref(),
+                )
+            }
+            let mut seen_rows: HashSet<RowKey<'_>> = HashSet::new();
+            let mut duplicate_rows: HashSet<RowKey<'_>> = HashSet::new();
+            for pkg in &cell.target {
+                let row = row_of(pkg);
+                if needed_rows.contains(&row) && !seen_rows.insert(row) {
+                    duplicate_rows.insert(row);
+                }
+            }
+            let mut overlay: HashMap<(RowKey<'_>, &str), Option<&PackageFile>> = HashMap::new();
+            for pkg in &cell.target {
+                let row = row_of(pkg);
+                if duplicate_rows.contains(&row) || !needed_rows.contains(&row) {
+                    continue;
+                }
+                for file in &pkg.files {
+                    if file.digest.is_none()
+                        && file.link_target.is_none()
+                        && file.mode.is_none()
+                        && file.owner.is_none()
+                    {
+                        continue;
+                    }
+                    if !needed.contains(&(row, file.path.clone())) {
+                        continue;
+                    }
+                    match overlay.entry((row, file.path.as_str())) {
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(Some(file));
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut entry) => {
+                            entry.insert(None);
+                        }
+                    }
+                }
+            }
+            overlay
+        };
     let mut survivor_owners: BTreeMap<&str, Vec<(&Parsed<'_>, PackageFile)>> = BTreeMap::new();
     for path in &candidate_paths {
         // The exact path and its usrmerge alias are the
@@ -4253,15 +4335,33 @@ fn judge_cell_inner(
                     continue;
                 }
                 let mut owned = index.entry_file(entry);
-                if let Some(Some(overlay)) = identity_overlay.get(&(
-                    (
-                        index.binaries[idx].name.as_str(),
-                        index.binaries[idx].arch.as_str(),
-                        index.binaries[idx].evr.as_str(),
-                        index.binaries[idx].source.as_ref(),
-                    ),
-                    owned.path.as_str(),
-                )) {
+                // The exact spelling decides where the
+                // supplied identity carries it (an
+                // ambiguous exact entry overlays nothing);
+                // the usrmerge alias spelling is the same
+                // file and fills only where no exact entry
+                // was supplied. A supplied file whose kind
+                // (directory, ghost) disagrees with the
+                // cached entry overlays nothing: filling
+                // its digest, link, mode or owner over the
+                // cached kind would prove an identity the
+                // evidence does not carry, so the co-owned
+                // identity stays unproven.
+                let row = (
+                    index.binaries[idx].name.as_str(),
+                    index.binaries[idx].arch.as_str(),
+                    index.binaries[idx].evr.as_str(),
+                    index.binaries[idx].source.as_ref(),
+                );
+                let overlay = match identity_overlay.get(&(row, owned.path.as_str())) {
+                    Some(overlay) => *overlay,
+                    None => usrmerge_alias(&owned.path)
+                        .and_then(|alias| identity_overlay.get(&(row, alias.as_str())).copied())
+                        .flatten(),
+                };
+                if let Some(overlay) = overlay.filter(|overlay| {
+                    overlay.is_dir == owned.is_dir && overlay.ghost == owned.ghost
+                }) {
                     if owned.digest.is_none() {
                         owned.digest = overlay.digest.clone();
                     }
@@ -9875,6 +9975,67 @@ mod tests {
     }
 
     #[test]
+    fn supplied_co_owner_identity_requires_kind_agreement_and_binds_alias() {
+        // The supplied identity fills the cached entry
+        // only where the file kind agrees: a supplied
+        // ghost or directory identity over a cached
+        // regular file overlays nothing, so the co-owned
+        // identity stays unproven Unknown instead of
+        // proving identical. The usrmerge alias spelling
+        // is the same file, so identity supplied under
+        // the candidate spelling fills a cached entry
+        // recorded under the legacy spelling.
+        let cache = SnapshotCache::new();
+        let mut cand = pkg("foo", "2.0-1");
+        cand.files = vec![PackageFile {
+            digest: Some("shared-bytes".to_string()),
+            ..file("/usr/bin/data")
+        }];
+        let mut other = pkg("other", "1.0-1");
+        other.files = vec![repodata_file("/bin/data", "file")];
+        let mut first = cell(vec![cand.clone()], vec![pkg("foo", "1.0-1"), other.clone()]);
+        first.target_identity = Some(identity("co-owner-kind-alias"));
+        assert!(matches!(
+            installcheck_outcome_with_cache(Some(std::slice::from_ref(&first)), &cache),
+            CheckOutcome::Unknown { .. }
+        ));
+        for (digest, passes) in [("shared-bytes", true), ("other-bytes", false)] {
+            let mut identified = other.clone();
+            identified.files = vec![PackageFile {
+                digest: Some(digest.to_string()),
+                ..file("/usr/bin/data")
+            }];
+            let mut merged = cell(vec![cand.clone()], vec![pkg("foo", "1.0-1"), identified]);
+            merged.target_identity = Some(identity("co-owner-kind-alias"));
+            let outcome = installcheck_outcome_with_cache(Some(&[merged]), &cache);
+            if passes {
+                assert_eq!(outcome, CheckOutcome::Pass, "{digest}");
+            } else {
+                assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{digest}");
+            }
+        }
+        for (is_dir, ghost) in [(false, true), (true, false)] {
+            let mut identified = other.clone();
+            identified.files = vec![PackageFile {
+                is_dir,
+                ghost,
+                digest: Some("shared-bytes".to_string()),
+                ..file("/bin/data")
+            }];
+            let mut merged = cell(vec![cand.clone()], vec![pkg("foo", "1.0-1"), identified]);
+            merged.target_identity = Some(identity("co-owner-kind-alias"));
+            assert!(
+                matches!(
+                    installcheck_outcome_with_cache(Some(&[merged]), &cache),
+                    CheckOutcome::Unknown { .. }
+                ),
+                "is_dir={is_dir} ghost={ghost}"
+            );
+        }
+        assert_eq!(cache.stats().0, 1, "the overlay builds no second index");
+    }
+
+    #[test]
     fn duplicate_co_owner_rows_overlay_nothing() {
         // Duplicate supplied rows for one co-owner NEVRA
         // disagree on identity: neither reading may fill
@@ -10005,6 +10166,44 @@ mod tests {
         let mut judged = cell(vec![cand], vec![old, tools]);
         judged.source_package = "foo.bar".to_string();
         assert_eq!(installcheck_outcome(Some(&[judged])), CheckOutcome::Pass);
+    }
+
+    #[test]
+    fn malformed_or_conflicting_candidate_source_binds_only_plausibly() {
+        // A malformed-only candidate source identity never
+        // enables the dotted prefix fallback as a proven
+        // bind, and a recorded candidate source that
+        // contradicts the cell source name never lets the
+        // cell name prove the drop either: ownership is
+        // unproven, so sole satisfaction by the old
+        // build's other output reads Unknown, never a
+        // proven Fail and never an ordinary-survivor Pass.
+        for (candidate_source, source_package) in [
+            ("foo bar", "foo.openSUSE_Leap_16.0_Update"),
+            ("baz", "foo"),
+            ("baz", "foo.openSUSE_Leap_16.0_Update"),
+            ("foo.bar", "foo"),
+        ] {
+            let mut cand = sourced(
+                pkg("foo", "2.0-1"),
+                candidate_source,
+                Some("2.0"),
+                Some("1"),
+            );
+            cand.requires = vec!["baz".to_string()];
+            let old = sourced(pkg("foo", "1.0-1"), "foo", Some("1.0"), Some("1"));
+            let mut tools = sourced(pkg("foo-tools", "1.0-1"), "foo", Some("1.0"), Some("1"));
+            tools.provides = vec!["baz".to_string()];
+            let mut judged = cell(vec![cand], vec![old, tools]);
+            judged.source_package = source_package.to_string();
+            assert!(
+                matches!(
+                    installcheck_outcome(Some(&[judged])),
+                    CheckOutcome::Unknown { .. }
+                ),
+                "{candidate_source} vs {source_package}"
+            );
+        }
     }
 
     #[test]
@@ -10352,6 +10551,28 @@ mod tests {
         }
     }
 
+    /// The recorded source name of one snapshot replay
+    /// row: `src` when the dump carries it, unknown
+    /// otherwise - never a name guessed from the binary
+    /// name.
+    fn replay_source_name(row: &serde_json::Value) -> Option<String> {
+        row["src"]
+            .as_str()
+            .filter(|source| !source.is_empty())
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn replay_source_name_never_guesses_from_binary_name() {
+        let row = |text: &str| serde_json::from_str::<serde_json::Value>(text).expect("row parses");
+        assert_eq!(replay_source_name(&row(r#"{"name":"foo"}"#)), None);
+        assert_eq!(replay_source_name(&row(r#"{"name":"foo","src":""}"#)), None);
+        assert_eq!(
+            replay_source_name(&row(r#"{"name":"foo","src":"foo-src"}"#)),
+            Some("foo-src".to_string())
+        );
+    }
+
     /// Live Factory snapshot replay, on demand: the
     /// snapshot is a JSONL dump of one published
     /// repository's primary+filelists (one binary per
@@ -10362,7 +10583,10 @@ mod tests {
     /// FRESHCRAB_INSTALLCHECK_SNAPSHOT. The source
     /// identity rides into the judge, so the replay
     /// measures the dropped-output bucket on recorded
-    /// ownership, not name plausibility alone.
+    /// ownership, not name plausibility alone. A row
+    /// carrying no `src` has unknown source identity,
+    /// never a name guessed from the binary name, and is
+    /// never picked as a whole-source case.
     /// Candidates are snapshot rows replayed against the
     /// snapshot itself (expected Pass: the repository
     /// they came from passed staging), selected
@@ -10390,7 +10614,7 @@ mod tests {
             .unwrap_or(10);
         let text = std::fs::read_to_string(&path).expect("snapshot JSONL readable");
         let mut target: Vec<BinaryPackage> = Vec::new();
-        let mut sources: Vec<String> = Vec::new();
+        let mut sources: Vec<Option<String>> = Vec::new();
         for line in text.lines().filter(|line| !line.trim().is_empty()) {
             let row: serde_json::Value =
                 serde_json::from_str(line).expect("snapshot JSONL row parses");
@@ -10417,17 +10641,14 @@ mod tests {
                         .collect()
                 })
                 .unwrap_or_default();
-            let source_name = row["src"]
-                .as_str()
-                .unwrap_or_else(|| row["name"].as_str().unwrap_or_default())
-                .to_string();
+            let source_name = replay_source_name(&row);
             sources.push(source_name.clone());
             target.push(BinaryPackage {
                 name: row["name"].as_str().unwrap_or_default().to_string(),
                 arch: row["arch"].as_str().unwrap_or_default().to_string(),
                 evr: row["evr"].as_str().unwrap_or_default().to_string(),
-                source: (!source_name.is_empty()).then(|| SourceIdentity {
-                    name: source_name,
+                source: source_name.map(|name| SourceIdentity {
+                    name,
                     version: row["src_version"].as_str().map(str::to_string),
                     release: row["src_release"].as_str().map(str::to_string),
                 }),
@@ -10453,7 +10674,11 @@ mod tests {
         ];
         let mut picked: Vec<usize> = Vec::new();
         for name in NAMED {
-            if let Some(at) = target.iter().position(|pkg| pkg.name == *name) {
+            if let Some(at) = target
+                .iter()
+                .enumerate()
+                .position(|(at, pkg)| pkg.name == *name && sources[at].is_some())
+            {
                 picked.push(at);
             }
         }
@@ -10462,20 +10687,21 @@ mod tests {
         // duplicate source spends a whole-distro judge
         // pass proving nothing new.
         let mut picked_sources: Vec<&str> = Vec::new();
-        picked.retain(|at| {
-            let source = sources[*at].as_str();
-            if picked_sources.contains(&source) {
-                false
-            } else {
+        picked.retain(|at| match sources[*at].as_deref() {
+            Some(source) if !picked_sources.contains(&source) => {
                 picked_sources.push(source);
                 true
             }
+            _ => false,
         });
         let stride = (target.len() / limit.max(1)).max(1);
         let mut at = 0;
         while picked.len() < limit && at < target.len() {
-            if !picked.contains(&at) && !picked_sources.contains(&sources[at].as_str()) {
-                picked_sources.push(sources[at].as_str());
+            if !picked.contains(&at)
+                && let Some(source) = sources[at].as_deref()
+                && !picked_sources.contains(&source)
+            {
+                picked_sources.push(source);
                 picked.push(at);
             }
             at += stride;
@@ -10489,7 +10715,9 @@ mod tests {
             .iter()
             .map(|at| ReplayCase {
                 name: target[*at].name.clone(),
-                source_package: sources[*at].clone(),
+                source_package: sources[*at]
+                    .clone()
+                    .expect("picked rows carry a recorded source"),
                 candidate: target
                     .iter()
                     .zip(sources.iter())
@@ -10499,6 +10727,10 @@ mod tests {
                 expected: ReplayExpectation::Pass,
             })
             .collect();
+        assert!(
+            !cases.is_empty(),
+            "snapshot carries no recorded source identity to replay"
+        );
         let binaries = target.len();
         let report = replay_candidate_set(
             "openSUSE:Factory",
@@ -10538,6 +10770,28 @@ mod tests {
         assert_eq!(
             report.false_positives, 0,
             "snapshot candidates must never Fail: {report:?}"
+        );
+    }
+
+    #[test]
+    fn index_bytes_counts_source_identity_strings() {
+        // The scale measurement accounts for the recorded
+        // source identity strings resident on binary rows:
+        // name, version and release at the flat per-string
+        // allowance.
+        let plain = TargetIndex::build(None, vec![pkg("foo", "1.0-1")]);
+        let with_source = TargetIndex::build(
+            None,
+            vec![sourced(
+                pkg("foo", "1.0-1"),
+                "foo-source",
+                Some("1.0"),
+                Some("1"),
+            )],
+        );
+        assert_eq!(
+            with_source.index_bytes() - plain.index_bytes(),
+            ("foo-source".len() + 24) + ("1.0".len() + 24) + ("1".len() + 24)
         );
     }
 
