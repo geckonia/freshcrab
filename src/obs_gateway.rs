@@ -3142,6 +3142,13 @@ fn binary_package(binary: geectl::obs::RepoBinary) -> crate::installcheck::Binar
         name: binary.name,
         arch: binary.arch,
         evr: binary.evr,
+        source: binary
+            .source
+            .map(|source| crate::installcheck::SourceIdentity {
+                name: source.name,
+                version: Some(source.version),
+                release: Some(source.release),
+            }),
         provides: binary.provides,
         requires: binary.requires,
         conflicts: binary.conflicts,

@@ -1601,17 +1601,33 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   singlespec-rename false block), obsoletes never satisfy
   requirements, and a ghost file still owns its path
   against a proven real file (no ghost-symlink miss).
+  A subpackage the source stops shipping leaves the
+  merged set when its recorded source identity is the
+  exact source build a replaced binary came from and
+  that source is the candidate's own (a proven dropped
+  output); a survivor recorded under another source is
+  an ordinary survivor, and one recorded under the
+  candidate's source at another build, or under no
+  usable source identity where name/EVR/pin evidence
+  plausibly binds it to the old build, is a plausible
+  dropped output whose sole satisfaction, own broken
+  requirement or file overlap reads UNKNOWN.
   File co-ownership is judged on proven identity:
   repodata carries no per-file digest, link target, mode
-  or owner for the target side, so a candidate file
-  co-owned by a co-installable survivor fails only when
-  the evidence proves the files different, passes on the
-  co-ownership shapes a published repository carries by
-  construction (ghost against ghost — the
-  update-alternatives managed link — an alternatives
-  link against an unproven co-owner, and a `-32bit` pair
-  at one EVR), and otherwise reads UNKNOWN, never a
-  proven Fail on unproven difference. Usrmerge aliases
+  or owner for the target side, so geectl's merged read
+  carries a bounded per-file identity read for the
+  candidate's co-owning survivors, and a cached verdict
+  unproven only on co-owned identity falls through to
+  that read, the supplied identity overlaying the cached
+  index. A candidate file co-owned by a co-installable
+  survivor fails only when the evidence proves the
+  files different, passes on the co-ownership shapes a
+  published repository carries by construction (ghost
+  against ghost — the update-alternatives managed
+  link — an alternatives link against an unproven
+  co-owner, and a `-32bit` pair at one EVR), and
+  otherwise reads UNKNOWN, never a proven Fail on
+  unproven difference. Usrmerge aliases
   (`/bin`, `/sbin`, `/lib`, `/lib64` against their
   `/usr` spellings) are one path. The exemption corpus
   and the Factory snapshot candidate replay that measure

@@ -36,17 +36,24 @@
 //!   self-provide, and owned file paths) do — so a rename
 //!   that drops a required capability still fails. A
 //!   subpackage the source stops shipping is neither
-//!   same-name replaced nor obsoleted, and the snapshot
-//!   carries no per-binary source ownership to bind the
-//!   stale target copy to the updated source: where the
-//!   evidence plausibly binds a survivor to the old build
-//!   (its name under the source, candidate or replaced
-//!   name at the replaced build's EVR, or pinned to or by
-//!   the old build at an exact EVR), a verdict resting on
-//!   it - sole satisfaction of a requirement, its own
-//!   broken requirement, a file overlap - reads Unknown,
-//!   never a Pass on the stale copy and never a proven
-//!   Fail on unproven ownership. A well-formed foreign or
+//!   same-name replaced nor obsoleted. Where its
+//!   recorded source identity is the exact source build
+//!   a replaced binary came from and that source is the
+//!   candidate's own, it is a proven dropped output and
+//!   leaves the merged set with the replaced binaries;
+//!   a survivor recorded under another source is an
+//!   ordinary survivor, and one recorded under the
+//!   candidate's source at another build, or under no
+//!   usable source identity where the evidence plausibly
+//!   binds it to the old build (its name under the
+//!   source, candidate or replaced name at the replaced
+//!   build's EVR, or pinned to or by the old build at an
+//!   exact EVR), is a plausible dropped output: a
+//!   verdict resting on it - sole satisfaction of a
+//!   requirement, its own broken requirement, a file
+//!   overlap - reads Unknown, never a Pass on the stale
+//!   copy and never a proven Fail on unproven ownership.
+//!   A well-formed foreign or
 //!   source row contributes no replacement names at all:
 //!   its provides were never installable in the cell.
 //! - Unresolved: a candidate requirement nothing
@@ -929,6 +936,48 @@ pub struct PackageFile {
     pub owner: Option<String>,
 }
 
+/// The source package one binary was built from, as the
+/// snapshot metadata reports it: a target row's
+/// `rpm:sourcerpm`, a candidate header's `SOURCERPM` tag.
+/// Version and release are the source package's own,
+/// which a subpackage `%version` override can make
+/// differ from the binary's; a dump carrying only the
+/// source name leaves them `None`, and name-only
+/// identity never proves a dropped output.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SourceIdentity {
+    pub name: String,
+    pub version: Option<String>,
+    pub release: Option<String>,
+}
+
+impl SourceIdentity {
+    /// Whether this identity carries a usable source
+    /// name: empty or whitespace/control-bearing material
+    /// binds no source, however it is spelled.
+    fn well_formed(&self) -> bool {
+        !self.name.is_empty()
+            && self.name.trim() == self.name
+            && !self
+                .name
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            && [&self.version, &self.release].iter().all(|part| {
+                part.as_deref().is_none_or(|part| {
+                    !part.is_empty()
+                        && part.trim() == part
+                        && !part.chars().any(|c| c.is_whitespace() || c.is_control())
+                })
+            })
+    }
+
+    /// Whether this identity names one exact source
+    /// build: name, version and release all carried.
+    fn exact_build(&self) -> bool {
+        self.well_formed() && self.version.is_some() && self.release.is_some()
+    }
+}
+
 /// One binary package in a repository snapshot, with the
 /// metadata the judge reads. Capability lists are the
 /// recorded strings; the judge parses them and reads
@@ -938,6 +987,10 @@ pub struct BinaryPackage {
     pub name: String,
     pub arch: String,
     pub evr: String,
+    /// The source package the binary was built from,
+    /// when the metadata reports one. `None` is unknown,
+    /// never a name guessed from the binary name.
+    pub source: Option<SourceIdentity>,
     pub provides: Vec<String>,
     pub requires: Vec<String>,
     pub conflicts: Vec<String>,
@@ -3301,6 +3354,43 @@ fn judge_cell_inner(
             "target repository set is empty, so the merged repo was not read".to_string(),
         );
     }
+    // Per-file identity the supplied target carries for
+    // co-owning rows, keyed by the row and path it was
+    // read for. A cached index was built from an earlier
+    // submission's merged read, whose bounded identity
+    // read covered that candidate's co-owners only, so
+    // this candidate's co-owner identity arrives with
+    // the supplied target and fills the cached entries'
+    // missing identity below; identity the index already
+    // carries stands. On a cache miss the index was
+    // built from this same target and the overlay fills
+    // nothing. A candidate-only cell supplies no target
+    // and overlays nothing.
+    let identity_overlay: HashMap<(&str, &str, &str, &str), &PackageFile> = cell
+        .target
+        .iter()
+        .flat_map(|pkg| {
+            pkg.files
+                .iter()
+                .filter(|file| {
+                    file.digest.is_some()
+                        || file.link_target.is_some()
+                        || file.mode.is_some()
+                        || file.owner.is_some()
+                })
+                .map(move |file| {
+                    (
+                        (
+                            pkg.name.as_str(),
+                            pkg.arch.as_str(),
+                            pkg.evr.as_str(),
+                            file.path.as_str(),
+                        ),
+                        file,
+                    )
+                })
+        })
+        .collect();
     let candidate: Vec<Parsed<'_>> = cell
         .candidate
         .iter()
@@ -3328,7 +3418,61 @@ fn judge_cell_inner(
                 .iter()
                 .any(|o| cap_names(o, t, &index) == Some(true))
     };
-    let survivor: Vec<bool> = target.iter().map(|t| !replaced(t)).collect();
+    // Proven dropped outputs: a target binary the
+    // candidate neither replaces by name nor obsoletes,
+    // whose recorded source identity is the exact source
+    // build a replaced binary came from, where that
+    // source is the candidate's own — the cell's source
+    // package (a dotted maintenance or multibuild
+    // spelling binds its base source name) or a source
+    // name a candidate binary itself carries. Publishing
+    // the candidate build removes the old build's other
+    // outputs from the repository, so a proven dropped
+    // output leaves the merged set with the replaced
+    // binaries: it satisfies nothing, its own broken
+    // requirement is not judged, and its files clash
+    // with nothing, while a survivor requirement on a
+    // capability it provided is a dropped capability
+    // judged below. A sibling of a foreign source the
+    // candidate merely obsoletes one binary of proves
+    // nothing: that source stays in the repository. A
+    // source identity without version and release, or
+    // no source identity at all, proves no drop either;
+    // the plausible-dropped reading below covers it.
+    let candidate_source_names: HashSet<&str> = candidate
+        .iter()
+        .filter_map(|cand| cand.pkg.source.as_ref())
+        .filter(|source| source.well_formed())
+        .map(|source| source.name.as_str())
+        .collect();
+    let source_binds_cell = |name: &str| {
+        name == cell.source_package
+            || cell
+                .source_package
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with(['.', ':']))
+            || candidate_source_names.contains(name)
+    };
+    let old_build_sources: HashSet<&SourceIdentity> = target
+        .iter()
+        .filter(|t| {
+            replaced(t) && arch_in_cell(&cell.arch, &t.pkg.arch) && !malformed_identity(t.pkg)
+        })
+        .filter_map(|t| t.pkg.source.as_ref())
+        .filter(|source| source.exact_build() && source_binds_cell(&source.name))
+        .collect();
+    let proven_dropped = |t: &Parsed<'_>| {
+        arch_in_cell(&cell.arch, &t.pkg.arch)
+            && !malformed_identity(t.pkg)
+            && t.pkg
+                .source
+                .as_ref()
+                .is_some_and(|source| old_build_sources.contains(source))
+    };
+    let survivor: Vec<bool> = target
+        .iter()
+        .map(|t| !replaced(t) && !proven_dropped(t))
+        .collect();
     let survivors: Vec<&Parsed<'_>> = target
         .iter()
         .zip(survivor.iter())
@@ -3378,12 +3522,12 @@ fn judge_cell_inner(
         })
         .collect();
 
-    // Dropped output: same-name replacement and Obsoletes
-    // do not remove a subpackage the source stops
-    // shipping, and the snapshot carries no per-binary
-    // source ownership to bind the stale target copy to
-    // the updated source. Where the snapshot evidence
-    // plausibly binds a survivor to the old build - its
+    // Plausible dropped output: same-name replacement
+    // and Obsoletes do not remove a subpackage the
+    // source stops shipping, and only the exact old
+    // source build proved a drop above. Where the
+    // snapshot evidence plausibly binds a survivor to
+    // the old build - its
     // name under the source, candidate or replaced name
     // at the replaced build's EVR, or pinned to or by the
     // old build at an exact EVR - ownership is unproven,
@@ -3418,8 +3562,35 @@ fn judge_cell_inner(
         .collect();
     let mut plausible_dropped: Vec<&Parsed<'_>> = Vec::new();
     let mut plausible_dropped_providers: Vec<&Parsed<'_>> = Vec::new();
+    let old_build_source_names: HashSet<&str> = old_build_sources
+        .iter()
+        .map(|source| source.name.as_str())
+        .collect();
     for surv in &survivors {
         if !arch_in_cell(&cell.arch, &surv.pkg.arch) || malformed_identity(surv.pkg) {
+            continue;
+        }
+        // Recorded source identity decides ownership
+        // where it speaks: a survivor built from another
+        // source is an ordinary survivor however derived
+        // its name or exact its pin, and a survivor built
+        // from the candidate's source under a name the
+        // candidate set does not carry is a plausible
+        // dropped output however unrelated its name —
+        // the exact old build already left above, so
+        // this is another build of the source, or the
+        // candidate build itself with the output absent
+        // from the candidate set, and neither proves
+        // whether publishing removes it. Only a survivor
+        // with no usable source identity falls through
+        // to the name/EVR/pin plausibility below.
+        if let Some(source) = surv.pkg.source.as_ref().filter(|s| s.well_formed()) {
+            if source_binds_cell(&source.name)
+                || old_build_source_names.contains(source.name.as_str())
+            {
+                plausible_dropped.push(surv);
+                plausible_dropped_providers.push(surv);
+            }
             continue;
         }
         // Derived subpackage names are not all `<base>-*`:
@@ -4025,10 +4196,30 @@ fn judge_cell_inner(
                 {
                     continue;
                 }
+                let mut owned = index.entry_file(entry);
+                if let Some(overlay) = identity_overlay.get(&(
+                    index.binaries[idx].name.as_str(),
+                    index.binaries[idx].arch.as_str(),
+                    index.binaries[idx].evr.as_str(),
+                    owned.path.as_str(),
+                )) {
+                    if owned.digest.is_none() {
+                        owned.digest = overlay.digest.clone();
+                    }
+                    if owned.link_target.is_none() {
+                        owned.link_target = overlay.link_target.clone();
+                    }
+                    if owned.mode.is_none() {
+                        owned.mode = overlay.mode.clone();
+                    }
+                    if owned.owner.is_none() {
+                        owned.owner = overlay.owner.clone();
+                    }
+                }
                 survivor_owners
                     .entry(path)
                     .or_default()
-                    .push((&target[idx], index.entry_file(entry)));
+                    .push((&target[idx], owned));
             }
         }
     }
@@ -4601,12 +4792,27 @@ mod tests {
             name: name.to_string(),
             arch: "x86_64".to_string(),
             evr: evr.to_string(),
+            source: None,
             provides: vec![],
             requires: vec![],
             conflicts: vec![],
             obsoletes: vec![],
             files: vec![file(&format!("/usr/bin/{name}"))],
         }
+    }
+
+    fn sourced(
+        mut pkg: BinaryPackage,
+        name: &str,
+        version: Option<&str>,
+        release: Option<&str>,
+    ) -> BinaryPackage {
+        pkg.source = Some(SourceIdentity {
+            name: name.to_string(),
+            version: version.map(str::to_string),
+            release: release.map(str::to_string),
+        });
+        pkg
     }
 
     fn cell(candidate: Vec<BinaryPackage>, target: Vec<BinaryPackage>) -> RepoCell {
@@ -9442,6 +9648,174 @@ mod tests {
     }
 
     #[test]
+    fn proven_dropped_output_leaves_the_merged_set() {
+        // foo-tools is the exact old source build's other
+        // output and the candidate set does not carry it:
+        // it leaves with the replaced foo, so its file
+        // clashes with nothing and its own broken
+        // requirement is not judged.
+        let mut cand = sourced(pkg("foo", "2.0-1"), "foo", Some("2.0"), Some("1"));
+        cand.files = vec![file("/usr/share/foo/data")];
+        let old = sourced(pkg("foo", "1.0-1"), "foo", Some("1.0"), Some("1"));
+        let mut tools = sourced(pkg("foo-tools", "1.0-1"), "foo", Some("1.0"), Some("1"));
+        tools.provides = vec!["baz".to_string()];
+        tools.requires = vec!["missing-cap".to_string()];
+        tools.files = vec![PackageFile {
+            digest: Some("old-bytes".to_string()),
+            ..file("/usr/share/foo/data")
+        }];
+        assert_eq!(
+            outcome(vec![cand.clone()], vec![old.clone(), tools.clone()]),
+            CheckOutcome::Pass
+        );
+        // A survivor requirement only the dropped output
+        // satisfied is a proven dropped capability.
+        let mut bar = pkg("bar", "1.0-1");
+        bar.requires = vec!["baz".to_string()];
+        assert!(matches!(
+            outcome(vec![cand.clone()], vec![old.clone(), tools.clone(), bar]),
+            CheckOutcome::Fail { .. }
+        ));
+        // The candidate requiring the dropped capability
+        // is unresolved, never satisfied by the stale copy.
+        cand.requires = vec!["baz".to_string()];
+        assert!(matches!(
+            outcome(vec![cand], vec![old, tools]),
+            CheckOutcome::Fail { .. }
+        ));
+    }
+
+    #[test]
+    fn recorded_other_source_survivor_is_ordinary() {
+        // A derived name at the replaced EVR reads
+        // plausible dropped on name evidence alone; the
+        // recorded other source decides ownership, so
+        // sole satisfaction passes and a proven file
+        // clash fails, neither reading Unknown.
+        let mut cand = sourced(pkg("foo", "2.0-1"), "foo", Some("2.0"), Some("1"));
+        cand.requires = vec!["baz".to_string()];
+        cand.files = vec![file("/usr/share/foo/data")];
+        let old = sourced(pkg("foo", "1.0-1"), "foo", Some("1.0"), Some("1"));
+        let mut tools = sourced(pkg("foo-tools", "1.0-1"), "other", Some("1.0"), Some("1"));
+        tools.provides = vec!["baz".to_string()];
+        assert_eq!(
+            outcome(vec![cand.clone()], vec![old.clone(), tools.clone()]),
+            CheckOutcome::Pass
+        );
+        tools.files = vec![PackageFile {
+            digest: Some("other-bytes".to_string()),
+            ..file("/usr/share/foo/data")
+        }];
+        assert!(matches!(
+            outcome(vec![cand], vec![old, tools]),
+            CheckOutcome::Fail { .. }
+        ));
+    }
+
+    #[test]
+    fn same_source_other_build_and_name_only_stay_plausible() {
+        // Another build of the candidate's source, and a
+        // name-only source identity, prove no drop: sole
+        // satisfaction by either reads Unknown.
+        for tools_source in [
+            (Some("0.9"), Some("1")),
+            (Some("2.0"), Some("1")),
+            (None, None),
+        ] {
+            let mut cand = sourced(pkg("foo", "2.0-1"), "foo", Some("2.0"), Some("1"));
+            cand.requires = vec!["baz".to_string()];
+            let old = sourced(pkg("foo", "1.0-1"), "foo", Some("1.0"), Some("1"));
+            let mut tools = sourced(
+                pkg("foo-tools", "1.0-1"),
+                "foo",
+                tools_source.0,
+                tools_source.1,
+            );
+            tools.provides = vec!["baz".to_string()];
+            assert!(
+                matches!(
+                    outcome(vec![cand], vec![old, tools]),
+                    CheckOutcome::Unknown { .. }
+                ),
+                "{tools_source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_obsoleted_source_sibling_stays() {
+        // Obsoleting one binary of a foreign source does
+        // not remove that source's other outputs: the
+        // sibling satisfies and clashes as an ordinary
+        // survivor.
+        let mut cand = sourced(pkg("foo", "2.0-1"), "foo", Some("2.0"), Some("1"));
+        cand.obsoletes = vec!["oldfoo".to_string()];
+        cand.requires = vec!["baz".to_string()];
+        cand.files = vec![file("/usr/share/foo/data")];
+        let oldfoo = sourced(pkg("oldfoo", "1.0-1"), "oldsrc", Some("1.0"), Some("1"));
+        let mut tools = sourced(
+            pkg("oldfoo-tools", "1.0-1"),
+            "oldsrc",
+            Some("1.0"),
+            Some("1"),
+        );
+        tools.provides = vec!["baz".to_string()];
+        assert_eq!(
+            outcome(vec![cand.clone()], vec![oldfoo.clone(), tools.clone()]),
+            CheckOutcome::Pass
+        );
+        tools.files = vec![PackageFile {
+            digest: Some("other-bytes".to_string()),
+            ..file("/usr/share/foo/data")
+        }];
+        assert!(matches!(
+            outcome(vec![cand], vec![oldfoo, tools]),
+            CheckOutcome::Fail { .. }
+        ));
+    }
+
+    #[test]
+    fn supplied_co_owner_identity_overlays_the_cached_index() {
+        // The cached index carries no per-file identity
+        // for the co-owner, so the candidate-only verdict
+        // is Unknown; a merged read supplying that
+        // identity judges the same identity through the
+        // overlay, identical passing and different
+        // failing, without rebuilding the index.
+        let cache = SnapshotCache::new();
+        let mut cand = pkg("foo", "2.0-1");
+        cand.files = vec![PackageFile {
+            digest: Some("shared-bytes".to_string()),
+            ..file("/usr/share/data")
+        }];
+        let mut other = pkg("other", "1.0-1");
+        other.files = vec![repodata_file("/usr/share/data", "file")];
+        let mut first = cell(vec![cand.clone()], vec![pkg("foo", "1.0-1"), other.clone()]);
+        first.target_identity = Some(identity("co-owner-overlay"));
+        assert!(matches!(
+            installcheck_outcome_with_cache(Some(std::slice::from_ref(&first)), &cache),
+            CheckOutcome::Unknown { .. }
+        ));
+        assert_eq!(cache.stats(), (1, 0, 1));
+        for (digest, passes) in [("shared-bytes", true), ("other-bytes", false)] {
+            let mut identified = other.clone();
+            identified.files = vec![PackageFile {
+                digest: Some(digest.to_string()),
+                ..file("/usr/share/data")
+            }];
+            let mut merged = cell(vec![cand.clone()], vec![pkg("foo", "1.0-1"), identified]);
+            merged.target_identity = Some(identity("co-owner-overlay"));
+            let outcome = installcheck_outcome_with_cache(Some(&[merged]), &cache);
+            if passes {
+                assert_eq!(outcome, CheckOutcome::Pass, "{digest}");
+            } else {
+                assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{digest}");
+            }
+        }
+        assert_eq!(cache.stats().0, 1, "the overlay builds no second index");
+    }
+
+    #[test]
     fn replay_candidate_set_records_fp_fn_and_unproven() {
         // The corpus runner over one pinned snapshot:
         // an alternatives candidate (expected Pass), a
@@ -9789,9 +10163,14 @@ mod tests {
     /// Live Factory snapshot replay, on demand: the
     /// snapshot is a JSONL dump of one published
     /// repository's primary+filelists (one binary per
-    /// line: name, arch, evr, src, provides, requires,
-    /// conflicts, obsoletes, files as [path, kind]
-    /// pairs), named by FRESHCRAB_INSTALLCHECK_SNAPSHOT.
+    /// line: name, arch, evr, src, src_version and
+    /// src_release when the dump carries the sourcerpm
+    /// build, provides, requires, conflicts, obsoletes,
+    /// files as [path, kind] pairs), named by
+    /// FRESHCRAB_INSTALLCHECK_SNAPSHOT. The source
+    /// identity rides into the judge, so the replay
+    /// measures the dropped-output bucket on recorded
+    /// ownership, not name plausibility alone.
     /// Candidates are snapshot rows replayed against the
     /// snapshot itself (expected Pass: the repository
     /// they came from passed staging), selected
@@ -9846,16 +10225,20 @@ mod tests {
                         .collect()
                 })
                 .unwrap_or_default();
-            sources.push(
-                row["src"]
-                    .as_str()
-                    .unwrap_or_else(|| row["name"].as_str().unwrap_or_default())
-                    .to_string(),
-            );
+            let source_name = row["src"]
+                .as_str()
+                .unwrap_or_else(|| row["name"].as_str().unwrap_or_default())
+                .to_string();
+            sources.push(source_name.clone());
             target.push(BinaryPackage {
                 name: row["name"].as_str().unwrap_or_default().to_string(),
                 arch: row["arch"].as_str().unwrap_or_default().to_string(),
                 evr: row["evr"].as_str().unwrap_or_default().to_string(),
+                source: (!source_name.is_empty()).then(|| SourceIdentity {
+                    name: source_name,
+                    version: row["src_version"].as_str().map(str::to_string),
+                    release: row["src_release"].as_str().map(str::to_string),
+                }),
                 provides: strings("provides"),
                 requires: strings("requires"),
                 conflicts: strings("conflicts"),
