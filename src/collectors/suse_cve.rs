@@ -14,14 +14,14 @@
 //! Corroboration is exact and fail-closed. The document must
 //! be a `csaf_vex` 2.0 document naming the listed CVE, its
 //! product tree must relate the package as a component of the
-//! exact Leap product (`openSUSE Leap 16.0` / `16.1`, the
-//! products proven live in the CSAF tree), and the
-//! vulnerability's `product_status` must place that exact
-//! product/package id in exactly one known status. Anything
-//! else — an unread or malformed document, a different CVE, a
-//! missing relationship, an absent product/package, a
-//! conflicting or unknown status, or a Leap release with no
-//! proven CSAF product mapping (15.6) — is
+//! exact Leap product (`openSUSE Leap 15.6` / `16.0` /
+//! `16.1`, the products proven live in the CSAF tree), and
+//! the vulnerability's `product_status` must place that
+//! exact product/package id in exactly one known status.
+//! Anything else — an unread or malformed document, a
+//! different CVE, a missing relationship, an absent
+//! product/package, a conflicting or unknown status, or a
+//! Leap release with no proven CSAF product mapping — is
 //! [`CsafVerdict::Uncorroborated`], never a fixed or
 //! not-affected verdict. Corroboration is evidence beside the
 //! changelog rule, which stays the deciding test: an
@@ -71,12 +71,26 @@ pub const CSAF_VEX_BASE: &str = "https://ftp.suse.com/pub/projects/security/csaf
 /// can never read as a complete product list.
 const MAX_CSAF_BYTES: usize = 4 * 1024 * 1024;
 
-/// The Leap releases with a proven CSAF product mapping:
-/// the CSAF tree names `openSUSE Leap 16.0` and
-/// `openSUSE Leap 16.1` products. Leap 15.6 in CSAF is
-/// unproven, so no product name is guessed for it and no
-/// document is fetched on its behalf.
-const CSAF_LEAP_VERSIONS: &[&str] = &["16.0", "16.1"];
+/// The Leap releases with a proven CSAF product mapping
+/// for corroboration: the CSAF tree names
+/// `openSUSE Leap 15.6`, `16.0`, and `16.1` products, each
+/// relating the bare package as a component under
+/// `openSUSE Leap <version>:<package>` in
+/// `known_affected` / `known_not_affected` (a fixed
+/// package rides `recommended` under a NEVRA id instead,
+/// which judges nothing for the bare package). A release
+/// outside this list has no proven mapping: no product
+/// name is guessed for it and no document is fetched on
+/// its behalf.
+const CSAF_LEAP_VERSIONS: &[&str] = &["15.6", "16.0", "16.1"];
+
+/// The Leap releases CSAF discovery judges: admission is
+/// scoped to the maintained set on every bound, and only
+/// the git-maintained releases (16.0/16.1) have a proven
+/// maintained set. Leap 15.6 corroborates above, but
+/// discovery does not judge or admit it until a
+/// maintained set is proven for it.
+const CSAF_DISCOVERY_LEAP_VERSIONS: &[&str] = &["16.0", "16.1"];
 
 /// The CSAF product status of one exact product/package id.
 /// Only the statuses this collector judges; an exact id under
@@ -666,7 +680,7 @@ fn discovery_state_shape_valid(state: &DiscoveryState) -> bool {
                 && entry.hits.len() <= MAX_DISCOVERY_HITS_PER_DOC
                 && entry.hits.iter().all(|hit| {
                     valid_package_name(&hit.package)
-                        && CSAF_LEAP_VERSIONS.contains(&hit.leap_version.as_str())
+                        && CSAF_DISCOVERY_LEAP_VERSIONS.contains(&hit.leap_version.as_str())
                 })
         })
 }
@@ -767,7 +781,7 @@ fn judge_discovery_document(body: &str, cve: &CveId) -> Result<Vec<CachedHit>, (
         if rel.category != "default_component_of" {
             continue;
         }
-        let Some(version) = CSAF_LEAP_VERSIONS
+        let Some(version) = CSAF_DISCOVERY_LEAP_VERSIONS
             .iter()
             .find(|version| rel.relates_to_product_reference == format!("openSUSE Leap {version}"))
         else {
@@ -799,7 +813,17 @@ fn judge_discovery_document(body: &str, cve: &CveId) -> Result<Vec<CachedHit>, (
                 ["known_affected"] => {
                     hits.insert((package.clone(), version.clone()));
                 }
-                [] | ["fixed"] | ["known_not_affected"] | ["under_investigation"] => {}
+                // `recommended` is the live fixed shape: the
+                // candidate is a NEVRA id naming the fixed
+                // build. Judged no-hit, like `fixed`; a
+                // conflicting known_affected + recommended
+                // on one exact id still falls through to
+                // unjudgeable below.
+                []
+                | ["fixed"]
+                | ["known_not_affected"]
+                | ["under_investigation"]
+                | ["recommended"] => {}
                 // Conflicting or unknown statuses on a Leap
                 // product/package: the document does not
                 // judge cleanly, so no hit is taken from it.
@@ -811,7 +835,7 @@ fn judge_discovery_document(body: &str, cve: &CveId) -> Result<Vec<CachedHit>, (
         // does not judge.
         for product_ids in vulnerability.product_status.values() {
             for id in product_ids {
-                for version in CSAF_LEAP_VERSIONS {
+                for version in CSAF_DISCOVERY_LEAP_VERSIONS {
                     if let Some(package) = id.strip_prefix(&format!("openSUSE Leap {version}:"))
                         && !candidates.contains(&(package.to_string(), version.to_string()))
                     {
@@ -1533,15 +1557,63 @@ mod tests {
 
     #[test]
     fn corroborate_unproven_leap_fetches_nothing() {
-        // Leap 15.6 in CSAF is unproven: no product name is
-        // guessed and no document is fetched.
+        // A Leap release with no proven CSAF product mapping
+        // (15.5 is end-of-life): no product name is guessed
+        // and no document is fetched.
         let http = FakeHttpClient::new();
-        let verdict = corroborate(&http, "15.6", "foo", &cve());
+        let verdict = corroborate(&http, "15.5", "foo", &cve());
         assert!(
             matches!(&verdict, CsafVerdict::Uncorroborated(reason) if reason.contains("no proven CSAF product mapping")),
             "{verdict}"
         );
         assert!(http.gets().is_empty(), "{:?}", http.gets());
+    }
+
+    #[test]
+    fn corroborate_leap_156_exact_product_package() {
+        // The CSAF tree names openSUSE Leap 15.6 in the same
+        // shape as 16.x for known_affected /
+        // known_not_affected: a bare
+        // `openSUSE Leap 15.6:<package>` id related as a
+        // component of the Leap 15.6 product. The
+        // recommended entry beside it carries a NEVRA id
+        // and judges nothing for the bare package.
+        let body = r#"{
+  "document": {"category": "csaf_vex", "csaf_version": "2.0"},
+  "product_tree": {"relationships": [
+    {"category": "default_component_of",
+      "full_product_name": {"name": "foo as component of openSUSE Leap 15.6", "product_id": "openSUSE Leap 15.6:foo"},
+      "product_reference": "foo",
+      "relates_to_product_reference": "openSUSE Leap 15.6"},
+    {"category": "default_component_of",
+      "full_product_name": {"name": "bar-1.0-150600.1.1 as component of openSUSE Leap 15.6", "product_id": "openSUSE Leap 15.6:bar-1.0-150600.1.1"},
+      "product_reference": "bar-1.0-150600.1.1",
+      "relates_to_product_reference": "openSUSE Leap 15.6"}
+  ]},
+  "vulnerabilities": [{"cve": "CVE-2026-12345", "product_status": {
+    "known_affected": ["openSUSE Leap 15.6:foo"],
+    "recommended": ["openSUSE Leap 15.6:bar-1.0-150600.1.1"]}}]
+}"#;
+        let http = FakeHttpClient::new().with(
+            "https://ftp.suse.com/pub/projects/security/csaf-vex/2026/cve-2026-12345.json",
+            body,
+        );
+        assert_eq!(
+            corroborate(&http, "15.6", "foo", &cve()),
+            CsafVerdict::Corroborated(CsafStatus::KnownAffected)
+        );
+        assert_eq!(http.gets().len(), 1, "{:?}", http.gets());
+        // The 15.6 status does not judge 16.0, and a package
+        // named only by a recommended NEVRA id is
+        // uncorroborated, never fixed by name-stripping.
+        assert!(matches!(
+            judge_document(body, "16.0", "foo", &cve()),
+            CsafVerdict::Uncorroborated(_)
+        ));
+        assert!(matches!(
+            judge_document(body, "15.6", "bar", &cve()),
+            CsafVerdict::Uncorroborated(_)
+        ));
     }
 
     #[test]
@@ -1731,6 +1803,57 @@ mod tests {
         // A different CVE than the path names.
         let body = discovery_document("CVE-2026-99999", "foo", "known_affected");
         assert!(judge_discovery_document(&body, &cve).is_err());
+        // Conflicting known_affected + recommended on one
+        // exact id stays unjudgeable.
+        let body = discovery_document("CVE-2026-22222", "foo", "known_affected").replace(
+            r#"{"known_affected": ["openSUSE Leap 16.0:foo"]}"#,
+            r#"{"known_affected": ["openSUSE Leap 16.0:foo"], "recommended": ["openSUSE Leap 16.0:foo"]}"#,
+        );
+        assert!(judge_discovery_document(&body, &cve).is_err());
+    }
+
+    #[test]
+    fn judge_discovery_document_recommended_nevra_is_no_hit() {
+        // Live shape: a fixed package rides `recommended`
+        // under a NEVRA product id related as a component
+        // of the Leap product. That candidate is judged
+        // no-hit, like `fixed`; it must not make the whole
+        // document unjudgeable and lose the known_affected
+        // hit beside it.
+        let cve = CveId::parse("CVE-2026-22222").unwrap();
+        let body = r#"{
+  "document": {"category": "csaf_vex", "csaf_version": "2.0"},
+  "product_tree": {"relationships": [
+    {"category": "default_component_of",
+      "full_product_name": {"name": "foo as component of openSUSE Leap 16.0", "product_id": "openSUSE Leap 16.0:foo"},
+      "product_reference": "foo",
+      "relates_to_product_reference": "openSUSE Leap 16.0"},
+    {"category": "default_component_of",
+      "full_product_name": {"name": "bar-2.0-160000.1.1 as component of openSUSE Leap 16.0", "product_id": "openSUSE Leap 16.0:bar-2.0-160000.1.1"},
+      "product_reference": "bar-2.0-160000.1.1",
+      "relates_to_product_reference": "openSUSE Leap 16.0"},
+    {"category": "default_component_of",
+      "full_product_name": {"name": "baz as component of openSUSE Leap 15.6", "product_id": "openSUSE Leap 15.6:baz"},
+      "product_reference": "baz",
+      "relates_to_product_reference": "openSUSE Leap 15.6"}
+  ]},
+  "vulnerabilities": [{"cve": "CVE-2026-22222", "product_status": {
+    "known_affected": ["openSUSE Leap 16.0:foo", "openSUSE Leap 15.6:baz"],
+    "recommended": ["openSUSE Leap 16.0:bar-2.0-160000.1.1"]}}]
+}"#;
+        // Only the Leap 16.0 hit is discovered: 15.6 has no
+        // proven maintained set, so discovery does not
+        // judge it, and the recommended NEVRA is no hit.
+        assert_eq!(
+            judge_discovery_document(body, &cve).unwrap(),
+            vec![CachedHit {
+                package: "foo".to_string(),
+                leap_version: "16.0".to_string(),
+            }]
+        );
+        // Recommended alone judges clean with no hits.
+        let body = discovery_document("CVE-2026-22222", "bar-2.0-160000.1.1", "recommended");
+        assert_eq!(judge_discovery_document(&body, &cve).unwrap(), Vec::new());
     }
 
     #[test]

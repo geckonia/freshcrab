@@ -10,7 +10,7 @@ Leap watcher produces security entries for the configured
 `leap_cves` on a maintained Leap release, in testing mode.
 Each listed public CVE the changelog does not name is
 corroborated per-CVE against the SUSE CSAF/VEX tree (exact
-Leap 16.0/16.1 product/package, fail-closed, evidence only:
+Leap 15.6/16.0/16.1 product/package, fail-closed, evidence only:
 the operator listing and the changelog decide queueing).
 Discovery also runs from the CSAF tree's `changes.csv`
 index under a persisted watermark/cache with a per-sweep
@@ -248,8 +248,14 @@ CVE validation needs two inputs per (Leap release, package):
   `openSUSE Leap 16.0:<package>` and
   `openSUSE Leap 16.1:<package>` ids in `known_affected`,
   with the package related as a component of each Leap
-  product. Leap 15.6 in CSAF is unproven — no product name is
-  guessed for it and no document is fetched on its behalf.
+  product. Leap 15.6 is named the same way in
+  `known_affected` / `known_not_affected` (bare
+  `openSUSE Leap 15.6:<package>` ids, package related as a
+  component of the Leap 15.6 product); a fixed package on
+  any of these releases rides `recommended` under a NEVRA
+  id (`openSUSE Leap <version>:<package>-<version>-<release>`),
+  which judges nothing for the bare package — no name is
+  stripped out of a NEVRA to claim a fix.
   The tree is keyed by CVE id with no proven package index, so
   discovery reads the tree's root `changes.csv` index
   (82,021 documents, most-recent-first, roughly a thousand
@@ -318,13 +324,19 @@ CVE validation needs two inputs per (Leap release, package):
   package is counted redacted and admits nothing, and a
   document naming an embargoed CVE is never fetched,
   cached, or named. Leap 15.6 discovery does not run (no
-  proven CSAF product mapping, no proven maintained
-  set). Beside discovery, the
+  proven maintained set to scope admission; its CSAF
+  product mapping is proven and corroboration below uses
+  it). A `recommended` NEVRA candidate in a discovery
+  document is judged no-hit, like `fixed`, so it cannot
+  make the document unjudgeable and lose the
+  `known_affected` hits beside it; conflicting
+  `known_affected` + `recommended` on one exact id stays
+  unjudgeable. Beside discovery, the
   integrated shape is per-listed-CVE corroboration
   (`src/collectors/suse_cve.rs`): for each operator-listed
   public CVE the Leap changelog does not name, the watcher
   fetches that CVE's document and judges the exact Leap
-  16.x product/package status, fail-closed — an unread or
+  15.6/16.x product/package status, fail-closed — an unread or
   malformed document, a different CVE, a missing product
   relationship, an absent product/package, or a conflicting
   or unknown status is uncorroborated, never fixed or
@@ -599,9 +611,9 @@ change, not in the gates:
   bound, and the operator list stands on the explicit
   bound.
 - `src/collectors/suse_cve.rs` — per-listed-public-CVE CSAF
-  corroboration (exact Leap 16.0/16.1 product/package,
-  fail-closed, evidence on the coverage; no embargoed
-  fetch, no Leap 15.6 fetch) and bounded CSAF discovery
+  corroboration (exact Leap 15.6/16.0/16.1
+  product/package, fail-closed, evidence on the
+  coverage; no embargoed fetch) and bounded CSAF discovery
   (`changes.csv` watermark/cache/budget, exact
   `known_affected` hits admitted only inside the maintained
   set and the scope bound, incomplete scans reported on
@@ -638,8 +650,9 @@ change, not in the gates:
   discovery covers changes since its bootstrap window for
   Leap 16.0/16.1 inside the maintained set and the scope
   bound (see "CVE sources"); a CVE changed before the
-  window, a Leap 15.6 CVE (CSAF product mapping and
-  maintained set unproven), and a CVE for a package
+  window, a Leap 15.6 CVE (maintained set unproven, so
+  discovery admission does not run for it; corroboration
+  of a listed 15.6 CVE does), and a CVE for a package
   outside the bound still enter only through the operator
   `leap_cves:` list, which stays required. A CVE fixed only in an unreleased commit or a
   same-version patch queues as Leap-only work from the

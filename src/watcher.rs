@@ -1455,7 +1455,9 @@ impl<'a> Watcher<'a> {
         // never queues or suppresses: the operator listing
         // and the changelog decide, corroborated or not, and
         // a Leap release with no proven CSAF product mapping
-        // (15.6) fetches nothing.
+        // fetches nothing. Leap 15.6 corroborates (its CSAF
+        // product mapping is proven); discovery admission
+        // stays 16.x inside the maintained set.
         let csaf_corroborations: Vec<CsafCorroboration> = if self.policy.is_none() {
             match (&leap_policy, target.leap_version()) {
                 (Some(leap_policy), Some(version)) => leap_policy
@@ -4103,6 +4105,69 @@ mod tests {
         assert_eq!(check.csaf[0].package, "foo");
         assert_eq!(check.csaf[0].leap_version, "16.0");
         assert_eq!(check.csaf[0].cve, "CVE-2026-12345");
+        assert_eq!(
+            check.csaf[0].verdict,
+            crate::collectors::suse_cve::CsafVerdict::Corroborated(
+                crate::collectors::suse_cve::CsafStatus::KnownAffected
+            )
+        );
+    }
+
+    #[test]
+    fn leap_156_public_cve_csaf_corroboration_rides_the_check() {
+        // Leap 15.6 corroboration: the CSAF tree names the
+        // exact openSUSE Leap 15.6 product/package, so a
+        // listed public CVE absent from the 15.6 changelog
+        // carries the corroborated verdict as evidence
+        // beside the queued entry. Discovery admission is
+        // unchanged (no proven 15.6 maintained set).
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/foo",
+                r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:15.6/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:15.6/foo/foo.changes",
+                "- Update to 1.9.\n",
+            )
+            .with(
+                "https://ftp.suse.com/pub/projects/security/csaf-vex/2026/cve-2026-12345.json",
+                r#"{"document": {"category": "csaf_vex", "csaf_version": "2.0"},
+  "product_tree": {"relationships": [
+    {"category": "default_component_of",
+     "full_product_name": {"name": "foo as component of openSUSE Leap 15.6", "product_id": "openSUSE Leap 15.6:foo"},
+     "product_reference": "foo",
+     "relates_to_product_reference": "openSUSE Leap 15.6"}]},
+  "vulnerabilities": [{"cve": "CVE-2026-12345",
+    "product_status": {"known_affected": ["openSUSE Leap 15.6:foo"]}}]}"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let check = watcher_with_http(http, live())
+            .with_target(Target::Leap {
+                version: "15.6".to_string(),
+            })
+            .with_leap_cves(vec![crate::config::LeapCve {
+                package: "foo".to_string(),
+                cve: "CVE-2026-12345".to_string(),
+                embargoed: false,
+            }])
+            .check_package("foo")
+            .unwrap();
+        assert!(check.entry.is_some());
+        assert_eq!(check.csaf.len(), 1, "{:?}", check.csaf);
+        assert_eq!(check.csaf[0].leap_version, "15.6");
         assert_eq!(
             check.csaf[0].verdict,
             crate::collectors::suse_cve::CsafVerdict::Corroborated(
