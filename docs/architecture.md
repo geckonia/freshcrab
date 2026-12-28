@@ -1622,9 +1622,13 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   requirement and file overlap, except a survivor bound
   only by the old build pinning it, with no name
   relation, which is judged on the satisfaction arm
-  alone. A malformed-only candidate source identity,
-  or a cell source name the recorded candidate source
-  contradicts, binds only plausibly, never proven.
+  alone. A malformed-only candidate source identity
+  binds only plausibly, under its own usable name
+  where it carries one and under the cell name, never
+  proven, as does a cell source name the recorded
+  candidate source contradicts; a survivor recorded
+  under a usable source name with a malformed version
+  or release binds plausibly under that name too.
   File co-ownership is judged on proven identity:
   repodata carries no per-file digest, link target, mode
   or owner for the target side, so geectl's merged read
@@ -1635,18 +1639,21 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   index keyed by the co-owner row and its recorded
   source identity, for the co-owner rows and paths the
   candidate touches only, and only where the supplied
-  file kind (directory, ghost) agrees with the cached
-  entry - a kind disagreement, like a duplicate co-owner
-  row, overlays nothing and stays unproven; the usrmerge
+  file kind agrees with the cached entry - directory,
+  ghost, or symlink against a proven real file either
+  way. A kind disagreement, like a duplicate co-owner
+  row, overlays nothing and stays unproven on the
+  cached entry alone; the usrmerge
   alias spelling is the same file and fills where no
   exact spelling was supplied. A candidate file
-  co-owned by a co-installable survivor fails only when
-  the evidence proves the files different, passes on
-  the co-ownership shapes a published repository carries by construction (ghost
-  against ghost — the update-alternatives managed
-  link — an alternatives link against an unproven
-  co-owner, and a `-32bit` pair at one EVR), and
-  otherwise reads UNKNOWN, never a proven Fail on
+  co-owned by a co-installable survivor fails only
+  when the evidence proves the files different,
+  passes on the co-ownership shapes a published
+  repository carries by construction (ghost against
+  ghost — the update-alternatives managed link — an
+  alternatives link against an unproven co-owner,
+  and a `-32bit` pair at one EVR), and otherwise
+  reads UNKNOWN, never a proven Fail on
   unproven difference. Usrmerge aliases
   (`/bin`, `/sbin`, `/lib`, `/lib64` against their
   `/usr` spellings) are one path. The exemption corpus
