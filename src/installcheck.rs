@@ -270,7 +270,7 @@ use crate::duplicated_binaries::{
     compat_host, malformed_arch, malformed_binary_arch, malformed_binary_name, normalized_name,
 };
 use crate::gates::CheckOutcome;
-use crate::version::{compare_dependency_evr, evr_parts};
+use crate::version::compare_dependency_evr;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -894,13 +894,13 @@ fn balanced_parens(name: &str) -> bool {
 }
 
 /// An EVR the judge can order: exactly the shared EVR
-/// grammar ([`evr_parts`]) the dependency comparison
-/// parses, so capability validation and comparison can
-/// never disagree — `1.0-1-2` and `.1` are malformed
-/// evidence here exactly as they are unparsable there,
-/// and read Unknown, never a guessed ordering.
+/// grammar (`geectl::version::Evr::parse`) the dependency
+/// comparison parses, so capability validation and
+/// comparison can never disagree — `1.0-1-2` and `.1` are
+/// malformed evidence here exactly as they are unparsable
+/// there, and read Unknown, never a guessed ordering.
 fn valid_evr(evr: &str) -> bool {
-    evr_parts(evr).is_some()
+    geectl::version::Evr::parse(evr).is_some()
 }
 
 /// One file a binary package owns.
