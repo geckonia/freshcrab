@@ -33,7 +33,11 @@ fail-closed — the public part of a package carrying an
 embargoed listing beside it included; only the embargoed
 hold still lands, unless a noted auth rejection during
 the maintained read breaks the sweep first, in which case
-the hold lands on the next clean cycle). A
+the hold lands on the next clean cycle). An operator
+`package_overrides` `skip` suppresses the public part
+beside an embargoed listing the same way: only the
+embargoed hold lands, the suppression notes with the skip
+reason, and the dry-run line stays redacted. A
 release with no proven maintained set (15.6) still needs
 the explicit list. A non-empty operator `leap_cves:`
 list stays required: discovery covers changes since its
