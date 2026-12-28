@@ -640,54 +640,30 @@ pub fn is_local_source0(source0: &str) -> bool {
     !source0.contains('/')
 }
 
-/// The `name` attribute of an element, matched case-insensitively:
-/// `_service` files are lowercase, but the scan this replaces was
-/// case-insensitive and a shouted file still names its services.
-fn name_attribute<'a>(node: roxmltree::Node<'a, '_>) -> Option<&'a str> {
-    node.attributes()
-        .find(|attr| attr.name().eq_ignore_ascii_case("name"))
-        .map(|attr| attr.value())
-}
-
 /// The obs_scm URL from a `_service` file, or None. The `_service`
 /// obs_scm/tar_scm block carries the real upstream for pinned-snapshot
 /// packages whose spec resolves to nothing.
 ///
-/// The file is real XML and is parsed as XML: a commented-out
-/// service block is not a service, entities in the URL decode, and
-/// single-quoted attributes parse. A malformed file names no URL —
-/// a `_service` file from OBS is well-formed, and a corrupt one
-/// fails closed instead of borrowing a later tag's value. The URL
-/// param must sit inside an obs_scm or tar_scm service block: a
-/// download_url service listed first must not hand the fallback
-/// forge its URL, and an obs_scm with only a revision param never
-/// borrows a later service's URL.
+/// The file is parsed by geectl's strict `_service` parser: a
+/// commented-out service block is not a service, entities in the
+/// URL decode, and a malformed file names no URL — a `_service`
+/// file from OBS is well-formed, and a corrupt one fails closed
+/// instead of borrowing a later tag's value. The URL param must
+/// sit inside an obs_scm or tar_scm service block: a download_url
+/// service listed first must not hand the fallback forge its URL,
+/// and an obs_scm with only a revision param never borrows a
+/// later service's URL. Element and attribute names match
+/// exactly, as OBS reads them: a shouted file names no URL.
 pub fn service_scm_url(text: &str) -> Option<String> {
-    let document = roxmltree::Document::parse(text).ok()?;
-    for service in document.descendants().filter(|node| {
-        node.is_element()
-            && node.tag_name().name().eq_ignore_ascii_case("service")
-            && name_attribute(*node).is_some_and(|name| {
-                name.eq_ignore_ascii_case("obs_scm") || name.eq_ignore_ascii_case("tar_scm")
-            })
-    }) {
-        for param in service.children().filter(|node| {
-            node.is_element()
-                && node.tag_name().name().eq_ignore_ascii_case("param")
-                && name_attribute(*node).is_some_and(|name| name.eq_ignore_ascii_case("url"))
-        }) {
-            let value: String = param
-                .descendants()
-                .filter(|node| node.is_text())
-                .filter_map(|node| node.text())
-                .collect();
-            let value = value.trim();
-            if !value.is_empty() {
-                return Some(value.to_string());
-            }
-        }
-    }
-    None
+    let services = geectl::obs::parse_service_defs(text).ok()?;
+    services
+        .iter()
+        .filter(|service| service.name == "obs_scm" || service.name == "tar_scm")
+        .flat_map(|service| &service.params)
+        .filter(|param| param.name == "url")
+        .map(|param| param.value.trim())
+        .find(|value| !value.is_empty())
+        .map(str::to_string)
 }
 
 #[cfg(test)]
@@ -2225,6 +2201,10 @@ mod tests {
             service_scm_url(quoted),
             Some("https://github.com/owner/real.git".to_string())
         );
+        // Names match exactly, as OBS reads them: a shouted
+        // file names no URL.
+        let shouted = r#"<SERVICES><SERVICE NAME="obs_scm"><PARAM NAME="url">https://github.com/owner/real.git</PARAM></SERVICE></SERVICES>"#;
+        assert_eq!(service_scm_url(shouted), None);
         // Malformed XML names no URL: a `_service` file from OBS
         // is well-formed, and a corrupt one fails closed instead
         // of borrowing a later tag's value.
