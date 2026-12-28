@@ -2645,7 +2645,7 @@ impl<'a> Dispatcher<'a> {
         let mut planned = 0usize;
         let mut ran: Vec<String> = Vec::new();
         for member in &unproven {
-            let entry = queue
+            let mut entry = queue
                 .entries()
                 .iter()
                 .find(|e| &e.package == member && e.batch_id.as_deref() == Some(batch_id.as_str()))
@@ -2694,6 +2694,13 @@ impl<'a> Dispatcher<'a> {
                 dispatch_intent = queue
                     .find_for(&entry.package, &entry.instance)
                     .and_then(|e| e.dispatch_intent.clone());
+                // The worker plan derives its dispatch run id
+                // (and stamped mode) from the entry it is
+                // handed: refresh the clone recorded above, or
+                // an external/container spawn mints its own run
+                // id and the Started guard below refuses it as
+                // untracked beside the durable intent.
+                entry.dispatch_intent = dispatch_intent.clone();
             }
             self.reserve_grader_budget(observer);
             let outcome = self.worker.run_batch_member(&entry, queue, &drive);
@@ -17922,6 +17929,99 @@ pub(crate) mod tests {
         );
         // The one reserved cap slot is the batch's.
         assert!(queue.no_sr_slot_left(Some(1)));
+    }
+
+    #[test]
+    fn batch_member_started_spawn_carries_the_dispatch_intent_run() {
+        // The member worker plan derives its dispatch run id
+        // from the entry the dispatcher hands it. That entry
+        // must carry the intent recorded for this dispatch:
+        // a stale clone mints a fresh run id in the handover
+        // executor and the Started guard refuses the spawn as
+        // untracked beside the durable intent, dissolving the
+        // batch into solo dispatch.
+        struct StartedBatchWorker;
+        impl WorkerRunner for StartedBatchWorker {
+            fn run(&self, _entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+                WorkerOutcome::Skipped {
+                    reason: "solo stub".to_string(),
+                }
+            }
+            fn run_batch_member(
+                &self,
+                entry: &QueueEntry,
+                _queue: &mut Queue,
+                _batch: &crate::worker::BatchDrive,
+            ) -> WorkerOutcome {
+                let run_id = entry
+                    .dispatch_intent
+                    .as_ref()
+                    .map(|intent| intent.run_id.clone())
+                    .unwrap_or_else(|| "minted-without-intent".to_string());
+                WorkerOutcome::Started {
+                    spawn: SpawnRecord::new(
+                        &run_id,
+                        "cid-batch",
+                        "freshcrab-worker-batch",
+                        "/srv/work/batch",
+                    ),
+                }
+            }
+            fn batch_branch_project(
+                &self,
+                _batch: &crate::batch::BatchRecord,
+                _branch_packages: &[String],
+                _member: &QueueEntry,
+            ) -> Result<Option<String>, WorkerOutcome> {
+                Ok(Some("home:alice:branches:kde-gear-24.12".to_string()))
+            }
+            fn batch_dependency_graph(
+                &self,
+                _batch: &crate::batch::BatchRecord,
+                _member: &QueueEntry,
+            ) -> (
+                Option<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
+                Vec<String>,
+            ) {
+                (
+                    Some(
+                        ["pkg0", "pkg1", "pkg2"]
+                            .iter()
+                            .map(|m| (m.to_string(), std::collections::BTreeSet::new()))
+                            .collect(),
+                    ),
+                    Vec::new(),
+                )
+            }
+            fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+                true
+            }
+            fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+                Some(crate::config::AgentBackend::External)
+            }
+        }
+        let (mut queue, _path) = batch_queue();
+        let live = DryRun::new(false);
+        let worker = StartedBatchWorker;
+        let cfg = config(4, Some(1));
+        let gate = allow_gate();
+        let report = Dispatcher::new(&worker, &cfg, &live, false, &gate)
+            .dispatch(&mut queue, None)
+            .unwrap();
+        assert_eq!(report.parked, 1, "first member parked on its spawn");
+        let started: Vec<_> = queue
+            .entries()
+            .iter()
+            .filter(|e| e.spawn_record.is_some())
+            .collect();
+        assert_eq!(started.len(), 1);
+        let entry = started[0];
+        assert_ne!(
+            entry.spawn_record.as_ref().unwrap().run_id,
+            "minted-without-intent",
+            "spawn run is the durable intent run, not a minted fallback"
+        );
+        assert_eq!(entry.status, "in_progress");
     }
 
     #[test]

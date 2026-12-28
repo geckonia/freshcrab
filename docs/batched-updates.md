@@ -365,12 +365,16 @@ its first run.
 The local route is tests/local-obs-batch/ in this repo: it
 consumes the geectl consumer-harness env file (a local OBS + Gitea
 stack seeding three packages), refuses any non-loopback OBS base
-before any request, generates the lab config below, runs the
-daemon bounded in testing mode, and judges every leg from
-status --json into an evidence record where absent legs read
-NOT-PROVEN. Route mechanics are NOT-PROVEN until that harness run
-completes against the local stack; the live batch and live grader
-remain NOT-PROVEN until run live.
+before any request, seeds a marker-checked local
+openSUSE:Factory with devel linkage to consumer-devel, registers
+the acting login's SSH key on the local instance (a local OBS
+without SSH-signature support records that stage NOT-PROVEN),
+generates the lab config below with a mechanics-only external
+stub agent, runs the daemon bounded in testing mode, and judges
+every leg from status --json into an evidence record where
+absent legs read NOT-PROVEN. Route mechanics are NOT-PROVEN
+until that harness run completes against the local stack; the
+live batch and live grader remain NOT-PROVEN until run live.
 
 The lab run needs, on the daemon host itself: OBS credentials the
 daemon can act with (status reads degraded with no scannable
