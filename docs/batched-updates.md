@@ -372,8 +372,12 @@ without SSH-signature support records that stage NOT-PROVEN),
 generates the lab config below with a mechanics-only external
 stub agent, runs the daemon bounded in testing mode, and judges
 every leg from status --json into an evidence record where
-absent legs read NOT-PROVEN. Route mechanics are NOT-PROVEN
-until that harness run completes against the local stack; the
+absent legs read NOT-PROVEN; the filed capture must name the
+held batch, the reservation must be the exact scaled estimate
+committed for exactly the members, and the one multi-action SR
+is proven by reading the filed request back from the local
+instance, never from its id in status alone. Route
+mechanics are NOT-PROVEN until that harness run completes against the local stack; the
 live batch and live grader remain NOT-PROVEN until run live.
 
 The lab run needs, on the daemon host itself: OBS credentials the
