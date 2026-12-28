@@ -26766,4 +26766,360 @@ Update foo to 2.0</description>
             .unwrap();
         assert!(reason.contains("foreign"), "{reason}");
     }
+
+    /// The proven batch, its one pending filing, and the filed
+    /// member set, for the exact-adoption judgement.
+    fn exact_batch_parts() -> (crate::batch::BatchRecord, PendingFiling, Vec<String>) {
+        let (queue, batch_id) = batch_submit_queue(false);
+        let batch = queue.batch(&batch_id).unwrap().clone();
+        let filing = batch.pending_filing.clone().unwrap();
+        let filed = batch.members.clone();
+        (batch, filing, filed)
+    }
+
+    /// The open request that is exactly this batch filing: our
+    /// creator, the filing description, one cleanup submit per
+    /// source package pinned (upper-case, as the server may
+    /// render the digest) to the checked revision, targeting
+    /// the devel project under the same package name.
+    fn exact_batch_open_request(
+        id: &str,
+        batch: &crate::batch::BatchRecord,
+        filing: &PendingFiling,
+    ) -> Request {
+        let actions: String = filing
+            .source_packages
+            .iter()
+            .map(|package| {
+                let pin = filing.identity.source_revs[package].to_uppercase();
+                format!(
+                    "<action type=\"submit\">\
+                       <source project=\"{}\" package=\"{package}\" rev=\"{pin}\" />\
+                       <target project=\"{}\" package=\"{package}\" />\
+                       <options><sourceupdate>cleanup</sourceupdate></options>\
+                     </action>",
+                    filing.source_project, batch.devel_project
+                )
+            })
+            .collect();
+        parse_request(&format!(
+            "<request id=\"{id}\" creator=\"alice\">{actions}\
+               <state name=\"new\" who=\"alice\" when=\"2026-12-21T00:00:00\" />\
+               <description>{}</description></request>",
+            filing.description
+        ))
+        .expect("parse exact batch request")
+    }
+
+    /// Break exactly one leg of an otherwise exact batch
+    /// request, named by `label`.
+    fn break_exact_batch_request(request: &mut Request, label: &str) {
+        match label {
+            "title" => request.title = Some("coordinated".to_string()),
+            "priority" => {
+                request.priority = Some(geectl::obs::RequestPriority::Important);
+            }
+            "accept-at" => request.accept_at = Some("2027-01-01T00:00:00".to_string()),
+            "description" => request.description = "another release".to_string(),
+            "creator" => request.creator = "bob".to_string(),
+            "state" => request.state.name = RequestState::Accepted,
+            "superseded" => request.state.superseded_by = Some(4244),
+            "missing-action" => {
+                request.actions.pop();
+            }
+            "extra-action" => {
+                let extra = request.actions[0].clone();
+                request.actions.push(extra);
+            }
+            "duplicate-action" => {
+                request.actions[1] = request.actions[0].clone();
+            }
+            "non-submit-action" => {
+                request.actions[0] = RequestAction::Delete {
+                    target_project: "KDE:Gear".to_string(),
+                    target_package: Some("pkg0".to_string()),
+                    target_repository: None,
+                };
+            }
+            _ => {
+                let RequestAction::Submit {
+                    source_project,
+                    source_package,
+                    source_rev,
+                    target_project,
+                    target_package,
+                    sourceupdate,
+                    updatelink,
+                    makeoriginolder,
+                    acceptinfo,
+                } = &mut request.actions[0]
+                else {
+                    panic!("exact batch action is a submit");
+                };
+                match label {
+                    "source-project" => *source_project = "home:bob:branches:kde".to_string(),
+                    "foreign-source-package" => {
+                        *source_package = "foreign".to_string();
+                        *target_package = Some("foreign".to_string());
+                    }
+                    "source-rev-missing" => *source_rev = None,
+                    "source-rev-other" => {
+                        *source_rev = Some("f".repeat(32));
+                    }
+                    "target-project-missing" => *target_project = None,
+                    "target-project-other" => {
+                        *target_project = Some("openSUSE:Factory".to_string());
+                    }
+                    "target-package-missing" => *target_package = None,
+                    "target-package-other" => {
+                        *target_package = Some("renamed".to_string());
+                    }
+                    "sourceupdate-missing" => *sourceupdate = None,
+                    "sourceupdate-update" => *sourceupdate = Some(SourceUpdate::Update),
+                    "updatelink" => *updatelink = true,
+                    "makeoriginolder" => *makeoriginolder = true,
+                    "acceptinfo" => {
+                        *acceptinfo = Some(geectl::obs::AcceptInfo {
+                            rev: "1".to_string(),
+                            srcmd5: crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+                            oproject: None,
+                            opackage: None,
+                            osrcmd5: None,
+                            xsrcmd5: None,
+                            oxsrcmd5: None,
+                        });
+                    }
+                    other => panic!("unknown break label {other}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_batch_request_judges_every_leg() {
+        let (batch, filing, filed) = exact_batch_parts();
+        let exact = exact_batch_open_request("4243", &batch, &filing);
+        assert!(
+            exact_batch_request(&exact, &batch, &filing, &filed, "alice"),
+            "the exact batch request is exact"
+        );
+        // Review is as open as new; action order does not matter.
+        let mut review = exact.clone();
+        review.state.name = RequestState::Review;
+        review.actions.reverse();
+        assert!(exact_batch_request(
+            &review, &batch, &filing, &filed, "alice"
+        ));
+        // Any single broken leg makes it a foreign request,
+        // never this filing.
+        for label in [
+            "title",
+            "priority",
+            "accept-at",
+            "description",
+            "creator",
+            "state",
+            "superseded",
+            "missing-action",
+            "extra-action",
+            "duplicate-action",
+            "non-submit-action",
+            "source-project",
+            "foreign-source-package",
+            "source-rev-missing",
+            "source-rev-other",
+            "target-project-missing",
+            "target-project-other",
+            "target-package-missing",
+            "target-package-other",
+            "sourceupdate-missing",
+            "sourceupdate-update",
+            "updatelink",
+            "makeoriginolder",
+            "acceptinfo",
+        ] {
+            let mut broken = exact.clone();
+            break_exact_batch_request(&mut broken, label);
+            assert!(
+                !exact_batch_request(&broken, &batch, &filing, &filed, "alice"),
+                "{label} must not be exact"
+            );
+        }
+        // The acting login is the creator leg: another login
+        // never adopts our request as its own filing.
+        assert!(!exact_batch_request(&exact, &batch, &filing, &filed, "bob"));
+        // A filing pin missing for a source package cannot
+        // prove the action is its checked revision.
+        let mut unpinned = filing.clone();
+        unpinned.identity.source_revs.remove("pkg0");
+        assert!(!exact_batch_request(
+            &exact, &batch, &unpinned, &filed, "alice"
+        ));
+        // The filed set is the action set: a subset filing is
+        // not the whole-batch request.
+        assert!(!exact_batch_request(
+            &exact,
+            &batch,
+            &filing,
+            &filed[..2],
+            "alice"
+        ));
+    }
+
+    #[test]
+    fn exact_open_batch_request_adopts_only_the_exact_carrying_request() {
+        let (batch, filing, filed) = exact_batch_parts();
+        let exact = exact_batch_open_request("4243", &batch, &filing);
+        let mut foreign = exact.clone();
+        foreign.id = 4244;
+        foreign.creator = "bob".to_string();
+
+        // One exact request beside a foreign one is adopted;
+        // the lookup names the first source package and the
+        // carries read judges every pinned source package.
+        let mut gateway = batch_gateway();
+        gateway.open_requests_for_package = Ok(vec![
+            "4244".to_string(),
+            "4243".to_string(),
+            "4243".to_string(),
+        ]);
+        gateway
+            .show_request_by_id
+            .insert("4243".to_string(), Ok(exact.clone()));
+        gateway
+            .show_request_by_id
+            .insert("4244".to_string(), Ok(foreign.clone()));
+        let found =
+            exact_open_batch_request(&gateway, &batch, &filing, &filed).expect("exact lookup");
+        assert!(
+            matches!(&found, ExactOpenSr::Adopted(id) if id == "4243"),
+            "{found:?}"
+        );
+        assert_eq!(
+            gateway.open_requests_calls.borrow().clone(),
+            vec![(filing.source_project.clone(), "pkg0".to_string())]
+        );
+        let carries: Vec<(String, String, Option<String>)> = filing
+            .source_packages
+            .iter()
+            .map(|package| {
+                (
+                    filing.source_project.clone(),
+                    package.clone(),
+                    Some(filing.identity.source_revs[package].clone()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            gateway.source_revision_carries_calls.borrow().clone(),
+            carries,
+            "one carries read per source package, duplicate ids judged once"
+        );
+
+        // No open request, and a foreign-only open request,
+        // adopt nothing.
+        for ids in [Vec::new(), vec!["4244".to_string()]] {
+            let mut gateway = batch_gateway();
+            gateway.open_requests_for_package = Ok(ids);
+            gateway
+                .show_request_by_id
+                .insert("4244".to_string(), Ok(foreign.clone()));
+            let found =
+                exact_open_batch_request(&gateway, &batch, &filing, &filed).expect("exact lookup");
+            assert!(matches!(found, ExactOpenSr::None), "{found:?}");
+        }
+
+        // Two distinct exact requests are ambiguous; the same
+        // exact id read under two listed ids is one adoption.
+        let mut second = exact.clone();
+        second.id = 4245;
+        let mut gateway = batch_gateway();
+        gateway.open_requests_for_package = Ok(vec!["4243".to_string(), "4245".to_string()]);
+        gateway
+            .show_request_by_id
+            .insert("4243".to_string(), Ok(exact.clone()));
+        gateway
+            .show_request_by_id
+            .insert("4245".to_string(), Ok(second));
+        let found =
+            exact_open_batch_request(&gateway, &batch, &filing, &filed).expect("exact lookup");
+        assert!(
+            matches!(&found, ExactOpenSr::Ambiguous(ids) if ids == &["4243".to_string(), "4245".to_string()]),
+            "{found:?}"
+        );
+        let mut gateway = batch_gateway();
+        gateway.open_requests_for_package = Ok(vec!["4243".to_string(), "4245".to_string()]);
+        gateway.show_request = Ok(exact.clone());
+        let found =
+            exact_open_batch_request(&gateway, &batch, &filing, &filed).expect("exact lookup");
+        assert!(
+            matches!(&found, ExactOpenSr::Adopted(id) if id == "4243"),
+            "{found:?}"
+        );
+
+        // An exact request whose pinned revision no longer
+        // carries the current tree adopts nothing, and a
+        // failed carries, show, or lookup read is an error,
+        // never a blind adoption or a silent none.
+        let mut gateway = batch_gateway();
+        gateway.open_requests_for_package = Ok(vec!["4243".to_string()]);
+        gateway.show_request = Ok(exact.clone());
+        gateway.source_revision_carries_current = Ok(false);
+        let found =
+            exact_open_batch_request(&gateway, &batch, &filing, &filed).expect("exact lookup");
+        assert!(matches!(found, ExactOpenSr::None), "{found:?}");
+        gateway.source_revision_carries_current =
+            Err(GeectlError::new(ErrorKind::ServerError, "carries boom"));
+        assert!(exact_open_batch_request(&gateway, &batch, &filing, &filed).is_err());
+        let mut gateway = batch_gateway();
+        gateway.open_requests_for_package = Ok(vec!["4243".to_string()]);
+        gateway.show_request = Err(GeectlError::new(ErrorKind::ServerError, "show boom"));
+        assert!(exact_open_batch_request(&gateway, &batch, &filing, &filed).is_err());
+        gateway.open_requests_for_package =
+            Err(GeectlError::new(ErrorKind::ServerError, "lookup boom"));
+        assert!(exact_open_batch_request(&gateway, &batch, &filing, &filed).is_err());
+
+        // No proven acting login, no adoption judgement; a
+        // filing with no source package adopts nothing and
+        // pays no lookup.
+        let mut gateway = batch_gateway();
+        gateway.acting_login = None;
+        gateway.open_requests_for_package = Ok(vec!["4243".to_string()]);
+        gateway.show_request = Ok(exact);
+        assert!(exact_open_batch_request(&gateway, &batch, &filing, &filed).is_err());
+        let mut empty = filing.clone();
+        empty.source_packages.clear();
+        let gateway = batch_gateway();
+        let found =
+            exact_open_batch_request(&gateway, &batch, &empty, &filed).expect("exact lookup");
+        assert!(matches!(found, ExactOpenSr::None), "{found:?}");
+        assert!(gateway.open_requests_calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn exact_open_batch_request_cap_boundary() {
+        let (batch, filing, filed) = exact_batch_parts();
+        let mut foreign = exact_batch_open_request("4244", &batch, &filing);
+        foreign.creator = "bob".to_string();
+        // Fifty open requests are judged; fifty-one refuse
+        // rather than guess an exact match among them.
+        for (count, judged) in [(50usize, true), (51, false)] {
+            let mut gateway = batch_gateway();
+            gateway.open_requests_for_package = Ok((1..=count).map(|id| id.to_string()).collect());
+            gateway.show_request = Ok(foreign.clone());
+            let found = exact_open_batch_request(&gateway, &batch, &filing, &filed);
+            if judged {
+                assert!(
+                    matches!(found.expect("exact lookup"), ExactOpenSr::None),
+                    "{count} must be judged"
+                );
+            } else {
+                let err = found.expect_err("over the cap refuses");
+                assert!(
+                    err.to_string().contains("too many open requests"),
+                    "{count}: {err}"
+                );
+            }
+        }
+    }
 }
