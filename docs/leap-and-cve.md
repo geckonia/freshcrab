@@ -335,8 +335,11 @@ CVE validation needs two inputs per (Leap release, package):
   at all — the shape for a public CVE with no SUSE
   product status yet, carrying no product tree either —
   judges clean with no hits only when its tracking id
-  names the path CVE; a missing or mismatched tracking
-  id stays unjudgeable, so the unjudgeable count keeps
+  names the path CVE and the product tree carries no
+  Leap discovery candidate the absent entry leaves
+  unjudged; a missing or mismatched tracking id, or a
+  Leap candidate beside no vulnerability entry, stays
+  unjudgeable, so the unjudgeable count keeps
   meaning a shape break. Beside discovery, the
   integrated shape is per-listed-CVE corroboration
   (`src/collectors/suse_cve.rs`): for each operator-listed
