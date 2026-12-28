@@ -180,10 +180,13 @@ packages, watched-filtered as usual (exclusions still apply).
 One package per line. `#` starts a comment (the rest of the
 line is ignored) and blank lines are skipped. Duplicates are
 dropped, first-seen order kept. The file unions with
-`--packages`: the scope is both lists together. An unreadable
-file fails the run loudly, naming the path and the error; a line
-that is not a bare package name fails loudly, naming the file
-and the line number. An empty file is an empty scope: the feed
+`--packages`: the scope is both lists together. The path must
+name a regular file: a symlink, FIFO, directory or device
+refuses instead of being followed or blocking the read. An
+unreadable file fails the run loudly, naming the path and the
+error; a line that is not a bare package name fails loudly,
+naming the file and the line number. An empty file is an empty
+scope: the feed
 reads `checked: 0` with `verdict: "complete"`.
 
 ```sh
