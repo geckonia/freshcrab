@@ -116,7 +116,13 @@
 //!   between packages that stay in the repository is not
 //!   itself a failure — alternatives coexist in a
 //!   repository; it only means the pair cannot
-//!   co-install.
+//!   co-install. An unversioned
+//!   `Conflicts: otherproviders(<capability>)` is the
+//!   recorded form of that reading: it names every other
+//!   package providing the capability (the wine and
+//!   branding provider families), never the owner
+//!   itself; the same text versioned, malformed, or
+//!   outside Conflicts is unjudged and fails closed.
 //! - Candidate binaries parse strictly: a rich (boolean)
 //!   dependency outside the judged shapes below, a
 //!   malformed capability or EVR, a relative
@@ -169,7 +175,7 @@
 //!   text the same way, never a distinct capability
 //!   collapsing to the identity it lexically names
 //!   (`oth/er`, `oth()er`, `oth()(er)`, `usr/bin/foo`).
-//!   The widened replay corpus (439 whole-source cases
+//!   The widened replay corpus (392 whole-source cases
 //!   against the pinned snapshot, no false positives)
 //!   measured the narrower charset reading 290 of those
 //!   cases unproven on capability text alone; the shapes
@@ -457,6 +463,15 @@ impl Requirement {
     /// side; every other judged shape is one
     /// requirement. `None` is unparsable.
     fn parse(text: &str) -> Option<Vec<Self>> {
+        // otherproviders(...) is a Conflicts reading, not
+        // a requirement shape; anywhere in a requirement
+        // text it is unparsable and fails closed.
+        if text
+            .split_whitespace()
+            .any(|token| token.trim_start_matches('(').starts_with("otherproviders("))
+        {
+            return None;
+        }
         if let Some(cap) = Capability::parse(text) {
             return Some(vec![Self::plain(cap)]);
         }
@@ -1747,11 +1762,57 @@ fn parsed_view<'a>(
 }
 
 fn parse_one_cap(text: &str, kind: &str) -> Option<Capability> {
-    let cap = Capability::parse(text)?;
+    // The recorded otherproviders(/path) form carries a
+    // file path inside the group, outside the capability
+    // charset; parse that one shape directly so the
+    // Conflicts bound below judges it instead of the
+    // charset refusing it whole.
+    let cap = match Capability::parse(text) {
+        Some(cap) => cap,
+        None => {
+            let mut parts = text.split_whitespace();
+            let name = parts.next()?;
+            if !name.starts_with("otherproviders(") || !balanced_parens(name) {
+                return None;
+            }
+            let (op, evr) = match (parts.next(), parts.next(), parts.next()) {
+                (None, None, None) => (None, None),
+                (Some(op), Some(evr), None) => {
+                    let op = match op {
+                        "<" => CapOp::Less,
+                        "<=" => CapOp::LessEq,
+                        "=" => CapOp::Equal,
+                        ">=" => CapOp::GreaterEq,
+                        ">" => CapOp::Greater,
+                        _ => return None,
+                    };
+                    if !valid_evr(evr) {
+                        return None;
+                    }
+                    (Some(op), Some(evr.to_string()))
+                }
+                _ => return None,
+            };
+            Capability {
+                name: name.to_string(),
+                op,
+                evr,
+            }
+        }
+    };
     // A provide is unversioned or an equality; any other
     // operator on a provide is malformed, never a
     // guessed satisfaction.
     if kind == "provides" && !matches!(cap.op, None | Some(CapOp::Equal)) {
+        return None;
+    }
+    // otherproviders(<capability>) is judged only as
+    // the recorded unversioned Conflicts form; the same
+    // text versioned, malformed, or in any other list
+    // is unparsable and fails closed.
+    if cap.name.starts_with("otherproviders(")
+        && !(kind == "conflicts" && matches!(otherproviders_inner(&cap), Some(Some(_))))
+    {
         return None;
     }
     Some(cap)
@@ -1884,6 +1945,20 @@ fn cap_text_forms(text: &str) -> (BTreeSet<String>, BTreeSet<String>) {
             forms.insert(joined.clone());
         }
     }
+    // An otherproviders(<capability>) atom names the
+    // capability it wraps, so unjudged spellings of it
+    // (versioned, or outside Conflicts) still touch
+    // the identity they hide co-installability with.
+    let inners: Vec<String> = forms
+        .iter()
+        .filter_map(|form| {
+            form.strip_prefix("otherproviders(")
+                .and_then(|rest| rest.strip_suffix(')'))
+                .filter(|inner| !inner.is_empty() && balanced_parens(inner))
+                .map(str::to_string)
+        })
+        .collect();
+    forms.extend(inners);
     let normalized = forms
         .iter()
         .map(|form| normalized_name(form))
@@ -2013,7 +2088,16 @@ fn conflict_names<'a>(parsed: &'a Parsed<'a>) -> impl Iterator<Item = &'a str> {
         .conflicts
         .iter()
         .chain(parsed.obsoletes.iter())
-        .map(|cap| cap.name.as_str())
+        .flat_map(|cap| {
+            // An otherproviders(<capability>) conflict
+            // names the capability it wraps as well as
+            // its whole spelling.
+            let inner = match otherproviders_inner(cap) {
+                Some(Some(inner)) => Some(inner),
+                _ => None,
+            };
+            [Some(cap.name.as_str()), inner].into_iter().flatten()
+        })
 }
 
 /// The shared co-installability text touch for one pair
@@ -2568,12 +2652,12 @@ fn alternatives_satisfied(
                     // unknown, never a guessed pass.
                     let mut conflict_unknown = false;
                     let mut conflicts = false;
-                    for (caps, other) in [
-                        (&requirer.conflicts, *provider),
-                        (&provider.conflicts, requirer),
+                    for (caps, owner, other) in [
+                        (&requirer.conflicts, requirer, *provider),
+                        (&provider.conflicts, *provider, requirer),
                     ] {
                         for conflict_cap in caps.iter() {
-                            match cap_names(conflict_cap, other, index) {
+                            match cap_names(owner, conflict_cap, other, index) {
                                 Some(true) => conflicts = true,
                                 Some(false) => {}
                                 None => conflict_unknown = true,
@@ -2602,12 +2686,76 @@ fn alternatives_satisfied(
     if unknown { None } else { Some(false) }
 }
 
-/// Whether `cap` (a conflicts/obsoletes entry of one
-/// package) names `other`: by package name with the
-/// version test against the other's EVR, or by a provide
-/// the other carries. `None` when a version comparison
-/// that could name it is unparsable.
-fn cap_names(cap: &Capability, other: &Parsed<'_>, index: &TargetIndex) -> Option<bool> {
+/// The capability an `otherproviders(<capability>)`
+/// entry names: `None` when `cap` is not that shape,
+/// `Some(None)` when the shape is unjudged (versioned,
+/// empty, nested, or carrying whitespace or control
+/// material), and `Some(Some(inner))` for the recorded
+/// unversioned form. The inner text is a capability
+/// name as recorded - a plain name, a parenthesised
+/// generator name, or a file path.
+fn otherproviders_inner(cap: &Capability) -> Option<Option<&str>> {
+    let inner = cap
+        .name
+        .strip_prefix("otherproviders(")?
+        .strip_suffix(')')?;
+    if cap.op.is_some()
+        || cap.evr.is_some()
+        || inner.is_empty()
+        || inner.starts_with("otherproviders(")
+        || inner.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !balanced_parens(inner)
+    {
+        return Some(None);
+    }
+    Some(Some(inner))
+}
+
+/// Whether `cap` (a conflicts/obsoletes entry of
+/// `owner`) names `other`: by package name with the
+/// version test against the other's EVR, by a provide
+/// the other carries, or - for the recorded
+/// `Conflicts: otherproviders(<capability>)` form -
+/// by the other being a different package providing
+/// the named capability, by name, by a parsed or
+/// recorded provide, or by owning the named file.
+/// `None` when a version comparison that could name
+/// it is unparsable, or the otherproviders shape is
+/// unjudged.
+fn cap_names(
+    owner: &Parsed<'_>,
+    cap: &Capability,
+    other: &Parsed<'_>,
+    index: &TargetIndex,
+) -> Option<bool> {
+    if let Some(inner) = otherproviders_inner(cap) {
+        let inner = inner?;
+        if owner.pkg.name == other.pkg.name {
+            return Some(false);
+        }
+        if other.pkg.name == inner
+            || other.provides.iter().any(|provide| provide.name == inner)
+            || other
+                .unparsable
+                .iter()
+                .chain(other.malformed_caps.iter())
+                .any(|raw| {
+                    raw.kind == "provides" && raw.text.split_whitespace().next() == Some(inner)
+                })
+        {
+            return Some(true);
+        }
+        if inner.starts_with('/') {
+            let owns = match other.target_idx {
+                Some(idx) => index.owns_path(idx, inner),
+                None => other.pkg.files.iter().any(|file| file.path == inner),
+            };
+            if owns {
+                return Some(true);
+            }
+        }
+        return Some(false);
+    }
     let self_cap = Capability {
         name: other.pkg.name.clone(),
         op: Some(CapOp::Equal),
@@ -2653,14 +2801,14 @@ fn cap_names(cap: &Capability, other: &Parsed<'_>, index: &TargetIndex) -> Optio
 fn co_installable(a: &Parsed<'_>, b: &Parsed<'_>, index: &TargetIndex) -> Option<bool> {
     let mut unknown = false;
     for cap in a.conflicts.iter().chain(a.obsoletes.iter()) {
-        match cap_names(cap, b, index) {
+        match cap_names(a, cap, b, index) {
             Some(true) => return Some(false),
             Some(false) => {}
             None => unknown = true,
         }
     }
     for cap in b.conflicts.iter().chain(b.obsoletes.iter()) {
-        match cap_names(cap, a, index) {
+        match cap_names(b, cap, a, index) {
             Some(true) => return Some(false),
             Some(false) => {}
             None => unknown = true,
@@ -3437,15 +3585,15 @@ fn judge_cell_inner(
         .iter()
         .map(|cand| cand.pkg.name.as_str())
         .collect();
-    let candidate_obsoletes: Vec<&Capability> = candidate
+    let candidate_obsoletes: Vec<(&Parsed<'_>, &Capability)> = candidate
         .iter()
-        .flat_map(|cand| cand.obsoletes.iter())
+        .flat_map(|cand| cand.obsoletes.iter().map(move |cap| (cand, cap)))
         .collect();
     let replaced = |t: &Parsed<'_>| {
         candidate_names.contains(t.pkg.name.as_str())
             || candidate_obsoletes
                 .iter()
-                .any(|o| cap_names(o, t, &index) == Some(true))
+                .any(|(owner, o)| cap_names(owner, o, t, &index) == Some(true))
     };
     // Proven dropped outputs: a target binary the
     // candidate neither replaces by name nor obsoletes,
@@ -3969,7 +4117,15 @@ fn judge_cell_inner(
         .collect();
     let candidate_conflicts_names: BTreeSet<&str> = candidate
         .iter()
-        .flat_map(|cand| cand.conflicts.iter().map(|cap| cap.name.as_str()))
+        .flat_map(|cand| {
+            cand.conflicts.iter().flat_map(|cap| {
+                let inner = match otherproviders_inner(cap) {
+                    Some(Some(inner)) => Some(inner),
+                    _ => None,
+                };
+                [Some(cap.name.as_str()), inner].into_iter().flatten()
+            })
+        })
         .collect();
     let candidate_identity_names: BTreeSet<String> = candidate
         .iter()
@@ -9776,6 +9932,119 @@ mod tests {
             outcome(vec![cand], vec![pkg("foo", "1.0-1"), other]),
             CheckOutcome::Unknown { .. }
         ));
+    }
+
+    #[test]
+    fn exemption_corpus_otherproviders_conflict_is_not_co_installable() {
+        // The wine-32bit shape: two providers of one
+        // capability, each conflicting with
+        // otherproviders(<capability>), co-owning files
+        // whose recorded identity proves them different.
+        // The pair cannot co-install, so the co-ownership
+        // is not a file clash.
+        let mut cand = pkg("foo-32bit", "2.0-1");
+        cand.provides = vec!["foo-32bit = 2.0-1".to_string()];
+        cand.conflicts = vec!["otherproviders(foo-32bit)".to_string()];
+        cand.files = vec![PackageFile {
+            digest: Some("candidate-bytes".to_string()),
+            ..file("/usr/lib/foo.so")
+        }];
+        let mut other = pkg("bar-32bit", "2.0-1");
+        other.provides = vec!["foo-32bit = 2.0".to_string()];
+        other.conflicts = vec!["otherproviders(foo-32bit)".to_string()];
+        other.files = vec![PackageFile {
+            digest: Some("other-bytes".to_string()),
+            ..file("/usr/lib/foo.so")
+        }];
+        assert_eq!(
+            outcome(
+                vec![cand.clone()],
+                vec![pkg("foo-32bit", "1.0-1"), other.clone()]
+            ),
+            CheckOutcome::Pass
+        );
+        // A survivor providing some other capability is
+        // not named by the conflict: the same proven-
+        // different co-ownership still Fails.
+        let mut unrelated = other.clone();
+        unrelated.provides = vec!["bar-32bit = 2.0-1".to_string()];
+        unrelated.conflicts = vec![];
+        assert!(matches!(
+            outcome(
+                vec![cand.clone()],
+                vec![pkg("foo-32bit", "1.0-1"), unrelated]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+        // The recorded shape is an unversioned Conflicts
+        // entry. A versioned, empty or nested spelling,
+        // and the same text outside Conflicts, is
+        // unjudged and reads Unknown, never a guessed
+        // co-installability either way.
+        for conflict in [
+            "otherproviders(foo-32bit) = 2.0",
+            "otherproviders()",
+            "otherproviders(otherproviders(foo-32bit))",
+        ] {
+            let mut exotic = cand.clone();
+            exotic.conflicts = vec![conflict.to_string()];
+            assert!(
+                matches!(
+                    outcome(vec![exotic], vec![pkg("foo-32bit", "1.0-1"), other.clone()]),
+                    CheckOutcome::Unknown { .. }
+                ),
+                "{conflict}"
+            );
+        }
+        let mut exotic = cand.clone();
+        exotic.conflicts = vec![];
+        exotic.obsoletes = vec!["otherproviders(foo-32bit)".to_string()];
+        assert!(matches!(
+            outcome(vec![exotic], vec![pkg("foo-32bit", "1.0-1"), other.clone()]),
+            CheckOutcome::Unknown { .. }
+        ));
+        // The same exotic spellings on the survivor side
+        // hide co-installability with a candidate
+        // providing the named capability: Unknown, never
+        // a proven file-clash Fail on unjudged text.
+        for (conflicts, obsoletes) in [
+            (vec!["otherproviders(foo-32bit) = 2.0".to_string()], vec![]),
+            (vec![], vec!["otherproviders(foo-32bit)".to_string()]),
+        ] {
+            let mut survivor = other.clone();
+            survivor.conflicts = conflicts;
+            survivor.obsoletes = obsoletes;
+            let mut plain = cand.clone();
+            plain.conflicts = vec![];
+            assert!(
+                matches!(
+                    outcome(vec![plain], vec![pkg("foo-32bit", "1.0-1"), survivor]),
+                    CheckOutcome::Unknown { .. }
+                ),
+                "survivor exotic otherproviders"
+            );
+        }
+        // One-sided well-formed conflicts name the pair
+        // either direction, and a path inner names the
+        // survivor owning that file.
+        let mut plain = cand.clone();
+        plain.conflicts = vec![];
+        assert_eq!(
+            outcome(vec![plain], vec![pkg("foo-32bit", "1.0-1"), other.clone()]),
+            CheckOutcome::Pass
+        );
+        let mut path_conflict = cand;
+        path_conflict.conflicts = vec!["otherproviders(/usr/lib/foo.so)".to_string()];
+        let mut survivor = other;
+        survivor.provides = vec!["bar-32bit = 2.0-1".to_string()];
+        survivor.conflicts = vec![];
+        assert_eq!(
+            outcome(
+                vec![path_conflict],
+                vec![pkg("foo-32bit", "1.0-1"), survivor]
+            ),
+            CheckOutcome::Pass
+        );
     }
 
     #[test]
