@@ -1668,7 +1668,11 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   / unproven rates live beside the judge
   (`replay_candidate_set` and the on-demand
   `factory_snapshot_candidate_replay` test, fed a pinned
-  primary+filelists dump). An expected-Pass replay case
+  primary+filelists dump whose file rows may carry a
+  recorded per-file identity object from the package
+  header, so an identity-enriched snapshot judges the
+  co-owned bucket instead of reading it unproven on
+  the repodata shape). An expected-Pass replay case
   the judge Fails on breakage the snapshot already
   carries - a requirement recorded in the snapshot that
   nothing in it satisfies, or a candidate set verbatim
@@ -1678,11 +1682,12 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   unchanged. Verbatim replay candidates can land in
   snapshot-broken, so a zero false-positive count is
   read beside the printed snapshot-broken list, not
-  as proof on its own. The widened replay (439 whole-source cases
-  against the pinned 52,997-binary snapshot) reads no
-  false positives and an unproven rate just under half,
-  dominated by rich boolean dependencies the judge does
-  not solve;
+  as proof on its own. The widened replay (392 whole-source cases
+  against the pinned 52,997-binary snapshot, identity
+  enriched for the named co-owners) reads no false
+  positives and 59 unproven: 22 co-owned file identity
+  on unenriched rows and 37 unparsable capability
+  text;
   capability names parse in the recorded distro shapes
   (`locale(pkg:lang)`, `font(:lang=aa)`,
   `mimehandler(image/jpeg)`, `application()`, nested

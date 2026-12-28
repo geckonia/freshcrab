@@ -11042,13 +11042,124 @@ mod tests {
         );
     }
 
+    /// One snapshot replay file row: `[path, kind]`
+    /// for the repodata shape, or `[path, kind,
+    /// identity]` where the identity object records
+    /// per-file evidence from the package header
+    /// (`digest`, `link_target`, `mode`, `owner`;
+    /// absent or null fields stay unknown). `None` is
+    /// a malformed row - wrong shape or kind, an
+    /// unknown identity key, or empty, whitespace or
+    /// control material where the field carries none -
+    /// and the replay refuses it rather than dropping
+    /// the file and judging a thinner snapshot.
+    fn replay_file(value: &serde_json::Value) -> Option<PackageFile> {
+        let row = value.as_array()?;
+        let (path, kind, identity) = match row.as_slice() {
+            [path, kind] => (path.as_str()?, kind.as_str()?, None),
+            [path, kind, identity] => (path.as_str()?, kind.as_str()?, Some(identity)),
+            _ => return None,
+        };
+        if path.is_empty() || !matches!(kind, "dir" | "ghost" | "file") {
+            return None;
+        }
+        let mut file = repodata_file(path, kind);
+        let Some(identity) = identity else {
+            return Some(file);
+        };
+        let identity = identity.as_object()?;
+        for (key, value) in identity {
+            let slot = match key.as_str() {
+                "digest" => &mut file.digest,
+                "link_target" => &mut file.link_target,
+                "mode" => &mut file.mode,
+                "owner" => &mut file.owner,
+                _ => return None,
+            };
+            if value.is_null() {
+                continue;
+            }
+            let value = value.as_str()?;
+            // A link target is a path and may carry
+            // spaces; digest, mode and owner material
+            // carries no whitespace. Control material
+            // is malformed in every field.
+            if value.is_empty()
+                || value.chars().any(|c| c.is_control())
+                || (key != "link_target" && value.chars().any(|c| c.is_whitespace()))
+            {
+                return None;
+            }
+            *slot = Some(value.to_string());
+        }
+        Some(file)
+    }
+
+    #[test]
+    fn replay_file_accepts_recorded_identity_and_rejects_malformed_rows() {
+        let row = |text: &str| serde_json::from_str::<serde_json::Value>(text).expect("row parses");
+        // The repodata shape: path and kind only, no
+        // per-file identity.
+        assert_eq!(
+            replay_file(&row(r#"["/usr/bin/markdown", "file"]"#)),
+            Some(repodata_file("/usr/bin/markdown", "file"))
+        );
+        // A recorded identity object rides as the third
+        // element; absent and null fields stay unknown.
+        assert_eq!(
+            replay_file(&row(
+                r#"["/usr/bin/markdown", "file", {"link_target": "/etc/alternatives/markdown", "mode": "0120777", "owner": "root:root", "digest": null}]"#
+            )),
+            Some(PackageFile {
+                path: "/usr/bin/markdown".to_string(),
+                is_dir: false,
+                ghost: false,
+                digest: None,
+                link_target: Some("/etc/alternatives/markdown".to_string()),
+                mode: Some("0120777".to_string()),
+                owner: Some("root:root".to_string()),
+            })
+        );
+        assert_eq!(
+            replay_file(&row(
+                r#"["/usr/lib/foo.so", "ghost", {"digest": "abc123"}]"#
+            ))
+            .map(|file| (file.ghost, file.digest)),
+            Some((true, Some("abc123".to_string())))
+        );
+        // Malformed rows carry no file evidence: a wrong
+        // shape, kind, identity key or value type, or
+        // empty/whitespace identity material.
+        for text in [
+            r#"[]"#,
+            r#"["/usr/bin/markdown"]"#,
+            r#"["/usr/bin/markdown", "file", {}, "extra"]"#,
+            r#"["", "file"]"#,
+            r#"["/usr/bin/markdown", "bogus"]"#,
+            r#"["/usr/bin/markdown", "file", "identity"]"#,
+            r#"["/usr/bin/markdown", "file", {"sha256": "abc"}]"#,
+            r#"["/usr/bin/markdown", "file", {"digest": ""}]"#,
+            r#"["/usr/bin/markdown", "file", {"digest": 42}]"#,
+            r#"["/usr/bin/markdown", "file", {"mode": " 0100644"}]"#,
+            r#"["/usr/bin/markdown", "file", {"link_target": ""}]"#,
+        ] {
+            assert_eq!(replay_file(&row(text)), None, "{text}");
+        }
+    }
+
     /// Live Factory snapshot replay, on demand: the
     /// snapshot is a JSONL dump of one published
     /// repository's primary+filelists (one binary per
     /// line: name, arch, evr, src, src_version and
     /// src_release when the dump carries the sourcerpm
     /// build, provides, requires, conflicts, obsoletes,
-    /// files as [path, kind] pairs), named by
+    /// files as [path, kind] pairs, optionally carrying
+    /// a recorded per-file identity object as a third
+    /// element - [path, kind, {digest, link_target,
+    /// mode, owner}] from the package header, so an
+    /// identity-enriched snapshot judges the co-owned
+    /// bucket instead of reading it unproven on the
+    /// repodata shape), named by
     /// FRESHCRAB_INSTALLCHECK_SNAPSHOT. The source
     /// identity rides into the judge, so the replay
     /// measures the dropped-output bucket on recorded
@@ -11098,18 +11209,18 @@ mod tests {
                     })
                     .unwrap_or_default()
             };
-            let files = row["files"]
-                .as_array()
-                .map(|values| {
-                    values
-                        .iter()
-                        .filter_map(|value| {
-                            let pair = value.as_array()?;
-                            Some(repodata_file(pair[0].as_str()?, pair[1].as_str()?))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let files = match row.get("files") {
+                None => Vec::new(),
+                Some(values) => values
+                    .as_array()
+                    .expect("snapshot files field is an array of file rows")
+                    .iter()
+                    .map(|value| {
+                        replay_file(value)
+                            .expect("snapshot file row is [path, kind] or [path, kind, identity]")
+                    })
+                    .collect(),
+            };
             let source_name = replay_source_name(&row);
             sources.push(source_name.clone());
             target.push(BinaryPackage {
