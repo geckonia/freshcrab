@@ -1649,15 +1649,19 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   range `(name >= lo with name < hi)` is 2,370 of
   the snapshot's rich requirements), beside a
   parenthesised plain requirement, rich alternatives
-  `(alt or alt ...)` (250 recorded), and a rich
-  conditional `(required if trigger)` (414
-  recorded), whose sides are likewise plain
-  capabilities, optionally versioned: one
-  alternative satisfied by a co-installable provider
-  resolves an alternatives requirement, no
-  alternative satisfied is a proven unresolved or
-  dropped Fail, a conditional resolves when its
-  required capability resolves through a
+  `(alt or alt ...)` (250 recorded), rich `and`
+  `(A and B ...)`, a rich conditional
+  `(required if trigger)` (414 recorded), and a rich
+  conditional with an else branch
+  `(required if trigger else fallback)`, whose sides
+  are likewise plain capabilities, optionally
+  versioned: every `and` side is required through
+  any co-installable provider, split providers
+  included, one alternative satisfied by a
+  co-installable provider resolves an alternatives
+  requirement, no alternative satisfied is a proven
+  unresolved or dropped Fail, a conditional resolves
+  when its required capability resolves through a
   co-installable provider or no provider of its
   trigger exists in the judged set, and fails proven
   only when the required capability is proven
@@ -1665,13 +1669,20 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   requirer itself, or the candidate replacement
   against a survivor requirer), a trigger provider
   merely existing beside an unresolvable required
-  capability reading Unknown. An equality `with`
-  side binds its provider, so it is an exact-EVR
-  pin; an alternative or a conditional trigger
-  binds nothing. Every other rich shape (`and`, an
-  `else` arm, nesting, a mixed shape) still fails
-  closed as unparsable text, as do rich provides,
-  conflicts and obsoletes. The
+  capability reading Unknown, and an else branch is
+  the requirement when no trigger provider exists,
+  the required branch is the requirement when the
+  trigger definitely fires, both branches resolving
+  resolves it whatever the trigger, both branches
+  proven unresolvable fails proven, and a trigger
+  merely existing beside one unresolvable branch
+  reads Unknown. An equality `with` or `and` side
+  binds its provider, so it is an exact-EVR pin; an
+  alternative, a conditional trigger, or an else
+  branch binds nothing. Every other rich shape
+  (nesting, a mixed shape, an else arm with no
+  trigger) still fails closed as unparsable text, as
+  do rich provides, conflicts and obsoletes. The
   live grader
   container proof is the on-demand
   `live_container_grader_proof` test in `src/grader.rs`,

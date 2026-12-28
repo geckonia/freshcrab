@@ -154,32 +154,44 @@
 //!   rich requirement shapes judged are a
 //!   parenthesised plain requirement, `with`
 //!   `(A with B)`, alternatives `(alt or alt ...)`,
-//!   and a conditional `(required if trigger)`, whose
-//!   sides are plain capabilities, optionally
-//!   versioned: both `with` sides must be satisfied
-//!   by one provider binary together, never split
-//!   across two providers (the recorded version range
-//!   `(name >= lo with name < hi)` is the same-name
-//!   subcase), one alternative satisfied by a
-//!   co-installable provider resolves an alternatives
-//!   requirement while no alternative satisfied is a
-//!   proven unresolved or dropped Fail, and a
-//!   conditional resolves when its required
-//!   capability resolves through a co-installable
-//!   provider or no provider of its trigger exists in
-//!   the judged set, and fails proven only when the
-//!   required capability is proven unresolvable and
-//!   the trigger definitely fires (the requirer
-//!   itself, or the candidate replacement against a
-//!   survivor requirer); a trigger provider merely
-//!   existing beside an unresolvable required
-//!   capability is Unknown, never a guessed verdict,
-//!   because the trigger may not be installed beside
-//!   the requirer. An equality `with` side binds its
-//!   provider, so it is an exact-EVR pin; an
-//!   alternative or a conditional trigger binds
-//!   nothing. Every other rich shape (`and`, an
-//!   `else` arm, nesting, a mixed shape) is
+//!   `and` `(A and B ...)`, a conditional
+//!   `(required if trigger)`, and a conditional with
+//!   an else branch `(required if trigger else
+//!   fallback)`, whose sides are plain capabilities,
+//!   optionally versioned: both `with` sides must be
+//!   satisfied by one provider binary together, never
+//!   split across two providers (the recorded version
+//!   range `(name >= lo with name < hi)` is the
+//!   same-name subcase), every `and` side is required
+//!   through any co-installable provider, split
+//!   providers included, one alternative satisfied by
+//!   a co-installable provider resolves an
+//!   alternatives requirement while no alternative
+//!   satisfied is a proven unresolved or dropped
+//!   Fail, and a conditional resolves when its
+//!   required capability resolves through a
+//!   co-installable provider or no provider of its
+//!   trigger exists in the judged set, and fails
+//!   proven only when the required capability is
+//!   proven unresolvable and the trigger definitely
+//!   fires (the requirer itself, or the candidate
+//!   replacement against a survivor requirer); a
+//!   trigger provider merely existing beside an
+//!   unresolvable required capability is Unknown,
+//!   never a guessed verdict, because the trigger may
+//!   not be installed beside the requirer. An else
+//!   branch is the requirement when no trigger
+//!   provider exists, the required branch is the
+//!   requirement when the trigger definitely fires,
+//!   both branches resolving resolves it whatever the
+//!   trigger, both branches proven unresolvable fails
+//!   proven, and a trigger merely existing beside one
+//!   unresolvable branch is Unknown. An equality
+//!   `with` or `and` side binds its provider, so it
+//!   is an exact-EVR pin; an alternative, a
+//!   conditional trigger, or an else branch binds
+//!   nothing. Every other rich shape (nesting, a
+//!   mixed shape, an else arm with no trigger) is
 //!   unparsable text the same way and fails closed, as
 //!   are rich provides, conflicts and obsoletes.
 //!
@@ -377,9 +389,14 @@ impl Capability {
 /// One requirement as the judge reads it: a plain
 /// capability, a parenthesised plain capability, rich
 /// `with` `(A with B)`, rich alternatives
-/// `(alt or alt ...)`, or a rich conditional
-/// `(required if trigger)`, whose sides are plain
-/// capabilities, optionally versioned.
+/// `(alt or alt ...)`, a rich conditional
+/// `(required if trigger)`, or a rich conditional
+/// with an else branch `(required if trigger else
+/// fallback)`, whose sides are plain capabilities,
+/// optionally versioned. A rich `and` `(A and B ...)`
+/// parses to one plain requirement per side, which
+/// is exactly its reading: every side required, each
+/// through any provider, split providers included.
 /// `alternatives` carries one entry per alternative;
 /// an entry's bounds must all be satisfied by one
 /// provider binary together (a `with` requirement is
@@ -395,22 +412,29 @@ impl Capability {
 /// capability resolving resolves it, no trigger
 /// provider in the judged set resolves it vacuously,
 /// and only a definitely firing trigger beside a
-/// proven unresolvable required capability fails it
-/// (see `requirement_satisfied`). Every other rich
+/// proven unresolvable required capability fails it.
+/// An else branch rides apart the same way: it is
+/// the requirement when the trigger cannot fire, the
+/// required capability is the requirement when the
+/// trigger definitely fires, and between those both
+/// branches must resolve (see
+/// `requirement_satisfied`). Every other rich
 /// shape is unparsable and fails closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Requirement {
     alternatives: Vec<Vec<Capability>>,
     trigger: Option<Capability>,
+    else_required: Option<Capability>,
 }
 
 impl Requirement {
-    fn parse(text: &str) -> Option<Self> {
+    /// Parse one recorded requirement text. A rich
+    /// `and` expands to one plain requirement per
+    /// side; every other judged shape is one
+    /// requirement. `None` is unparsable.
+    fn parse(text: &str) -> Option<Vec<Self>> {
         if let Some(cap) = Capability::parse(text) {
-            return Some(Self {
-                alternatives: vec![vec![cap]],
-                trigger: None,
-            });
+            return Some(vec![Self::plain(cap)]);
         }
         let inner = text.trim().strip_prefix('(')?.strip_suffix(')')?;
         let tokens: Vec<&str> = inner.split_whitespace().collect();
@@ -440,28 +464,59 @@ impl Requirement {
             if alternatives.len() < 2 {
                 return None;
             }
-            return Some(Self {
+            return Some(vec![Self {
                 alternatives,
                 trigger: None,
-            });
+                else_required: None,
+            }]);
+        }
+        if tokens.contains(&"and") {
+            // And: each segment between `and` keywords
+            // is one plain capability, optionally
+            // versioned, required through any provider.
+            // Expanding to one plain requirement per
+            // side is the whole judgement, split
+            // providers included; a segment carrying
+            // any other boolean shape is not a plain
+            // capability and fails the whole parse.
+            let mut sides = Vec::new();
+            for segment in tokens.split(|token| *token == "and") {
+                sides.push(Self::plain(plain(segment)?));
+            }
+            if sides.len() < 2 {
+                return None;
+            }
+            return Some(sides);
         }
         if tokens.contains(&"if") {
-            // Conditional: each side of the one `if`
-            // keyword is one plain capability, optionally
-            // versioned. An `else` arm, a second `if`, or
-            // a side carrying any other boolean shape is
-            // not a plain capability and fails the whole
-            // parse.
+            // Conditional: the required side of the one
+            // `if` keyword and the trigger after it are
+            // plain capabilities, optionally versioned,
+            // and one `else` arm after the trigger
+            // carries the fallback capability the same
+            // way. A second `if` or `else`, or a side
+            // carrying any other boolean shape, is not a
+            // plain capability and fails the whole parse.
             let mut sides = tokens.split(|token| *token == "if");
             let required = plain(sides.next()?)?;
-            let trigger = plain(sides.next()?)?;
+            let rest = sides.next()?;
             if sides.next().is_some() {
                 return None;
             }
-            return Some(Self {
+            let mut arms = rest.split(|token| *token == "else");
+            let trigger = plain(arms.next()?)?;
+            let else_required = match arms.next() {
+                Some(segment) => Some(plain(segment)?),
+                None => None,
+            };
+            if arms.next().is_some() {
+                return None;
+            }
+            return Some(vec![Self {
                 alternatives: vec![vec![required]],
                 trigger: Some(trigger),
-            });
+                else_required,
+            }]);
         }
         if tokens.contains(&"with") {
             // With: each side of the one `with` keyword
@@ -479,29 +534,65 @@ impl Requirement {
             if sides.next().is_some() {
                 return None;
             }
-            return Some(Self {
+            return Some(vec![Self {
                 alternatives: vec![vec![left, right]],
                 trigger: None,
-            });
+                else_required: None,
+            }]);
         }
         match tokens.as_slice() {
-            [name] => Some(Self {
-                alternatives: vec![vec![Capability::parse(name)?]],
-                trigger: None,
-            }),
-            [name, op, evr] => Some(Self {
-                alternatives: vec![vec![bound(name, op, evr)?]],
-                trigger: None,
-            }),
+            [name] => Some(vec![Self::plain(Capability::parse(name)?)]),
+            [name, op, evr] => Some(vec![Self::plain(bound(name, op, evr)?)]),
             _ => None,
         }
     }
 
+    fn plain(cap: Capability) -> Self {
+        Self {
+            alternatives: vec![vec![cap]],
+            trigger: None,
+            else_required: None,
+        }
+    }
+
+    /// The branch requirements that can be the
+    /// operative requirement in the judged set: a
+    /// plain, alternatives or `with` requirement is
+    /// its own sole branch; a conditional's required
+    /// branch is operative unless its trigger provably
+    /// cannot fire, when it resolves vacuously and no
+    /// branch is operative; an else requirement's
+    /// fallback branch alone is operative when the
+    /// trigger cannot fire, its required branch alone
+    /// when the trigger definitely fires, and either
+    /// branch between those. The sole-satisfaction and
+    /// pair-scoped arms judge every operative branch,
+    /// so a branch past the required capability is
+    /// never invisible to them.
+    fn branches(&self, trigger_absent: bool, trigger_definite: bool) -> Vec<Self> {
+        let Some(_) = &self.trigger else {
+            return vec![self.clone()];
+        };
+        let required = Self {
+            alternatives: self.alternatives.clone(),
+            trigger: None,
+            else_required: None,
+        };
+        match &self.else_required {
+            None if trigger_absent => Vec::new(),
+            None => vec![required],
+            Some(fallback) if trigger_absent => vec![Self::plain(fallback.clone())],
+            Some(_) if trigger_definite => vec![required],
+            Some(fallback) => vec![required, Self::plain(fallback.clone())],
+        }
+    }
+
     /// Every capability the requirement names, across
-    /// all alternatives and the conditional trigger:
-    /// the touch and provider-lookup arms judge all of
-    /// them, so an alternative or trigger past the first
-    /// name is never invisible to the replacement arms.
+    /// all alternatives, the conditional trigger and
+    /// the else branch: the touch and provider-lookup
+    /// arms judge all of them, so an alternative,
+    /// trigger or fallback past the first name is
+    /// never invisible to the replacement arms.
     /// A range names its one name twice; set and any-of
     /// callers read that as the one name it is.
     fn caps(&self) -> impl Iterator<Item = &Capability> {
@@ -509,15 +600,19 @@ impl Requirement {
             .iter()
             .flatten()
             .chain(self.trigger.iter())
+            .chain(self.else_required.iter())
     }
 
     /// The exact-EVR pins an equality requirement
-    /// carries: a plain equality, and each equality
-    /// side of a `with`, whose sides both bind the one
-    /// provider binary. An alternatives or conditional
-    /// requirement carries none: the other alternative
-    /// may satisfy it, or the trigger may never fire,
-    /// so it pins nothing to the old build.
+    /// carries: a plain equality (an `and` side
+    /// included, each side parsing plain), and each
+    /// equality side of a `with`, whose sides both
+    /// bind the one provider binary. An alternatives
+    /// or conditional requirement carries none: the
+    /// other alternative may satisfy it, the trigger
+    /// may never fire, or the else branch may be the
+    /// operative one, so it pins nothing to the old
+    /// build.
     fn exact_pins(&self) -> impl Iterator<Item = (&str, &str)> {
         // Borrowing, never a temporary Vec: the survivor
         // scan asks this per requirement and short-circuits
@@ -541,7 +636,8 @@ impl Requirement {
     /// whose every bound some provide of that same
     /// binary satisfies. For a conditional this reads
     /// the required capability only; whether the
-    /// trigger fires is `requirement_satisfied`'s
+    /// trigger fires and which branch is operative is
+    /// `requirement_satisfied`'s and `branches`'
     /// judgement over the whole provider set. `None`
     /// when no alternative is satisfied and a bound
     /// comparison of an unsatisfied alternative is
@@ -592,7 +688,15 @@ impl Requirement {
         {
             // A conditional's sole alternative is its one
             // required capability by construction.
-            return format!("({} if {})", cap_text(required), cap_text(trigger));
+            return match &self.else_required {
+                Some(fallback) => format!(
+                    "({} if {} else {})",
+                    cap_text(required),
+                    cap_text(trigger),
+                    cap_text(fallback)
+                ),
+                None => format!("({} if {})", cap_text(required), cap_text(trigger)),
+            };
         }
         match self.alternatives.as_slice() {
             [bounds] => match bounds.as_slice() {
@@ -1557,20 +1661,22 @@ fn parse_caps(pkg: &BinaryPackage, list: &[String], kind: &str) -> Result<Vec<Ca
 }
 
 fn parse_requirements(pkg: &BinaryPackage) -> Result<Vec<Requirement>, String> {
-    pkg.requires
-        .iter()
-        .map(|text| {
-            Requirement::parse(text)
-                .ok_or_else(|| format!("{}: unparsable requires capability {text:?}", pkg.name))
-        })
-        .collect()
+    let mut reqs = Vec::new();
+    for text in &pkg.requires {
+        // A rich `and` expands to one plain requirement
+        // per side; the recorded text is one entry.
+        let parsed = Requirement::parse(text)
+            .ok_or_else(|| format!("{}: unparsable requires capability {text:?}", pkg.name))?;
+        reqs.extend(parsed);
+    }
+    Ok(reqs)
 }
 
 fn parse_requirements_lenient(list: &[String], unparsable: &mut Vec<RawCap>) -> Vec<Requirement> {
     let mut reqs = Vec::new();
     for text in list {
         match Requirement::parse(text) {
-            Some(req) => reqs.push(req),
+            Some(parsed) => reqs.extend(parsed),
             None => unparsable.push(RawCap {
                 kind: "requires",
                 text: text.clone(),
@@ -2146,10 +2252,11 @@ impl<'a> ProviderLookup<'a> {
     /// the candidate: an alternatives requirement
     /// resolves through a provider of any alternative,
     /// a `with` requirement through a provider of both
-    /// sides, and a conditional's trigger presence is
-    /// judged over its providers, so the lookup unions
-    /// its names (grouping by binary downstream merges
-    /// a provider of two names into one entry).
+    /// sides, and a conditional's trigger presence and
+    /// else branch are judged over their providers, so
+    /// the lookup unions its names (grouping by binary
+    /// downstream merges a provider of two names into
+    /// one entry).
     fn providers_for(&self, req: &Requirement, merged: bool) -> Vec<(&'a Parsed<'a>, Capability)> {
         let mut seen: Vec<&str> = Vec::new();
         let mut providers = Vec::new();
@@ -2201,10 +2308,17 @@ fn group_providers<'p, 'a>(
 /// candidate output is not definitely installed beside
 /// a candidate requirer, and a trigger provider merely
 /// existing in the repository is not definitely
-/// installed beside anyone). Every other conditional
-/// reading is Unknown, never a guessed verdict. The
-/// alternatives judgement itself is
-/// `alternatives_satisfied`.
+/// installed beside anyone). An else branch
+/// `(required if trigger else fallback)` is the
+/// requirement when the trigger cannot fire and the
+/// required capability is the requirement when the
+/// trigger definitely fires; between those, both
+/// branches resolving resolves it and both branches
+/// proven unresolvable fails it proven, whichever
+/// branch the trigger's presence makes operative.
+/// Every other conditional reading is Unknown, never
+/// a guessed verdict. The alternatives judgement
+/// itself is `alternatives_satisfied`.
 fn requirement_satisfied(
     cell_arch: &str,
     requirer: &Parsed<'_>,
@@ -2212,31 +2326,73 @@ fn requirement_satisfied(
     providers: &[(&Parsed<'_>, Capability)],
     index: &TargetIndex,
 ) -> Option<bool> {
-    let Some(trigger) = &req.trigger else {
+    if req.trigger.is_none() {
         return alternatives_satisfied(cell_arch, requirer, req, providers, index);
-    };
+    }
     let required = alternatives_satisfied(cell_arch, requirer, req, providers, index);
-    if required == Some(true) {
-        return Some(true);
+    let fallback = req.else_required.as_ref().map(|cap| {
+        alternatives_satisfied(
+            cell_arch,
+            requirer,
+            &Requirement::plain(cap.clone()),
+            providers,
+            index,
+        )
+    });
+    match fallback {
+        None if required == Some(true) => return Some(true),
+        Some(fallback) if required == Some(true) && fallback == Some(true) => {
+            return Some(true);
+        }
+        _ => {}
     }
     let grouped = group_providers(providers);
     if conditional_trigger_absent(cell_arch, req, &grouped) {
-        return Some(true);
+        // No trigger provider can fire: a plain
+        // conditional resolves vacuously, an else
+        // requirement reads its fallback branch alone.
+        return fallback.unwrap_or(Some(true));
     }
-    if required == Some(false) {
-        let definite = grouped.iter().any(|(provider, caps)| {
-            arch_in_cell(cell_arch, &provider.pkg.arch)
-                && (std::ptr::eq(*provider, requirer)
-                    || (requirer.target_idx.is_some() && provider.target_idx.is_none()))
-                && caps
-                    .iter()
-                    .any(|cap| trigger.satisfied_by(cap) == Some(true))
-        });
-        if definite {
-            return Some(false);
-        }
+    if conditional_trigger_definite(cell_arch, requirer, req, &grouped) {
+        // The trigger definitely fires: the required
+        // branch alone judges, fallback or not.
+        return required;
+    }
+    if required == Some(false) && fallback == Some(Some(false)) {
+        return Some(false);
     }
     None
+}
+
+/// Whether a conditional requirement's trigger
+/// definitely fires beside `requirer`: the requirer
+/// itself satisfies the trigger, or the candidate
+/// replacement does against a survivor requirer (the
+/// replacement is what the judged transaction
+/// installs beside the survivor; a sibling candidate
+/// output is not definitely installed beside a
+/// candidate requirer, and a trigger provider merely
+/// existing in the repository is not definitely
+/// installed beside anyone). The provider entries are
+/// the requirement's own lookup, which unions the
+/// trigger name, grouped by binary.
+fn conditional_trigger_definite(
+    cell_arch: &str,
+    requirer: &Parsed<'_>,
+    req: &Requirement,
+    grouped: &[(&Parsed<'_>, Vec<Capability>)],
+) -> bool {
+    let Some(trigger) = &req.trigger else {
+        return false;
+    };
+    grouped.iter().any(|(provider, caps)| {
+        arch_in_cell(cell_arch, &provider.pkg.arch)
+            && (std::ptr::eq(*provider, requirer)
+                || (requirer.target_idx.is_some() && provider.target_idx.is_none()))
+            && caps
+                .iter()
+                .any(|cap| trigger.satisfied_by(cap) == Some(true))
+    })
 }
 
 /// Whether a conditional requirement's trigger provably
@@ -3487,37 +3643,49 @@ fn judge_cell_inner(
             }
             let entries = lookup.providers_for(req, true);
             let grouped = group_providers(&entries);
-            // A conditional whose trigger cannot fire in
-            // the merged set resolves vacuously however
-            // its required capability is provided, so
-            // sole satisfaction by a plausible dropped
-            // output is not unproven there.
-            if conditional_trigger_absent(&cell.arch, req, &grouped) {
-                continue;
-            }
-            let satisfying: Vec<&Parsed<'_>> = grouped
-                .iter()
-                .filter(|(provider, caps)| {
-                    arch_in_cell(&cell.arch, &provider.pkg.arch)
-                        && req.satisfied_by_provider(caps) == Some(true)
-                        && (std::ptr::eq(*provider, requirer)
-                            || co_installable(requirer, provider, &index) == Some(true))
-                })
-                .map(|(provider, _)| *provider)
-                .collect();
-            if !satisfying.is_empty()
-                && satisfying
+            // Judge every branch that can be operative
+            // in the merged set: a conditional whose
+            // trigger cannot fire resolves vacuously
+            // however its required capability is
+            // provided, so it has no operative branch
+            // and sole satisfaction by a plausible
+            // dropped output is not unproven there; an
+            // else requirement reads its fallback branch
+            // alone then, its required branch alone when
+            // the trigger definitely fires, and either
+            // branch between those, so sole satisfaction
+            // of either operative branch by a plausible
+            // dropped output is unproven however clean
+            // the other branch is.
+            let branches = req.branches(
+                conditional_trigger_absent(&cell.arch, req, &grouped),
+                conditional_trigger_definite(&cell.arch, requirer, req, &grouped),
+            );
+            for branch in &branches {
+                let satisfying: Vec<&Parsed<'_>> = grouped
                     .iter()
-                    .all(|provider| plausible_provider_ptrs.contains(&(*provider as *const _)))
-            {
-                reason = Some(format!(
-                    "{} requires {}, which only {} provides, a plausible dropped output of {} whose source ownership the snapshot does not establish",
-                    requirer.pkg.name,
-                    req.text(),
-                    satisfying[0].pkg.name,
-                    cell.source_package
-                ));
-                break 'requirers;
+                    .filter(|(provider, caps)| {
+                        arch_in_cell(&cell.arch, &provider.pkg.arch)
+                            && branch.satisfied_by_provider(caps) == Some(true)
+                            && (std::ptr::eq(*provider, requirer)
+                                || co_installable(requirer, provider, &index) == Some(true))
+                    })
+                    .map(|(provider, _)| *provider)
+                    .collect();
+                if !satisfying.is_empty()
+                    && satisfying
+                        .iter()
+                        .all(|provider| plausible_provider_ptrs.contains(&(*provider as *const _)))
+                {
+                    reason = Some(format!(
+                        "{} requires {}, which only {} provides, a plausible dropped output of {} whose source ownership the snapshot does not establish",
+                        requirer.pkg.name,
+                        req.text(),
+                        satisfying[0].pkg.name,
+                        cell.source_package
+                    ));
+                    break 'requirers;
+                }
             }
         }
         reason
@@ -3687,15 +3855,23 @@ fn judge_cell_inner(
         }) {
             let entries = lookup.providers_for(req, true);
             let grouped = group_providers(&entries);
-            // A conditional whose trigger cannot fire in
-            // the merged set resolves vacuously, so
+            // Judge every branch that can be operative
+            // in the merged set: a conditional whose
+            // trigger cannot fire resolves vacuously, so
             // co-installability text beside a provider of
-            // its required capability hides nothing.
-            if conditional_trigger_absent(&cell.arch, req, &grouped) {
-                continue;
-            }
+            // its required capability hides nothing; an
+            // else requirement reads its fallback branch
+            // alone then, its required branch alone when
+            // the trigger definitely fires, and either
+            // branch between those.
+            let branches = req.branches(
+                conditional_trigger_absent(&cell.arch, req, &grouped),
+                conditional_trigger_definite(&cell.arch, requirer, req, &grouped),
+            );
             for (provider, caps) in &grouped {
-                if req.satisfied_by_provider(caps) == Some(true)
+                if branches
+                    .iter()
+                    .any(|branch| branch.satisfied_by_provider(caps) == Some(true))
                     && !std::ptr::eq(*provider, *requirer)
                     && arch_in_cell(&cell.arch, &provider.pkg.arch)
                     && provider.target_idx.is_some_and(|idx| survivor[idx])
@@ -4931,7 +5107,7 @@ mod tests {
     #[test]
     fn unparsable_inputs_are_unknown() {
         for bad in [
-            "(foo if bar else baz)",
+            "(foo unless bar)",
             "foo >=",
             "foo >= ",
             "foo => 1.0",
@@ -5102,15 +5278,15 @@ mod tests {
             outcome(vec![pkg("foo", "1.6-1")], vec![pkg("foo", "1.5-1"), user]),
             CheckOutcome::Pass
         );
-        // Every other rich shape stays unjudged: and,
-        // an else arm, a nested group, and a mixed
-        // shape all read Unknown on the candidate,
-        // never a guessed verdict. A different-name
-        // `with` and unversioned `with` sides are
-        // judged in `with_requirement_judges_same_provider`.
+        // Every other rich shape stays unjudged: a
+        // nested group and a mixed shape read Unknown
+        // on the candidate, never a guessed verdict. A
+        // different-name `with` and unversioned `with`
+        // sides are judged in
+        // `with_requirement_judges_same_provider`, and
+        // `and` and else branches in their own tests.
         for bad in [
-            "(bar >= 1.0 and bar < 2.0)",
-            "(bar if baz else qux)",
+            "(bar >= 1.0 unless bar < 2.0)",
             "((bar >= 1.0 with bar < 2.0))",
             "(bar >= 1.0 with bar < 2.0 or baz)",
         ] {
@@ -5681,12 +5857,12 @@ mod tests {
             outcome(vec![cand], vec![pkg("foo", "1.0-1")]),
             CheckOutcome::Unknown { .. }
         ));
-        // Else arms and mixed or nested rich shapes stay
-        // unjudged: a side carrying its own boolean
-        // operator reads Unknown on the candidate, never a
-        // guessed verdict.
+        // Mixed or nested rich shapes stay unjudged: a
+        // side carrying its own boolean operator reads
+        // Unknown on the candidate, never a guessed
+        // verdict. Else branches are judged in
+        // `else_requirement_judges_branches`.
         for bad in [
-            "(bar if baz else qux)",
             "(bar or baz if qux)",
             "(bar if baz and qux)",
             "((bar if baz))",
@@ -5900,7 +6076,7 @@ mod tests {
         let mut joint = pkg("bar", "1.0-1");
         joint.provides = vec!["baz".to_string()];
         let mut other = pkg("other", "1.0-1");
-        other.requires = vec!["(baz and qux)".to_string()];
+        other.requires = vec!["(baz unless qux)".to_string()];
         assert!(matches!(
             outcome(
                 vec![cand.clone()],
@@ -5909,7 +6085,7 @@ mod tests {
             CheckOutcome::Unknown { .. }
         ));
         let mut other = pkg("other", "1.0-1");
-        other.requires = vec!["(qux and zap)".to_string()];
+        other.requires = vec!["(qux unless zap)".to_string()];
         assert_eq!(
             outcome(vec![cand], vec![pkg("foo", "1.0-1"), joint, other]),
             CheckOutcome::Pass
@@ -6036,8 +6212,8 @@ mod tests {
         // Unknown on the candidate, never a guessed
         // verdict.
         for bad in [
-            "(bar and baz)",
-            "(bar if baz else qux)",
+            "(bar unless baz)",
+            "(bar with baz else qux)",
             "(bar with baz with qux)",
             "(bar with baz or qux)",
             "(bar with baz if qux)",
@@ -6057,6 +6233,738 @@ mod tests {
                             pkg("bar", "1.0-1"),
                             pkg("baz", "1.0-1"),
                             pkg("qux", "1.0-1")
+                        ]
+                    ),
+                    CheckOutcome::Unknown { .. }
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn and_requirement_judges_each_side() {
+        // The rich `and` shape: every side is required,
+        // each through any co-installable provider, so
+        // split providers resolve it - the exact reading
+        // that would be a false Pass for `with`. One side
+        // proven unresolvable is a proven unresolved
+        // Fail, never an unparsable Unknown.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(bar >= 2.0 and baz)".to_string()];
+        assert_eq!(
+            outcome(
+                vec![cand.clone()],
+                vec![
+                    pkg("foo", "1.0-1"),
+                    pkg("bar", "2.5-1"),
+                    pkg("baz", "1.0-1")
+                ]
+            ),
+            CheckOutcome::Pass
+        );
+        assert!(matches!(
+            outcome(
+                vec![cand.clone()],
+                vec![pkg("foo", "1.0-1"), pkg("bar", "2.5-1")]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+        assert!(matches!(
+            outcome(
+                vec![cand],
+                vec![
+                    pkg("foo", "1.0-1"),
+                    pkg("bar", "1.0-1"),
+                    pkg("baz", "1.0-1")
+                ]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+        // Three sides, a file-path side, a sibling
+        // provider, and a conflicting sole provider of
+        // one side judge as their plain forms do.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(bar and baz and qux >= 1.0)".to_string()];
+        assert_eq!(
+            outcome(
+                vec![cand.clone()],
+                vec![
+                    pkg("foo", "1.0-1"),
+                    pkg("bar", "1.0-1"),
+                    pkg("baz", "1.0-1"),
+                    pkg("qux", "1.5-1")
+                ]
+            ),
+            CheckOutcome::Pass
+        );
+        assert!(matches!(
+            outcome(
+                vec![cand],
+                vec![
+                    pkg("foo", "1.0-1"),
+                    pkg("bar", "1.0-1"),
+                    pkg("baz", "1.0-1")
+                ]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(/usr/bin/bar and baz)".to_string()];
+        let mut owner = pkg("owner", "1.0-1");
+        owner.files = vec![file("/usr/bin/bar")];
+        assert_eq!(
+            outcome(
+                vec![cand],
+                vec![pkg("foo", "1.0-1"), owner, pkg("baz", "1.0-1")]
+            ),
+            CheckOutcome::Pass
+        );
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(bar and baz)".to_string()];
+        let mut sibling = pkg("foo-lib", "2.0-1");
+        sibling.provides = vec!["bar".to_string()];
+        assert_eq!(
+            outcome(
+                vec![cand.clone(), sibling],
+                vec![
+                    pkg("foo", "1.0-1"),
+                    pkg("foo-lib", "1.0-1"),
+                    pkg("baz", "1.0-1")
+                ]
+            ),
+            CheckOutcome::Pass
+        );
+        let mut bar = pkg("bar", "1.0-1");
+        bar.conflicts = vec!["foo".to_string()];
+        assert!(matches!(
+            outcome(
+                vec![cand],
+                vec![pkg("foo", "1.0-1"), bar, pkg("baz", "1.0-1")]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+        // A survivor `and` requirement the replacement
+        // drops one side of is a proven dropped Fail,
+        // whichever side names the replaced capability;
+        // the replacement still providing it passes.
+        let mut old = pkg("foo", "1.5-1");
+        old.provides = vec!["qux".to_string()];
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["(qux and baz)".to_string()];
+        assert!(matches!(
+            outcome(
+                vec![pkg("foo", "2.0-1")],
+                vec![old.clone(), pkg("baz", "1.0-1"), user.clone()]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+        let mut user_swapped = pkg("user", "1.0-1");
+        user_swapped.requires = vec!["(baz and qux)".to_string()];
+        assert!(matches!(
+            outcome(
+                vec![pkg("foo", "2.0-1")],
+                vec![old.clone(), pkg("baz", "1.0-1"), user_swapped]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+        let mut cand = pkg("foo", "2.0-1");
+        cand.provides = vec!["qux".to_string()];
+        assert_eq!(
+            outcome(vec![cand], vec![old, pkg("baz", "1.0-1"), user]),
+            CheckOutcome::Pass
+        );
+        // Sole satisfaction of one side by a plausible
+        // dropped output is unproven; a clean provider
+        // of that side resolves it.
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["(bar and foo-tools)".to_string()];
+        let result = outcome(
+            vec![pkg("foo", "2.0-1")],
+            vec![
+                pkg("foo", "1.0-1"),
+                pkg("foo-tools", "1.0-1"),
+                pkg("bar", "1.0-1"),
+                user.clone(),
+            ],
+        );
+        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        let mut clean = pkg("tools-provider", "1.0-1");
+        clean.provides = vec!["foo-tools".to_string()];
+        assert_eq!(
+            outcome(
+                vec![pkg("foo", "2.0-1")],
+                vec![
+                    pkg("foo", "1.0-1"),
+                    pkg("foo-tools", "1.0-1"),
+                    pkg("bar", "1.0-1"),
+                    clean,
+                    user
+                ],
+            ),
+            CheckOutcome::Pass
+        );
+        // Unparsable survivor text naming the second
+        // side touches the candidate requirement and
+        // poisons the cell; text naming neither side
+        // stays lenient.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(bar and baz)".to_string()];
+        let mut other = pkg("other", "1.0-1");
+        other.requires = vec!["(baz unless qux)".to_string()];
+        assert!(matches!(
+            outcome(
+                vec![cand.clone()],
+                vec![
+                    pkg("foo", "1.0-1"),
+                    pkg("bar", "1.0-1"),
+                    pkg("baz", "1.0-1"),
+                    other
+                ]
+            ),
+            CheckOutcome::Unknown { .. }
+        ));
+        let mut other = pkg("other", "1.0-1");
+        other.requires = vec!["(qux unless zap)".to_string()];
+        assert_eq!(
+            outcome(
+                vec![cand],
+                vec![
+                    pkg("foo", "1.0-1"),
+                    pkg("bar", "1.0-1"),
+                    pkg("baz", "1.0-1"),
+                    other
+                ]
+            ),
+            CheckOutcome::Pass
+        );
+        // Replay classification: an `and` requirement
+        // recorded on a snapshot row with one side
+        // unsatisfied in the snapshot counts
+        // snapshot-broken; the same requirement on a
+        // candidate the snapshot does not carry stays a
+        // false positive.
+        let mut broken = pkg("foo", "1.0-1");
+        broken.requires = vec!["(bar and baz)".to_string()];
+        let mut broken_cand = pkg("foo", "2.0-1");
+        broken_cand.requires = vec!["(bar and baz)".to_string()];
+        let mut missing_cand = pkg("newpkg", "2.0-1");
+        missing_cand.requires = vec!["(bar and baz)".to_string()];
+        let report = replay_candidate_set(
+            "openSUSE:Factory",
+            "standard",
+            "x86_64",
+            Some(identity("replay-and")),
+            vec![broken, pkg("newpkg", "1.0-1"), pkg("bar", "1.0-1")],
+            &[
+                ReplayCase {
+                    name: "broken-and".to_string(),
+                    source_package: "foo".to_string(),
+                    candidate: vec![broken_cand],
+                    expected: ReplayExpectation::Pass,
+                },
+                ReplayCase {
+                    name: "missing-and".to_string(),
+                    source_package: "newpkg".to_string(),
+                    candidate: vec![missing_cand],
+                    expected: ReplayExpectation::Pass,
+                },
+            ],
+        );
+        assert_eq!(
+            (report.snapshot_broken, report.false_positives),
+            (1, 1),
+            "{report:?}"
+        );
+        // An equality side binds, so an `and`
+        // requirement is an exact-EVR pin in both
+        // directions, like a plain equality: the old
+        // build naming the survivor in an `and` binds
+        // it as a plausible dropped output, and a
+        // derived survivor pinning the old build in an
+        // `and` reads its broken requirement Unknown,
+        // never a proven Fail.
+        let mut old = pkg("foo", "1.0-1");
+        old.requires = vec!["(otherlib = 1.0-1 and baz)".to_string()];
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["otherlib".to_string()];
+        let result = outcome(
+            vec![pkg("foo", "2.0-1")],
+            vec![old, pkg("otherlib", "1.0-1"), pkg("baz", "1.0-1"), user],
+        );
+        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        let mut old = pkg("foo", "1.0-1");
+        old.provides = vec!["baz".to_string()];
+        let mut tools = pkg("foo-tools", "0.9-1");
+        tools.requires = vec!["(foo = 1.0-1 and baz)".to_string()];
+        let mut cand = pkg("foo", "2.0-1");
+        cand.provides = vec!["baz".to_string()];
+        let result = outcome(vec![cand], vec![old, tools]);
+        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        // Rich `and` in conflicts stays unparsable: the
+        // judged shape is a requirement shape only.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.conflicts = vec!["(bar and baz)".to_string()];
+        assert!(matches!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1")]),
+            CheckOutcome::Unknown { .. }
+        ));
+        // Mixed and nested rich shapes stay unjudged: a
+        // side carrying its own boolean operator reads
+        // Unknown on the candidate, never a guessed
+        // verdict.
+        for bad in [
+            "(bar and baz or qux)",
+            "(bar and baz with qux)",
+            "(bar and baz if qux)",
+            "(bar unless baz)",
+            "((bar and baz))",
+            "(bar and)",
+            "(and baz)",
+            "(bar and baz >= )",
+        ] {
+            let mut cand = pkg("foo", "2.0-1");
+            cand.requires = vec![bad.to_string()];
+            assert!(
+                matches!(
+                    outcome(
+                        vec![cand],
+                        vec![
+                            pkg("foo", "1.0-1"),
+                            pkg("bar", "1.0-1"),
+                            pkg("baz", "1.0-1"),
+                            pkg("qux", "1.0-1")
+                        ]
+                    ),
+                    CheckOutcome::Unknown { .. }
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn else_requirement_judges_branches() {
+        // The rich `else` shape `(bar if baz else qux)`:
+        // both branches resolving resolves it whatever
+        // the trigger, no trigger provider makes the
+        // else branch the requirement, and a definitely
+        // firing trigger makes the required branch the
+        // requirement. A trigger merely existing beside
+        // one unresolvable branch is Unknown, never a
+        // guessed verdict; both branches unresolvable
+        // is a proven Fail.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(bar >= 2.0 if baz else qux)".to_string()];
+        assert_eq!(
+            outcome(
+                vec![cand.clone()],
+                vec![
+                    pkg("foo", "1.0-1"),
+                    pkg("bar", "2.5-1"),
+                    pkg("baz", "1.0-1"),
+                    pkg("qux", "1.0-1")
+                ]
+            ),
+            CheckOutcome::Pass
+        );
+        // No trigger provider: the else branch alone
+        // judges, the required branch irrelevant either
+        // way.
+        assert_eq!(
+            outcome(
+                vec![cand.clone()],
+                vec![pkg("foo", "1.0-1"), pkg("qux", "1.0-1")]
+            ),
+            CheckOutcome::Pass
+        );
+        assert!(matches!(
+            outcome(
+                vec![cand.clone()],
+                vec![pkg("foo", "1.0-1"), pkg("bar", "2.5-1")]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+        // Trigger merely present: one branch
+        // unresolvable is Unknown in either direction,
+        // both unresolvable is a proven Fail.
+        assert!(matches!(
+            outcome(
+                vec![cand.clone()],
+                vec![
+                    pkg("foo", "1.0-1"),
+                    pkg("bar", "2.5-1"),
+                    pkg("baz", "1.0-1")
+                ]
+            ),
+            CheckOutcome::Unknown { .. }
+        ));
+        assert!(matches!(
+            outcome(
+                vec![cand.clone()],
+                vec![
+                    pkg("foo", "1.0-1"),
+                    pkg("baz", "1.0-1"),
+                    pkg("qux", "1.0-1")
+                ]
+            ),
+            CheckOutcome::Unknown { .. }
+        ));
+        assert!(matches!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1"), pkg("baz", "1.0-1")]),
+            CheckOutcome::Fail { .. }
+        ));
+        // A trigger the requirer itself satisfies
+        // definitely fires: the required branch alone
+        // judges, the else branch irrelevant either way.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(bar if foo else qux)".to_string()];
+        assert!(matches!(
+            outcome(
+                vec![cand.clone()],
+                vec![pkg("foo", "1.0-1"), pkg("qux", "1.0-1")]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+        assert_eq!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1"), pkg("bar", "1.0-1")]),
+            CheckOutcome::Pass
+        );
+        // A versioned trigger below its bound cannot
+        // fire, and a foreign-arch trigger provider
+        // cannot fire in this cell: the else branch
+        // judges.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(bar if baz >= 2.0 else qux)".to_string()];
+        assert_eq!(
+            outcome(
+                vec![cand],
+                vec![
+                    pkg("foo", "1.0-1"),
+                    pkg("baz", "1.0-1"),
+                    pkg("qux", "1.0-1")
+                ]
+            ),
+            CheckOutcome::Pass
+        );
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(bar if baz else qux)".to_string()];
+        let mut foreign_baz = pkg("baz", "1.0-1");
+        foreign_baz.arch = "aarch64".to_string();
+        assert_eq!(
+            outcome(
+                vec![cand],
+                vec![pkg("foo", "1.0-1"), foreign_baz, pkg("qux", "1.0-1")]
+            ),
+            CheckOutcome::Pass
+        );
+        // A file-path else branch and a sibling provider
+        // of the required branch judge as their plain
+        // forms do.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(bar if baz else /usr/bin/qux)".to_string()];
+        let mut owner = pkg("owner", "1.0-1");
+        owner.files = vec![file("/usr/bin/qux")];
+        assert_eq!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1"), owner]),
+            CheckOutcome::Pass
+        );
+        let mut cand = pkg("foo", "2.0-1");
+        cand.requires = vec!["(bar if baz else qux)".to_string()];
+        let mut sibling = pkg("foo-lib", "2.0-1");
+        sibling.provides = vec!["bar".to_string()];
+        assert_eq!(
+            outcome(
+                vec![cand, sibling],
+                vec![
+                    pkg("foo", "1.0-1"),
+                    pkg("foo-lib", "1.0-1"),
+                    pkg("baz", "1.0-1"),
+                    pkg("qux", "1.0-1")
+                ]
+            ),
+            CheckOutcome::Pass
+        );
+        // A survivor else requirement whose else branch
+        // the replacement drops, with no trigger
+        // provider, is a proven dropped Fail; the
+        // replacement still providing it passes. With
+        // the trigger merely present the same drop is
+        // Unknown, and with the trigger definitely
+        // firing through the replacement a dropped
+        // required branch fails proven however the else
+        // branch resolves.
+        let mut old = pkg("foo", "1.0-1");
+        old.provides = vec!["qux".to_string()];
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["(bar if baz else qux)".to_string()];
+        assert!(matches!(
+            outcome(
+                vec![pkg("foo", "2.0-1")],
+                vec![old.clone(), pkg("bar", "1.0-1"), user.clone()]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+        let mut cand = pkg("foo", "2.0-1");
+        cand.provides = vec!["qux".to_string()];
+        assert_eq!(
+            outcome(
+                vec![cand],
+                vec![old.clone(), pkg("bar", "1.0-1"), user.clone()]
+            ),
+            CheckOutcome::Pass
+        );
+        assert!(matches!(
+            outcome(
+                vec![pkg("foo", "2.0-1")],
+                vec![old, pkg("bar", "1.0-1"), pkg("baz", "1.0-1"), user]
+            ),
+            CheckOutcome::Unknown { .. }
+        ));
+        let mut old = pkg("foo", "1.0-1");
+        old.provides = vec!["bar".to_string()];
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["(bar if foo else qux)".to_string()];
+        assert!(matches!(
+            outcome(
+                vec![pkg("foo", "2.0-1")],
+                vec![old, pkg("qux", "1.0-1"), user]
+            ),
+            CheckOutcome::Fail { .. }
+        ));
+        // Sole satisfaction of either branch by a
+        // plausible dropped output is unproven while
+        // that branch can be the operative one: the
+        // else branch beside a clean required branch
+        // and a present trigger, the else branch with
+        // no trigger provider at all, and the required
+        // branch beside a clean else branch. A clean
+        // provider of the dropped branch resolves it.
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["(bar if baz else foo-tools)".to_string()];
+        let result = outcome(
+            vec![pkg("foo", "2.0-1")],
+            vec![
+                pkg("foo", "1.0-1"),
+                pkg("foo-tools", "1.0-1"),
+                pkg("bar", "1.0-1"),
+                pkg("baz", "1.0-1"),
+                user.clone(),
+            ],
+        );
+        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        let result = outcome(
+            vec![pkg("foo", "2.0-1")],
+            vec![pkg("foo", "1.0-1"), pkg("foo-tools", "1.0-1"), user.clone()],
+        );
+        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        let mut clean = pkg("tools-provider", "1.0-1");
+        clean.provides = vec!["foo-tools".to_string()];
+        assert_eq!(
+            outcome(
+                vec![pkg("foo", "2.0-1")],
+                vec![
+                    pkg("foo", "1.0-1"),
+                    pkg("foo-tools", "1.0-1"),
+                    pkg("bar", "1.0-1"),
+                    pkg("baz", "1.0-1"),
+                    clean,
+                    user
+                ],
+            ),
+            CheckOutcome::Pass
+        );
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["(foo-tools if baz else qux)".to_string()];
+        let result = outcome(
+            vec![pkg("foo", "2.0-1")],
+            vec![
+                pkg("foo", "1.0-1"),
+                pkg("foo-tools", "1.0-1"),
+                pkg("baz", "1.0-1"),
+                pkg("qux", "1.0-1"),
+                user,
+            ],
+        );
+        assert!(matches!(result, CheckOutcome::Unknown { .. }), "{result:?}");
+        // Unparsable provide text naming a judged
+        // survivor else requirement's trigger hides
+        // which branch is operative: Unknown. The same
+        // text beside an else requirement this cell
+        // does not judge poisons nothing.
+        let mut other = pkg("other", "1.0-1");
+        other.provides = vec!["(baz or zap)".to_string()];
+        let mut old = pkg("foo", "1.0-1");
+        old.provides = vec!["bar".to_string()];
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["(bar if baz else qux)".to_string()];
+        assert!(matches!(
+            outcome(
+                vec![pkg("foo", "2.0-1")],
+                vec![old, pkg("qux", "1.0-1"), user.clone(), other.clone()]
+            ),
+            CheckOutcome::Unknown { .. }
+        ));
+        assert_eq!(
+            outcome(
+                vec![pkg("foo", "2.0-1")],
+                vec![
+                    pkg("foo", "1.0-1"),
+                    pkg("bar", "1.0-1"),
+                    pkg("qux", "1.0-1"),
+                    user,
+                    other
+                ]
+            ),
+            CheckOutcome::Pass
+        );
+        // Unparsable co-installability text beside the
+        // surviving provider of either branch of a
+        // judged else requirement poisons the cell: the
+        // pair-scoped arm reads both branches.
+        let mut old = pkg("foo", "1.0-1");
+        old.provides = vec!["baz".to_string()];
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["(baz if qux else zap)".to_string()];
+        let mut provider = pkg("provider", "1.0-1");
+        provider.provides = vec!["baz".to_string()];
+        assert_eq!(
+            outcome(
+                vec![pkg("foo", "2.0-1")],
+                vec![
+                    old.clone(),
+                    user.clone(),
+                    provider.clone(),
+                    pkg("qux", "1.0-1"),
+                    pkg("zap", "1.0-1")
+                ]
+            ),
+            CheckOutcome::Pass
+        );
+        provider.conflicts = vec!["(user unless zap)".to_string()];
+        assert!(matches!(
+            outcome(
+                vec![pkg("foo", "2.0-1")],
+                vec![
+                    old.clone(),
+                    user.clone(),
+                    provider,
+                    pkg("qux", "1.0-1"),
+                    pkg("zap", "1.0-1")
+                ]
+            ),
+            CheckOutcome::Unknown { .. }
+        ));
+        let mut provider = pkg("provider", "1.0-1");
+        provider.provides = vec!["zap".to_string()];
+        provider.conflicts = vec!["(user unless baz)".to_string()];
+        assert!(matches!(
+            outcome(
+                vec![pkg("foo", "2.0-1")],
+                vec![
+                    old,
+                    user,
+                    pkg("baz", "1.0-1"),
+                    provider,
+                    pkg("qux", "1.0-1")
+                ]
+            ),
+            CheckOutcome::Unknown { .. }
+        ));
+        // Replay classification: a self-triggered else
+        // requirement recorded on a snapshot row with
+        // its required branch unsatisfied in the
+        // snapshot counts snapshot-broken; the same
+        // shape on a candidate the snapshot does not
+        // carry stays a false positive.
+        let mut broken = pkg("foo", "1.0-1");
+        broken.requires = vec!["(bar if foo else qux)".to_string()];
+        let mut broken_cand = pkg("foo", "2.0-1");
+        broken_cand.requires = vec!["(bar if foo else qux)".to_string()];
+        let mut missing_cand = pkg("newpkg", "2.0-1");
+        missing_cand.requires = vec!["(bar if newpkg else qux)".to_string()];
+        let report = replay_candidate_set(
+            "openSUSE:Factory",
+            "standard",
+            "x86_64",
+            Some(identity("replay-else")),
+            vec![broken, pkg("newpkg", "1.0-1"), pkg("qux", "1.0-1")],
+            &[
+                ReplayCase {
+                    name: "broken-else".to_string(),
+                    source_package: "foo".to_string(),
+                    candidate: vec![broken_cand],
+                    expected: ReplayExpectation::Pass,
+                },
+                ReplayCase {
+                    name: "missing-else".to_string(),
+                    source_package: "newpkg".to_string(),
+                    candidate: vec![missing_cand],
+                    expected: ReplayExpectation::Pass,
+                },
+            ],
+        );
+        assert_eq!(
+            (report.snapshot_broken, report.false_positives),
+            (1, 1),
+            "{report:?}"
+        );
+        // An else requirement is not an exact-EVR pin:
+        // the old build naming the survivor only in an
+        // else branch does not bind it as a plausible
+        // dropped output.
+        let mut old = pkg("foo", "1.0-1");
+        old.requires = vec!["(bar if baz else otherlib = 1.0-1)".to_string()];
+        let mut user = pkg("user", "1.0-1");
+        user.requires = vec!["otherlib".to_string()];
+        assert_eq!(
+            outcome(
+                vec![pkg("foo", "2.0-1")],
+                vec![
+                    old,
+                    pkg("otherlib", "1.0-1"),
+                    pkg("bar", "1.0-1"),
+                    pkg("baz", "1.0-1"),
+                    user
+                ],
+            ),
+            CheckOutcome::Pass
+        );
+        // Rich else in conflicts stays unparsable: the
+        // judged shape is a requirement shape only.
+        let mut cand = pkg("foo", "2.0-1");
+        cand.conflicts = vec!["(bar if baz else qux)".to_string()];
+        assert!(matches!(
+            outcome(vec![cand], vec![pkg("foo", "1.0-1")]),
+            CheckOutcome::Unknown { .. }
+        ));
+        // Mixed and nested rich shapes stay unjudged: a
+        // side carrying its own boolean operator, an
+        // else arm with no trigger, and a second else
+        // arm all read Unknown on the candidate, never
+        // a guessed verdict.
+        for bad in [
+            "(bar else qux)",
+            "(bar if baz else qux else zap)",
+            "(bar if baz else qux or zap)",
+            "(bar or baz if qux else zap)",
+            "((bar if baz else qux))",
+            "(bar if baz else)",
+            "(bar if else qux)",
+            "(bar if baz else qux >= )",
+        ] {
+            let mut cand = pkg("foo", "2.0-1");
+            cand.requires = vec![bad.to_string()];
+            assert!(
+                matches!(
+                    outcome(
+                        vec![cand],
+                        vec![
+                            pkg("foo", "1.0-1"),
+                            pkg("bar", "1.0-1"),
+                            pkg("baz", "1.0-1"),
+                            pkg("qux", "1.0-1"),
+                            pkg("zap", "1.0-1")
                         ]
                     ),
                     CheckOutcome::Unknown { .. }
@@ -8140,7 +9048,7 @@ mod tests {
         judged.target_identity = Some(identity("dup-cand"));
         invalid.push(judged);
         let mut unparsable = pkg("foo", "2.0-1");
-        unparsable.requires = vec!["(a if b else c)".to_string()];
+        unparsable.requires = vec!["(a unless b)".to_string()];
         let mut judged = cell(vec![unparsable], vec![pkg("foo", "1.0-1")]);
         judged.target_identity = Some(identity("unparsable-cand"));
         invalid.push(judged);
