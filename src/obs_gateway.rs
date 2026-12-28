@@ -9079,8 +9079,13 @@ mod workflow_reviewers_tests {
         }
 
         // A minimal RPM: lead, empty signature header, main
-        // header with identity, provides and file tags.
-        fn candidate_rpm() -> Vec<u8> {
+        // header with identity, provides and file tags. The
+        // candidate (1.0, two files) and the co-owning target
+        // row (0.9, the one repodata file) share the shape:
+        // geectl 0.5.6 fills co-owner file identity from the
+        // target RPM header, so the target row's bytes ride
+        // the fake too and its pkgid must verify.
+        fn libfoo_rpm(version: &str, basenames: &[&str]) -> Vec<u8> {
             let mut store: Vec<u8> = Vec::new();
             let mut entries: Vec<(u32, u32, u32, u32)> = Vec::new();
             fn put_string(
@@ -9108,7 +9113,7 @@ mod workflow_reviewers_tests {
                 entries.push((tag, 8, offset, values.len() as u32));
             }
             put_string(&mut store, &mut entries, 1000, "libfoo1");
-            put_string(&mut store, &mut entries, 1001, "1.0");
+            put_string(&mut store, &mut entries, 1001, version);
             put_string(&mut store, &mut entries, 1002, "1");
             put_string(&mut store, &mut entries, 1022, "x86_64");
             put_array(
@@ -9117,34 +9122,40 @@ mod workflow_reviewers_tests {
                 1047,
                 &["libfoo1", "libfoo.so.1()(64bit)"],
             );
-            put_array(&mut store, &mut entries, 1117, &["libfoo.so.1", "libfoo"]);
+            put_array(&mut store, &mut entries, 1117, basenames);
             put_array(&mut store, &mut entries, 1118, &["/usr/lib64/"]);
             // DIRINDEXES (int32), FILEMODES (int16), FILEFLAGS (int32).
             while !store.len().is_multiple_of(4) {
                 store.push(0);
             }
+            let count = basenames.len() as u32;
             let offset = store.len() as u32;
-            for index in [0i32, 0] {
-                store.extend_from_slice(&index.to_be_bytes());
+            for _ in basenames {
+                store.extend_from_slice(&0i32.to_be_bytes());
             }
-            entries.push((1116, 4, offset, 2));
+            entries.push((1116, 4, offset, count));
             let offset = store.len() as u32;
-            for mode in [0o100644u16, 0o040755] {
+            for at in 0..basenames.len() {
+                let mode: u16 = if at == 0 { 0o100644 } else { 0o040755 };
                 store.extend_from_slice(&(mode as i16).to_be_bytes());
             }
-            entries.push((1030, 3, offset, 2));
+            entries.push((1030, 3, offset, count));
             while !store.len().is_multiple_of(4) {
                 store.push(0);
             }
             let offset = store.len() as u32;
-            for flag in [0i32, 0] {
-                store.extend_from_slice(&flag.to_be_bytes());
+            for _ in basenames {
+                store.extend_from_slice(&0i32.to_be_bytes());
             }
-            entries.push((1037, 4, offset, 2));
-            put_array(&mut store, &mut entries, 1036, &["", ""]);
-            put_array(&mut store, &mut entries, 1039, &["root", "root"]);
-            put_array(&mut store, &mut entries, 1040, &["root", "root"]);
-            put_array(&mut store, &mut entries, 1035, &["aaa111", ""]);
+            entries.push((1037, 4, offset, count));
+            let blank = vec![""; basenames.len()];
+            let root = vec!["root"; basenames.len()];
+            let mut digests = vec![""; basenames.len()];
+            digests[0] = "aaa111";
+            put_array(&mut store, &mut entries, 1036, &blank);
+            put_array(&mut store, &mut entries, 1039, &root);
+            put_array(&mut store, &mut entries, 1040, &root);
+            put_array(&mut store, &mut entries, 1035, &digests);
             let write_header =
                 |out: &mut Vec<u8>, entries: &[(u32, u32, u32, u32)], store: &[u8]| {
                     out.extend_from_slice(&[0x8e, 0xad, 0xe8, 0x01, 0, 0, 0, 0]);
@@ -9166,38 +9177,49 @@ mod workflow_reviewers_tests {
             out
         }
 
-        let primary = concat!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
-            "<metadata xmlns=\"http://linux.duke.edu/metadata/common\" xmlns:rpm=\"http://linux.duke.edu/metadata/rpm\" packages=\"3\">",
-            "<package type=\"rpm\"><name>libfoo1</name><arch>x86_64</arch>",
-            "<version epoch=\"0\" ver=\"0.9\" rel=\"1\"/>",
-            "<checksum type=\"sha256\" pkgid=\"YES\">aaa</checksum>",
-            "<location href=\"x86_64/libfoo1-0.9-1.x86_64.rpm\"/>",
-            "<format><rpm:provides><rpm:entry name=\"libfoo1\" flags=\"EQ\" epoch=\"0\" ver=\"0.9\" rel=\"1\"/><rpm:entry name=\"libfoo.so.1()(64bit)\"/></rpm:provides>",
-            "<file>/usr/lib64/libfoo.so.1</file></format></package>",
-            "<package type=\"rpm\"><name>glibc</name><arch>x86_64</arch>",
-            "<version epoch=\"0\" ver=\"2.40\" rel=\"1\"/>",
-            "<checksum type=\"sha256\" pkgid=\"YES\">bbb</checksum>",
-            "<location href=\"x86_64/glibc-2.40-1.x86_64.rpm\"/>",
-            "<format><rpm:provides><rpm:entry name=\"glibc\" flags=\"EQ\" epoch=\"0\" ver=\"2.40\" rel=\"1\"/><rpm:entry name=\"libc.so.6()(64bit)\"/></rpm:provides></format></package>",
-            "<package type=\"rpm\"><name>bar</name><arch>x86_64</arch>",
-            "<version epoch=\"0\" ver=\"3.0\" rel=\"1\"/>",
-            "<checksum type=\"sha256\" pkgid=\"YES\">ccc</checksum>",
-            "<location href=\"x86_64/bar-3.0-1.x86_64.rpm\"/>",
-            "<format><rpm:provides><rpm:entry name=\"bar\" flags=\"EQ\" epoch=\"0\" ver=\"3.0\" rel=\"1\"/></rpm:provides>",
-            "<rpm:requires><rpm:entry name=\"libfoo.so.1()(64bit)\"/></rpm:requires></format></package>",
-            "</metadata>"
+        let target_rpm = libfoo_rpm("0.9", &["libfoo.so.1"]);
+        let target_pkgid = sha2::Sha256::digest(&target_rpm)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let primary = format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+                "<metadata xmlns=\"http://linux.duke.edu/metadata/common\" xmlns:rpm=\"http://linux.duke.edu/metadata/rpm\" packages=\"3\">",
+                "<package type=\"rpm\"><name>libfoo1</name><arch>x86_64</arch>",
+                "<version epoch=\"0\" ver=\"0.9\" rel=\"1\"/>",
+                "<checksum type=\"sha256\" pkgid=\"YES\">{}</checksum>",
+                "<location href=\"x86_64/libfoo1-0.9-1.x86_64.rpm\"/>",
+                "<format><rpm:provides><rpm:entry name=\"libfoo1\" flags=\"EQ\" epoch=\"0\" ver=\"0.9\" rel=\"1\"/><rpm:entry name=\"libfoo.so.1()(64bit)\"/></rpm:provides>",
+                "<file>/usr/lib64/libfoo.so.1</file></format></package>",
+                "<package type=\"rpm\"><name>glibc</name><arch>x86_64</arch>",
+                "<version epoch=\"0\" ver=\"2.40\" rel=\"1\"/>",
+                "<checksum type=\"sha256\" pkgid=\"YES\">bbb</checksum>",
+                "<location href=\"x86_64/glibc-2.40-1.x86_64.rpm\"/>",
+                "<format><rpm:provides><rpm:entry name=\"glibc\" flags=\"EQ\" epoch=\"0\" ver=\"2.40\" rel=\"1\"/><rpm:entry name=\"libc.so.6()(64bit)\"/></rpm:provides></format></package>",
+                "<package type=\"rpm\"><name>bar</name><arch>x86_64</arch>",
+                "<version epoch=\"0\" ver=\"3.0\" rel=\"1\"/>",
+                "<checksum type=\"sha256\" pkgid=\"YES\">ccc</checksum>",
+                "<location href=\"x86_64/bar-3.0-1.x86_64.rpm\"/>",
+                "<format><rpm:provides><rpm:entry name=\"bar\" flags=\"EQ\" epoch=\"0\" ver=\"3.0\" rel=\"1\"/></rpm:provides>",
+                "<rpm:requires><rpm:entry name=\"libfoo.so.1()(64bit)\"/></rpm:requires></format></package>",
+                "</metadata>"
+            ),
+            target_pkgid
         );
-        let filelists = concat!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
-            "<filelists xmlns=\"http://linux.duke.edu/metadata/filelists\" packages=\"3\">",
-            "<package pkgid=\"aaa\" name=\"libfoo1\" arch=\"x86_64\"><version epoch=\"0\" ver=\"0.9\" rel=\"1\"/>",
-            "<file>/usr/lib64/libfoo.so.1</file></package>",
-            "<package pkgid=\"bbb\" name=\"glibc\" arch=\"x86_64\"><version epoch=\"0\" ver=\"2.40\" rel=\"1\"/>",
-            "<file>/usr/lib64/libc.so.6</file></package>",
-            "<package pkgid=\"ccc\" name=\"bar\" arch=\"x86_64\"><version epoch=\"0\" ver=\"3.0\" rel=\"1\"/>",
-            "<file>/usr/bin/bar</file></package>",
-            "</filelists>"
+        let filelists = format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+                "<filelists xmlns=\"http://linux.duke.edu/metadata/filelists\" packages=\"3\">",
+                "<package pkgid=\"{}\" name=\"libfoo1\" arch=\"x86_64\"><version epoch=\"0\" ver=\"0.9\" rel=\"1\"/>",
+                "<file>/usr/lib64/libfoo.so.1</file></package>",
+                "<package pkgid=\"bbb\" name=\"glibc\" arch=\"x86_64\"><version epoch=\"0\" ver=\"2.40\" rel=\"1\"/>",
+                "<file>/usr/lib64/libc.so.6</file></package>",
+                "<package pkgid=\"ccc\" name=\"bar\" arch=\"x86_64\"><version epoch=\"0\" ver=\"3.0\" rel=\"1\"/>",
+                "<file>/usr/bin/bar</file></package>",
+                "</filelists>"
+            ),
+            target_pkgid
         );
         let primary_zst = zstd::stream::encode_all(primary.as_bytes(), 3).unwrap();
         let sha512 = |bytes: &[u8]| {
@@ -9236,7 +9258,11 @@ mod workflow_reviewers_tests {
                 (
                     "https://api.opensuse.org/build/home:alice/standard/x86_64/foo/libfoo1-1.0-1.x86_64.rpm"
                         .to_string(),
-                    candidate_rpm(),
+                    libfoo_rpm("1.0", &["libfoo.so.1", "libfoo"]),
+                ),
+                (
+                    format!("{base}/x86_64/libfoo1-0.9-1.x86_64.rpm"),
+                    target_rpm,
                 ),
                 (format!("{base}/repodata/repomd.xml"), repomd.into_bytes()),
                 (format!("{base}/repodata/abc-primary.xml.zst"), primary_zst),
@@ -9271,6 +9297,20 @@ mod workflow_reviewers_tests {
         assert_eq!(file.mode.as_deref(), Some("100644"));
         assert_eq!(file.owner.as_deref(), Some("root"));
         assert_eq!(cell.target.len(), 3, "{cell:?}");
+        // The co-owning target row carries the per-file
+        // identity geectl read from its RPM header, not the
+        // repodata-only row: same digest, mode and owner as
+        // the candidate file it co-owns.
+        let target = cell
+            .target
+            .iter()
+            .find(|binary| binary.name == "libfoo1")
+            .expect("target libfoo1 row");
+        assert_eq!(target.files.len(), 1, "{target:?}");
+        assert_eq!(target.files[0].path, "/usr/lib64/libfoo.so.1");
+        assert_eq!(target.files[0].digest.as_deref(), Some("aaa111"));
+        assert_eq!(target.files[0].mode.as_deref(), Some("100644"));
+        assert_eq!(target.files[0].owner.as_deref(), Some("root"));
         let identity = cell.target_identity.as_ref().expect("identity carried");
         assert_eq!(identity.project, "openSUSE:Tumbleweed");
         assert_eq!(identity.repository, "standard");
