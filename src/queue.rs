@@ -25202,6 +25202,73 @@ mod tests {
     }
 
     #[test]
+    fn container_targets_appends_only_distinct_nonempty_extras() {
+        // The stop identity set: derived name, recorded id and
+        // name, then each distinct extra target in order. An
+        // empty extra names nothing, and an extra aliasing the
+        // derived name, a slot, or an earlier extra stands once.
+        let mut spawn = SpawnRecord::new("run-a", "cid-a", "renamed-a", "/srv/work");
+        spawn.extra_container_targets = vec![
+            String::new(),
+            "cid-x".to_string(),
+            "cid-a".to_string(),
+            "renamed-a".to_string(),
+            "freshcrab-worker-run-a".to_string(),
+            "cid-x".to_string(),
+            "cid-y".to_string(),
+        ];
+        assert_eq!(
+            spawn.container_targets(),
+            Some(vec![
+                "freshcrab-worker-run-a".to_string(),
+                "cid-a".to_string(),
+                "renamed-a".to_string(),
+                "cid-x".to_string(),
+                "cid-y".to_string(),
+            ])
+        );
+        // Extras alone beside no recorded slot still join the
+        // derived name, empties and repeats dropped.
+        let mut spawn = SpawnRecord::new_muse("run-a", "/srv/handover/a.json", "/srv/work");
+        spawn.extra_container_targets =
+            vec!["cid-x".to_string(), String::new(), "cid-x".to_string()];
+        assert_eq!(
+            spawn.container_targets(),
+            Some(vec![
+                "freshcrab-worker-run-a".to_string(),
+                "cid-x".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn identity_resolution_reads_extra_only_handover_past_empties() {
+        // The one recorded path may stand only in the extra
+        // set, behind empty entries and beside an empty or
+        // absent primary: empties name nothing, so the extra
+        // path is the single handover identity.
+        let mut spawn = SpawnRecord::new_muse("run-a", "", "/srv/work");
+        spawn.extra_handover_paths = vec![
+            String::new(),
+            "/srv/handover/b.json".to_string(),
+            "/srv/handover/b.json".to_string(),
+        ];
+        assert_eq!(
+            spawn.identity_resolution(),
+            IdentityResolution::Handover("/srv/handover/b.json")
+        );
+        assert_eq!(
+            spawn.handover_paths(),
+            vec!["/srv/handover/b.json".to_string()]
+        );
+        spawn.handover_path = None;
+        assert_eq!(
+            spawn.identity_resolution(),
+            IdentityResolution::Handover("/srv/handover/b.json")
+        );
+    }
+
+    #[test]
     fn extra_identity_serde_round_trip_and_old_records_load() {
         // Extra identity sets persist; records written before
         // the fields existed load with empty sets.
