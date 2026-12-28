@@ -10833,4 +10833,73 @@ mod tests {
             "view was: {view}"
         );
     }
+    fn predicate_batch() -> BatchRecord {
+        serde_json::from_value(serde_json::json!({
+            "id": "batch-predicate",
+            "devel_project": "KDE:Gear",
+            "factory_version": "1.0",
+            "upstream_version": "2.0",
+            "members": ["foo"],
+            "status": "pending",
+            "created_at": "100",
+            "updated_at": "100"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn batch_held_filing_requires_testing_mark_and_pending_filing() {
+        // Both legs stand: the batch filing is held.
+        let mut held = predicate_batch();
+        held.testing = true;
+        held.pending_filing = Some(submit_filing("tree".to_string()));
+        assert!(batch_held_filing(&held));
+        // The testing mark alone holds nothing: no filing was
+        // recorded for the batch.
+        let mut mark_only = predicate_batch();
+        mark_only.testing = true;
+        assert!(!batch_held_filing(&mark_only));
+        // A recorded filing alone is a live filing, not a held
+        // one: the batch was never marked for testing review.
+        let mut filing_only = predicate_batch();
+        filing_only.pending_filing = Some(submit_filing("tree".to_string()));
+        assert!(!batch_held_filing(&filing_only));
+        // Neither leg: nothing held.
+        assert!(!batch_held_filing(&predicate_batch()));
+        // The selector returns exactly the held batch, with its
+        // filing.
+        let batches = vec![mark_only, held, filing_only];
+        let selected = held_batch_filings(&batches);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].0.id, "batch-predicate");
+        assert_eq!(selected[0].1.kind, "submit");
+    }
+
+    #[test]
+    fn batch_in_progress_reads_lock_or_unfinished_spawn() {
+        // Neither leg: the batch is not running.
+        assert!(!batch_in_progress(&predicate_batch()));
+        // An unfinished spawn beside no lock is a run in
+        // progress.
+        let mut spawning = predicate_batch();
+        spawning.spawn_record = Some(crate::queue::SpawnRecord::new(
+            "run-1", "cid", "worker", ".",
+        ));
+        assert!(batch_in_progress(&spawning));
+        // A finished spawn beside no lock is filing evidence,
+        // not a live run.
+        let mut finished = predicate_batch();
+        let mut spawn = crate::queue::SpawnRecord::new("run-1", "cid", "worker", ".");
+        spawn.finished = true;
+        finished.spawn_record = Some(spawn);
+        assert!(!batch_in_progress(&finished));
+        // The assignment lock alone is a run in progress, even
+        // beside a finished spawn.
+        let mut locked = finished.clone();
+        locked.lock = Some(ItemLock::new("worker", 100));
+        assert!(batch_in_progress(&locked));
+        // The selector returns exactly the running batches.
+        let batches = vec![predicate_batch(), spawning, finished, locked];
+        assert_eq!(in_progress_batches(&batches).len(), 2);
+    }
 }
