@@ -8,6 +8,7 @@ from harness import (
     child_environment,
     evidence_from_status,
     gate_tree,
+    loopback_opener,
     merge_legs,
     parse_build_result,
     parse_env_file,
@@ -266,6 +267,66 @@ class FactorySeed(unittest.TestCase):
                                       f"{package}.spec")])
         again = seed_factory(fake, PKGS, "consumer-devel", "Admin")
         self.assertEqual(again["state"], "proven")
+
+
+class LoopbackRedirectRefusal(unittest.TestCase):
+    def test_redirect_never_followed(self):
+        # A loopback endpoint answering 302 to a foreign host
+        # must not carry the request or its Authorization
+        # header there: the opener refuses the redirect.
+        import http.server
+        import threading
+        import urllib.error
+        import urllib.request
+
+        hits = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.headers.get("Authorization"))
+                self.send_response(302)
+                self.send_header(
+                    "Location", "http://127.0.0.1:9/foreign")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever,
+                                  daemon=True)
+        thread.start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{server.server_port}/redir")
+            req.add_header("Authorization", "Basic local-dev")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                loopback_opener().open(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 302)
+            self.assertEqual(hits, ["Basic local-dev"])
+        finally:
+            server.shutdown()
+
+    def test_rpmcrab_unparsable_report_fails(self):
+        import tempfile
+
+        class Fake:
+            def list_build_files(self, *args):
+                return 200, (b'<binarylist><binary '
+                             b'filename="x-1.0-1.noarch.rpm"/>'
+                             b"</binarylist>")
+
+            def get_build_file(self, *args):
+                return 200, b"rpm-bytes"
+
+        with tempfile.TemporaryDirectory() as root:
+            watcher = StubWatcher(root, Fake(), "freshcrab", {},
+                                  rpmcrab_bin="/bin/false")
+            with self.assertRaises(ValueError):
+                watcher._rpmcrab(
+                    root, "branch", "x",
+                    [{"repository": "standard", "arch": "x86_64"}],
+                    [])
 
 
 class DevelFixture(unittest.TestCase):
