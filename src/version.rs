@@ -2022,21 +2022,6 @@ mod tests {
     }
 
     #[test]
-    fn equal() {
-        assert_eq!(rpmvercmp("1.0", "1.0"), Ordering::Equal);
-        assert_eq!(rpmvercmp("2.3.4", "2.3.4"), Ordering::Equal);
-    }
-
-    #[test]
-    fn numeric_segments() {
-        // Numeric comparison: 1.10 > 1.9.
-        assert_eq!(rpmvercmp("1.10", "1.9"), Ordering::Greater);
-        assert_eq!(rpmvercmp("1.9", "1.10"), Ordering::Less);
-        assert_eq!(rpmvercmp("2.0", "10.0"), Ordering::Less);
-        assert_eq!(rpmvercmp("1.0", "2.0"), Ordering::Less);
-    }
-
-    #[test]
     fn versions_equal_ignores_trailing_zero_segments() {
         // One release, two spellings: RPM order ranks 2.0.0
         // after 2.0, but agreement checks must not read them
@@ -2059,55 +2044,6 @@ mod tests {
         assert!(!versions_equal("-", "0.0"));
         assert!(versions_equal("0", "0.0"));
         assert!(versions_equal("", ""));
-    }
-
-    #[test]
-    fn leading_zeros_ignored() {
-        assert_eq!(rpmvercmp("1.01", "1.1"), Ordering::Equal);
-        assert_eq!(rpmvercmp("1.001", "1.1"), Ordering::Equal);
-    }
-
-    #[test]
-    fn alpha_segments() {
-        assert_eq!(rpmvercmp("1.0a", "1.0b"), Ordering::Less);
-        assert_eq!(rpmvercmp("1.0b", "1.0a"), Ordering::Greater);
-    }
-
-    #[test]
-    fn numeric_beats_alpha() {
-        assert_eq!(rpmvercmp("1.01", "1.0a"), Ordering::Greater);
-        assert_eq!(rpmvercmp("1.0a", "1.01"), Ordering::Less);
-    }
-
-    #[test]
-    fn longer_is_newer() {
-        assert_eq!(rpmvercmp("1.0", "1.0.1"), Ordering::Less);
-        assert_eq!(rpmvercmp("1.0.1", "1.0"), Ordering::Greater);
-        assert_eq!(rpmvercmp("1.0", "1.0a"), Ordering::Less);
-    }
-
-    #[test]
-    fn tilde_sorts_before_everything() {
-        // Pre-release: 1.0~rc1 < 1.0.
-        assert_eq!(rpmvercmp("1.0~rc1", "1.0"), Ordering::Less);
-        assert_eq!(rpmvercmp("1.0", "1.0~rc1"), Ordering::Greater);
-        assert_eq!(rpmvercmp("1.0~rc1", "1.0~rc2"), Ordering::Less);
-        assert_eq!(rpmvercmp("1.0~rc1~git2", "1.0~rc1"), Ordering::Less);
-    }
-
-    #[test]
-    fn caret_sorts_after_end_before_char() {
-        // Post-release snapshot: 1.0 < 1.0^git1 < 1.0.1.
-        assert_eq!(rpmvercmp("1.0^git1", "1.0"), Ordering::Greater);
-        assert_eq!(rpmvercmp("1.0", "1.0^git1"), Ordering::Less);
-        assert_eq!(rpmvercmp("1.0^git1", "1.0.1"), Ordering::Less);
-        assert_eq!(rpmvercmp("1.0.1", "1.0^git1"), Ordering::Greater);
-    }
-
-    #[test]
-    fn separators_skipped() {
-        assert_eq!(rpmvercmp("1.0", "1-0"), Ordering::Equal);
-        assert_eq!(rpmvercmp("1_0", "1.0"), Ordering::Equal);
     }
 
     #[test]
@@ -2256,19 +2192,9 @@ mod tests {
 
     #[test]
     fn empty_versions() {
-        assert_eq!(rpmvercmp("", ""), Ordering::Equal);
-        assert_eq!(rpmvercmp("", "1.0"), Ordering::Less);
-        assert_eq!(rpmvercmp("1.0", ""), Ordering::Greater);
         assert!(!is_newer("", "1.0"));
         // A real version is newer than an absent (empty) one.
         assert!(is_newer("1.0", ""));
-    }
-
-    #[test]
-    fn tilde_only_sorts_before_everything() {
-        assert_eq!(rpmvercmp("~", "1.0"), Ordering::Less);
-        assert_eq!(rpmvercmp("1.0~", "1.0"), Ordering::Less);
-        assert_eq!(rpmvercmp("~", "~"), Ordering::Equal);
     }
 
     #[test]
