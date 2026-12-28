@@ -17747,6 +17747,43 @@ mod tests {
     }
 
     #[test]
+    fn tree_reread_auth_failure_names_the_forge_that_was_read() {
+        // The auth stop must name the token that failed: a
+        // Gitea-arm tree re-read names Gitea, every other
+        // filing kind names OBS. Naming the wrong forge sends
+        // the operator to rotate a working token while the
+        // broken one keeps failing.
+        let dry = live();
+        let mut queue = test_queue();
+        let entry = stamped_entry();
+        for (filing, forge) in [
+            (maintenance_gitea_filing("tree".to_string()), "Gitea"),
+            (submit_filing("tree".to_string()), "OBS"),
+            (maintenance_obs_filing("tree".to_string()), "OBS"),
+        ] {
+            let outcome = tree_reread_failure(
+                &mut queue,
+                &entry,
+                &filing,
+                GeectlError::new(ErrorKind::AuthFailed, "unauthorized"),
+                false,
+                &dry,
+            );
+            assert!(
+                matches!(
+                    outcome,
+                    FileOutcome::AuthFailed {
+                        forge: named,
+                        unresolved: false
+                    } if named == forge
+                ),
+                "{} filing must name {forge}",
+                filing.kind
+            );
+        }
+    }
+
+    #[test]
     fn submitter_recheck_failure_does_not_spend_an_attempt() {
         // The lock take before the re-checks bumps `attempts`;
         // a re-check failure must give it back: nothing was
@@ -21123,9 +21160,15 @@ mod tests {
         let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 1, "{:?}", report.outcomes);
+        // The retained intent is a plain filing intent, so the
+        // adoption files clean: no foreign-duplicate escalation
+        // rides it.
+        assert_eq!(report.escalated, 0, "{:?}", report.outcomes);
+        assert_eq!(report.outcomes[0].outcome, "filed");
         assert_eq!(report.outcomes[0].sr_id.as_deref(), Some("1407813"));
         let entry = queue.find("foo").expect("entry");
         assert_eq!(entry.sr_id.as_deref(), Some("1407813"));
+        assert_ne!(entry.status, "escalated");
         assert!(entry.action_intent.is_none());
     }
 
@@ -25693,6 +25736,19 @@ Update foo to 2.0</description>
         ));
         // The injected failure was consumed by the single read.
         assert_eq!(*gateway.source_file_failures.borrow(), 0);
+        // A missing `.changes` file is not a transient read
+        // failure: retrying reads the same pinned tree and
+        // misses the same file, so the forward escalates
+        // (Fatal) instead of deferring hourly forever.
+        gateway.source_file = Err(GeectlError::new(ErrorKind::NotFound, "no such file"));
+        assert!(
+            matches!(
+                build_forward_payload(&gateway, &candidate, &original, &candidate.package),
+                Err(ForwardBuildError::Fatal(reason))
+                    if reason.contains("no .changes file")
+            ),
+            "missing .changes must escalate, not defer"
+        );
     }
 
     #[test]
@@ -25837,6 +25893,67 @@ Update foo to 2.0</description>
             build_forward_payload(&gateway, &candidate, &original, &candidate.package),
             Err(ForwardBuildError::Retryable(_))
         ));
+    }
+
+    #[test]
+    fn forward_numeric_binding_refuses_when_one_listing_floats() {
+        // A numeric binding proves the reviewed expansion
+        // only when neither listing floats. Exactly one
+        // floating listing still refuses: a linkinfo- or
+        // serviceinfo-only listing floats without a `_link`
+        // or `_service` entry, so the plain files agree and
+        // only the floats leg can catch it — in either
+        // direction (current floats, pinned does not, and
+        // the reverse).
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.source_file = Ok(
+            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+                .to_string(),
+        );
+        let candidate = ForwardCandidate {
+            factory_package: "foo".into(),
+            mapping: MappingCheck::Unconfirmed,
+            instance: "default".to_string(),
+            reference: "obs:1001".to_string(),
+            package: "foo".to_string(),
+            devel_project: "devel:languages:python".to_string(),
+            binding_head: Some("1".to_string()),
+            fingerprint: String::new(),
+            hold: false,
+            approver: None,
+            review_id: None,
+            snapshot: None,
+            head: None,
+        };
+        let original = parse_request(accepted_request_xml()).expect("parse request");
+        let pinned = (
+            "devel:languages:python".to_string(),
+            "foo".to_string(),
+            "1".to_string(),
+        );
+        // Current listing floats, pinned listing does not.
+        gateway.source_expansion_floats = true;
+        gateway
+            .source_expansion_floats_by_rev
+            .insert(pinned.clone(), false);
+        assert!(
+            matches!(
+                build_forward_payload(&gateway, &candidate, &original, &candidate.package),
+                Err(ForwardBuildError::Fatal(_))
+            ),
+            "current-only floating listing must refuse a numeric binding"
+        );
+        // Pinned listing floats, current listing does not.
+        gateway.source_expansion_floats = false;
+        gateway.source_expansion_floats_by_rev.insert(pinned, true);
+        assert!(
+            matches!(
+                build_forward_payload(&gateway, &candidate, &original, &candidate.package),
+                Err(ForwardBuildError::Fatal(_))
+            ),
+            "pinned-only floating listing must refuse a numeric binding"
+        );
     }
 
     #[test]
