@@ -2740,6 +2740,14 @@ pub struct FakeObsGateway {
     /// Whether `source_tree` / `source_tree_at_rev` report a
     /// linked or serviced package whose expansion floats.
     pub source_expansion_floats: bool,
+    /// The expansion-floats answer `source_tree_at_rev`
+    /// reports per (project, package, rev); absent keys fall
+    /// back to `source_expansion_floats`. Tests that need
+    /// only one of the current/pinned listings to float (a
+    /// linkinfo/serviceinfo-only listing carries no `_link`
+    /// or `_service` entry, so the plain files can still
+    /// agree) pin the pinned leg here.
+    pub source_expansion_floats_by_rev: BTreeMap<(String, String, String), bool>,
     /// The head commit `gitea_branch_tree` reports.
     pub gitea_head_sha: String,
     /// Payloads `file_submit` was called with, in call order.
@@ -3008,6 +3016,7 @@ impl FakeObsGateway {
             source_srcmd5_sequence: std::cell::RefCell::new(std::collections::VecDeque::new()),
             source_srcmd5_by_rev: BTreeMap::new(),
             source_expansion_floats: false,
+            source_expansion_floats_by_rev: BTreeMap::new(),
             gitea_head_sha: TEST_GITEA_HEAD_SHA.to_string(),
             file_submit_payloads: std::cell::RefCell::new(Vec::new()),
             source_files_at_rev_err_by_key: BTreeMap::new(),
@@ -3994,7 +4003,11 @@ impl ObsGateway for FakeObsGateway {
         Ok(crate::obs_gateway::SourceTree {
             files: self.source_files_at_rev(project, package, rev)?,
             srcmd5,
-            expansion_floats: self.source_expansion_floats,
+            expansion_floats: self
+                .source_expansion_floats_by_rev
+                .get(&(project.to_string(), package.to_string(), rev.to_string()))
+                .copied()
+                .unwrap_or(self.source_expansion_floats),
         })
     }
 
