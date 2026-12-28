@@ -4,7 +4,6 @@
 
 use super::*;
 
-/// Choose the Gitea client for the maintenance Gitea arm from an
 /// The outcome of selecting the Gitea client the maintainer scope
 /// and the maintenance arm read through: the client with its
 /// instance alias, or None with the reason the selection failed.
@@ -273,6 +272,7 @@ pub fn maintenance_gitea_client<'a>(
 mod tests {
     use super::*;
     use crate::http::FakeHttpClient;
+    use crate::review_queue::{Instance, InstanceScan};
     use geectl::auth::Credentials;
 
     fn gitea_instance(alias: &str, url: &str) -> Instance {
