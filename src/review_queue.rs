@@ -274,7 +274,7 @@ use crate::credential_policy::{SshObsClient, SshPullRequestClient};
 use crate::discovery::{
     GroupDirectory, GroupMembershipCache, TeamMembershipCache, expand_maintainer_logins,
 };
-use crate::downgrade_guard::judge_evr_downgrade_with_overrides;
+use crate::downgrade_policy::judge_downgrade;
 use crate::dry_run::DryRun;
 use crate::factory::FACTORY_PROJECT;
 use crate::forward::ForwardDecision;
@@ -3062,12 +3062,13 @@ fn panic_payload_message(payload: &Box<dyn std::any::Any + Send>) -> String {
 /// another EVR pair — is preserved.
 fn registry_downgrade_error_authorized(
     message: &str,
-    authorized_specs: &[crate::downgrade_guard::AuthorizedDowngradeSpec],
+    authorized_specs: &[crate::downgrade_policy::DowngradeSpec],
 ) -> bool {
-    // The validator spells an explicit epoch in the EVR
-    // it renders, zero included; the guard omits a zero
-    // epoch. Both spellings of the same pair match, as
-    // in the filing waiver matcher.
+    // Both spellings of a zero epoch match, as in the
+    // filing waiver matcher: the authorized pair carries
+    // the validator's spelling, and a finding rendering
+    // the other spelling of the same pair is still its
+    // own.
     let variants = |evr: &str| {
         if evr.contains(':') {
             vec![evr.to_string()]
@@ -3470,79 +3471,75 @@ fn read_validator_signal(
     };
     // Validators are pure over small inputs, but a panic must
     // not kill the daemon run: step-2 failures are per-record
-    // and the run continues. The EVR downgrade guard runs in
-    // the same guarded run: the registry's version-only
-    // downgrade validator never runs on a Tumbleweed target
-    // and reads no epoch or release, so the guard is the
-    // downgrade leg here, on every target kind. Its
-    // unjudgeable comparisons are error findings — the
-    // grading fails closed for a human, never clean over an
-    // EVR nobody judged — and the registry's own downgrade
-    // skip lines are dropped, since the guard now names the
-    // only downgrade skip (a first submission).
+    // and the run continues. The registry's version-downgrade
+    // validator judges the full EVR on every target kind, so
+    // its downgrade and unjudgeable error findings are the
+    // downgrade leg here — the grading fails closed for a
+    // human, never clean over an EVR nobody judged. The
+    // consumer policy over the same judgement applies the
+    // recorded intentional-downgrade decisions in the same
+    // guarded run.
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut findings = registry.run(&source_view, target_view.as_ref(), ctx);
-        let mut skipped: Vec<String> = registry
-            .skipped(&source_view, target_view.as_ref(), ctx)
-            .into_iter()
-            .filter(|skip| !skip.starts_with("skipped: version-downgrade:"))
-            .collect();
-        let downgrade = judge_evr_downgrade_with_overrides(
+        let mut skipped: Vec<String> = registry.skipped(&source_view, target_view.as_ref(), ctx);
+        let downgrade = judge_downgrade(
             source_view.files(),
             target_view.as_ref().map(|view| view.files()),
             Some(target_package),
             Some(target_project),
             downgrade_overrides,
         );
-        if let Some(skip) = downgrade.skipped {
-            skipped.push(skip);
-        }
         // A downgrade the operator authorized by recorded
         // override is a recorded skip naming the decision,
-        // never an error and never silent. When every proven
-        // downgrade is authorized, the registry's own
-        // version-only downgrade error for the same filing is
-        // dropped with it: the recorded decision covers the
-        // downgrade, and keeping the registry error would
-        // refuse what the operator decided.
+        // never an error and never silent: the registry's own
+        // downgrade error for that exact spec and EVR pair is
+        // dropped with it, since the recorded decision covers
+        // the downgrade and keeping the error would refuse
+        // what the operator decided. An unrelated sibling's
+        // error is preserved.
         for allowed in &downgrade.allowed {
             skipped.push(format!("skipped: version-downgrade: {allowed}"));
         }
-        // The epoch-bump sibling: EVR newer, version older.
-        // The guard passes it; the registry's version-only
-        // error is dropped only on the same recorded entry.
-        let version_lower = crate::downgrade_guard::authorized_version_lower(
-            source_view.files(),
-            target_view.as_ref().map(|view| view.files()),
-            Some(target_package),
-            Some(target_project),
-            downgrade_overrides,
-        );
-        for allowed in &version_lower {
-            skipped.push(format!("skipped: version-downgrade: {allowed}"));
-        }
-        // Each suppressed registry error matches its own
-        // authorized spec and version pair exactly; an
-        // unrelated sibling's error is preserved.
-        let authorized_specs = crate::downgrade_guard::authorized_downgrade_specs(
-            source_view.files(),
-            target_view.as_ref().map(|view| view.files()),
-            Some(target_package),
-            Some(target_project),
-            downgrade_overrides,
-        );
         findings.retain(|finding| {
             !(finding.rule == "version-downgrade"
                 && finding.severity == geectl::validators::Severity::Error
-                && registry_downgrade_error_authorized(&finding.message, &authorized_specs))
+                && registry_downgrade_error_authorized(
+                    &finding.message,
+                    &downgrade.authorized_specs,
+                ))
         });
-        // Every guard finding surfaces beside the registry's:
-        // a registry error on one spec must not hide a second
-        // spec's downgrade or an unjudgeable comparison.
-        for message in downgrade.downgrades.into_iter().chain(downgrade.unknowns) {
+        // An unauthorized downgrade surfaces with the
+        // recorded-override hint the registry's bare refusal lacks:
+        // its registry error is replaced by the policy
+        // rendering of the same downgrade, never counted
+        // twice. The registry's unjudgeable comparisons stay
+        // as its own error findings beside it.
+        findings.retain(|finding| {
+            !(finding.rule == "version-downgrade"
+                && finding.severity == geectl::validators::Severity::Error
+                && registry_downgrade_error_authorized(
+                    &finding.message,
+                    &downgrade.unauthorized_specs,
+                ))
+        });
+        for message in downgrade.downgrades {
             findings.push(geectl::validators::Finding::error(
                 "version-downgrade",
                 message,
+            ));
+        }
+        // A comparison that never ran against a present
+        // target (a spec-less or disjoint side) is unjudged,
+        // never clean over the registry's recorded skip: it
+        // surfaces as the same error finding an unjudgeable
+        // comparison does. No target at all is the recorded
+        // first-submission skip and stays a skip.
+        if target_view.is_some()
+            && let Some(skipped) = &downgrade.skipped
+        {
+            findings.push(geectl::validators::Finding::error(
+                "version-downgrade",
+                skipped.clone(),
             ));
         }
         (findings, skipped)
@@ -35290,7 +35287,7 @@ mod tests {
     #[test]
     fn read_signals_validator_downgrade_is_errors_on_release() {
         // The new version is below the base on a release target
-        // (`devel:foo`): the downgrade guard errors.
+        // (`devel:foo`): the downgrade judgement errors.
         let source = validator_both_sides_files(
             &validator_spec("1.0", "foo-1.0.tar.gz", false),
             &validator_changes_history("1.0", "1.1"),
@@ -35318,7 +35315,7 @@ mod tests {
     #[test]
     fn read_signals_validator_downgrade_errors_on_tumbleweed() {
         // The same version pair on a Tumbleweed target: the
-        // EVR downgrade guard judges Factory too, so the
+        // full-EVR downgrade judgement judges Factory too, so the
         // downgrade errors instead of reading clean. An
         // intentional downgrade surfaces for an explicit
         // human decision, never a silent pass.
@@ -36983,7 +36980,7 @@ mod tests {
         // sibling: only the authorized spec's exact
         // registry error is suppressed; the sibling's, and
         // the same spec at another version pair, stand.
-        let authorized = vec![crate::downgrade_guard::AuthorizedDowngradeSpec {
+        let authorized = vec![crate::downgrade_policy::DowngradeSpec {
             file: "foo.spec".to_string(),
             filed_evr: "1.0-0".to_string(),
             target_evr: "2.0-0".to_string(),

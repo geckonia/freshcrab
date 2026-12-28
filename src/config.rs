@@ -234,10 +234,10 @@ pub struct LeapCve {
 /// human decision that filing `filed_evr` of `package` over
 /// `target_evr` in `target_project` is intentional — a bad
 /// upstream release reverted, a coordinated epoch removal.
-/// The EVR downgrade guard refuses every downgrade with no
-/// silent path; this entry is the explicit path. It binds
-/// exactly: package, target project, and both EVRs as the
-/// guard spells them (`[epoch:]version[-release]`), so it
+/// The full-EVR downgrade judgement refuses every downgrade
+/// with no silent path; this entry is the explicit path. It
+/// binds exactly: package, target project, and both EVRs
+/// (`[epoch:]version[-release]`), so it
 /// authorizes that one downgrade and no other — a different
 /// filed or target EVR refuses again. Each leg binds the
 /// package name that leg files under (gate/changelog: the
@@ -3197,10 +3197,12 @@ fn validate_downgrade_overrides(
         let target = parse_override_evr(target_evr)
             .ok_or_else(|| invalid("the target EVR must spell [epoch:]version[-release]"))?;
         // A downgrade, or the epoch-bump sibling: EVR newer by
-        // epoch while the version goes backwards, which the
-        // version-only registry and changelog rules refuse the
-        // same way. Either is a recorded decision; anything
-        // else names no refusal and fails load.
+        // epoch while the version goes backwards. The
+        // full-EVR judgement passes the sibling, so its entry
+        // authorizes nothing; it still loads, so a decision
+        // recorded before that judgement landed does not
+        // break config load on upgrade. Anything else names
+        // no refusal and fails load.
         let version_lower = crate::version::compare_versions(&filed.version, &target.version)
             == std::cmp::Ordering::Less;
         if filed.compare(&target) != Some(std::cmp::Ordering::Less) && !version_lower {
@@ -3230,8 +3232,8 @@ fn validate_downgrade_overrides(
 }
 
 /// One EVR spelling from a `downgrade_overrides` entry, read
-/// through the guard's own EVR reader so the stored spelling
-/// is the guard's spelling: `[epoch:]version[-release]`. The
+/// through the spec EVR reader so the stored spelling
+/// is its canonical spelling: `[epoch:]version[-release]`. The
 /// release may be concrete, the build-counter placeholder,
 /// any malformed spelling verbatim (it decides nothing when
 /// epoch or version already decides), ambiguous — spelled
@@ -3261,7 +3263,7 @@ fn parse_override_evr(spelling: &str) -> Option<crate::version::SpecEvr> {
         && !release.is_empty()
         && release.chars().all(|c| c == '?')
     {
-        // The guard prints an ambiguous release as `version-?`
+        // An ambiguous release spells `version-?`
         // and an absent one as plain `version`: distinct
         // spellings, distinct entries. Two or more `?` is the
         // escaped literal all-`?` release, one `?` shorter.
@@ -3290,7 +3292,7 @@ fn parse_override_evr(spelling: &str) -> Option<crate::version::SpecEvr> {
     }
     // The round trip must reproduce the canonical spelling
     // (leading-zero epoch dropped): a version the reader
-    // rewrites is not a spelling the guard will ever print,
+    // rewrites is not a spelling a judgement will ever print,
     // so the entry could never match and must not load.
     let canonical = match epoch {
         Some(epoch) => {
@@ -7308,7 +7310,7 @@ mod tests {
             "1:1.0-<CI_CNT>.<B_CNT>"
         );
         // Absent/malformed releases and a zero epoch spell
-        // the guard's own printing; the epoch-bump sibling
+        // the canonical printing; the epoch-bump sibling
         // (newer epoch, older version) records too.
         let cfg = load_config_text(
             "downgrade_overrides:\n  - foo@openSUSE:Factory 1.0 over 2.0-0 by tom -- absent release\n  - bar@openSUSE:Factory 1.0-%(echo1) over 2.0-0 by tom -- malformed release\n  - baz@openSUSE:Factory 0:1.0-0 over 2.0-0 by tom -- zero epoch\n  - qux@openSUSE:Factory 1:1.0-0 over 2.0-0 by tom -- epoch bump, version back\n",

@@ -166,7 +166,7 @@
 //! gate stamp alone never authorizes a filing.
 
 use crate::config::DowngradeOverride;
-use crate::downgrade_guard::judge_evr_downgrade_with_overrides;
+use crate::downgrade_policy::judge_downgrade;
 #[cfg(test)]
 use crate::dry_run::DryRun;
 use crate::factory::parse_spec_version;
@@ -1542,11 +1542,20 @@ pub(crate) fn snapshot_pairs(snapshot: &PackageSnapshot) -> Vec<(String, String)
 /// report comes from geectl's registry validator
 /// ([`ChangelogValidator::report`]) judged with the caller's own
 /// options and expected references riding in the run context:
-/// identity, release list, entry count, downgrade handling and
-/// expected CVE/bug references are all judged by that one run, so
-/// its findings and skipped rules are the whole verdict — the
-/// daemon merges no second run into it and reimplements none of
-/// the scoping.
+/// identity, release list, entry count and expected CVE/bug
+/// references are all judged by that one run, and the daemon
+/// merges no second changelog run into it and reimplements
+/// none of the scoping. The one verdict the report defers is
+/// the downgrade: with a base to compare against, the
+/// upstream-releases OLDER finding defers to the version
+/// validator, so this leg judges it through the consumer
+/// policy over the validator's full-EVR judgement — a proven
+/// downgrade fails here once, under `version-downgrade`,
+/// unless the caller's options record it allowed (the
+/// recorded-override decision the worker resolved), an
+/// unjudgeable comparison reads Unknown, and a comparison
+/// that never ran against a present target reads Unknown
+/// too, never the whitelisted Pass below.
 ///
 /// The skipped-rule mapping differs from the directory form
 /// only in the whitelist: a report with no findings passes when
@@ -1581,7 +1590,7 @@ pub fn validate_changelog_snapshots(
             ..ValidationCtx::default()
         },
     );
-    let findings: Vec<(String, String)> = report
+    let mut findings: Vec<(String, String)> = report
         .findings
         .iter()
         .map(|finding| {
@@ -1591,6 +1600,27 @@ pub fn validate_changelog_snapshots(
             )
         })
         .collect();
+    // The deferred downgrade verdict, judged here: the
+    // report's upstream-releases skip records the deferral,
+    // and this leg is the version-validator consumer it
+    // defers to. The caller's recorded allowance is the
+    // only silent path past a proven downgrade, exactly as
+    // it was past the OLDER finding.
+    let downgrade = judge_downgrade(
+        new_files.files(),
+        base_files.as_ref().map(|files| files.files()),
+        None,
+        None,
+        &[],
+    );
+    if !options.downgrade_allowed {
+        findings.extend(
+            downgrade
+                .downgrades
+                .iter()
+                .map(|message| ("version-downgrade".to_string(), message.clone())),
+        );
+    }
     if !findings.is_empty() {
         // Sorted and deduped like `validate_changelog`, so the
         // Fail reason names the skipped rules in the same order
@@ -1600,6 +1630,18 @@ pub fn validate_changelog_snapshots(
         skipped.dedup();
         return CheckOutcome::Fail {
             reason: fail_reason(&findings, &skipped),
+        };
+    }
+    if !downgrade.unknowns.is_empty() {
+        return CheckOutcome::Unknown {
+            reason: downgrade.unknowns.join("; "),
+        };
+    }
+    if target.is_some()
+        && let Some(skipped) = &downgrade.skipped
+    {
+        return CheckOutcome::Unknown {
+            reason: skipped.clone(),
         };
     }
     if !report.skipped.is_empty() {
@@ -1707,10 +1749,10 @@ pub struct DaemonGateEvidence<'a> {
     /// reads Unknown, never a proven Pass over it.
     pub target_signing: Option<&'a SigningState>,
     /// The filing target's project, naming the target the
-    /// EVR downgrade guard judges against: the changelog
+    /// downgrade judgement judges against: the changelog
     /// target's project, or the Leap release project on the
     /// Gitea arm (whose pool base snapshot is the downgrade
-    /// base). The guard judges every target kind, Factory
+    /// base). The judgement runs on every target kind, Factory
     /// included. `None` names no target, so the source leg
     /// reads Unknown rather than stamping a proven Pass over
     /// an unnamed comparison.
@@ -2023,7 +2065,7 @@ fn url_skip_is_pure(line: &str) -> bool {
 /// the evidence bytes), spec shape
 /// (`Name:`/`Version:` and the deprecated `rust-packaging`
 /// requirement) and the URL enforce
-/// comparison — beside freshcrab's EVR downgrade guard, the
+/// comparison — beside the downgrade policy judgement, the
 /// signing delta guard (keyring/signature dropped or keyring
 /// material changed against the target refuses for human
 /// analysis; verification alone passes a dropped keyring
@@ -2033,13 +2075,16 @@ fn url_skip_is_pure(line: &str) -> bool {
 /// ingested Factory rules: keyring count, stale `.changes`,
 /// forbidden `%files` paths, `baselibs.conf` references,
 /// rust audit warnings), over the
-/// exact listing and snapshot. The guard judges the
-/// submitted EVR against the target EVR on every target
-/// kind, Factory included: the registry's version-only
-/// downgrade validator never runs on a Tumbleweed target
-/// and reads no epoch or release, so it is not the
-/// downgrade leg here. An error finding or a downgrade is
-/// Fail; warnings alone pass (the registry's own severity
+/// exact listing and snapshot. The downgrade leg judges
+/// the submitted EVR against the target EVR on every
+/// target kind, Factory included, through the consumer
+/// policy over the validator's full-EVR judgement: the
+/// registry validators run beside it here do not include
+/// the version-downgrade validator, whose verdict this
+/// leg renders itself so a recorded override authorizes
+/// its exact downgrade and an unjudgeable comparison
+/// reads Unknown rather than Fail. An error finding or a
+/// downgrade is Fail; warnings alone pass (the registry's own severity
 /// contract: a warning is reported, an error refuses). The
 /// changelog validator is the separate `changelog-validate`
 /// leg. A missing snapshot is Unknown, never Pass; so is a
@@ -2214,7 +2259,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             .collect();
         if read_pairs.iter().any(|(name, _)| is_spec_file(name)) {
             let target_pairs = evidence.target.map(snapshot_pairs);
-            let downgrade = judge_evr_downgrade_with_overrides(
+            let downgrade = judge_downgrade(
                 &read_pairs,
                 target_pairs.as_deref(),
                 evidence.package,
@@ -2359,14 +2404,14 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             finding.message
         );
     }
-    // The EVR downgrade guard over the snapshot spec bytes,
+    // The downgrade policy judgement over the snapshot spec bytes,
     // on every target kind. No base snapshot is its recorded
     // first-submission skip, which the no-base Unknown below
     // still refuses to stamp proven (the copyright comparison
     // never ran either).
     let local_pairs = snapshot_pairs(local);
     let target_pairs = evidence.target.map(snapshot_pairs);
-    let downgrade = judge_evr_downgrade_with_overrides(
+    let downgrade = judge_downgrade(
         &local_pairs,
         target_pairs.as_deref(),
         evidence.package,
@@ -2473,8 +2518,12 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     // No error finding is a proven Pass only when every
     // comparison actually ran and could be judged. The
     // copyright validator skips quietly with no base, and an
-    // unjudgeable EVR comparison is named by the guard: both
-    // read Unknown, never Pass — on every arm.
+    // unjudgeable EVR comparison is named by the downgrade
+    // judgement: both read Unknown, never Pass — on every
+    // arm. A comparison that never ran against a present
+    // base (a spec-less or disjoint side) is the same
+    // unjudged verdict, never the recorded skip read as a
+    // Pass.
     if target_kind.is_none() {
         return CheckOutcome::Unknown {
             reason: "no filing target names the version-downgrade rule".to_string(),
@@ -2488,6 +2537,11 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     if !downgrade.unknowns.is_empty() {
         return CheckOutcome::Unknown {
             reason: downgrade.unknowns.join("; "),
+        };
+    }
+    if let Some(skipped) = &downgrade.skipped {
+        return CheckOutcome::Unknown {
+            reason: skipped.clone(),
         };
     }
     CheckOutcome::Pass
@@ -5979,7 +6033,7 @@ mod tests {
     fn source_validator_downgrade_without_target_kind_is_unknown() {
         // Local 2.0 against a base 3.0 is a proven downgrade on
         // the bytes read: Fail with a Leap kind named, and Fail
-        // without one — the guard judges every kind, and a
+        // without one — the judgement runs on every kind, and a
         // proven red is never softened to Unknown by an unnamed
         // target. With no downgrade proven and no target named,
         // the leg reads Unknown, never a proven Pass over an
@@ -9224,16 +9278,21 @@ mod tests {
 
     #[test]
     fn validate_changelog_snapshots_honors_a_caller_allowed_downgrade() {
-        // A downgrade the caller allows (or defers to the version
-        // validator) is skipped by the scoped run judging with
-        // the caller's options, never refused a second time.
+        // A downgrade the caller allows on a recorded decision
+        // is skipped by the scoped run and by this leg's
+        // downgrade judgement, never refused a second time.
+        // Deferral alone does not pass here: this leg is the
+        // version-validator consumer the report defers to, so
+        // a deferred-but-unallowed downgrade still fails.
         let (local, target) = release_pair(
             "1.0",
             "1.1",
             "- Update to 1.0.\n  * Fix the crash when opening an empty file.\n",
             "- Update to 1.1.\n  * Fix the crash when opening an empty file.\n",
         );
-        for (downgrade_allowed, downgrade_deferred) in [(true, false), (false, true)] {
+        for (downgrade_allowed, downgrade_deferred, passes) in
+            [(true, false, true), (false, true, false)]
+        {
             let options = ValidateOptions {
                 entries: 1,
                 expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
@@ -9241,17 +9300,18 @@ mod tests {
                 downgrade_deferred,
                 ..Default::default()
             };
+            let outcome = validate_changelog_snapshots(
+                &local,
+                Some(&target),
+                &options,
+                "1.0",
+                "foo.spec",
+                &ExpectedRefs::default(),
+            );
             assert_eq!(
-                validate_changelog_snapshots(
-                    &local,
-                    Some(&target),
-                    &options,
-                    "1.0",
-                    "foo.spec",
-                    &ExpectedRefs::default()
-                ),
-                CheckOutcome::Pass,
-                "allowed={downgrade_allowed} deferred={downgrade_deferred}"
+                outcome == CheckOutcome::Pass,
+                passes,
+                "allowed={downgrade_allowed} deferred={downgrade_deferred}: {outcome:?}"
             );
         }
     }
@@ -9424,10 +9484,11 @@ mod tests {
 
     #[test]
     fn validate_changelog_snapshots_counts_a_downgrade_once() {
-        // The scoped run judges the downgrade with no release
-        // list (geectl's check_release_range fires OLDER whenever
-        // the new version is older than the target's): one
-        // defect, one finding.
+        // The scoped run defers the downgrade to the version
+        // validator, and this leg judges it through the
+        // consumer policy: one defect, one finding, under
+        // version-downgrade — never the deferred skip read
+        // as a Pass.
         let (local, target) = release_pair(
             "1.0",
             "1.1",
@@ -9449,7 +9510,7 @@ mod tests {
         ) {
             CheckOutcome::Fail { reason } => {
                 assert!(
-                    reason.starts_with("upstream-releases (1 finding):"),
+                    reason.starts_with("version-downgrade (1 finding):"),
                     "one defect, one finding: {reason}"
                 );
             }

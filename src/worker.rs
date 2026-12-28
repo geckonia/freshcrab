@@ -7641,8 +7641,9 @@ impl<'a> Worker<'a> {
 
     /// Whether a recorded override authorizes every proven
     /// downgrade between these snapshots against
-    /// `target_project`: the shared guard's verdict, so the
-    /// changelog leg and the source leg cannot diverge.
+    /// `target_project`: the shared policy judgement over
+    /// the validator's EVR verdict, so the changelog leg
+    /// and the source leg cannot diverge.
     fn downgrade_authorized(
         &self,
         package: &str,
@@ -7655,13 +7656,14 @@ impl<'a> Worker<'a> {
         }
         let local_pairs = crate::gates::snapshot_pairs(local);
         let target_pairs = target.map(crate::gates::snapshot_pairs);
-        crate::downgrade_guard::downgrade_fully_authorized(
+        crate::downgrade_policy::judge_downgrade(
             &local_pairs,
             target_pairs.as_deref(),
             Some(package),
             target_project,
             self.downgrade_overrides,
         )
+        .fully_authorized()
     }
 
     /// The CVEs the plan's submission claims to fix, as the
@@ -12742,9 +12744,11 @@ mod tests {
     #[test]
     fn downgrade_authorized_wiring_is_exact() {
         // The worker changelog-override wiring: only the
-        // exact recorded pair authorizes, an unknown beside
-        // an allowed downgrade does not, and the epoch-bump
-        // sibling authorizes through the same entry.
+        // exact recorded pair authorizes, and an unknown
+        // beside an allowed downgrade does not. The
+        // epoch-bump sibling needs no authorization at all:
+        // the full-EVR judgement passes it, so no entry
+        // authorizes it and none is needed.
         let dry = DryRun::new(true);
         let executor = DryRunExecutor;
         let gateway = FakeObsGateway::new();
@@ -12805,13 +12809,14 @@ mod tests {
             Some(&target_unknown),
             Some("devel:languages:python"),
         ));
-        // Epoch-bump sibling through the same wiring.
+        // Epoch-bump sibling: newer by EVR, so there is no
+        // downgrade for an entry to authorize.
         let mut bump_entry = entry.clone();
         bump_entry.filed_evr = "1:1.0-0".to_string();
         let bumped = snapshot("Name: foo\nEpoch: 1\nVersion: 1.0\nRelease: 0\n".to_string());
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry)
             .with_downgrade_overrides(std::slice::from_ref(&bump_entry));
-        assert!(worker.downgrade_authorized(
+        assert!(!worker.downgrade_authorized(
             "foo",
             &bumped,
             Some(&target),

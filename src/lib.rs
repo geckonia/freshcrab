@@ -39,7 +39,7 @@ pub(crate) mod digest;
 pub use digest::constant_time_eq;
 pub mod discovery;
 pub mod dispatcher;
-pub(crate) mod downgrade_guard;
+pub(crate) mod downgrade_policy;
 pub mod dry_run;
 pub(crate) mod duplicated_binaries;
 pub(crate) mod error;

@@ -7147,8 +7147,8 @@ fn forward_input_for_project(
     // the stem ties, several specs with none naming the
     // package judge by their file-name counterparts, and a
     // second spec downgrading refuses the forward the stem
-    // would have filed. The comparison is the guard's own
-    // all-spec judgement (full EVR, never the version alone:
+    // would have filed. The comparison is the shared
+    // all-spec downgrade judgement (full EVR, never the version alone:
     // an epoch drop under a newer version is a downgrade,
     // and forwarding it would regress Factory), so the
     // forward, gate, and grading cannot diverge. A gone
@@ -7193,7 +7193,7 @@ fn forward_input_for_project(
         if factory_specs.is_empty() {
             return Err(unreadable_spec_evr(FACTORY_PROJECT, package));
         }
-        let judgement = crate::downgrade_guard::judge_evr_downgrade_with_overrides(
+        let judgement = crate::downgrade_policy::judge_downgrade(
             &devel_specs,
             Some(&factory_specs),
             Some(package),
@@ -7208,7 +7208,10 @@ fn forward_input_for_project(
             let reason = judgement.downgrades.join("; ");
             eprintln!("forward: {package} not forwarded: {reason}");
             (false, Some(reason))
-        } else if !judgement.unknowns.is_empty() {
+        } else if !judgement.unknowns.is_empty() || judgement.skipped.is_some() {
+            // Unjudgeable, or no comparison ran at all over
+            // disjoint spec sets: partial evidence never
+            // forwards.
             return Err(unreadable_spec_evr(devel_project, devel_package));
         } else {
             for allowed in &judgement.allowed {
