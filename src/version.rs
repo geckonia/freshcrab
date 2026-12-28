@@ -78,53 +78,6 @@ pub fn compare_evr(a: &str, b: &str) -> Ordering {
     rpmvercmp(release_a, release_b)
 }
 
-/// One EVR split into the components it names: epoch
-/// (`None` when absent, distinct from an explicit `0:`),
-/// version, release (`None` when absent). `None` for a
-/// malformed spelling, fail-closed: characters no EVR
-/// carries, a non-numeric or overflowing epoch (never
-/// saturated — a bound RPM would not honour covers
-/// nothing), a version or release not starting with an
-/// alphanumeric (`.`, `~`, `...` name no version), an empty
-/// release (`3.0-`), or a second dash (`1.0-1-2`: neither
-/// version nor release carries one).
-pub(crate) fn evr_parts(evr: &str) -> Option<(Option<u64>, &str, Option<&str>)> {
-    if evr.is_empty()
-        || !evr.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '~' | '^' | ':' | '-')
-        })
-    {
-        return None;
-    }
-    let (epoch, rest) = match evr.split_once(':') {
-        Some((epoch, rest)) => {
-            if epoch.is_empty() || !epoch.chars().all(|c| c.is_ascii_digit()) {
-                return None;
-            }
-            (Some(epoch.parse::<u64>().ok()?), rest)
-        }
-        None => (None, evr),
-    };
-    if rest.contains(':') {
-        return None;
-    }
-    let (version, release) = match rest.split_once('-') {
-        Some((version, release)) => (version, Some(release)),
-        None => (rest, None),
-    };
-    let starts_alphanumeric = |part: &str| {
-        part.chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric())
-    };
-    if !starts_alphanumeric(version)
-        || release.is_some_and(|release| release.contains('-') || !starts_alphanumeric(release))
-    {
-        return None;
-    }
-    Some((epoch, version, release))
-}
-
 /// Compare a package EVR against a dependency bound the way
 /// RPM dependency overlap (`rpmverOverlap`) does. The epoch
 /// always compares, an absent epoch reading as 0 on both
@@ -139,17 +92,17 @@ pub(crate) fn evr_parts(evr: &str) -> Option<(Option<u64>, &str, Option<&str>)> 
 /// spelling is malformed: the bound then covers nothing,
 /// never a guessed ordering.
 pub fn compare_dependency_evr(evr: &str, bound: &str) -> Option<Ordering> {
-    let (evr_epoch, evr_version, evr_release) = evr_parts(evr)?;
-    let (bound_epoch, bound_version, bound_release) = evr_parts(bound)?;
-    let ordering = evr_epoch.unwrap_or(0).cmp(&bound_epoch.unwrap_or(0));
+    let evr = geectl::version::Evr::parse(evr)?;
+    let bound = geectl::version::Evr::parse(bound)?;
+    let ordering = evr.epoch.unwrap_or(0).cmp(&bound.epoch.unwrap_or(0));
     if ordering != Ordering::Equal {
         return Some(ordering);
     }
-    let ordering = rpmvercmp(evr_version, bound_version);
+    let ordering = rpmvercmp(&evr.version, &bound.version);
     if ordering != Ordering::Equal {
         return Some(ordering);
     }
-    match (evr_release, bound_release) {
+    match (&evr.release, &bound.release) {
         (Some(evr_release), Some(bound_release)) => Some(rpmvercmp(evr_release, bound_release)),
         _ => Some(Ordering::Equal),
     }
@@ -158,23 +111,23 @@ pub fn compare_dependency_evr(evr: &str, bound: &str) -> Option<Ordering> {
 /// Whether `candidate` is a version update over
 /// `previous`: epoch or version greater, release movement
 /// alone is a rebuild and does not count. Fail-closed:
-/// a malformed spelling on either side ([`evr_parts`])
+/// a malformed spelling on either side (`Evr::parse`)
 /// proves no bump.
 pub fn evr_version_bumped(previous: &str, candidate: &str) -> bool {
-    let (
-        Some((previous_epoch, previous_version, _)),
-        Some((candidate_epoch, candidate_version, _)),
-    ) = (evr_parts(previous), evr_parts(candidate))
-    else {
+    let (Some(previous), Some(candidate)) = (
+        geectl::version::Evr::parse(previous),
+        geectl::version::Evr::parse(candidate),
+    ) else {
         return false;
     };
-    match candidate_epoch
+    match candidate
+        .epoch
         .unwrap_or(0)
-        .cmp(&previous_epoch.unwrap_or(0))
+        .cmp(&previous.epoch.unwrap_or(0))
     {
         Ordering::Greater => true,
         Ordering::Less => false,
-        Ordering::Equal => rpmvercmp(candidate_version, previous_version) == Ordering::Greater,
+        Ordering::Equal => rpmvercmp(&candidate.version, &previous.version) == Ordering::Greater,
     }
 }
 
