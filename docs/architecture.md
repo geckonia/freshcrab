@@ -1646,10 +1646,18 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   requirements) is judged as one requirement both of
   whose bounds a single provider binary must satisfy,
   never split across two provider versions, beside a
-  parenthesised plain requirement; every other rich
-  shape (`or`, `and`, `if`, a different-name `with`,
-  nesting, an unversioned bound) still fails closed
-  as unparsable text. The
+  parenthesised plain requirement and rich
+  alternatives `(alt or alt ...)` (250 recorded)
+  whose alternatives are plain capabilities,
+  optionally versioned: one alternative satisfied by
+  a co-installable provider resolves the requirement,
+  no alternative satisfied is a proven unresolved or
+  dropped Fail, and an alternatives requirement is
+  not an exact-EVR pin. Every other rich shape
+  (`and`, `if`, a different-name `with`, nesting, an
+  unversioned range bound, a mixed `with ... or ...`)
+  still fails closed as unparsable text, as do rich
+  provides, conflicts and obsoletes. The
   live grader
   container proof is the on-demand
   `live_container_grader_proof` test in `src/grader.rs`,
