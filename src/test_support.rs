@@ -2331,7 +2331,6 @@ pub(crate) fn test_tempdir_unowned_entry_names(dir: &Path) -> std::io::Result<Ve
     Ok(names)
 }
 
-/// A queue store in `dir`, for tests.
 /// A workdir whose socket address fits `sockaddr_un` on macOS
 /// (104 bytes including the NUL), removed on drop: directly under
 /// `/tmp` with a short unique name. The worktree `test-tmp` root
@@ -2367,6 +2366,7 @@ impl Drop for ShortWorkdir {
     }
 }
 
+/// A queue store in `dir`, for tests.
 pub fn tmp_queue(dir: &Path) -> Queue {
     let path = dir.join("queue.json");
     Queue::open(path.to_str().unwrap()).unwrap()

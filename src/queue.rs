@@ -27851,8 +27851,11 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         );
-        let workdir = dir.path().join("run-1");
-        std::fs::create_dir_all(&workdir).unwrap();
+        // ShortWorkdir: the broker socket address must fit
+        // sockaddr_un however long the checkout path is; the
+        // queue store itself stays in the test tempdir.
+        let workdir_root = crate::test_support::ShortWorkdir::new("shadow");
+        let workdir = workdir_root.path().to_path_buf();
         let scope = crate::worker_broker::BrokerScope {
             run_id: run_id.clone(),
             package: "foo".to_string(),
@@ -36369,8 +36372,11 @@ third"
                 .unwrap()
                 .as_nanos()
         );
-        let workdir = dir.join("run-1");
-        std::fs::create_dir_all(&workdir).unwrap();
+        // ShortWorkdir: the broker socket address must fit
+        // sockaddr_un however long the checkout path is; the
+        // queue store itself stays in the test tempdir.
+        let workdir_root = crate::test_support::ShortWorkdir::new("take");
+        let workdir = workdir_root.path().to_path_buf();
         let scope = crate::worker_broker::BrokerScope {
             run_id: run_id.clone(),
             package: "foo".to_string(),
@@ -36472,10 +36478,15 @@ third"
             .unwrap()
             .as_nanos();
         let mut handles = Vec::new();
+        let mut workdirs = Vec::new();
         let mut serve = |q: &mut Queue, label: &str| {
             let run_id = format!("run-merged-{label}-{}-{stamp}", std::process::id());
-            let workdir = dir.join(format!("run-{label}"));
-            std::fs::create_dir_all(&workdir).unwrap();
+            // ShortWorkdir: the broker socket address must fit
+            // sockaddr_un however long the checkout path is;
+            // the queue store itself stays in the test tempdir.
+            let workdir_root = crate::test_support::ShortWorkdir::new(&format!("merged-{label}"));
+            let workdir = workdir_root.path().to_path_buf();
+            workdirs.push(workdir_root);
             let scope = crate::worker_broker::BrokerScope {
                 run_id: run_id.clone(),
                 package: "foo".to_string(),
@@ -38020,7 +38031,7 @@ third"
             )
             .unwrap();
         }
-        let broker_tmp = crate::test_support::test_tempdir().unwrap();
+        let broker_tmp = crate::test_support::ShortWorkdir::new("busy-broker");
         let (handle, socket, token, started, release) =
             crate::worker_broker::serve_slow_test_broker(broker_tmp.path(), busy_run);
         let caller = std::thread::spawn(move || {
@@ -38037,7 +38048,7 @@ third"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let egress_tmp = crate::test_support::test_tempdir().unwrap();
+        let egress_tmp = crate::test_support::ShortWorkdir::new("busy-egress");
         let egress = crate::worker_egress::serve(
             egress_tmp.path(),
             busy_run,
@@ -38089,7 +38100,7 @@ third"
             "",
             DispatchIntent::new(busy_run, "1000"),
         );
-        let broker_tmp = crate::test_support::test_tempdir().unwrap();
+        let broker_tmp = crate::test_support::ShortWorkdir::new("busy-broker");
         let (handle, socket, token, started, release) =
             crate::worker_broker::serve_slow_test_broker(broker_tmp.path(), busy_run);
         let caller = std::thread::spawn(move || {
@@ -38103,7 +38114,7 @@ third"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let egress_tmp = crate::test_support::test_tempdir().unwrap();
+        let egress_tmp = crate::test_support::ShortWorkdir::new("busy-egress");
         let egress = crate::worker_egress::serve(
             egress_tmp.path(),
             busy_run,

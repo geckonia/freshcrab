@@ -3787,7 +3787,9 @@ mod tests {
 
     #[test]
     fn broker_serves_only_the_stamped_token() {
-        let dir = crate::test_support::test_tempdir().unwrap();
+        // ShortWorkdir: the broker socket address must fit
+        // sockaddr_un however long the checkout path is.
+        let dir = crate::test_support::ShortWorkdir::new("broker");
         let seen = Arc::new(Mutex::new(Vec::new()));
         let handle = serve(
             dir.path(),
@@ -3924,7 +3926,7 @@ mod tests {
     #[test]
     fn gate_flip_binds_a_running_broker() {
         use crate::live_gate::LiveGate;
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("broker");
         let seen = Arc::new(Mutex::new(Vec::new()));
         let state = Arc::new(BrokerState::new(LiveGate::Live));
         let handle = serve_with_state(
@@ -3981,7 +3983,7 @@ mod tests {
                 Ok(serde_json::json!({"op": "branch"}))
             }
         }
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("broker");
         let started = Arc::new(Mutex::new(false));
         let handle = serve(
             dir.path(),
@@ -4249,7 +4251,7 @@ mod tests {
 
     #[test]
     fn broker_dirs_refuse_preplanted_symlinks() {
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("broker");
         let outside = crate::test_support::test_tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join(CHECKOUT_DIR)).unwrap();
         assert!(ensure_broker_dir(dir.path(), Path::new(CHECKOUT_DIR)).is_err());
@@ -4278,7 +4280,7 @@ mod tests {
         // creates and verifies that directory too, so a
         // checkout can never write through it outside the
         // workdir.
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("broker");
         let checkout = ensure_broker_dir(dir.path(), Path::new(CHECKOUT_DIR)).unwrap();
         std::os::unix::fs::symlink(
             outside.path(),
@@ -4583,7 +4585,7 @@ mod tests {
 
     #[test]
     fn register_replacement_stops_the_replaced_broker() {
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("broker");
         let seen = Arc::new(Mutex::new(Vec::new()));
         let first = serve(
             dir.path(),
@@ -4628,13 +4630,13 @@ mod tests {
         // finishes, a later registration prunes the stopped
         // entries instead of accumulating them.
         let run = "opencode-replaced-busy-1076";
-        let dir = crate::test_support::test_tempdir().unwrap();
+        let dir = crate::test_support::ShortWorkdir::new("broker");
         let (_busy, socket, token, started, release) = serve_slow_test_broker(dir.path(), run);
         let caller = std::thread::spawn(move || call_at(&socket, token, &BrokerOp::Branch));
         while !started.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(10));
         }
-        let replacement_dir = crate::test_support::test_tempdir().unwrap();
+        let replacement_dir = crate::test_support::ShortWorkdir::new("broker-repl");
         let (_replacement, _socket, _token) = serve_test_broker(replacement_dir.path(), run);
         let busy_visible = in_flight(run);
         let confirmed = try_abandon(run);
@@ -4651,7 +4653,7 @@ mod tests {
         );
         assert!(still_registered, "busy replaced broker forgotten");
         assert!(try_abandon(run), "quiesced run does not confirm");
-        let third_dir = crate::test_support::test_tempdir().unwrap();
+        let third_dir = crate::test_support::ShortWorkdir::new("broker-third");
         let (_third, _socket, _token) = serve_test_broker(third_dir.path(), run);
         let entries = BROKERS
             .lock()

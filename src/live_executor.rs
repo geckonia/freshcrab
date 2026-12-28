@@ -5489,7 +5489,9 @@ mod tests {
 
     #[test]
     fn stop_spawn_kills_the_opencode_container() {
-        let dir = crate::test_support::test_tempdir().unwrap();
+        // ShortWorkdir: the worker-log socket address must fit
+        // sockaddr_un however long the checkout path is.
+        let dir = crate::test_support::ShortWorkdir::new("exec");
         let agent = opencode_agent(dir.path());
         let (spawner, _spawned) = FakeSpawner::new("fake-id");
         let killed = spawner.killed();

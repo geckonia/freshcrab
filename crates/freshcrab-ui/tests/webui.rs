@@ -1893,7 +1893,7 @@ fn dashboard_escapes_store_values() {
 #[test]
 #[ignore = "requires Playwright and Chromium"]
 fn worker_log_browser() {
-    let dir = freshcrab::test_support::test_tempdir().unwrap();
+    let dir = freshcrab::test_support::ShortWorkdir::new("log");
     let mut snapshot = canned_snapshot();
     let config = canned_config();
     let entry = snapshot
