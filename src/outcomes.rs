@@ -106,27 +106,65 @@ impl Outcomes {
             adopt: impl Fn(T, T) -> bool,
         ) -> bool {
             let key = |r: &Outcome<T>| (r.instance.clone(), r.id.clone(), r.server.clone());
-            let mut index: std::collections::HashMap<_, _> = rows
-                .iter()
-                .enumerate()
-                .map(|(i, r)| (key(r), (i, false)))
-                .collect();
             let mut changed = false;
+            // Fold duplicates already in memory first, the way
+            // `normalize_loaded` folds a loaded history: the
+            // first row for an identity keeps its package and
+            // start, a same-package duplicate contributes its
+            // state, and a foreign-package duplicate is no
+            // evidence for the identity at all.
+            let mut folded: Vec<Outcome<T>> = Vec::with_capacity(rows.len());
+            let mut index: std::collections::HashMap<_, (usize, Option<bool>)> =
+                std::collections::HashMap::new();
+            for r in rows.drain(..) {
+                match index.get(&key(&r)) {
+                    Some(&(i, _)) => {
+                        changed = true;
+                        let local = &mut folded[i];
+                        if local.package == r.package
+                            && local.state != r.state
+                            && adopt(local.state, r.state)
+                        {
+                            local.state = r.state;
+                        }
+                    }
+                    None => {
+                        index.insert(key(&r), (folded.len(), None));
+                        folded.push(r);
+                    }
+                }
+            }
+            *rows = folded;
             for r in disk {
+                // `seen` is `None` until a disk row for the
+                // identity arrives, `Some(true)` once the
+                // owning package's row has taken the start,
+                // and `Some(false)` when the first disk row
+                // names another package: that row owns the
+                // persisted identity, so later duplicates
+                // under the local package contribute nothing,
+                // matching a normalized snapshot of the disk
+                // history.
                 let (i, seen) = index.entry(key(r)).or_insert_with(|| {
                     rows.push(r.clone());
                     changed = true;
-                    (rows.len() - 1, true)
+                    (rows.len() - 1, Some(true))
                 });
+                if *seen == Some(false) {
+                    continue;
+                }
                 let local = &mut rows[*i];
                 if local.package != r.package {
+                    if seen.is_none() {
+                        *seen = Some(false);
+                    }
                     continue;
                 }
                 // The first persisted start wins, even when a later row finishes it.
-                if !*seen {
+                if seen.is_none() {
                     changed |= local.at != r.at;
                     local.at = r.at;
-                    *seen = true;
+                    *seen = Some(true);
                 }
                 if local.state != r.state && adopt(local.state, r.state) {
                     local.state = r.state;
@@ -409,6 +447,55 @@ mod tests {
             );
             assert!(!history.merge_disk(&disk));
         }
+    }
+
+    #[test]
+    fn duplicate_merge_first_owner_wins_and_local_duplicates_fold() {
+        // The first persisted row for an identity owns it: a
+        // later duplicate under the local package contributes
+        // neither its start nor its state when the first disk
+        // row names another package, matching what a
+        // normalized snapshot of the same disk history merges.
+        let mut local = Outcomes {
+            runs: vec![run_row("inst", "foo", "r", 50, Run::Pending)],
+            ..Default::default()
+        };
+        let disk = Outcomes {
+            runs: vec![
+                run_row("inst", "bar", "r", 100, Run::Failed),
+                run_row("inst", "foo", "r", 200, Run::Ready),
+            ],
+            ..Default::default()
+        };
+        assert!(!local.merge_disk(&disk));
+        assert_eq!(local.runs.len(), 1);
+        assert_eq!((local.runs[0].at, local.runs[0].state), (50, Run::Pending));
+
+        // Duplicates already in memory fold the same way:
+        // the first row keeps its package and start, a
+        // same-package duplicate contributes its state, and a
+        // foreign-package duplicate contributes nothing.
+        let mut local = Outcomes {
+            runs: vec![
+                run_row("inst", "foo", "r", 100, Run::Pending),
+                run_row("inst", "foo", "r", 200, Run::Failed),
+                run_row("inst", "bar", "r", 300, Run::Ready),
+            ],
+            obs_submits: vec![
+                filing_row("inst", "foo", "7", 100, None, Filing::Open),
+                filing_row("inst", "bar", "7", 200, None, Filing::Accepted),
+            ],
+            ..Default::default()
+        };
+        assert!(local.merge_disk(&Outcomes::default()));
+        assert_eq!(local.runs.len(), 1);
+        assert_eq!((local.runs[0].at, local.runs[0].state), (100, Run::Failed));
+        assert_eq!(local.obs_submits.len(), 1);
+        assert_eq!(
+            (local.obs_submits[0].at, local.obs_submits[0].state),
+            (100, Filing::Open)
+        );
+        assert!(!local.merge_disk(&Outcomes::default()));
     }
 
     #[test]
