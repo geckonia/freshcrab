@@ -1617,9 +1617,11 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   or owner for the target side, so geectl's merged read
   carries a bounded per-file identity read for the
   candidate's co-owning survivors, and a cached verdict
-  unproven only on co-owned identity falls through to
+  unproven on co-owned identity alone falls through to
   that read, the supplied identity overlaying the cached
-  index. A candidate file co-owned by a co-installable
+  index keyed by the co-owner row and its recorded
+  source identity; duplicate co-owner rows overlay
+  nothing. A candidate file co-owned by a co-installable
   survivor fails only when the evidence proves the
   files different, passes on the co-ownership shapes a
   published repository carries by construction (ghost
