@@ -3214,6 +3214,12 @@ fn parse_head(
     let mut content_length: Option<usize> = None;
     let mut content_type: Option<String> = None;
     let mut update_check_v1 = false;
+    // The route protocol headers (`X-Freshcrab-Scope: 1`
+    // and its worker-control/update-check counterparts) are
+    // public version markers, not credentials: they compare
+    // plainly here, and the bearer <redacted> that attests the
+    // caller compares in constant time in
+    // `mutation_authorized`.
     let mut scope_protocol = None;
     let path = target.split('?').next().unwrap_or_default();
     let worker_control = is_worker_control(path);
