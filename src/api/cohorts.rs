@@ -147,15 +147,35 @@ fn row<T>(r: &Outcome<T>, kind: ResultKind) -> Row<'_> {
     )
 }
 
+/// The cohort row order: start, updater before filing,
+/// instance, id and server, with package and state as the
+/// final tie-breaks. The key is a total order over distinct
+/// rows, so the unstable partition and sort in [`reduce`]
+/// place a row on the same page on every request.
 fn order<'a>(
-    &(at, _, instance, id, kind, server): &Row<'a>,
-) -> (u64, bool, &'a str, &'a str, Option<&'a str>) {
+    &(at, package, instance, id, kind, server): &Row<'a>,
+) -> (u64, bool, &'a str, &'a str, Option<&'a str>, &'a str, u8) {
+    let state = match kind {
+        ResultKind::Updater(Run::Pending) => 0,
+        ResultKind::Updater(Run::Ready) => 1,
+        ResultKind::Updater(Run::Failed) => 2,
+        ResultKind::Updater(Run::Cancelled) => 3,
+        ResultKind::Updater(Run::Unknown) => 4,
+        ResultKind::OutgoingDevel(Filing::Open) => 0,
+        ResultKind::OutgoingDevel(Filing::Accepted) => 1,
+        ResultKind::OutgoingDevel(Filing::Declined) => 2,
+        ResultKind::OutgoingDevel(Filing::Superseded) => 3,
+        ResultKind::OutgoingDevel(Filing::Revoked) => 4,
+        ResultKind::OutgoingDevel(Filing::Unknown) => 5,
+    };
     (
         at,
         matches!(kind, ResultKind::OutgoingDevel(_)),
         instance,
         id,
         server,
+        package,
+        state,
     )
 }
 
@@ -221,4 +241,67 @@ pub(super) fn reduce(
         });
     }
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cohort_order_breaks_package_and_state_ties() {
+        // Rows sharing the start, instance, id and server
+        // still order by package, then state: an equal key
+        // would leave page boundaries to the unstable sort.
+        let bar = (
+            100,
+            "bar",
+            "inst",
+            "run-1",
+            ResultKind::Updater(Run::Ready),
+            None,
+        );
+        let foo = (
+            100,
+            "foo",
+            "inst",
+            "run-1",
+            ResultKind::Updater(Run::Ready),
+            None,
+        );
+        assert!(order(&bar) < order(&foo));
+        let ready = (
+            100,
+            "foo",
+            "inst",
+            "run-1",
+            ResultKind::Updater(Run::Ready),
+            None,
+        );
+        let failed = (
+            100,
+            "foo",
+            "inst",
+            "run-1",
+            ResultKind::Updater(Run::Failed),
+            None,
+        );
+        assert!(order(&ready) < order(&failed));
+        let accepted = (
+            100,
+            "foo",
+            "inst",
+            "7",
+            ResultKind::OutgoingDevel(Filing::Accepted),
+            None,
+        );
+        let declined = (
+            100,
+            "foo",
+            "inst",
+            "7",
+            ResultKind::OutgoingDevel(Filing::Declined),
+            None,
+        );
+        assert!(order(&accepted) < order(&declined));
+    }
 }
