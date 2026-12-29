@@ -10,7 +10,7 @@ Leap watcher produces security entries for the configured
 `leap_cves` on a maintained Leap release, in testing mode.
 Each listed public CVE the changelog does not name is
 corroborated per-CVE against the SUSE CSAF/VEX tree (exact
-Leap 15.6/16.0/16.1 product/package, fail-closed, evidence only:
+Leap product/package, fail-closed, evidence only:
 the operator listing and the changelog decide queueing).
 Discovery also runs from the CSAF tree's `changes.csv`
 index under a persisted watermark/cache with a per-sweep
@@ -357,7 +357,7 @@ CVE validation needs two inputs per (Leap release, package):
   (`src/collectors/suse_cve.rs`): for each operator-listed
   public CVE the Leap changelog does not name, the watcher
   fetches that CVE's document and judges the exact Leap
-  15.6/16.x product/package status, fail-closed — an unread or
+  product/package status, fail-closed — an unread or
   malformed document, a different CVE, a missing product
   relationship, an absent product/package, or a conflicting
   or unknown status is uncorroborated, never fixed or
@@ -619,7 +619,7 @@ change, not in the gates:
   bound, and the operator list stands on the explicit
   bound.
 - `src/collectors/suse_cve.rs` — per-listed-public-CVE CSAF
-  corroboration (exact Leap 15.6/16.0/16.1
+  corroboration (exact Leap
   product/package, fail-closed, evidence on the
   coverage; no embargoed fetch) and bounded CSAF discovery
   (`changes.csv` watermark/cache/budget, exact

@@ -14,14 +14,12 @@
 //! Corroboration is exact and fail-closed. The document must
 //! be a `csaf_vex` 2.0 document naming the listed CVE, its
 //! product tree must relate the package as a component of the
-//! exact Leap product (`openSUSE Leap 15.6` / `16.0` /
-//! `16.1`), and
+//! exact Leap product (`openSUSE Leap <version>`), and
 //! the vulnerability's `product_status` must place that
 //! exact product/package id in exactly one known status.
 //! Anything else — an unread or malformed document, a
 //! different CVE, a missing relationship, an absent
-//! product/package, a conflicting or unknown status, or a
-//! Leap release with no proven CSAF product mapping — is
+//! product/package, or a conflicting or unknown status — is
 //! [`CsafVerdict::Uncorroborated`], never a fixed or
 //! not-affected verdict. Corroboration is evidence beside the
 //! changelog rule, which stays the deciding test: an
@@ -71,24 +69,10 @@ pub const CSAF_VEX_BASE: &str = "https://ftp.suse.com/pub/projects/security/csaf
 /// can never read as a complete product list.
 const MAX_CSAF_BYTES: usize = 4 * 1024 * 1024;
 
-/// The Leap releases with a proven CSAF product mapping
-/// for corroboration: the CSAF tree names
-/// `openSUSE Leap 15.6`, `16.0`, and `16.1` products, each
-/// relating the bare package as a component under
-/// `openSUSE Leap <version>:<package>` in
-/// `known_affected` / `known_not_affected` (a fixed
-/// package rides `recommended` under a NEVRA id instead,
-/// which judges nothing for the bare package). A release
-/// outside this list has no proven mapping: no product
-/// name is guessed for it and no document is fetched on
-/// its behalf.
-const CSAF_LEAP_VERSIONS: &[&str] = &["15.6", "16.0", "16.1"];
-
 /// The Leap releases CSAF discovery judges: admission is
 /// scoped to the maintained set on every bound, and only
 /// the git-maintained releases (16.0/16.1) have a proven
-/// maintained set. Leap 15.6 keeps its corroboration
-/// mapping above, but it is end-of-life and refused as a
+/// maintained set. Leap 15.6 is end-of-life and refused as a
 /// target, so discovery does not judge or admit it.
 const CSAF_DISCOVERY_LEAP_VERSIONS: &[&str] = &["16.0", "16.1"];
 
@@ -166,19 +150,22 @@ fn csaf_url(cve: &CveId) -> String {
 
 /// Corroborate one operator-listed public CVE for `package`
 /// on Leap `leap_version` against the SUSE CSAF/VEX tree.
-/// Fail-closed: every unread, malformed, mismatched, or
-/// unproven-mapping outcome is
-/// [`CsafVerdict::Uncorroborated`]. A Leap release with no
-/// proven CSAF product mapping fetches nothing.
+/// Any Leap release version judges the same exact
+/// `openSUSE Leap <version>` product/package shape: a
+/// document that does not name that product is
+/// uncorroborated, never a verdict for another release.
+/// Fail-closed: every unread, malformed, or mismatched
+/// outcome is [`CsafVerdict::Uncorroborated`]. A version
+/// that is not a Leap release shape fetches nothing.
 pub fn corroborate(
     http: &dyn HttpClient,
     leap_version: &str,
     package: &str,
     cve: &CveId,
 ) -> CsafVerdict {
-    if !CSAF_LEAP_VERSIONS.contains(&leap_version) {
+    if !crate::target::is_leap_version(leap_version) {
         return CsafVerdict::Uncorroborated(format!(
-            "no proven CSAF product mapping for Leap {leap_version}; no document fetched"
+            "Leap {leap_version} is not a release version; no document fetched"
         ));
     }
     let body = match http.get_bounded(&csaf_url(cve), MAX_CSAF_BYTES) {
@@ -1586,14 +1573,41 @@ mod tests {
     }
 
     #[test]
-    fn corroborate_unproven_leap_fetches_nothing() {
-        // A Leap release with no proven CSAF product mapping
-        // (15.5 is end-of-life): no product name is guessed
-        // and no document is fetched.
+    fn corroborate_any_leap_release_judges_exact_product() {
+        // A Leap release outside the releases the tree
+        // currently names judges the same exact product
+        // shape: the document naming that product
+        // corroborates, and a document without it is
+        // uncorroborated rather than refused up front.
+        let body = document(r#"{"known_affected": ["openSUSE Leap 16.0:foo"]}"#)
+            .replace("16.0", "16.2")
+            .replace("16.1", "16.2");
+        let http = FakeHttpClient::new().with(
+            "https://ftp.suse.com/pub/projects/security/csaf-vex/2026/cve-2026-12345.json",
+            &body,
+        );
+        assert_eq!(
+            corroborate(&http, "16.2", "foo", &cve()),
+            CsafVerdict::Corroborated(CsafStatus::KnownAffected)
+        );
+        assert_eq!(http.gets().len(), 1, "{:?}", http.gets());
+        // A document without the 16.2 product is
+        // uncorroborated, not refused up front.
+        let http = FakeHttpClient::new().with(
+            "https://ftp.suse.com/pub/projects/security/csaf-vex/2026/cve-2026-12345.json",
+            &document(r#"{"known_affected": ["openSUSE Leap 16.0:foo"]}"#),
+        );
+        assert!(matches!(
+            corroborate(&http, "16.2", "foo", &cve()),
+            CsafVerdict::Uncorroborated(_)
+        ));
+        assert_eq!(http.gets().len(), 1, "{:?}", http.gets());
+        // A version that is not a release shape fetches
+        // nothing.
         let http = FakeHttpClient::new();
-        let verdict = corroborate(&http, "15.5", "foo", &cve());
+        let verdict = corroborate(&http, "16", "foo", &cve());
         assert!(
-            matches!(&verdict, CsafVerdict::Uncorroborated(reason) if reason.contains("no proven CSAF product mapping")),
+            matches!(&verdict, CsafVerdict::Uncorroborated(reason) if reason.contains("not a release version")),
             "{verdict}"
         );
         assert!(http.gets().is_empty(), "{:?}", http.gets());
