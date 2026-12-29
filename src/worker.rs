@@ -27,16 +27,23 @@
 //! helper shared by the filing and the executor's branch step) — a
 //! Gitea pull request for a git-maintained release (the pool repo
 //! and fix branch name the target), and NotMaintained for anything
-//! else, refused before any forge read — and the update is filed
-//! through the gateway's one maintenance operation instead of a
-//! submit request. Before the filing, the SLE/SLFO membership of
-//! the package in the Leap target is consulted (geectl's
-//! `sle_membership` leaf): an SLE-base or SLFO package refuses
-//! with the SLE-workflow / feature-request redirect named, and
-//! an unjudgeable membership escalates — never a default to the
-//! community Leap route. There is no devel project, no
-//! devel-version check, and no open-SR check on that path — the
-//! open-pull-request dedup lives in geectl's filing path.
+//! else, refused before any forge read; no Leap release routes
+//! to an OBS incident. Before the filing, the SLE/SLFO membership
+//! of the package in the Leap target is consulted (geectl's
+//! `sle_membership` leaf). An SLFO package refuses with the
+//! feature-request redirect named. An SLE-base package takes the
+//! SLE OBS incident arm: SLE 12/15 are supported and still use
+//! OBS Maintenance workflows, so Leap 15.6 reaching end-of-life
+//! removes Leap's use of the arm, not the arm's merit. The arm
+//! judges its proof chain live — the server-recorded
+//! `OBS:UpdateProject` of the SLE project, then exactly one
+//! maintained instance on that proven update project — and
+//! escalates while the incident's maintenance target has no
+//! proven source, never falling back to the community Leap
+//! route. An unjudgeable membership escalates. There is no devel
+//! project, no devel-version check, and no open-SR check on that
+//! path — the open-pull-request dedup lives in geectl's filing
+//! path.
 //!
 //! The update steps themselves (branch, bump, spec-cleaner, OBS build,
 //! rpmcrab, adversarial audit) are performed by the executor. Only the
@@ -93,13 +100,18 @@ use crate::scope::{
     RepositoryArm, ValidationContext, repository_arm, repository_identity, specified_repository,
 };
 use crate::signing_delta::SigningState;
-use crate::target::{MaintenanceRoute, Target, sle_refusal_reason, sle_routing};
+use crate::target::{
+    MaintenanceRoute, SleRouting, Target, select_sle_instance, sle_incident_target, sle_routing,
+};
 use crate::version::landed_at_or_past;
 use crate::waits::{BuildMatrix, JudgedCellDisposition, judged_main_cells};
 use geectl::changelog::{ExpectedRefs, PackageSnapshot, ValidateOptions};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{GiteaMaintenanceBranchOptions, PrCreateOptions};
-use geectl::obs::{CveId, PackageDeps, Repository, SrPayload};
+use geectl::obs::{
+    CveId, MaintainedInstance, MaintenanceBranchOptions, MaintenanceIncidentPayload, PackageDeps,
+    Repository, SrPayload,
+};
 use geectl::pull_request::MaintenanceTarget;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -188,6 +200,36 @@ pub struct UpdatePlan {
     /// brief carries the batch section. None for a solo plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch: Option<crate::batch::BatchPlanContext>,
+    /// The SLE OBS incident this plan files, when the entry
+    /// package is SLE-base and the full proof chain judged
+    /// proven — including a proven maintenance target. `None`
+    /// for Factory and community Leap plans, and for every
+    /// production SLE-base entry today: no proven maintenance
+    /// target source exists, so the worker escalates before a
+    /// plan is built instead of stamping one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sle_incident: Option<SleIncidentPlan>,
+}
+
+/// One SLE 12/15 OBS incident plan: the coordinates the proof
+/// chain judged, carried on the plan so the branch step, the
+/// payload builder and the filing all name the same instance.
+/// Every field is proven input, never derived at filing time:
+/// `update_project` is the server-recorded `OBS:UpdateProject`
+/// of `sle_project`, the source pair is the one maintained
+/// instance on that update project, the target pair is that
+/// instance's branch target, and `proven_maintenance_target`
+/// is the incident target from a proven source (explicit
+/// input; no production source proves one today).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SleIncidentPlan {
+    pub sle_project: String,
+    pub update_project: String,
+    pub source_project: String,
+    pub source_package: String,
+    pub target_project: String,
+    pub target_package: String,
+    pub proven_maintenance_target: String,
 }
 
 /// The batch plan: the shared branch project, devel project
@@ -1816,16 +1858,18 @@ pub trait UpdateExecutor {
     /// record (`route_crash_handoff`), so a re-spawn after a crash
     /// carries it the same way.
     ///
-    /// Branching is the first step, and it differs by target: a
-    /// Factory plan branches from its devel project; a Leap plan
-    /// branches with the gateway's `maintenance_branch_gitea`,
-    /// which forks the pool repo and sets up the OBS package
-    /// behind it — never a plain branch, and never from a devel
-    /// project, which a Leap plan does not have. Land it in
-    /// `plan.branch_project`: pass
-    /// `GiteaMaintenanceBranchOptions.target_project` for it, or
-    /// verify the result's `target_project` equals it. The
-    /// Gitea arm's branch project is the
+    /// Branching is the first step, and it differs by arm: a
+    /// Factory plan branches from its devel project; an SLE
+    /// incident plan branches with the gateway's
+    /// `maintenance_branch` into the maintained instance's
+    /// target project; a community Leap plan branches with the
+    /// gateway's `maintenance_branch_gitea`, which forks the
+    /// pool repo and sets up the OBS package behind it — never
+    /// a plain branch, and never from a devel project, which a
+    /// maintenance plan does not have. Land it in
+    /// `plan.branch_project`: pass the target project in the
+    /// branch options, or verify the result's `target_project`
+    /// equals it. The Gitea arm's branch project is the
     /// candidate build project the submitter judges, so landing
     /// the package anywhere else leaves the filing without
     /// candidate build evidence. The branch step also ensures
@@ -1889,14 +1933,18 @@ pub trait UpdateExecutor {
     fn spawn_backend(&self) -> Option<crate::config::AgentBackend>;
 }
 
-/// The release project a maintenance target's baseline builds
-/// in: the Leap project itself on the Gitea arm, `None` for a
+/// The release project a maintenance plan's baseline builds
+/// in: the proven SLE update project on the SLE incident arm,
+/// the Leap project itself on the Gitea arm, `None` for a
 /// target with no maintenance route. The candidate's specified
 /// repository derives from it ([`specified_repository`]) and
 /// builds against its `standard` repository.
-fn maintenance_release_project(target: &Target) -> Option<String> {
-    match target.maintenance_route() {
-        MaintenanceRoute::Gitea => Some(target.obs_project()),
+fn maintenance_release_project(plan: &UpdatePlan) -> Option<String> {
+    if let Some(sle) = &plan.sle_incident {
+        return Some(sle.update_project.clone());
+    }
+    match plan.target.maintenance_route() {
+        MaintenanceRoute::Gitea => Some(plan.target.obs_project()),
         MaintenanceRoute::NotMaintained => None,
     }
 }
@@ -2033,13 +2081,16 @@ fn candidate_graph_evidence_arch(
             readable_graph: false,
         });
     };
-    // The judged graph: the target project. A cycle or a
-    // dropped name through its members is judged, not read
-    // as external leaves.
+    // The judged graphs: the target project, plus — for an
+    // SLE incident filing, whose release project is the
+    // `:Update` project — the SLE GA project under it, so a
+    // cycle or a dropped name through GA members is judged,
+    // not read as external leaves. Each graph judges
+    // separately; Fail dominates, then Unknown.
     let (target_projects, candidate_repositories): (Vec<String>, Vec<String>) =
         match maintenance_target {
             Some(_) => {
-                let Some(release_project) = maintenance_release_project(&plan.target) else {
+                let Some(release_project) = maintenance_release_project(plan) else {
                     return Ok(CandidateGraphEvidenceOutcome::Unknown {
                         outcome: CheckOutcome::Unknown {
                             reason: format!(
@@ -2051,7 +2102,11 @@ fn candidate_graph_evidence_arch(
                     });
                 };
                 let specified = specified_repository(&release_project);
-                (vec![release_project], vec![specified])
+                let mut projects = vec![release_project.clone()];
+                if let Some(sle) = &plan.sle_incident {
+                    projects.push(sle.sle_project.clone());
+                }
+                (projects, vec![specified])
             }
             None => (
                 vec![plan.target.obs_project()],
@@ -2072,10 +2127,10 @@ fn candidate_graph_evidence_arch(
                 graphs.push(graph);
             }
             Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
-            // An unread graph drops no independent evidence:
-            // the candidate entry can still prove a cycle or a
-            // dropped name, and an auth failure on it still
-            // propagates.
+            // One unread graph drops no independent evidence:
+            // the other target graph and the candidate entry
+            // can still prove a cycle or a dropped name, and
+            // an auth failure on either still propagates.
             Err(e) => unread_graphs.push(format!(
                 "daemon target graph read failed for {target_project}: {e}"
             )),
@@ -2238,15 +2293,22 @@ fn rdeps_gate_outcome(
 }
 
 /// The shipped previous projects the soname-abi leg judges
-/// against: Factory for a devel filing; the Leap release
-/// project itself for maintenance. Empty when the target has
-/// no maintenance route: no previous evidence exists to judge.
-fn soname_previous_projects(target: &Target, maintenance: bool) -> Vec<String> {
+/// against: Factory for a devel filing; for maintenance the
+/// release project and, on the SLE incident arm, the SLE GA
+/// project it updates — absence from the update project alone
+/// proves nothing, the shipped package lives in the GA
+/// project until an update supersedes it. Empty when the
+/// target has no maintenance route: no previous evidence
+/// exists to judge.
+fn soname_previous_projects(plan: &UpdatePlan, maintenance: bool) -> Vec<String> {
     if !maintenance {
-        return vec![target.obs_project()];
+        return vec![plan.target.obs_project()];
     }
-    match target.maintenance_route() {
-        MaintenanceRoute::Gitea => vec![target.obs_project()],
+    if let Some(sle) = &plan.sle_incident {
+        return vec![sle.update_project.clone(), sle.sle_project.clone()];
+    }
+    match plan.target.maintenance_route() {
+        MaintenanceRoute::Gitea => vec![plan.target.obs_project()],
         MaintenanceRoute::NotMaintained => Vec::new(),
     }
 }
@@ -3257,7 +3319,7 @@ fn gate_target_project(
 ) -> Option<String> {
     match changelog_project {
         Some(project) => Some(project.to_string()),
-        None if gitea_arm => maintenance_release_project(target),
+        None if gitea_arm => Some(target.obs_project()),
         None => None,
     }
 }
@@ -3537,17 +3599,46 @@ impl UpdateExecutor for DryRunExecutor {
         };
         match &plan.target {
             // A Leap update is a backport, not a version bump, and
-            // its branch is the maintenance fix branch (from the
-            // pool repo, not a devel project).
+            // its branch is the maintenance branch (the SLE
+            // instance target, or the pool fix branch), never a
+            // devel project.
             Target::Leap { .. } => {
-                // The branch step routes by release, like the filing
-                // (`Target::maintenance_route`, one helper shared
-                // with `run_maintenance`): a NotMaintained target
-                // never reaches here through `run_maintenance` (it
-                // refuses first), so fail closed rather than
-                // branching a release with no maintenance.
+                // The branch step routes like the filing: an SLE
+                // incident plan branches through the gateway's
+                // `maintenance_branch` into the instance target
+                // project; a community Leap plan routes by
+                // release (`Target::maintenance_route`). A
+                // NotMaintained target never reaches here through
+                // `run_maintenance` (it refuses first), so fail
+                // closed rather than branching a release with no
+                // maintenance.
                 let route = plan.target.maintenance_route();
-                if matches!(route, MaintenanceRoute::Gitea) {
+                if let Some(sle) = &plan.sle_incident {
+                    match &plan.branch_project {
+                        Some(branch_project) if *branch_project == sle.target_project => {
+                            let options = MaintenanceBranchOptions::new()
+                                .with_target_project(branch_project)
+                                .map_err(|e| e.to_string())?;
+                            let landed = gateway
+                                .maintenance_branch(&plan.package, &options, dry_run)
+                                .map_err(|e| e.to_string())?;
+                            if let Some(result) = landed
+                                && result.target_project != *branch_project
+                            {
+                                return Err(format!(
+                                    "maintenance branch for {} landed in {}, not the plan's branch project {}",
+                                    plan.package, result.target_project, branch_project
+                                ));
+                            }
+                        }
+                        _ => {
+                            return Err(format!(
+                                "no branch project matching the SLE maintained instance resolved for {} on {}: no maintenance branch can be requested",
+                                plan.package, plan.target
+                            ));
+                        }
+                    }
+                } else if matches!(route, MaintenanceRoute::Gitea) {
                     // No Gitea arm wired: the branch cannot be
                     // requested — the target build already planned
                     // with a note for this (see `run_maintenance`
@@ -3600,13 +3691,14 @@ impl UpdateExecutor for DryRunExecutor {
                 // The candidate project must carry the
                 // specified repository for the release, building
                 // against the release project's `standard` with
-                // its architectures: the Gitea branch copies no
-                // repositories at all. Verify, and
+                // its architectures: the SLE maintenance branch
+                // creates it server-side, the Gitea branch
+                // copies no repositories at all. Verify, and
                 // add it when absent; a same-named repository
                 // with another definition fails closed.
                 if let (Some(branch_project), Some(release_project)) = (
                     plan.branch_project.as_deref(),
-                    maintenance_release_project(&plan.target),
+                    maintenance_release_project(plan),
                 ) {
                     ensure_specified_repository(gateway, branch_project, &release_project, dry_run)
                         .map_err(|e| e.to_string())?;
@@ -3803,6 +3895,83 @@ struct FactoryPlan {
 struct MaintenancePlan {
     target: Option<MaintenanceTarget>,
     plan: UpdatePlan,
+}
+
+/// Why the SLE incident proof chain did not prove: a refusal
+/// naming the failed link and the redirect (escalate, never a
+/// community fallback), or a failed proof read (defer
+/// fail-closed; an auth failure stops the run).
+pub(crate) enum SleProofFailure {
+    Refused(String),
+    Read(GeectlError),
+}
+
+/// Judge the live links of the SLE incident proof chain for
+/// one SLE-base routing: the server-recorded
+/// `OBS:UpdateProject` of the SLE project must exactly equal
+/// the derived SLE 12/15 update sibling
+/// ([`sle_incident_target`]), and the maintained-instances
+/// listing must contain exactly the instance whose source
+/// project is that proven update project and whose source
+/// package is `package` ([`select_sle_instance`]). Returns
+/// the proven update project and that instance. The final
+/// link — a proven maintenance target for the incident — has
+/// no production proof source today, so callers escalate on
+/// it instead of filing; nothing here guesses one. A
+/// non-SLE routing, an unproven SLE shape, a missing or
+/// mismatching recorded value, and a zero/ambiguous instance
+/// listing all refuse naming the SLE-workflow redirect.
+pub(crate) fn judge_sle_incident_proofs(
+    gateway: &dyn ObsGateway,
+    routing: &SleRouting,
+    target: &Target,
+    package: &str,
+) -> Result<(String, MaintainedInstance), SleProofFailure> {
+    let SleRouting::SleWorkflow {
+        sle_project,
+        update_project,
+    } = routing
+    else {
+        return Err(SleProofFailure::Refused(format!(
+            "{package} is not an SLE-base package on {target}: no SLE incident route stands"
+        )));
+    };
+    let redirect = format!(
+        "{package} is an SLE-base package on {target} (it exists in {sle_project}): no Factory or community Leap filing; submit it to {sle_project} through the SLE workflow instead"
+    );
+    // An unproven shape derives no sibling: refuse before any
+    // proof read is spent on it.
+    if update_project.is_none() {
+        return Err(SleProofFailure::Refused(format!(
+            "{redirect}; {sle_project} is not a proven SLE 12/15 GA project shape, so no SLE incident target may be guessed from its name"
+        )));
+    }
+    let recorded = gateway
+        .project_update_project(sle_project)
+        .map_err(SleProofFailure::Read)?;
+    let update_project = sle_incident_target(routing, recorded.as_deref())
+        .map_err(|proof| SleProofFailure::Refused(format!("{redirect}; {proof}")))?;
+    let instances = gateway
+        .maintained_instances(package, &MaintenanceBranchOptions::new())
+        .map_err(SleProofFailure::Read)?;
+    let instance = select_sle_instance(&instances, &update_project, package)
+        .map_err(|reason| SleProofFailure::Refused(format!("{redirect}; {reason}")))?;
+    Ok((update_project, instance.clone()))
+}
+
+/// The escalation for an SLE-base entry whose live proof
+/// links judged proven: the incident's maintenance target
+/// has no proven source, so nothing files — no hardcoded or
+/// guessed target, no community fallback. Tracked in
+/// https://github.com/geckonia/freshcrab/issues/1168.
+pub(crate) fn sle_maintenance_target_unproven(
+    package: &str,
+    sle_project: &str,
+    update_project: &str,
+) -> String {
+    format!(
+        "{package} is an SLE-base package (it exists in {sle_project}): the SLE incident update project {update_project} is proven by the server-recorded OBS:UpdateProject and exactly one maintained instance stands on it, but the maintenance target is unproven — no proven source names the incident target project, so no incident is filed and no target is guessed (https://github.com/geckonia/freshcrab/issues/1168)"
+    )
 }
 
 /// Error from worker operations (kept as a plain String in
@@ -4858,18 +5027,20 @@ impl<'a> Worker<'a> {
                 ),
             });
         }
-        // SLE/SLFO membership before the pool or
-        // any branch: an SLE-base package belongs to the SLE
-        // workflow and an SLFO package to a Leap feature
-        // request, so neither files through the community Leap
-        // route. The SLE refusal judges the incident target by
-        // the server-recorded OBS:UpdateProject proof
-        // (`sle_refusal_reason`): only a recorded value exactly
-        // matching the derived sibling names a target, and a
-        // proven target alone files nothing. A membership or
-        // proof read that fails escalates fail-closed —
-        // unjudgeable is never NotSle and never defaults to
-        // community filing.
+        // SLE/SLFO membership before the pool or any branch:
+        // an SLFO package belongs to a Leap feature request
+        // and refuses the community Leap route. An SLE-base
+        // package takes the SLE OBS incident arm — SLE 12/15
+        // are supported and still use OBS Maintenance
+        // workflows, so the arm stands even though no Leap
+        // release routes to it. The arm judges its proof
+        // chain live (recorded update project, then exactly
+        // one maintained instance) and escalates while the
+        // maintenance target is unproven; it never falls back
+        // to the community route. A membership or proof read
+        // that fails escalates fail-closed — unjudgeable is
+        // never NotSle and never defaults to community
+        // filing.
         let routing = match gateway.sle_membership_kind(&entry.target.obs_project(), &entry.package)
         {
             Ok(kind) => sle_routing(&kind),
@@ -4884,23 +5055,39 @@ impl<'a> Worker<'a> {
                 ));
             }
         };
-        match sle_refusal_reason(&routing, &entry.target, &entry.package, |project| {
-            gateway.project_update_project(project)
-        }) {
-            Ok(Some(reason)) => return Err(WorkerOutcome::NotMaintained { reason }),
-            Ok(None) => {}
-            Err(e) => {
-                return Err(self.escalate_failure(
-                    entry,
-                    &e,
-                    &format!(
-                        "SLE update-project proof lookup failed for {}",
-                        entry.package
-                    ),
-                    AuthForge::Obs,
-                    "sle-update-project",
-                    None,
-                ));
+        match &routing {
+            SleRouting::Community => {}
+            SleRouting::SlfoFeatureRequest { .. } => {
+                let reason = routing
+                    .refusal_reason(&entry.target, &entry.package)
+                    .expect("SLFO routing refuses the community route");
+                return Err(WorkerOutcome::NotMaintained { reason });
+            }
+            SleRouting::SleWorkflow { sle_project, .. } => {
+                match judge_sle_incident_proofs(gateway, &routing, &entry.target, &entry.package) {
+                    Ok((update_project, _instance)) => {
+                        return Err(WorkerOutcome::NotMaintained {
+                            reason: sle_maintenance_target_unproven(
+                                &entry.package,
+                                sle_project,
+                                &update_project,
+                            ),
+                        });
+                    }
+                    Err(SleProofFailure::Refused(reason)) => {
+                        return Err(WorkerOutcome::NotMaintained { reason });
+                    }
+                    Err(SleProofFailure::Read(e)) => {
+                        return Err(self.escalate_failure(
+                            entry,
+                            &e,
+                            &format!("SLE incident proof lookup failed for {}", entry.package),
+                            AuthForge::Obs,
+                            "sle-incident-proof",
+                            None,
+                        ));
+                    }
+                }
             }
         }
         // 2. The candidate build project: the per-submission
@@ -5197,7 +5384,7 @@ impl<'a> Worker<'a> {
         // submitter a filing it can never judge.
         {
             let candidate_project = plan.branch_project.clone();
-            let release_project = maintenance_release_project(&plan.target);
+            let release_project = maintenance_release_project(&plan);
             match (candidate_project, release_project) {
                 (Some(candidate_project), Some(release_project)) => {
                     let gateway = match self.gateway_for(entry) {
@@ -5235,9 +5422,64 @@ impl<'a> Worker<'a> {
         }
         // Record the gate run for the completed plan first: the
         // pool gate below reads the stamp, and the filing carries
-        // its tree. The Gitea arm has no OBS changelog target
-        // snapshot; the pool base snapshot judges instead.
-        let changelog_target: Option<(&str, &str)> = None;
+        // its tree. The changelog target comes from the server
+        // for the SLE OBS arm: the branch package's link origin
+        // (the maintained source) via geectl's
+        // resolve_changelog_target_server, never the plan's
+        // instance pair; the Gitea arm has no OBS target
+        // snapshot. A missing branch project reads as no target
+        // — UNKNOWN, never targetless-green.
+        let gateway = match self.gateway_for(entry) {
+            Ok(gateway) => gateway,
+            Err(outcome) => return outcome,
+        };
+        let resolved_target: Option<(String, String)> = match &target {
+            MaintenanceTarget::Obs(payload) => {
+                let branch_package = match payload.source_packages().first() {
+                    Some(package) => package.as_str(),
+                    None => {
+                        return self.escalate(
+                            entry,
+                            "target",
+                            format!(
+                                "cannot record the gate run for {}: maintenance payload names no source package",
+                                plan.package
+                            ),
+                            plan.branch_project.as_deref(),
+                        );
+                    }
+                };
+                match plan.branch_project.as_deref() {
+                    Some(branch_project) => {
+                        match gateway.resolve_changelog_target_server(
+                            branch_project,
+                            branch_package,
+                            None,
+                        ) {
+                            Ok(target) => target,
+                            Err(e) => {
+                                return self.escalate_failure(
+                                    entry,
+                                    &e,
+                                    &format!(
+                                        "changelog target resolution failed for {}",
+                                        plan.package
+                                    ),
+                                    AuthForge::Obs,
+                                    "target",
+                                    plan.branch_project.as_deref(),
+                                );
+                            }
+                        }
+                    }
+                    None => None,
+                }
+            }
+            MaintenanceTarget::Gitea { .. } => None,
+        };
+        let changelog_target = resolved_target
+            .as_ref()
+            .map(|(project, package)| (project.as_str(), package.as_str()));
         let (tree, pin, daemon_verdict) = match self.record_gate_for_completed(
             queue,
             &plan,
@@ -5260,9 +5502,14 @@ impl<'a> Worker<'a> {
                 };
             }
             Err(GateRecordFailure::Error(e)) => {
-                // The gate reads ran against Gitea, so the auth
-                // outcome names the Gitea token to refresh.
-                let forge = AuthForge::Gitea;
+                // The forge follows the arm: the Gitea arm reads
+                // ran against Gitea, the SLE OBS arm reads
+                // against OBS, so the auth outcome names the
+                // right token to refresh.
+                let forge = match &target {
+                    MaintenanceTarget::Gitea { .. } => AuthForge::Gitea,
+                    _ => AuthForge::Obs,
+                };
                 return self.escalate_failure(
                     entry,
                     &e,
@@ -5407,12 +5654,29 @@ impl<'a> Worker<'a> {
         // crash-recovery case) moves to the submitter: it checks
         // for an open submission before filing and backs off on a
         // failed filing instead of filing twice.
-        let filing = match &target {
-            MaintenanceTarget::Gitea {
-                owner,
-                repo,
-                options,
-            } => match pin.gitea() {
+        let filing = match (&target, &plan.sle_incident) {
+            (MaintenanceTarget::Obs(_), Some(sle)) => match pin.obs() {
+                Some(pin) => filing_for_maintenance_obs(&plan, sle, tree, pin),
+                None => {
+                    return self.escalate(
+                        entry,
+                        "gate",
+                        format!(
+                            "gate stamped a Gitea head pin for the OBS maintenance filing of {}",
+                            plan.package
+                        ),
+                        plan.branch_project.as_deref(),
+                    );
+                }
+            },
+            (
+                MaintenanceTarget::Gitea {
+                    owner,
+                    repo,
+                    options,
+                },
+                _,
+            ) => match pin.gitea() {
                 Some(pin) => filing_for_maintenance_gitea(&plan, owner, repo, options, tree, pin),
                 None => {
                     return self.escalate(
@@ -5431,7 +5695,7 @@ impl<'a> Worker<'a> {
                     entry,
                     "file",
                     format!(
-                        "maintenance target is not a Gitea pull request for {}",
+                        "maintenance target without its SLE incident plan for {}",
                         entry.package
                     ),
                     plan.branch_project.as_deref(),
@@ -5692,27 +5956,35 @@ impl<'a> Worker<'a> {
     /// branch, from a fix branch in the token owner's fork (see
     /// `gitea_fix_branch_name`). Anything else is not maintained
     /// and is refused before any forge read
-    /// (`Target::maintenance_route`). The caller names the forge
-    /// explicitly in the target; there is no silent fallback
-    /// between forges.
+    /// (`Target::maintenance_route`); no Leap release routes to
+    /// an OBS incident. An SLE-base package instead takes the
+    /// SLE OBS incident arm in the prologue: SLE 12/15 are
+    /// supported and still use OBS Maintenance workflows, so
+    /// the arm stands with its proof chain judged live and
+    /// filing escalated while the maintenance target is
+    /// unproven. The caller names the forge explicitly in the
+    /// target; there is no silent fallback between forges.
     ///
     /// The devel-project lookup, devel-version check, and open-SR
     /// check of the Factory path do not apply: a Leap update has
-    /// no devel project, and an open maintenance pull request is
-    /// refused by geectl's filing-time dedup (the gateway's
-    /// `file_maintenance_update` in live mode), so there is no
-    /// worker-side open-pull-request check. A duplicate found
-    /// that way escalates with the blocking reference for human
-    /// triage, not `Skipped`: the dedup identity carries no
-    /// fix/CVE identity, so the open pull request may be another
-    /// maintainer's or for a different CVE (see the submitter's
-    /// duplicate handling). The branch itself is an executor
-    /// step, as on the Factory path: the executor forks the pool
-    /// repo with the gateway's `maintenance_branch_gitea` into
-    /// the plan's branch project — the candidate build project
-    /// the filing carries — and the fix branch is created by the
-    /// live executor's apply step under the conventional name
-    /// before filing.
+    /// no devel project, and an open maintenance pull request or
+    /// incident is refused by geectl's filing-time dedup (the
+    /// gateway's `file_maintenance_update` in live mode), so
+    /// there is no worker-side open-submission check. A
+    /// duplicate found that way escalates with the blocking
+    /// reference for human triage, not `Skipped`: the dedup
+    /// identity carries no fix/CVE identity, so the open
+    /// submission may be another maintainer's or for a different
+    /// CVE (see the submitter's duplicate handling). The branch
+    /// itself is an executor step, as on the Factory path: for
+    /// the SLE arm the executor creates the maintenance branch
+    /// with the gateway's `maintenance_branch` into the
+    /// instance target project; for the Gitea arm it forks the
+    /// pool repo with the gateway's `maintenance_branch_gitea`
+    /// into the plan's branch project — the candidate build
+    /// project the filing carries — and the fix branch is
+    /// created by the live executor's apply step under the
+    /// conventional name before filing.
     fn run_maintenance(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
         let MaintenancePlan { target, plan } = match self.resolve_maintenance_plan(entry) {
             Ok(maint) => maint,
@@ -5822,7 +6094,7 @@ impl<'a> Worker<'a> {
         maintenance: bool,
     ) -> (String, ValidationContext, Option<String>) {
         if maintenance {
-            let release = maintenance_release_project(&plan.target);
+            let release = maintenance_release_project(plan);
             (
                 release.clone().unwrap_or_else(|| plan.target.obs_project()),
                 ValidationContext::Maintenance,
@@ -5930,22 +6202,55 @@ impl<'a> Worker<'a> {
         // view and fails closed when it carries no Gitea client.
         let gateway = self.gateway.for_instance(&plan.instance)?;
         // The branch source: an OBS branch project for the
-        // Factory arm; the fork's fix branch for the Gitea arm,
-        // whose tree lives in the fork (its OBS candidate build
-        // project carries build evidence, not the gated tree).
-        // The tree listing and the changelog snapshot both
-        // address the branch package. The Factory arm branches
-        // the devel package itself: a renamed devel package's
-        // branch carries the devel name, not the Factory name, so
-        // addressing it by the entry name 404s the local read
-        // into Unknown instead of the real baseline. Both the
-        // gate-tree read inside the match and the changelog read
-        // after it need the stem, so it is computed here.
-        let devel = plan
-            .devel_package
-            .as_deref()
-            .unwrap_or(plan.package.as_str());
-        let (branch_package, local_stem): (&str, &str) = (devel, devel);
+        // Factory and SLE incident arms; the fork's fix branch
+        // for the Gitea arm, whose tree lives in the fork (its
+        // OBS candidate build project carries build evidence,
+        // not the gated tree). The tree listing and the
+        // changelog snapshot both address the branch package:
+        // for the SLE incident arm that is the payload's dotted
+        // source package (`foo.SUSE_SLE-15-SP6_Update`), not
+        // the entry package. The files inside keep the base
+        // package's names after branching, so the incident
+        // arm's changelog read uses the entry package as the
+        // file stem; the Factory arm's uses the devel package
+        // instead (see below).
+        //
+        // The branch package and the local file stem: the SLE
+        // incident arm branches the dotted source package, but
+        // its files keep the base package's names, so the stem
+        // stays the entry package there. The Factory arm
+        // branches the devel package itself: a renamed devel
+        // package's branch carries the devel name, not the
+        // Factory name, so addressing it by the entry name
+        // 404s the local read into Unknown instead of the real
+        // baseline. Both the gate-tree read inside the match
+        // and the changelog read after it need the stem, so it
+        // is computed here.
+        let (branch_package, local_stem): (&str, &str) = match maintenance_target {
+            Some(MaintenanceTarget::Obs(payload)) => (
+                payload
+                    .source_packages()
+                    .first()
+                    .map(String::as_str)
+                    .ok_or_else(|| {
+                        GeectlError::new(
+                            ErrorKind::InternalError,
+                            format!(
+                                "cannot record the gate run for {}: maintenance payload names no source package",
+                                plan.package
+                            ),
+                        )
+                    })?,
+                plan.package.as_str(),
+            ),
+            _ => {
+                let devel = plan
+                    .devel_package
+                    .as_deref()
+                    .unwrap_or(plan.package.as_str());
+                (devel, devel)
+            }
+        };
         queue.staged_comparison = None;
         let mut comparison = None;
         // The changelog gate is `geectl changelog validate` over
@@ -6226,8 +6531,7 @@ impl<'a> Worker<'a> {
         let (validation_context, specified_repo) = match maintenance_target {
             Some(_) => (
                 ValidationContext::Maintenance,
-                maintenance_release_project(&plan.target)
-                    .map(|release| specified_repository(&release)),
+                maintenance_release_project(plan).map(|release| specified_repository(&release)),
             ),
             None => (ValidationContext::Devel, None),
         };
@@ -6281,9 +6585,18 @@ impl<'a> Worker<'a> {
             matches!(maintenance_target, Some(MaintenanceTarget::Gitea { .. })),
             &plan.target,
         );
-        // The filing binds one tree and one source package;
-        // no sibling packages ride it.
-        let sibling_packages: Vec<String> = Vec::new();
+        // Sibling source packages beyond the branch package:
+        // the gate evidence binds one tree, so a payload
+        // naming more stays NOT-PROVEN naming them (the
+        // payload builders construct single-package filings;
+        // a multi-package payload must not stamp proven over
+        // trees the daemon never judged).
+        let sibling_packages: Vec<String> = match maintenance_target {
+            Some(MaintenanceTarget::Obs(payload)) => {
+                payload.source_packages().get(1..).unwrap_or(&[]).to_vec()
+            }
+            _ => Vec::new(),
+        };
         // The stamped listing and tree the evidence binds: the
         // stamp drops `_link`/`_service:*`, so the grader and
         // the spec-notices digest judge the same file set the
@@ -6349,7 +6662,7 @@ impl<'a> Worker<'a> {
                 &plan.package,
                 maintenance,
                 specified_repo.as_deref(),
-                &soname_previous_projects(&plan.target, maintenance),
+                &soname_previous_projects(plan, maintenance),
                 soname_removal_allow,
             )?
         };
@@ -6409,8 +6722,9 @@ impl<'a> Worker<'a> {
         // target's OBS project otherwise - never the
         // changelog target and never a silent default.
         let installcheck_target = match maintenance_target {
-            Some(_) => maintenance_release_project(&plan.target)
-                .unwrap_or_else(|| plan.target.obs_project()),
+            Some(_) => {
+                maintenance_release_project(plan).unwrap_or_else(|| plan.target.obs_project())
+            }
             None => plan.target.obs_project(),
         };
         let installcheck = match plan.branch_project.as_deref() {
@@ -7639,7 +7953,7 @@ impl<'a> Worker<'a> {
             },
         };
         let spec_name = format!("{}.spec", plan.package);
-        let release_project = maintenance_release_project(&plan.target);
+        let release_project = maintenance_release_project(plan);
         let outcome = validate_changelog_snapshots(
             &local,
             target.as_ref(),
@@ -7878,8 +8192,11 @@ impl<'a> Worker<'a> {
         Ok(Some(PackageSnapshot { files }))
     }
 
-    /// Build the maintenance target for a Leap plan: a Gitea
-    /// pull request (pool repo + codestream branch from the
+    /// Build the maintenance target for a maintenance plan: an
+    /// SLE OBS incident payload for an SLE incident plan (from
+    /// the proven instance and proven maintenance target the
+    /// plan carries), or a Gitea pull request for a community
+    /// Leap plan (pool repo + codestream branch from the
     /// gateway's pool resolution, fork owner from the gateway's
     /// Gitea login, fix branch under the conventional name). The
     /// title is the plan description's first line; the body is
@@ -7895,6 +8212,10 @@ impl<'a> Worker<'a> {
         gateway: &dyn ObsGateway,
         plan: &UpdatePlan,
     ) -> Result<MaintenanceTarget, GeectlError> {
+        if let Some(sle) = &plan.sle_incident {
+            let payload = maintenance_incident_payload_from_plan(plan, sle)?;
+            return Ok(MaintenanceTarget::Obs(payload));
+        }
         let release = plan.target.to_string();
         let pool = gateway.maintenance_pool(&plan.package, &release)?;
         let login = gateway.gitea_login()?;
@@ -8364,6 +8685,7 @@ impl<'a> Worker<'a> {
             // a spawn (see `QueueEntry::stamped_mode`).
             mode: entry.stamped_mode(),
             batch: None,
+            sle_incident: None,
         })
     }
 }
@@ -8518,9 +8840,12 @@ pub(crate) fn own_home_project(
 /// source. Callers whose source is the per-submission branch
 /// under the acting user's own home project (the direct submit
 /// builders) pass `own_home`, and another user's home branch
-/// refuses the same way. The direct builders resolve the own
-/// home through [`own_home_project`] first and refuse an
-/// unknown or foreign one before calling.
+/// refuses the same way; the maintenance builders pass `None`
+/// because their branch is the server-derived instance target
+/// and may be another maintainer's home branch. The direct
+/// builders resolve the own home through [`own_home_project`]
+/// first and refuse an unknown or foreign one before calling,
+/// so a `None` own home here is only the maintenance case.
 pub(crate) fn cleanup_source_refusal(
     source_project: &str,
     own_home: Option<&str>,
@@ -8605,6 +8930,60 @@ fn payload_from_plan(plan: &UpdatePlan, own_home: Option<&str>) -> Result<SrPayl
     )?;
     payload.check_cleanup_scope()?;
     Ok(payload)
+}
+
+/// Build a geectl maintenance-incident payload from an SLE
+/// incident plan. The source is the branch the proven
+/// maintained instance names: its target project plus its
+/// target package name from the listing
+/// (`foo.SUSE_SLE-15-SP6_Update`), not the plain package —
+/// that dotted name is the package that lands in the branch
+/// project. The incident target is the plan's proven
+/// maintenance target, taken as explicit input: no target is
+/// hardcoded or guessed here, and production builds no such
+/// plan while no proven source names one. The release
+/// project is the proven SLE update project. Cleanup is
+/// opted in: OBS deletes the branch package (and its project
+/// when it was the last package) when the incident is
+/// accepted, so accepted branches never pile up.
+fn maintenance_incident_payload_from_plan(
+    plan: &UpdatePlan,
+    sle: &SleIncidentPlan,
+) -> Result<MaintenanceIncidentPayload, GeectlError> {
+    let source_project = plan.branch_project.clone().ok_or_else(|| {
+        GeectlError::new(
+            ErrorKind::InvalidInput,
+            "cannot build a maintenance incident payload: the branch project is unresolved \
+             (no acting OBS identity is proven: configure GEECTL_OBS_USERNAME with \
+             GEECTL_OBS_SSH_KEY, or their alias forms; OBS authentication is SSH-only)",
+        )
+    })?;
+    if source_project != sle.target_project {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "cannot build a maintenance incident payload: the branch project {source_project} is not the maintained instance target {}",
+                sle.target_project
+            ),
+        ));
+    }
+    // Cleanup is opted into explicitly below; a source that is
+    // not a home branch refuses first, so acceptance never
+    // deletes a devel or shared source. The maintenance branch
+    // is the server-derived instance target and may be another
+    // maintainer's home branch, so no own-home check applies
+    // here, unlike the direct submit source.
+    if let Some(refusal) = cleanup_source_refusal(&source_project, None) {
+        return Err(GeectlError::new(ErrorKind::InvalidInput, refusal));
+    }
+    MaintenanceIncidentPayload::new(
+        &source_project,
+        &[sle.target_package.as_str()],
+        &sle.proven_maintenance_target,
+        &plan.description,
+    )?
+    .with_cleanup()?
+    .with_release_project(&sle.update_project)
 }
 
 /// The fix-branch name a git-maintained Leap update files from:
@@ -8719,7 +9098,7 @@ fn pending_filing_mismatch(
 }
 
 /// The checked revision a completed plan's gate stamped: the
-/// expanded source md5 for the submit arm, the fork head commit
+/// expanded source md5 for the OBS arms, the fork head commit
 /// for the Gitea arm. Captured from the same listing that
 /// stamped the gate tree, carried on the pending filing, and
 /// pinned by the submitter so the filing files the checked
@@ -8776,6 +9155,50 @@ fn filing_for_submit(
         description: plan.description.clone(),
         changes_entry: plan.changes_entry.clone(),
         cves: plan.cves.iter().map(|c| c.as_str().to_string()).collect(),
+        tree,
+        identity: crate::queue::StampIdentity {
+            source_revs,
+            gitea_head_sha: None,
+        },
+        gitea_owner: None,
+        gitea_repo: None,
+        gitea_head: None,
+        gitea_base: None,
+        gitea_title: None,
+        retry_after: None,
+        validator_refusal_rule: None,
+        validator_refusal_count: 0,
+    }
+}
+
+/// Build the pending OBS maintenance filing for a completed
+/// SLE incident plan: the plain parts the submitter rebuilds
+/// the incident payload from, bound to the gate stamp's tree.
+/// The target project is the plan's proven maintenance
+/// target and the release project the proven SLE update
+/// project; the submitter re-judges the full proof chain
+/// before filing, never these persisted fields alone.
+fn filing_for_maintenance_obs(
+    plan: &UpdatePlan,
+    sle: &SleIncidentPlan,
+    tree: String,
+    pin: &str,
+) -> PendingFiling {
+    let source_revs = [(sle.target_package.clone(), pin.to_string())]
+        .into_iter()
+        .collect();
+    PendingFiling {
+        kind: "maintenance-obs".to_string(),
+        source_project: plan
+            .branch_project
+            .clone()
+            .unwrap_or_else(|| sle.target_project.clone()),
+        source_packages: vec![sle.target_package.clone()],
+        target_project: sle.proven_maintenance_target.clone(),
+        target_releaseproject: Some(sle.update_project.clone()),
+        description: plan.description.clone(),
+        changes_entry: String::new(),
+        cves: Vec::new(),
         tree,
         identity: crate::queue::StampIdentity {
             source_revs,
@@ -15193,29 +15616,33 @@ mod tests {
 
     #[test]
     fn soname_previous_projects_shapes() {
+        let mut plan = crate::test_support::factory_plan();
         assert_eq!(
-            soname_previous_projects(&Target::Factory, false),
+            soname_previous_projects(&plan, false),
             vec!["openSUSE:Factory".to_string()]
         );
         // An end-of-life release has no maintenance route, so
         // no previous project judges its sonames.
+        plan.target = Target::Leap {
+            version: "15.6".to_string(),
+        };
+        assert_eq!(soname_previous_projects(&plan, true), Vec::<String>::new());
+        plan.target = Target::Leap {
+            version: "16.0".to_string(),
+        };
         assert_eq!(
-            soname_previous_projects(
-                &Target::Leap {
-                    version: "15.6".to_string()
-                },
-                true
-            ),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            soname_previous_projects(
-                &Target::Leap {
-                    version: "16.0".to_string()
-                },
-                true
-            ),
+            soname_previous_projects(&plan, true),
             vec!["openSUSE:Leap:16.0".to_string()]
+        );
+        // The SLE incident arm judges against the update
+        // project and the GA project it updates.
+        plan.sle_incident = Some(sle_incident_plan_fixture());
+        assert_eq!(
+            soname_previous_projects(&plan, true),
+            vec![
+                "SUSE:SLE-15-SP6:Update".to_string(),
+                "SUSE:SLE-15-SP6:GA".to_string()
+            ]
         );
     }
 
@@ -17427,6 +17854,22 @@ mod tests {
         );
         e.cves = vec!["CVE-2026-12345".to_string()];
         e
+    }
+
+    /// The SLE incident plan fixture: every coordinate is a
+    /// proven input, including the maintenance target, which
+    /// the fixture supplies explicitly — production has no
+    /// proven source for it and escalates instead.
+    fn sle_incident_plan_fixture() -> SleIncidentPlan {
+        SleIncidentPlan {
+            sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
+            update_project: "SUSE:SLE-15-SP6:Update".to_string(),
+            source_project: "SUSE:SLE-15-SP6:Update".to_string(),
+            source_package: "foo".to_string(),
+            target_project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+            target_package: "foo.SUSE_SLE-15-SP6_Update".to_string(),
+            proven_maintenance_target: "fixture:Maintenance".to_string(),
+        }
     }
 
     /// A fresh single store for one `run`: a unique temp path so
@@ -19792,14 +20235,16 @@ mod tests {
             vec!["SUSE:SLE-15-SP6:GA".to_string()]
         );
         assert!(gateway.maintenance_pool_calls().is_empty());
+        // No recorded proof: the instance listing is never spent.
+        assert!(gateway.maintained_instances_calls().is_empty());
     }
 
     #[test]
-    fn run_maintenance_sle_proven_target_still_files_nothing() {
+    fn run_maintenance_sle_proven_update_without_instance_refuses() {
         // A server-recorded OBS:UpdateProject matching the
-        // derived sibling proves the target, so the refusal
-        // may name it — and still files nothing: discovery and
-        // the incident shape are unproven live.
+        // derived sibling proves the update project; the proof
+        // chain then lists maintained instances, and zero exact
+        // matches refuse — no incident, no community fallback.
         let dry = DryRun::new(true);
         let mut gateway = FakeObsGateway::new();
         gateway.sle_membership = Ok(geectl::obs::SleMembershipKind::SleBase {
@@ -19808,18 +20253,153 @@ mod tests {
         gateway.project_update_project = Ok(Some("SUSE:SLE-15-SP6:Update".to_string()));
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
-        match worker.run(&leap_16_entry("bash"), &mut test_queue()) {
+        match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
             WorkerOutcome::NotMaintained { reason } => {
                 assert!(
-                    reason.contains("maintenance incident to SUSE:SLE-15-SP6:Update"),
+                    reason.contains("no maintained instance for foo"),
                     "{reason}"
                 );
-                assert!(reason.contains("files nothing"), "{reason}");
+                assert!(reason.contains("SUSE:SLE-15-SP6:Update"), "{reason}");
+            }
+            other => panic!("expected NotMaintained, got {other:?}"),
+        }
+        assert_eq!(
+            gateway.maintained_instances_calls(),
+            vec!["foo".to_string()]
+        );
+        assert!(gateway.maintenance_pool_calls().is_empty());
+        assert!(gateway.file_maintenance_update_calls().is_empty());
+    }
+
+    #[test]
+    fn run_maintenance_sle_full_live_proofs_escalate_target_unproven() {
+        // Recorded update project proven and exactly one
+        // maintained instance on it: the arm is judged, and
+        // filing escalates on the unproven maintenance target
+        // instead of guessing one or falling back to Gitea.
+        let dry = DryRun::new(true);
+        let mut gateway = FakeObsGateway::new();
+        gateway.sle_membership = Ok(geectl::obs::SleMembershipKind::SleBase {
+            sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
+        });
+        gateway.project_update_project = Ok(Some("SUSE:SLE-15-SP6:Update".to_string()));
+        gateway.maintained_instances = Ok(vec![crate::test_support::sle_15_sp6_instance()]);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
+            WorkerOutcome::NotMaintained { reason } => {
+                assert!(
+                    reason.contains("maintenance target is unproven"),
+                    "{reason}"
+                );
+                assert!(reason.contains("issues/1168"), "{reason}");
+                assert!(!reason.contains("openSUSE:Maintenance"), "{reason}");
             }
             other => panic!("expected NotMaintained, got {other:?}"),
         }
         assert!(gateway.maintenance_pool_calls().is_empty());
+        assert!(gateway.maintenance_branch_calls().is_empty());
         assert!(gateway.file_maintenance_update_calls().is_empty());
+    }
+
+    #[test]
+    fn run_maintenance_sle_ambiguous_instances_refuse() {
+        // Two exact maintained instances are ambiguous: none is
+        // chosen as the branch source.
+        let dry = DryRun::new(true);
+        let mut gateway = FakeObsGateway::new();
+        gateway.sle_membership = Ok(geectl::obs::SleMembershipKind::SleBase {
+            sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
+        });
+        gateway.project_update_project = Ok(Some("SUSE:SLE-15-SP6:Update".to_string()));
+        gateway.maintained_instances = Ok(vec![
+            crate::test_support::sle_15_sp6_instance(),
+            crate::test_support::sle_15_sp6_instance(),
+        ]);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
+            WorkerOutcome::NotMaintained { reason } => {
+                assert!(reason.contains("multiple maintained instances"), "{reason}");
+            }
+            other => panic!("expected NotMaintained, got {other:?}"),
+        }
+        assert!(gateway.file_maintenance_update_calls().is_empty());
+    }
+
+    #[test]
+    fn sle_incident_payload_and_filing_carry_proven_coordinates() {
+        // The payload builder takes the proven maintenance
+        // target as explicit input (fixture here): source is
+        // the instance target pair, release project the proven
+        // SLE update project, cleanup opted in. The pending
+        // filing carries the same plain parts for the
+        // submitter's re-judgement.
+        let dry = DryRun::new(true);
+        let gateway = FakeObsGateway::new();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let sle = sle_incident_plan_fixture();
+        let mut plan = worker
+            .build_plan(
+                &leap_16_entry("foo"),
+                None,
+                None,
+                Some(sle.target_project.clone()),
+            )
+            .unwrap();
+        plan.sle_incident = Some(sle.clone());
+        let payload = maintenance_incident_payload_from_plan(&plan, &sle).unwrap();
+        assert_eq!(payload.target_project(), "fixture:Maintenance");
+        assert_eq!(
+            payload.source_packages(),
+            ["foo.SUSE_SLE-15-SP6_Update".to_string()].as_slice()
+        );
+        assert_eq!(
+            payload.source_update(),
+            Some(geectl::obs::SourceUpdate::Cleanup)
+        );
+        // A branch project that is not the instance target
+        // refuses instead of filing from another source.
+        plan.branch_project = Some("home:scarabeus_iv:branches:foo-2.0".to_string());
+        assert!(maintenance_incident_payload_from_plan(&plan, &sle).is_err());
+        plan.branch_project = Some(sle.target_project.clone());
+        let filing = filing_for_maintenance_obs(&plan, &sle, "tree".to_string(), "pin");
+        assert_eq!(filing.kind, "maintenance-obs");
+        assert_eq!(filing.target_project, "fixture:Maintenance");
+        assert_eq!(
+            filing.target_releaseproject.as_deref(),
+            Some("SUSE:SLE-15-SP6:Update")
+        );
+        assert_eq!(
+            filing.source_packages,
+            vec!["foo.SUSE_SLE-15-SP6_Update".to_string()]
+        );
+    }
+
+    #[test]
+    fn dry_run_executor_branches_sle_incident_plan() {
+        // The branch step for an SLE incident plan requests the
+        // maintenance branch for the plan package, never the
+        // Gitea branch.
+        let dry = DryRun::new(true);
+        let gateway = FakeObsGateway::new();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let sle = sle_incident_plan_fixture();
+        let mut plan = worker
+            .build_plan(
+                &leap_16_entry("foo"),
+                None,
+                None,
+                Some(sle.target_project.clone()),
+            )
+            .unwrap();
+        plan.sle_incident = Some(sle);
+        let execution = DryRunExecutor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap();
+        assert!(matches!(execution, Execution::Planned));
+        assert_eq!(gateway.maintenance_branch_calls(), vec!["foo".to_string()]);
+        assert!(gateway.maintenance_branch_gitea_calls().is_empty());
     }
 
     #[test]
@@ -19839,7 +20419,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&leap_16_entry("bash"), &mut test_queue()) {
             WorkerOutcome::Escalated { reason, .. } => {
-                assert!(reason.contains("SLE update-project proof"), "{reason}");
+                assert!(reason.contains("SLE incident proof"), "{reason}");
             }
             other => panic!("expected Escalated, got {other:?}"),
         }

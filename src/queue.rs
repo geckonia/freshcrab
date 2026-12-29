@@ -2979,28 +2979,34 @@ pub struct QueueEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingFiling {
-    /// `submit` (an SR to the devel project) or
+    /// `submit` (an SR to the devel project),
+    /// `maintenance-obs` (an SLE OBS maintenance incident), or
     /// `maintenance-gitea` (a Gitea pull request to a pool
-    /// repo). A legacy `maintenance-obs` kind in a persisted
-    /// store is refused by the submitter, never filed.
+    /// repo). A persisted `maintenance-obs` filing is
+    /// re-judged against the full SLE proof chain by the
+    /// submitter before it may file.
     pub kind: String,
     /// The project the filing comes from (the branch project
-    /// for a submit, the candidate build project for a Gitea
-    /// maintenance filing).
+    /// for a submit, the maintenance branch for an incident,
+    /// the candidate build project for a Gitea maintenance
+    /// filing).
     pub source_project: String,
     /// The packages in the source project, one action each.
     pub source_packages: Vec<String>,
-    /// The project the filing targets (the devel project, or
-    /// the pool repo's project for Gitea — see the `gitea_*`
-    /// fields for the Gitea target).
+    /// The project the filing targets (the devel project, the
+    /// proven maintenance target for an incident, or the pool
+    /// repo's project for Gitea — see the `gitea_*` fields for
+    /// the Gitea target).
     pub target_project: String,
-    /// The release project a maintenance filing names, if any;
-    /// the submitter derives the baseline from the entry
-    /// target and refuses a differing name.
+    /// The release project a maintenance filing names, if any
+    /// (the proven SLE update project for `maintenance-obs`);
+    /// the submitter re-judges it against the proof chain and
+    /// refuses a differing name.
     #[serde(default)]
     pub target_releaseproject: Option<String>,
-    /// The filing description text (the SR description or the
-    /// pull-request body for Gitea).
+    /// The filing description text (the SR description, the
+    /// incident description, or the pull-request body for
+    /// Gitea).
     pub description: String,
     /// The one `.changes` entry for this submission (`submit` only).
     #[serde(default)]
@@ -3011,7 +3017,7 @@ pub struct PendingFiling {
     /// The gate-stamp tree key the filing was built from.
     pub tree: String,
     /// The checked-revision pin: the expanded source md5 per
-    /// source package (submit arm) or the fork head commit
+    /// source package (OBS arms) or the fork head commit
     /// (`maintenance-gitea`) of the tree the gate stamped,
     /// captured from the same listing that stamped it. The
     /// submitter files exactly that revision and drops the
@@ -3056,7 +3062,7 @@ pub struct PendingFiling {
 }
 
 /// The expanded identity a gate stamp judged: the expanded
-/// srcmd5 per source package on the submit arm, the fork head
+/// srcmd5 per source package on the OBS arms, the fork head
 /// commit on the Gitea arm — the same shape as the filing's
 /// checked-revision pin, captured at gate time (the gate.sh
 /// `gate-stamp-identity` capture's `source_revs` /
@@ -3072,7 +3078,7 @@ pub struct PendingFiling {
 /// the freeze pin alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct StampIdentity {
-    /// Expanded srcmd5 per source package (submit arm).
+    /// Expanded srcmd5 per source package (OBS arms).
     #[serde(default)]
     pub source_revs: BTreeMap<String, String>,
     /// Fork head commit (`maintenance-gitea` only).
@@ -3081,7 +3087,7 @@ pub struct StampIdentity {
 }
 
 impl StampIdentity {
-    /// The submit-arm identity for one source package.
+    /// The OBS-arm identity for one source package.
     pub fn obs(package: &str, srcmd5: &str) -> Self {
         StampIdentity {
             source_revs: [(package.to_string(), srcmd5.to_string())]
@@ -20581,9 +20587,12 @@ impl Queue {
     /// Whether this entry's filing spends the daily SR cap: a
     /// Factory submit does; a Leap Gitea pull request does not
     /// (the cap counts OBS submit requests only), and an
-    /// end-of-life Leap entry files nothing. Target-derived —
-    /// the worker builds the filing kind from this same target,
-    /// so the kind string and this predicate cannot drift apart.
+    /// end-of-life Leap entry files nothing. An SLE incident
+    /// filing arises from a Leap entry but escalates on the
+    /// unproven maintenance target before any POST, so it
+    /// spends no slot today. Target-derived — the worker
+    /// builds the filing kind from this same target, so the
+    /// kind string and this predicate cannot drift apart.
     pub fn sr_bound(entry: &QueueEntry) -> bool {
         !entry.target.is_leap()
     }
@@ -47644,22 +47653,26 @@ third"
         // between the worker capturing the pin and the
         // submitter judging it.
         let text = r#"{
-            "kind": "submit",
-            "source_project": "home:scarabeus_iv:branches:foo-2.0",
-            "source_packages": ["foo"],
-            "target_project": "devel:languages:python",
+            "kind": "maintenance-obs",
+            "source_project": "home:scarabeus_iv:branches:OBS_Maintained:foo",
+            "source_packages": ["foo.SUSE_SLE-15-SP6_Update"],
+            "target_project": "fixture:Maintenance",
             "description": "Update foo to 2.0.",
             "changes_entry": "- Update to 2.0.\n",
             "cves": [],
             "tree": "abc123",
             "source_revs": {
-                "foo": "0123456789abcdef0123456789abcdef"
+                "foo.SUSE_SLE-15-SP6_Update": "0123456789abcdef0123456789abcdef"
             },
             "gitea_head_sha": null
         }"#;
         let filing: PendingFiling = serde_json::from_str(text).expect("pinned filing reads");
         assert_eq!(
-            filing.identity.source_revs.get("foo").map(String::as_str),
+            filing
+                .identity
+                .source_revs
+                .get("foo.SUSE_SLE-15-SP6_Update")
+                .map(String::as_str),
             Some("0123456789abcdef0123456789abcdef")
         );
         let written = serde_json::to_string(&filing).expect("filing writes");

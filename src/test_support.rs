@@ -16,8 +16,9 @@ use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{GiteaMaintenanceBranchOptions, GiteaMaintenanceBranchResult, PoolResolution};
 use geectl::maintainership::Maintainership;
 use geectl::obs::{
-    ChangeDevelPayload, DeletePayload, ExpandedLink, FiledRequest, Owner, Request, RequestSearch,
-    RevisionSpec, SleMembershipKind, SrPayload,
+    ChangeDevelPayload, DeletePayload, ExpandedLink, FiledRequest, MaintainedInstance,
+    MaintenanceBranchOptions, MaintenanceBranchResult, Owner, Request, RequestSearch, RevisionSpec,
+    SleMembershipKind, SrPayload,
 };
 use geectl::pull_request::{MaintenanceTarget, Submitted};
 use std::collections::BTreeMap;
@@ -96,6 +97,7 @@ pub fn factory_plan_with_instance(instance: &str) -> crate::worker::UpdatePlan {
         dispatch_run_id: None,
         mode: None,
         batch: None,
+        sle_incident: None,
     }
 }
 
@@ -2751,6 +2753,7 @@ pub struct FakeObsGateway {
     pub gitea_head_sha: String,
     /// Payloads `file_submit` was called with, in call order.
     pub file_submit_payloads: std::cell::RefCell<Vec<SrPayload>>,
+    pub maintained_instances: Result<Vec<MaintainedInstance>, GeectlError>,
     pub source_files_at_rev_err_by_key: BTreeMap<(String, String, String), GeectlError>,
     pub file_submit: Result<Option<(String, Vec<String>)>, GeectlError>,
     /// The validator refusal rule a canned `file_submit` error
@@ -2808,6 +2811,7 @@ pub struct FakeObsGateway {
     pub file_maintenance_update: Result<Option<Submitted>, GeectlError>,
     pub maintenance_pool: Result<PoolResolution, GeectlError>,
     pub gitea_login: Result<String, GeectlError>,
+    pub maintenance_branch: Result<Option<MaintenanceBranchResult>, GeectlError>,
     pub maintenance_branch_gitea: Result<Option<GiteaMaintenanceBranchResult>, GeectlError>,
     pub file_change_devel: Result<Option<String>, GeectlError>,
     pub file_delete_request: Result<Option<String>, GeectlError>,
@@ -2840,6 +2844,15 @@ pub struct FakeObsGateway {
     /// Projects `factory_devel_membership_allows` was called
     /// for, in call order.
     pub factory_devel_membership_calls: std::cell::RefCell<Vec<String>>,
+    /// Packages `maintained_instances` was called for, in call
+    /// order (test pin: the SLE proof chain lists instances only
+    /// after the recorded update-project proof, and a Leap target
+    /// never spends the listing).
+    pub maintained_instances_calls: std::cell::RefCell<Vec<String>>,
+    /// Packages `maintenance_branch` was called for, in call
+    /// order (test pin: the executor's SLE branch step must
+    /// request the branch for the plan's package).
+    pub maintenance_branch_calls: std::cell::RefCell<Vec<String>>,
     /// (package, release) pairs `maintenance_branch_gitea` was called
     /// for, in call order (test pin: the executor Gitea branch step
     /// must request the branch for the plan package on the plan release — a wrong-codestream bug must fail the test).
@@ -3026,6 +3039,8 @@ impl FakeObsGateway {
             file_maintenance_update: Ok(None),
             maintenance_pool: Err(crate::obs_gateway::missing_gitea_arm()),
             gitea_login: Err(crate::obs_gateway::missing_gitea_arm()),
+            maintained_instances: Ok(Vec::new()),
+            maintenance_branch: Ok(None),
             maintenance_branch_gitea: Err(crate::obs_gateway::missing_gitea_arm()),
             file_change_devel: Ok(None),
             file_delete_request: Ok(None),
@@ -3039,6 +3054,8 @@ impl FakeObsGateway {
             project_update_project_calls: std::cell::RefCell::new(Vec::new()),
             factory_devel_membership: Ok(true),
             factory_devel_membership_calls: std::cell::RefCell::new(Vec::new()),
+            maintained_instances_calls: std::cell::RefCell::new(Vec::new()),
+            maintenance_branch_calls: std::cell::RefCell::new(Vec::new()),
             maintenance_branch_gitea_calls: std::cell::RefCell::new(Vec::new()),
             maintenance_pool_calls: std::cell::RefCell::new(Vec::new()),
             file_maintenance_update_calls: std::cell::RefCell::new(Vec::new()),
@@ -3120,6 +3137,16 @@ impl FakeObsGateway {
     /// Payloads `file_forward` received, in call order.
     pub fn file_forward_payloads(&self) -> Vec<SrPayload> {
         self.file_forward_payloads.borrow().clone()
+    }
+
+    /// Packages `maintained_instances` was called for, in call order.
+    pub fn maintained_instances_calls(&self) -> Vec<String> {
+        self.maintained_instances_calls.borrow().clone()
+    }
+
+    /// Packages `maintenance_branch` was called for, in call order.
+    pub fn maintenance_branch_calls(&self) -> Vec<String> {
+        self.maintenance_branch_calls.borrow().clone()
     }
 
     /// (package, release, target project) triples
@@ -4208,6 +4235,29 @@ impl ObsGateway for FakeObsGateway {
 
     fn gitea_login(&self) -> Result<String, GeectlError> {
         self.gitea_login.clone()
+    }
+
+    fn maintained_instances(
+        &self,
+        package: &str,
+        _options: &MaintenanceBranchOptions,
+    ) -> Result<Vec<MaintainedInstance>, GeectlError> {
+        self.maintained_instances_calls
+            .borrow_mut()
+            .push(package.to_string());
+        self.maintained_instances.clone()
+    }
+
+    fn maintenance_branch(
+        &self,
+        package: &str,
+        _options: &MaintenanceBranchOptions,
+        _dry_run: &DryRun,
+    ) -> Result<Option<MaintenanceBranchResult>, GeectlError> {
+        self.maintenance_branch_calls
+            .borrow_mut()
+            .push(package.to_string());
+        self.maintenance_branch.clone()
     }
 
     fn maintenance_branch_gitea(
@@ -5550,6 +5600,35 @@ pub(crate) fn gateway_for_leap_16_foo() -> FakeObsGateway {
     gateway.gitea_login = Ok("scarabeus_iv".to_string());
     gateway.maintenance_branch_gitea = Ok(None);
     gateway
+}
+
+/// The SLE 15 SP6 maintained instance for `foo`: the source
+/// project is the proven update project, and the branch
+/// project is the listing's target project.
+#[cfg(test)]
+pub(crate) fn sle_15_sp6_instance() -> MaintainedInstance {
+    MaintainedInstance {
+        source_project: "SUSE:SLE-15-SP6:Update".to_string(),
+        source_package: "foo".to_string(),
+        devel_project: Some("devel:languages:python".to_string()),
+        devel_package: Some("foo".to_string()),
+        target_project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+        target_package: "foo.SUSE_SLE-15-SP6_Update".to_string(),
+    }
+}
+
+/// The SLE 12 SP5 maintained instance for `foo` (no devel
+/// project).
+#[cfg(test)]
+pub(crate) fn sle_12_sp5_instance() -> MaintainedInstance {
+    MaintainedInstance {
+        source_project: "SUSE:SLE-12-SP5:Update".to_string(),
+        source_package: "foo".to_string(),
+        devel_project: None,
+        devel_package: None,
+        target_project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+        target_package: "foo.SUSE_SLE-12-SP5_Update".to_string(),
+    }
 }
 
 /// Pin the OBS files for the canned Factory `foo`: the branch

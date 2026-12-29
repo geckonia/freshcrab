@@ -3170,39 +3170,56 @@ impl UpdateExecutor for LiveExecutor {
         // happen to be present. A git-maintained Leap plan
         // carries the release project only as its
         // specified-repository baseline and gains no OBS
-        // maintenance branch from it; a Leap release with no
+        // maintenance branch from it; only an SLE incident plan
+        // stamps the SLE OBS arm, with the proven SLE update
+        // project as its baseline. A Leap release with no
         // maintenance route has no arm to stamp and refuses.
-        let (arm, devel_project, devel_package, release_project) = match plan
-            .target
-            .maintenance_route()
+        let (arm, devel_project, devel_package, release_project) = if let Some(sle) =
+            &plan.sle_incident
         {
-            crate::target::MaintenanceRoute::Gitea => (
-                crate::worker_broker::BrokerArm::LeapGitea,
-                None,
-                None,
-                Some(plan.target.obs_project()),
-            ),
-            crate::target::MaintenanceRoute::NotMaintained
-                if plan.target == crate::target::Target::Factory =>
-            {
-                (
-                    crate::worker_broker::BrokerArm::Factory,
-                    plan.devel_project.clone(),
-                    plan.devel_package.clone(),
-                    None,
-                )
-            }
-            crate::target::MaintenanceRoute::NotMaintained => {
+            if branch_project != sle.target_project {
                 return Err(format!(
-                    "cannot spawn worker for {}: {} is not a maintained Leap release, so no broker arm can be stamped",
-                    plan.package, plan.target
+                    "cannot spawn worker for {}: SLE incident branch project {} is not the maintained instance target {}",
+                    plan.package, branch_project, sle.target_project
                 ));
+            }
+            (
+                crate::worker_broker::BrokerArm::SleObs,
+                None,
+                None,
+                Some(sle.update_project.clone()),
+            )
+        } else {
+            match plan.target.maintenance_route() {
+                crate::target::MaintenanceRoute::Gitea => (
+                    crate::worker_broker::BrokerArm::LeapGitea,
+                    None,
+                    None,
+                    Some(plan.target.obs_project()),
+                ),
+                crate::target::MaintenanceRoute::NotMaintained
+                    if plan.target == crate::target::Target::Factory =>
+                {
+                    (
+                        crate::worker_broker::BrokerArm::Factory,
+                        plan.devel_project.clone(),
+                        plan.devel_package.clone(),
+                        None,
+                    )
+                }
+                crate::target::MaintenanceRoute::NotMaintained => {
+                    return Err(format!(
+                        "cannot spawn worker for {}: {} is not a maintained Leap release, so no broker arm can be stamped",
+                        plan.package, plan.target
+                    ));
+                }
             }
         };
         // Stamp the gate stamp identity coordinates too: the
         // container worker captures the identity through the
         // broker, naming only the tree it stamped, so the
-        // branch package (devel name on Factory, the entry
+        // branch package (devel name on Factory, the maintained
+        // instance's target package on the SLE arm, the entry
         // package on Leap) and the Gitea fork (pool repo + login + conventional
         // fix branch) resolve here, daemon-side, exactly as
         // the collect step resolves them. A resolution failure
@@ -3213,6 +3230,14 @@ impl UpdateExecutor for LiveExecutor {
                 devel_package
                     .clone()
                     .unwrap_or_else(|| plan.package.clone()),
+                None,
+            ),
+            crate::worker_broker::BrokerArm::SleObs => (
+                plan.sle_incident
+                    .as_ref()
+                    .expect("SLE arm stamped only for an SLE incident plan")
+                    .target_package
+                    .clone(),
                 None,
             ),
             crate::worker_broker::BrokerArm::LeapGitea => {
@@ -5018,6 +5043,51 @@ mod tests {
         let target = serde_json::to_value(take_started(execution).build_target).unwrap();
         assert_eq!(target["package"], "foo");
         assert_eq!(target["project"], "home:scarabeus_iv");
+    }
+
+    #[test]
+    fn sle_spawn_pins_maintained_package() {
+        // An SLE incident plan stamps the SLE OBS arm: the
+        // branch package is the maintained instance's target
+        // package, like collect resolves it.
+        let dir = crate::test_support::ShortWorkdir::new("exec");
+        let (spawner, _) = FakeSpawner::new("deadbeef-container-id");
+        let executor = test_executor(Some(opencode_agent(dir.path())), Box::new(spawner));
+        let mut plan = factory_plan();
+        plan.target = Target::Leap {
+            version: "16.0".into(),
+        };
+        plan.devel_project = None;
+        plan.devel_package = None;
+        plan.branch_project = Some("home:scarabeus_iv:branches:OBS_Maintained:foo".to_string());
+        plan.sle_incident = Some(crate::worker::SleIncidentPlan {
+            sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
+            update_project: "SUSE:SLE-15-SP6:Update".to_string(),
+            source_project: "SUSE:SLE-15-SP6:Update".to_string(),
+            source_package: "foo".to_string(),
+            target_project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+            target_package: "foo.SUSE_SLE-15-SP6_Update".to_string(),
+            proven_maintenance_target: "fixture:Maintenance".to_string(),
+        });
+        let gateway = FakeObsGateway::new();
+        let execution = executor
+            .execute(
+                &plan,
+                &gateway,
+                &DryRun::new(false),
+                &mut |_, _| Ok(()),
+                None,
+                None,
+            )
+            .unwrap();
+        let target = serde_json::to_value(take_started(execution).build_target).unwrap();
+        assert_eq!(target["package"], "foo.SUSE_SLE-15-SP6_Update");
+        assert_eq!(
+            target["project"],
+            "home:scarabeus_iv:branches:OBS_Maintained:foo"
+        );
+        // No Gitea pool resolution is spent on the SLE arm.
+        assert!(gateway.maintenance_pool_calls().is_empty());
     }
 
     #[test]
