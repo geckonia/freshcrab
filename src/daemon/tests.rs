@@ -700,7 +700,7 @@ fn first_live_cycle_discards_simulated_spend_before_budget_gate() {
     let watcher = Watcher::new(&fake, factory, None, &dry);
     let mut breaker = AuthBreaker::default();
     breaker.trip(now_unix(), FP, "obs rejected".into());
-    let (outcome, _, _, _, _) = cycle(
+    let (outcome, _, _, _, _) = run_cycle(
         &geectl_http,
         &http,
         &obs,
@@ -754,7 +754,7 @@ fn cycle_with_tripped_auth_breaker_skips_forge_work() {
     let testing = Testing::new(false);
     let mut breaker = AuthBreaker::default();
     breaker.trip(now_unix(), FP, "obs rejected".to_string());
-    let (outcome, clean, poll, _, _) = cycle(
+    let (outcome, clean, poll, _, _) = run_cycle(
         &geectl_http,
         &http,
         &obs,
@@ -809,7 +809,7 @@ fn breaker_cycle_stage_publishes_skipped_poll() {
     let testing = Testing::new(false);
     let mut breaker = AuthBreaker::default();
     breaker.trip(now_unix(), FP, "obs rejected".to_string());
-    let (outcome, _clean, _poll, _coverage, _classification) = cycle(
+    let (outcome, _clean, _poll, _coverage, _classification) = run_cycle(
         &geectl_http,
         &http,
         &obs,
@@ -890,7 +890,7 @@ fn cycle_drain_save_failure_stays_dirty_through_breaker_early_return() {
         let watcher = Watcher::new(&fake, factory, None, &dry_run);
         let mut breaker = AuthBreaker::default();
         breaker.trip(now_unix(), FP, "obs rejected".to_string());
-        let (outcome, clean, _poll, _coverage, _) = cycle(
+        let (outcome, clean, _poll, _coverage, _) = run_cycle(
             &geectl_http,
             &http,
             &obs,
@@ -966,7 +966,7 @@ fn update_check_rejection_trips_breaker_and_leaves_probe_for_poll() {
                 "expired".into(),
             );
         }
-        let (outcome, _, poll, _, _) = cycle(
+        let (outcome, _, poll, _, _) = run_cycle(
             &UreqClient::new(geectl::http::Timeout::default()).unwrap(),
             &crate::http::UreqClient::new(),
             &obs,
@@ -1028,7 +1028,7 @@ fn update_check_wake_preserves_scheduled_cycle_metrics() {
     metrics.record_observation(STAGE_CYCLE, 110, now);
     let before = metrics.snapshot();
     let summary = metrics.cycle_summary().unwrap();
-    let (outcome, clean, poll, _, _) = cycle(
+    let (outcome, clean, poll, _, _) = run_cycle(
         &UreqClient::new(geectl::http::Timeout::default()).unwrap(),
         &crate::http::UreqClient::new(),
         &obs,
@@ -1096,7 +1096,7 @@ fn update_check_respects_pause_and_exhausted_budget_before_discovery() {
             observer: settings(100, 1_000_000_000),
             ..Config::default()
         };
-        let (outcome, _, _, _, _) = cycle(
+        let (outcome, _, _, _, _) = run_cycle(
             &geectl_http,
             &http,
             &obs,
@@ -1229,7 +1229,7 @@ fn blocked_cancellation(throttle: bool, tripped: bool) {
         config.kill_switch = kill;
         let watcher = Watcher::new(&fake, factory, None, &dry_run);
         let metrics = Metrics::new();
-        let (outcome, clean, poll, _, _) = cycle(
+        let (outcome, clean, poll, _, _) = run_cycle(
             &geectl_http,
             &http,
             &obs,
@@ -1341,7 +1341,7 @@ fn cycle_pauses_live_stages_when_the_config_reload_failed() {
     let factory = FactoryClient::new(&obs);
     let dry = live();
     let watcher = Watcher::new(&fake, factory, None, &dry);
-    let (outcome, clean, poll, _, _) = cycle(
+    let (outcome, clean, poll, _, _) = run_cycle(
         &geectl_http,
         &http,
         &obs,
@@ -1379,7 +1379,7 @@ fn cycle_pauses_live_stages_when_the_config_reload_failed() {
     // which is the cycle continuing, not pausing).
     let preview = DryRun::new(true);
     let watcher = Watcher::new(&fake, factory, None, &preview);
-    let (outcome, _, poll, _, _) = cycle(
+    let (outcome, _, poll, _, _) = run_cycle(
         &geectl_http,
         &http,
         &obs,
@@ -1442,7 +1442,7 @@ fn cycle_stops_when_the_budget_gate_cannot_be_trusted() {
     // operator fixing the budget. The gate is deferred,
     // not waived: the next live cycle, once the config
     // loads again, stops on it below before acting.
-    let (outcome, clean, poll, _, _) = cycle(
+    let (outcome, clean, poll, _, _) = run_cycle(
         &geectl_http,
         &http,
         &obs,
@@ -1477,7 +1477,7 @@ fn cycle_stops_when_the_budget_gate_cannot_be_trusted() {
         ),
         "{poll:?}"
     );
-    let (outcome, clean, _, _, _) = cycle(
+    let (outcome, clean, _, _, _) = run_cycle(
         &geectl_http,
         &http,
         &obs,
@@ -1528,7 +1528,7 @@ fn cycle_stops_when_the_budget_check_fails() {
     let dry_run = live();
     let watcher = Watcher::new(&fake, factory, None, &dry_run);
     let testing = Testing::new(false);
-    let (outcome, clean, _, _, _) = cycle(
+    let (outcome, clean, _, _, _) = run_cycle(
         &geectl_http,
         &http,
         &obs,

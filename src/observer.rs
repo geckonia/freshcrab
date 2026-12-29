@@ -70,13 +70,19 @@ use std::path::{Path, PathBuf};
 mod core;
 #[cfg(any(test, feature = "test-clock"))]
 pub use core::{PinnedEpochTick, PinnedToday};
+#[cfg(any(test, feature = "test-clock"))]
+pub(crate) use core::{advance_pinned_epoch_tick, pinned_now};
 
+#[cfg(test)]
+pub(crate) use core::PinnedTick;
 pub use core::today_utc;
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use core::*;
 pub use core::{
     BUDGET_LEDGER_FILE, BUDGET_LEDGER_VERSION, BudgetClient, BudgetDecision, BudgetError,
     BudgetSnapshot, OBSERVER_SAVE_ATTEMPTS, Observer,
+};
+pub(crate) use core::{
+    CollectionPricing, DispatchCharge, PackageTotal, PackageTotals, PendingDispatch,
+    UNIX_EPOCH_JULIAN_DAY, civil_from_days, day_key_from_civil, package_totals,
 };
 pub use core::{
     RESERVATION_TTL_SECS, Reservation, TokenAttribution, TokenSplit, TokenUsage, days_in_month,
@@ -84,3 +90,9 @@ pub use core::{
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use core::{
+    BudgetLedger, MAX_PENDING_CHARGES, daily_allowance, merge_attribution_rows, month_key,
+    projected_spend,
+};

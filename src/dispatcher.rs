@@ -124,10 +124,12 @@ use std::collections::BTreeSet;
 mod batch;
 mod dispatch;
 
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use batch::*;
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use dispatch::*;
+pub(crate) use batch::route_batch_failure;
+pub(crate) use dispatch::{
+    BatchDispatch, CollectRouter, DISPATCHER_EXECUTOR, OrphanRun, ReadyToFileRoute, Skip,
+    drain_grader_spends, finish_batch_filing, finish_dispatch_charge, gate_kind_name,
+    record_dispatch_outcome, release_reservation, reserve_grader_budget, route_ready_to_file,
+};
 pub use dispatch::{
     DispatchEntryOutcome, DispatchReport, Dispatcher, ForgeDispatchCounts, GateSource,
     LLM_OUTAGE_PACKAGES, WorkerRunner, dispatch_legs,
@@ -136,3 +138,6 @@ pub use dispatch::{forge_dispatch_key, format_dispatch_by_forge};
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+pub(crate) use dispatch::{acknowledge_dispatch, route_handoff};

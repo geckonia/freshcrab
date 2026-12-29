@@ -66,13 +66,15 @@ use std::fmt;
 
 mod core;
 
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use core::*;
 pub use core::{
     LeapMaintainedScope, LeapScopeBound, OverrideKind, PackageCheck, QueueEntry, WatchCoverage,
     WatchError, Watcher,
 };
+
 pub use core::{WatcherNote, csaf_discovery_state_path, leap_scope_bound, repology_state_dir};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use core::{Probe, collect_parallel, join_probe, would_queue_note};

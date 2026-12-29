@@ -418,11 +418,16 @@ mod discovery;
 mod actions;
 mod request_changes;
 
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use actions::*;
 pub use actions::{
     AcceptInstanceReport, AcceptReport, ArmSetup, ClassifyReport, CommentInstanceReport,
     CommentReport, FixWorkRouteReport, FollowUpInstanceReport,
+};
+pub(crate) use actions::{
+    FOLLOW_UP_FAILED_PREFIX, FOLLOW_UP_FAILED_SUFFIX, LockFlow, LockOutcome,
+    RECLAIMED_INTENT_PREFIX, UNRECONCILED_INTENT_PREFIX, ValidatorFreshness, acting_login,
+    acting_login_result, check_validator_freshness, follow_up_intent, recheck_action_diffs,
+    reconcile_on, refuse_stale_grade_stamp, run_stage, run_stage_entry, stamp_key_revalidates,
+    with_record_lock,
 };
 pub use actions::{
     FollowUpReport, HumanHandoffItem, OpenBinding, PreAct, PreActSkip, RecheckContext,
@@ -437,8 +442,12 @@ pub use actions::{
     post_comments, pre_act_check, recheck_open_binding, record_pending_verdicts,
     review_stage_ready, route_hotfix_fix_work, select_approval_for_write,
 };
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use discovery::*;
+pub(crate) use discovery::{
+    ArmReport, ArmSummary, InstanceClients, PreparedReviewActionScope, filing_obs_instance,
+    instance_clients, is_maintenance_target, obs_action_discovery_endpoints,
+    obs_action_target_repository, record_forge, reference_target_number, run_arms,
+    warn_unreadable_wait, warn_unreadable_wait_for,
+};
 pub use discovery::{
     DiscoveryReport, InstanceReport, OwnFilingIdentities, ReconcileInstanceReport, ReconcileReport,
     SignalInstanceReport, SignalReport, discover,
@@ -446,11 +455,14 @@ pub use discovery::{
 pub use discovery::{
     discover_on, freshness_token, read_signals, reconcile_parked, refresh_signals,
 };
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use records::*;
 pub use records::{
     ApprovalEvidence, COOLDOWN_SECS, CredentialRef, GracePeriods, GradedVerdictOutcome,
     HUMAN_DECISIONS, ObsStampAction, ObsStampInputs,
+};
+pub(crate) use records::{
+    NO_TARGET_PROJECT, SubmitEndpoints, action_diff_bindings, aggregate_build_signals,
+    aggregate_validator_signals, bindings_from_diffs, capture_obs_stamp_inputs, listing_is_link,
+    obs_action_endpoints, obs_submit_endpoints, read_validator_signal,
 };
 pub use records::{
     PendingGrade, REVIEW_STATUSES, ReviewAction, ReviewBinding, ReviewQueue, ReviewRecord,
@@ -460,8 +472,11 @@ pub use records::{
     VERDICT_ROLES, VerdictFinding, credential_ref_for, fixable_holds, gitea_stamp_key,
     obs_stamp_key,
 };
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use request_changes::*;
+#[cfg(test)]
+pub(crate) use request_changes::route_obs_fix;
+pub(crate) use request_changes::{
+    LandedProof, binding_matches_fresh, follow_up_landed, non_self_approvals, select_fresh_approval,
+};
 pub use request_changes::{
     RequestChangesInstanceReport, RequestChangesReport, accept_trivial_on, act_accept_trivial,
     act_follow_up, follow_up_trivial_on, request_changes, request_changes_on,
@@ -469,3 +484,30 @@ pub use request_changes::{
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use actions::{
+    REVIEWER_EXECUTOR, StoredGradeIndex, dispatch_review_handovers_with_guard_hook,
+    stored_grade_is_pending_now,
+};
+
+#[cfg(test)]
+pub(crate) use discovery::{
+    DiscoverySearchPlan, discover_bugwarden, discover_with_scan, discovery_search_plan,
+    discovery_search_queries, is_pool_target, queued_repositories, refresh_on, search_summaries,
+};
+
+#[cfg(test)]
+pub(crate) use records::{
+    MAX_VALIDATOR_FILE_BYTES, canonical_json, drop_differing_duplicate_byte_files,
+    listing_link_broken, obs_stamp_action, panic_payload_message, read_effective_package,
+    registry_downgrade_error_authorized,
+};
+
+#[cfg(test)]
+pub(crate) use request_changes::{
+    FollowUpWriteError, GroupMemberships, MAX_FOLLOW_UP_FILE_BYTES, approval_fresh,
+    check_follow_up_file_sizes, follow_up_write_obs, grace_deadline, grace_started_at,
+    parse_approval_timestamp, read_follow_up_file, resolve_grace_tier, resolve_grace_tier_gitea,
+    resolve_write_revision, validate_follow_up_inputs, validate_gitea_follow_up_inputs,
+};

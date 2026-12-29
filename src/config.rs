@@ -62,8 +62,6 @@ use std::fs;
 mod types;
 mod validate;
 
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use types::*;
 pub use types::{
     AgentBackend, AgentSettings, Config, ConfigError, DEFAULT_AGENT_COMMAND,
     DEFAULT_AGENT_MAX_RUN_SECS, DEFAULT_API_BIND, DEFAULT_API_PORT,
@@ -79,16 +77,30 @@ pub use types::{
     DEFAULT_MAX_REVIEW_ACTIONS_PER_DAY, DEFAULT_MAX_REVIEW_ACTIONS_PER_RUN,
     DEFAULT_REVIEW_CANARY_SIZE, DEFAULT_UI_BIND, DEFAULT_UI_PORT, DowngradeOverride,
 };
+pub(crate) use types::{
+    ForgeScope, check_subset_syntax, check_unknown_keys, key_as_str, opencode_fields_configured,
+    require_list, require_list_shown, require_section_int, require_section_string,
+    shown_host_collision, strip_comment, validate,
+};
 pub use types::{
     LeapCve, MICROS_PER_MILLION, ModelPrice, ObserverSettings, OperatingMode, PackageOverride,
     PlannerSettings, PreparedPriorityOverrides,
 };
 pub use types::{PreparedWatchScope, Priority, PriorityOverride, Track};
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use validate::*;
 pub use validate::{
     ForgeEntry, MAX_JIRA_BUILT_JQL_BYTES, ModeBoundary, SharedModeBoundary, load_config,
     load_config_text, set_priority_override, upsert_priority_override,
+};
+pub(crate) use validate::{
+    build_jira_jql, read_editable_config, replace_config, require_agent, require_observer,
+    require_planner, valid_exclusion_entry, valid_model_name, valid_package_entry,
+    valid_project_name, validate_bugzilla_assignees, validate_downgrade_overrides,
+    validate_exclusions, validate_forges, validate_github_repos, validate_github_repos_by_host,
+    validate_home_project, validate_hygiene_projects, validate_jira_assignees,
+    validate_jira_base_url, validate_jira_built_jql_len, validate_jira_projects,
+    validate_jira_search, validate_maintenance_gitea_host, validate_package_overrides,
+    validate_packages, validate_priority_overrides, validate_redmine_assignees,
+    validate_redmine_base_url,
 };
 pub use validate::{
     valid_bare_package_name, valid_override_handle, validate_build_cycle_allowlist,
@@ -96,3 +108,8 @@ pub use validate::{
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use validate::{
+    override_line_handle, persist_checked_config, refused_log_line, replace_config_with,
+};

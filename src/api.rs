@@ -147,12 +147,12 @@ pub mod cohorts;
 mod dto;
 mod routes;
 mod server;
+use server::snapshot_entry_candidates;
 
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use dto::*;
+#[cfg(test)]
+pub(crate) use dto::{get_for_test, watch_test_cycle};
+pub(crate) use dto::{refused_request, route_connection};
 pub use dto::{route_api, state_dto};
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use routes::*;
 pub use routes::{
     ACTIVITY_VALUES, ActivityQuery, BudgetPanel, CROSS_ORIGIN_UPDATE_CHECK_MESSAGE, DASHBOARD_TABS,
     Item, ItemLookupError, KIND_FILTER_VALUES,
@@ -170,6 +170,10 @@ pub use routes::{
     audit_scope_request, bearer_token, budget_response, canonical_ip, dashboard_rows,
     duration_text, encode_query_value, escape_html,
 };
+pub(crate) use routes::{
+    bump_day, decision_revision_of, find_subslice, handle_decide, handle_priority,
+    handle_review_decide, parse_mutation_body, requested_activity, spawn_api_server,
+};
 pub use routes::{
     filtered_sorted_rows, filtered_sorted_rows_at, forge_link_entry, grouped_tokens,
     has_duplicate_query_keys, ip_is_loopback, is_json_content_type, is_loopback_peer,
@@ -186,11 +190,15 @@ pub use routes::{
     resolve_activity_range, review_decision_revision, update_kind_str, updater_by_identity,
     utc_time, valid_mutation_token,
 };
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use server::*;
 pub use server::{
     API_READ_ROUTES, AUDIT_LOG_PER_MINUTE, AUTH_ROUTES, ApiState, BudgetTake, CycleStatus,
     DashboardSnapshot, DeadlineReader,
+};
+pub(crate) use server::{
+    ConfigCache, FallbackCache, OperatorQueue, RequestBoundary, audit_request_armed,
+    coordinated_mutation, lock_observer, lock_queue, loopback_only_message, operator_queue,
+    overlay_published_checks, overlay_published_entry, overlay_published_record, read_request_at,
+    refresh_published_snapshot, snapshot_for_at, try_lock_queue,
 };
 pub use server::{
     FORWARDED_IDENTITY_HEADERS, ForbiddenKind, GENERIC_MUTATION_ROUTES, HttpRequest,
@@ -213,6 +221,24 @@ pub use server::{
     loopback_only_refusal_message, protocol_header_for_route, read_method_prefix, read_request,
     read_request_ui, route_class, sanitize_for_log,
 };
+#[cfg(test)]
+pub(crate) use server::{parse_request, parse_request_ui};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use dto::{entry_view, served_batch, served_entry, served_review};
+
+#[cfg(test)]
+pub(crate) use routes::{
+    accept_log_due, decision_binding_matches, entry_row, handle_connection, list_day_matches_entry,
+    list_day_matches_record, mutation_token_from, pct, priority_default_for, record_has_activity,
+    record_has_activity_in, record_has_activity_on_day, serve,
+};
+
+#[cfg(test)]
+pub(crate) use server::{
+    AuditLogLimiter, FileStamp, PendingOverlay, ReloadGate, origin_null_read_path, parse_head,
+    read_method_prefix_from, take_budget_at, take_cached,
+};

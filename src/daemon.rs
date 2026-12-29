@@ -81,8 +81,6 @@ mod cycle;
 mod verify;
 
 pub use cycle::save_after_cleanup;
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use cycle::*;
 pub use cycle::{
     AUTH_BREAKER_PROBE_SECONDS, AuthBreaker, CleanupRun, CycleOutcome, EnforcementReport,
     IngestReport, PollAttempt, PollAttemptRecord,
@@ -95,9 +93,29 @@ pub use cycle::{
     budget_headroom, build_default_obs_client, ingest_poll_items, poll_and_ingest,
     reclaim_at_startup, record_cleanup_failure, run_cleanup_if_due, run_cleanup_manual,
 };
+pub(crate) use cycle::{credential_fingerprint, default_obs_binding, maybe_reload_queue};
+#[cfg(test)]
+pub(crate) use verify::run_cycle;
 pub use verify::run_daemon;
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use verify::*;
+pub(crate) use verify::{effective_dry_run, effective_testing};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use cycle::{
+    OutcomeCounts, built_label_keys, client_labels, credential_fingerprint_of,
+    descriptor_file_fingerprint_inputs, descriptor_fingerprint_bytes, descriptors_by_forge_url,
+    fold_poll_outcomes, ingest_key, ingest_poll_items_with_vars, is_credential_env_name,
+    item_is_open, poll_and_ingest_with_tokens, rollback_hygiene_first_seen, scope_for_forge,
+    watch_scope,
+};
+
+#[cfg(test)]
+pub(crate) use verify::{
+    PrefetchAttempt, apply_dry_run_reload, clamp_cycle_config, classification_health,
+    clear_breaker_after_poll, daemon_startup_budget_check, daemon_startup_podman_check,
+    finish_cycle, finish_cycle_without_obs_client, persist_auth_breaker, persist_dry_drain_hold,
+    pipeline_by_forge_line, repology_prefetch_attempt, spawn_repology_dump_prefetch_with,
+    start_api_listener, verified_check_instance,
+};

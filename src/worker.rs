@@ -120,24 +120,40 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
+mod branch;
 mod executor;
 mod executor_grader;
 mod plan;
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use executor_grader::*;
-mod branch;
 
 pub use branch::branch_subproject_name;
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use branch::*;
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use executor::*;
+#[cfg(test)]
+pub(crate) use branch::factory_gateway;
+pub(crate) use branch::{
+    ByteEvidenceArm, ChangelogOutcome, CheckedPin, SigningArm, SubprojectOccupancy,
+    TargetListingRead, audit_sha_for_plan, branch_subproject_fallback_suffix, byte_judged_name,
+    changes_entry_for, cleanup_source_refusal, description_for, filing_for_maintenance_gitea,
+    filing_for_maintenance_obs, filing_for_submit, gate_verdict_reason, gitea_blob_sha,
+    gitea_fix_branch_name, grader_text_file, has_stem_changes, installcheck_leg,
+    listing_text_files, maintenance_incident_payload_from_plan, obs_content_md5, own_home_project,
+    payload_from_plan, pending_filing_mismatch, read_byte_evidence, read_target_signing_state,
+    signing_state_from_target_listing, snapshot_mismatch, snapshot_read_names,
+    target_snapshot_mismatch,
+};
 pub use executor::{AuthForge, GraderBudget, GraderSpend, Worker, WorkerError, WorkerOutcome};
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use plan::*;
+pub(crate) use executor::{
+    SleProofFailure, judge_sle_incident_proofs, sle_maintenance_target_unproven,
+};
 pub use plan::{
     BatchDrive, BatchPlan, CHANGELOG_AUTHOR, CompletedEvidence, CompletedSteps, DryRunExecutor,
     Execution, FilingPayload,
+};
+pub(crate) use plan::{
+    CandidateGraphEvidenceOutcome, GateRecordFailure, GraderExtraFiles, build_cycle_gate_verdict,
+    candidate_graph_evidence, carries_no_go_excerpt, gate_target_project, judged_sle_incident,
+    maintenance_release_project, muse_delegate_grader, ownership_gate_outcome,
+    public_escalation_reason, rdeps_gate_outcome, sensitive_evidence, soname_and_symbol_legs,
+    soname_previous_projects, stable_merge_escalation_reason, valid_gate_stamp_tree,
+    validate_external_completion, validate_muse_completion, verify_specified_repository,
 };
 pub use plan::{
     GraderStagedFiles, MuseCompletion, MuseProofFailure, MuseVerdictMerge, OcrFinding, OcrGrade,
@@ -154,3 +170,15 @@ pub use plan::{
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use branch::{MAX_BYTE_EVIDENCE_FILES, format_changes_date, gitea_blob_sha_bytes};
+
+#[cfg(test)]
+pub(crate) use executor::{duplicated_binaries_search_outcome, map_failure_to_outcome};
+
+#[cfg(test)]
+pub(crate) use plan::{
+    SKILL_FINDING_EVIDENCE_CAP, SymbolDownloads, ensure_specified_repository,
+    repository_definition_matches, valid_branch_project,
+};
