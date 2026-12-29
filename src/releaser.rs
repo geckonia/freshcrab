@@ -2310,6 +2310,8 @@ mod tests {
         assert!(forge.executed.borrow().is_empty());
         assert_eq!(forge.reads.get(), 0);
         assert!(audit_append_reserve_ok(0));
+        assert!(audit_append_reserve_ok(MAX_AUDIT_BYTES - 64 * 1024));
+        assert!(!audit_append_reserve_ok(MAX_AUDIT_BYTES - 64 * 1024 + 1));
         assert!(!audit_append_reserve_ok(MAX_AUDIT_BYTES - 100));
     }
 

@@ -2536,7 +2536,7 @@ mod releaser_tab_tests {
     }
 
     #[test]
-    fn releaser_tab_states_mode_and_no_execution() {
+    fn releaser_tab_states_mode_and_execution() {
         let section = render_releaser_section(&Config::default(), None);
         assert!(section.contains("<h2>Releaser</h2>"), "{section}");
         assert!(
@@ -2566,6 +2566,16 @@ mod releaser_tab_tests {
             "{section}"
         );
         assert!(section.contains("No decisions recorded."), "{section}");
+        let config = Config {
+            releaser_mode: freshcrab::releaser::ReleaserMode::Live,
+            ..Config::default()
+        };
+        let section = render_releaser_section(&config, Some(&empty));
+        assert!(
+            section.contains("gate-passing decline, supersede, rebuild execute"),
+            "{section}"
+        );
+        assert!(section.contains("accept refuses"), "{section}");
     }
 
     #[test]
