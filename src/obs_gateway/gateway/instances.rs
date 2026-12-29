@@ -1276,7 +1276,7 @@ pub trait ObsGateway {
     /// evidence is `ServerError` — so a caller never parses the
     /// message to tell them apart. Repository and whole-project
     /// deletes name no single package the judge can clear, so
-    /// they refuse unjudged (`InvalidInput`) rather than file
+    /// they refuse UNJUDGED (`InvalidInput`) rather than file
     /// past the gate.
     fn file_delete_request(
         &self,

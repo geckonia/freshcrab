@@ -1896,7 +1896,7 @@ runs the same body on its weekly timer by default.
   the delete and records the reason; the gateway delete-request
   filing runs the same judge (a proven dependent refuses as
   `ValidationFailed`, unavailable evidence as `ServerError`), and
-  repository or whole-project delete requests refuse unjudged.
+  repository or whole-project delete requests refuse UNJUDGED.
   Dependents on unjudged archs, runtime-only requirements and
   consumers in other projects are outside the judged scope and
   no claim is made over them.

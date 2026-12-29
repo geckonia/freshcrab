@@ -731,7 +731,7 @@ impl<'a> SshObsClient<'a> {
 
 /// One accept gate verdict from a gate leg outcome: only
 /// a proven Pass passes; Fail fails; Unknown, Note, and
-/// Skipped judge unjudged, never a silent pass.
+/// Skipped judge UNJUDGED, never a silent pass.
 fn accept_verdict(gate: &str, outcome: crate::gates::CheckOutcome) -> crate::releaser::GateVerdict {
     use crate::gates::CheckOutcome;
     use crate::releaser::GateVerdictKind;
@@ -980,7 +980,7 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
         }
         // Evidence reads address the current source tree;
         // accept lands the pinned revision. A pin that no
-        // longer carries current refuses unjudged.
+        // longer carries current refuses UNJUDGED.
         if source_rev
             .as_deref()
             .is_none_or(|rev| rev.trim().is_empty())

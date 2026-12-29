@@ -386,7 +386,7 @@ pub(crate) fn delete_rdeps_outcome(
 /// name another source also provides in the same graph (a
 /// shared subpackage, a name matching another source, or the
 /// submitted name itself claimed by another source): that
-/// provider remains, so the drop is unjudged and attributing
+/// provider remains, so the drop is unproven and attributing
 /// it to the candidate could fail a filing over a name that
 /// still exists. A name the candidate still provides is no
 /// drop, so its ambiguous target ownership does not block; a
@@ -482,7 +482,7 @@ pub(crate) fn dropped_names(
                 if let Some(owners) = ambiguous.get(name) {
                     let owners: Vec<&String> = owners.iter().collect();
                     return Err(format!(
-                        "{name} is claimed by both {submitted} and {} in the target graph, so dropping it is unjudged",
+                        "{name} is claimed by both {submitted} and {} in the target graph, so dropping it is unproven",
                         bounded_name_summary(&owners)
                     ));
                 }
