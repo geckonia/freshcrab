@@ -2400,6 +2400,11 @@ mod tests {
                 verdict: GateVerdictKind::Fail,
                 detail: "unresolved requirement".to_string(),
             }],
+            vec![GateVerdict {
+                gate: "bogus-gate".to_string(),
+                verdict: GateVerdictKind::Pass,
+                detail: "clean".to_string(),
+            }],
         ] {
             let mut forge = forge_with(&[("123", "review")]);
             forge.accept = accept;
