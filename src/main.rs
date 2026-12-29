@@ -1716,7 +1716,15 @@ fn main() -> ExitCode {
     // run. A refused decision exits 1 with the refusal
     // recorded; a usage error records nothing and exits 2.
     if let Some(args) = &releaser_args {
-        return run_releaser_cli(args, &config, &queue_path, dry_run.enabled());
+        let gate = freshcrab::live_gate::LiveGate::resolve(&config, &dry_run, testing.enabled());
+        return run_releaser_cli(
+            args,
+            &config,
+            &queue_path,
+            dry_run.enabled(),
+            gate,
+            cli_dry_run == Some(false),
+        );
     }
 
     // Clear the unreadable waits for one package (clear-backoff):
@@ -3162,6 +3170,8 @@ fn run_releaser_cli(
     config: &freshcrab::config::Config,
     queue_path: &str,
     global_dry_run: bool,
+    gate: freshcrab::live_gate::LiveGate,
+    explicit_live: bool,
 ) -> ExitCode {
     let (
         _config,
@@ -3191,7 +3201,17 @@ fn run_releaser_cli(
             return ExitCode::from(2);
         }
     };
-    let mode = config.releaser_mode.effective(global_dry_run);
+    // Live execution takes every boundary open: the global
+    // live gate (kill switch, report-only, testing, dry-run)
+    // and an explicit --live flag; config or env alone never
+    // lifts a forge write. The kill switch refuses outright.
+    let mode = match gate {
+        freshcrab::live_gate::LiveGate::KillSwitch => freshcrab::releaser::ReleaserMode::Disabled,
+        freshcrab::live_gate::LiveGate::Live if explicit_live => {
+            config.releaser_mode.effective(global_dry_run)
+        }
+        _ => config.releaser_mode.effective(true),
+    };
     let audit_path = freshcrab::releaser::audit_path_for_mode(queue_path, global_dry_run);
     let recorded_at = now_unix();
     let record = if mode == freshcrab::releaser::ReleaserMode::Disabled {

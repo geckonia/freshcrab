@@ -16,10 +16,9 @@
 //! when their gates pass. Disabled refuses without forge
 //! contact; dry-run records a would-do line and writes
 //! nothing to the forge.
-//! Deserializing a mode or a decision authorizes nothing:
-//! [`execute`] and [`run_decision`] still judge mode, gates,
-//! and decision shape however the values were constructed.
-
+/// decision authorizes nothing: run_decision is the
+/// only path from a decision to an outcome, and it judges
+/// mode and gates before any forge write.
 use std::fmt;
 use std::io::{Read as _, Write as _};
 use std::path::Path;
@@ -136,9 +135,9 @@ impl ReleaserMode {
 }
 
 /// One typed releaser decision, as data. Constructing a
-/// decision authorizes nothing: [`execute`] is the only
-/// path from a decision to an outcome, and it refuses or
-/// would-does, never writes.
+/// decision authorizes nothing: run_decision is the
+/// only path from a decision to an outcome, and it judges
+/// mode and gates before any forge write.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case", tag = "kind", deny_unknown_fields)]
 pub enum ReleaserDecision {
@@ -1178,7 +1177,9 @@ pub fn judge_gates(
                     Ok(true) => verdict(
                         "rebuild-target",
                         GateVerdictKind::Pass,
-                        format!("{project}/{package} builds in {repository}/{arch}"),
+                        format!(
+                            "{project}/{package} has a known build status in {repository}/{arch}"
+                        ),
                     ),
                     Ok(false) => verdict(
                         "rebuild-target",
@@ -1224,6 +1225,23 @@ pub fn run_decision(
     forge: Option<&dyn ReleaserForge>,
 ) -> Result<AuditRecord, String> {
     decision.validate().map_err(|refusal| refusal.to_string())?;
+    // Serialize judge, execute, and append across processes
+    // and preflight the trail before any forge contact: a
+    // torn, forged, oversized, or out-of-order trail refuses
+    // here, never after a live write landed unaudited.
+    let lock_path = path.with_extension("lock");
+    let _lock = crate::atomic::blocking_lock(&lock_path, &mut || {})
+        .map_err(|error| format!("lock releaser audit {}: {error}", lock_path.display()))?;
+    let existing = load_audit_records(path)?;
+    if let Some(last) = existing.last()
+        && recorded_at < last.recorded_at
+    {
+        return Err(format!(
+            "releaser audit {}: record at {recorded_at} predates the trail's last record at {}",
+            path.display(),
+            last.recorded_at
+        ));
+    }
     let gates = judge_gates(
         if mode == ReleaserMode::Disabled {
             None
@@ -2255,6 +2273,25 @@ mod tests {
             record.outcome
         );
         assert_eq!(forge.executed.borrow().len(), 3);
+    }
+
+    #[test]
+    fn run_decision_preflights_trail_before_any_execution() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("releaser-audit.jsonl");
+        std::fs::write(&path, "{torn").unwrap();
+        let forge = forge_with(&[("123", "review")]);
+        let err = run_decision(
+            &path,
+            100,
+            ReleaserMode::Live,
+            sample_decisions().remove(1),
+            Some(&forge),
+        )
+        .unwrap_err();
+        assert!(err.contains("torn"), "{err}");
+        assert!(forge.executed.borrow().is_empty());
+        assert_eq!(forge.reads.get(), 0);
     }
 
     #[test]

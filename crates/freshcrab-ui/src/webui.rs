@@ -704,10 +704,17 @@ fn render_releaser_section(config: &Config, audit: Option<&ReleaserAuditDto>) ->
                 escape_html(request),
                 escape_html(superseded_by)
             ),
-            freshcrab::releaser::ReleaserDecision::Rebuild { project, package } => format!(
-                "rebuild {} in {}",
+            freshcrab::releaser::ReleaserDecision::Rebuild {
+                project,
+                package,
+                repository,
+                arch,
+            } => format!(
+                "rebuild {} in {} ({}/{})",
                 escape_html(package),
-                escape_html(project)
+                escape_html(project),
+                escape_html(repository),
+                escape_html(arch)
             ),
         };
         let gates = record
@@ -725,6 +732,7 @@ fn render_releaser_section(config: &Config, audit: Option<&ReleaserAuditDto>) ->
             .join("; ");
         let outcome = match &record.outcome {
             freshcrab::releaser::DecisionOutcome::WouldDo { line } => escape_html(line),
+            freshcrab::releaser::DecisionOutcome::Executed { line } => escape_html(line),
             freshcrab::releaser::DecisionOutcome::Refused { reason } => {
                 format!("refused: {}", escape_html(reason))
             }
@@ -2517,7 +2525,7 @@ mod releaser_tab_tests {
                 reason: "<b>does not build</b>".to_string(),
             },
             vec![freshcrab::releaser::GateVerdict {
-                gate: "installcheck".to_string(),
+                gate: "request-state".to_string(),
                 verdict: freshcrab::releaser::GateVerdictKind::Pass,
                 detail: "clean <i>tree</i>".to_string(),
             }],
@@ -2571,7 +2579,7 @@ mod releaser_tab_tests {
             "{section}"
         );
         assert!(
-            section.contains("installcheck: pass (clean &lt;i&gt;tree&lt;/i&gt;)"),
+            section.contains("request-state: pass (clean &lt;i&gt;tree&lt;/i&gt;)"),
             "{section}"
         );
         assert!(
@@ -2644,6 +2652,8 @@ mod releaser_tab_tests {
                 ReleaserDecision::Rebuild {
                     project: "<s>proj</s>".to_string(),
                     package: "<em>pkg</em>".to_string(),
+                    repository: "<q>repo</q>".to_string(),
+                    arch: "<a>arch</a>".to_string(),
                 },
                 GateVerdictKind::Pass,
                 "clean",
@@ -2664,7 +2674,7 @@ mod releaser_tab_tests {
         let missing: Vec<&str> = [
             "accept request &lt;b&gt;accept&lt;/b&gt;",
             "supersede request &lt;i&gt;old&lt;/i&gt; with &lt;u&gt;new&lt;/u&gt;",
-            "rebuild &lt;em&gt;pkg&lt;/em&gt; in &lt;s&gt;proj&lt;/s&gt;",
+            "rebuild &lt;em&gt;pkg&lt;/em&gt; in &lt;s&gt;proj&lt;/s&gt; (&lt;q&gt;repo&lt;/q&gt;/&lt;a&gt;arch&lt;/a&gt;)",
             "accept request &lt;strong&gt;refused&lt;/strong&gt;",
             "Outcome: refused: releaser gate failed: installcheck: &lt;mark&gt;bad&lt;/mark&gt;",
         ]
@@ -2678,6 +2688,8 @@ mod releaser_tab_tests {
             "<u>new</u>",
             "<s>proj</s>",
             "<em>pkg</em>",
+            "<q>repo</q>",
+            "<a>arch</a>",
             "<strong>refused</strong>",
             "<mark>bad</mark>",
         ]
