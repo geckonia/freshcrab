@@ -68,8 +68,11 @@ it may would-do or execute:
   lands in, with the config `build_cycle_allowlist` and
   `downgrade_overrides` as the operator policy. A request
   shape the gates cannot judge (several actions, a
-  non-submit action, no target) or an unreadable evidence
-  read judges not-proven and refuses fail-closed.
+  non-submit action, no target, a non-Factory target, an
+  unpinned or moved source revision, updatelink or
+  makeoriginolder, cleanup of a non-home source) or an
+  unreadable evidence read judges not-proven and refuses
+  fail-closed.
 - decline: `request-state` (new or review).
 - supersede: `request-state` (new, review, or declined)
   and `superseding-request-state` (new, review, or
