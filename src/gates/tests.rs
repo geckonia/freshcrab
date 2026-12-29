@@ -874,6 +874,103 @@ fn source_validator_shape_skipped_reads_unknown() {
 }
 
 #[test]
+fn source_validator_stale_changes_refuses_and_unjudged_reads_unknown() {
+    // The registry stale-changes rule beside the policy
+    // judge: a `.changes` naming no built (sub)package
+    // refuses, a `product_converter` service skips the
+    // rule over the `_service` bytes the snapshot read,
+    // and an unread `_service` beside a stale candidate
+    // reads Unknown, never a proven refusal or a pass.
+    let (mut listing, mut local) = clean_listing_and_snapshot();
+    listing.insert("gone.changes".to_string(), "d".repeat(32));
+    local
+        .files
+        .insert("gone.changes".to_string(), "entry".to_string());
+    let evidence = daemon_evidence(
+        &listing,
+        Some(&local),
+        CheckOutcome::Pass,
+        CheckOutcome::Pass,
+    );
+    let outcome = source_validator_outcome(&evidence);
+    assert!(
+        matches!(&outcome, CheckOutcome::Fail { reason } if reason.contains("stale-changes-file")),
+        "{outcome:?}"
+    );
+    // product_converter skips the rule outright.
+    listing.insert("_service".to_string(), "e".repeat(32));
+    local.files.insert(
+        "_service".to_string(),
+        "<services><service name=\"product_converter\" mode=\"manual\"/></services>".to_string(),
+    );
+    let evidence = daemon_evidence(
+        &listing,
+        Some(&local),
+        CheckOutcome::Pass,
+        CheckOutcome::Pass,
+    );
+    assert_eq!(source_validator_outcome(&evidence), CheckOutcome::Pass);
+    // Unread _service: the defined set is unknown, so
+    // the stale candidate is unjudged.
+    local.files.remove("_service");
+    let evidence = daemon_evidence(
+        &listing,
+        Some(&local),
+        CheckOutcome::Pass,
+        CheckOutcome::Pass,
+    );
+    let outcome = source_validator_outcome(&evidence);
+    assert!(
+        matches!(&outcome, CheckOutcome::Unknown { reason } if reason.contains("stale-changes")),
+        "{outcome:?}"
+    );
+    // A multibuild flavour name is unjudged the same way.
+    listing.remove("_service");
+    listing.insert("_multibuild".to_string(), "f".repeat(32));
+    let evidence = daemon_evidence(
+        &listing,
+        Some(&local),
+        CheckOutcome::Pass,
+        CheckOutcome::Pass,
+    );
+    let outcome = source_validator_outcome(&evidence);
+    assert!(
+        matches!(&outcome, CheckOutcome::Unknown { reason } if reason.contains("stale-changes")),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn source_validator_stale_changes_waits_for_an_unread_spec() {
+    // A stale candidate beside an unread generated spec
+    // proves nothing: the unread spec could build the
+    // named package, so the leg reads Unknown naming
+    // the stale-changes skip, never Fail.
+    let (mut listing, mut local) = clean_listing_and_snapshot();
+    listing.insert("gone.changes".to_string(), "d".repeat(32));
+    listing.insert("_service".to_string(), "e".repeat(32));
+    listing.insert("_service:tar_scm:bar.spec".to_string(), "f".repeat(32));
+    local
+        .files
+        .insert("gone.changes".to_string(), "entry".to_string());
+    local.files.insert(
+        "_service".to_string(),
+        "<services><service name=\"tar_scm\" mode=\"manual\"/></services>".to_string(),
+    );
+    let evidence = daemon_evidence(
+        &listing,
+        Some(&local),
+        CheckOutcome::Pass,
+        CheckOutcome::Pass,
+    );
+    let outcome = source_validator_outcome(&evidence);
+    assert!(
+        matches!(&outcome, CheckOutcome::Unknown { reason } if reason.contains("stale-changes")),
+        "{outcome:?}"
+    );
+}
+
+#[test]
 fn daemon_gate_missing_snapshot_is_unjudged_never_attested_pass() {
     // Moved/missing identity: no verified snapshot, so the
     // snapshot legs read Unknown proven — a full worker claim

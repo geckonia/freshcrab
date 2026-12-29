@@ -193,7 +193,7 @@ use geectl::local_build::UrlDownloader;
 use geectl::validators::{
     ByteContentValidator, ChangelogInputs, ChangelogValidator, CopyrightHolderValidator,
     EffectivePackage, PatchesAppliedValidator, Severity, SourceFilesValidator, SourceUrlValidator,
-    SourceValidator, SpecShapeValidator, ValidationCtx, target_kind_for,
+    SourceValidator, SpecShapeValidator, StaleChangesValidator, ValidationCtx, target_kind_for,
 };
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
@@ -2024,13 +2024,31 @@ fn listing_package(
         pairs.entry(plain.to_string()).or_insert(content);
     }
     let view = EffectivePackage::new(pairs.into_iter().collect());
-    match byte_files {
-        Some(bytes) => view.with_file_bytes(
+    // The `_service` definition rides as bytes beside the
+    // byte evidence: the stale-changes validator reads the
+    // defined services from them (a `product_converter`
+    // service skips the rule), and a `_service` the snapshot
+    // did not read carries no bytes, so the rule reports
+    // itself skipped instead of guessing the defined set.
+    let mut bytes: BTreeMap<String, Vec<u8>> = byte_files
+        .map(|bytes| {
             bytes
                 .iter()
-                .map(|(name, bytes)| (name.clone(), bytes.clone())),
-        ),
-        None => view,
+                .map(|(name, bytes)| (name.clone(), bytes.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if listing.contains_key("_service")
+        && let Some(text) = local.files.get("_service")
+    {
+        bytes
+            .entry("_service".to_string())
+            .or_insert_with(|| text.clone().into_bytes());
+    }
+    if bytes.is_empty() {
+        view
+    } else {
+        view.with_file_bytes(bytes)
     }
 }
 
@@ -2069,10 +2087,14 @@ fn url_skip_is_pure(line: &str) -> bool {
 /// signing delta guard (keyring/signature dropped or keyring
 /// material changed against the target refuses for human
 /// analysis; verification alone passes a dropped keyring
-/// vacuously), and
+/// vacuously), the stale-changes validator (a `.changes`
+/// naming no built (sub)package refuses; a rule the view
+/// cannot judge — unread or macro-bearing spec, unknown
+/// defined services beside a stale candidate, a multibuild
+/// flavour name — is unknown, never a pass), and
 /// the source-policy judge (`_service` modes, stray
 /// generated files, `Name:`/spec/target match, and the
-/// ingested Factory rules: keyring count, stale `.changes`,
+/// ingested Factory rules: keyring count,
 /// forbidden `%files` paths, `baselibs.conf` references,
 /// rust audit warnings), over the
 /// exact listing and snapshot. The downgrade leg judges
@@ -2190,14 +2212,25 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     }
     if !local.files.keys().any(|name| is_spec_file(name)) {
         // A proven byte-content refusal stands beside the
-        // policy findings even with no spec to judge.
+        // policy findings even with no spec to judge. The
+        // stale-changes validator runs here too: a spec the
+        // listing names but the snapshot did not read stands
+        // empty in the view, so its built names are unjudged
+        // and the rule reports skipped beside the no-spec
+        // unknown; a listing naming no spec at all is the
+        // rule's silent inapplicable case.
         let byte_view = listing_package(evidence.listing, local, evidence.byte_files);
-        let byte_pairs: Vec<(String, String)> = ByteContentValidator
-            .validate(&byte_view, None, ValidationCtx::default())
-            .into_iter()
-            .filter(|finding| finding.severity == Severity::Error)
-            .map(|finding| (finding.rule.to_string(), finding.message.clone()))
-            .collect();
+        let byte_pairs: Vec<(String, String)> = [
+            &ByteContentValidator as &dyn SourceValidator,
+            &StaleChangesValidator,
+        ]
+        .iter()
+        .flat_map(|validator| validator.validate(&byte_view, None, ValidationCtx::default()))
+        .filter(|finding| finding.severity == Severity::Error)
+        .map(|finding| (finding.rule.to_string(), finding.message.clone()))
+        .collect();
+        let stale_skipped =
+            StaleChangesValidator.skipped(&byte_view, None, ValidationCtx::default());
         if !policy.findings.is_empty()
             || !byte_pairs.is_empty()
             || !signing_delta.findings.is_empty()
@@ -2218,6 +2251,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                 .unknowns
                 .iter()
                 .chain(signing_delta.unknowns.iter())
+                .chain(stale_skipped.iter())
                 .map(String::as_str)
                 .collect();
             return CheckOutcome::Fail {
@@ -2227,6 +2261,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         let mut reasons = vec!["branch snapshot carries no spec to validate".to_string()];
         reasons.extend(policy.unknowns.iter().cloned());
         reasons.extend(signing_delta.unknowns.iter().cloned());
+        reasons.extend(stale_skipped.iter().cloned());
         return CheckOutcome::Unknown {
             reason: reasons.join("; "),
         };
@@ -2273,6 +2308,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                     .map(|message| ("version-downgrade".to_string(), message.clone())),
             );
         }
+        let stale_skipped: Vec<String>;
         // The registry validators over the proven view:
         // every listing name, with bytes only for the
         // files the snapshot read — an unread file stands
@@ -2301,13 +2337,31 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                 proven.entry(plain.to_string()).or_insert(content);
             }
             let new_files = EffectivePackage::new(proven.into_iter().collect());
-            let new_files = match evidence.byte_files {
-                Some(bytes) => new_files.with_file_bytes(
+            // The `_service` bytes ride as in
+            // `listing_package`, so the stale-changes
+            // validator judges the defined services the
+            // snapshot read and reports skipped over an
+            // unread definition.
+            let mut bytes: BTreeMap<String, Vec<u8>> = evidence
+                .byte_files
+                .map(|bytes| {
                     bytes
                         .iter()
-                        .map(|(name, bytes)| (name.clone(), bytes.clone())),
-                ),
-                None => new_files,
+                        .map(|(name, bytes)| (name.clone(), bytes.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if evidence.listing.contains_key("_service")
+                && let Some(text) = local.files.get("_service")
+            {
+                bytes
+                    .entry("_service".to_string())
+                    .or_insert_with(|| text.clone().into_bytes());
+            }
+            let new_files = if bytes.is_empty() {
+                new_files
+            } else {
+                new_files.with_file_bytes(bytes)
             };
             let base_files = evidence
                 .target
@@ -2322,6 +2376,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                 ..ValidationCtx::default()
             };
             let spec_unread = unread.iter().any(|name| is_spec_file(name));
+            stale_skipped = StaleChangesValidator.skipped(&new_files, base_files.as_ref(), ctx);
             pairs.extend(
                 [
                     &CopyrightHolderValidator as &dyn SourceValidator,
@@ -2329,12 +2384,20 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                     &PatchesAppliedValidator,
                     &ByteContentValidator,
                     &SpecShapeValidator,
+                    &StaleChangesValidator,
                     &SourceUrlValidator,
                 ]
                 .iter()
                 .flat_map(|validator| validator.validate(&new_files, base_files.as_ref(), ctx))
                 .filter(|finding| finding.severity == Severity::Error)
                 .filter(|finding| !(spec_unread && finding.rule == "source-file-unreferenced"))
+                // A stale-changes finding is proven only
+                // over every spec: an unread spec could
+                // build the named package or mention the
+                // file as a source, so the finding waits
+                // and the rule's skipped line names the
+                // unjudged remainder instead.
+                .filter(|finding| !(spec_unread && finding.rule == "stale-changes-file"))
                 // An unread spec stands empty in the proven
                 // view: its missing-Name/Version shape
                 // findings are artifacts of the empty bytes,
@@ -2350,6 +2413,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         if !pairs.is_empty() {
             let mut unknowns: Vec<String> = policy.unknowns.clone();
             unknowns.extend(signing_delta.unknowns.iter().cloned());
+            unknowns.extend(stale_skipped.iter().cloned());
             unknowns.push(format!(
                 "branch listing carries spec/changes the snapshot did not read: {}",
                 unread.join(", ")
@@ -2363,6 +2427,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         }
         let mut reasons = policy.unknowns.clone();
         reasons.extend(signing_delta.unknowns.iter().cloned());
+        reasons.extend(stale_skipped.iter().cloned());
         reasons.push(format!(
             "branch listing carries spec/changes the snapshot did not read: {}",
             unread.join(", ")
@@ -2391,6 +2456,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         &PatchesAppliedValidator,
         &ByteContentValidator,
         &SpecShapeValidator,
+        &StaleChangesValidator,
         &SourceUrlValidator,
     ]
     .iter()
@@ -2444,45 +2510,50 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             .iter()
             .map(|(rule, message)| (rule.to_string(), message.clone())),
     );
+    // A patches-applied, spec-shape, byte-content, or
+    // stale-changes rule the scan could not judge is
+    // unknown, never a silent pass beside the findings
+    // that did run. The byte rules skip when the evidence
+    // carries no bytes for a byte-judged file, or a
+    // zip/signature shape cannot be classified; the
+    // stale-changes rule skips over an unread or
+    // macro-bearing spec, unknown defined services beside
+    // a stale candidate, or a multibuild flavour name.
+    let shape_skipped: Vec<String> = [
+        &PatchesAppliedValidator as &dyn SourceValidator,
+        &SpecShapeValidator,
+        &ByteContentValidator,
+        &StaleChangesValidator,
+    ]
+    .iter()
+    .flat_map(|validator| validator.skipped(&new_files, base_files.as_ref(), ctx))
+    .collect();
     if !pairs.is_empty() {
         // A proven red on the bytes read stays Fail whatever
         // comparison could not run beside it; the unjudged
-        // source-policy and signing comparisons are named
-        // beside it, as on the spec-less and unread paths.
+        // source-policy, signing, and registry comparisons
+        // are named beside it, as on the spec-less and
+        // unread paths.
         let unknowns: Vec<&str> = policy
             .unknowns
             .iter()
             .chain(signing_delta.unknowns.iter())
+            .chain(shape_skipped.iter())
             .map(String::as_str)
             .collect();
         return CheckOutcome::Fail {
             reason: fail_reason(&pairs, &unknowns),
         };
     }
-    if !policy.unknowns.is_empty() || !signing_delta.unknowns.is_empty() {
+    if !policy.unknowns.is_empty()
+        || !signing_delta.unknowns.is_empty()
+        || !shape_skipped.is_empty()
+    {
         let mut reasons = policy.unknowns.clone();
         reasons.extend(signing_delta.unknowns.iter().cloned());
+        reasons.extend(shape_skipped.iter().cloned());
         return CheckOutcome::Unknown {
             reason: reasons.join("; "),
-        };
-    }
-    // A patches-applied, spec-shape, or byte-content rule
-    // the scan could not judge is unknown, never a silent
-    // pass beside the findings that did run. The byte rules
-    // skip when the evidence carries no bytes for a
-    // byte-judged file, or a zip/signature shape cannot be
-    // classified.
-    let shape_skipped: Vec<String> = [
-        &PatchesAppliedValidator as &dyn SourceValidator,
-        &SpecShapeValidator,
-        &ByteContentValidator,
-    ]
-    .iter()
-    .flat_map(|validator| validator.skipped(&new_files, base_files.as_ref(), ctx))
-    .collect();
-    if !shape_skipped.is_empty() {
-        return CheckOutcome::Unknown {
-            reason: shape_skipped.join("; "),
         };
     }
     // A download past the size cap warns in the validator;

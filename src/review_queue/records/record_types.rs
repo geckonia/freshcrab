@@ -2361,6 +2361,21 @@ pub(crate) fn effective_read(
     raw_files: Vec<(String, String)>,
     byte_files: Vec<(String, Vec<u8>)>,
 ) -> EffectiveRead {
+    // The `_service` definition rides as bytes beside the
+    // byte files, from the text the read already pinned:
+    // the stale-changes validator reads the defined
+    // services from them (a `product_converter` service
+    // skips the rule). Only the plain `_service` entry is
+    // the definition; generated output under that plain
+    // name is not. The target side's unread `_service`
+    // stands empty in its view; no rule judges the base
+    // side's defined services.
+    let mut byte_files = byte_files;
+    if !byte_files.iter().any(|(name, _bytes)| name == "_service")
+        && let Some((_name, text)) = raw_files.iter().find(|(name, _text)| name == "_service")
+    {
+        byte_files.push(("_service".to_string(), text.clone().into_bytes()));
+    }
     let view = EffectivePackage::new(
         raw_files
             .iter()
@@ -2784,14 +2799,20 @@ pub(crate) fn guarded_source_policy(
 
 /// Whether a registry skip line names a rule the run could
 /// not judge, as the daemon leg reads it: a patches-applied,
-/// spec-shape, or byte-content skip is unknown on both
-/// paths, never clean beside the rules that did run. Other
-/// recorded skips (an authorized downgrade, a first
-/// submission) are decisions, not unjudged evidence.
+/// spec-shape, byte-content, or stale-changes skip is
+/// unknown on both paths, never clean beside the rules
+/// that did run. Other recorded skips (an authorized
+/// downgrade, a first submission) are decisions, not
+/// unjudged evidence.
 pub(crate) fn unjudged_validator_skip(skip: &str) -> bool {
-    ["patches-applied", "spec-shape", "byte-content"]
-        .iter()
-        .any(|rule| skip.contains(rule))
+    [
+        "patches-applied",
+        "spec-shape",
+        "byte-content",
+        "stale-changes",
+    ]
+    .iter()
+    .any(|rule| skip.contains(rule))
 }
 
 /// One view's signing state for the delta guard: plain
@@ -3155,6 +3176,23 @@ pub(crate) fn read_validator_signal(
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut findings = registry.run(&source_view, target_view.as_ref(), ctx);
         let mut skipped: Vec<String> = registry.skipped(&source_view, target_view.as_ref(), ctx);
+        // The `_service` bytes ride the view for the
+        // stale-changes validator's defined-service read.
+        // The registry rust-service rule over the same
+        // bytes is not adopted in review grading: the
+        // policy judge's rust audit warnings are the
+        // grading's rust verdict, so the registry rule's
+        // findings and skips do not ride beside them.
+        findings.retain(|finding| {
+            !matches!(
+                finding.rule,
+                "rust-cargo-audit-missing"
+                    | "rust-cargo-vendor-update"
+                    | "rust-service-missing"
+                    | "rust-service-unparsable"
+            )
+        });
+        skipped.retain(|skip| !skip.starts_with("skipped: rust-service:"));
         let downgrade = judge_downgrade(
             source_view.files(),
             target_view.as_ref().map(|view| view.files()),

@@ -473,6 +473,8 @@ pub use records::{
     obs_stamp_key,
 };
 #[cfg(test)]
+pub(crate) use records::{effective_read, unjudged_validator_skip};
+#[cfg(test)]
 pub(crate) use request_changes::route_obs_fix;
 pub(crate) use request_changes::{
     LandedProof, binding_matches_fresh, follow_up_landed, non_self_approvals, select_fresh_approval,
