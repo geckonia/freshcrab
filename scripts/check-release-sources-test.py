@@ -213,7 +213,8 @@ check(
 
 # Malformed shapes refuse in isolation: each fixture is valid
 # TOML and triggers only the named shape guard, so removing
-# that guard turns exactly its case red.
+# that guard turns its case red (the package-entry guard
+# removal crashes the suite at that case instead).
 refuses(
     "lockfile package is not a list",
     "[[package]] is not a list",
@@ -228,6 +229,11 @@ refuses(
     "cargo config source is not a table",
     "[source] is not a table",
     extra={".cargo/config.toml": 'source = "vendored"\n'},
+)
+refuses(
+    "cargo config source sub-entry is not a table",
+    "[source.crates-io] is not a table",
+    extra={".cargo/config.toml": '[source]\ncrates-io = "vendored"\n'},
 )
 refuses(
     "cargo config registry is not a table",

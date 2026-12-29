@@ -1418,7 +1418,7 @@ pub(crate) fn carries_no_go_excerpt(text: &str) -> bool {
     for ch in text.chars() {
         let ch = match ch {
             '\u{00ad}' | '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}'
-            | '\u{2015}' | '\u{2212}' | '_' => '-',
+            | '\u{2015}' | '\u{2212}' | '\u{ff0d}' | '\u{fe63}' | '\u{fe58}' | '_' => '-',
             _ => ch,
         };
         if ch.is_whitespace() {
@@ -1432,8 +1432,10 @@ pub(crate) fn carries_no_go_excerpt(text: &str) -> bool {
         }
     }
     // A spaced hyphen ("NO - GO", "NO -GO", "NO- GO") is the
-    // same spelling; joining it cannot create the needle out
-    // of ordinary text ("no - good" joins to "no-good").
+    // same spelling. Joining can collapse ordinary text
+    // ("say no - go ahead") to the generic reason; that is
+    // the fail-closed direction. "no - good" joins to
+    // "no-good" and stays verbatim via the bound below.
     let normalized = normalized.replace(" -", "-").replace("- ", "-");
     // Bounded on both sides, so ordinary text ("no good
     // build") does not collapse.
@@ -10016,6 +10018,9 @@ mod tests {
             "OCR NO- GO: finding",
             "OCR NO\u{00ad}GO: finding",
             "OCR NO\u{2015}GO: finding",
+            "OCR NO\u{ff0d}GO: finding",
+            "OCR NO\u{fe63}GO: finding",
+            "OCR NO\u{fe58}GO: finding",
             "NO-GO: finding",
             "nogo finding",
         ] {
