@@ -360,13 +360,7 @@ impl ReleaserDecision {
     /// as not proven, never as judged.
     pub fn required_gates(&self) -> &'static [&'static str] {
         match self {
-            ReleaserDecision::Accept { .. } => &[
-                "request-state",
-                ACCEPT_GATES[0],
-                ACCEPT_GATES[1],
-                ACCEPT_GATES[2],
-                ACCEPT_GATES[3],
-            ],
+            ReleaserDecision::Accept { .. } => &ACCEPT_REQUIRED_GATES,
             ReleaserDecision::Decline { .. } => &["request-state"],
             ReleaserDecision::Supersede { .. } => &["request-state", "superseding-request-state"],
             ReleaserDecision::Rebuild { .. } => &["rebuild-target"],
@@ -585,14 +579,20 @@ fn validate_gates(gates: &[GateVerdict]) -> Result<(), ReleaserRefusal> {
     Ok(())
 }
 
-/// The merged-repo accept gates, in audit order: the
-/// producer and judge share this list.
-pub(crate) const ACCEPT_GATES: [&str; 4] = [
+/// Every gate an accept must carry, in audit order: the
+/// producer, judge, and missing-verdict check share this
+/// list, so adding a gate updates all three.
+pub(crate) const ACCEPT_REQUIRED_GATES: [&str; 5] = [
+    "request-state",
     "installcheck",
     "build-cycles",
     "duplicated-binaries",
     "downgrade-guard",
 ];
+
+/// The merged-repo accept gates: the tail of
+/// [`ACCEPT_REQUIRED_GATES`] after request-state.
+pub(crate) const ACCEPT_GATES: &[&str] = ACCEPT_REQUIRED_GATES.split_at(1).1;
 
 /// One gate's verdict on a decision, as recorded in the
 /// audit trail. [`judge_gates`] produces the verdicts for
@@ -1193,7 +1193,7 @@ pub fn judge_gates(
     };
     match decision {
         ReleaserDecision::Accept { request } => {
-            let state = state_gate("request-state", request, &["new", "review"]);
+            let state = state_gate(ACCEPT_REQUIRED_GATES[0], request, &["new", "review"]);
             let state_failed = state.verdict != GateVerdictKind::Pass;
             let mut gates = vec![state];
             // A settled request needs no merged-repo
@@ -1209,7 +1209,7 @@ pub fn judge_gates(
                 .unwrap_or(&[])
                 .iter()
                 .any(|verdict| !ACCEPT_GATES.contains(&verdict.gate.as_str()));
-            for gate in ACCEPT_GATES {
+            for gate in ACCEPT_GATES.iter().copied() {
                 let matches: Vec<&GateVerdict> = stated
                     .as_deref()
                     .unwrap_or(&[])
