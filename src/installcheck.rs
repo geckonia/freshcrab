@@ -2602,9 +2602,9 @@ fn conditional_trigger_absent(
 /// from the candidate set itself is a sibling output of
 /// the same source build: an intra-source requirement
 /// still takes the version test, and skips only the
-/// obsoletes half of co-installability, whose published
-/// shape the snapshot replay carries (a dictionary
-/// sibling requiring the base package that obsoletes a
+/// obsoletes half of co-installability for the
+/// recorded published shapes (a dictionary sibling
+/// requiring the base package that obsoletes a
 /// virtual provide the sibling carries; a `-lang`
 /// sibling's base-name equality against the sibling's
 /// unversioned alias already satisfies by name). An
@@ -5386,13 +5386,13 @@ mod tests {
 
     #[test]
     fn candidate_sibling_requirement_shapes_pass() {
-        // The widened snapshot replay's false positives:
-        // intra-source sibling requirements the published
-        // repository carries. A `-lang` sibling requires
-        // the base name at the build version; the sibling
-        // providing it carries the alias unversioned. A
-        // dictionary sibling requires the base package,
-        // which obsoletes a virtual provide the sibling
+        // Recorded intra-source sibling requirement
+        // shapes from the published repository. A
+        // `-lang` sibling requires the base name at the
+        // build version; the sibling providing it
+        // carries the alias unversioned. A dictionary
+        // sibling requires the base package, which
+        // obsoletes a virtual provide the sibling
         // carries. Both pass; the same shapes against a
         // surviving target provider stay strict.
         let mut lang = pkg("foo-lang", "2.0-1");
