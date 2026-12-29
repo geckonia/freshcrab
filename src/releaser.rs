@@ -16,9 +16,10 @@
 //! when their gates pass. Disabled refuses without forge
 //! contact; dry-run records a would-do line and writes
 //! nothing to the forge.
-/// decision authorizes nothing: run_decision is the
-/// only path from a decision to an outcome, and it judges
-/// mode and gates before any forge write.
+//! Deserializing a mode or a decision authorizes nothing:
+//! run_decision is the only path from a decision to an
+//! outcome, and it judges mode and gates before any forge
+//! write.
 use std::fmt;
 use std::io::{Read as _, Write as _};
 use std::path::Path;
@@ -1203,6 +1204,15 @@ pub fn judge_gates(
     }
 }
 
+/// Whether a trail of `existing_len` bytes can still take
+/// one more record: the reserve bounds a record (bounded
+/// ids, reason, and gate details) with room to spare, so
+/// preflight refuses a near-cap trail before execution
+/// instead of executing unaudited.
+fn audit_append_reserve_ok(existing_len: u64) -> bool {
+    existing_len + 64 * 1024 <= MAX_AUDIT_BYTES
+}
+
 /// Run one operator decision end to end: judge its gates,
 /// act under `mode`, and append the audit record at
 /// `path`, returning the record persisted. Disabled
@@ -1229,10 +1239,17 @@ pub fn run_decision(
     // and preflight the trail before any forge contact: a
     // torn, forged, oversized, or out-of-order trail refuses
     // here, never after a live write landed unaudited.
-    let lock_path = path.with_extension("lock");
+    let lock_path = crate::atomic::suffixed_path(path, ".lock");
     let _lock = crate::atomic::blocking_lock(&lock_path, &mut || {})
         .map_err(|error| format!("lock releaser audit {}: {error}", lock_path.display()))?;
     let existing = load_audit_records(path)?;
+    let existing_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if !audit_append_reserve_ok(existing_len) {
+        return Err(format!(
+            "releaser audit {} has no room for another record within {MAX_AUDIT_BYTES} bytes; refusing before execution",
+            path.display()
+        ));
+    }
     if let Some(last) = existing.last()
         && recorded_at < last.recorded_at
     {
@@ -2292,6 +2309,8 @@ mod tests {
         assert!(err.contains("torn"), "{err}");
         assert!(forge.executed.borrow().is_empty());
         assert_eq!(forge.reads.get(), 0);
+        assert!(audit_append_reserve_ok(0));
+        assert!(!audit_append_reserve_ok(MAX_AUDIT_BYTES - 100));
     }
 
     #[test]
