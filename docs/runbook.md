@@ -2427,6 +2427,17 @@ and never `a.b.example.com` — list deeper hosts
 explicitly), or public IP literals, each pinned to one
 port — 443 unless the entry names another, so an
 `http://` upstream needs an explicit `host:80` entry. A
+model server on the daemon host lists as
+`127.0.0.1:<port>` with the port required: the proxy then
+forwards plain-HTTP model API paths only (`/v1/*`, plus
+`GET /api/tags` for model discovery), refuses CONNECT to
+it, and keeps every other path and port on that host
+unreachable. Point the agent image's model provider at
+`http://freshcrab-local-model:<port>/v1`: the reserved
+host name is not a DNS name, the proxy maps it onto the
+listed endpoint, and naming it (rather than the loopback
+literal, which HTTP clients commonly exempt from proxying)
+keeps the traffic on the judged proxy path. A
 tool in the image that ignores the
 `HTTP_PROXY`/`HTTPS_PROXY` environment (ssh, a raw socket
 client) has no route out and simply fails — it never
@@ -2442,7 +2453,9 @@ dry-run executor; a handover-only section needs no list.
 The proxy resolves names daemon-side and
 refuses the whole DNS answer when any resolved address is
 non-public, and localhost, special-use names, and private
-or reserved addresses are denied even if listed, so a
+or reserved addresses are denied even if listed — the
+listed `127.0.0.1:<port>` model endpoint is the one
+exception, judged as above — so a
 missing upstream host surfaces as a proxy refusal in the
 worker log and is fixed by listing that host, never by
 opening the network. Egress carries no OBS credential, and

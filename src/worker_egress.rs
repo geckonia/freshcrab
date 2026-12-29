@@ -13,7 +13,13 @@
 //! public, and connects to a resolved public address itself.
 //! A name the operator did not list, a private or special-use
 //! address, and a DNS answer mixing public and non-public
-//! addresses all fail closed. The provider key and the broker
+//! addresses all fail closed. The one exception is a local
+//! model endpoint the operator lists explicitly as
+//! `127.0.0.1:<port>`: plain HTTP only, never CONNECT, and
+//! only the model API paths (`/v1/*`, plus `GET /api/tags`
+//! for model discovery) forward to it, so a container can
+//! reach a model server on the daemon host without gaining
+//! a route to anything else on that host. The provider key and the broker
 //! token stay readable inside the container; the allowlist is
 //! the boundary that decides where they could be sent, so
 //! listing a host is a trust decision about that host — and,
@@ -100,18 +106,24 @@ enum AllowHost {
     Exact(String),
     Wildcard(String),
     Ip(IpAddr),
+    /// A model server on the daemon host, listed explicitly
+    /// as `127.0.0.1:<port>`. Plain HTTP model API paths
+    /// only; never CONNECT.
+    LocalModel,
 }
 
 impl EgressAllowEntry {
     /// Parse one allowlist entry: `host`, `*.suffix`, a public
     /// IP literal (`203.0.113.7` is documentation space and
     /// refused; `[2001:4860:4860::8888]` for IPv6), each with
-    /// an optional `:port`. Schemes, paths, userinfo,
-    /// underscores, single-label names, `localhost`, and the
-    /// special-use suffixes (`.localhost`, `.local`,
-    /// `.internal`, `.home.arpa`) are refused, as is any
-    /// non-public IP literal: an entry that can only ever name
-    /// a denied target fails at config load, not at first use.
+    /// an optional `:port`, or a local model endpoint
+    /// `127.0.0.1:<port>` with the port required. Schemes,
+    /// paths, userinfo, underscores, single-label names,
+    /// `localhost`, and the special-use suffixes (`.localhost`,
+    /// `.local`, `.internal`, `.home.arpa`) are refused, as is
+    /// any other non-public IP literal: an entry that can only
+    /// ever name a denied target fails at config load, not at
+    /// first use.
     pub fn parse(raw: &str) -> Result<Self, String> {
         // Deferred: the redacted spelling is only needed
         // when an error is constructed, never on success.
@@ -170,7 +182,7 @@ impl EgressAllowEntry {
                 shown = shown()
             ));
         }
-        let (host, port) = match rest.split_once(':') {
+        let (host, port, explicit_port) = match rest.split_once(':') {
             Some((host, port)) => {
                 if port.contains(':') {
                     return Err(format!(
@@ -178,9 +190,9 @@ impl EgressAllowEntry {
                         shown = shown()
                     ));
                 }
-                (host, parse_port(raw, port)?)
+                (host, parse_port(raw, port)?, true)
             }
-            None => (rest, 443),
+            None => (rest, 443, false),
         };
         if let Ok(ip) = host.parse::<IpAddr>() {
             if wildcard {
@@ -188,6 +200,18 @@ impl EgressAllowEntry {
                     "egress allowlist entry {shown:?}: an IP literal cannot be a wildcard",
                     shown = shown()
                 ));
+            }
+            if ip == IpAddr::V4(Ipv4Addr::LOCALHOST) {
+                if !explicit_port {
+                    return Err(format!(
+                        "egress allowlist entry {shown:?}: a local model endpoint needs an explicit port",
+                        shown = shown()
+                    ));
+                }
+                return Ok(Self {
+                    host: AllowHost::LocalModel,
+                    port,
+                });
             }
             if !is_public_ip(ip) {
                 return Err(format!(
@@ -249,9 +273,65 @@ impl EgressAllowEntry {
                 .and_then(|prefix| prefix.strip_suffix('.'))
                 .is_some_and(|label| !label.is_empty() && !label.contains('.')),
             (AllowHost::Ip(ip), NormalizedHost::Ip(candidate)) => ip == candidate,
+            (AllowHost::LocalModel, NormalizedHost::Ip(candidate)) => {
+                *candidate == IpAddr::V4(Ipv4Addr::LOCALHOST)
+            }
+            (AllowHost::LocalModel, NormalizedHost::Name(candidate)) => {
+                candidate == LOCAL_MODEL_HOST
+            }
             _ => false,
         }
     }
+
+    /// Whether this entry is a local model endpoint.
+    pub fn is_local_model(&self) -> bool {
+        matches!(self.host, AllowHost::LocalModel)
+    }
+}
+
+/// The reserved request host naming the listed local model
+/// endpoint. Agent HTTP clients commonly bypass the proxy
+/// for loopback literals, so the provider base URL names
+/// this host instead; it is not a DNS name, resolves
+/// nowhere, and the proxy maps it onto the listed
+/// `127.0.0.1:<port>` endpoint or refuses it.
+pub const LOCAL_MODEL_HOST: &str = "freshcrab-local-model";
+
+fn is_local_model_host(host: &str) -> bool {
+    host.strip_suffix('.')
+        .unwrap_or(host)
+        .eq_ignore_ascii_case(LOCAL_MODEL_HOST)
+}
+
+/// Whether the allowlist lists a local model endpoint for
+/// exactly this port, addressed by loopback literal or by
+/// the reserved local-model host name.
+fn local_model_listed(allowlist: &[EgressAllowEntry], host: &str, port: u16) -> bool {
+    (is_local_model_host(host) || host.parse::<IpAddr>() == Ok(IpAddr::V4(Ipv4Addr::LOCALHOST)))
+        && allowlist
+            .iter()
+            .any(|entry| entry.is_local_model() && entry.port == port)
+}
+
+/// The plain-HTTP paths a local model endpoint serves: the
+/// OpenAI-compatible model API under `/v1/`, plus model
+/// discovery at `GET /api/tags`. Everything else on that
+/// host — model management included — stays unreachable.
+fn local_model_path_allowed(method: &str, path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or(path);
+    if path.contains('\\')
+        || path.split('/').any(|segment| {
+            let segment = segment.to_ascii_lowercase();
+            segment == "."
+                || segment == ".."
+                || segment.contains("%2e")
+                || segment.contains("%2f")
+                || segment.contains("%5c")
+        })
+    {
+        return false;
+    }
+    path.starts_with("/v1/") || (method == "GET" && path == "/api/tags")
 }
 
 impl std::fmt::Display for EgressAllowEntry {
@@ -261,8 +341,9 @@ impl std::fmt::Display for EgressAllowEntry {
             AllowHost::Wildcard(suffix) => write!(f, "*.{suffix}")?,
             AllowHost::Ip(IpAddr::V6(ip)) => write!(f, "[{ip}]")?,
             AllowHost::Ip(ip) => write!(f, "{ip}")?,
+            AllowHost::LocalModel => write!(f, "127.0.0.1")?,
         }
-        if self.port != 443 {
+        if self.port != 443 || self.is_local_model() {
             write!(f, ":{}", self.port)?;
         }
         Ok(())
@@ -491,14 +572,17 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
 /// exactly one label in front of the suffix, never the apex
 /// and never a deeper subdomain), a special-use name is denied
 /// even if listed, and an IP literal must be public and
-/// listed exactly.
+/// listed exactly — or be the local model endpoint listed
+/// for exactly this port.
 pub fn judge(allowlist: &[EgressAllowEntry], host: &str, port: u16) -> Result<(), String> {
     let normalized = normalize_host(host)?;
     match &normalized {
         NormalizedHost::Name(name) if special_use_name(name) => {
             return Err(format!("egress to {host} is denied"));
         }
-        NormalizedHost::Ip(ip) if !is_public_ip(*ip) => {
+        NormalizedHost::Ip(ip)
+            if !is_public_ip(*ip) && !local_model_listed(allowlist, host, port) =>
+        {
             return Err(format!("egress to {host} is denied"));
         }
         _ => {}
@@ -526,6 +610,16 @@ fn judge_resolved(
     resolved: Vec<IpAddr>,
 ) -> Result<Vec<SocketAddr>, String> {
     judge(allowlist, host, port)?;
+    if local_model_listed(allowlist, host, port) {
+        // The local model endpoint resolves to loopback by
+        // construction; anything else in the answer denies.
+        if resolved == [IpAddr::V4(Ipv4Addr::LOCALHOST)] {
+            return Ok(vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)]);
+        }
+        return Err(format!(
+            "egress to {host}:{port} resolved away from the local model endpoint; refusing"
+        ));
+    }
     if resolved.is_empty() {
         return Err(format!("egress to {host}:{port} resolved to no address"));
     }
@@ -1233,6 +1327,7 @@ fn pump_direction<R: PumpStream, W: PumpStream>(
     deadline: Instant,
     activity: &Mutex<Instant>,
     mut limiter: Option<FramedBody>,
+    response_done: Option<&AtomicBool>,
 ) {
     from.set_pump_timeouts();
     to.set_pump_timeouts();
@@ -1245,7 +1340,17 @@ fn pump_direction<R: PumpStream, W: PumpStream>(
             break;
         }
         if limiter.as_ref().is_some_and(FramedBody::is_done) {
-            break;
+            // A local model server reads the half-close as a
+            // client disconnect and cancels the request, so
+            // that direction parks — forwarding nothing more
+            // — until the response drains instead.
+            match response_done {
+                Some(done) if !done.load(Ordering::SeqCst) => {
+                    std::thread::sleep(PUMP_POLL);
+                    continue;
+                }
+                _ => break,
+            }
         }
         match from.read(&mut buf) {
             Ok(0) => break,
@@ -1291,7 +1396,9 @@ fn pump_direction<R: PumpStream, W: PumpStream>(
             Err(_) => break,
         }
     }
-    to.shutdown_write();
+    if response_done.is_none() {
+        to.shutdown_write();
+    }
 }
 
 /// Pump both directions between the client and the upstream.
@@ -1309,6 +1416,7 @@ fn pump_both<C: PumpStream, U: PumpStream>(
     stop: &Arc<AtomicBool>,
     deadline: Instant,
     framing: Option<BodyFraming>,
+    keep_upstream_open: bool,
 ) {
     let activity = Arc::new(Mutex::new(Instant::now()));
     let (Ok(client_read), Ok(mut upstream_write)) =
@@ -1320,6 +1428,8 @@ fn pump_both<C: PumpStream, U: PumpStream>(
     };
     let thread_stop = Arc::clone(stop);
     let thread_activity = Arc::clone(&activity);
+    let response_done = Arc::new(AtomicBool::new(false));
+    let thread_response_done = Arc::clone(&response_done);
     let upstream_to_client = std::thread::Builder::new()
         .name("worker-egress-response".to_string())
         .spawn(move || {
@@ -1330,7 +1440,9 @@ fn pump_both<C: PumpStream, U: PumpStream>(
                 deadline,
                 &thread_activity,
                 None,
+                None,
             );
+            thread_response_done.store(true, Ordering::SeqCst);
         });
     let upstream_to_client = match upstream_to_client {
         Ok(handle) => handle,
@@ -1373,6 +1485,7 @@ fn pump_both<C: PumpStream, U: PumpStream>(
         deadline,
         &activity,
         limiter,
+        keep_upstream_open.then_some(&response_done),
     );
     let _ = upstream_to_client.join();
 }
@@ -1695,7 +1808,7 @@ fn handle_connection(mut stream: UnixStream, ctx: &ProxyCtx) {
     // denied. A CONNECT to a non-443 port needs an allowlist
     // entry pinning that port, which the judge enforces: an
     // entry without a port allows 443 only.
-    let (host, port, forward_head) = if request.method == "CONNECT" {
+    let (host, port, forward_head, plain_path) = if request.method == "CONNECT" {
         if request.header_values("content-length").next().is_some()
             || request.header_values("transfer-encoding").next().is_some()
         {
@@ -1703,7 +1816,7 @@ fn handle_connection(mut stream: UnixStream, ctx: &ProxyCtx) {
             return;
         }
         match parse_authority(&request.target, 443) {
-            Ok((host, port)) => (host, port, None),
+            Ok((host, port)) => (host, port, None, String::new()),
             Err(_) => {
                 respond(&mut stream, 400, "Bad Request", &[]);
                 return;
@@ -1742,16 +1855,30 @@ fn handle_connection(mut stream: UnixStream, ctx: &ProxyCtx) {
         respond(&mut stream, 403, "Forbidden", &[]);
         return;
     }
+    // A local model endpoint serves plain-HTTP model API
+    // paths only: CONNECT would tunnel past the path judge,
+    // and every other path on that host stays unreachable.
+    if local_model_listed(&ctx.allowlist, &host, port)
+        && (forward_head.is_none() || !local_model_path_allowed(&request.method, &plain_path))
+    {
+        respond(&mut stream, 403, "Forbidden", &[]);
+        return;
+    }
     // Resolution is bounded by the sooner of the resolver
     // bound and the run deadline, and abandon (the stop flag)
     // releases the wait promptly: a hung getaddrinfo cannot
     // hold this connection slot past either. The detached
     // resolver thread may linger, counted against the
     // process-wide cap in `crate::bounded_net`.
-    let resolve_deadline = (Instant::now() + RESOLVE_TIMEOUT).min(ctx.deadline);
-    let resolver = Arc::clone(&ctx.resolver);
-    let resolve_host = host.clone();
-    let resolved =
+    // A listed local model endpoint needs no resolution:
+    // the reserved host name resolves nowhere by design and
+    // the endpoint is loopback by construction.
+    let resolved = if local_model_listed(&ctx.allowlist, &host, port) {
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
+    } else {
+        let resolve_deadline = (Instant::now() + RESOLVE_TIMEOUT).min(ctx.deadline);
+        let resolver = Arc::clone(&ctx.resolver);
+        let resolve_host = host.clone();
         match crate::bounded_net::resolve_bounded(&host, resolve_deadline, &ctx.stop, move || {
             resolver(&resolve_host, port)
         }) {
@@ -1768,7 +1895,8 @@ fn handle_connection(mut stream: UnixStream, ctx: &ProxyCtx) {
                 }
                 return;
             }
-        };
+        }
+    };
     let addrs = match judge_resolved(&ctx.allowlist, &host, port, resolved) {
         Ok(addrs) => addrs,
         Err(_) => {
@@ -1847,6 +1975,7 @@ fn handle_connection(mut stream: UnixStream, ctx: &ProxyCtx) {
         &ctx.stop,
         ctx.deadline,
         framing,
+        local_model_listed(&ctx.allowlist, &host, port),
     );
 }
 
@@ -1856,7 +1985,9 @@ fn handle_connection(mut stream: UnixStream, ctx: &ProxyCtx) {
 /// `Connection: close` pinned, Host supplied when absent).
 /// Another scheme or form is 403; a malformed http target is
 /// 400.
-fn absolute_http_target(request: &ParsedRequest) -> Result<(String, u16, Option<String>), u16> {
+fn absolute_http_target(
+    request: &ParsedRequest,
+) -> Result<(String, u16, Option<String>, String), u16> {
     let target = &request.target;
     let Some(rest) = target
         .get(..7)
@@ -1897,11 +2028,21 @@ fn absolute_http_target(request: &ParsedRequest) -> Result<(String, u16, Option<
         }
         if lower == "host" {
             saw_host = true;
+            if is_local_model_host(&host) {
+                // The reserved name is proxy-side only: the
+                // local model server sees its own loopback
+                // authority (model servers refuse foreign
+                // Host headers as a rebinding guard).
+                head.push_str(&format!("Host: 127.0.0.1:{port}\r\n"));
+                continue;
+            }
         }
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     if !saw_host {
-        let authority = if host.contains(':') {
+        let authority = if is_local_model_host(&host) {
+            format!("127.0.0.1:{port}")
+        } else if host.contains(':') {
             format!("[{host}]:{port}")
         } else if port == 80 {
             host.clone()
@@ -1911,7 +2052,7 @@ fn absolute_http_target(request: &ParsedRequest) -> Result<(String, u16, Option<
         head.push_str(&format!("Host: {authority}\r\n"));
     }
     head.push_str("Connection: close\r\n\r\n");
-    Ok((host, port, Some(head)))
+    Ok((host, port, Some(head), path))
 }
 
 /// The in-container forwarder (`freshcrab
@@ -2016,7 +2157,11 @@ pub fn run_forwarder(
 /// at the loopback listener, and the FTP/SOCKS proxy
 /// variables an image ENV might carry are removed, so no
 /// inherited variable diverts a tool away from the judged
-/// path or breaks it against a dead address.
+/// path or breaks it against a dead address. The
+/// `127.0.0.1` literal is deliberately absent from NO_PROXY: a listed local
+/// model endpoint is reached through the judged proxy like
+/// any other egress, and an unlisted loopback target is
+/// refused there instead of connecting directly.
 fn forwarder_child_command(
     program: &str,
     args: &[String],
@@ -2031,8 +2176,8 @@ fn forwarder_child_command(
         .env("https_proxy", proxy_url)
         .env("ALL_PROXY", proxy_url)
         .env("all_proxy", proxy_url)
-        .env("NO_PROXY", "localhost,127.0.0.1,::1")
-        .env("no_proxy", "localhost,127.0.0.1,::1")
+        .env("NO_PROXY", "localhost,::1")
+        .env("no_proxy", "localhost,::1")
         .env_remove("FTP_PROXY")
         .env_remove("ftp_proxy")
         .env_remove("SOCKS_PROXY")
@@ -2139,7 +2284,7 @@ fn forward_connection(
     let deadline = Instant::now()
         .checked_add(Duration::from_secs(24 * 60 * 60))
         .unwrap_or_else(Instant::now);
-    pump_both(client, upstream, &leftover, &stop, deadline, framing);
+    pump_both(client, upstream, &leftover, &stop, deadline, framing, false);
 }
 
 #[cfg(test)]
@@ -2319,6 +2464,76 @@ mod tests {
         }
         assert!(judge_resolved(&list, "api.example.com", 443, Vec::new()).is_err());
         assert!(judge_resolved(&list, "other.example.com", 443, vec![public]).is_err());
+    }
+
+    #[test]
+    fn local_model_entry_parses_judges_and_resolves_loopback_only() {
+        let entry = EgressAllowEntry::parse("127.0.0.1:11434").unwrap();
+        assert!(entry.is_local_model());
+        assert_eq!(entry.to_string(), "127.0.0.1:11434");
+        // The port is required and pinned; no other loopback
+        // or private literal lists.
+        for raw in [
+            "127.0.0.1",
+            "127.0.0.2:11434",
+            "192.168.1.1:11434",
+            "*.127.0.0.1:11434",
+        ] {
+            assert!(EgressAllowEntry::parse(raw).is_err(), "{raw:?} must refuse");
+        }
+        let list = allowlist(&["127.0.0.1:11434"]);
+        assert!(judge(&list, "127.0.0.1", 11434).is_ok());
+        assert!(judge(&list, "127.0.0.1", 11435).is_err());
+        assert!(judge(&list, "127.0.0.2", 11434).is_err());
+        assert!(judge(&list, "localhost", 11434).is_err());
+        assert!(judge(&list, LOCAL_MODEL_HOST, 11434).is_ok());
+        assert!(judge(&list, LOCAL_MODEL_HOST, 11435).is_err());
+        assert!(judge(&allowlist(&["api.example.com"]), LOCAL_MODEL_HOST, 11434).is_err());
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let public: IpAddr = "93.184.216.34".parse().unwrap();
+        assert_eq!(
+            judge_resolved(&list, "127.0.0.1", 11434, vec![loopback]).unwrap(),
+            vec!["127.0.0.1:11434".parse::<SocketAddr>().unwrap()]
+        );
+        assert!(judge_resolved(&list, "127.0.0.1", 11434, vec![public]).is_err());
+        assert!(judge_resolved(&list, "127.0.0.1", 11434, vec![loopback, public]).is_err());
+        assert!(judge_resolved(&list, "127.0.0.1", 11434, Vec::new()).is_err());
+        // Case and trailing-dot spellings of the reserved
+        // host judge as the local model endpoint, never as
+        // a DNS name that could resolve elsewhere.
+        for spelling in ["FRESHCRAB-LOCAL-MODEL", "freshcrab-local-model."] {
+            judge(&list, spelling, 11434).unwrap_or_else(|e| panic!("{spelling}: {e}"));
+            assert_eq!(
+                judge_resolved(&list, spelling, 11434, vec![loopback]).unwrap(),
+                vec!["127.0.0.1:11434".parse::<SocketAddr>().unwrap()]
+            );
+            assert!(judge_resolved(&list, spelling, 11434, vec![public]).is_err());
+        }
+    }
+
+    #[test]
+    fn local_model_paths_are_the_model_api_only() {
+        for (method, path) in [
+            ("POST", "/v1/chat/completions"),
+            ("GET", "/v1/models"),
+            ("GET", "/api/tags"),
+            ("GET", "/api/tags?x=1"),
+        ] {
+            assert!(local_model_path_allowed(method, path), "{method} {path}");
+        }
+        for (method, path) in [
+            ("POST", "/api/pull"),
+            ("DELETE", "/api/delete"),
+            ("POST", "/api/generate"),
+            ("POST", "/api/tags"),
+            ("GET", "/"),
+            ("GET", "/v1"),
+            ("GET", "/v1/../api/pull"),
+            ("GET", "/v1/%2e%2e/api/pull"),
+            ("GET", "/v1/chat%2f..%2fapi/pull"),
+        ] {
+            assert!(!local_model_path_allowed(method, path), "{method} {path}");
+        }
     }
 
     #[test]
@@ -2629,6 +2844,69 @@ mod proxy_tests {
             .nth(1)
             .and_then(|code| code.parse::<u16>().ok());
         assert!(status == Some(expected), "unexpected proxy status");
+    }
+
+    #[test]
+    fn local_model_proxy_forwards_model_paths_only_and_refuses_connect() {
+        let dir = crate::test_support::ShortWorkdir::new("egress-local");
+        let upstream = upstream_echo();
+        let port = upstream.addr.port();
+        let entry = format!("127.0.0.1:{port}");
+        let handle = serve_test_proxy(
+            dir.path(),
+            &[entry.as_str()],
+            upstream.addr,
+            vec!["127.0.0.1".parse().unwrap()],
+        );
+
+        // A model API request forwards to the local endpoint.
+        let mut client = proxy_client(dir.path());
+        client
+            .write_all(
+                format!(
+                    "POST http://127.0.0.1:{port}/v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nProxy-Authorization: Bearer {TOKEN}\r\nContent-Length: 2\r\n\r\n{{}}"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let echoed = read_until(&mut client, "/v1/chat/completions");
+        assert!(
+            echoed.contains("POST /v1/chat/completions"),
+            "forward mismatch"
+        );
+        drop(client);
+        assert!(upstream.accepted.load(Ordering::SeqCst));
+
+        // CONNECT and non-model paths deny before connecting.
+        upstream.accepted.store(false, Ordering::SeqCst);
+        let mut client = proxy_client(dir.path());
+        client
+            .write_all(
+                format!(
+                    "CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nProxy-Authorization: Bearer {TOKEN}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        assert_status(&read_to_end(&mut client), 403);
+        for (method, path) in [
+            ("POST", "/api/pull"),
+            ("DELETE", "/api/delete"),
+            ("GET", "/"),
+        ] {
+            let mut client = proxy_client(dir.path());
+            client
+                .write_all(
+                    format!(
+                        "{method} http://127.0.0.1:{port}{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nProxy-Authorization: Bearer {TOKEN}\r\nContent-Length: 0\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            assert_status(&read_to_end(&mut client), 403);
+        }
+        assert!(!upstream.accepted.load(Ordering::SeqCst));
+        handle.stop();
     }
 
     #[test]
@@ -2954,7 +3232,7 @@ mod proxy_tests {
         assert_eq!(
             env,
             format!(
-                "http://{listen}|http://{listen}|localhost,127.0.0.1,::1|http://{listen}|http://{listen}|unset|unset"
+                "http://{listen}|http://{listen}|localhost,::1|http://{listen}|http://{listen}|unset|unset"
             )
         );
         handle.stop();
@@ -3630,6 +3908,7 @@ mod proxy_tests {
             &stop,
             Instant::now() + Duration::from_secs(30),
             &activity,
+            None,
             None,
         );
         assert!(

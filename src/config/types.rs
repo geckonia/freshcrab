@@ -479,8 +479,11 @@ pub struct AgentSettings {
     /// configure the opencode fallback; a handover-only
     /// section needs none. A `*.suffix` entry matches exactly
     /// one label (TLS semantics), and redirect targets need
-    /// their own entries. Listing a host trusts it with
-    /// whatever the worker sends, the provider key included.
+    /// their own entries. A `127.0.0.1:<port>` entry lists a
+    /// model server on the daemon host: plain-HTTP model API
+    /// paths only, never CONNECT. Listing a host trusts it
+    /// with whatever the worker sends, the provider key
+    /// included.
     pub egress_allowlist: Vec<crate::worker_egress::EgressAllowEntry>,
 }
 

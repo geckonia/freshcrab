@@ -221,6 +221,9 @@ releaser_mode: disabled
 # from. Entries are exact hosts, *.suffix wildcards, or
 # public IP literals, pinned to port 443 unless the entry
 # names another port (host:80 for an http:// upstream). A
+# model server on the daemon host lists as 127.0.0.1:<port>
+# (port required): plain-HTTP model API paths only
+# (/v1/*, GET /api/tags), never CONNECT. A
 # wildcard matches exactly one label (TLS semantics):
 # *.example.com allows www.example.com, never example.com
 # and never a.b.example.com — list deeper hosts explicitly.
