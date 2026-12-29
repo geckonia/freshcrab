@@ -82,16 +82,20 @@
 //! The gate downloader fetches spec-named URLs in the
 //! daemon itself, so it carries the outbound boundary
 //! itself rather than relying on a filtering egress proxy
-//! the daemon may not sit behind: literal internal hosts
-//! and internal naming are never fetched, a public name
-//! is resolved here and the whole answer is refused when
-//! any resolved address is internal, and the connection
-//! goes only to the judged addresses — on the first hop
-//! and on every redirect, with no environment proxy in
-//! between. Resolution failure fails closed.
+//! the daemon may not sit behind. That boundary — literal
+//! internal hosts and internal naming never fetched, a
+//! public name resolved and the whole answer refused when
+//! any resolved address is internal, connection only to
+//! the judged addresses on the first hop and every
+//! redirect, no environment proxy, resolution failure
+//! fails closed — is geectl's shared bounded GET
+//! (`geectl::bounded_get`, public-only egress); this
+//! module keeps only the gate's aggregate bounds (URL
+//! count, total bytes, total time) around it.
 
 use crate::diagnostic::bounded_message;
 use crate::validate::has_suffix_ignore_case;
+use geectl::bounded_get::{BoundedGetEgress, BoundedGetOptions, BoundedGetOutcome, fetch_md5};
 use geectl::local_build::{ServiceUrlOutcome, UrlDownloader};
 use geectl::validators::CommittedFiles;
 use opensuse_source_validator::error::Error as ValidatorError;
@@ -451,441 +455,35 @@ impl UrlDownloader for SystemUrlDownloader {
             // it, never reset it.
             let url_deadline =
                 deadline.min(std::time::Instant::now() + std::time::Duration::from_secs(300));
-            let (outcome, bytes_read) = download_url(url, cap, url_deadline);
+            let (outcome, bytes_read) = match fetch_md5(
+                url,
+                &BoundedGetOptions {
+                    max_bytes: cap,
+                    deadline: url_deadline,
+                    max_redirects: 5,
+                    egress: BoundedGetEgress::PublicOnly,
+                    user_agent: Some(crate::http::USER_AGENT.to_string()),
+                    connect_timeout: None,
+                    read_timeout: None,
+                },
+            ) {
+                BoundedGetOutcome::Downloaded {
+                    md5,
+                    size,
+                    bytes_read,
+                } => (ServiceUrlOutcome::Downloaded { md5, size }, bytes_read),
+                BoundedGetOutcome::TooLarge { bytes_read } => {
+                    (ServiceUrlOutcome::TooLarge, bytes_read)
+                }
+                BoundedGetOutcome::Unreachable { bytes_read, .. } => {
+                    (ServiceUrlOutcome::Unreachable, bytes_read)
+                }
+            };
             total_bytes += bytes_read;
             outcomes.push(outcome);
         }
         Ok(outcomes)
     }
-}
-
-/// Whether a URL host is internal: a non-global IP literal
-/// or internal naming. The gate fetches spec-named URLs in
-/// the daemon, so a submission naming an internal address
-/// is unreachable here, never fetched. This judges the
-/// name as spelled; the resolver below judges where a
-/// public name actually resolves, and refuses the whole
-/// answer when any address is internal. A non-http(s)
-/// scheme is refused here too: the downloader speaks
-/// http(s) only, on the first hop and every redirect.
-#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
-fn host_is_internal(url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return true;
-    };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return true;
-    }
-    let Some(host) = parsed.host_str() else {
-        return true;
-    };
-    // Every trailing dot strips, and an empty label
-    // anywhere refuses: `nas.lan..` must not slip the
-    // suffix checks past a resolver that normalizes it.
-    let host = host.trim_end_matches('.');
-    if host.is_empty() || host.split('.').any(|label| label.is_empty()) {
-        return true;
-    }
-    // An IP literal judges by the special-use tables first:
-    // a public IPv6 literal carries no dot and is no
-    // single-label name.
-    let literal = host
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(host);
-    match literal.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => return ipv4_is_internal(ip),
-        Ok(std::net::IpAddr::V6(ip)) => return ipv6_is_internal(ip),
-        Err(_) => {}
-    }
-    let lower = host.to_ascii_lowercase();
-    // Internal naming: localhost, the special-use and
-    // de-facto internal suffixes, and any single-label
-    // host, which resolves only through local
-    // hosts/search domains.
-    lower == "localhost"
-        || !lower.contains('.')
-        || [
-            ".localhost",
-            ".local",
-            // Every .arpa name is infrastructure naming
-            // (home.arpa, resolver.arpa, reverse zones),
-            // never a public source host.
-            ".arpa",
-            ".internal",
-            ".localdomain",
-            ".test",
-            // De-facto internal naming under non-delegated
-            // TLDs (router/home/corp defaults). `.home`,
-            // `.corp` and `.mail` are the undelegated
-            // name-collision strings: no public host ends in
-            // them, and internal naming under them is common.
-            ".lan",
-            ".home",
-            ".corp",
-            ".intranet",
-            ".private",
-            ".mail",
-            ".domain",
-            ".belkin",
-            ".ip",
-            ".fritz.box",
-            ".example",
-            ".invalid",
-            ".onion",
-            ".alt",
-        ]
-        .iter()
-        .any(|suffix| lower.ends_with(suffix) || lower == suffix.trim_start_matches('.'))
-}
-
-/// The IPv4 prefixes a source download may not come from,
-/// as (network, prefix length): the IANA special-use
-/// registry entries that are not globally reachable, plus
-/// multicast and reserved space:
-/// this-host, private, CGNAT, loopback, link-local, IETF
-/// protocol assignments, TEST-NET-1/2/3, benchmarking,
-/// multicast, reserved, broadcast, and the deprecated 6to4
-/// relay address. Globally reachable registry entries
-/// (AS112, AMT, direct-delegation) stay fetchable, as do
-/// the two globally reachable anycasts inside
-/// `192.0.0.0/24` below; the terminated `192.88.99.0/24`
-/// relay space around the blocked relay address is
-/// ordinary public space again.
-#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
-const IPV4_SPECIAL_USE: &[(u32, u32)] = &[
-    (0x0000_0000, 8),  // 0.0.0.0/8 this-host
-    (0x0a00_0000, 8),  // 10.0.0.0/8 private
-    (0x6440_0000, 10), // 100.64.0.0/10 CGNAT
-    (0x7f00_0000, 8),  // 127.0.0.0/8 loopback
-    (0xa9fe_0000, 16), // 169.254.0.0/16 link-local
-    (0xac10_0000, 12), // 172.16.0.0/12 private
-    (0xc000_0000, 24), // 192.0.0.0/24 IETF special registry
-    (0xc000_0200, 24), // 192.0.2.0/24 TEST-NET-1
-    (0xc0a8_0000, 16), // 192.168.0.0/16 private
-    (0xc612_0000, 15), // 198.18.0.0/15 benchmarking
-    (0xc633_6400, 24), // 198.51.100.0/24 TEST-NET-2
-    (0xcb00_7100, 24), // 203.0.113.0/24 TEST-NET-3
-    (0xc058_6302, 32), // 192.88.99.2/32 6to4 relay (deprecated)
-    (0xe000_0000, 4),  // 224.0.0.0/4 multicast
-    (0xf000_0000, 4),  // 240.0.0.0/4 reserved + broadcast
-];
-
-/// Globally reachable anycasts inside a blocked IPv4
-/// prefix: PCP anycast and TURN anycast in `192.0.0.0/24`.
-#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
-const IPV4_FETCHABLE_EXCEPTIONS: &[(u32, u32)] = &[(0xc000_0009, 32), (0xc000_000a, 32)];
-
-#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
-fn ipv4_is_internal(ip: std::net::Ipv4Addr) -> bool {
-    let bits = u32::from(ip);
-    let matches = |table: &[(u32, u32)]| {
-        table
-            .iter()
-            .any(|(network, len)| bits >> (32 - len) == network >> (32 - len))
-    };
-    matches(IPV4_SPECIAL_USE) && !matches(IPV4_FETCHABLE_EXCEPTIONS)
-}
-
-/// The IPv6 prefixes a source download may not come from,
-/// as (network, prefix length): unspecified/loopback,
-/// NAT64 (both — embedding an IPv4 address, blocked
-/// whatever the registry reachability flag says), discard
-/// (both), the IETF protocol-assignments block (Teredo,
-/// benchmarking, ORCHIDv2 and DET identifier space, and
-/// the unallocated remainder), documentation (both), 6to4,
-/// SRv6 SIDs, unique-local, link-local, site-local,
-/// multicast. Globally reachable anycast/service entries
-/// (AMT, AS112, direct-delegation AS112) stay fetchable,
-/// as do the anycasts inside the protocol-assignments
-/// block below.
-/// An IPv4-mapped/compatible address judges as the IPv4
-/// address it carries, before this table.
-#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
-const IPV6_SPECIAL_USE: &[(u128, u32)] = &[
-    (0x0000_0000_0000_0000_0000_0000_0000_0000, 128), // ::/128 unspecified
-    (0x0000_0000_0000_0000_0000_0000_0000_0001, 128), // ::1/128 loopback
-    (0x0064_ff9b_0000_0000_0000_0000_0000_0000, 96),  // 64:ff9b::/96 NAT64
-    (0x0064_ff9b_0001_0000_0000_0000_0000_0000, 48),  // 64:ff9b:1::/48 local NAT64
-    (0x0000_0000_0000_0000_ffff_0000_0000_0000, 96),  // ::ffff:0:0:0/96 IPv4-translated
-    (0x0100_0000_0000_0000_0000_0000_0000_0000, 64),  // 100::/64 discard
-    (0x0100_0000_0000_0001_0000_0000_0000_0000, 64),  // 100:0:0:1::/64 dummy
-    (0x2001_0000_0000_0000_0000_0000_0000_0000, 23),  // 2001::/23 IETF protocol assignments
-    (0x2001_0db8_0000_0000_0000_0000_0000_0000, 32),  // 2001:db8::/32 documentation
-    (0x2002_0000_0000_0000_0000_0000_0000_0000, 16),  // 2002::/16 6to4
-    (0x3fff_0000_0000_0000_0000_0000_0000_0000, 20),  // 3fff::/20 documentation
-    (0x5f00_0000_0000_0000_0000_0000_0000_0000, 16),  // 5f00::/16 SRv6 SIDs
-    (0xfc00_0000_0000_0000_0000_0000_0000_0000, 7),   // fc00::/7 unique-local
-    (0xfe80_0000_0000_0000_0000_0000_0000_0000, 10),  // fe80::/10 link-local
-    (0xfec0_0000_0000_0000_0000_0000_0000_0000, 10),  // fec0::/10 site-local
-    (0xff00_0000_0000_0000_0000_0000_0000_0000, 8),   // ff00::/8 multicast
-];
-
-/// Globally reachable entries inside the blocked
-/// `2001::/23` block: the anycast addresses, AMT, AS112.
-#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
-const IPV6_FETCHABLE_EXCEPTIONS: &[(u128, u32)] = &[
-    (0x2001_0001_0000_0000_0000_0000_0000_0001, 128), // 2001:1::1
-    (0x2001_0001_0000_0000_0000_0000_0000_0002, 128), // 2001:1::2
-    (0x2001_0001_0000_0000_0000_0000_0000_0003, 128), // 2001:1::3
-    (0x2001_0003_0000_0000_0000_0000_0000_0000, 32),  // 2001:3::/32 AMT
-    (0x2001_0004_0112_0000_0000_0000_0000_0000, 48),  // 2001:4:112::/48 AS112
-];
-
-#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
-fn ipv6_is_internal(ip: std::net::Ipv6Addr) -> bool {
-    if let Some(mapped) = ip.to_ipv4() {
-        return ipv4_is_internal(mapped);
-    }
-    // Outside 2000::/3 is reserved space, never a public
-    // source host; every fetchable exception sits inside.
-    if ip.segments()[0] & 0xe000 != 0x2000 {
-        return true;
-    }
-    let bits = u128::from(ip);
-    let matches = |table: &[(u128, u32)]| {
-        table
-            .iter()
-            .any(|(network, len)| bits >> (128 - len) == network >> (128 - len))
-    };
-    matches(IPV6_SPECIAL_USE) && !matches(IPV6_FETCHABLE_EXCEPTIONS)
-}
-
-/// Whether a resolved address is internal, by the same
-/// special-use tables a literal host judges by: a name
-/// resolving to an address a literal spelling would refuse
-/// is refused the same way.
-#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
-fn ip_is_internal(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(ip) => ipv4_is_internal(ip),
-        std::net::IpAddr::V6(ip) => ipv6_is_internal(ip),
-    }
-}
-
-/// Judge one DNS answer for the downloader: an empty answer
-/// refuses, and any internal address refuses the whole
-/// answer, so a public name cannot smuggle an internal
-/// address in beside a public one (the worker egress
-/// proxy's rule, enforced here for the daemon itself).
-/// The returned addresses, deduplicated, are the only ones
-/// the connection may go to; the name is never re-resolved
-/// at connect time.
-#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
-fn judge_resolved_addresses(
-    resolved: Vec<std::net::SocketAddr>,
-) -> Result<Vec<std::net::SocketAddr>, String> {
-    if resolved.is_empty() {
-        return Err("the host resolved to no address".to_string());
-    }
-    if let Some(addr) = resolved.iter().find(|addr| ip_is_internal(addr.ip())) {
-        return Err(format!(
-            "the host resolved to internal address {}; refusing the whole answer",
-            addr.ip()
-        ));
-    }
-    let mut addrs: Vec<std::net::SocketAddr> = Vec::new();
-    for addr in resolved {
-        if !addrs.contains(&addr) {
-            addrs.push(addr);
-        }
-    }
-    Ok(addrs)
-}
-
-/// The downloader's resolver: the daemon-side boundary the
-/// fetch cannot skip. It resolves the name itself (bounded
-/// by the fetch deadline and the process-wide resolver
-/// thread cap, `crate::bounded_net`), judges the whole
-/// answer with [`judge_resolved_addresses`], and hands
-/// ureq only the judged addresses, so the connection is
-/// pinned to them and a second, inward answer at connect
-/// time is never consulted. A literal address judges by
-/// the same tables. Every failure — no answer, an internal
-/// address in the answer, a resolution error or timeout —
-/// fails closed as an unreachable download. Built per hop
-/// beside the agent, so a redirect target resolves and
-/// judges exactly like the first hop.
-#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
-#[derive(Debug)]
-struct PublicOnlyResolver {
-    deadline: std::time::Instant,
-}
-
-#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
-impl ureq::unversioned::resolver::Resolver for PublicOnlyResolver {
-    fn resolve(
-        &self,
-        uri: &ureq::http::Uri,
-        _config: &ureq::config::Config,
-        _timeout: ureq::unversioned::transport::NextTimeout,
-    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
-        let authority = uri.authority().ok_or(ureq::Error::HostNotFound)?;
-        let port = authority
-            .port_u16()
-            .or_else(|| match uri.scheme_str() {
-                Some("http") => Some(80),
-                Some("https") => Some(443),
-                _ => None,
-            })
-            .ok_or(ureq::Error::HostNotFound)?;
-        let host = authority.host();
-        let literal = host
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-            .unwrap_or(host);
-        let resolved = if let Ok(ip) = literal.parse::<std::net::IpAddr>() {
-            vec![std::net::SocketAddr::new(ip, port)]
-        } else {
-            let host = host.to_string();
-            let stop = std::sync::atomic::AtomicBool::new(false);
-            crate::bounded_net::resolve_bounded(
-                &format!("{host}:{port}"),
-                self.deadline,
-                &stop,
-                move || {
-                    std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port))
-                        .map(|addrs| addrs.collect::<Vec<_>>())
-                },
-            )
-            .map_err(ureq::Error::Io)?
-        };
-        let judged = judge_resolved_addresses(resolved).map_err(|reason| {
-            ureq::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                reason,
-            ))
-        })?;
-        let mut addrs = self.empty();
-        for addr in judged {
-            // The whole answer judged above; past ureq's
-            // address cap the extra judged addresses drop.
-            let _ = addrs.try_push(addr);
-        }
-        Ok(addrs)
-    }
-}
-
-/// One URL fetch judged as a download outcome, with the
-/// bytes actually read (counted toward the aggregate bound
-/// whatever the outcome). Redirects follow by hand, at most
-/// five hops, and every hop passes the internal-host check
-/// and resolves through [`PublicOnlyResolver`]: a public
-/// URL cannot bounce the daemon inward, by name, by
-/// redirect, or by a DNS answer pointing inward. No
-/// environment proxy is consulted — the daemon enforces
-/// the boundary itself, and a fetch that cannot prove its
-/// destination public is unreachable. Identity
-/// encoding is requested; an exact `gzip` content
-/// encoding is decoded by ureq to the file bytes the md5
-/// judges (the size cap counts decoded bytes; ureq strips
-/// the encoding headers on that path, so a second encoding
-/// beside gzip is judged on the decoded bytes alone), and
-/// any other content encoding ureq leaves visible is
-/// unreachable.
-#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
-fn download_url(url: &str, cap: u64, deadline: std::time::Instant) -> (ServiceUrlOutcome, u64) {
-    let mut current = url.to_string();
-    for _hop in 0..=5 {
-        if host_is_internal(&current) {
-            return (ServiceUrlOutcome::Unreachable, 0);
-        }
-        // The agent is rebuilt per hop from the aggregate
-        // deadline: a redirect chain cannot reset the time
-        // bound hop by hop.
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return (ServiceUrlOutcome::TooLarge, 0);
-        }
-        let config = ureq::Agent::config_builder()
-            .timeout_global(Some(remaining))
-            .max_redirects(0)
-            // No proxy from the environment: a proxy would
-            // resolve the target itself, past the resolver
-            // boundary below, and its absence must not turn
-            // the fetch into an unjudged direct one either.
-            .proxy(None)
-            .build();
-        let agent = ureq::Agent::with_parts(
-            config,
-            ureq::unversioned::transport::DefaultConnector::default(),
-            PublicOnlyResolver { deadline },
-        );
-        let response = agent
-            .get(&current)
-            .header("Accept-Encoding", "identity")
-            .header("User-Agent", crate::http::USER_AGENT)
-            .config()
-            .http_status_as_error(false)
-            .build()
-            .call();
-        let Ok(response) = response else {
-            return (ServiceUrlOutcome::Unreachable, 0);
-        };
-        if response.status().is_redirection() {
-            let Some(location) = response
-                .headers()
-                .get(ureq::http::header::LOCATION)
-                .and_then(|value| value.to_str().ok())
-            else {
-                return (ServiceUrlOutcome::Unreachable, 0);
-            };
-            let Ok(next) = url::Url::parse(&current).and_then(|base| base.join(location)) else {
-                return (ServiceUrlOutcome::Unreachable, 0);
-            };
-            current = next.to_string();
-            continue;
-        }
-        if response.status() != ureq::http::StatusCode::OK {
-            return (ServiceUrlOutcome::Unreachable, 0);
-        }
-        if response
-            .headers()
-            .get_all(ureq::http::header::CONTENT_ENCODING)
-            .iter()
-            .any(|value| {
-                value
-                    .to_str()
-                    .map_or(true, |encoding| !encoding.eq_ignore_ascii_case("identity"))
-            })
-        {
-            return (ServiceUrlOutcome::Unreachable, 0);
-        }
-        let body = response.into_body();
-        if body.content_length().is_some_and(|len| len > cap) {
-            return (ServiceUrlOutcome::TooLarge, 0);
-        }
-        // A counting reader: bytes read before a mid-body
-        // error still count toward the aggregate bound.
-        struct CountingReader<R> {
-            inner: R,
-            count: u64,
-        }
-        impl<R: std::io::Read> std::io::Read for CountingReader<R> {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                let read = self.inner.read(buf)?;
-                self.count += read as u64;
-                Ok(read)
-            }
-        }
-        let mut reader = CountingReader {
-            inner: std::io::Read::take(body.into_reader(), cap + 1),
-            count: 0,
-        };
-        let mut digest = md5::Context::new();
-        return match std::io::copy(&mut reader, &mut digest) {
-            Ok(size) if size > cap => (ServiceUrlOutcome::TooLarge, reader.count),
-            Ok(size) => (
-                ServiceUrlOutcome::Downloaded {
-                    md5: format!("{:x}", digest.finalize()),
-                    size,
-                },
-                reader.count,
-            ),
-            Err(_) => (ServiceUrlOutcome::Unreachable, reader.count),
-        };
-    }
-    (ServiceUrlOutcome::Unreachable, 0)
 }
 
 /// The test-support URL downloader: every download reads
@@ -1252,82 +850,6 @@ mod tests {
     }
 
     #[test]
-    fn internal_url_hosts_are_never_fetched() {
-        for url in [
-            "http://127.0.0.1/foo.tar.gz",
-            "http://10.0.0.5/foo.tar.gz",
-            "http://192.168.1.1/foo.tar.gz",
-            "http://[::1]/foo.tar.gz",
-            "http://localhost/foo.tar.gz",
-            "not a url",
-        ] {
-            assert!(host_is_internal(url), "{url}");
-        }
-        assert!(!host_is_internal("https://example.org/foo.tar.gz"));
-        for url in [
-            "http://[::ffff:127.0.0.1]/foo.tar.gz",
-            "http://localhost./foo.tar.gz",
-            "http://foo.localhost/foo.tar.gz",
-            "http://100.64.0.1/foo.tar.gz",
-            "http://169.254.169.254/latest/meta-data/",
-            "http://224.0.0.1/foo.tar.gz",
-            "http://255.255.255.255/foo.tar.gz",
-            "http://printer.local/foo.tar.gz",
-            "http://nas.home.arpa/foo.tar.gz",
-            "http://[64:ff9b::a9fe:a9fe]/foo.tar.gz",
-            "http://[2002:7f00:1::]/foo.tar.gz",
-            "http://[fec0::1]/foo.tar.gz",
-            "http://[100::1]/foo.tar.gz",
-            "http://nas/foo.tar.gz",
-            "http://metadata.google.internal/foo.tar.gz",
-            "http://localhost.localdomain/foo.tar.gz",
-            "http://[2001::1]/foo.tar.gz",
-            "http://[2001:2::1]/foo.tar.gz",
-            "http://[2001:20::1]/foo.tar.gz",
-            "http://[5f00::1]/foo.tar.gz",
-            "http://[3fff::1]/foo.tar.gz",
-            "http://foo.test/foo.tar.gz",
-            "http://foo.onion/foo.tar.gz",
-            "http://home.arpa/foo.tar.gz",
-            "http://10.in-addr.arpa/foo.tar.gz",
-            "http://nas.lan/foo.tar.gz",
-            "http://host.corp/foo.tar.gz",
-            "http://host.home/foo.tar.gz",
-            "http://host.mail/foo.tar.gz",
-            "http://[::ffff:0:127.0.0.1]/foo.tar.gz",
-            "http://fritz.box/foo.tar.gz",
-            "http://nas.fritz.box/foo.tar.gz",
-            "http://speedport.ip/foo.tar.gz",
-            "http://nas.lan../foo.tar.gz",
-            "http://127.0.0.1../foo.tar.gz",
-            "http://[4000::1]/foo.tar.gz",
-            "http://[e000::1]/foo.tar.gz",
-            "http://192.88.99.2/foo.tar.gz",
-            "http://[100:0:0:1::1]/foo.tar.gz",
-            "http://[2001:10::1]/foo.tar.gz",
-            "http://[2001:30::1]/foo.tar.gz",
-        ] {
-            assert!(host_is_internal(url), "{url}");
-        }
-        for url in [
-            // The internal suffixes match whole trailing
-            // labels only: a public host carrying one as a
-            // subdomain label, or merely ending in its
-            // letters, stays fetchable.
-            "https://host.mail.example.org/foo.tar.gz",
-            "https://mail.example.org/foo.tar.gz",
-            "https://gmail.com/foo.tar.gz",
-            "https://[2606:4700:4700::1111]/foo.tar.gz",
-            "http://192.0.0.9/foo.tar.gz",
-            "http://192.31.196.1/foo.tar.gz",
-            "http://[2001:3::1]/foo.tar.gz",
-            "http://[2001:1::1]/foo.tar.gz",
-        ] {
-            assert!(!host_is_internal(url), "{url}");
-        }
-    }
-
-    #[test]
     fn namespace_qualified_mode_is_no_mode() {
         // A namespace-qualified `x:mode=` is no mode to OBS;
         // the shared strict grammar refuses it as malformed,
@@ -1430,63 +952,5 @@ mod tests {
             assert_eq!(committed.md5("foo-2.0.tar.gz").unwrap(), None);
             assert!(committed.contains("foo-2.0.tar.gz"));
         }
-    }
-
-    #[test]
-    fn resolved_addresses_judge_the_whole_answer() {
-        let addr = |text: &str| text.parse::<std::net::SocketAddr>().unwrap();
-        // Empty and mixed answers refuse whole.
-        assert!(judge_resolved_addresses(Vec::new()).is_err());
-        assert!(
-            judge_resolved_addresses(vec![addr("93.184.216.34:443"), addr("10.0.0.5:443")])
-                .is_err()
-        );
-        assert!(
-            judge_resolved_addresses(vec![addr("[2606:4700:4700::1111]:443"), addr("[::1]:443")])
-                .is_err()
-        );
-        // An all-public answer passes, deduplicated.
-        assert_eq!(
-            judge_resolved_addresses(vec![
-                addr("93.184.216.34:443"),
-                addr("93.184.216.34:443"),
-                addr("[2606:4700:4700::1111]:443"),
-            ])
-            .unwrap(),
-            vec![
-                addr("93.184.216.34:443"),
-                addr("[2606:4700:4700::1111]:443")
-            ]
-        );
-    }
-
-    #[test]
-    fn public_only_resolver_refuses_internal_literals() {
-        use ureq::unversioned::resolver::Resolver as _;
-        let resolver = PublicOnlyResolver {
-            deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
-        };
-        let config = ureq::Agent::config_builder().proxy(None).build();
-        let resolve = |uri: &str| {
-            resolver.resolve(
-                &uri.parse::<ureq::http::Uri>().unwrap(),
-                &config,
-                ureq::unversioned::transport::NextTimeout::default(),
-            )
-        };
-        // A literal internal destination refuses in the
-        // resolver itself, redirect hop or first hop alike.
-        assert!(resolve("http://127.0.0.1/foo.tar.gz").is_err());
-        assert!(resolve("http://[::1]/foo.tar.gz").is_err());
-        assert!(resolve("https://192.168.1.1/foo.tar.gz").is_err());
-        // A public literal resolves to exactly itself.
-        let addrs = resolve("https://93.184.216.34/foo.tar.gz").unwrap();
-        assert_eq!(
-            addrs.iter().collect::<Vec<_>>(),
-            vec![&"93.184.216.34:443".parse::<std::net::SocketAddr>().unwrap()]
-        );
-        // Non-http(s) schemes never fetch.
-        assert!(host_is_internal("ftp://example.org/foo.tar.gz"));
-        assert!(host_is_internal("file:///etc/passwd"));
     }
 }
