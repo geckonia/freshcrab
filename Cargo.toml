@@ -138,7 +138,7 @@ arc-swap = "1"
 # The OBS library: the Factory reads, the devel lookup, the open-SR
 # check, and SR filing all come from geectl, including the changelog
 # validator inputs API (ChangelogInputs through ValidationCtx).
-geectl = "0.5.7"
+geectl = "0.5.8"
 # RPM payload extraction for the abi-symbols gate leg
 # (src/abi_symbols.rs): the candidate and previous RPMs the
 # gateway downloads are parsed with the rpm crate, never by
@@ -167,14 +167,13 @@ liblzma = "0.4"
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
 # The validator traits freshcrab implements (CommittedFiles,
 # UrlDownloader) name this crate error type in their signatures.
-opensuse-source-validator = "0.5.7"
+opensuse-source-validator = "0.5.8"
 # CLI parsing (derive): the flags, --help and --version.
 clap = { version = "4", features = ["derive"] }
 # Generator-only: man pages and shell completions (feature gen).
 clap_complete = { version = "4", optional = true }
 clap_mangen = { version = "0.3", optional = true }
 html5ever = "0.40"
-roxmltree = { version = "0.21", default-features = false, features = ["std"] }
 # PEP 440 parsing for the PyPI collector's pre-release check
 # (src/collectors/mod.rs): pep440_rs is uv's PEP 440 library, so
 # the grammar is the ecosystem's own, not a keyword scan. Its

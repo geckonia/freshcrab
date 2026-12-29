@@ -181,8 +181,8 @@ use crate::source_policy::{ListingCommitted, ListingKind, judge_source_policy_gu
 #[cfg(test)]
 use crate::validate::{ARTIFACT_WRAPPER_SUFFIXES, PREBUILT_BINARY_SUFFIXES};
 use crate::validate::{
-    ListingMetadata, generated_entry, generated_plain_name, has_suffix_ignore_case,
-    is_prebuilt_binary_artifact, listing_metadata,
+    ListingMetadata, generated_plain_name, has_suffix_ignore_case, is_prebuilt_binary_artifact,
+    listing_metadata,
 };
 use crate::waits::{BuildMatrix, SettledBuildState, settled_build_state};
 #[cfg(test)]
@@ -2070,8 +2070,9 @@ fn url_skip_is_pure(line: &str) -> bool {
 /// material changed against the target refuses for human
 /// analysis; verification alone passes a dropped keyring
 /// vacuously), and
-/// the source-policy judge (`_service` modes, stray
-/// generated files, `Name:`/spec/target match, and the
+/// the source-policy judge (the validator's `_service`
+/// mode/stray judgement folded in, `Name:`/spec/target
+/// match, and the
 /// ingested Factory rules: keyring count, stale `.changes`,
 /// forbidden `%files` paths, `baselibs.conf` references,
 /// rust audit warnings), over the
@@ -2587,7 +2588,7 @@ fn download_files_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         .listing
         .keys()
         .filter_map(|name| {
-            generated_entry(name)
+            opensuse_source_validator::validators::generated_service_entry(name)
                 .filter(|(service, _file)| *service == "download_files")
                 .map(|(_service, file)| file)
         })
