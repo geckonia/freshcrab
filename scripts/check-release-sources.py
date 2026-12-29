@@ -241,7 +241,11 @@ def check_cargo_config(problems):
             problems.append(f".cargo/{name}: [source] is not a table")
         if isinstance(source, dict):
             for registry, table in source.items():
-                if isinstance(table, dict) and "replace-with" in table:
+                if not isinstance(table, dict):
+                    problems.append(
+                        f".cargo/{name}: [source.{registry}] is not a table"
+                    )
+                elif "replace-with" in table:
                     problems.append(
                         f".cargo/{name}: source {registry} is replaced; "
                         "remove the source replacement before tagging"
@@ -261,8 +265,9 @@ def check_cargo_config(problems):
             problems.append(f".cargo/{name}: [registries] is not a table")
         if isinstance(registries, dict):
             for named in registries:
+                kind = "registry" if named == "crates-io" else "alternative registry"
                 problems.append(
-                    f".cargo/{name}: alternative registry {named} is "
+                    f".cargo/{name}: {kind} {named} is "
                     "configured; remove it before tagging"
                 )
 
