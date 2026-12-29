@@ -36406,6 +36406,10 @@ pub(crate) mod tests {
             spawn_start(&spawn, now, 3600)
         };
         assert!(at(&(now - 60).to_string()) == SpawnStart::Fresh);
+        // Exactly at the backstop is still fresh: only past it
+        // is over.
+        assert!(at(&(now - 3600).to_string()) == SpawnStart::Fresh);
+        assert!(at(&(now - 3601).to_string()) == SpawnStart::OverBackstop);
         assert!(at(&(now - 7200).to_string()) == SpawnStart::OverBackstop);
         for invalid in ["bogus", "0", &(now + 60).to_string()] {
             assert!(at(invalid) == SpawnStart::Invalid, "{invalid}");
@@ -36426,6 +36430,42 @@ pub(crate) mod tests {
             still_running_why(false, SpawnStart::OverBackstop),
             "over max_run_secs"
         );
+    }
+
+    #[test]
+    fn cap_tail_names_kind_and_total_caps() {
+        let budget = ActionBudget::for_tests();
+        assert_eq!(
+            cap_tail(&budget, ReviewActionKind::Comment),
+            "(comment cap 15/run, 60/day; total cap 25/run, 100/day)"
+        );
+        assert_eq!(
+            cap_tail(&budget, ReviewActionKind::RequestChanges),
+            "(request-changes cap 10/run, 40/day; total cap 25/run, 100/day)"
+        );
+    }
+
+    #[test]
+    fn cancellation_work_reads_pending_marks_and_receipts_alone() {
+        let dir = test_dir("cancellation-work");
+        let mut queue = tmp_queue(&dir);
+        assert!(!cancellation_work(&queue));
+        queue.pending_marks.push(crate::queue::PendingMark {
+            path: "mark".to_string(),
+            run_id: "run-1".to_string(),
+        });
+        assert!(cancellation_work(&queue));
+        queue.pending_marks.clear();
+        queue.pending_receipts.push(crate::queue::PendingReceipt {
+            path: "receipt".to_string(),
+            run_id: "run-1".to_string(),
+            backend: AgentBackend::Opencode,
+            package: "foo".to_string(),
+            instance: "obs".to_string(),
+            alias: "obs".to_string(),
+        });
+        assert!(cancellation_work(&queue));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
