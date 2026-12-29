@@ -234,25 +234,15 @@ pub(crate) fn has_suffix_ignore_case(name: &str, suffix: &str) -> bool {
     name.len() >= suffix.len() && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
-/// One service-generated listing entry split into its parts:
-/// `_service:<service>:<file>` is `(service, file)`. Both
-/// fields must stand: `_service::foo` names no service and
-/// `_service:obs_scm:` names no output, so neither is
-/// generated output. The one parser the expanded-view plain
-/// name, the committed-side lookup, and the source-policy
-/// judge share.
-pub(crate) fn generated_entry(name: &str) -> Option<(&str, &str)> {
-    let rest = name.strip_prefix("_service:")?;
-    let (service, file) = rest.split_once(':')?;
-    (!service.is_empty() && !file.is_empty()).then_some((service, file))
-}
-
 /// The plain name a service-generated listing entry carries in
 /// the expanded view: `_service:<service>:<file>` is `<file>`.
 /// `None` for a plain committed name or a malformed service
-/// entry naming no service or no generated file.
+/// entry naming no service or no generated file. The split is
+/// the validator's `_service` grammar
+/// (`generated_service_entry`), never re-derived here.
 pub(crate) fn generated_plain_name(name: &str) -> Option<&str> {
-    generated_entry(name).map(|(_service, file)| file)
+    opensuse_source_validator::validators::generated_service_entry(name)
+        .map(|(_service, file)| file)
 }
 
 /// The OBS listing metadata names, classified by the expanded
@@ -532,18 +522,6 @@ pub(crate) fn is_prebuilt_binary_artifact(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn generated_plain_name_requires_service_and_file() {
-        assert_eq!(
-            generated_plain_name("_service:obs_scm:foo.spec"),
-            Some("foo.spec")
-        );
-        assert_eq!(generated_plain_name("_service::foo.spec"), None);
-        assert_eq!(generated_plain_name("_service:obs_scm:"), None);
-        assert_eq!(generated_plain_name("_service:obs_scm"), None);
-        assert_eq!(generated_plain_name("foo.spec"), None);
-    }
 
     #[test]
     fn trimmed_nonempty_trims_and_rejects_blank() {

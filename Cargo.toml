@@ -174,7 +174,6 @@ clap = { version = "4", features = ["derive"] }
 clap_complete = { version = "4", optional = true }
 clap_mangen = { version = "0.3", optional = true }
 html5ever = "0.40"
-roxmltree = { version = "0.21", default-features = false, features = ["std"] }
 # PEP 440 parsing for the PyPI collector's pre-release check
 # (src/collectors/mod.rs): pep440_rs is uv's PEP 440 library, so
 # the grammar is the ecosystem's own, not a keyword scan. Its

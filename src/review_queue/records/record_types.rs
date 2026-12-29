@@ -3270,11 +3270,14 @@ pub(crate) fn read_validator_signal(
             );
         }
     };
-    // The source-policy judge beside the registry: `_service`
-    // modes, stray generated files, and the Name/spec/target
-    // match, over the raw listing files (the validator view
-    // names generated output plain, which would hide the
-    // generated entries from the policy rules). The registry's
+    // The source-policy judge beside the registry: the
+    // validator's `_service` mode/stray judgement folded in
+    // and the Name/spec/target match, over the raw listing
+    // files (the validator view names generated output
+    // plain, which would hide the generated entries from
+    // the stray rule; the registry arm therefore runs with
+    // no service policy and records its skip, the policy
+    // judge being the arm that judged the raw listing). The registry's
     // byte-content rules judge the source view's byte files
     // read above; a byte read that failed already returned
     // unknown, and a byte-content skip (corrupt zip,
