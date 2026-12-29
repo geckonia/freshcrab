@@ -1405,9 +1405,49 @@ pub fn no_go_reason(verdict: &OcrVerdict) -> String {
     format!("OCR NO-GO on tree {}", verdict.tree())
 }
 
+/// Whether text carries an OCR NO-GO excerpt, in any spelling
+/// a journal entry or worker handoff might carry it: case,
+/// underscore, space, and unicode-hyphen variants, and the bare
+/// NO-GO form without the OCR prefix. The text is normalized
+/// (lowercased, hyphen variants and underscores folded to `-`,
+/// whitespace collapsed) before the substring check, so no
+/// variant spelling crosses a served surface verbatim.
+pub(crate) fn carries_no_go_excerpt(text: &str) -> bool {
+    let mut normalized = String::with_capacity(text.len());
+    let mut last_space = false;
+    for ch in text.chars() {
+        let ch = match ch {
+            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2212}' | '_' => {
+                '-'
+            }
+            _ => ch,
+        };
+        if ch.is_whitespace() {
+            if !last_space {
+                normalized.push(' ');
+            }
+            last_space = true;
+        } else {
+            normalized.extend(ch.to_lowercase());
+            last_space = false;
+        }
+    }
+    // Bounded on both sides, so ordinary text ("no good
+    // build") does not collapse.
+    let bounded = |needle: &str| {
+        normalized.match_indices(needle).any(|(at, _)| {
+            let before = normalized[..at].chars().next_back();
+            let after = normalized[at + needle.len()..].chars().next();
+            before.is_none_or(|ch| !ch.is_alphanumeric())
+                && after.is_none_or(|ch| !ch.is_alphanumeric())
+        })
+    };
+    bounded("no-go") || bounded("no go") || bounded("nogo")
+}
+
 /// Older journal entries and unflushed notifications embed the findings verbatim.
 pub(crate) fn public_escalation_reason(reason: &str) -> &str {
-    if reason.contains("OCR NO-GO") {
+    if carries_no_go_excerpt(reason) {
         "OCR NO-GO (see OCR findings)"
     } else {
         reason
@@ -9959,6 +9999,28 @@ fn installcheck_leg(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn public_escalation_reason_collapses_no_go_spelling_variants() {
+        use super::public_escalation_reason;
+        for reason in [
+            "OCR NO-GO on tree abc: finding",
+            "ocr no-go: finding",
+            "OCR NO_GO: finding",
+            "OCR NO\u{2011}GO: finding",
+            "OCR NO GO: finding",
+            "NO-GO: finding",
+            "nogo finding",
+        ] {
+            assert_eq!(
+                public_escalation_reason(reason),
+                "OCR NO-GO (see OCR findings)",
+                "{reason}"
+            );
+        }
+        for reason in ["no good build", "build failed", "nogood"] {
+            assert_eq!(public_escalation_reason(reason), reason);
+        }
+    }
     use super::*;
     use crate::metrics::{STAGE_SPAWN_TO_COLLECT, STAGE_WORKER_RUN};
     use crate::obs_gateway::FakeObsGateway;

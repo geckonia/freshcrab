@@ -3,8 +3,8 @@ use super::{Config, QueueEntry, escape_html};
 use crate::live_executor::LOG_FILE;
 use crate::queue::{OCR_REVIEW_STEP, VerdictProof};
 use crate::worker::{
-    OcrFinding, OcrGrade, OcrSummary, OcrVerdictKind, public_escalation_reason as safe_reason,
-    sensitive_evidence, valid_gate_stamp_tree,
+    OcrFinding, OcrGrade, OcrSummary, OcrVerdictKind, carries_no_go_excerpt,
+    public_escalation_reason as safe_reason, sensitive_evidence, valid_gate_stamp_tree,
 };
 use std::fmt::Write;
 
@@ -96,11 +96,11 @@ pub(crate) fn safe_record(entry: &QueueEntry, config: &Config) -> QueueEntry {
                 && handoff.kind == crate::queue::HandoffKind::Llm
                 && handoff.tried.is_empty()
                 && handoff.options.is_empty()
-                && !handoff.unknown.contains("OCR NO-GO")
+                && !carries_no_go_excerpt(&handoff.unknown)
                 && crash_log_matches(config, run, &handoff.evidence)
         });
         if handoff.step == OCR_REVIEW_STEP
-            || handoff.evidence.contains("OCR NO-GO")
+            || carries_no_go_excerpt(&handoff.evidence)
             || entry.blocked_ocr.is_some()
             || ((entry.ocr_verdict.is_some() || crash_run.is_some()) && !safe_crash)
         {
