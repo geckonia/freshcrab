@@ -299,7 +299,7 @@ CVE validation needs two inputs per (Leap release, package):
   fails loud incomplete with the watermark kept. An entry
   appearing backdated inside an already-compacted
   interval is the same index trust the watermark makes.
-  Sweep cadence against daily churn is not proven here: a busy day needs many sweeps at the
+  Sweep cadence against daily churn is not established: a busy day needs many sweeps at the
   fetch budget, and the lag reports incomplete on the
   coverage rather than silently skipping. The watermark
   advances only past judged entries: a budget-exhausted,
@@ -331,7 +331,7 @@ CVE validation needs two inputs per (Leap release, package):
   document naming an embargoed CVE is never fetched,
   cached, or named. Leap 15.6 discovery does not run (no
   proven maintained set to scope admission; its CSAF
-  product mapping is proven and corroboration below uses
+  product mapping exists and corroboration below uses
   it). A `recommended` NEVRA candidate in a discovery
   document is judged no-hit, like `fixed`, so it cannot
   make the document unjudgeable and lose the
@@ -532,9 +532,7 @@ change, not in the gates:
   maintenance), the package's SLE/SLFO membership in the entry
   target is read through geectl's `sle_membership` leaf (the
   target's `OSRT:Config` routing, mirroring check_source's
-  decline; live verdicts: Leap 15.6 `bash` is SLE-base in
-  `SUSE:SLE-15-SP6:GA`, Leap 16.0 `bash` is SLFO, Factory
-  `bash` is not SLE). Only a not-SLE verdict takes the
+  decline). Only a not-SLE verdict takes the
   community route. An SLE-base package refuses naming the SLE
   workflow and its maintenance-incident update project
   (`SUSE:SLE-15-SP6:GA` -> `SUSE:SLE-15-SP6:Update`; an SLE
@@ -563,32 +561,28 @@ change, not in the gates:
   existing payload targets `openSUSE:Maintenance` with the
   Leap release project derived from the entry target, and
   neither maintained-instance discovery for an SLE update
-  project nor an SLE maintenance target is proven live (see
-  the caveat below), so the refusal with the redirect named
-  is the routing, not a claimed SLE filing, and a proven
-  target files no incident until discovery and the incident
-  shape are proven live. The forward hop
+  project nor an SLE maintenance target is established
+  live (see the caveat below), so the refusal with the
+  redirect named is the routing, not a claimed SLE filing,
+  and a proven target files no incident while discovery
+  and the incident shape remain unestablished. The forward hop
   to Factory carries geectl's own live SLE/SLFO filing
   refusal.
-  - **Live verification caveat (2026-11-21).** The path is
-  implemented against geectl's API contract and tested against
-  it, but it is not verified end to end against
-  api.opensuse.org: the maintained-instances listing returns no
-  instances for real Leap packages there (verified live for
-  `vim`, `curl`, `bash`, `nfs-utils`, `python3`, `openssl`,
-  `git` — all 404 "no packages found by search criteria", and
-  `osc maintained nfs-utils` fails the same way). The cause is
-  verified by reading the projects' attributes directly:
-  `openSUSE:Leap:15.6:Update`, `SUSE:SLE-15-SP6:Update` and
-  `openSUSE:Backports:SLE-15-SP6:Update` carry no `OBS:Maintained`
-  attribute. Only
-  15.6 has a known update project; 16.0 and 16.1 have no `:Update`
-  project at all (verified live), and Leap 16.x is Git-tracked
-  (`scmsync`), so the OBS incident model here covers the 15.x
-  line. The Git-based maintenance flow is implemented on the filing
-  side (the Gitea arm above); what stays open is discovery for the
-  OBS arm (listing vs explicit `:Update` branch) and live
-  verification of both arms end to end.
+  - **Live verification caveat.** The maintained-instances
+  listing returns no instances for real Leap packages on
+  api.opensuse.org, and `openSUSE:Leap:15.6:Update`,
+  `SUSE:SLE-15-SP6:Update` and
+  `openSUSE:Backports:SLE-15-SP6:Update` carry no
+  `OBS:Maintained` attribute. Only 15.6 has a known update
+  project; 16.0 and 16.1 have no `:Update` project, and
+  Leap 16.x is Git-tracked (`scmsync`), so the OBS incident
+  model here covers the 15.x line. The Git-based
+  maintenance flow is implemented on the filing side (the
+  Gitea arm above); discovery for the OBS arm (listing vs
+  explicit `:Update` branch) and live end-to-end
+  verification of both arms remain NOT-PROVEN
+  (https://github.com/geckonia/freshcrab/issues/1146,
+  https://github.com/geckonia/freshcrab/issues/1168).
 - **Same gates.** spec-cleaner full mode, rpmcrab 0E/0W,
   pre-filing adversarial audit evaluated for every product the spec
   builds for, one `.changes` entry per SR, and the CVE changelog
@@ -708,5 +702,5 @@ change, not in the gates:
   resolution is tracked in
   https://github.com/geckonia/geectl/issues/1584; until
   it lands, the
-  Gitea filing arm is proven only for packages carrying
-  the SLFO codestream branch.
+  Gitea filing arm covers only packages carrying the
+  SLFO codestream branch.

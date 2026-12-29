@@ -229,10 +229,8 @@ every other act:
   planned) and escalation appends an audit entry with the
   true mode (`mode=live` or `mode=dry-run`), forge, action,
   rule, OCR state, head/binding, and server id, beside the
-  action history and escalation fields. The mode field is
-  the seam for later shadow/replay proof. Live
-  shadow/canary trust proof is a later lane, not claimed
-  here.
+  action history and escalation fields. Live
+  shadow/canary operation is not claimed here.
 
 ## Safety
 
