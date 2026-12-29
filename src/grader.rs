@@ -1268,6 +1268,7 @@ mod tests {
         let files = BTreeMap::new();
         let local = PackageSnapshot {
             files: BTreeMap::new(),
+            ..Default::default()
         };
         let tree = "a".repeat(64);
         let req = request(tree.clone(), &identity, &files, &local);
@@ -1289,6 +1290,7 @@ mod tests {
         let files = BTreeMap::new();
         let local = PackageSnapshot {
             files: BTreeMap::new(),
+            ..Default::default()
         };
         let tree = "a".repeat(64);
         let req = request(tree.clone(), &identity, &files, &local);
@@ -1310,6 +1312,7 @@ mod tests {
         let files = BTreeMap::from([("foo.spec".to_string(), "d".repeat(32))]);
         let local = PackageSnapshot {
             files: BTreeMap::from([("foo.spec".to_string(), "spec".to_string())]),
+            ..Default::default()
         };
         let tree = "a".repeat(64);
         let req = request(tree.clone(), &identity, &files, &local);
@@ -1472,6 +1475,7 @@ mod tests {
         let files = BTreeMap::new();
         let local = PackageSnapshot {
             files: BTreeMap::new(),
+            ..Default::default()
         };
         let req = request("a".repeat(64), &identity, &files, &local);
         let grader = UnavailableGrader::new("no grader");
@@ -1712,9 +1716,11 @@ mod tests {
         let files = BTreeMap::from([("foo.spec".to_string(), "d".repeat(32))]);
         let local = PackageSnapshot {
             files: BTreeMap::from([("foo.spec".to_string(), "new spec".to_string())]),
+            ..Default::default()
         };
         let target = PackageSnapshot {
             files: BTreeMap::from([("foo.spec".to_string(), "old spec".to_string())]),
+            ..Default::default()
         };
         let tree = "a".repeat(64);
         let mut req = request(tree.clone(), &identity, &files, &local);
@@ -1820,6 +1826,7 @@ mod tests {
         let files = BTreeMap::new();
         let local = PackageSnapshot {
             files: BTreeMap::new(),
+            ..Default::default()
         };
         let req = request("a".repeat(64), &identity, &files, &local);
         // Nonzero exit.
@@ -1864,6 +1871,7 @@ mod tests {
         let files = BTreeMap::new();
         let local = PackageSnapshot {
             files: BTreeMap::new(),
+            ..Default::default()
         };
         let req = request("a".repeat(64), &identity, &files, &local);
         let (grader, ..) = container_grader("verdict", "gone");
@@ -1886,6 +1894,7 @@ mod tests {
         let files = BTreeMap::new();
         let local = PackageSnapshot {
             files: BTreeMap::new(),
+            ..Default::default()
         };
         let req = request("a".repeat(64), &identity, &files, &local);
         let (grader, _c, _s, _b, killed, removed, _dir) =
@@ -1912,6 +1921,7 @@ mod tests {
         let files = BTreeMap::new();
         let local = PackageSnapshot {
             files: BTreeMap::new(),
+            ..Default::default()
         };
         let req = request("a".repeat(64), &identity, &files, &local);
         let (grader, _c, _s, _b, _killed, removed, _dir) =
@@ -1934,6 +1944,7 @@ mod tests {
         let files = BTreeMap::new();
         let local = PackageSnapshot {
             files: BTreeMap::new(),
+            ..Default::default()
         };
         let req = request("a".repeat(64), &identity, &files, &local);
         let (grader, _c, _s, _b, _k, _r, dir) = container_grader("verdict", "exited");
@@ -1966,6 +1977,7 @@ mod tests {
         let files = BTreeMap::new();
         let local = PackageSnapshot {
             files: BTreeMap::new(),
+            ..Default::default()
         };
         let req = request("a".repeat(64), &identity, &files, &local);
         let (grader, ..) = container_grader("spawn-fail", "exited");
@@ -2029,6 +2041,7 @@ mod tests {
         let files = BTreeMap::new();
         let local = PackageSnapshot {
             files: BTreeMap::new(),
+            ..Default::default()
         };
         let req = request("a".repeat(64), &identity, &files, &local);
         let (grader, _c, _s, _b, killed, removed, _dir) = container_grader("missing-id", "running");
@@ -2045,6 +2058,7 @@ mod tests {
         let files = BTreeMap::new();
         let local = PackageSnapshot {
             files: BTreeMap::new(),
+            ..Default::default()
         };
         let req = request("a".repeat(64), &identity, &files, &local);
         // Uncertain failure, no container created: definite
@@ -2090,6 +2104,7 @@ mod tests {
         let files = BTreeMap::new();
         let local = PackageSnapshot {
             files: BTreeMap::new(),
+            ..Default::default()
         };
         let req = request("a".repeat(64), &identity, &files, &local);
         let (grader, _c, _s, _b, killed, removed, _dir) =
@@ -2133,6 +2148,7 @@ mod tests {
         let files = BTreeMap::new();
         let local = PackageSnapshot {
             files: BTreeMap::new(),
+            ..Default::default()
         };
         let req = request("a".repeat(64), &identity, &files, &local);
         let (grader, _c, _s, _b, killed, removed, _dir) =
@@ -2159,6 +2175,7 @@ mod tests {
         let files = BTreeMap::new();
         let local = PackageSnapshot {
             files: BTreeMap::new(),
+            ..Default::default()
         };
         let req = request("a".repeat(64), &identity, &files, &local);
         // ShortWorkdir like the helper: the egress socket path
@@ -2210,6 +2227,7 @@ mod tests {
         let files = BTreeMap::new();
         let local = PackageSnapshot {
             files: BTreeMap::new(),
+            ..Default::default()
         };
         let req = request("a".repeat(64), &identity, &files, &local);
         let (grader, _c, _s, _b, killed, removed, _dir) =

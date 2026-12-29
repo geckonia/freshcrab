@@ -877,7 +877,10 @@ impl<'a> Worker<'a> {
         } else if files.is_empty() {
             return Ok(None);
         }
-        Ok(Some(PackageSnapshot { files }))
+        Ok(Some(PackageSnapshot {
+            files,
+            ..Default::default()
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1059,7 +1062,10 @@ impl<'a> Worker<'a> {
         } else if files.is_empty() {
             return Ok(None);
         }
-        Ok(Some(PackageSnapshot { files }))
+        Ok(Some(PackageSnapshot {
+            files,
+            ..Default::default()
+        }))
     }
 
     /// Build the maintenance target for a maintenance plan: an

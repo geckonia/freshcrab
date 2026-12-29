@@ -1239,7 +1239,7 @@ pub(crate) fn symbols_from_rpm(
         Ok(metadata) => metadata,
         Err(e) => return unjudgeable(format!("{binary} RPM does not parse: {e}")),
     };
-    let (target_paths, target_basenames, payload_sizes) = {
+    let (target_paths, target_basenames, payload_entries) = {
         let header_entries = match metadata.get_file_entries() {
             Ok(entries) => entries,
             Err(e) => return unjudgeable(format!("{binary} RPM file entries unreadable: {e}")),
@@ -1326,8 +1326,8 @@ pub(crate) fn symbols_from_rpm(
         // mixed-format claim scan: geectl's bounded reader
         // sizes hardlink non-content members at zero (ghosts
         // already refused above).
-        let payload_sizes = geectl::rpm::rpm_payload_sizes(&metadata, &header_entries);
-        (target_paths, target_basenames, payload_sizes)
+        let payload_entries = geectl::rpm::rpm_payload_entries(&metadata, &header_entries);
+        (target_paths, target_basenames, payload_entries)
     };
     let compressor = match metadata.get_payload_compressor() {
         Ok(compressor) => compressor,
@@ -1337,7 +1337,7 @@ pub(crate) fn symbols_from_rpm(
         bytes,
         payload_offset,
         compressor,
-        &payload_sizes,
+        &payload_entries,
         &geectl::rpm::RpmPayloadClaimBounds {
             max_payload_bytes: MAX_PAYLOAD_BYTES,
             max_path_bytes: MAX_PATH_BYTES as u64,

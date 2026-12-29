@@ -430,9 +430,13 @@ fn changelog_snapshot_pair(author: &str) -> (PackageSnapshot, PackageSnapshot) {
         "--- a/foo.c\n+++ b/foo.c\n@@ -1 +1 @@\n-foo\n+bar\n".to_string(),
     );
     (
-        PackageSnapshot { files: local_files },
+        PackageSnapshot {
+            files: local_files,
+            ..Default::default()
+        },
         PackageSnapshot {
             files: target_files,
+            ..Default::default()
         },
     )
 }
@@ -1294,7 +1298,10 @@ fn snapshot_mismatch_dash_for_a_validated_file_is_a_mismatch() {
     let mut files = BTreeMap::new();
     files.insert("foo.spec".to_string(), "spec".to_string());
     files.insert("foo.changes".to_string(), "changes".to_string());
-    let snapshot = PackageSnapshot { files };
+    let snapshot = PackageSnapshot {
+        files,
+        ..Default::default()
+    };
     let mut listing = BTreeMap::new();
     listing.insert("foo.spec".to_string(), obs_content_md5("spec"));
     listing.insert("foo.changes".to_string(), "-".to_string());
@@ -1315,7 +1322,10 @@ fn snapshot_mismatch_dash_for_an_unvalidated_file_is_skipped() {
     files.insert("foo.spec".to_string(), "spec".to_string());
     files.insert("foo.changes".to_string(), "changes".to_string());
     files.insert("foo-crash.patch".to_string(), "patch".to_string());
-    let snapshot = PackageSnapshot { files };
+    let snapshot = PackageSnapshot {
+        files,
+        ..Default::default()
+    };
     let mut listing = BTreeMap::new();
     listing.insert("foo.spec".to_string(), obs_content_md5("spec"));
     listing.insert("foo.changes".to_string(), obs_content_md5("changes"));
@@ -1338,6 +1348,7 @@ fn target_snapshot_mismatch_dash_and_empty_never_verify() {
     // snapshot is no snapshot: both fail closed.
     let snapshot = PackageSnapshot {
         files: BTreeMap::from([("foo.spec".to_string(), "spec".to_string())]),
+        ..Default::default()
     };
     let listing = BTreeMap::from([("foo.spec".to_string(), "-".to_string())]);
     let reason = target_snapshot_mismatch(Some(&snapshot), None, Some(&listing), obs_content_md5)
@@ -1345,6 +1356,7 @@ fn target_snapshot_mismatch_dash_and_empty_never_verify() {
     assert!(reason.contains("foo.spec"), "{reason}");
     let empty = PackageSnapshot {
         files: BTreeMap::new(),
+        ..Default::default()
     };
     let reason = target_snapshot_mismatch(Some(&empty), None, Some(&listing), obs_content_md5)
         .expect("empty snapshot is unverified");
@@ -2823,6 +2835,7 @@ fn downgrade_authorized_wiring_is_exact() {
     };
     let snapshot = |spec: String| PackageSnapshot {
         files: BTreeMap::from([("foo.spec".to_string(), spec)]),
+        ..Default::default()
     };
     let local = snapshot(changelog_spec("1.0"));
     let target = snapshot(changelog_spec("2.0"));
@@ -8581,6 +8594,7 @@ fn grader_target_snapshot_is_verified_against_the_base_listing() {
             ("foo.spec".to_string(), "branch spec".to_string()),
             ("foo.changes".to_string(), "branch changes".to_string()),
         ]),
+        ..Default::default()
     };
     let base_contents: &[(&str, &str)] =
         &[("foo.spec", "base spec"), ("foo.changes", "base changes")];
@@ -8589,6 +8603,7 @@ fn grader_target_snapshot_is_verified_against_the_base_listing() {
             .iter()
             .map(|(name, text)| (name.to_string(), text.to_string()))
             .collect(),
+        ..Default::default()
     };
     // One arm's staging call: the base listing and target
     // snapshot under test, everything else verified-clean.
@@ -8989,12 +9004,14 @@ fn grader_target_staging_is_hash_verified_and_never_silently_new() {
                 .iter()
                 .map(|(name, text)| (name.to_string(), text.to_string()))
                 .collect(),
+            ..Default::default()
         };
         let target_snapshot = target_files.map(|files| PackageSnapshot {
             files: files
                 .iter()
                 .map(|(name, text)| (name.to_string(), text.to_string()))
                 .collect(),
+            ..Default::default()
         });
         let stamped: BTreeMap<String, String> = local
             .files

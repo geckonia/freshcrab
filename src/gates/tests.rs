@@ -100,6 +100,7 @@ fn clean_listing_and_snapshot() -> (BTreeMap<String, String>, PackageSnapshot) {
             ("foo.spec".to_string(), spec.to_string()),
             ("foo.changes".to_string(), "entry".to_string()),
         ]),
+        ..Default::default()
     };
     (listing, local)
 }
@@ -686,14 +687,39 @@ fn source_validator_policy_unknowns_surface_beside_unread_text() {
 
 #[test]
 fn source_validator_policy_warning_proceeds() {
-    // A policy warning reports and proceeds in the
-    // daemon leg, never a refusal: a signature with
-    // no keyring beside an otherwise clean view
+    // A warning-severity finding reports and proceeds in
+    // the daemon leg, never a refusal: a patch applied
+    // only in a comment beside an otherwise clean view
     // passes the source-validator leg.
     let (mut listing, mut local) = clean_listing_and_snapshot();
+    listing.insert("fix.patch".to_string(), "p".repeat(32));
+    local.files.insert(
+        "foo.spec".to_string(),
+        "Name:           foo\nVersion:        2.0\nRelease:        0\nSummary:        Foo\nLicense:        MIT\nSource0:        foo-2.0.tar.gz\nPatch0:         fix.patch\n\n%description\nFoo.\n\n%prep\n%setup -q\n# %patch0 -p1\n".to_string(),
+    );
+    let byte_files = BTreeMap::from([(
+        "fix.patch".to_string(),
+        b"--- a/foo.c\n+++ b/foo.c\n@@ -1 +1 @@\n-foo\n+bar\n".to_vec(),
+    )]);
+    let mut evidence = daemon_evidence(
+        &listing,
+        Some(&local),
+        CheckOutcome::Pass,
+        CheckOutcome::Pass,
+    );
+    evidence.byte_files = Some(&byte_files);
+    assert_eq!(source_validator_outcome(&evidence), CheckOutcome::Pass);
+}
+
+#[test]
+fn source_validator_signature_without_keyring_refuses() {
+    // Half a signing pair is an error finding, never a
+    // warning: a signature with no keyring to verify
+    // against refuses the daemon leg.
+    let (mut listing, mut local) = clean_listing_and_snapshot();
     listing.insert("foo-2.0.tar.gz.asc".to_string(), "s".repeat(32));
-    // The spec references the signature, so no registry
-    // error rides beside the policy warning.
+    // The spec references the signature, so no other
+    // registry error rides beside the half-pair refusal.
     local.files.insert(
         "foo.spec".to_string(),
         "Name:           foo\nVersion:        2.0\nRelease:        0\nSummary:        Foo\nLicense:        MIT\nSource0:        foo-2.0.tar.gz\nSource1:        foo-2.0.tar.gz.asc\n\n%description\nFoo.\n".to_string(),
@@ -709,7 +735,12 @@ fn source_validator_policy_warning_proceeds() {
         CheckOutcome::Pass,
     );
     evidence.byte_files = Some(&byte_files);
-    assert_eq!(source_validator_outcome(&evidence), CheckOutcome::Pass);
+    match source_validator_outcome(&evidence) {
+        CheckOutcome::Fail { reason } => {
+            assert!(reason.contains("signature-without-keyring"), "{reason}");
+        }
+        other => panic!("expected Fail, got {other:?}"),
+    }
 }
 
 // Real signature vectors (throwaway Ed25519 key over
@@ -1324,6 +1355,7 @@ fn daemon_gate_unjudged_legs_bind_to_evidence() {
                 "-------------------------------------------------------------------\nTue Dec 23 12:00:00 UTC 2026 - Someone <someone@example.com>\n\n- Update\n  ----------\n  indented rule in the entry body\n".to_string(),
             ),
         ]),
+            ..Default::default()
     };
     let outcomes = daemon_gate_outcomes(
         daemon_evidence(
@@ -2157,6 +2189,7 @@ fn download_files_matched_output_with_unresolved_second_source_is_unknown() {
             ("foo.spec".to_string(), spec.to_string()),
             ("foo.changes".to_string(), "entry".to_string()),
         ]),
+        ..Default::default()
     };
     let outcome = download_files_outcome(&daemon_evidence(
         &listing,
@@ -2357,6 +2390,7 @@ fn source_validator_downgrade_without_target_kind_is_unknown() {
             ),
             ("foo.changes".to_string(), "entry".to_string()),
         ]),
+            ..Default::default()
     };
     let mut evidence = daemon_evidence(
         &listing,
@@ -2416,6 +2450,7 @@ fn source_validator_evr_downgrade_fails_on_factory_epoch_and_release() {
             ("foo.spec".to_string(), text),
             ("foo.changes".to_string(), "entry".to_string()),
         ]),
+        ..Default::default()
     };
     for (project, new, base, want_fail) in [
         (
@@ -2579,6 +2614,7 @@ fn daemon_gate_case_variant_only_spec_judges() {
             ("Foo.SPEC".to_string(), spec.to_string()),
             ("foo.changes".to_string(), "entry".to_string()),
         ]),
+        ..Default::default()
     };
     let mut evidence = daemon_evidence(
         &listing,
@@ -2642,6 +2678,7 @@ fn source_validator_without_base_snapshot_is_unknown_never_pass() {
             "foo.spec".to_string(),
             "Name:           foo\nVersion:        3.0\nRelease:        0\nSummary:        Foo\nLicense:        MIT\nSource0:        foo-3.0.tar.gz\n\n%description\nFoo.\n".to_string(),
         )]),
+            ..Default::default()
     };
     let mut evidence = daemon_evidence(
         &listing,
@@ -2660,6 +2697,7 @@ fn source_validator_without_base_snapshot_is_unknown_never_pass() {
     );
     let changes_only_base = PackageSnapshot {
         files: BTreeMap::from([("foo.changes".to_string(), "entry".to_string())]),
+        ..Default::default()
     };
     evidence.target = Some(&changes_only_base);
     assert!(
@@ -4955,9 +4993,13 @@ fn frozen_history_pair(broken_new_separator: bool) -> (PackageSnapshot, PackageS
     target_files.insert("foo.spec".to_string(), spec("1.0"));
     target_files.insert("foo.changes".to_string(), tail);
     (
-        PackageSnapshot { files: local_files },
+        PackageSnapshot {
+            files: local_files,
+            ..Default::default()
+        },
         PackageSnapshot {
             files: target_files,
+            ..Default::default()
         },
     )
 }
@@ -4994,6 +5036,7 @@ fn history_pair(
             ("foo.spec".to_string(), spec(version)),
             ("foo.changes".to_string(), changes),
         ]),
+        ..Default::default()
     };
     (
         snapshot("1.1", local_changes),
@@ -5518,9 +5561,13 @@ fn two_new_entries_pair(broken_second_separator: bool) -> (PackageSnapshot, Pack
     target_files.insert("foo.spec".to_string(), spec("1.0"));
     target_files.insert("foo.changes".to_string(), tail);
     (
-        PackageSnapshot { files: local_files },
+        PackageSnapshot {
+            files: local_files,
+            ..Default::default()
+        },
         PackageSnapshot {
             files: target_files,
+            ..Default::default()
         },
     )
 }
@@ -5781,9 +5828,13 @@ fn release_pair(
     target_files.insert("foo.spec".to_string(), spec(target_version));
     target_files.insert("foo.changes".to_string(), target_changes);
     (
-        PackageSnapshot { files: local_files },
+        PackageSnapshot {
+            files: local_files,
+            ..Default::default()
+        },
         PackageSnapshot {
             files: target_files,
+            ..Default::default()
         },
     )
 }
@@ -6399,6 +6450,7 @@ fn url_listing_and_snapshot() -> (BTreeMap<String, String>, PackageSnapshot) {
             ("foo.spec".to_string(), spec.to_string()),
             ("foo.changes".to_string(), "entry".to_string()),
         ]),
+        ..Default::default()
     };
     (listing, local)
 }
@@ -6417,6 +6469,7 @@ fn daemon_gate_spec_less_service_mode_refuses() {
             "_service".to_string(),
             "<services><service name=\"tar_scm\"/></services>".to_string(),
         )]),
+        ..Default::default()
     };
     let evidence = daemon_evidence(
         &listing,
