@@ -63,25 +63,21 @@ mod cancellation;
 pub use cancellation::{CancelPhase, Cancellation};
 mod entry_types;
 mod store;
-mod store_stamps;
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use store_stamps::*;
 mod store_decisions;
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use store_decisions::*;
 mod store_pending;
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use store_pending::*;
+mod store_stamps;
 mod store_work;
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use store_work::*;
 mod waiting;
 
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use entry_types::*;
 pub use entry_types::{
     BOARD_PHASES, BOARD_WORKING_PHASES, BOARD_WRITABLE_PHASES, DeclinedFiling, DispatchIntent,
     EMBARGO_HOLD_REASON, EVENT_OPTIONS_CAP, EVENT_TEXT_CAP,
+};
+pub(crate) use entry_types::{
+    BucketIndex, EntryScope, FOREIGN_DUPLICATE_INTENT_MARKER, IdentityResolution, KillProgress,
+    PendingCollection, PendingMark, PendingReceipt, RunAction, RunRequest, UnnamedRun,
+    container_identity_targets, intent_escalates_on_reconcile,
+    mark_intent_foreign_duplicate_with_reason, new_decision_revision, truncate_handoff_text,
 };
 pub use entry_types::{
     ExternalEvent, FiledFiling, GateBuild, GateCheckProvenance, GateReview, GateRpms, GateStamp,
@@ -105,8 +101,12 @@ pub use entry_types::{
 };
 pub use entry_types::{WORKER_LIMIT_SECS, testing_graduation_fingerprint_for};
 pub use store::now_unix;
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use store::*;
+pub(crate) use store::{
+    ClaimStart, DecisionTarget, EntryIndex, EntryMergeBaseline, LegacyAssignment, PendingScan,
+    PendingScanBounds, PendingScanEntry, PendingScanResult, PreparedEntryScope, ReviewIndex,
+    SpawnClear, SpawnTake, StatusQueue, entry_binding_moved, graduation_releases, is_routine_phase,
+    now_epoch, now_iso, record_binding_moved, testing_hold_withholds,
+};
 pub use store::{
     CleanupBackoff, ClearWaitsOutcome, ClearedWait, CoordinatedError, DAILY_SR_CAP_REASON,
     DECISION_LEDGER_CAP, DecisionRecord, DedupChecks,
@@ -119,12 +119,22 @@ pub use store::{
     LastCycleDispatch, LlmBackendOutage, OpenSrCheck, Queue, QueueError, StageProgress,
     coordinated_disk_action, devel_credentials_unavailable,
 };
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use waiting::*;
+#[cfg(test)]
+pub(crate) use waiting::unique_tmp_path;
 pub use waiting::{
     DAY_SECS, day_key, day_of_epoch, day_start, is_on_day, is_today, parse_day, still_waiting,
 };
+pub(crate) use waiting::{filed_on_day, instance_key, is_obs_sr_id, sr_filed_in_range, today_day};
 pub use waiting::{ts_in_range, unreadable_wait};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use entry_types::union_recorded_identity;
+
+#[cfg(test)]
+pub(crate) use store::{
+    LOCK_RETRY_ATTEMPTS, QueueStoreFile, SUPPRESSED_SIBLING_TRACE, carry_lock_intent,
+    changelog_only, compact,
+};

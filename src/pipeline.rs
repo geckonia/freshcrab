@@ -107,18 +107,26 @@ mod gate;
 mod resolve;
 mod stages;
 
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use gate::*;
+pub(crate) use gate::{
+    DevelCache, drain_in_flight, filing_instance_for, reconcile_cancellations_only,
+};
 pub use gate::{
     InstanceIdentities, filing_alias, filing_obs_client, filing_obs_client_from_scan,
     run_pipeline_once, run_pipeline_once_with_state,
 };
 pub use resolve::Sweep;
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use resolve::*;
+pub(crate) use resolve::{PipelineGateSource, UpdateDiscovery, discover_updates, run_delta_watch};
+#[cfg(test)]
+pub(crate) use resolve::{baseline_previous, baseline_still_present, key_skipped};
 pub use stages::PipelineReport;
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use stages::*;
+#[cfg(test)]
+pub(crate) use stages::{MUSE_CLAIM_WINDOW_SECS, executor_for_dispatch};
+pub(crate) use stages::{
+    cap_tail, collect_finished_runs, collect_runs, executor_for_dispatch_with_state,
+    filing_alias_for, fold_collect_report, fold_submitter_report, reclaim_for_cycle,
+    record_coverage_states, review_handover_dir, run_direct_stage,
+    verify_direct_canary_before_stage,
+};
 
 #[cfg(test)]
 mod delta_watch_tests;
@@ -131,3 +139,30 @@ mod gate_tests;
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+pub(crate) use gate::{
+    PolledForgeRows, QueuedPackageScope, ReviewerDiscoveryRun, acting_config, auth_stop,
+    bucket_items, cancellation_work, collect_binding, devel_project_lookup, discovery_for_gate,
+    finish_observation, github_discovery_sources_with, github_scope_repositories,
+    gitlab_discovery_sources_with, merge_collect_save_failed, note_ruleset_stage_failure,
+    poll_forge_rows, poll_or_reconcile, queued_package_set, reconcile_outcomes,
+    review_bucket_items, run_direct_forge_legs, run_reviewer_discovery_with,
+    scoped_discovery_budgets, scoped_report_only_drain, unknown_discovery_instance,
+};
+
+#[cfg(test)]
+pub(crate) use resolve::{
+    MAINTAINED_PACKAGES_LOOKUP_FAILED, MaintenanceIndex, PreparedGateReviews, baseline_display,
+    baseline_key, git_failure_affected_packages, key_deferred, log_discovery_coverage,
+    obs_key_unknown, poll_in_scope, poll_maintained_login,
+    resolve_poll_maintained_packages_for_obs,
+};
+
+#[cfg(test)]
+pub(crate) use stages::{
+    CollectedRunTiming, SpawnStart, SpawnToCollectTiming, collected_run_timing,
+    convert_handover_completion, finish_pending_collection, handover_backend_down,
+    record_collected_run, route_and_clear_spawn, route_collected_outcome, spawn_start,
+    spawn_to_collect_timing, stable_crash_unknown, still_running_why,
+};

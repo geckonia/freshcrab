@@ -114,16 +114,56 @@ mod forward;
 pub(crate) use forward::post_error;
 mod changes;
 
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use changes::*;
 pub(crate) use changes::{bug_refs_in_changes_entry, forward_input_for_package};
+pub(crate) use changes::{
+    build_forward_input, escalate_forward, evaluate_forward_for_record, log_deferring_forward,
+};
 #[cfg(test)]
 pub use filing::run_submitter;
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use filing::*;
+#[cfg(test)]
+pub(crate) use filing::run_submitter_in_scope;
+pub(crate) use filing::{
+    BoundaryFlip, ExitDecisions, FileOutcome, RETRY_DELAY_SECS, VALIDATOR_REFUSAL_ESCALATE_AFTER,
+    auth_error, boundary_flip, drain_hold_and_save, effective_gate, record_filing_intent,
+    run_submitter_with_state, save_reviews,
+};
 pub use filing::{SubmitterEntryOutcome, SubmitterReport};
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use forward::*;
+pub(crate) use forward::{
+    CandidateParity, ExactOpenSr, ForwardCandidate, ForwardMembershipFacts, ForwardOutcome,
+    MappingCheck, StampProof, all_forward_candidates, build_submit_payload, candidate_parity,
+    checked_pin_live_files, decide_forward_live, file_maintenance_gitea, file_maintenance_obs,
+    file_submit, forward_released_by_graduation, forward_source_any_status,
+    hold_unresolved_forward, is_auth_error, is_filed_foreign_duplicate, is_foreign_open_forward,
+    is_open_submit_duplicate, judge_sle_filing, ocr_findings_list, partition_testing_forwards,
+    post_failure_ambiguous, proven_maintenance_target, reconcile_residue_intent, recorded_exact_id,
+    require_acting_login, restore_attempt_on_pre_failure, run_forward_evaluations,
+    stamp_proves_tree, stranded_or_landed, tree_reread_failure,
+};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use changes::{
+    ForwardBuildError, ForwardFiledMark, ForwardPinError, build_forward_input_with_role,
+    build_forward_payload, cves_in_changes_entry, declined_own_fixed, exact_forward,
+    exact_forward_request, expand_maintainers, expand_owners, factory_held_under_other_name,
+    file_forward, first_revision_by_own_accepted, forward_expected_pin, forward_submit_source_rev,
+    forward_target_packages, is_forward_to_factory, latest_changes_entry,
+    newest_declined_source_rev, search_requests, stage_forward_filed,
+};
+
+#[cfg(test)]
+pub(crate) use filing::{
+    SUBMITTER_LOCK_OWNER, defer_batch_filing, embargo_alias_hold, exact_batch_request,
+    exact_open_batch_request, file_batch_filing, file_pending_filing, filing_intent,
+    malformed_filing_reason, run_batch_filings, run_direct_filings, sle_routing_refusal,
+};
+
+#[cfg(test)]
+pub(crate) use forward::{
+    ForwardMapping, build_maintenance_payload, candidate_package_parity, checked_head_pin,
+    exact_open_submit_request, exact_submit_source_rev, forward_candidates, forward_source,
+    is_open_gitea_pr_duplicate, maintenance_package_parity, maintenance_release_project,
+    map_filing_error, submitted_id,
+};

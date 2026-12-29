@@ -59,8 +59,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 mod core;
 
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use core::*;
+pub(crate) use core::git_scope_failure_line;
+#[cfg(test)]
+pub(crate) use core::repo_is_tumbleweed;
 pub use core::{
     AMBIGUOUS_TARGET_PROJECT_REASON, BROKEN_DURATION_DAYS, BROKEN_DURATION_SECS,
     BrokenAgingBuckets, BrokenAgingEntry, BrokenAgingReport, BrokenDisposition, BrokenPackage,
@@ -86,3 +87,15 @@ pub use core::{
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use core::{
+    DevelNameCache, GitPassCaches, GitRepoGroup, MetaCache, SearchCache, SettledRepoState,
+    SweepCaches, affected_factory_packages, base_package, cell_is_settled, devel_name_for_factory,
+    ever_integrated, factory_name_for_devel, git_maintained_packages_for_group,
+    git_scope_skipped_project_line, lookup_maintained_projects, reject_skipped_auth,
+    repo_is_tumbleweed_resolved, require_credentials, resolve_git_repo_groups,
+    settled_failure_codes, settled_repo_state, skipped_maintained_package_line,
+    skipped_maintained_project_line, sweep_long_broken_with_meta,
+    sweep_obsolete_repositories_with_meta,
+};

@@ -278,7 +278,7 @@ pub(crate) fn stage_publish_poll(queue: &mut Queue, poll: &Option<PollAttempt>) 
 
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn cycle(
+pub(crate) fn run_cycle(
     geectl_http: &UreqClient,
     http: &crate::http::UreqClient,
     obs: &SshObsClient,

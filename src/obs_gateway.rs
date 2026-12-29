@@ -48,8 +48,8 @@ use std::collections::{BTreeMap, BTreeSet};
 mod gateway;
 mod workflow;
 
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use gateway::*;
+#[cfg(test)]
+pub(crate) use gateway::FakeObsGateway;
 pub use gateway::{
     FilingError, GeectlObsGateway, GiteaBranchTree, OBS_CREDENTIAL_SOURCES, ObsGateway,
     PublicDisplayFile, ResolvedInstance, ScmsyncBinding,
@@ -58,10 +58,23 @@ pub use gateway::{
     ScmsyncEndpoint, SourceTree, bind_scmsync_endpoint, scmsync_endpoint, scmsync_owner_repo,
     with_devel_gitea_credentials,
 };
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use workflow::*;
+pub(crate) use gateway::{
+    ambiguous_filing_error_kind, group_liveness, is_commit_sha, is_missing_gitea_arm,
+    is_srcmd5_digest, missing_gitea_arm, no_obs_client_error, ownership_outcome_for_owners,
+    person_liveness, service_settled, view_answers_label,
+};
+pub(crate) use workflow::parse_workflow_reviewers;
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod workflow_reviewers_tests;
+
+#[cfg(test)]
+pub(crate) use gateway::{
+    BinaryAbiCellCounts, ambiguous_filing_error, authorized_downgrade_finding, binary_abi_arches,
+    binary_abi_surface, binary_listing, candidate_cells, downgrade_waiver_for,
+    filing_refusal_rule_for, filing_warning_lines, forced_unwaived_error, is_installed_binary_rpm,
+    refusal_is_only_authorized_downgrade, surface_filing_warnings, unwaived_forced_findings,
+    validator_warnings,
+};

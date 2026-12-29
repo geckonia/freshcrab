@@ -306,16 +306,28 @@ mod judge;
 pub use judge::{ReplayCase, ReplayExpectation, replay_candidate_set};
 mod snapshot;
 
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use judge::*;
+#[cfg(test)]
+pub(crate) use judge::snapshot_broken_reason;
 pub use judge::{BinaryPackage, CapOp, Capability, PackageFile};
+pub(crate) use judge::{
+    CO_OWNED_IDENTITY_UNKNOWN, CellVerdict, Parsed, ParsedCaps, ProviderLookup, TargetIndex,
+    TextForms, TouchNames, arch_in_cell, cap_names, co_installability_text_touch, co_installable,
+    conditional_trigger_absent, conditional_trigger_definite, foreign_arch, group_providers,
+    identity_names, malformed_identity, normalized_path, otherproviders_inner, parse_pkg,
+    parsed_view, requirement_satisfied,
+};
 pub use judge::{
     RepoCell, SnapshotCache, SnapshotChecksum, SnapshotIdentity, SnapshotSource, SourceIdentity,
     installcheck_outcome, installcheck_outcome_if_cached,
 };
 pub use judge::{snapshot_bound, unknown_only_co_owned_identity};
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use snapshot::*;
+pub(crate) use snapshot::{cap_text, judge_cell, judge_cell_pinned};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use judge::{
+    MAX_CACHED_SNAPSHOTS, cap_text_forms, installcheck_outcome_if_cached_with_cache,
+    installcheck_outcome_with_cache,
+};

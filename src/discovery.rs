@@ -57,10 +57,6 @@ mod gate;
 mod legs;
 
 pub use gate::dispatch_gate;
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use gate::*;
-#[allow(unused_imports, ambiguous_import_visibilities)]
-pub(crate) use legs::*;
 pub use legs::{
     CollectorProbe, CoverageVerdict, DiscoveryError, GateError, GateInput, GateKind, GateVerdict,
     GroupDirectory,
@@ -77,6 +73,15 @@ pub use legs::{
     StatusRow, StatusView, TeamMembershipCache, UnknownItem, UpdaterDiscovery, reviewer_discovery,
     reviewer_discovery_split, status_view,
 };
+pub(crate) use legs::{
+    classify_github, classify_gitlab, discover_leg, expand_maintainer_logins, is_decline,
+    select_status_summaries, unchecked_stale_reason,
+};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use legs::{
+    DiscoveryRow, LegRowState, groups_of_user, in_scope, user_maintains_package,
+};
