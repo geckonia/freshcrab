@@ -3047,6 +3047,12 @@ impl UpdateExecutor for LiveExecutor {
         handoff: Option<&HandoffRecord>,
         handoff_decision: Option<&HandoffDecision>,
     ) -> Result<Execution, String> {
+        // A present but unjudged SLE incident plan fails
+        // closed in dry-run too, like the handover and
+        // dry-run executors: the preview never plans a spawn
+        // the live arm stamp below would refuse.
+        judged_sle_incident(plan)
+            .map_err(|reason| format!("cannot spawn worker for {}: {reason}", plan.package))?;
         if !dry_run.live() {
             let handoff_note = handoff.map_or(String::new(), |h| {
                 format!(" (re-spawn with handoff {})", h.fingerprint)
@@ -5127,6 +5133,20 @@ mod tests {
                 &plan,
                 &gateway,
                 &DryRun::new(false),
+                &mut |_, _| Ok(()),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(err.contains("leap-15.6"), "{err}");
+        assert_eq!(spawned.borrow().len(), 0);
+        // Dry-run refuses the same plan instead of planning
+        // the spawn the live stamp would refuse.
+        let err = executor
+            .execute(
+                &plan,
+                &gateway,
+                &DryRun::new(true),
                 &mut |_, _| Ok(()),
                 None,
                 None,
