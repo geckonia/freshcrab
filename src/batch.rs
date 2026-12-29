@@ -137,6 +137,12 @@ pub struct BatchRecord {
     /// batch drives or waits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation_reason: Option<String>,
+    /// When the batch escalated, beside `escalation_reason`:
+    /// the activity surface counts batch escalations in range
+    /// by it, like entry and review-record escalations. Queue
+    /// files without the field load with `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalated_at: Option<String>,
     /// The member blocking the batch, when one member is the
     /// reason it holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -922,6 +928,7 @@ pub fn group_batches(
                     member_outcomes: Vec::new(),
                     testing: false,
                     escalation_reason: None,
+                    escalated_at: None,
                     blocking_member: None,
                     partial_approved: false,
                     decision: None,

@@ -8637,6 +8637,11 @@ impl Queue {
                         snapshot.map(|snap| &snap.escalation_reason),
                     );
                     adopt(
+                        &mut batch.escalated_at,
+                        &disk_batch.escalated_at,
+                        snapshot.map(|snap| &snap.escalated_at),
+                    );
+                    adopt(
                         &mut batch.blocking_member,
                         &disk_batch.blocking_member,
                         snapshot.map(|snap| &snap.blocking_member),
@@ -12580,6 +12585,7 @@ impl Queue {
         batch.lock = None;
         batch.handoff = None;
         batch.escalation_reason = None;
+        batch.escalated_at = None;
         batch.blocking_member = None;
         batch.updated_at = now_iso();
         Ok(filed)
@@ -12601,6 +12607,9 @@ impl Queue {
             return;
         }
         if let Some(batch) = self.batch_mut(batch_id) {
+            if batch.escalated_at.is_none() {
+                batch.escalated_at = Some(now_iso());
+            }
             batch.escalation_reason = Some(batch.escalation_line(cause, blocking));
             batch.blocking_member = blocking.map(str::to_string);
             if handoff.is_some() {
@@ -12749,6 +12758,7 @@ impl Queue {
                 }
                 batch.status = "pending".to_string();
                 batch.escalation_reason = None;
+                batch.escalated_at = None;
                 batch.blocking_member = None;
                 batch.handoff = None;
                 // The fix round re-drives the whole batch:
@@ -12774,6 +12784,7 @@ impl Queue {
                 batch.partial_approved = true;
                 batch.status = "pending".to_string();
                 batch.escalation_reason = None;
+                batch.escalated_at = None;
                 batch.blocking_member = None;
                 batch.handoff = None;
             }
@@ -12800,6 +12811,7 @@ impl Queue {
                 batch.nits_waived_stamp = Some(stamp);
                 batch.status = "pending".to_string();
                 batch.escalation_reason = None;
+                batch.escalated_at = None;
                 batch.blocking_member = None;
                 batch.handoff = None;
             }
@@ -13081,6 +13093,7 @@ impl Queue {
         batch.lock = None;
         batch.handoff = None;
         batch.escalation_reason = None;
+        batch.escalated_at = None;
         batch.blocking_member = None;
         batch.testing = false;
         batch.updated_at = now_iso();

@@ -6574,6 +6574,21 @@ pub fn activity_stats(
             reviewed_records += 1;
         }
     }
+    // Batch escalations in range count beside the record and
+    // entry legs above, by the batch's own escalated_at.
+    for batch in &snapshot.batches {
+        if let Some(ts) = ts_secs(batch.escalated_at.as_deref())
+            && in_range(ts)
+        {
+            escalations += 1;
+            let reason = batch
+                .escalation_reason
+                .as_deref()
+                .map(ocr::scrubbed)
+                .unwrap_or_else(|| "no reason".to_string());
+            *escalations_by_reason.entry(reason).or_insert(0) += 1;
+        }
+    }
     // SRs filed in range: distinct ids, the entry leg (an
     // `sr_id` with a `filed_at` in range) plus the forward leg
     // (a record's durable `self_filed_id`/`self_filed_at`
@@ -6584,7 +6599,8 @@ pub fn activity_stats(
     // ledger only, so the display undercounts those. A `gitea:`
     // pull-request handle is not an SR and never counts.
     // Entry escalations in range count too, like the dashboard
-    // escalated section (which counts entries and records).
+    // escalated section (which counts entries and records);
+    // batch escalations count in their own leg above.
     // Request ids are per-instance, like the cap count: the
     // same numeric id on two instances is two filings, keyed
     // on (instance_key, id) like the cap.
@@ -18758,6 +18774,54 @@ mod tests {
             resolve_activity_range(&q, now),
             (today - 29 * DAY_SECS, today + DAY_SECS)
         );
+    }
+
+    #[test]
+    fn activity_counts_batch_escalations_in_range() {
+        let now = 1_800_000_000;
+        let mut snapshot = canned_activity_snapshot(now);
+        let before = activity_stats(
+            &snapshot,
+            day_start(now) - 2 * DAY_SECS,
+            day_start(now) + DAY_SECS,
+            now,
+            Default::default(),
+        );
+        let mut batch: crate::batch::BatchRecord = serde_json::from_value(serde_json::json!({
+            "id": "batch-activity",
+            "devel_project": "KDE:Gear",
+            "factory_version": "1.0",
+            "upstream_version": "2.0",
+            "members": ["foo", "bar"],
+            "status": "escalated",
+            "created_at": "100",
+            "updated_at": "100"
+        }))
+        .unwrap();
+        batch.escalation_reason = Some("batch blocked by bar".to_string());
+        batch.escalated_at = Some((day_start(now) + 200).to_string());
+        snapshot.batches = vec![batch];
+        let stats = activity_stats(
+            &snapshot,
+            day_start(now) - 2 * DAY_SECS,
+            day_start(now) + DAY_SECS,
+            now,
+            Default::default(),
+        );
+        assert_eq!(stats.escalations, before.escalations + 1);
+        assert_eq!(
+            stats.escalations_by_reason.get("batch blocked by bar"),
+            Some(&1)
+        );
+        // Outside the range the same batch counts nothing.
+        let stats = activity_stats(
+            &snapshot,
+            day_start(now) + DAY_SECS,
+            day_start(now) + 2 * DAY_SECS,
+            now,
+            Default::default(),
+        );
+        assert_eq!(stats.escalations, 0);
     }
 
     #[test]
