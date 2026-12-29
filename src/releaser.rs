@@ -127,8 +127,8 @@ impl ReleaserMode {
     }
 }
 
-/// Why the effective mode stands below the configured
-/// one: a boundary outside `releaser_mode` capped it.
+/// The highest-priority closed boundary outside
+/// `releaser_mode` that capped the effective mode.
 /// Recorded on the audit record so a refusal or would-do
 /// names the boundary that held it, never just the capped
 /// mode — a kill-switch refusal is not a disabled role.
