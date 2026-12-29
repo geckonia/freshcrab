@@ -17,7 +17,7 @@
 //! (`Worker::run_maintenance`) consumes them, held by testing
 //! mode until live Leap filing is proven.
 
-use crate::cve::{CveId, unfixed_cves};
+use crate::cve::{CveId, changelog_names_cve};
 use crate::version::{is_newer, strip_version_prefix};
 use geectl::obs::SleMembershipKind;
 use serde::{Deserialize, Serialize};
@@ -427,9 +427,35 @@ pub struct LeapPolicy {
 
 impl LeapPolicy {
     pub fn new(cves: Vec<CveId>, embargoed_cves: Vec<CveId>, changelog: String) -> Self {
+        Self::from_changelogs(cves, embargoed_cves, &[changelog])
+    }
+
+    /// The policy over every component changelog of a
+    /// git-maintained Leap package: a CVE is fixed on the
+    /// release only when every component the maintained set
+    /// records for the package names it — one component
+    /// naming it leaves the other component's copy unfixed.
+    /// An embargoed CVE absent from any component changelog
+    /// holds the same way. No changelog at all judges
+    /// nothing fixed: every listed CVE is unfixed.
+    pub fn from_changelogs(
+        cves: Vec<CveId>,
+        embargoed_cves: Vec<CveId>,
+        changelogs: &[String],
+    ) -> Self {
+        let unfixed_in_any = |cve: &CveId| {
+            changelogs.is_empty()
+                || changelogs
+                    .iter()
+                    .any(|changelog| !changelog_names_cve(changelog, cve))
+        };
         LeapPolicy {
-            embargoed_unfixed: !unfixed_cves(&changelog, &embargoed_cves).is_empty(),
-            unfixed: unfixed_cves(&changelog, &cves),
+            embargoed_unfixed: embargoed_cves.iter().any(&unfixed_in_any),
+            unfixed: cves
+                .iter()
+                .filter(|cve| unfixed_in_any(cve))
+                .cloned()
+                .collect(),
         }
     }
 
@@ -890,6 +916,29 @@ mod tests {
         // No listed CVE: routine bumps are not Leap work.
         let policy = LeapPolicy::new(Vec::new(), Vec::new(), String::new());
         assert!(!policy.needs_update("1.9", "2.0"));
+        // Every component changelog must name the CVE: one
+        // component naming it leaves the other unfixed, and
+        // an embargoed CVE absent from any component holds.
+        let cve = CveId::parse("CVE-2026-12345").unwrap();
+        let named = "- Fix CVE-2026-12345.\n".to_string();
+        let silent = "- Update.\n".to_string();
+        let policy = LeapPolicy::from_changelogs(
+            vec![cve.clone()],
+            vec![cve.clone()],
+            &[named.clone(), silent.clone()],
+        );
+        assert_eq!(policy.unfixed(), std::slice::from_ref(&cve));
+        assert!(policy.embargoed_unfixed());
+        let policy = LeapPolicy::from_changelogs(
+            vec![cve.clone()],
+            vec![cve.clone()],
+            &[named.clone(), named],
+        );
+        assert!(policy.unfixed().is_empty());
+        assert!(!policy.embargoed_unfixed());
+        let policy = LeapPolicy::from_changelogs(vec![cve.clone()], vec![cve], &[]);
+        assert_eq!(policy.unfixed().len(), 1);
+        assert!(policy.embargoed_unfixed());
     }
 
     #[test]
