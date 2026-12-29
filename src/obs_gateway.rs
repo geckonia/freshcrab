@@ -60,8 +60,7 @@ pub use gateway::{
 };
 pub(crate) use gateway::{
     ambiguous_filing_error_kind, group_liveness, is_commit_sha, is_missing_gitea_arm,
-    is_srcmd5_digest, missing_gitea_arm, no_obs_client_error, ownership_outcome_for_owners,
-    person_liveness, service_settled, view_answers_label,
+    is_srcmd5_digest, ownership_outcome_for_owners, person_liveness, service_settled,
 };
 pub(crate) use workflow::parse_workflow_reviewers;
 
@@ -69,6 +68,9 @@ pub(crate) use workflow::parse_workflow_reviewers;
 mod tests;
 #[cfg(test)]
 mod workflow_reviewers_tests;
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use gateway::{missing_gitea_arm, no_obs_client_error, view_answers_label};
 
 #[cfg(test)]
 pub(crate) use gateway::{

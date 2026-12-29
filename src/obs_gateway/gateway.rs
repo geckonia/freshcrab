@@ -19,8 +19,7 @@ pub use scmsync::{
     ScmsyncBinding, ScmsyncEndpoint, bind_scmsync_endpoint, scmsync_endpoint, scmsync_owner_repo,
 };
 pub(crate) use scmsync::{
-    filing_refusal_rule, is_missing_gitea_arm, listing_expansion_floats, missing_gitea_arm,
-    surface_filing_warnings,
+    filing_refusal_rule, is_missing_gitea_arm, listing_expansion_floats, surface_filing_warnings,
 };
 
 #[cfg(test)]
@@ -28,6 +27,9 @@ pub(crate) use instances::{
     ambiguous_filing_error, authorized_downgrade_finding, downgrade_waiver_for,
     forced_unwaived_error, refusal_is_only_authorized_downgrade, unwaived_forced_findings,
 };
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use scmsync::missing_gitea_arm;
 
 #[cfg(test)]
 pub(crate) use scmsync::{
