@@ -774,6 +774,92 @@ fn accept_not_proven(detail: String) -> Vec<crate::releaser::GateVerdict> {
         .collect()
 }
 
+/// Pair gate outcomes with [`crate::releaser::ACCEPT_GATES`]
+/// in order. A count mismatch refuses every gate not-proven
+/// rather than dropping the unpaired gate.
+fn accept_verdicts(
+    outcomes: Vec<(crate::gates::CheckOutcome, Option<String>)>,
+) -> Vec<crate::releaser::GateVerdict> {
+    if outcomes.len() != crate::releaser::ACCEPT_GATES.len() {
+        return accept_not_proven(format!(
+            "accept gate producer stated {} outcomes for {} gates",
+            outcomes.len(),
+            crate::releaser::ACCEPT_GATES.len()
+        ));
+    }
+    crate::releaser::ACCEPT_GATES
+        .iter()
+        .zip(outcomes)
+        .map(|(gate, (outcome, pass_detail))| accept_verdict_detail(gate, outcome, pass_detail))
+        .collect()
+}
+
+/// Judge duplicated binaries by searching the target
+/// repository once per candidate binary name. An
+/// authentication failure stops the search: further
+/// presentations would only repeat the refusal. Failed
+/// searches keep their binary and project context after
+/// the verdict reason, so the bounded audit detail keeps
+/// the reason first.
+fn duplicated_accept_outcome(
+    candidate: &crate::duplicated_binaries::CandidateBinaries,
+    target_project: &str,
+    target_package: &str,
+    mut search: impl FnMut(
+        &str,
+    ) -> Result<
+        (Vec<crate::duplicated_binaries::PublishedBinaryRow>, bool),
+        GeectlError,
+    >,
+) -> crate::gates::CheckOutcome {
+    use crate::gates::CheckOutcome;
+    let names: std::collections::BTreeSet<&str> = candidate
+        .binaries
+        .iter()
+        .map(|binary| binary.name.as_str())
+        .collect();
+    let mut rows = Vec::new();
+    let mut partial = false;
+    let mut reads_ok = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+    for name in names {
+        match search(name) {
+            Ok((found, complete)) => {
+                reads_ok += 1;
+                rows.extend(found);
+                partial |= !complete;
+            }
+            Err(error) => {
+                partial = true;
+                failures.push(format!(
+                    "published-binary search for {name} in {target_project}/standard failed ({error})"
+                ));
+                if error.kind() == ErrorKind::AuthFailed {
+                    break;
+                }
+            }
+        }
+    }
+    let listing = if reads_ok == 0 {
+        crate::duplicated_binaries::RepoListing::Unread
+    } else if partial {
+        crate::duplicated_binaries::RepoListing::Partial(rows)
+    } else {
+        crate::duplicated_binaries::RepoListing::Complete(rows)
+    };
+    let outcome = crate::duplicated_binaries::duplicated_binaries_outcome(
+        &[target_package.to_string()],
+        Some(candidate),
+        &listing,
+    );
+    match outcome {
+        CheckOutcome::Unknown { reason } if !failures.is_empty() => CheckOutcome::Unknown {
+            reason: format!("{reason}; {}", failures.join("; ")),
+        },
+        outcome => outcome,
+    }
+}
+
 /// The single submit action an accept judges: source and
 /// target project/package. Any other request shape (no
 /// action, several actions, a non-submit action, a submit
@@ -956,53 +1042,9 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
             None,
         ) {
             Ok(candidate) => {
-                let names: std::collections::BTreeSet<&str> = candidate
-                    .binaries
-                    .iter()
-                    .map(|binary| binary.name.as_str())
-                    .collect();
-                let mut rows = Vec::new();
-                let mut partial = false;
-                let mut reads_ok = 0usize;
-                let mut failures: Vec<String> = Vec::new();
-                for name in names {
-                    match gateway.published_binary_sources(&target_project, "standard", name) {
-                        Ok((found, complete)) => {
-                            reads_ok += 1;
-                            rows.extend(found);
-                            partial |= !complete;
-                        }
-                        Err(error) => {
-                            partial = true;
-                            failures.push(format!(
-                                "published-binary search for {name} in {target_project}/standard failed ({error})"
-                            ));
-                            if error.kind() == ErrorKind::AuthFailed {
-                                break;
-                            }
-                        }
-                    }
-                }
-                let listing = if reads_ok == 0 {
-                    crate::duplicated_binaries::RepoListing::Unread
-                } else if partial {
-                    crate::duplicated_binaries::RepoListing::Partial(rows)
-                } else {
-                    crate::duplicated_binaries::RepoListing::Complete(rows)
-                };
-                let outcome = crate::duplicated_binaries::duplicated_binaries_outcome(
-                    std::slice::from_ref(&target_package),
-                    Some(&candidate),
-                    &listing,
-                );
-                match outcome {
-                    CheckOutcome::Unknown { reason } if !failures.is_empty() => {
-                        CheckOutcome::Unknown {
-                            reason: format!("{}; {reason}", failures.join("; ")),
-                        }
-                    }
-                    outcome => outcome,
-                }
+                duplicated_accept_outcome(&candidate, &target_project, &target_package, |name| {
+                    gateway.published_binary_sources(&target_project, "standard", name)
+                })
             }
             Err(error) => CheckOutcome::Unknown {
                 reason: format!("candidate binaries unreadable: {error}"),
@@ -1068,8 +1110,11 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                 (_, None) => CheckOutcome::Unknown {
                     reason: format!(
                         "candidate build dependencies unreadable: {}",
-                        last_error
-                            .unwrap_or_else(|| format!("no repository named {source_package}"))
+                        last_error.unwrap_or_else(|| {
+                            format!(
+                                "no candidate repository supplied an entry for {source_package}"
+                            )
+                        })
                     ),
                 },
             }
@@ -1135,17 +1180,17 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                     let base = match specs(&target_project, &target_package, None) {
                         Ok(files) => files,
                         Err(error) => {
-                            return vec![
-                                accept_verdict("installcheck", installcheck),
-                                accept_verdict("build-cycles", build_cycles),
-                                accept_verdict("duplicated-binaries", duplicated),
-                                accept_verdict(
-                                    "downgrade-guard",
+                            return accept_verdicts(vec![
+                                (installcheck, None),
+                                (build_cycles, None),
+                                (duplicated, None),
+                                (
                                     CheckOutcome::Unknown {
                                         reason: format!("target specs unreadable: {error}"),
                                     },
+                                    None,
                                 ),
-                            ];
+                            ]);
                         }
                     };
                     let judgement = crate::downgrade_policy::judge_downgrade(
@@ -1191,12 +1236,12 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                 }
             }
         };
-        vec![
-            accept_verdict("installcheck", installcheck),
-            accept_verdict("build-cycles", build_cycles),
-            accept_verdict("duplicated-binaries", duplicated),
-            accept_verdict_detail("downgrade-guard", downgrade, downgrade_pass_detail),
-        ]
+        accept_verdicts(vec![
+            (installcheck, None),
+            (build_cycles, None),
+            (duplicated, None),
+            (downgrade, downgrade_pass_detail),
+        ])
     }
 
     fn execute_decision(&self, decision: &crate::releaser::ReleaserDecision) -> Result<(), String> {
@@ -1341,6 +1386,38 @@ pub fn require_signature_pull_request(client: &PullRequestClient) -> Result<(), 
 mod tests {
     use super::*;
     use geectl::auth::SignatureKey;
+
+    #[test]
+    fn duplicated_search_auth_failure_stops_and_keeps_context() {
+        let candidate = crate::duplicated_binaries::CandidateBinaries {
+            binaries: ["aaa", "bbb"]
+                .into_iter()
+                .map(|name| crate::duplicated_binaries::CandidateBinary {
+                    name: name.to_string(),
+                    arch: "x86_64".to_string(),
+                })
+                .collect(),
+            complete: true,
+        };
+        let mut calls = Vec::new();
+        let outcome = duplicated_accept_outcome(&candidate, "openSUSE:Factory", "foo", |name| {
+            calls.push(name.to_string());
+            Err(GeectlError::new(ErrorKind::AuthFailed, "x".repeat(600)))
+        });
+        assert_eq!(calls, ["aaa"], "auth failure stops the search");
+        let verdict = accept_verdict("duplicated-binaries", outcome);
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::NotProven);
+        assert!(
+            verdict.detail.contains("aaa") && verdict.detail.contains("openSUSE:Factory"),
+            "inconclusive search keeps binary and project: {}",
+            verdict.detail
+        );
+        assert!(
+            !verdict.detail.starts_with("published-binary search"),
+            "verdict reason precedes bounded search detail: {}",
+            verdict.detail
+        );
+    }
 
     #[test]
     fn only_signature_with_a_username_passes() {
