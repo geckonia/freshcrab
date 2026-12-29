@@ -107,14 +107,9 @@ class GeectlClient:
             except (json.JSONDecodeError, AttributeError):
                 pass
             if "auth" in str(code) or "401" in err:
-                # A read auth failure under parallel SSH
-                # Signature load can be transient on OBS; one
-                # bounded retry after a pause, then stop. A
-                # mutation auth failure stops at once. Never
-                # retry volume toward the identity provider.
-                if not live and attempt < min(retries, 1):
-                    time.sleep(10)
-                    continue
+                # One-probe rule: an auth failure stops the
+                # run at once, read or mutation. Never retry
+                # volume toward the identity provider.
                 raise AuthStop(
                     f"geectl {' '.join(args[:3])} auth failed "
                     f"({code or err.strip()[:160]}); stopping, "
@@ -553,7 +548,10 @@ def wait_seed_builds(client, packages, projects, timeout):
             return {"state": "NOT-PROVEN",
                     "detail": f"seed builds did not succeed within "
                               f"{timeout}s: {pending}"}
-        time.sleep(10)
+        # Each round is six SSH-Signature calls; poll slowly
+        # so the harness itself does not trip OBS auth limits
+        # (401 under parallel load stopped two proof runs).
+        time.sleep(30)
 
 
 def wait_published_repodata(projects, timeout):
@@ -1036,8 +1034,16 @@ def run(argv=None):
                 time.sleep(5)
             projects = [branch_project, factory_project,
                         devel_project]
-            cleanup_record = cleanup(client, home, projects, sr_id,
-                                     stage)
+            try:
+                cleanup_record = cleanup(
+                    client, home, projects, sr_id, stage)
+            except AuthStop as exc:
+                # Auth stop during cleanup: no further OBS
+                # attempt, marker projects may stand; record
+                # it and still write the evidence file.
+                cleanup_record = {"auth_stop": str(exc),
+                                  "projects": {}}
+                stage("cleanup", f"auth stop, no retry: {exc}")
             proc = subprocess.run(
                 ["podman", "rmi", "-f", STUB_GRADER_IMAGE],
                 capture_output=True, text=True, timeout=300,

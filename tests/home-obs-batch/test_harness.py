@@ -95,6 +95,34 @@ class HomeBatchHarness(unittest.TestCase):
     def test_verify(self):
         test_verify_filed_sr_requires_exact_home_actions()
 
+    def test_auth_stop(self):
+        test_auth_failure_stops_without_retry()
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_auth_failure_stops_without_retry():
+    calls = []
+
+    class _Proc:
+        returncode = 1
+        stdout = "{\"error\": {\"code\": \"auth_failed\"}}"
+        stderr = ""
+
+    orig = harness.subprocess.run
+    harness.subprocess.run = lambda *a, **k: (
+        calls.append(a), _Proc())[1]
+    try:
+        client = harness.GeectlClient("home:alice", {}, "geectl")
+        try:
+            client.run(["remote", "list-packages", "home:alice"],
+                       ["home:alice"], retries=2)
+        except harness.AuthStop:
+            pass
+        else:
+            raise AssertionError("auth failure did not stop")
+    finally:
+        harness.subprocess.run = orig
+    assert len(calls) == 1, calls
