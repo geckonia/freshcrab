@@ -1466,10 +1466,15 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   listing beyond those legs.
   The `build-cycle` leg judges the target project's
   solver-resolved build dependency graph in one deliberate
-  cell (`standard`/`x86_64`); other repositories and
-  architectures are not judged and no claim is made over them
-  — an arch-only cycle passes this leg. Widening needs
-  per-arch candidate evidence and absent-arch semantics.
+  cell (`standard` on the judged arch: `x86_64` where a
+  non-empty `x86_64` graph is readable, else `aarch64`,
+  target graph and candidate entry on one arch, never
+  pooled); other repositories and architectures are not
+  judged and no claim is made over them — an arch-only cycle
+  on the unjudged arch passes this leg, and a readable
+  `x86_64` graph stands even when its candidate entry cannot
+  be read. Judging every arch at once needs per-arch
+  candidate evidence and absent-arch semantics.
   With the candidate's resolved dependencies substituted, a
   cycle the submission closes or enlarges fails unless every
   member is allowlisted together (subset semantics, never
@@ -1495,10 +1500,11 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   whose graph derived it, never in another target project
   where another source may still provide it; no dropped name
   passes with no query. Derivation is narrower than judging: dropped names
-  derive only from the `standard`/`x86_64` target graph (the
-  cell the `build-cycle` leg judges) and the candidate entry
-  read on `x86_64`; a name provided only outside that cell —
-  an aarch64-only or non-`standard` subpackage — and a target
+  derive only from the `standard` target graph on the judged
+  arch (the cell the `build-cycle` leg judges) and the
+  candidate entry read on that arch; a name provided only
+  outside that cell — a subpackage only on the other arch or
+  in a non-`standard` repository — and a target
   entry absent from a populated graph (a package new to the
   target) derive no drop and are outside the judged scope,
   even with dependents in judged cells; an empty target
