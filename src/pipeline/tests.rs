@@ -13255,6 +13255,71 @@ fn poll_maintained_scope_broad_flag_needs_no_lookup() {
 }
 
 #[test]
+fn poll_maintained_scope_leap_only_needs_no_lookup() {
+    // No Factory target: the Factory maintainer scope bounds
+    // nothing, so the pass resolves no login for it — a
+    // missing login does not fail a Leap-only pass either.
+    // The Leap sweep is bounded by the maintained Leap set
+    // in the watcher instead.
+    let leap_only = Config {
+        targets: vec![Target::Leap {
+            version: "16.0".to_string(),
+        }],
+        ..Config::default()
+    };
+    assert_eq!(
+        poll_maintained_login(&leap_only, None, Some("alice")).unwrap(),
+        None
+    );
+    assert_eq!(poll_maintained_login(&leap_only, None, None).unwrap(), None);
+    // Factory beside Leap still resolves the maintainer
+    // scope for the Factory poll.
+    let factory_and_leap = Config {
+        targets: vec![
+            Target::Factory,
+            Target::Leap {
+                version: "16.0".to_string(),
+            },
+        ],
+        ..Config::default()
+    };
+    assert_eq!(
+        poll_maintained_login(&factory_and_leap, None, Some("alice")).unwrap(),
+        Some("alice".to_string())
+    );
+    // An empty target list is a hand-built config reading as
+    // Factory alone (see `Config::target`), so it resolves
+    // the same way.
+    let empty_targets = Config {
+        targets: Vec::new(),
+        ..Config::default()
+    };
+    assert_eq!(
+        poll_maintained_login(&empty_targets, None, Some("alice")).unwrap(),
+        Some("alice".to_string())
+    );
+}
+
+#[test]
+fn poll_maintained_scope_leap_only_spends_no_factory_reads() {
+    let http = crate::http::FakeHttpClient::new();
+    let obs = crate::test_support::test_obs_client(&http);
+    let factory = crate::factory::FactoryClient::new(&obs);
+    let config = Config {
+        targets: vec![Target::Leap {
+            version: "16.0".to_string(),
+        }],
+        ..Config::default()
+    };
+    let scope = resolve_poll_maintained_packages_for_obs(&factory, &obs, None, None, &config, None)
+        .unwrap();
+    assert_eq!(scope.maintained, None);
+    assert!(scope.git_failures.is_empty());
+    assert_eq!(scope.factory_packages, None);
+    assert!(http.gets().is_empty() && http.authed_gets().is_empty());
+}
+
+#[test]
 fn poll_maintained_scope_resolves_once_for_the_default() {
     let config = Config::default();
     assert_eq!(

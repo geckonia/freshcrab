@@ -33,8 +33,12 @@ fail-closed — the public part of a package carrying an
 embargoed listing beside it included; only the embargoed
 hold still lands, unless a noted auth rejection during
 the maintained read breaks the sweep first, in which case
-the hold lands on the next clean cycle). Leap 15.6 is
-end-of-life and refused as a target. A non-empty operator
+the hold lands on the next clean cycle). A config with
+no Factory target resolves no Factory maintainer scope
+and fetches no Factory package list: the sweep list is
+the listed Leap packages, and discovered packages
+inside the maintained set join it in the watcher.
+Leap 15.6 is end-of-life and refused as a target. A non-empty operator
 `leap_cves:`
 list stays required: discovery covers changes since its
 bootstrap window, not history.

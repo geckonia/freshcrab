@@ -277,6 +277,82 @@ fn leap_discovery_queues_embargoed_entry_held() {
 }
 
 #[test]
+fn leap_only_empty_packages_spends_no_factory_scope_reads() {
+    // A Leap-only pass with no explicit package list bounds
+    // its sweep by the listed Leap packages and the
+    // maintained Leap set: it resolves no Factory
+    // maintainer scope and fetches no Factory package list,
+    // with or without `watch_all_packages` (the broad flag
+    // names Factory, which this config does not target).
+    for watch_all_packages in [false, true] {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let fake = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.changes",
+                "- Update to 1.9.\n",
+            );
+        let obs = crate::test_support::test_obs_client(&fake);
+        let factory = FactoryClient::new(&obs);
+        let live = DryRun::new(false);
+        let leap_cves = vec![crate::config::LeapCve {
+            package: "foo".to_string(),
+            cve: "CVE-2026-12345".to_string(),
+            embargoed: true,
+        }];
+        let watcher = Watcher::new(&fake, factory, None, &live)
+            .with_target(Target::Leap {
+                version: "16.0".to_string(),
+            })
+            .with_leap_cves(leap_cves.clone())
+            .with_leap_scope_bound(crate::watcher::LeapScopeBound::Maintained {
+                exclusions: Vec::new(),
+            });
+        let config = Config {
+            report_only: false,
+            packages: Vec::new(),
+            watch_all_packages,
+            targets: vec![Target::Leap {
+                version: "16.0".to_string(),
+            }],
+            leap_cves,
+            testing: true,
+            ..Config::default()
+        };
+        let discovery = discover_updates(
+            &obs,
+            &factory,
+            &watcher,
+            &config,
+            &mut queue,
+            None,
+            &live,
+            Sweep::OneShot,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(discovery.maintained, None);
+        assert_eq!(discovery.entries.len(), 1);
+        assert!(queue.entries()[0].embargoed);
+        let reads: Vec<String> = fake.gets().into_iter().chain(fake.authed_gets()).collect();
+        assert!(
+            !reads.iter().any(|url| url.contains("search/package")
+                || url.contains("group?login")
+                || url.contains("_maintainership")
+                || url.ends_with("source/openSUSE:Factory")),
+            "Factory scope reads spent: {reads:?}"
+        );
+    }
+}
+
+#[test]
 fn leap_discovery_queues_security_entry_with_cves() {
     let dir = crate::test_support::test_tempdir().unwrap();
     let path = dir.path().join("queue.json");
