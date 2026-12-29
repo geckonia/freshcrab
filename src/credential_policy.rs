@@ -764,19 +764,14 @@ fn accept_verdict_detail(
 }
 
 fn accept_not_proven(detail: String) -> Vec<crate::releaser::GateVerdict> {
-    [
-        "installcheck",
-        "build-cycles",
-        "duplicated-binaries",
-        "downgrade-guard",
-    ]
-    .iter()
-    .map(|gate| crate::releaser::GateVerdict {
-        gate: gate.to_string(),
-        verdict: crate::releaser::GateVerdictKind::NotProven,
-        detail: crate::releaser::clean_forge_error(&detail),
-    })
-    .collect()
+    crate::releaser::ACCEPT_GATES
+        .iter()
+        .map(|gate| crate::releaser::GateVerdict {
+            gate: gate.to_string(),
+            verdict: crate::releaser::GateVerdictKind::NotProven,
+            detail: crate::releaser::clean_forge_error(&detail),
+        })
+        .collect()
 }
 
 /// The single submit action an accept judges: source and
@@ -969,6 +964,7 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                 let mut rows = Vec::new();
                 let mut partial = false;
                 let mut reads_ok = 0usize;
+                let mut failures: Vec<String> = Vec::new();
                 for name in names {
                     match gateway.published_binary_sources(&target_project, "standard", name) {
                         Ok((found, complete)) => {
@@ -976,7 +972,15 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                             rows.extend(found);
                             partial |= !complete;
                         }
-                        Err(_) => partial = true,
+                        Err(error) => {
+                            partial = true;
+                            failures.push(format!(
+                                "published-binary search for {name} in {target_project}/standard failed ({error})"
+                            ));
+                            if error.kind() == ErrorKind::AuthFailed {
+                                break;
+                            }
+                        }
                     }
                 }
                 let listing = if reads_ok == 0 {
@@ -986,11 +990,19 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                 } else {
                     crate::duplicated_binaries::RepoListing::Complete(rows)
                 };
-                crate::duplicated_binaries::duplicated_binaries_outcome(
+                let outcome = crate::duplicated_binaries::duplicated_binaries_outcome(
                     std::slice::from_ref(&target_package),
                     Some(&candidate),
                     &listing,
-                )
+                );
+                match outcome {
+                    CheckOutcome::Unknown { reason } if !failures.is_empty() => {
+                        CheckOutcome::Unknown {
+                            reason: format!("{}; {reason}", failures.join("; ")),
+                        }
+                    }
+                    outcome => outcome,
+                }
             }
             Err(error) => CheckOutcome::Unknown {
                 reason: format!("candidate binaries unreadable: {error}"),
@@ -1024,7 +1036,11 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                                 ));
                                 break;
                             }
-                            _ => {}
+                            _ => {
+                                last_error = Some(format!(
+                                    "{source_project}/{repository} build dependencies name no {source_package}"
+                                ));
+                            }
                         }
                     }
                     Err(error) => last_error = Some(error.to_string()),
@@ -1052,7 +1068,8 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                 (_, None) => CheckOutcome::Unknown {
                     reason: format!(
                         "candidate build dependencies unreadable: {}",
-                        last_error.unwrap_or_else(|| "no entry".to_string())
+                        last_error
+                            .unwrap_or_else(|| format!("no repository named {source_package}"))
                     ),
                 },
             }
@@ -1062,8 +1079,12 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
             // Listing absence is a first submission; a
             // listed spec that cannot be read is unreadable
             // evidence, never absence.
-            let specs = |project: &str, package: &str| {
-                let listing = match gateway.source_files(project, package) {
+            let specs = |project: &str, package: &str, rev: Option<&geectl::obs::RevisionSpec>| {
+                let listing = match rev {
+                    Some(rev) => gateway.source_files_at_rev(project, package, rev),
+                    None => gateway.source_files(project, package),
+                };
+                let listing = match listing {
                     Ok(listing) => listing,
                     Err(error) if error.kind() == ErrorKind::NotFound => {
                         return Ok::<_, GeectlError>(None);
@@ -1073,19 +1094,24 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                 let mut files = Vec::new();
                 for name in listing
                     .keys()
-                    .filter(|name| name.to_ascii_lowercase().ends_with(".spec"))
+                    .filter(|name| crate::gates::is_spec_file(name))
                 {
                     files.push((
                         name.clone(),
-                        gateway.source_file(project, package, name, None)?,
+                        gateway.source_file(project, package, name, rev.cloned())?,
                     ));
                 }
                 Ok::<_, GeectlError>(Some(files))
             };
-            match specs(&source_project, &source_package) {
+            match geectl::obs::RevisionSpec::parse(source_rev.as_deref().unwrap_or_default())
+                .map_err(|error| error.to_string())
+                .and_then(|rev| {
+                    specs(&source_project, &source_package, Some(&rev))
+                        .map_err(|error| error.to_string())
+                }) {
                 Err(error) => (
                     CheckOutcome::Unknown {
-                        reason: format!("source specs unreadable: {error}"),
+                        reason: format!("source specs at the pinned revision unreadable: {error}"),
                     },
                     None,
                 ),
@@ -1106,7 +1132,7 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                     None,
                 ),
                 Ok(Some(new_files)) => {
-                    let base = match specs(&target_project, &target_package) {
+                    let base = match specs(&target_project, &target_package, None) {
                         Ok(files) => files,
                         Err(error) => {
                             return vec![

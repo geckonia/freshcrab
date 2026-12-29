@@ -362,10 +362,10 @@ impl ReleaserDecision {
         match self {
             ReleaserDecision::Accept { .. } => &[
                 "request-state",
-                "installcheck",
-                "build-cycles",
-                "duplicated-binaries",
-                "downgrade-guard",
+                ACCEPT_GATES[0],
+                ACCEPT_GATES[1],
+                ACCEPT_GATES[2],
+                ACCEPT_GATES[3],
             ],
             ReleaserDecision::Decline { .. } => &["request-state"],
             ReleaserDecision::Supersede { .. } => &["request-state", "superseding-request-state"],
@@ -584,6 +584,15 @@ fn validate_gates(gates: &[GateVerdict]) -> Result<(), ReleaserRefusal> {
     }
     Ok(())
 }
+
+/// The merged-repo accept gates, in audit order: the
+/// producer and judge share this list.
+pub(crate) const ACCEPT_GATES: [&str; 4] = [
+    "installcheck",
+    "build-cycles",
+    "duplicated-binaries",
+    "downgrade-guard",
+];
 
 /// One gate's verdict on a decision, as recorded in the
 /// audit trail. [`judge_gates`] produces the verdicts for
@@ -1195,21 +1204,12 @@ pub fn judge_gates(
             } else {
                 forge.map(|forge| forge.accept_gates(request))
             };
-            let unknown_stated = stated.as_deref().unwrap_or(&[]).iter().any(|verdict| {
-                ![
-                    "installcheck",
-                    "build-cycles",
-                    "duplicated-binaries",
-                    "downgrade-guard",
-                ]
-                .contains(&verdict.gate.as_str())
-            });
-            for gate in [
-                "installcheck",
-                "build-cycles",
-                "duplicated-binaries",
-                "downgrade-guard",
-            ] {
+            let unknown_stated = stated
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|verdict| !ACCEPT_GATES.contains(&verdict.gate.as_str()));
+            for gate in ACCEPT_GATES {
                 let matches: Vec<&GateVerdict> = stated
                     .as_deref()
                     .unwrap_or(&[])
@@ -1226,10 +1226,10 @@ pub fn judge_gates(
                     [] => verdict(
                         gate,
                         GateVerdictKind::NotProven,
-                        if state_failed {
-                            "merged-repo evidence not read: request-state did not pass".to_string()
-                        } else if forge.is_none() {
+                        if forge.is_none() {
                             "merged-repo evidence not read: no forge contact".to_string()
+                        } else if state_failed {
+                            "merged-repo evidence not read: request-state did not pass".to_string()
                         } else {
                             "forge stated no verdict for this gate".to_string()
                         },
@@ -2340,19 +2340,14 @@ mod tests {
                 .map(|(id, state)| (id.to_string(), Ok(state.to_string())))
                 .collect(),
             target: Some(Ok(true)),
-            accept: [
-                "installcheck",
-                "build-cycles",
-                "duplicated-binaries",
-                "downgrade-guard",
-            ]
-            .iter()
-            .map(|gate| GateVerdict {
-                gate: gate.to_string(),
-                verdict: GateVerdictKind::Pass,
-                detail: "judged clean".to_string(),
-            })
-            .collect(),
+            accept: ACCEPT_GATES
+                .iter()
+                .map(|gate| GateVerdict {
+                    gate: gate.to_string(),
+                    verdict: GateVerdictKind::Pass,
+                    detail: "judged clean".to_string(),
+                })
+                .collect(),
             ..FakeForge::default()
         }
     }
