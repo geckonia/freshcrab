@@ -23603,23 +23603,24 @@ mod tests {
 
     #[test]
     fn build_cycle_gate_partial_aarch64_fallback_still_judges() {
-        // Maintenance filing on an aarch64-only instance: one
-        // target graph has no aarch64 cell, the other reads.
-        // The readable graph's closing cycle fails beside the
-        // unread sibling graph, and an acyclic readable graph
-        // reads Unknown naming the unread one, never Pass.
+        // SLE incident filing on an aarch64-only instance: the
+        // proven update graph has no aarch64 cell, the SLE GA
+        // graph under it reads. The readable graph's closing
+        // cycle fails beside the unread sibling graph, and an
+        // acyclic readable graph reads Unknown naming the
+        // unread one, never Pass.
+        let sle = sle_incident_plan_fixture();
         let mut plan = factory_plan_with_instance("");
         plan.target = Target::Leap {
-            version: "15.6".to_string(),
+            version: "16.0".to_string(),
         };
-        let target = MaintenanceTarget::Gitea {
-            owner: "pool".to_string(),
-            repo: "foo".to_string(),
-            options: PrCreateOptions::new("me:foo-leap", "slfo-1.2", "foo").unwrap(),
-        };
+        plan.branch_project = Some(sle.target_project.clone());
+        plan.sle_incident = Some(sle.clone());
+        let target =
+            MaintenanceTarget::Obs(maintenance_incident_payload_from_plan(&plan, &sle).unwrap());
         let gateway_with = |candidate_deps: &[&str]| {
             let mut gateway = FakeObsGateway::new();
-            for project in ["openSUSE:Leap:15.6:Update", "openSUSE:Leap:15.6"] {
+            for project in ["SUSE:SLE-15-SP6:Update", "SUSE:SLE-15-SP6:GA"] {
                 gateway.build_dependencies_by_key.insert(
                     (
                         project.to_string(),
@@ -23635,8 +23636,8 @@ mod tests {
             }
             gateway.build_dependencies_by_key.insert(
                 (
-                    "home:scarabeus_iv".to_string(),
-                    "openSUSE_Leap_15.6_Update".to_string(),
+                    sle.target_project.clone(),
+                    "SUSE_SLE-15-SP6_Update".to_string(),
                     "x86_64".to_string(),
                     Some("foo".to_string()),
                 ),
@@ -23647,7 +23648,7 @@ mod tests {
             );
             gateway.build_dependencies_by_key.insert(
                 (
-                    "openSUSE:Leap:15.6:Update".to_string(),
+                    "SUSE:SLE-15-SP6:Update".to_string(),
                     "standard".to_string(),
                     "aarch64".to_string(),
                     None,
@@ -23659,7 +23660,7 @@ mod tests {
             );
             gateway.build_dependencies_by_key.insert(
                 (
-                    "openSUSE:Leap:15.6".to_string(),
+                    "SUSE:SLE-15-SP6:GA".to_string(),
                     "standard".to_string(),
                     "aarch64".to_string(),
                     None,
@@ -23668,8 +23669,8 @@ mod tests {
             );
             gateway.build_dependencies_by_key.insert(
                 (
-                    "home:scarabeus_iv".to_string(),
-                    "openSUSE_Leap_15.6_Update".to_string(),
+                    sle.target_project.clone(),
+                    "SUSE_SLE-15-SP6_Update".to_string(),
                     "aarch64".to_string(),
                     Some("foo".to_string()),
                 ),
@@ -23688,7 +23689,7 @@ mod tests {
         let CheckOutcome::Unknown { reason } = &outcome else {
             panic!("acyclic readable graph beside unread one: {outcome:?}");
         };
-        assert!(reason.contains("openSUSE:Leap:15.6:Update"), "{reason}");
+        assert!(reason.contains("SUSE:SLE-15-SP6:Update"), "{reason}");
     }
 
     #[test]
@@ -23780,10 +23781,11 @@ mod tests {
 
     #[test]
     fn build_cycle_gate_unread_target_graph_reads_unknown() {
-        // The maintenance target graph unread is partial
-        // evidence: the leg reads Unknown naming the unread
-        // graph, never Pass, and an auth failure on the graph
-        // read propagates instead of reading Unknown.
+        // The maintenance target graph unread on both judged
+        // arches is partial evidence: the leg reads Unknown
+        // naming the unread graph, never Pass, and an auth
+        // failure on the graph read propagates instead of
+        // reading Unknown.
         let mut plan = factory_plan_with_instance("");
         plan.target = Target::Leap {
             version: "16.0".to_string(),
@@ -23809,6 +23811,30 @@ mod tests {
                     "home:scarabeus_iv".to_string(),
                     "openSUSE_Leap_16.0".to_string(),
                     "x86_64".to_string(),
+                    Some("foo".to_string()),
+                ),
+                Ok(vec![cycle_pkg("foo", &[])]),
+            );
+            // The fallback arch reads no graph either: a
+            // readable aarch64 graph would answer instead, so
+            // the Unknown pin names both arches unread.
+            gateway.build_dependencies_by_key.insert(
+                (
+                    "openSUSE:Leap:16.0".to_string(),
+                    "standard".to_string(),
+                    "aarch64".to_string(),
+                    None,
+                ),
+                Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    "graph unavailable".to_string(),
+                )),
+            );
+            gateway.build_dependencies_by_key.insert(
+                (
+                    "home:scarabeus_iv".to_string(),
+                    "openSUSE_Leap_16.0".to_string(),
+                    "aarch64".to_string(),
                     Some("foo".to_string()),
                 ),
                 Ok(vec![cycle_pkg("foo", &[])]),
