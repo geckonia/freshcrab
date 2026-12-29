@@ -1,4 +1,6 @@
 # Daily base-image refresh for the latest release image.
+# Same concurrency group as the docker-image publish job:
+# a refresh and a release never publish at the same time.
 name: image-refresh
 on:
   schedule:
@@ -12,13 +14,13 @@ permissions:
   attestations: write
 
 concurrency:
-  group: image-refresh
+  group: docker-image-publish
   cancel-in-progress: false
   queue: max
 
 jobs:
   refresh:
-    uses: geckonia/shared-ci-actions/.github/workflows/image-refresh.yml@ddce58a15900f8f3166a0cedf8c3e23e3cf53107 # v3.6.0
+    uses: geckonia/shared-ci-actions/.github/workflows/image-refresh.yml@8b3463d7232f5ed69c45991f30ad14081656698d # v3.6.0
     with:
       image: ghcr.io/geckonia/freshcrab
       latest: false
