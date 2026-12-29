@@ -1451,7 +1451,7 @@ freshcrab status --in-flight [--json]
 
 `status --json` lists open items with their board phase, step,
 agent, blocker, ask, options, stale flag, journal and
-`batch_id`, plus the `batches` evidence records (members,
+`batch_id`, plus the `batches` records (members,
 proven members, branch subproject, combined stamp, verdict,
 pending filing, testing hold, SR id; absent legs `null`),
 counts, the budget breakdown, the queue/config/ledger/
@@ -1730,9 +1730,8 @@ The chained handover collector integration test
 covers the collect path in testing mode over simulated
 watcher output (requested, claimed, completion,
 verdict, collect, no-op recollect); no watcher logic
-runs in it. A live daemon run with a real watcher
-remains operator proof; correct this section from
-live evidence as it differs.
+runs in it, and a live daemon run with a real watcher
+is not covered.
 
 ## Cancel a worker or retry a cancelled update
 

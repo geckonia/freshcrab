@@ -865,8 +865,8 @@ tokens, verdict sidecar, completed attestation), then
 the daemon collector parks unattested, collects to
 pending, and recollects as a no-op, with wrong-tree
 and no-verdict negatives. No watcher logic runs in
-that test and there are no live OBS writes. A live
-daemon run with a real watcher remains operator proof.
+that test and there are no live OBS writes; a live
+daemon run with a real watcher is not covered.
 
 ## Updater queue
 
@@ -1662,87 +1662,53 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   reads UNKNOWN, never a proven Fail on
   unproven difference. Usrmerge aliases
   (`/bin`, `/sbin`, `/lib`, `/lib64` against their
-  `/usr` spellings) are one path. The exemption corpus
-  and the Factory snapshot candidate replay that measure
-  the false-positive / false-negative / snapshot-broken
-  / unproven rates live beside the judge
-  (`replay_candidate_set` and the on-demand
-  `factory_snapshot_candidate_replay` test, fed a pinned
-  primary+filelists dump whose file rows may carry a
-  recorded per-file identity object from the package
-  header, so an identity-enriched snapshot judges the
-  co-owned bucket instead of reading it unproven on
-  the repodata shape). An expected-Pass replay case
-  the judge Fails on breakage the snapshot already
-  carries - a requirement recorded in the snapshot that
-  nothing in it satisfies, or a candidate set verbatim
-  in the snapshot - counts snapshot-broken apart from
-  false positives, so the false-positive rate gates
-  judge regressions only; the judge outcome is
-  unchanged. Verbatim replay candidates can land in
-  snapshot-broken, so a zero false-positive count is
-  read beside the printed snapshot-broken list, not
-  as proof on its own. The widened replay (392 whole-source cases
-  against the pinned 52,997-binary snapshot, identity
-  enriched for the named co-owners) reads no false
-  positives and 59 unproven: 22 co-owned file identity
-  on unenriched rows and 37 unparsable capability
-  text;
-  capability names parse in the recorded distro shapes
-  (`locale(pkg:lang)`, `font(:lang=aa)`,
-  `mimehandler(image/jpeg)`, `application()`, nested
-  `bundled(...)` groups, `name:/path` file provides),
-  an unversioned provide satisfies a versioned
-  requirement by name, and an intra-source sibling
-  requirement resolves on the sibling provider. The
-  rich `with` `(A with B)`, whose sides are plain
-  capabilities, optionally versioned, is judged as
-  one requirement both of whose sides a single
-  provider binary must satisfy, never split across
-  two providers (the recorded same-name version
-  range `(name >= lo with name < hi)` is 2,370 of
-  the snapshot's rich requirements), beside a
-  parenthesised plain requirement, rich alternatives
-  `(alt or alt ...)` (250 recorded), rich `and`
+  `/usr` spellings) are one path. Capability names parse
+  in the recorded distro shapes (`locale(pkg:lang)`,
+  `font(:lang=aa)`, `mimehandler(image/jpeg)`,
+  `application()`, nested `bundled(...)` groups,
+  `name:/path` file provides), an unversioned provide
+  satisfies a versioned requirement by name, and an
+  intra-source sibling requirement resolves on the sibling
+  provider. The rich `with` `(A with B)`, whose sides are
+  plain capabilities, optionally versioned, is judged as
+  one requirement both of whose sides a single provider
+  binary must satisfy, never split across two providers
+  (the recorded same-name version range
+  `(name >= lo with name < hi)` is the same-name subcase),
+  beside a parenthesised plain requirement, rich
+  alternatives `(alt or alt ...)`, rich `and`
   `(A and B ...)`, a rich conditional
-  `(required if trigger)` (414 recorded), and a rich
-  conditional with an else branch
-  `(required if trigger else fallback)`, whose sides
-  are likewise plain capabilities, optionally
-  versioned: every `and` side is required through
-  any co-installable provider, split providers
-  included, one alternative satisfied by a
-  co-installable provider resolves an alternatives
-  requirement, no alternative satisfied is a proven
-  unresolved or dropped Fail, a conditional resolves
-  when its required capability resolves through a
-  co-installable provider or no provider of its
-  trigger exists in the judged set, and fails proven
-  only when the required capability is proven
+  `(required if trigger)`, and a rich conditional with an
+  else branch `(required if trigger else fallback)`, whose
+  sides are likewise plain capabilities, optionally
+  versioned: every `and` side is required through any
+  co-installable provider, split providers included, one
+  alternative satisfied by a co-installable provider
+  resolves an alternatives requirement, no alternative
+  satisfied is a proven unresolved or dropped Fail, a
+  conditional resolves when its required capability
+  resolves through a co-installable provider or no
+  provider of its trigger exists in the judged set, and
+  fails proven only when the required capability is proven
   unresolvable and the trigger definitely fires (the
-  requirer itself, or the candidate replacement
-  against a survivor requirer), a trigger provider
-  merely existing beside an unresolvable required
-  capability reading Unknown, and an else branch is
-  the requirement when no trigger provider exists,
-  the required branch is the requirement when the
-  trigger definitely fires, both branches resolving
-  resolves it whatever the trigger, both branches
-  proven unresolvable fails proven, and a trigger
-  merely existing beside one unresolvable branch
-  reads Unknown. An equality `with` or `and` side
-  binds its provider, so it is an exact-EVR pin; an
-  alternative, a conditional trigger, or an else
-  branch binds nothing. Every other rich shape
-  (nesting, a mixed shape, an else arm with no
-  trigger) still fails closed as unparsable text, as
-  do rich provides, conflicts and obsoletes. The
-  live grader
-  container proof is the on-demand
-  `live_container_grader_proof` test in `src/grader.rs`,
-  which spawns the production grader against a real tree
-  and records a bound verdict or NOT-PROVEN, never an
-  attested fallback. Empty, partial or unparsable
+  requirer itself, or the candidate replacement against a
+  survivor requirer), a trigger provider merely existing
+  beside an unresolvable required capability reading
+  Unknown, and an else branch is the requirement when no
+  trigger provider exists, the required branch is the
+  requirement when the trigger definitely fires, both
+  branches resolving resolves it whatever the trigger,
+  both branches proven unresolvable fails proven, and a
+  trigger merely existing beside one unresolvable branch
+  reads Unknown. An equality `with` or `and` side binds
+  its provider, so it is an exact-EVR pin; an alternative,
+  a conditional trigger, or an else branch binds nothing.
+  Every other rich shape (nesting, a mixed shape, an else
+  arm with no trigger) still fails closed as unparsable
+  text, as do rich provides, conflicts and obsoletes. The
+  live grader container run remains NOT-PROVEN
+  (https://github.com/geckonia/freshcrab/issues/1150).
+  Empty, partial or unparsable
   merged-repo evidence reads UNKNOWN, never Pass; the
   snapshot is read through geectl's candidate-only leaf
   (candidate succeeded cells beside the target snapshot

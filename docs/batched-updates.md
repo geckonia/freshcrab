@@ -13,14 +13,14 @@ order through the shared branch subproject under the batch
 lock, each member keeping its own gate stamp and OCR verdict,
 and the batch files as one multi-action submit request under
 one pending filing, one action intent and one daily-SR-cap
-slot. Step 7 is fake-proven (grouping, exclusive dispatch,
-safe split, hold-all, testing hold and approval, one
-multi-action filing with the SR mirrored to members); the
-live testing-mode proof — a small real batch with
+slot. A live batch run — a small real batch with
 `batch_min_size` lowered, then a full-size release in testing
-mode — remains. A lab proving the route lowers
-`batch_min_size` explicitly; the first full-size run stays in
-testing mode until a human approves the exact batch stamp.
+mode — remains NOT-PROVEN
+(https://github.com/geckonia/freshcrab/issues/1184,
+https://github.com/geckonia/freshcrab/issues/1225). A lab
+config lowers `batch_min_size` explicitly; the first
+full-size run stays in testing mode until a human approves
+the exact batch stamp.
 
 ## Current state
 
@@ -344,68 +344,32 @@ Every escalation and decide action on a batch names the release key,
 the member count, and the blocking member where there is one, so triage
 never has to reconstruct the set.
 
-## 8. Verification
+## 8. Current limits
 
-The proof is a small real batch in testing mode before any large one:
-three to five packages in one devel project moving between the same two
-versions, grouped by the real signals (the minimum-size default is
-lowered in that lab's config for the proof), run end to end — one
-subproject holding all members, one worker run, per-package stamps, one
-combined OCR verdict, one pending filing with every member as a source
-package, held by testing mode for human review, then approved and filed
-as one multi-action submission. The checks that must be observed, not
-assumed: the daily cap moves by one, the observer reservation is the
-scaled estimate, the SR id lands on every member, and no member was
-dispatched solo at any point. The split path and the hold-all path are
-proven against fakes (a member build failure with and without a
-dependent), not live. Only after the small batch files clean does the
-route take a full-size coordinated release, still in testing mode for
-its first run.
+The batch route has not run live end to end: a small real
+batch in testing mode, then a full-size coordinated release
+in testing mode, remain NOT-PROVEN
+(https://github.com/geckonia/freshcrab/issues/1184). The
+legs that run must show are one branch subproject holding
+all members, one worker run, per-package stamps, one
+combined verdict, one pending filing held by testing mode,
+the stamp-bound `approve-testing` filing one multi-action
+SR, the daily cap moving by one, the scaled observer
+reservation, the SR id on every member, and no solo
+dispatch. Split and hold-all behaviour is pinned by unit
+tests over fakes, not by a live run. Route mechanics
+against a local or home-project OBS instance are likewise
+NOT-PROVEN until run
+(https://github.com/geckonia/freshcrab/issues/1225), and
+the live grader remains NOT-PROVEN
+(https://github.com/geckonia/freshcrab/issues/1150).
 
-The local route is tests/local-obs-batch/ in this repo: it
-consumes the geectl consumer-harness env file (a local OBS + Gitea
-stack seeding three packages), refuses any non-loopback OBS base
-before any request, seeds a marker-checked local
-openSUSE:Factory with devel linkage to consumer-devel, registers
-the acting login's SSH key on the local instance (a local OBS
-without SSH-signature support records that stage NOT-PROVEN),
-generates the lab config below with a mechanics-only external
-stub agent, runs the daemon bounded in testing mode, and judges
-every leg from status --json into an evidence record where
-absent legs read NOT-PROVEN; the filed capture must name the
-held batch, the reservation must be the exact scaled estimate
-committed for exactly the members, and the one multi-action SR
-is proven by reading the filed request back from the local
-instance, never from its id in status alone. Route
-mechanics are NOT-PROVEN until that harness run completes against the local stack; the
-live batch and live grader remain NOT-PROVEN until run live.
-
-The lab run needs, on the daemon host itself: OBS credentials the
-daemon can act with (status reads degraded with no scannable
-instance without them, and no batch leg runs), a finite observer
-budget, an agent section whose model can finish a worker run and a
-grade without a provider rate limit refusing mid-run, and a
-candidate set the grouping signals actually form — three to five
-pending routine entries in one devel project moving between the
-same two versions, named explicitly in the lab config's `packages`
-list with `batch_min_size` lowered to fit, `testing: true`,
-`report_only: false`, `dry_run: false`, concurrency 1 and a daily
-SR cap of 1. The evidence record names the batch id, the branch
-subproject, the per-member filing trees (the combined batch stamp
-recomputes from them), the combined verdict, the pending filing,
-the one worker run (spawn run id and finished state), the
-daily-SR-cap count and the scaled observer reservation amount
-with its committed portion, and the SR id mirrored to every
-member (done members included) after the stamp-bound
-`approve-testing` decision files it; any leg that cannot run
-reads NOT-PROVEN in the record, never attested from the fake
-proof. The record reads from `freshcrab status` (the batches
-section, with the held, escalated and in-progress sections
-carrying the batch beside the solo items in the same state) and
-`status --json` (the `batches` array, absent legs `null`, plus
-`sr_id` on the open member items), beside the budget section's
-reservation and spend rows — never from the raw queue store. The full-size run repeats the same record at the
-default minimum before the route leaves testing mode.
+`status --json` carries the batch record (batch id, branch
+subproject, per-member filing trees, combined stamp,
+verdict, pending filing, worker run, daily-SR-cap count,
+scaled observer reservation and its committed portion, SR
+id mirrored to every member) with absent legs `null`; the
+text view carries the same record in the batches section.
 
 ## Implementation order
 
@@ -423,8 +387,8 @@ default minimum before the route leaves testing mode.
    mirrored to members.
 6. Failure classes: retry, safe split, hold-all escalation, decide
    actions.
-7. Testing-mode proof with a small real batch, then a full-size
-   release in testing mode.
+7. Testing-mode run with a small real batch, then a full-size
+   release in testing mode (NOT-PROVEN, #1184).
 
 ## Decisions
 
@@ -432,8 +396,8 @@ default minimum before the route leaves testing mode.
   share threshold needs the devel project's whole outdated set,
   which grouping does not read; the version pair inside one
   devel project at size 8 is evidence enough. The minimum is
-  configurable (`batch_min_size`) so a lab proof lowers it and
-  an operator can raise it.
+  configurable (`batch_min_size`) so a lab config lowers it
+  and an operator can raise it.
 - Exclusive dispatch: a batch takes the whole remaining
   dispatch set at any size. A slot-count rule for small batches
   adds a second concurrency model for a case the minimum size
