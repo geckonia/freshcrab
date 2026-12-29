@@ -37079,6 +37079,103 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn fold_collect_report_adds_every_count_and_appends_outcomes() {
+        let outcome = |package: &str| DispatchEntryOutcome {
+            package: package.to_string(),
+            forge: "obs".to_string(),
+            instance: String::new(),
+            outcome: "stuck".to_string(),
+            reason: String::new(),
+            sr_id: None,
+            forward: false,
+        };
+        let mut report = DispatchReport {
+            dispatched: 2,
+            filed: 3,
+            planned: 5,
+            skipped: 7,
+            cap_stopped: 11,
+            escalated: 13,
+            save_failed: true,
+            review_classification: None,
+            stuck: 17,
+            parked: 19,
+            held: 23,
+            cap_remaining: Some(29),
+            dispatch_by_forge: BTreeMap::from([(
+                "obs/".to_string(),
+                crate::dispatcher::ForgeDispatchCounts {
+                    dispatched: 2,
+                    skipped: 3,
+                    cap_stopped: 5,
+                },
+            )]),
+            outcomes: vec![outcome("before")],
+        };
+        let collect = DispatchReport {
+            dispatched: 31,
+            filed: 37,
+            planned: 41,
+            skipped: 43,
+            cap_stopped: 47,
+            escalated: 53,
+            save_failed: true,
+            review_classification: None,
+            stuck: 59,
+            parked: 61,
+            held: 67,
+            cap_remaining: Some(71),
+            dispatch_by_forge: BTreeMap::from([
+                (
+                    "obs/".to_string(),
+                    crate::dispatcher::ForgeDispatchCounts {
+                        dispatched: 31,
+                        skipped: 37,
+                        cap_stopped: 41,
+                    },
+                ),
+                (
+                    "obs/other".to_string(),
+                    crate::dispatcher::ForgeDispatchCounts {
+                        dispatched: 43,
+                        skipped: 47,
+                        cap_stopped: 53,
+                    },
+                ),
+            ]),
+            outcomes: vec![outcome("after")],
+        };
+
+        fold_collect_report(&mut report, collect);
+
+        assert_eq!(report.dispatched, 33);
+        assert_eq!(report.filed, 40);
+        assert_eq!(report.planned, 46);
+        assert_eq!(report.skipped, 50);
+        assert_eq!(report.cap_stopped, 58);
+        assert_eq!(report.escalated, 66);
+        assert!(report.save_failed);
+        assert_eq!(report.stuck, 76);
+        assert_eq!(report.parked, 80);
+        assert_eq!(report.held, 90);
+        assert_eq!(report.cap_remaining, Some(29));
+        assert_eq!(report.dispatch_by_forge["obs/"].dispatched, 33);
+        assert_eq!(report.dispatch_by_forge["obs/"].skipped, 40);
+        assert_eq!(report.dispatch_by_forge["obs/"].cap_stopped, 46);
+        assert_eq!(report.dispatch_by_forge["obs/other"].dispatched, 43);
+        assert_eq!(report.dispatch_by_forge["obs/other"].skipped, 47);
+        assert_eq!(report.dispatch_by_forge["obs/other"].cap_stopped, 53);
+        assert_eq!(
+            report
+                .outcomes
+                .iter()
+                .map(|outcome| outcome.package.as_str())
+                .collect::<Vec<_>>(),
+            ["before", "after"]
+        );
+    }
+
+    #[test]
     fn poll_maintained_scope_cli_exception_does_not_admit_unrelated_work() {
         let config = Config::default();
         assert_eq!(
