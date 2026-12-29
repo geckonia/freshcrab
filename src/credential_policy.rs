@@ -860,6 +860,134 @@ fn duplicated_accept_outcome(
     }
 }
 
+/// Judge build cycles for an accept: the target graph with
+/// the candidate entry substituted, on one arch, never
+/// pooled. The judged cell is `standard`/`x86_64` where a
+/// non-empty target graph is readable there — that graph
+/// stands even when the candidate entry cannot be read, so
+/// the failure stays Unknown. Only when no non-empty
+/// `x86_64` graph is readable (an aarch64-only instance
+/// carries no such cell) is the same evidence read on
+/// `aarch64`; a fallback that answers no better keeps the
+/// primary Unknown. An auth failure stops the read: further
+/// presentations would only repeat the refusal.
+type BuildDepsRead<'a> = dyn FnMut(&str, &str, &str, Option<&str>) -> Result<Vec<geectl::obs::PackageDeps>, GeectlError>
+    + 'a;
+
+fn build_cycles_accept_outcome(
+    source_project: &str,
+    source_package: &str,
+    target_project: &str,
+    target_package: &str,
+    allowlist: &[Vec<String>],
+    mut read: impl FnMut(
+        &str,
+        &str,
+        &str,
+        Option<&str>,
+    ) -> Result<Vec<geectl::obs::PackageDeps>, GeectlError>,
+) -> crate::gates::CheckOutcome {
+    use crate::gates::CheckOutcome;
+    let judge_arch = |arch: &str, read: &mut BuildDepsRead<'_>| -> (CheckOutcome, bool) {
+        let graph = match read(target_project, "standard", arch, None) {
+            Ok(graph) if !graph.is_empty() => graph,
+            Ok(_) => {
+                return (
+                    CheckOutcome::Unknown {
+                        reason: format!(
+                            "target build graph unreadable: {target_project}/standard/{arch} graph is empty"
+                        ),
+                    },
+                    false,
+                );
+            }
+            Err(error) => {
+                let auth = error.kind() == ErrorKind::AuthFailed;
+                return (
+                    CheckOutcome::Unknown {
+                        reason: format!("target build graph unreadable: {error}"),
+                    },
+                    auth,
+                );
+            }
+        };
+        let mut entry = None;
+        let mut last_error = None;
+        for repository in ["openSUSE_Factory", "openSUSE_Tumbleweed", "standard"] {
+            match read(source_project, repository, arch, Some(source_package)) {
+                Ok(entries) => {
+                    let mut matching = entries
+                        .into_iter()
+                        .filter(|entry| entry.name == source_package);
+                    match (matching.next(), matching.next()) {
+                        (Some(found), None) => {
+                            entry = Some(found);
+                            break;
+                        }
+                        (Some(_), Some(_)) => {
+                            last_error = Some(format!(
+                                "candidate build dependencies list {source_package} twice"
+                            ));
+                            break;
+                        }
+                        _ => {
+                            last_error = Some(format!(
+                                "{source_project}/{repository} build dependencies name no {source_package}"
+                            ));
+                        }
+                    }
+                }
+                Err(error) => {
+                    let auth = error.kind() == ErrorKind::AuthFailed;
+                    last_error = Some(error.to_string());
+                    if auth {
+                        break;
+                    }
+                }
+            }
+        }
+        match entry {
+            Some(entry) => {
+                let aliases = if source_package == target_package {
+                    Vec::new()
+                } else {
+                    vec![source_package.to_string()]
+                };
+                (
+                    crate::build_cycle::build_cycle_outcome(
+                        &graph,
+                        target_package,
+                        &entry.dependencies,
+                        &entry.subpackages,
+                        &aliases,
+                        allowlist,
+                    ),
+                    true,
+                )
+            }
+            None => (
+                CheckOutcome::Unknown {
+                    reason: format!(
+                        "candidate build dependencies unreadable: {}",
+                        last_error.unwrap_or_else(|| {
+                            format!(
+                                "no candidate repository supplied an entry for {source_package}"
+                            )
+                        })
+                    ),
+                },
+                true,
+            ),
+        }
+    };
+    let (primary, primary_stands) = judge_arch("x86_64", &mut read);
+    if primary_stands {
+        return primary;
+    }
+    let (fallback, fallback_stands) = judge_arch("aarch64", &mut read);
+    if fallback_stands { fallback } else { primary }
+}
+
 /// The single submit action an accept judges: source and
 /// target project/package. Any other request shape (no
 /// action, several actions, a non-submit action, a submit
@@ -1052,73 +1180,16 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
         };
         // Build cycles in the target graph with the
         // candidate's resolved dependencies substituted.
-        let build_cycles = {
-            let graph = gateway.build_dependencies(&target_project, "standard", "x86_64", None);
-            let mut entry = None;
-            let mut last_error = None;
-            for repository in ["openSUSE_Factory", "openSUSE_Tumbleweed", "standard"] {
-                match gateway.build_dependencies(
-                    &source_project,
-                    repository,
-                    "x86_64",
-                    Some(&source_package),
-                ) {
-                    Ok(entries) => {
-                        let mut matching = entries
-                            .into_iter()
-                            .filter(|entry| entry.name == source_package);
-                        match (matching.next(), matching.next()) {
-                            (Some(found), None) => {
-                                entry = Some(found);
-                                break;
-                            }
-                            (Some(_), Some(_)) => {
-                                last_error = Some(format!(
-                                    "candidate build dependencies list {source_package} twice"
-                                ));
-                                break;
-                            }
-                            _ => {
-                                last_error = Some(format!(
-                                    "{source_project}/{repository} build dependencies name no {source_package}"
-                                ));
-                            }
-                        }
-                    }
-                    Err(error) => last_error = Some(error.to_string()),
-                }
-            }
-            match (graph, entry) {
-                (Ok(graph), Some(entry)) => {
-                    let aliases = if source_package == target_package {
-                        Vec::new()
-                    } else {
-                        vec![source_package.clone()]
-                    };
-                    crate::build_cycle::build_cycle_outcome(
-                        &graph,
-                        &target_package,
-                        &entry.dependencies,
-                        &entry.subpackages,
-                        &aliases,
-                        &self.releaser_build_cycle_allowlist,
-                    )
-                }
-                (Err(error), _) => CheckOutcome::Unknown {
-                    reason: format!("target build graph unreadable: {error}"),
-                },
-                (_, None) => CheckOutcome::Unknown {
-                    reason: format!(
-                        "candidate build dependencies unreadable: {}",
-                        last_error.unwrap_or_else(|| {
-                            format!(
-                                "no candidate repository supplied an entry for {source_package}"
-                            )
-                        })
-                    ),
-                },
-            }
-        };
+        let build_cycles = build_cycles_accept_outcome(
+            &source_project,
+            &source_package,
+            &target_project,
+            &target_package,
+            &self.releaser_build_cycle_allowlist,
+            |project, repository, arch, package| {
+                gateway.build_dependencies(project, repository, arch, package)
+            },
+        );
         // Downgrade guard over the spec EVRs both sides.
         let (downgrade, downgrade_pass_detail) = {
             // Listing absence is a first submission; a
@@ -1416,6 +1487,145 @@ mod tests {
             !verdict.detail.starts_with("published-binary search"),
             "verdict reason precedes bounded search detail: {}",
             verdict.detail
+        );
+    }
+
+    fn cycle_pkg(name: &str, deps: &[&str]) -> geectl::obs::PackageDeps {
+        geectl::obs::PackageDeps {
+            name: name.to_string(),
+            source: None,
+            dependencies: deps.iter().map(|dep| dep.to_string()).collect(),
+            subpackages: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn build_cycles_accept_falls_back_to_aarch64_graph() {
+        use crate::gates::CheckOutcome;
+        let mut arches = Vec::new();
+        let outcome = build_cycles_accept_outcome(
+            "devel:foo",
+            "foo",
+            "openSUSE:Factory",
+            "foo",
+            &[],
+            |project, _repository, arch, package| {
+                arches.push(arch.to_string());
+                if arch == "x86_64" {
+                    return Err(GeectlError::new(ErrorKind::NotFound, "no x86_64 cell"));
+                }
+                match package {
+                    None => Ok(vec![cycle_pkg("foo", &[]), cycle_pkg("bar", &["foo"])]),
+                    Some(_) if project == "devel:foo" => Ok(vec![cycle_pkg("foo", &["bar"])]),
+                    Some(_) => Ok(Vec::new()),
+                }
+            },
+        );
+        assert!(
+            matches!(outcome, CheckOutcome::Fail { .. }),
+            "aarch64 graph judges the closed cycle: {outcome:?}"
+        );
+        assert_eq!(arches.first().map(String::as_str), Some("x86_64"));
+        assert!(arches.iter().any(|arch| arch == "aarch64"));
+    }
+
+    #[test]
+    fn build_cycles_accept_readable_x86_64_graph_stands() {
+        use crate::gates::CheckOutcome;
+        let mut arches = Vec::new();
+        let outcome = build_cycles_accept_outcome(
+            "devel:foo",
+            "foo",
+            "openSUSE:Factory",
+            "foo",
+            &[],
+            |_project, _repository, arch, package| {
+                arches.push(arch.to_string());
+                match package {
+                    None => Ok(vec![cycle_pkg("foo", &[])]),
+                    Some(_) => Err(GeectlError::new(ErrorKind::NotFound, "no entry")),
+                }
+            },
+        );
+        assert!(
+            matches!(outcome, CheckOutcome::Unknown { .. }),
+            "candidate failure beside a readable graph stays Unknown: {outcome:?}"
+        );
+        assert!(
+            arches.iter().all(|arch| arch == "x86_64"),
+            "no arch swap beside a readable graph: {arches:?}"
+        );
+    }
+
+    #[test]
+    fn build_cycles_accept_auth_failure_stops_the_read() {
+        use crate::gates::CheckOutcome;
+        let mut calls = 0;
+        let outcome = build_cycles_accept_outcome(
+            "devel:foo",
+            "foo",
+            "openSUSE:Factory",
+            "foo",
+            &[],
+            |_project, _repository, _arch, _package| {
+                calls += 1;
+                Err(GeectlError::new(ErrorKind::AuthFailed, "refused"))
+            },
+        );
+        assert!(
+            matches!(outcome, CheckOutcome::Unknown { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(calls, 1, "auth failure stops the read");
+    }
+
+    #[test]
+    fn build_cycles_accept_empty_x86_64_graph_falls_back() {
+        use crate::gates::CheckOutcome;
+        let outcome = build_cycles_accept_outcome(
+            "devel:foo",
+            "foo",
+            "openSUSE:Factory",
+            "foo",
+            &[],
+            |_project, _repository, arch, package| {
+                if arch == "x86_64" {
+                    return Ok(Vec::new());
+                }
+                match package {
+                    None => Ok(vec![cycle_pkg("foo", &[]), cycle_pkg("bar", &["foo"])]),
+                    Some(_) => Ok(vec![cycle_pkg("foo", &["bar"])]),
+                }
+            },
+        );
+        assert!(
+            matches!(outcome, CheckOutcome::Fail { .. }),
+            "empty x86_64 graph judges on aarch64: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn build_cycles_accept_fallback_no_better_keeps_primary() {
+        use crate::gates::CheckOutcome;
+        let outcome = build_cycles_accept_outcome(
+            "devel:foo",
+            "foo",
+            "openSUSE:Factory",
+            "foo",
+            &[],
+            |_project, _repository, arch, _package| {
+                Err(GeectlError::new(
+                    ErrorKind::NotFound,
+                    format!("no {arch} cell"),
+                ))
+            },
+        );
+        let CheckOutcome::Unknown { reason } = outcome else {
+            panic!("both graphs unreadable stays Unknown: {outcome:?}");
+        };
+        assert!(
+            reason.contains("no x86_64 cell"),
+            "primary Unknown stands: {reason}"
         );
     }
 
