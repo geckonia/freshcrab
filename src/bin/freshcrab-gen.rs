@@ -492,7 +492,9 @@ mod tests {
         // help`: forty-six more, seventy-four in all.
         // `worker-egress-proxy` adds its page and the
         // `help worker-egress-proxy` page: seventy-six.
-        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 76);
+        // `releaser` adds its page and the `help releaser` page:
+        // seventy-eight.
+        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 78);
         assert_eq!(fs::read_dir(root.join("completions")).unwrap().count(), 4);
         assert!(root.join("man").join("freshcrab-ui.1").exists());
         assert!(root.join("completions").join("freshcrab-ui.bash").exists());
@@ -511,6 +513,9 @@ mod tests {
         let record_verdict_page =
             fs::read_to_string(root.join("man").join("freshcrab-record-verdict.1")).unwrap();
         assert!(record_verdict_page.contains("record-verdict"));
+        let releaser_page =
+            fs::read_to_string(root.join("man").join("freshcrab-releaser.1")).unwrap();
+        assert!(releaser_page.contains("releaser"));
         let help_page = fs::read_to_string(root.join("man").join("freshcrab-help.1")).unwrap();
         assert!(help_page.contains("freshcrab-help"));
         // The help page's SUBCOMMANDS references resolve: the nested
@@ -548,6 +553,7 @@ mod tests {
                 "freshcrab-help-gate-stamp-identity.1",
                 "freshcrab-help-gate-stamp-identity",
             ),
+            ("freshcrab-help-releaser.1", "freshcrab-help-releaser"),
         ] {
             let page = fs::read_to_string(root.join("man").join(name)).unwrap();
             assert!(page.contains(needle), "page {name} misses {needle}");
@@ -629,6 +635,8 @@ mod tests {
             "freshcrab-worker-obs.1",
             "freshcrab-help-worker-egress-proxy.1",
             "freshcrab-worker-egress-proxy.1",
+            "freshcrab-help-releaser.1",
+            "freshcrab-releaser.1",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -639,7 +647,7 @@ mod tests {
         run(root.clone()).unwrap();
         assert!(!root.join("man").join("freshcrab-old.1").exists());
         assert!(!root.join("completions").join("freshcrab.old.bash").exists());
-        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 76);
+        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 78);
         assert_eq!(fs::read_dir(root.join("completions")).unwrap().count(), 4);
     }
 }
