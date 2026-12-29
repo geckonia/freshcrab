@@ -1,5 +1,6 @@
 use super::*;
 
+/// How long a tripped auth breaker waits before a single probe
 /// cycle re-tests the same credentials. One hour: long enough
 /// that a rejected credential cannot trip a provider lockout by
 /// repetition, short enough that a lockout expiring on its own

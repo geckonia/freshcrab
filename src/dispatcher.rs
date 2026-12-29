@@ -122,7 +122,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 mod batch;
-/// The forge reads the dispatch gate needs and the bounded wait
 mod dispatch;
 
 #[allow(unused_imports, ambiguous_import_visibilities)]

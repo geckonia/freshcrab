@@ -1,5 +1,6 @@
 use super::*;
 
+/// Days a package must fail everywhere that counts before it is
 /// long-broken.
 pub const BROKEN_DURATION_DAYS: u64 = 90;
 

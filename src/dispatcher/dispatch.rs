@@ -1,5 +1,6 @@
 use super::*;
 
+/// The forge reads the dispatch gate needs and the bounded wait
 /// needs: the gate inputs
 /// for one queued package, built from the store's review records
 /// plus live OBS reads, and the devel-package build-results matrix

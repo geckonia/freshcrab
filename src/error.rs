@@ -500,6 +500,11 @@ mod tests {
             ("http status: 401", AuthRejectionKind::Http401),
             ("token rejected", AuthRejectionKind::TokenRejected),
             ("auth rejected", AuthRejectionKind::TokenRejected),
+            ("rejected the credentials", AuthRejectionKind::TokenRejected),
+            (
+                "authentication rejected: token rejected",
+                AuthRejectionKind::RunLevel,
+            ),
             (
                 "Permission denied (publickey).",
                 AuthRejectionKind::SshPublickey,

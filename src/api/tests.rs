@@ -1920,6 +1920,9 @@ fn api_handlers_log_through_the_bounded_audit_log() {
     // allowlist (accept is rate-limited separately).
     for (name, source) in [
         ("api.rs", include_str!("../api.rs")),
+        ("server.rs", include_str!("server.rs")),
+        ("routes.rs", include_str!("routes.rs")),
+        ("dto.rs", include_str!("dto.rs")),
         ("run_controls.rs", include_str!("run_controls.rs")),
         ("scope.rs", include_str!("scope.rs")),
         ("update_check.rs", include_str!("update_check.rs")),
@@ -1963,6 +1966,9 @@ fn audit_lines_name_the_peer_or_defer_as_detail() {
     ];
     for (name, source) in [
         ("api.rs", include_str!("../api.rs")),
+        ("server.rs", include_str!("server.rs")),
+        ("routes.rs", include_str!("routes.rs")),
+        ("dto.rs", include_str!("dto.rs")),
         ("run_controls.rs", include_str!("run_controls.rs")),
         ("scope.rs", include_str!("scope.rs")),
         ("update_check.rs", include_str!("update_check.rs")),
