@@ -25675,6 +25675,63 @@ fn review_stage_ready_suppressed_by_report_only() {
 }
 
 #[test]
+fn triage_comment_body_names_own_filing_security_and_excluded() {
+    let ruleset = shipped_ruleset();
+    let mut snapshot = base_snapshot();
+    let verdict = classify(&ruleset, &snapshot);
+    snapshot.author.is_own_filing = Some(true);
+    snapshot.package.is_security = Some(true);
+    let body = triage_comment_body(&snapshot, &verdict);
+    assert!(
+        body.contains("author: someone (freshcrab's own filing)"),
+        "{body}"
+    );
+    assert!(body.contains("package: foo (security update)"), "{body}");
+    snapshot.package.is_security = Some(false);
+    snapshot.package.is_excluded = Some(true);
+    let body = triage_comment_body(&snapshot, &verdict);
+    assert!(body.contains("package: foo (excluded)"), "{body}");
+    assert!(!body.contains("security update"), "{body}");
+    // Security wins over excluded when both hold.
+    snapshot.package.is_security = Some(true);
+    let body = triage_comment_body(&snapshot, &verdict);
+    assert!(body.contains("package: foo (security update)"), "{body}");
+    // Neither own filing nor maintainer renders the bare author.
+    snapshot.author.is_own_filing = Some(false);
+    snapshot.author.is_package_maintainer = Some(false);
+    let body = triage_comment_body(&snapshot, &verdict);
+    assert!(body.contains("author: someone\n"), "{body}");
+}
+
+#[test]
+fn record_is_parked_only_for_unchanged_escalated() {
+    let snapshot = base_snapshot();
+    let mut record = ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+    record.status = "escalated".to_string();
+    // No snapshot cannot prove a change: stays parked.
+    assert!(record_is_parked(&record, "1"));
+    record.signal_snapshot = Some(serde_json::to_value(&snapshot).unwrap());
+    record.escalation_fingerprint =
+        Some(classification_fingerprint("1", &snapshot, &record.binding));
+    assert!(record_is_parked(&record, "1"));
+    // A new ruleset version re-opens it.
+    assert!(!record_is_parked(&record, "2"));
+    // A moved fingerprint re-opens it.
+    record.escalation_fingerprint = Some("moved".to_string());
+    assert!(!record_is_parked(&record, "1"));
+    // No escalation fingerprint re-opens it.
+    record.escalation_fingerprint = None;
+    assert!(!record_is_parked(&record, "1"));
+    // An unparsable snapshot re-opens it.
+    record.signal_snapshot = Some(serde_json::json!("garbage"));
+    assert!(!record_is_parked(&record, "1"));
+    // A non-escalated record is never parked.
+    record.status = "open".to_string();
+    record.signal_snapshot = None;
+    assert!(!record_is_parked(&record, "1"));
+}
+
+#[test]
 fn triage_comment_body_has_no_ruleset_version() {
     let ruleset = shipped_ruleset();
     let snapshot = base_snapshot();
