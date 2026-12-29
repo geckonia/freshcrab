@@ -843,12 +843,14 @@ pub struct Config {
     pub review_accept_stage: bool,
     pub review_follow_up_stage: bool,
     /// The releaser role mode (`releaser_mode:`): disabled
-    /// by default, dry-run turns typed decisions into
-    /// would-do lines and writes nothing, and live refuses
-    /// at load — execution is not proven (see
+    /// by default, dry-run turns gate-passing typed
+    /// decisions into would-do lines and writes nothing to
+    /// the forge, and live executes gate-passing decline,
+    /// supersede, and rebuild decisions (accept refuses
+    /// until the merged-repo gates are wired; see
     /// `crate::releaser` and `docs/releaser.md`). A config
-    /// reload may move only toward disabled; enabling
-    /// dry-run takes a restart (see `ModeBoundary`).
+    /// reload may move only toward disabled; enabling a
+    /// less-safe mode takes a restart (see `ModeBoundary`).
     pub releaser_mode: ReleaserMode,
     /// The OBS projects the hygiene sweeps skip: an
     /// explicit exclusion list for exceptions. The swept projects
@@ -2758,11 +2760,8 @@ fn require_string(map: &serde_yaml::Mapping, name: &str) -> Result<String, Confi
     require_section_string(map, name, "")
 }
 
-/// The releaser mode: absent is disabled, `dry-run` is the
-/// only enabling value, and `live` refuses at load —
-/// execution is not proven, so a config asking for it
-/// fails instead of starting a daemon that claims a
-/// release authority it cannot exercise. A present empty
+/// The releaser mode: absent is disabled; `dry-run` and
+/// `live` are explicit operator opt-ins. A present empty
 /// value is a typo and refuses like any unknown spelling;
 /// only an absent key defaults.
 fn require_releaser_mode(map: &serde_yaml::Mapping) -> Result<ReleaserMode, ConfigError> {

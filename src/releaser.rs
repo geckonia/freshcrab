@@ -113,6 +113,18 @@ impl ReleaserMode {
         }
     }
 
+    /// The effective mode under the global dry-run
+    /// boundary: a global dry run caps live at dry-run, so
+    /// a live releaser config never executes from a
+    /// dry-run invocation; disabled and dry-run stand.
+    pub fn effective(self, global_dry_run: bool) -> Self {
+        if global_dry_run {
+            self.safer(ReleaserMode::DryRun)
+        } else {
+            self
+        }
+    }
+
     /// The safer of two modes, by rank.
     pub(crate) fn safer(self, other: Self) -> Self {
         if self.rank() <= other.rank() {
@@ -294,9 +306,7 @@ impl ReleaserDecision {
                 repository,
                 arch,
             } => {
-                format!(
-                    "releaser would rebuild {package} in {project} ({repository}/{arch})"
-                )
+                format!("releaser would rebuild {package} in {project} ({repository}/{arch})")
             }
         }
     }
@@ -313,10 +323,7 @@ impl ReleaserDecision {
                 format!("releaser accepted request {request}")
             }
             ReleaserDecision::Decline { request, reason } => {
-                format!(
-                    "releaser declined request {request}: {}",
-                    reason.trim()
-                )
+                format!("releaser declined request {request}: {}", reason.trim())
             }
             ReleaserDecision::Supersede {
                 request,
@@ -328,9 +335,7 @@ impl ReleaserDecision {
                 repository,
                 arch,
             } => {
-                format!(
-                    "releaser rebuilt {package} in {project} ({repository}/{arch})"
-                )
+                format!("releaser rebuilt {package} in {project} ({repository}/{arch})")
             }
         }
     }
@@ -350,12 +355,79 @@ impl ReleaserDecision {
                 "downgrade-guard",
             ],
             ReleaserDecision::Decline { .. } => &["request-state"],
-            ReleaserDecision::Supersede { .. } => {
-                &["request-state", "superseding-request-state"]
-            }
+            ReleaserDecision::Supersede { .. } => &["request-state", "superseding-request-state"],
             ReleaserDecision::Rebuild { .. } => &["rebuild-target"],
         }
     }
+}
+
+/// Build a typed decision from operator arguments: the
+/// kind names the decision and each kind requires exactly
+/// its own fields — a field another kind does not take is
+/// a usage error, never silently dropped, and a missing
+/// required field names itself. Shape validation is
+/// [`ReleaserDecision::validate`]'s, run here so a built
+/// decision is always well-formed.
+#[allow(clippy::too_many_arguments)]
+pub fn operator_decision(
+    kind: &str,
+    request: Option<&str>,
+    reason: Option<&str>,
+    superseded_by: Option<&str>,
+    project: Option<&str>,
+    package: Option<&str>,
+    repository: Option<&str>,
+    arch: Option<&str>,
+) -> Result<ReleaserDecision, String> {
+    let fields: [(&str, Option<&str>); 7] = [
+        ("--request", request),
+        ("--reason", reason),
+        ("--by", superseded_by),
+        ("--project", project),
+        ("--package", package),
+        ("--repository", repository),
+        ("--arch", arch),
+    ];
+    let required: &[&str] = match kind {
+        "accept" => &["--request"],
+        "decline" => &["--request", "--reason"],
+        "supersede" => &["--request", "--by"],
+        "rebuild" => &["--project", "--package", "--repository", "--arch"],
+        other => {
+            return Err(format!(
+                "unknown releaser decision {other:?}: expected accept, decline, supersede, or rebuild"
+            ));
+        }
+    };
+    for (name, value) in fields {
+        if required.contains(&name) && value.is_none() {
+            return Err(format!("releaser {kind} requires {name}"));
+        }
+        if !required.contains(&name) && value.is_some() {
+            return Err(format!("releaser {kind} does not take {name}"));
+        }
+    }
+    let decision = match kind {
+        "accept" => ReleaserDecision::Accept {
+            request: request.expect("required checked").to_string(),
+        },
+        "decline" => ReleaserDecision::Decline {
+            request: request.expect("required checked").to_string(),
+            reason: reason.expect("required checked").to_string(),
+        },
+        "supersede" => ReleaserDecision::Supersede {
+            request: request.expect("required checked").to_string(),
+            superseded_by: superseded_by.expect("required checked").to_string(),
+        },
+        _ => ReleaserDecision::Rebuild {
+            project: project.expect("required checked").to_string(),
+            package: package.expect("required checked").to_string(),
+            repository: repository.expect("required checked").to_string(),
+            arch: arch.expect("required checked").to_string(),
+        },
+    };
+    decision.validate().map_err(|refusal| refusal.to_string())?;
+    Ok(decision)
 }
 
 /// Why a decision did not execute.
@@ -651,9 +723,7 @@ impl AuditRecord {
             (Err(ReleaserRefusal::Invalid(detail)), _) => {
                 return Err(ReleaserRefusal::Invalid(detail.clone()));
             }
-            (Err(refusal), DecisionOutcome::Refused { reason }) => {
-                *reason == refusal.to_string()
-            }
+            (Err(refusal), DecisionOutcome::Refused { reason }) => *reason == refusal.to_string(),
             _ => false,
         };
         if !allowed {
@@ -681,9 +751,7 @@ pub fn record_decision(
     gates: Vec<GateVerdict>,
 ) -> Result<AuditRecord, ReleaserRefusal> {
     let outcome = match execute(mode, &decision, &gates) {
-        Ok(would) if mode == ReleaserMode::DryRun => {
-            DecisionOutcome::WouldDo { line: would.line }
-        }
+        Ok(would) if mode == ReleaserMode::DryRun => DecisionOutcome::WouldDo { line: would.line },
         Ok(_) => {
             return Err(ReleaserRefusal::Invalid(
                 "a live decision with passing gates executes through run_decision, \
@@ -963,7 +1031,6 @@ pub fn judge_and_record(
     Ok(record)
 }
 
-
 /// The forge surface a releaser decision judges and
 /// executes through: state reads for the gates, and the
 /// four decision writes. The OBS implementation is
@@ -978,8 +1045,8 @@ pub trait ReleaserForge {
     /// `superseded`, `deleted`), or why it could not be
     /// read.
     fn request_state(&self, request: &str) -> Result<String, String>;
-    /// Whether the rebuild cell exists, or why that could
-    /// not be read.
+    /// Whether the rebuild cell has a known build status,
+    /// or why that could not be read.
     fn rebuild_target(
         &self,
         project: &str,
@@ -1088,11 +1155,7 @@ pub fn judge_gates(
             request,
             superseded_by,
         } => vec![
-            state_gate(
-                "request-state",
-                request,
-                &["new", "review", "declined"],
-            ),
+            state_gate("request-state", request, &["new", "review", "declined"]),
             state_gate(
                 "superseding-request-state",
                 superseded_by,
@@ -1120,7 +1183,9 @@ pub fn judge_gates(
                     Ok(false) => verdict(
                         "rebuild-target",
                         GateVerdictKind::Fail,
-                        format!("{project}/{package} has no {repository}/{arch} cell"),
+                        format!(
+                            "{project}/{package} has no known {repository}/{arch} build status"
+                        ),
                     ),
                     Err(error) => verdict(
                         "rebuild-target",
@@ -1158,9 +1223,7 @@ pub fn run_decision(
     decision: ReleaserDecision,
     forge: Option<&dyn ReleaserForge>,
 ) -> Result<AuditRecord, String> {
-    decision
-        .validate()
-        .map_err(|refusal| refusal.to_string())?;
+    decision.validate().map_err(|refusal| refusal.to_string())?;
     let gates = judge_gates(
         if mode == ReleaserMode::Disabled {
             None
@@ -1171,9 +1234,7 @@ pub fn run_decision(
     );
     let judged = execute(mode, &decision, &gates);
     let outcome = match judged {
-        Ok(would) if mode == ReleaserMode::DryRun => {
-            DecisionOutcome::WouldDo { line: would.line }
-        }
+        Ok(would) if mode == ReleaserMode::DryRun => DecisionOutcome::WouldDo { line: would.line },
         Ok(_) => {
             // Live with every required gate passing: the
             // forge is present, because gates judged
@@ -1207,9 +1268,7 @@ pub fn run_decision(
         gates,
         outcome,
     };
-    record
-        .validate()
-        .map_err(|refusal| refusal.to_string())?;
+    record.validate().map_err(|refusal| refusal.to_string())?;
     append_audit_record(path, &record).map_err(|error| {
         if executed {
             format!("decision executed on the forge but its audit record failed: {error}")
@@ -1408,8 +1467,12 @@ mod tests {
         let before = entries(dir.path());
         let dry = crate::dry_run::DryRun::new(true);
         for decision in sample_decisions() {
-            let would =
-                execute(ReleaserMode::DryRun, &decision, &passing_gates_for(&decision)).unwrap();
+            let would = execute(
+                ReleaserMode::DryRun,
+                &decision,
+                &passing_gates_for(&decision),
+            )
+            .unwrap();
             assert_eq!(would.line, decision.plan_line());
             assert!(would.line.starts_with("releaser would "), "{}", would.line);
             dry.note(&would.line);
@@ -1591,7 +1654,12 @@ mod tests {
             reason: "x".repeat(4096),
         };
         assert!(
-            execute(ReleaserMode::DryRun, &at_bound, &passing_gates_for(&at_bound)).is_ok()
+            execute(
+                ReleaserMode::DryRun,
+                &at_bound,
+                &passing_gates_for(&at_bound)
+            )
+            .is_ok()
         );
     }
 
@@ -2095,10 +2163,7 @@ mod tests {
         );
         let section = status_section(ReleaserMode::Live);
         assert!(section.contains("mode: live\n"), "{section}");
-        assert!(
-            section.contains("accept refuses"),
-            "{section}"
-        );
+        assert!(section.contains("accept refuses"), "{section}");
         assert!(section.contains("gate-bound, audited"), "{section}");
     }
 
@@ -2160,14 +2225,8 @@ mod tests {
             (160, sample_decisions().remove(2)),
             (220, sample_decisions().remove(3)),
         ] {
-            let record = run_decision(
-                &path,
-                at,
-                ReleaserMode::Live,
-                decision,
-                Some(&forge),
-            )
-            .unwrap();
+            let record =
+                run_decision(&path, at, ReleaserMode::Live, decision, Some(&forge)).unwrap();
             assert!(
                 matches!(record.outcome, DecisionOutcome::Executed { .. }),
                 "{:?}",
@@ -2292,5 +2351,55 @@ mod tests {
             ..record
         };
         assert!(append_audit_record(&path, &forged).is_err());
+    }
+    #[test]
+    fn operator_decision_requires_exactly_its_fields() {
+        assert!(operator_decision("accept", Some("1"), None, None, None, None, None, None).is_ok());
+        assert!(
+            operator_decision("decline", Some("1"), None, None, None, None, None, None)
+                .unwrap_err()
+                .contains("--reason")
+        );
+        assert!(
+            operator_decision(
+                "accept",
+                Some("1"),
+                Some("why"),
+                None,
+                None,
+                None,
+                None,
+                None
+            )
+            .unwrap_err()
+            .contains("does not take --reason")
+        );
+        assert!(
+            operator_decision(
+                "rebuild",
+                None,
+                None,
+                None,
+                Some("p"),
+                Some("foo"),
+                None,
+                None
+            )
+            .unwrap_err()
+            .contains("--repository")
+        );
+        assert!(
+            operator_decision("merge", Some("1"), None, None, None, None, None, None)
+                .unwrap_err()
+                .contains("unknown releaser decision")
+        );
+        // The global dry-run boundary caps live only.
+        assert_eq!(ReleaserMode::Live.effective(true), ReleaserMode::DryRun);
+        assert_eq!(ReleaserMode::Live.effective(false), ReleaserMode::Live);
+        assert_eq!(
+            ReleaserMode::Disabled.effective(false),
+            ReleaserMode::Disabled
+        );
+        assert_eq!(ReleaserMode::DryRun.effective(false), ReleaserMode::DryRun);
     }
 }

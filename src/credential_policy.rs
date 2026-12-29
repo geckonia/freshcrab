@@ -706,6 +706,59 @@ impl<'a> SshObsClient<'a> {
     }
 }
 
+/// The releaser forge over OBS: state reads and decision
+/// writes through the guarded geectl leaves. Accept never
+/// forces past open reviews; the merged-repo gates refuse
+/// an accept before this write is reached until they are
+/// wired. Every presentation runs under the auth guard
+/// through the wrappers above.
+impl crate::releaser::ReleaserForge for SshObsClient<'_> {
+    fn request_state(&self, request: &str) -> Result<String, String> {
+        self.show_request(request)
+            .map(|request| request.state.name.as_str().to_string())
+            .map_err(|error| error.to_string())
+    }
+
+    fn rebuild_target(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        arch: &str,
+    ) -> Result<bool, String> {
+        self.build_status(project, package, repository, arch)
+            .map(|status| status.is_some())
+            .map_err(|error| error.to_string())
+    }
+
+    fn execute_decision(&self, decision: &crate::releaser::ReleaserDecision) -> Result<(), String> {
+        use crate::releaser::ReleaserDecision;
+        let live = geectl::obs::DryRun::new(false);
+        let result = match decision {
+            ReleaserDecision::Accept { request } => crate::error::guarded_geectl(|| {
+                self.inner
+                    .accept_request(request, "accepted by freshcrab releaser", false, &live)
+            }),
+            ReleaserDecision::Decline { request, reason } => {
+                crate::error::guarded_geectl(|| self.inner.decline_request(request, reason, &live))
+            }
+            ReleaserDecision::Supersede {
+                request,
+                superseded_by,
+            } => crate::error::guarded_geectl(|| {
+                self.inner.supersede_request(request, superseded_by, &live)
+            }),
+            ReleaserDecision::Rebuild {
+                project,
+                package,
+                repository,
+                arch,
+            } => self.rebuild_package(project, repository, arch, package, &live),
+        };
+        result.map_err(|error| error.to_string())
+    }
+}
+
 /// The SSH-only unified pull-request client: geectl's
 /// `PullRequestClient` behind the credential-policy gate.
 /// The OBS arm can only be a proven [`SshObsClient`], so no
