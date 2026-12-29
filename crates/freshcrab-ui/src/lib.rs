@@ -1075,7 +1075,7 @@ impl UiServer {
         }
         if let Some(Some(session_id)) =
             auth::cookie_value(request.cookie.as_deref(), auth::SESSION_COOKIE)
-            && let Some(csrf_token) = auth.session_csrf(&session_id, now)
+            && let Some(csrf_token) = auth.session_csrf(&session_id, remote, now)
         {
             return Ok(Caller::Session { csrf_token });
         }
@@ -1124,14 +1124,14 @@ impl UiServer {
         match (request.path.as_str(), request.method.as_str()) {
             ("/login", "GET") => {
                 // Already signed in: no second login form.
-                if self.session_caller(request, now).is_some() {
+                if self.session_caller(request, remote, now).is_some() {
                     return RawResponse::redirect("/");
                 }
                 let next = safe_next(query_value(request, "next"));
                 self.login_form(&next, None, secure, remote)
             }
             ("/login/basic", "GET") => {
-                if self.session_caller(request, now).is_some() {
+                if self.session_caller(request, remote, now).is_some() {
                     return RawResponse::redirect("/");
                 }
                 basic_login_page()
@@ -1146,10 +1146,18 @@ impl UiServer {
         }
     }
 
-    fn session_caller(&mut self, request: &HttpRequest, now: Instant) -> Option<Caller> {
+    fn session_caller(
+        &mut self,
+        request: &HttpRequest,
+        remote: Option<SocketAddr>,
+        now: Instant,
+    ) -> Option<Caller> {
         let auth = self.auth.as_mut()?;
         let session_id = auth::cookie_value(request.cookie.as_deref(), auth::SESSION_COOKIE)??;
-        auth.session_csrf(&session_id, now)
+        // Prefix-bound like authenticate: a session minted
+        // on another network does not bounce /login to the
+        // dashboard, it gets the sign-in form.
+        auth.session_csrf(&session_id, remote, now)
             .map(|csrf_token| Caller::Session { csrf_token })
     }
 
@@ -1426,10 +1434,17 @@ impl UiServer {
             let auth = self.auth.as_mut().expect("logout checked auth");
             let csrf_ok = presented.as_deref().is_some_and(|presented| {
                 session_ids.iter().any(|session_id| {
-                    auth.session_csrf(session_id, now)
-                        .is_some_and(|csrf_token| {
-                            freshcrab::constant_time_eq(presented.as_bytes(), csrf_token.as_bytes())
-                        })
+                    // Prefix-bound, except the attested
+                    // loopback caller, which may end a
+                    // remotely minted session on CSRF proof.
+                    let csrf = if loopback {
+                        auth.session_csrf_for_loopback(session_id, now)
+                    } else {
+                        auth.session_csrf(session_id, remote, now)
+                    };
+                    csrf.is_some_and(|csrf_token| {
+                        freshcrab::constant_time_eq(presented.as_bytes(), csrf_token.as_bytes())
+                    })
                 }) || (loopback
                     && auth::cookie_value(request.cookie.as_deref(), auth::LOOPBACK_CSRF_COOKIE)
                         .flatten()
@@ -1450,10 +1465,14 @@ impl UiServer {
             // refuses here and never falls through to Basic:
             // the session takes precedence, as on guarded
             // routes.
-            if session_ids
-                .iter()
-                .any(|session_id| auth.session_csrf(session_id, now).is_some())
-            {
+            if session_ids.iter().any(|session_id| {
+                if loopback {
+                    auth.session_csrf_for_loopback(session_id, now)
+                } else {
+                    auth.session_csrf(session_id, remote, now)
+                }
+                .is_some()
+            }) {
                 // Stale form (page rendered before a
                 // restart or session rotation): not a bare
                 // forbidden dead end. Back to the dashboard,
@@ -1526,9 +1545,12 @@ impl UiServer {
                 // Reuse a still-valid presented token so a
                 // second tab does not invalidate the first
                 // tab's meta token.
+                // Attested loopback chrome: the explicit
+                // prefix exception, only to show the logout
+                // form for a remotely minted session.
                 let live_session = auth::cookie_values(cookie, auth::SESSION_COOKIE)
                     .iter()
-                    .any(|id| auth.session_csrf(id, Instant::now()).is_some());
+                    .any(|id| auth.session_csrf_for_loopback(id, Instant::now()).is_some());
                 if let Some(Some(presented)) =
                     auth::cookie_value(cookie, auth::LOOPBACK_CSRF_COOKIE)
                     && auth.verify_loopback_csrf(&presented, SystemTime::now())
