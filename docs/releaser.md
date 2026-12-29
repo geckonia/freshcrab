@@ -138,7 +138,7 @@ dashboard's Releaser tab renders the same mode and
 execution wording plus that decision list, newest first.
 These are config and store reads; the tab offers no action.
 
-## Not proven
+## Not wired yet
 
 Accept execution (the merged-repo gate wiring), an
 autonomous daemon decision source, and live execution
