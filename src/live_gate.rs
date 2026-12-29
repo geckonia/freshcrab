@@ -217,10 +217,11 @@ impl LiveGate {
 }
 
 /// The gate capability token threaded to the acting entry
-/// points (submitter, cleanup enforcement): it carries the
-/// resolved [`LiveGate`] plus the exact inputs it resolved
-/// from, and answers every act predicate from that one
-/// resolution, so callers cannot re-derive a live boolean
+/// points (submitter, cleanup enforcement, rebuild
+/// triggering): it carries the resolved [`LiveGate`] plus
+/// the exact inputs it resolved from, and answers every act
+/// predicate from that one resolution, so callers cannot
+/// re-derive a live boolean
 /// from scattered `dry_run.live() && !report_only` formulas
 /// that drift (the testing-mode cleanup deletion was
 /// exactly that drift). The fields are private and the only
@@ -285,6 +286,14 @@ impl MayAct {
     /// dry-run and the kill switch all suppress deletions —
     /// testing work is real but nothing irreversible lands.
     pub fn may_enforce_cleanup(self) -> bool {
+        self.gate.may_file()
+    }
+
+    /// Leaf rebuild triggering may fire live rebuilds: live
+    /// only, like cleanup enforcement. Testing, report-only,
+    /// dry-run and the kill switch all keep triggering dry
+    /// (would-trigger only) despite an explicit `--live`.
+    pub fn may_trigger_rebuilds(self) -> bool {
         self.gate.may_file()
     }
 
@@ -416,6 +425,13 @@ mod tests {
         assert!(MayAct::resolve(&config(true, false), &dry, false).paused_or_report_only());
         assert!(!MayAct::resolve(&config(false, false), &dry, false).paused_or_report_only());
         assert!(!MayAct::resolve(&config(false, false), &live, true).paused_or_report_only());
+        // Rebuild triggering is live-only like cleanup
+        // enforcement: every brake suppresses it.
+        assert!(!testing.may_trigger_rebuilds());
+        assert!(!MayAct::resolve(&config(false, true), &live, false).may_trigger_rebuilds());
+        assert!(!MayAct::resolve(&config(false, false), &dry, false).may_trigger_rebuilds());
+        assert!(!MayAct::resolve(&config(true, false), &live, false).may_trigger_rebuilds());
+        assert!(MayAct::resolve(&config(false, false), &live, false).may_trigger_rebuilds());
         let live_token = MayAct::resolve(&config(false, false), &live, false);
         assert!(live_token.may_enforce_cleanup() && live_token.may_file());
     }

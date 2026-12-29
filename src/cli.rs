@@ -184,7 +184,7 @@ pub const HEARTBEAT_STEPS: &[&str] = &[
 /// Subcommands.
 #[derive(Debug, clap::Subcommand)]
 pub enum Commands {
-    /// run both project-hygiene sweeps over the resolved projects and print the findings as JSON; report-only unless --enforce
+    /// run both project-hygiene sweeps over the resolved projects and print the findings as JSON; report-only unless --enforce or --rebuild-trigger
     // Repeated here even though the root setting propagates to
     // subcommands: a repeated hygiene --config must stay last-wins
     // if the root ever drops it.
@@ -198,9 +198,17 @@ pub enum Commands {
         #[arg(long, value_name = "project")]
         project: Vec<String>,
 
-        /// print the dry-run leaf rebuild plan instead of the hygiene findings: stale succeeded leaf packages (dirty cell, no dependents in the cell), capped per project, as JSON. Plans only, never triggers a rebuild; cannot combine with --enforce
+        /// print the dry-run leaf rebuild plan instead of the hygiene findings: stale succeeded leaf packages (dirty cell, no dependents in the cell), capped per project, as JSON. Plans only, never triggers a rebuild; cannot combine with --enforce or --rebuild-trigger
         #[arg(long)]
         rebuild_plan: bool,
+
+        /// record stale-leaf observations in --rebuild-state and trigger rebuilds only for leaves observed stale at least 7 days apart and still stale, capped per project, as JSON. Dry-run by default (would-trigger only, state in the shadow fork); pass --live before hygiene for live triggers (--live is a top-level flag, not a hygiene flag; report_only and testing still keep triggering dry). Cannot combine with --enforce or --rebuild-plan
+        #[arg(long)]
+        rebuild_trigger: bool,
+
+        /// path to the rebuild observation state file recording stale-leaf sightings (required with --rebuild-trigger, must not end in .dry-run; dry-run reads/writes its .dry-run shadow fork)
+        #[arg(long, value_name = "path")]
+        rebuild_state: Option<String>,
 
         /// run the enforcement sweep instead of the report-only sweeps: delete/remove due entries after grace, with the same guards as the daemon path (open-requests guard, grace, delivery-gated notifications). Dry-run by default: first-seen and last-run state records in the shadow preview and deletions are would-do; pass --live before hygiene for live enforcement and deletions (--live is a top-level flag, not a hygiene flag).
         #[arg(long)]
@@ -1734,6 +1742,7 @@ mod tests {
                 project,
                 rebuild_plan,
                 enforce,
+                ..
             }) => {
                 assert!(!rebuild_plan);
                 assert_eq!(config, None);
@@ -1753,6 +1762,7 @@ mod tests {
                 project,
                 rebuild_plan,
                 enforce,
+                ..
             }) => {
                 assert!(!rebuild_plan);
                 assert_eq!(config, None);
@@ -1779,6 +1789,40 @@ mod tests {
         }
         let err = Cli::try_parse_from(["freshcrab", "hygiene", "--help"]).unwrap_err();
         assert!(err.to_string().contains("--rebuild-plan"));
+    }
+
+    #[test]
+    fn hygiene_rebuild_trigger_parses() {
+        let cli = Cli::try_parse_from([
+            "freshcrab",
+            "--live",
+            "hygiene",
+            "--rebuild-trigger",
+            "--rebuild-state",
+            "state.json",
+        ])
+        .unwrap();
+        assert!(cli.live);
+        match cli.command {
+            Some(Commands::Hygiene {
+                rebuild_plan,
+                rebuild_trigger,
+                rebuild_state,
+                enforce,
+                ..
+            }) => {
+                assert!(!rebuild_plan);
+                assert!(rebuild_trigger);
+                assert_eq!(rebuild_state.as_deref(), Some("state.json"));
+                assert!(!enforce);
+            }
+            _ => panic!("expected the hygiene subcommand"),
+        }
+        let err = Cli::try_parse_from(["freshcrab", "hygiene", "--help"]).unwrap_err();
+        let help = err.to_string();
+        assert!(help.contains("--rebuild-trigger"));
+        assert!(help.contains("--rebuild-state"));
+        assert!(help.contains("before hygiene"));
     }
 
     #[test]
@@ -1835,6 +1879,7 @@ mod tests {
                 project,
                 rebuild_plan,
                 enforce,
+                ..
             }) => {
                 assert!(!rebuild_plan);
                 assert_eq!(config.as_deref(), Some("c.yaml"));

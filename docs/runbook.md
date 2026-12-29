@@ -1820,6 +1820,39 @@ at 32 listed and 128 dependent checks per project, with truncated,
 non-leaf, and unproven counts. It plans only and never triggers a
 rebuild, and it cannot combine with `--enforce`.
 
+`freshcrab hygiene --rebuild-trigger --rebuild-state <path>` records
+each stale leaf sighting in the state file and triggers a rebuild
+only for a leaf observed stale at least 7 days apart and still
+stale, capped at 8 triggers per project per run. OBS marks dirty
+cells for re-scheduling and carries no dirty-since timestamp, so
+the recorded sightings are the persistence proof; a leaf that
+resolves on complete evidence forgets its clock, and incomplete
+(truncated/unproven) plans never prove absence. Dry-run is the
+default: would-trigger only, with state in the `<path>.dry-run`
+shadow fork seeded from the live file. Live triggering needs
+`--live` before `hygiene` (or `dry_run: false` resolved the usual
+CLI > env > config way) with `report_only` off and testing off:
+`report_only` (the default) and testing keep triggering dry
+despite `--live`, like `--enforce` — the run lists would-trigger
+leaves and records sightings in the resolved namespace (the live
+state file under `--live`, the shadow fork in dry-run), so the
+first week of live runs only accumulates sightings and triggers
+nothing. The state path must not end in `.dry-run`; that suffix
+names the shadow namespace and is refused in both modes, and a
+dry-run refuses to seed its shadow from a live file that is not a
+regular file instead of previewing empty. There is no time
+override flag; the run reads the real clock. A corrupt state file,
+a backwards clock, or any sweep failure refuses the whole run
+before anything triggers, and execution stops at the first trigger
+failure. Triggered leaves are forgotten and the store re-saved
+per project before the next project triggers, so a still-stale
+leaf starts a fresh 7-day clock instead of re-triggering. If
+that re-save fails, the report still prints (with
+`persist_error` naming the triggered leaves' re-trigger risk),
+later projects are not attempted, and the run exits 1; repair
+the store before the next live run, which may otherwise
+re-trigger those leaves.
+
 With no `--project` flag the projects come from the authenticated
 user's project-level maintainerships on OBS, listed once per run
 through geectl's membership list, minus the `hygiene_projects`
