@@ -922,6 +922,64 @@ fn effective_read_carries_byte_files_for_registry() {
 }
 
 #[test]
+fn effective_read_carries_service_bytes_and_duplicate_specs_skip_stale() {
+    // Differing duplicate spec copies ride the view
+    // under one plain name: the stale-changes rule
+    // reports skipped (unknown in the grading) instead
+    // of passing a `.changes` one copy builds. The
+    // `_service` text rides as bytes for the rule's
+    // defined-service read.
+    let read = effective_read(
+        vec![
+            (
+                "foo.spec".to_string(),
+                "Name: foo\nVersion: 1\n".to_string(),
+            ),
+            (
+                "_service:generate:foo.spec".to_string(),
+                "Name: bar\nVersion: 1\n".to_string(),
+            ),
+            ("bar.changes".to_string(), "entry".to_string()),
+            (
+                "_service".to_string(),
+                "<services><service name=\"generate\" mode=\"manual\"/></services>".to_string(),
+            ),
+        ],
+        Vec::new(),
+    );
+    assert_eq!(
+        read.view
+            .files()
+            .iter()
+            .filter(|(name, _content)| name == "foo.spec")
+            .count(),
+        2,
+        "{:?}",
+        read.view.files()
+    );
+    assert!(
+        read.view.file_bytes("_service").is_some(),
+        "the _service definition rides as bytes"
+    );
+    let registry = ValidatorRegistry::new();
+    let ctx = ValidationCtx::default();
+    let findings = registry.run(&read.view, None, ctx);
+    assert!(
+        !findings
+            .iter()
+            .any(|finding| finding.rule == "stale-changes-file"),
+        "{findings:?}"
+    );
+    let skipped = registry.skipped(&read.view, None, ctx);
+    assert!(
+        skipped.iter().any(
+            |skip| skip.starts_with("skipped: stale-changes:") && unjudged_validator_skip(skip)
+        ),
+        "{skipped:?}"
+    );
+}
+
+#[test]
 fn obs_stamp_inputs_defers_on_link_error_without_target() {
     // A `<linkinfo error="..."/>` without a project
     // parses to `linkinfo: None` with `link_error: Some`, and

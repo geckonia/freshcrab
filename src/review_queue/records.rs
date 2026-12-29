@@ -21,7 +21,7 @@ pub use stamp_keys::{ApprovalEvidence, ReviewQueue, fixable_holds, gitea_stamp_k
 
 #[cfg(test)]
 pub(crate) use record_types::{
-    MAX_VALIDATOR_FILE_BYTES, canonical_json, drop_differing_duplicate_byte_files,
+    MAX_VALIDATOR_FILE_BYTES, canonical_json, drop_differing_duplicate_byte_files, effective_read,
     listing_link_broken, obs_stamp_action, panic_payload_message, read_effective_package,
-    registry_downgrade_error_authorized,
+    registry_downgrade_error_authorized, unjudged_validator_skip,
 };

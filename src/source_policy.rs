@@ -7,12 +7,14 @@
 //! grading judge them before filing or acceptance instead of
 //! learning from the decline.
 //!
-//! Two neighbouring rules are not reimplemented here. Files no
+//! Neighbouring rules are not reimplemented here. Files no
 //! `Source:`/`Patch:` entry mentions are geectl's
-//! `SourceFilesValidator`, and the URL enforce comparison
+//! `SourceFilesValidator`, the URL enforce comparison
 //! (download each URL `Source:`, compare with the committed
-//! file) is geectl's `SourceUrlValidator`; callers run those
-//! beside this judge over the same view, so each rule has one
+//! file) is geectl's `SourceUrlValidator`, and a `.changes`
+//! file naming no built (sub)package (`45-stale-changes`) is
+//! geectl's `StaleChangesValidator`; callers run those beside
+//! this judge over the same view, so each rule has one
 //! definition. This module supplies the gate's committed side
 //! and downloader inputs for the URL validator.
 //!
@@ -29,15 +31,16 @@
 //! warning (`20-files-present-and-referenced`, upstream
 //! #102) in `SourceFilesValidator`/`SourceUrlValidator`,
 //! patches applied (`30-patches-applied`) in
-//! `PatchesAppliedValidator`, spec version shape
+//! `PatchesAppliedValidator`, stale `.changes`
+//! (`45-stale-changes`) in `StaleChangesValidator`, spec
+//! version shape
 //! (`50-spec-version`) and the deprecated `rust-packaging`
 //! requirement (`80-rust-enforce-audit-capability`) in
 //! `SpecShapeValidator`, and the changes sequence
 //! (`40-sequence-changes`) in the changelog validator.
 //! Ingested here, over the same names-and-contents view:
 //! keyring count and signature-without-keyring
-//! (`25-keyring-validate`), stale `.changes`
-//! (`45-stale-changes`), forbidden `%files` paths
+//! (`25-keyring-validate`), forbidden `%files` paths
 //! (`60-spec-filelist`), `baselibs.conf` references
 //! (`70-baselibs`), and the rust audit warnings
 //! (`80-rust-enforce-audit-capability`). Byte-judging
@@ -258,7 +261,6 @@ pub fn judge_source_policy(
     );
     judge_keyring(names, &effective, defined, &mut verdict);
     let specs = spec_views(kind, names, defined, contents, &duplicate_unknowns);
-    judge_stale_changes(names, &effective, defined, &specs, &mut verdict);
     judge_baselibs(
         kind,
         names,
@@ -368,13 +370,12 @@ fn judge_duplicate_plain_names(
 
 /// One spec of the view as the ingested rules read it: the
 /// geectl spec model's parse (one definition of `Name:`,
-/// subpackages, sources, and build requirements across the
+/// subpackages and build requirements across the
 /// gate and the filing check) beside the text itself.
 struct SpecView {
     file: String,
     name: Option<String>,
     subpackages: Vec<String>,
-    sources: Vec<String>,
     build_requires: Vec<String>,
     context_inexact: bool,
     text: String,
@@ -386,8 +387,6 @@ struct SpecView {
 struct SpecViews {
     read: Vec<SpecView>,
     unread: Vec<String>,
-    /// Any spec-shaped name in the listing at all.
-    any_spec: bool,
 }
 
 fn spec_views(
@@ -399,7 +398,6 @@ fn spec_views(
 ) -> SpecViews {
     let mut read = Vec::new();
     let mut unread = Vec::new();
-    let mut any_spec = false;
     // Effective spec copies group by plain name: identical
     // copies are one effective spec, and a duplicate whose
     // copies differ or went unread is ambiguous — no copy
@@ -418,7 +416,6 @@ fn spec_views(
         if text_stem(judged, ".spec").is_none() {
             continue;
         }
-        any_spec = true;
         match effective_plain_name(kind, name, defined) {
             Some(plain) => groups.entry(plain).or_default().push(name),
             None => unread.push(name.clone()),
@@ -442,7 +439,6 @@ fn spec_views(
                     file: (*chosen).clone(),
                     name: parsed.name,
                     subpackages: parsed.subpackages,
-                    sources: parsed.sources,
                     build_requires: parsed.build_requires,
                     context_inexact: parsed.context_inexact,
                     text: text.clone(),
@@ -451,11 +447,7 @@ fn spec_views(
             None => unread.push((*chosen).clone()),
         }
     }
-    SpecViews {
-        read,
-        unread,
-        any_spec,
-    }
+    SpecViews { read, unread }
 }
 
 /// Expand the spec's own name macro in one subpackage
@@ -584,78 +576,6 @@ fn judge_keyring(
     }
 }
 
-/// Upstream `45-stale-changes`: a `.changes` file naming
-/// no built (sub)package and mentioned by no `Source:`
-/// entry refuses. A `product_converter` service skips the
-/// rule upstream, so unknown defined services (an unread
-/// or malformed `_service` could define one) read unknown
-/// beside a stale candidate, as does a multibuild flavour
-/// name the text cannot expand — never a refusal on a
-/// name nobody judged.
-fn judge_stale_changes(
-    names: &BTreeSet<String>,
-    effective: &BTreeSet<String>,
-    defined: Option<&BTreeSet<String>>,
-    specs: &SpecViews,
-    verdict: &mut SourcePolicyVerdict,
-) {
-    if defined.is_some_and(|defined| defined.contains("product_converter")) {
-        return;
-    }
-    let changes: Vec<&String> = effective
-        .iter()
-        .filter(|name| text_stem(name, ".changes").is_some())
-        .collect();
-    if changes.is_empty() || !specs.any_spec {
-        return;
-    }
-    let Some(built) = built_names(specs) else {
-        verdict.unknown(
-            "the built (sub)package names are unjudged (unread or macro-bearing spec), so the stale-changes rule is unjudged"
-                .to_string(),
-        );
-        return;
-    };
-    for name in changes {
-        if verdict.findings_truncated() && verdict.unknowns_truncated() {
-            break;
-        }
-        let stem = text_stem(name, ".changes").expect("filtered on the suffix");
-        // The git-pool spelling equivalence applies to
-        // built names too: libfoo++ builds libfoo__.changes.
-        if built
-            .iter()
-            .any(|built| git_normalize(built) == git_normalize(stem))
-        {
-            continue;
-        }
-        let mentioned = specs
-            .read
-            .iter()
-            .flat_map(|spec| spec.sources.iter())
-            .any(|source| source.contains(name.as_str()));
-        if mentioned {
-            continue;
-        }
-        if defined.is_none() {
-            verdict.unknown(format!(
-                "{name} names no built (sub)package in the spec text, and the defined services are unknown, so a product_converter skip is unjudged and the stale-changes rule is unjudged for it"
-            ));
-            continue;
-        }
-        if names.contains("_multibuild") {
-            verdict.unknown(format!(
-                "{name} names no built (sub)package in the spec text, and _multibuild flavour names are unjudged, so the stale-changes rule is unjudged for it"
-            ));
-            continue;
-        }
-        verdict.finding(
-            "stale-changes-file",
-            format!("{name} is not a subpackage changes file, please remove"),
-        );
-    }
-}
-
 /// Upstream `70-baselibs`: every package reference in
 /// `baselibs.conf` names a built (sub)package. The literal
 /// reference grammar is the spec model's
@@ -663,8 +583,8 @@ fn judge_stale_changes(
 /// validator); the submission-context policy stays here:
 /// unread `baselibs.conf` bytes are unknown, never a pass,
 /// a reference a `_multibuild` flavour could build — a name
-/// the spec text does not literally name — is unknown, as
-/// in the stale-changes rule, and a line the grammar cannot
+/// the spec text does not literally name — is unknown, and
+/// a line the grammar cannot
 /// judge is unknown with its line, never silently passed.
 fn judge_baselibs(
     kind: ListingKind,
@@ -1961,46 +1881,6 @@ mod tests {
     }
 
     #[test]
-    fn stale_changes_refuses_but_subpackage_and_source_mentioned_pass() {
-        // Upstream 45-stale-changes: a .changes naming no built
-        // (sub)package and no Source: entry is an error.
-        let (mut names, mut contents) = clean_view();
-        contents.insert(
-            "foo.spec".to_string(),
-            "Name: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\n%package devel\nSummary: d\n"
-                .to_string(),
-        );
-        names.insert("foo-devel.changes".to_string());
-        names.insert("gone.changes".to_string());
-        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
-        assert_eq!(verdict.findings.len(), 1, "{verdict:?}");
-        assert_eq!(verdict.findings[0].rule, "stale-changes-file");
-        assert!(
-            verdict.findings[0].message.contains("gone.changes"),
-            "{verdict:?}"
-        );
-        // Source-mentioned changes pass, as upstream allows.
-        contents.insert(
-            "foo.spec".to_string(),
-            "Name: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\nSource1: gone.changes\n%package devel\nSummary: d\n".to_string(),
-        );
-        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
-        assert!(verdict.findings.is_empty(), "{verdict:?}");
-    }
-
-    #[test]
-    fn stale_changes_unread_spec_is_unknown_never_pass() {
-        let (mut names, mut contents) = clean_view();
-        contents.clear();
-        names.insert("gone.changes".to_string());
-        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
-        assert!(
-            verdict.unknowns.iter().any(|u| u.contains("stale")),
-            "{verdict:?}"
-        );
-    }
-
-    #[test]
     fn baselibs_reference_not_built_refuses() {
         // Upstream 70-baselibs: a baselibs.conf reference naming
         // no built (sub)package is an error; keywords pass.
@@ -2160,31 +2040,18 @@ mod tests {
     }
 
     #[test]
-    fn stale_changes_expands_name_macro_subpackage() {
-        let (mut names, mut contents) = clean_view();
-        contents.insert(
-            "foo.spec".to_string(),
-            "Name: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\n%package -n %{name}-devel\nSummary: d\n".to_string(),
-        );
-        names.insert("foo-devel.changes".to_string());
-        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
-        assert_eq!(verdict, SourcePolicyVerdict::default(), "{verdict:?}");
-    }
-
-    #[test]
     fn name_macro_expands_only_at_a_macro_boundary() {
         // Bare `%name` is the name macro only when the
         // macro name ends there: `%namefoo` and
         // `%name_devel` are other macros, unjudged, so the
-        // built set is unknown and the stale-changes rule
-        // reads Unknown instead of claiming the expanded
-        // spelling built. `%name-devel` and `%{name}foo`
-        // expand.
-        for (subpackage, changes, clean) in [
-            ("%name-devel", "foo-devel.changes", true),
-            ("%{name}foo", "foofoo.changes", true),
-            ("%namefoo", "foofoo.changes", false),
-            ("%name_devel", "foo_devel.changes", false),
+        // built set is unknown and the baselibs rule reads
+        // Unknown instead of claiming the expanded spelling
+        // built. `%name-devel` and `%{name}foo` expand.
+        for (subpackage, reference, clean) in [
+            ("%name-devel", "foo-devel", true),
+            ("%{name}foo", "foofoo", true),
+            ("%namefoo", "foofoo", false),
+            ("%name_devel", "foo_devel", false),
         ] {
             let (mut names, mut contents) = clean_view();
             contents.insert(
@@ -2193,7 +2060,8 @@ mod tests {
                     "Name: foo\nVersion: 2.0\nSource0: foo-2.0.tar.gz\n%package -n {subpackage}\nSummary: d\n"
                 ),
             );
-            names.insert(changes.to_string());
+            names.insert("baselibs.conf".to_string());
+            contents.insert("baselibs.conf".to_string(), format!("{reference}\n"));
             let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
             if clean {
                 assert_eq!(
@@ -2204,7 +2072,7 @@ mod tests {
             } else {
                 assert!(verdict.findings.is_empty(), "{subpackage}: {verdict:?}");
                 assert!(
-                    verdict.unknowns.iter().any(|u| u.contains("stale")),
+                    verdict.unknowns.iter().any(|u| u.contains("baselibs")),
                     "{subpackage}: {verdict:?}"
                 );
             }
@@ -2306,15 +2174,14 @@ mod tests {
         // A plain spec and defined generated output under
         // the same plain name with differing bytes: which
         // copy is effective is unjudged, so no rule that
-        // reads spec bytes (filelist, rust audit, stale
-        // changes, baselibs, Name/target) claims a finding
+        // reads spec bytes (filelist, rust audit, baselibs,
+        // Name/target) claims a finding
         // or warning from either copy. The duplicate
         // unknown stands instead.
         let service = "<services><service name=\"generate\" mode=\"manual\"/><service name=\"cargo_vendor\" mode=\"manual\"><param name=\"update\">false</param></service></services>";
         let (mut names, mut contents) = clean_view();
         names.insert("_service".to_string());
         names.insert("_service:generate:foo.spec".to_string());
-        names.insert("gone.changes".to_string());
         names.insert("baselibs.conf".to_string());
         contents.insert("_service".to_string(), service.to_string());
         contents.insert(
@@ -2460,76 +2327,11 @@ mod tests {
     }
 
     #[test]
-    fn product_converter_skips_stale_changes_and_unknown_services_leave_it_unjudged() {
-        // Upstream 45-stale-changes skips a product_converter
-        // package outright. The skip needs the defined set:
-        // an unread or malformed _service could define one,
-        // so a stale candidate there is Unknown, never a
-        // proven stale-changes finding beside the _service
-        // unknown/finding.
-        let (mut names, mut contents) = clean_view();
-        names.insert("gone.changes".to_string());
-        names.insert("_service".to_string());
-        contents.insert(
-            "_service".to_string(),
-            "<services><service name=\"product_converter\" mode=\"manual\"/></services>"
-                .to_string(),
-        );
-        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
-        assert_eq!(verdict, SourcePolicyVerdict::default(), "{verdict:?}");
-        // Unread _service bytes: no stale finding, stale unknown.
-        contents.remove("_service");
-        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
-        assert!(verdict.findings.is_empty(), "{verdict:?}");
-        assert!(
-            verdict
-                .unknowns
-                .iter()
-                .any(|u| u.contains("stale") && u.contains("product_converter")),
-            "{verdict:?}"
-        );
-        // Malformed _service bytes: the malformed finding is
-        // proven, the stale candidate beside it is not.
-        contents.insert("_service".to_string(), "<services><service".to_string());
-        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
-        assert_eq!(verdict.findings.len(), 1, "{verdict:?}");
-        assert_eq!(verdict.findings[0].rule, "service-file-malformed");
-        assert!(
-            verdict.unknowns.iter().any(|u| u.contains("stale")),
-            "{verdict:?}"
-        );
-        // A malformed element beside a well-formed service
-        // leaves the defined set unjudged the same way: the
-        // element nobody classified could be the converter.
-        contents.insert(
-            "_service".to_string(),
-            "<services><service name=\"tar_scm\" mode=\"manual\"/><bogus/></services>".to_string(),
-        );
-        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
-        assert_eq!(verdict.findings.len(), 1, "{verdict:?}");
-        assert_eq!(verdict.findings[0].rule, "service-file-malformed");
-        assert!(
-            verdict.unknowns.iter().any(|u| u.contains("stale")),
-            "{verdict:?}"
-        );
-    }
-
-    #[test]
-    fn multibuild_flavour_names_leave_stale_and_baselibs_unjudged() {
+    fn multibuild_flavour_names_leave_baselibs_unjudged() {
         // A _multibuild flavour builds (sub)packages the spec
-        // text does not literally name: a .changes stem or a
-        // baselibs.conf reference naming one is Unknown for
-        // both rules, never a proven refusal.
-        let (mut names, contents) = clean_view();
-        names.insert("_multibuild".to_string());
-        names.insert("foo-flavour.changes".to_string());
-        let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
-        assert!(verdict.findings.is_empty(), "{verdict:?}");
-        assert!(
-            verdict.unknowns.iter().any(|u| u.contains("stale")),
-            "{verdict:?}"
-        );
-
+        // text does not literally name: a baselibs.conf
+        // reference naming one is Unknown, never a proven
+        // refusal.
         let (mut names, mut contents) = clean_view();
         names.insert("_multibuild".to_string());
         names.insert("baselibs.conf".to_string());
@@ -2903,11 +2705,8 @@ mod tests {
             content_map(&[("foo.spec", "Name: bar\nVersion: 2.0\n")]),
         );
         let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
-        // The Name mismatch, and foo.changes stale beside a
-        // spec building only bar (upstream 45-stale-changes).
-        assert_eq!(verdict.findings.len(), 2, "{verdict:?}");
+        assert_eq!(verdict.findings.len(), 1, "{verdict:?}");
         assert_eq!(verdict.findings[0].rule, "name-target-mismatch");
-        assert_eq!(verdict.findings[1].rule, "stale-changes-file");
         // No stem spec.
         let (names, contents) = (
             name_set(&["bar.spec", "bar.changes"]),
@@ -2948,15 +2747,15 @@ mod tests {
         );
         let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
         assert!(verdict.findings.is_empty(), "{verdict:?}");
-        // Name/target and stale-changes both unjudged.
-        assert_eq!(verdict.unknowns.len(), 2, "{verdict:?}");
+        // The Name/target rule is unjudged.
+        assert_eq!(verdict.unknowns.len(), 1, "{verdict:?}");
         // The stem spec bytes unread.
         let (names, contents) = (name_set(&["foo.spec", "foo.changes"]), content_map(&[]));
         let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
         assert!(verdict.findings.is_empty(), "{verdict:?}");
-        // Name/target, stale-changes, %files paths and the
-        // rust audit all unjudged over the unread spec.
-        assert_eq!(verdict.unknowns.len(), 4, "{verdict:?}");
+        // Name/target, %files paths and the rust audit all
+        // unjudged over the unread spec.
+        assert_eq!(verdict.unknowns.len(), 3, "{verdict:?}");
         assert!(
             verdict.unknowns.iter().any(|u| u.contains("%files")),
             "{verdict:?}"
