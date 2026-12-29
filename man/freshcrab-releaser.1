@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH freshcrab-releaser 1  "freshcrab-releaser 0.2.2" 
 .SH NAME
-freshcrab\-releaser \- run one releaser decision (accept, decline, supersede, or rebuild) through its gates and record the outcome in the audit trail beside the queue store; the config releaser_mode governs (disabled refuses, dry\-run would\-does, live executes gate\-passing decline, supersede, and rebuild; accept refuses until the merged\-repo gates are wired), and the global dry\-run default caps live at dry\-run with the shadow audit trail — pass \-\-live before releaser for live execution (\-\-live is a top\-level flag, not a releaser flag)
+freshcrab\-releaser \- run one releaser decision (accept, decline, supersede, or rebuild) through its gates and record the outcome in the audit trail beside the queue store; the config releaser_mode governs (disabled refuses, dry\-run would\-does, live executes gate\-passing accept, decline, supersede, and rebuild), and the global dry\-run default caps live at dry\-run with the shadow audit trail — pass \-\-live before releaser for live execution (\-\-live is a top\-level flag, not a releaser flag)
 .SH SYNOPSIS
 \fBfreshcrab releaser\fR [\fB\-\-config\fR] [\fB\-\-instance\fR] [\fB\-\-packages\fR] [\fB\-\-packages\-file\fR] [\fB\-\-request\fR] [\fB\-\-maintainer\fR] [\fB\-\-reason\fR] [\fB\-\-by\fR] [\fB\-\-project\fR] [\fB\-\-package\fR] [\fB\-\-repository\fR] [\fB\-\-arch\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIdecision\fR> 
 .SH DESCRIPTION
-run one releaser decision (accept, decline, supersede, or rebuild) through its gates and record the outcome in the audit trail beside the queue store; the config releaser_mode governs (disabled refuses, dry\-run would\-does, live executes gate\-passing decline, supersede, and rebuild; accept refuses until the merged\-repo gates are wired), and the global dry\-run default caps live at dry\-run with the shadow audit trail — pass \-\-live before releaser for live execution (\-\-live is a top\-level flag, not a releaser flag)
+run one releaser decision (accept, decline, supersede, or rebuild) through its gates and record the outcome in the audit trail beside the queue store; the config releaser_mode governs (disabled refuses, dry\-run would\-does, live executes gate\-passing accept, decline, supersede, and rebuild), and the global dry\-run default caps live at dry\-run with the shadow audit trail — pass \-\-live before releaser for live execution (\-\-live is a top\-level flag, not a releaser flag)
 .SH OPTIONS
 .TP
 \fB\-\-config\fR \fI<path>\fR

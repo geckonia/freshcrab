@@ -257,7 +257,7 @@ pub enum Commands {
         package: String,
     },
 
-    /// run one releaser decision (accept, decline, supersede, or rebuild) through its gates and record the outcome in the audit trail beside the queue store; the config releaser_mode governs (disabled refuses, dry-run would-does, live executes gate-passing decline, supersede, and rebuild; accept refuses until the merged-repo gates are wired), and the global dry-run default caps live at dry-run with the shadow audit trail — pass --live before releaser for live execution (--live is a top-level flag, not a releaser flag)
+    /// run one releaser decision (accept, decline, supersede, or rebuild) through its gates and record the outcome in the audit trail beside the queue store; the config releaser_mode governs (disabled refuses, dry-run would-does, live executes gate-passing accept, decline, supersede, and rebuild), and the global dry-run default caps live at dry-run with the shadow audit trail — pass --live before releaser for live execution (--live is a top-level flag, not a releaser flag)
     #[command(args_override_self = true)]
     Releaser {
         /// path to config.yaml (default: config.yaml, or the top-level --config when given before releaser)

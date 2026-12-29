@@ -121,6 +121,11 @@ fn refusal(form: &str) -> String {
 /// presents again.
 pub struct SshObsClient<'a> {
     inner: ObsClient<'a>,
+    /// Operator policy the releaser accept gates judge
+    /// with: intentional build cycles and downgrades.
+    /// Empty authorizes neither.
+    releaser_build_cycle_allowlist: Vec<Vec<String>>,
+    releaser_downgrade_overrides: Vec<crate::config::DowngradeOverride>,
 }
 
 impl<'a> SshObsClient<'a> {
@@ -128,7 +133,11 @@ impl<'a> SshObsClient<'a> {
     /// form. The client is dropped unpresented on refusal.
     pub fn new(inner: ObsClient<'a>) -> Result<Self, GeectlError> {
         require_signature_obs(&inner)?;
-        Ok(SshObsClient { inner })
+        Ok(SshObsClient {
+            inner,
+            releaser_build_cycle_allowlist: Vec::new(),
+            releaser_downgrade_overrides: Vec::new(),
+        })
     }
 
     /// Build the client for `base` from `credentials`,
@@ -167,7 +176,21 @@ impl<'a> SshObsClient<'a> {
     pub fn with_gitea_credentials(self, credentials: Credentials) -> Result<Self, GeectlError> {
         Ok(SshObsClient {
             inner: self.inner.with_gitea_credentials(credentials)?,
+            ..self
         })
+    }
+
+    /// Attach the operator policy the releaser accept
+    /// gates judge with (config `build_cycle_allowlist`
+    /// and `downgrade_overrides`).
+    pub fn with_releaser_policy(
+        mut self,
+        build_cycle_allowlist: Vec<Vec<String>>,
+        downgrade_overrides: Vec<crate::config::DowngradeOverride>,
+    ) -> Self {
+        self.releaser_build_cycle_allowlist = build_cycle_allowlist;
+        self.releaser_downgrade_overrides = downgrade_overrides;
+        self
     }
 
     /// Guarded presenting wrappers: every OBS-presenting
@@ -706,12 +729,90 @@ impl<'a> SshObsClient<'a> {
     }
 }
 
-/// The releaser forge over OBS: state reads and decision
-/// writes through the guarded geectl leaves. Accept never
-/// forces past open reviews; the merged-repo gates refuse
-/// an accept before this write is reached until they are
-/// wired. Every presentation runs under the auth guard
-/// through the wrappers above.
+/// One accept gate verdict from a gate leg outcome: only
+/// a proven Pass passes; Fail fails; Unknown, Note, and
+/// Skipped judge not-proven, never a silent pass.
+fn accept_verdict(gate: &str, outcome: crate::gates::CheckOutcome) -> crate::releaser::GateVerdict {
+    use crate::gates::CheckOutcome;
+    use crate::releaser::GateVerdictKind;
+    let (verdict, detail) = match outcome {
+        CheckOutcome::Pass => (GateVerdictKind::Pass, "judged clean".to_string()),
+        CheckOutcome::Fail { reason } => (GateVerdictKind::Fail, reason),
+        CheckOutcome::Unknown { reason } => (GateVerdictKind::NotProven, reason),
+        CheckOutcome::Note { detail } => (GateVerdictKind::NotProven, detail),
+        CheckOutcome::Skipped { reason } => (GateVerdictKind::NotProven, reason),
+    };
+    crate::releaser::GateVerdict {
+        gate: gate.to_string(),
+        verdict,
+        detail,
+    }
+}
+
+fn accept_not_proven(detail: String) -> Vec<crate::releaser::GateVerdict> {
+    [
+        "installcheck",
+        "build-cycles",
+        "duplicated-binaries",
+        "downgrade-guard",
+    ]
+    .iter()
+    .map(|gate| crate::releaser::GateVerdict {
+        gate: gate.to_string(),
+        verdict: crate::releaser::GateVerdictKind::NotProven,
+        detail: detail.clone(),
+    })
+    .collect()
+}
+
+/// The single submit action an accept judges: source and
+/// target project/package. Any other request shape (no
+/// action, several actions, a non-submit action, a submit
+/// naming no target) is not judgeable and refuses
+/// not-proven naming the shape.
+fn accept_action(
+    request: &geectl::obs::Request,
+) -> Result<(String, String, String, String), String> {
+    let [action] = request.actions.as_slice() else {
+        return Err(format!(
+            "request {} carries {} actions; releaser accept judges a single submit action",
+            request.id,
+            request.actions.len()
+        ));
+    };
+    match action {
+        geectl::obs::RequestAction::Submit {
+            source_project,
+            source_package,
+            target_project: Some(target_project),
+            target_package,
+            ..
+        } => Ok((
+            source_project.clone(),
+            source_package.clone(),
+            target_project.clone(),
+            target_package
+                .clone()
+                .unwrap_or_else(|| source_package.clone()),
+        )),
+        geectl::obs::RequestAction::Submit { .. } => Err(format!(
+            "request {} submit action names no target project",
+            request.id
+        )),
+        other => Err(format!(
+            "request {} action is {}, not submit; releaser accept judges submit requests",
+            request.id,
+            other.type_name()
+        )),
+    }
+}
+
+/// The releaser forge over OBS: state reads, merged-repo
+/// accept evidence, and decision writes through the
+/// guarded geectl leaves and the gateway evidence reads.
+/// Accept never forces past open reviews. Every
+/// presentation runs under the auth guard through the
+/// wrappers above.
 impl crate::releaser::ReleaserForge for SshObsClient<'_> {
     fn request_state(&self, request: &str) -> Result<String, String> {
         self.show_request(request)
@@ -731,17 +832,222 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
             .map_err(|error| error.to_string())
     }
 
+    fn accept_gates(&self, request: &str) -> Vec<crate::releaser::GateVerdict> {
+        use crate::gates::CheckOutcome;
+        use crate::obs_gateway::ObsGateway as _;
+        let shown = match self.show_request(request) {
+            Ok(shown) => shown,
+            Err(error) => {
+                return accept_not_proven(format!("request {request} unreadable: {error}"));
+            }
+        };
+        let (source_project, source_package, target_project, target_package) =
+            match accept_action(&shown) {
+                Ok(action) => action,
+                Err(detail) => return accept_not_proven(detail),
+            };
+        let gateway = crate::obs_gateway::GeectlObsGateway::new(self);
+        // Installcheck over the merged repo the candidate
+        // lands in.
+        let installcheck =
+            match gateway.merged_repo_cells(&source_project, &source_package, &target_project) {
+                Ok(cells) => crate::installcheck::installcheck_outcome(Some(&cells)),
+                Err(error) => CheckOutcome::Unknown {
+                    reason: format!("merged-repo read failed: {error}"),
+                },
+            };
+        // Duplicated binaries: candidate binaries against
+        // the target repository's published rows.
+        let duplicated = match gateway.candidate_binaries(
+            &source_project,
+            &source_package,
+            crate::scope::ValidationContext::Devel,
+            None,
+        ) {
+            Ok(candidate) => {
+                let names: std::collections::BTreeSet<&str> = candidate
+                    .binaries
+                    .iter()
+                    .map(|binary| binary.name.as_str())
+                    .collect();
+                let mut rows = Vec::new();
+                let mut partial = false;
+                let mut reads_ok = 0usize;
+                for name in names {
+                    match gateway.published_binary_sources(&target_project, "standard", name) {
+                        Ok((found, complete)) => {
+                            reads_ok += 1;
+                            rows.extend(found);
+                            partial |= !complete;
+                        }
+                        Err(_) => partial = true,
+                    }
+                }
+                let listing = if reads_ok == 0 {
+                    crate::duplicated_binaries::RepoListing::Unread
+                } else if partial {
+                    crate::duplicated_binaries::RepoListing::Partial(rows)
+                } else {
+                    crate::duplicated_binaries::RepoListing::Complete(rows)
+                };
+                crate::duplicated_binaries::duplicated_binaries_outcome(
+                    std::slice::from_ref(&target_package),
+                    Some(&candidate),
+                    &listing,
+                )
+            }
+            Err(error) => CheckOutcome::Unknown {
+                reason: format!("candidate binaries unreadable: {error}"),
+            },
+        };
+        // Build cycles in the target graph with the
+        // candidate's resolved dependencies substituted.
+        let build_cycles = {
+            let graph = gateway.build_dependencies(&target_project, "standard", "x86_64", None);
+            let mut entry = None;
+            let mut last_error = None;
+            for repository in ["openSUSE_Factory", "openSUSE_Tumbleweed", "standard"] {
+                match gateway.build_dependencies(
+                    &source_project,
+                    repository,
+                    "x86_64",
+                    Some(&source_package),
+                ) {
+                    Ok(entries) => {
+                        let mut matching = entries
+                            .into_iter()
+                            .filter(|entry| entry.name == source_package);
+                        match (matching.next(), matching.next()) {
+                            (Some(found), None) => {
+                                entry = Some(found);
+                                break;
+                            }
+                            (Some(_), Some(_)) => {
+                                last_error = Some(format!(
+                                    "candidate build dependencies list {source_package} twice"
+                                ));
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(error) => last_error = Some(error.to_string()),
+                }
+            }
+            match (graph, entry) {
+                (Ok(graph), Some(entry)) => {
+                    let aliases = if source_package == target_package {
+                        Vec::new()
+                    } else {
+                        vec![source_package.clone()]
+                    };
+                    crate::build_cycle::build_cycle_outcome(
+                        &graph,
+                        &target_package,
+                        &entry.dependencies,
+                        &entry.subpackages,
+                        &aliases,
+                        &self.releaser_build_cycle_allowlist,
+                    )
+                }
+                (Err(error), _) => CheckOutcome::Unknown {
+                    reason: format!("target build graph unreadable: {error}"),
+                },
+                (_, None) => CheckOutcome::Unknown {
+                    reason: format!(
+                        "candidate build dependencies unreadable: {}",
+                        last_error.unwrap_or_else(|| "no entry".to_string())
+                    ),
+                },
+            }
+        };
+        // Downgrade guard over the spec EVRs both sides.
+        let downgrade = {
+            let specs = |project: &str, package: &str| {
+                let listing = gateway.source_files(project, package)?;
+                let mut files = Vec::new();
+                for name in listing
+                    .keys()
+                    .filter(|name| name.to_ascii_lowercase().ends_with(".spec"))
+                {
+                    files.push((
+                        name.clone(),
+                        gateway.source_file(project, package, name, None)?,
+                    ));
+                }
+                Ok::<_, GeectlError>(files)
+            };
+            match specs(&source_project, &source_package) {
+                Err(error) => CheckOutcome::Unknown {
+                    reason: format!("source specs unreadable: {error}"),
+                },
+                Ok(new_files) if new_files.is_empty() => CheckOutcome::Unknown {
+                    reason: format!(
+                        "source package {source_project}/{source_package} carries no spec to judge"
+                    ),
+                },
+                Ok(new_files) => {
+                    let base = match specs(&target_project, &target_package) {
+                        Ok(files) => Some(files),
+                        Err(error) if error.kind() == ErrorKind::NotFound => None,
+                        Err(error) => {
+                            return vec![
+                                accept_verdict("installcheck", installcheck),
+                                accept_verdict("build-cycles", build_cycles),
+                                accept_verdict("duplicated-binaries", duplicated),
+                                accept_verdict(
+                                    "downgrade-guard",
+                                    CheckOutcome::Unknown {
+                                        reason: format!("target specs unreadable: {error}"),
+                                    },
+                                ),
+                            ];
+                        }
+                    };
+                    let judgement = crate::downgrade_policy::judge_downgrade(
+                        &new_files,
+                        base.as_deref(),
+                        Some(&target_package),
+                        Some(&target_project),
+                        &self.releaser_downgrade_overrides,
+                    );
+                    if !judgement.downgrades.is_empty() {
+                        CheckOutcome::Fail {
+                            reason: judgement.downgrades.join("; "),
+                        }
+                    } else if !judgement.unknowns.is_empty() {
+                        CheckOutcome::Unknown {
+                            reason: judgement.unknowns.join("; "),
+                        }
+                    } else {
+                        CheckOutcome::Pass
+                    }
+                }
+            }
+        };
+        vec![
+            accept_verdict("installcheck", installcheck),
+            accept_verdict("build-cycles", build_cycles),
+            accept_verdict("duplicated-binaries", duplicated),
+            accept_verdict("downgrade-guard", downgrade),
+        ]
+    }
+
     fn execute_decision(&self, decision: &crate::releaser::ReleaserDecision) -> Result<(), String> {
         use crate::releaser::ReleaserDecision;
         let live = geectl::obs::DryRun::new(false);
         let result = match decision {
-            // Accept refuses at the seam until the merged-repo
-            // gates are wired to a request; the not-proven
-            // judgement in run_decision is not the only guard.
-            ReleaserDecision::Accept { .. } => Err(GeectlError::new(
-                ErrorKind::ConfigError,
-                "releaser accept is not proven: merged-repo gates are not wired".to_string(),
-            )),
+            // Accept never forces past open reviews: a
+            // request still in review refuses at the server
+            // and records as a forge failure.
+            ReleaserDecision::Accept { request } => crate::error::guarded_geectl(|| {
+                self.inner.accept_request(
+                    request,
+                    "releaser accept: merged-repo gates passed",
+                    false,
+                    &live,
+                )
+            }),
             ReleaserDecision::Decline { request, reason } => {
                 crate::error::guarded_geectl(|| self.inner.decline_request(request, reason, &live))
             }
@@ -1113,5 +1419,65 @@ mod tests {
         // presented.
         assert!(http.authed_gets().is_empty(), "{:?}", http.authed_gets());
         let _ = crate::error::take_auth_rejection();
+    }
+
+    #[test]
+    fn accept_action_judges_only_a_single_submit() {
+        let submit = |target: Option<&str>| geectl::obs::RequestAction::Submit {
+            source_project: "devel:foo".to_string(),
+            source_package: "foo".to_string(),
+            source_rev: None,
+            target_project: target.map(str::to_string),
+            target_package: None,
+            sourceupdate: None,
+            updatelink: false,
+            makeoriginolder: false,
+            acceptinfo: None,
+        };
+        let request = |actions| geectl::obs::Request {
+            id: 123,
+            creator: "alice".to_string(),
+            title: None,
+            description: String::new(),
+            actions,
+            action_diffs: Vec::new(),
+            priority: None,
+            state: geectl::obs::RequestStateInfo {
+                name: geectl::obs::RequestState::New,
+                who: "alice".to_string(),
+                when: String::new(),
+                created: None,
+                superseded_by: None,
+                approver: None,
+                comment: String::new(),
+            },
+            reviews: Vec::new(),
+            history: Vec::new(),
+            accept_at: None,
+        };
+        assert_eq!(
+            accept_action(&request(vec![submit(Some("openSUSE:Factory"))])).unwrap(),
+            (
+                "devel:foo".to_string(),
+                "foo".to_string(),
+                "openSUSE:Factory".to_string(),
+                "foo".to_string()
+            )
+        );
+        for actions in [
+            Vec::new(),
+            vec![
+                submit(Some("openSUSE:Factory")),
+                submit(Some("openSUSE:Factory")),
+            ],
+            vec![submit(None)],
+            vec![geectl::obs::RequestAction::Delete {
+                target_project: "openSUSE:Factory".to_string(),
+                target_package: Some("foo".to_string()),
+                target_repository: None,
+            }],
+        ] {
+            assert!(accept_action(&request(actions)).is_err());
+        }
     }
 }

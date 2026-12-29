@@ -3249,13 +3249,22 @@ fn run_releaser_cli(
                 return ExitCode::from(1);
             }
         };
-        let (_label, obs) = match resolve_instance_obs_client(&geectl_http, &scan, instance) {
-            Ok(resolved) => resolved,
-            Err((code, message)) => {
-                eprintln!("{message}");
-                return ExitCode::from(code);
-            }
-        };
+        let (_label, obs) =
+            match resolve_instance_obs_client(&geectl_http, &scan, instance).map(|(label, obs)| {
+                (
+                    label,
+                    obs.with_releaser_policy(
+                        config.build_cycle_allowlist.clone(),
+                        config.downgrade_overrides.clone(),
+                    ),
+                )
+            }) {
+                Ok(resolved) => resolved,
+                Err((code, message)) => {
+                    eprintln!("{message}");
+                    return ExitCode::from(code);
+                }
+            };
         freshcrab::releaser::run_decision(
             &audit_path,
             recorded_at,
