@@ -390,11 +390,13 @@ pub struct WatchCoverage {
 /// does not name it. An explicit package list stays a
 /// narrowing override: on that bound the operator list
 /// stands and the set only scopes discovery. A release
-/// with no proven maintained set (15.6, an OBS-incident
-/// release) and an unread or empty set are `error`: the
-/// derivation is unjudgeable, discovery admits nothing for
-/// the release, and on the maintained bound public Leap
-/// work is skipped fail-closed — the public part of a
+/// with no proven maintained set (not git-maintained:
+/// 15.6 and older are end-of-life and refused, with no
+/// OBS incident route) and an unread or empty set are
+/// `error`: the derivation is unjudgeable, discovery
+/// admits nothing for the release, and on the maintained
+/// bound public Leap work is skipped fail-closed — the
+/// public part of a
 /// package carrying an embargoed listing beside it
 /// included; only the embargoed hold lands (unless a
 /// noted auth rejection breaks the sweep first, in which
@@ -1011,8 +1013,10 @@ impl<'a> Watcher<'a> {
     /// Read the maintained set for one Leap target and judge
     /// the sweep and listed packages against it. A release
     /// with no proven maintained set (not git-maintained:
-    /// 15.6) records the derivation unjudgeable without
-    /// spending a read geectl would refuse; a git-maintained
+    /// 15.6 and older are end-of-life and refused, never
+    /// routed to an OBS incident) records the derivation
+    /// unjudgeable without spending a read geectl would
+    /// refuse; a git-maintained
     /// release reads through the leaf, and no Gitea client,
     /// an unread composition, or an empty set is likewise
     /// unjudgeable, never a partial scope.
@@ -1045,7 +1049,7 @@ impl<'a> Watcher<'a> {
         let version = target.leap_version().unwrap_or_default();
         let read = if !target.is_git_maintained() {
             Err(format!(
-                "no maintained set is proven for Leap {version} (an OBS-incident release); the explicit package list bounds the sweep"
+                "no maintained set is proven for Leap {version} (not a git-maintained release; no Leap release routes to an OBS incident); the explicit package list bounds the sweep"
             ))
         } else if let Some(gitea) = &self.leap_gitea {
             match self.factory.maintained_leap_packages(gitea, version) {
