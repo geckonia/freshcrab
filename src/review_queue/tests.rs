@@ -27483,6 +27483,156 @@ fn canary_pending_ignores_an_arm_whose_client_failed_to_build() {
     assert!(budget.can_spend(ReviewActionKind::FollowUp, &queue));
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(format!("{path}.lock"));
+    // The Gitea arm the same way: its canary action, a client
+    // that fails to build, and the kind no longer pauses.
+    let path = tmp_path("canary-gitea-client-failed-to-build");
+    let budget = ActionBudget::from_config(&config);
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    queue.upsert(ReviewRecord::new(
+        "gitea:openSUSE/geectl#42",
+        "default",
+        "gitea",
+        "bump foo",
+        "someone",
+        None,
+    ));
+    assert!(queue.record_action(
+        "default",
+        "gitea:openSUSE/geectl#42",
+        "follow-up",
+        "r42",
+        "fp42"
+    ));
+    queue.save(&live_run).unwrap();
+    budget.set_live_arms(&live_scan, &queue);
+    verify_canary_on_scan(
+        &http,
+        &live_scan,
+        &queue,
+        &budget,
+        ReviewActionKind::FollowUp,
+        &ruleset,
+        None,
+    );
+    assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+    assert!(!budget.can_spend(ReviewActionKind::FollowUp, &queue));
+    budget.set_live_arms(&broken_scan, &queue);
+    verify_canary_on_scan(
+        &http,
+        &broken_scan,
+        &queue,
+        &budget,
+        ReviewActionKind::FollowUp,
+        &ruleset,
+        None,
+    );
+    assert!(!budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+    assert!(budget.can_spend(ReviewActionKind::FollowUp, &queue));
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
+fn canary_scan_does_not_mark_a_credential_less_arm_unverifiable() {
+    // An arm with no credentials for a backend has no client
+    // to build, refused credentials included: the joined pass
+    // must not mark it
+    // unverifiable. Only a failed client build earns the mark;
+    // a credential-less arm that later carries credentials
+    // still has its canary verified, so the kind pauses on it.
+    let http = FakeHttpClient::new();
+    let ruleset = test_reject_ruleset();
+    let live_run = live();
+    let config = Config {
+        review_canary_size: 1,
+        ..Config::default()
+    };
+    // OBS leg: the canary action sits on the OBS arm, the
+    // first scan carries Gitea credentials only.
+    let path = tmp_path("canary-credential-less-obs-arm");
+    let budget = ActionBudget::from_config(&config);
+    follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    assert!(queue.record_action(
+        "default",
+        "obs:123",
+        "follow-up",
+        "r123",
+        &follow_up_fingerprint()
+    ));
+    queue.save(&live_run).unwrap();
+    let mut gitea_only = test_instance();
+    gitea_only.obs_credentials = None;
+    gitea_only.obs_error = Some("OBS credentials refused".to_string());
+    let gitea_scan = InstanceScan {
+        instances: vec![gitea_only],
+        unscannable: vec![],
+    };
+    budget.set_live_arms(&gitea_scan, &queue);
+    verify_canary_on_scan(
+        &http,
+        &gitea_scan,
+        &queue,
+        &budget,
+        ReviewActionKind::FollowUp,
+        &ruleset,
+        None,
+    );
+    let live_scan = InstanceScan {
+        instances: vec![test_instance()],
+        unscannable: vec![],
+    };
+    budget.set_live_arms(&live_scan, &queue);
+    assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+    assert!(!budget.can_spend(ReviewActionKind::FollowUp, &queue));
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+    // Gitea leg: the canary action sits on the Gitea arm, the
+    // first scan carries OBS credentials only.
+    let path = tmp_path("canary-credential-less-gitea-arm");
+    let budget = ActionBudget::from_config(&config);
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    queue.upsert(ReviewRecord::new(
+        "gitea:openSUSE/geectl#42",
+        "default",
+        "gitea",
+        "bump foo",
+        "someone",
+        None,
+    ));
+    assert!(queue.record_action(
+        "default",
+        "gitea:openSUSE/geectl#42",
+        "follow-up",
+        "r42",
+        "fp42"
+    ));
+    queue.save(&live_run).unwrap();
+    let mut obs_only = test_instance();
+    obs_only.gitea_credentials = None;
+    obs_only.gitea_error = Some("Gitea credentials refused".to_string());
+    let obs_scan = InstanceScan {
+        instances: vec![obs_only],
+        unscannable: vec![],
+    };
+    budget.set_live_arms(&obs_scan, &queue);
+    verify_canary_on_scan(
+        &http,
+        &obs_scan,
+        &queue,
+        &budget,
+        ReviewActionKind::FollowUp,
+        &ruleset,
+        None,
+    );
+    budget.set_live_arms(&live_scan, &queue);
+    assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+    assert!(!budget.can_spend(ReviewActionKind::FollowUp, &queue));
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
 }
 
 #[test]

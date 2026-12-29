@@ -566,10 +566,9 @@ mod tests {
         let selection = select_maintenance_gitea_client(&scan, &http, None);
         assert!(selection.client.is_none());
         assert!(
-            selection
-                .error
-                .as_deref()
-                .is_some_and(|e| e.contains("token file unreadable")),
+            selection.error.as_deref().is_some_and(|e| {
+                e.contains("token file unreadable") && !e.contains("failed to build")
+            }),
             "error: {:?}",
             selection.error
         );
