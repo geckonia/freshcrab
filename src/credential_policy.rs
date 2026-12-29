@@ -782,7 +782,8 @@ fn accept_not_proven(detail: String) -> Vec<crate::releaser::GateVerdict> {
 /// The single submit action an accept judges: source and
 /// target project/package. Any other request shape (no
 /// action, several actions, a non-submit action, a submit
-/// naming no target) is not judgeable and refuses
+/// naming no target, updatelink/makeoriginolder, cleanup
+/// of a non-home source) is not judgeable and refuses
 /// not-proven naming the shape.
 fn accept_action(
     request: &geectl::obs::Request,
@@ -1613,6 +1614,14 @@ mod tests {
         }
         assert!(accept_action(&request(vec![optioned])).is_err());
         let mut optioned = submit(Some("openSUSE:Factory"));
+        if let geectl::obs::RequestAction::Submit {
+            makeoriginolder, ..
+        } = &mut optioned
+        {
+            *makeoriginolder = true;
+        }
+        assert!(accept_action(&request(vec![optioned])).is_err());
+        let mut optioned = submit(Some("openSUSE:Factory"));
         if let geectl::obs::RequestAction::Submit { sourceupdate, .. } = &mut optioned {
             *sourceupdate = Some(geectl::obs::SourceUpdate::Cleanup);
         }
@@ -1636,5 +1645,10 @@ mod tests {
         ] {
             assert!(accept_action(&request(actions)).is_err());
         }
+        // Gate details record bounded and format-stripped.
+        let verdicts = accept_not_proven(format!("bad\u{202e}detail{}", "x".repeat(600)));
+        assert!(verdicts.iter().all(|verdict| {
+            verdict.detail.chars().count() <= 512 && !verdict.detail.contains('\u{202e}')
+        }));
     }
 }
