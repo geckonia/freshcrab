@@ -610,6 +610,11 @@ def render_config(packages, login, factory_project, workdir,
         f"home_project: home:{login}\n",
         f"home_project: home:{login}\n"
         f"factory_project: {factory_project}\n")
+    for needle in (factory_project, STUB_GRADER_IMAGE,
+                   "command: /usr/local/bin/opencode"):
+        if needle not in base:
+            raise ValueError(
+                f"render_config injection missing: {needle!r}")
     return base
 
 
@@ -701,7 +706,7 @@ def verify_filed_sr(client, batch, packages, home):
     state = request.get("state")
     if isinstance(state, dict):
         state = state.get("name")
-    if state not in ("new", "review", "accepted"):
+    if state not in ("new", "review"):
         return local._leg(
             False, f"SR {sr_id} state {state!r} is not standing")
     seen = []
@@ -726,13 +731,37 @@ def verify_filed_sr(client, batch, packages, home):
               f"actions {branch} -> {devel} for {sorted(seen)}")
 
 
-def cleanup(client, home, projects, sr_id, stage):
+def cleanup(client, home, projects, sr_id, stage, packages=()):
     """Revoke our SR, delete marker-owned projects, verify gone.
 
     Only projects the marker check owns are deleted; a project
     whose title is not the marker is left untouched and named.
     """
     record = {"sr_revoked": None, "projects": {}}
+    if sr_id and str(sr_id).isdigit():
+        # Ownership bound before revoke: read the request back
+        # and refuse unless every action is a submit inside
+        # home for a proof package.
+        status, doc, err = client.request_show(sr_id)
+        request = (doc.get("request") or doc) if status == 200 else {}
+        actions = request.get("actions") or []
+        owned = bool(actions) and all(
+            a.get("type") == "submit"
+            and project_in_home(
+                home, (a.get("source") or {}).get("project") or "")
+            and project_in_home(
+                home, (a.get("target") or {}).get("project") or "")
+            and (a.get("source") or {}).get("package")
+            in packages
+            for a in actions)
+        if not owned:
+            record["sr_revoked"] = {
+                "sr_id": str(sr_id), "rc": None,
+                "detail": "refused: readback does not prove a "
+                          "home proof SR; left standing"}
+            stage("cleanup-sr",
+                  f"refuse revoke SR {sr_id}: not proven ours")
+            sr_id = None
     if sr_id and str(sr_id).isdigit():
         rc, detail = client.request_revoke(sr_id)
         record["sr_revoked"] = {"sr_id": str(sr_id), "rc": rc,
@@ -756,7 +785,21 @@ def cleanup(client, home, projects, sr_id, stage):
         # action and carries no marker title; it is ours by the
         # batch record (home branches subproject naming the
         # proof release). Seed projects must carry the marker.
-        is_branch = ":branches:" in project
+        # Branch project ownership: exact proof naming for
+        # this home devel project, and only proof packages.
+        login = home.split(":", 1)[1]
+        branch_prefix = (
+            f"{home}:branches:home-{login}-batch-proof-devel-")
+        is_branch = project.startswith(branch_prefix)
+        if is_branch:
+            status, doc, _ = client.json_call(
+                ["remote", "list-packages", project], [project])
+            listed = doc.get("packages") or []                 if status == 200 else None
+            if listed is None or not set(listed) <= set(packages):
+                record["projects"][project] = (
+                    f"branch packages {listed!r} are not only "
+                    "proof packages; left untouched")
+                continue
         if title != MARKER_TITLE and not is_branch:
             record["projects"][project] = \
                 f"title {title!r} is not the marker; left untouched"
@@ -880,6 +923,8 @@ def run(argv=None):
     branch_project = sr_id = None
     watcher = None
     cleanup_record = None
+    run_error = None
+    auth_stopped = False
     try:
         ok, detail = build_stub_grader_image(
             args.workdir, args.freshcrab_bin, child_env)
@@ -1005,11 +1050,26 @@ def run(argv=None):
         elif args.approve_testing:
             stage("approve-testing",
                   "no held batch; leg stays NOT-PROVEN")
+    except AuthStop as exc:
+        # No cleanup OBS traffic after an auth rejection.
+        auth_stopped = True
+        run_error = f"auth stop, no retry: {exc}"
+        stage("auth-stop", run_error)
+    except Exception as exc:  # evidence still written below
+        run_error = f"{type(exc).__name__}: {exc}"
+        stage("run-error", run_error)
     finally:
         if watcher is not None:
             watcher.stop()
             watcher.join(timeout=5)
-        if not args.keep:
+        if auth_stopped:
+            cleanup_record = {
+                "auth_stop": run_error, "projects": {},
+                "detail": "cleanup skipped: no OBS attempt "
+                          "after auth rejection; marker "
+                          "projects may stand"}
+            stage("cleanup", cleanup_record["detail"])
+        elif not args.keep:
             # Wait for a stub drive still in flight: cleanup
             # racing its branch/upload calls fails deletes.
             handover_dir = os.path.join(args.workdir, "handover")
@@ -1036,7 +1096,8 @@ def run(argv=None):
                         devel_project]
             try:
                 cleanup_record = cleanup(
-                    client, home, projects, sr_id, stage)
+                    client, home, projects, sr_id, stage,
+                    packages)
             except AuthStop as exc:
                 # Auth stop during cleanup: no further OBS
                 # attempt, marker projects may stand; record
@@ -1068,8 +1129,11 @@ def run(argv=None):
         "agent_stub_events": watcher.events if watcher else [],
         "worker_grader": "mechanics-only stub worker + stub "
                          "grader container (no model)",
+        "run_error": run_error,
         "live_delta": "NOT-PROVEN: real/full-size Factory batch "
-                      "(#1184) and live grader (#1150)",
+                      "(#1184), live grader (#1150), dependency-"
+                      "graph ordering (reads openSUSE:Factory, "
+                      "unknown in the lab)",
         "stages": stages,
         "legs": legs,
     }
@@ -1079,9 +1143,26 @@ def run(argv=None):
     stage("evidence", f"wrote {out}")
     for leg, result in legs.items():
         print(f"  {leg}: {result['state']} ({result['detail']})")
+    if run_error:
+        return 1
     if args.approve_testing and any(
             r["state"] != "proven" for r in legs.values()):
         return 1
+    # Proven legs with failed/skipped cleanup is not success:
+    # docs claim revoked, deleted and verified gone.
+    if args.keep:
+        return 1
+    record = cleanup_record or {}
+    if "auth_stop" in record:
+        return 1
+    sr = record.get("sr_revoked")
+    if sr_id and (not sr or sr.get("rc") != 0):
+        return 1
+    for detail in (record.get("projects") or {}).values():
+        if detail == "already gone":
+            continue
+        if "delete rc=0, verify meta HTTP 404" not in detail:
+            return 1
     return 0
 
 

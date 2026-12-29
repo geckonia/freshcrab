@@ -98,6 +98,9 @@ class HomeBatchHarness(unittest.TestCase):
     def test_auth_stop(self):
         test_auth_failure_stops_without_retry()
 
+    def test_cleanup_ownership(self):
+        test_cleanup_refuses_foreign_branch_and_sr()
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -126,3 +129,43 @@ def test_auth_failure_stops_without_retry():
     finally:
         harness.subprocess.run = orig
     assert len(calls) == 1, calls
+
+
+class _CleanupClient:
+    def __init__(self, packages, sr_doc=None):
+        self.packages = packages
+        self.sr_doc = sr_doc or {}
+        self.deleted = []
+        self.revoked = []
+
+    def get_meta(self, project):
+        return 200, b"<project><title>foreign</title></project>"
+
+    def json_call(self, args, projects=(), live=False, retries=2):
+        return 200, {"packages": self.packages}, ""
+
+    def request_show(self, sr_id):
+        return 200, self.sr_doc, ""
+
+    def request_revoke(self, sr_id):
+        self.revoked.append(sr_id)
+        return 0, "revoked"
+
+    def delete_project(self, project):
+        self.deleted.append(project)
+        return 0, "deleted"
+
+
+def test_cleanup_refuses_foreign_branch_and_sr():
+    branch = "home:alice:branches:devel-tools-9.9"
+    client = _CleanupClient(["other-pkg"], {"actions": [{
+        "type": "submit",
+        "source": {"project": "devel:tools", "package": "a"},
+        "target": {"project": "home:alice:x", "package": "a"}}]})
+    record = harness.cleanup(
+        client, "home:alice", [branch], 42,
+        lambda n, d: None, ["a", "b", "c"])
+    assert client.deleted == [], record
+    assert client.revoked == [], record
+    assert "left untouched" in record["projects"][branch] or \
+        "not the marker" in record["projects"][branch]

@@ -42,3 +42,12 @@ python3 tests/home-obs-batch/harness.py \
 Evidence lands in `<workdir>/evidence.json` with every leg
 proven or NOT-PROVEN, the home objects created, and the cleanup
 record.
+
+Known lab deltas, stated NOT-PROVEN: dependency-graph ordering
+(reads the real Factory project, unknown in the lab), live grader,
+real/full-size Factory batch. Manual `hygiene --enforce` is an
+explicit operator leaf outside the daemon lab gate; do not run it
+against a lab config. An OBS auth failure stops the run with no
+cleanup attempt and no retry; marker projects may stand and are
+cleaned first on the next verified-auth attempt. Exit 0 requires
+proven legs and cleanup revoked/deleted/verified-gone.

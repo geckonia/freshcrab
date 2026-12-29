@@ -1202,6 +1202,7 @@ class StubWatcher(threading.Thread):
         self.spec_cleaner_bin = spec_cleaner_bin
         self.rpmcrab_bin = rpmcrab_bin
         self.events = []
+        self.auth_stop = None
         self.stop_event = threading.Event()
 
     def stop(self):
@@ -1295,6 +1296,10 @@ class StubWatcher(threading.Thread):
             self._event("completed", f"{package} run "
                                      f"{handover.get('run_id')}")
         except Exception as exc:  # stub failure is evidence, not a crash
+            if type(exc).__name__ == "AuthStop":
+                # One-probe rule: stop claiming/calling OBS.
+                self.auth_stop = str(exc)
+                self.stop_event.set()
             self._mark(claimed_path, handover, "failed")
             self._event("failed", f"{package} run "
                                   f"{handover.get('run_id')}: {exc}")
@@ -1568,7 +1573,9 @@ class StubWatcher(threading.Thread):
                     f"OBS build did not succeed within "
                     f"{self.build_timeout}s (no build worker or no "
                     f"settled result): last={last!r}")
-            time.sleep(2)
+            # Authenticated poll: keep volume low so the
+            # harness does not trip OBS auth limits.
+            time.sleep(15)
 
     def _rpmcrab(self, workdir, branch, package, built, log):
         rpms = []
