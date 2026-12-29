@@ -29,16 +29,35 @@ pub use crate::version::parse_spec_version;
 #[derive(Clone, Copy)]
 pub struct FactoryClient<'a> {
     obs: &'a SshObsClient<'a>,
+    /// The Factory-role project: `openSUSE:Factory`, or the
+    /// bounded home-lab `factory_project` subproject.
+    project: &'a str,
 }
 
 impl<'a> FactoryClient<'a> {
     pub fn new(obs: &'a SshObsClient<'a>) -> Self {
-        FactoryClient { obs }
+        FactoryClient {
+            obs,
+            project: FACTORY_PROJECT,
+        }
+    }
+
+    /// Point the Factory-role reads at the lab project.
+    pub fn with_project(mut self, project: &'a str) -> Self {
+        if !project.is_empty() {
+            self.project = project;
+        }
+        self
+    }
+
+    /// The Factory-role project this client reads.
+    pub fn project(&self) -> &str {
+        self.project
     }
 
     /// Return the raw spec text for `package` on Factory.
     pub fn get_spec(&self, package: &str) -> Result<String, GeectlError> {
-        self.get_spec_from(FACTORY_PROJECT, package)
+        self.get_spec_from(self.project, package)
     }
 
     /// Return the raw spec text for `package` in `project`
@@ -59,7 +78,7 @@ impl<'a> FactoryClient<'a> {
     /// The watcher reads it only as the `_service` obs_scm fallback,
     /// when the spec's `URL:` / `Source0:` resolve to no upstream.
     pub fn get_service(&self, package: &str) -> Result<String, GeectlError> {
-        self.get_service_from(FACTORY_PROJECT, package)
+        self.get_service_from(self.project, package)
     }
 
     /// Return the raw `_service` file for `package` in `project`.
@@ -74,7 +93,7 @@ impl<'a> FactoryClient<'a> {
 
     /// Return the list of package names on Factory.
     pub fn list_packages(&self) -> Result<Vec<String>, GeectlError> {
-        self.list_packages_from(FACTORY_PROJECT)
+        self.list_packages_from(self.project)
     }
 
     /// Return the list of package names in `project`.

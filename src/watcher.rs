@@ -1270,7 +1270,13 @@ impl<'a> Watcher<'a> {
         // with a listed CVE: routine bumps are not Leap
         // maintenance, so an unlisted package is not probed and
         // the suppression notes instead of passing silently.
-        let project = target.obs_project();
+        // The Factory target reads the Factory-role project:
+        // `openSUSE:Factory`, or the bounded home-lab
+        // `factory_project` the factory client carries.
+        let project = match target {
+            Target::Factory => self.factory.project().to_string(),
+            Target::Leap { .. } => target.obs_project(),
+        };
         let read_projects: Vec<String> =
             if target.is_git_maintained() && !component_projects.is_empty() {
                 component_projects.to_vec()

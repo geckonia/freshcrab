@@ -6620,7 +6620,7 @@ impl PreparedEntryScope {
         gateway: Option<&dyn crate::obs_gateway::ObsGateway>,
         reviews: Option<&ReviewIndex>,
     ) -> bool {
-        use crate::factory::FACTORY_PROJECT;
+        let factory_project = self.scope(ForgeKind::Obs).factory_project().to_string();
         let member = |name: &str| membership.is_none_or(|names| names.contains(name));
         let (target, record) = match queue.entry_scope_indexed(entry, reviews) {
             EntryScope::Package => {
@@ -6698,7 +6698,7 @@ impl PreparedEntryScope {
             }
         };
         // Reverse search can omit an implicit same-name destination.
-        let same = match view.devel_project(FACTORY_PROJECT, package) {
+        let same = match view.devel_project(&factory_project, package) {
             Ok(Some((p, n))) => p == project && n == package,
             Ok(None) => false,
             Err(e) if e.kind() == ErrorKind::NotFound => false,
@@ -6732,7 +6732,7 @@ impl PreparedEntryScope {
             [] => allowed(package) && (same || !previously_renamed),
             [name] if name == package => same && allowed(package),
             [name] if !same && allowed(name) => {
-                matches!(view.devel_project(FACTORY_PROJECT, name), Ok(Some((p, n))) if p == project && n == package)
+                matches!(view.devel_project(&factory_project, name), Ok(Some((p, n))) if p == project && n == package)
             }
             _ => false,
         }

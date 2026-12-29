@@ -276,6 +276,7 @@ use crate::discovery::{
 };
 use crate::downgrade_policy::judge_downgrade;
 use crate::dry_run::DryRun;
+#[cfg(test)]
 use crate::factory::FACTORY_PROJECT;
 use crate::forward::ForwardDecision;
 use crate::gates::{is_spec_file, is_text_file};
@@ -7060,6 +7061,7 @@ fn queued_repositories(
     scan: &InstanceScan,
     queue: &Queue,
     filing_url: &str,
+    factory_project: &str,
 ) -> (BTreeSet<String>, Vec<String>) {
     let mut repositories: BTreeSet<String> = BTreeSet::new();
     let packages: BTreeSet<String> = queue
@@ -7069,7 +7071,7 @@ fn queued_repositories(
         .map(|entry| entry.package.clone())
         .collect();
     for package in &packages {
-        repositories.insert(format!("{FACTORY_PROJECT}/{package}"));
+        repositories.insert(format!("{factory_project}/{package}"));
     }
     if packages.is_empty() {
         return (repositories, Vec::new());
@@ -7089,7 +7091,7 @@ fn queued_repositories(
             unresolved.push(package.clone());
             continue;
         }
-        match obs.devel_project(FACTORY_PROJECT, package) {
+        match obs.devel_project(factory_project, package) {
             Ok(Some(record)) => {
                 repositories.insert(format!("{}/{}", record.project, record.package));
             }
@@ -8578,7 +8580,13 @@ pub fn discover(
     }
     let scan = enumerate_instances()
         .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
-    let (queued, unresolved_devel_packages) = queued_repositories(http, &scan, queue, filing_url);
+    let (queued, unresolved_devel_packages) = queued_repositories(
+        http,
+        &scan,
+        queue,
+        filing_url,
+        &config.effective_factory_project(),
+    );
     let mut queue = ReviewQueue::new(queue);
     let mut report = discover_with_scan(
         config,
@@ -9684,7 +9692,13 @@ pub fn refresh_signals(
 ) -> Result<SignalReport, ReviewQueueError> {
     let scan = enumerate_instances()
         .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
-    let (queued, unresolved_devel_packages) = queued_repositories(http, &scan, queue, filing_url);
+    let (queued, unresolved_devel_packages) = queued_repositories(
+        http,
+        &scan,
+        queue,
+        filing_url,
+        &config.effective_factory_project(),
+    );
     let mut queue = ReviewQueue::new(queue);
     let mut report = refresh_with_scan(
         config,
@@ -28817,7 +28831,8 @@ mod tests {
             instances: vec![test_instance()],
             unscannable: Vec::new(),
         };
-        let (repos, unresolved) = queued_repositories(&http, &scan, &store, OBS_FILING_URL);
+        let (repos, unresolved) =
+            queued_repositories(&http, &scan, &store, OBS_FILING_URL, FACTORY_PROJECT);
         assert_eq!(
             repos,
             BTreeSet::from([
@@ -28859,7 +28874,8 @@ mod tests {
             }],
             unscannable: Vec::new(),
         };
-        let (repos, unresolved) = queued_repositories(&http, &scan, &store, OBS_FILING_URL);
+        let (repos, unresolved) =
+            queued_repositories(&http, &scan, &store, OBS_FILING_URL, FACTORY_PROJECT);
         assert_eq!(repos, BTreeSet::from(["openSUSE:Factory/foo".to_string()]));
         assert_eq!(unresolved, vec!["foo".to_string()]);
         let _ = fs::remove_file(&path);
@@ -28954,7 +28970,8 @@ mod tests {
             url,
             r#"<package name="foo" project="openSUSE:Factory"><devel project="devel:staging" package="bar"/></package>"#,
         );
-        let (repos, unresolved) = queued_repositories(&http, &scan, &store, filing);
+        let (repos, unresolved) =
+            queued_repositories(&http, &scan, &store, filing, FACTORY_PROJECT);
         assert_eq!(http.authed_gets(), [url]);
         assert_eq!(
             repos,
@@ -28966,7 +28983,8 @@ mod tests {
         assert!(unresolved.is_empty());
 
         let http = FakeHttpClient::new().with_status(url, 500, "boom");
-        let (repos, unresolved) = queued_repositories(&http, &scan, &store, filing);
+        let (repos, unresolved) =
+            queued_repositories(&http, &scan, &store, filing, FACTORY_PROJECT);
         // A transient failure gets one attempt across both
         // instances: geectl is the one retry layer, so the
         // lookup defers on the returned error (the package stays
@@ -28997,8 +29015,13 @@ mod tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:staging\" package=\"foo\"/></package>",
             );
         let scan = filing_url_scan();
-        let (repos, unresolved) =
-            queued_repositories(&http, &scan, &store, "https://staging.obs.example");
+        let (repos, unresolved) = queued_repositories(
+            &http,
+            &scan,
+            &store,
+            "https://staging.obs.example",
+            FACTORY_PROJECT,
+        );
         assert_eq!(
             repos,
             BTreeSet::from([
@@ -29032,8 +29055,13 @@ mod tests {
                 "boom",
             );
         let scan = filing_url_scan();
-        let (repos, unresolved) =
-            queued_repositories(&http, &scan, &store, "https://staging.obs.example");
+        let (repos, unresolved) = queued_repositories(
+            &http,
+            &scan,
+            &store,
+            "https://staging.obs.example",
+            FACTORY_PROJECT,
+        );
         assert_eq!(repos, BTreeSet::from(["openSUSE:Factory/foo".to_string()]));
         assert_eq!(unresolved, vec!["foo".to_string()]);
         let _ = fs::remove_file(&path);

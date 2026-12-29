@@ -2986,6 +2986,12 @@ pub fn run_cleanup_if_due(
     may_act: MayAct,
     dry_run: &DryRun,
 ) -> CleanupRun {
+    // Home lab: the sweeps delete stale branch state across
+    // the home project, far beyond the lab's own subprojects.
+    // They never run in the lab.
+    if config.home_lab() {
+        return CleanupRun::not_run(queue, None);
+    }
     let state = CleanupState {
         last_run_unix: queue.cleanup_last_run(),
         retry_after_unix: queue.cleanup_backoff().retry_after(),
@@ -4725,7 +4731,7 @@ pub fn run_daemon(
             queue
                 .notifier()
                 .set_ui_base_url(current.ui_base_url.clone());
-            let factory = FactoryClient::new(&obs);
+            let factory = FactoryClient::new(&obs).with_project(&current.factory_project);
             // The maintained Leap set reads through the
             // maintenance Gitea instance (geectl's
             // `maintained_packages` leaf needs both arms):
@@ -4744,15 +4750,20 @@ pub fn run_daemon(
             } else {
                 None
             };
-            let mut watcher = Watcher::new(http, FactoryClient::new(&obs), None, dry_run)
-                .with_targets(current.targets.clone())
-                .with_leap_cves(current.leap_cves.clone())
-                .with_testing_mode(testing.enabled())
-                .with_leap_scope_bound(crate::watcher::leap_scope_bound(
-                    &current.packages,
-                    &current.exclusions,
-                ))
-                .with_leap_gitea_client(leap_gitea);
+            let mut watcher = Watcher::new(
+                http,
+                FactoryClient::new(&obs).with_project(&current.factory_project),
+                None,
+                dry_run,
+            )
+            .with_targets(current.targets.clone())
+            .with_leap_cves(current.leap_cves.clone())
+            .with_testing_mode(testing.enabled())
+            .with_leap_scope_bound(crate::watcher::leap_scope_bound(
+                &current.packages,
+                &current.exclusions,
+            ))
+            .with_leap_gitea_client(leap_gitea);
             if let Some((dir, dump)) = &repology_dump {
                 watcher =
                     watcher.with_repology_shared_dump(dir.clone(), repology_namespace_shadow, dump);

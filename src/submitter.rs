@@ -945,6 +945,26 @@ fn run_batch_filings(
     Ok(())
 }
 
+/// The home-lab filing bound: with `factory_project:` set,
+/// a pending filing may only name source and target
+/// projects inside `home_project`. Anything else is a
+/// malformed filing for this deployment — escalate, never
+/// file noise outside the home project.
+fn home_lab_filing_refusal(config: &Config, filing: &PendingFiling) -> Option<String> {
+    if !config.home_lab() {
+        return None;
+    }
+    for project in [&filing.source_project, &filing.target_project] {
+        if !config.project_in_home(project) {
+            return Some(format!(
+                "home lab: filing project {project} is outside home project {}; refusing",
+                config.home_project
+            ));
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn file_batch_filing(
     queue: &mut Queue,
@@ -962,6 +982,28 @@ fn file_batch_filing(
     let Some(filing) = batch.pending_filing.clone() else {
         return Ok(());
     };
+    if let Some(cause) = home_lab_filing_refusal(config, &filing) {
+        queue.escalate_batch(batch_id, &cause, None, None, dry_run);
+        report.escalated += 1;
+        let outcomes = |report: &mut SubmitterReport| {
+            for member in &batch.members {
+                report.outcomes.push(SubmitterEntryOutcome {
+                    package: member.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: String::new(),
+                    outcome: "escalated".to_string(),
+                    reason: cause.clone(),
+                    sr_id: None,
+                    forward: false,
+                });
+            }
+        };
+        outcomes(report);
+        queue
+            .save(dry_run)
+            .map_err(|e| store_error(&format!("cannot save batch escalation: {e}")))?;
+        return Ok(());
+    }
     let outcomes = |report: &mut SubmitterReport,
                     members: &[String],
                     outcome: &str,
@@ -1239,7 +1281,7 @@ fn file_batch_locked(
             .expect("filed member carries a filing")
             .filing
             .clone();
-        match sle_routing_refusal(gateway, entry) {
+        match sle_routing_refusal(gateway, config, entry) {
             Ok(None) => {}
             Ok(Some(reason)) => {
                 queue.escalate_batch(batch_id, &reason, Some(member), None, dry_run);
@@ -2754,9 +2796,17 @@ fn record_filing_intent(
 /// fail-closed, never files unjudged.
 fn sle_routing_refusal(
     gateway: &dyn ObsGateway,
+    config: &Config,
     entry: &QueueEntry,
 ) -> Result<Option<String>, GeectlError> {
-    let kind = gateway.sle_membership_kind(&entry.target.obs_project(), &entry.package)?;
+    // Membership is judged for the Factory-role project
+    // (the bounded home-lab subproject in the lab, real
+    // Factory otherwise) or the Leap release.
+    let project = match &entry.target {
+        crate::target::Target::Factory => config.effective_factory_project(),
+        crate::target::Target::Leap { .. } => entry.target.obs_project(),
+    };
+    let kind = gateway.sle_membership_kind(&project, &entry.package)?;
     sle_refusal_reason(
         &sle_routing(&kind),
         &entry.target,
@@ -2802,7 +2852,7 @@ fn embargo_alias_hold(
             return false;
         };
         let Ok(Some((devel_project, devel_package))) =
-            gateway.devel_project(crate::factory::FACTORY_PROJECT, package)
+            gateway.devel_project(&config.effective_factory_project(), package)
         else {
             return true;
         };
@@ -2859,6 +2909,9 @@ fn file_pending_filing(
     // `Ok(false)` for the same conditions, which would drop the
     // filing silently and rebuild the same broken one next cycle.
     if let Some(reason) = malformed_filing_reason(entry, filing) {
+        return FileOutcome::Fatal { reason };
+    }
+    if let Some(reason) = home_lab_filing_refusal(config, filing) {
         return FileOutcome::Fatal { reason };
     }
     // Route the filing through the entry's own instance client:
@@ -2952,7 +3005,7 @@ fn file_pending_filing(
     // SLE-base/SLFO verdict is Fatal with the redirect named;
     // a membership read that fails defers fail-closed (auth
     // stops the run) — unjudgeable never defaults to filing.
-    match sle_routing_refusal(gateway, entry) {
+    match sle_routing_refusal(gateway, config, entry) {
         Ok(None) => {}
         Ok(Some(reason)) => {
             let _ = queue.unlock_entry_for_target(
@@ -5954,6 +6007,12 @@ fn run_forward_evaluations(
     report: &mut SubmitterReport,
     decisions: &mut ExitDecisions,
 ) -> Result<(), GeectlError> {
+    // Home lab: forwards file to the real Factory, outside
+    // the home bound. They never run in the lab.
+    if config.home_lab() {
+        eprintln!("submitter: forward evaluations skipped: home lab bound");
+        return Ok(());
+    }
     // Effective Testing from the resolved token, shared by
     // the WrongDevel preview exclusion and every hold path
     // below: under dry-run the gate is DryRun and testing
@@ -9382,6 +9441,25 @@ mod tests {
         submit_filing_for("foo", tree)
     }
 
+    #[test]
+    fn home_lab_filing_bound_refuses_outside_home() {
+        let mut config = Config {
+            home_project: "home:alice".to_string(),
+            factory_project: "home:alice:batch-proof-factory".to_string(),
+            ..Config::default()
+        };
+        let mut filing = submit_filing("tree".to_string());
+        // Target outside home refuses; both inside passes.
+        assert!(home_lab_filing_refusal(&config, &filing).is_some());
+        filing.target_project = "home:alice:batch-proof-devel".to_string();
+        assert!(home_lab_filing_refusal(&config, &filing).is_none());
+        filing.source_project = "home:alice2:branches:x".to_string();
+        assert!(home_lab_filing_refusal(&config, &filing).is_some());
+        // No lab configured: no bound.
+        config.factory_project.clear();
+        assert!(home_lab_filing_refusal(&config, &filing).is_none());
+    }
+
     fn submit_filing_for(package: &str, tree: String) -> PendingFiling {
         PendingFiling {
             kind: "submit".to_string(),
@@ -9615,7 +9693,7 @@ mod tests {
         // NotSle: the community route stands.
         let gateway = crate::test_support::FakeObsGateway::new();
         assert_eq!(
-            sle_routing_refusal(&gateway, &entry_for(Target::Factory)).unwrap(),
+            sle_routing_refusal(&gateway, &Config::default(), &entry_for(Target::Factory)).unwrap(),
             None
         );
         // SLE-base on Leap 15.6 with no recorded
@@ -9628,6 +9706,7 @@ mod tests {
         });
         let reason = sle_routing_refusal(
             &gateway,
+            &Config::default(),
             &entry_for(Target::Leap {
                 version: "15.6".to_string(),
             }),
@@ -9654,6 +9733,7 @@ mod tests {
         gateway.project_update_project = Ok(Some("SUSE:SLE-15-SP6:Update".to_string()));
         let reason = sle_routing_refusal(
             &gateway,
+            &Config::default(),
             &entry_for(Target::Leap {
                 version: "15.6".to_string(),
             }),
@@ -9678,6 +9758,7 @@ mod tests {
         assert!(
             sle_routing_refusal(
                 &gateway,
+                &Config::default(),
                 &entry_for(Target::Leap {
                     version: "15.6".to_string(),
                 }),
@@ -9693,6 +9774,7 @@ mod tests {
         });
         let reason = sle_routing_refusal(
             &gateway,
+            &Config::default(),
             &entry_for(Target::Leap {
                 version: "16.0".to_string(),
             }),
@@ -9712,6 +9794,7 @@ mod tests {
         assert!(
             sle_routing_refusal(
                 &gateway,
+                &Config::default(),
                 &entry_for(Target::Leap {
                     version: "15.6".to_string(),
                 }),

@@ -3938,7 +3938,8 @@ fn collect_only(
         alias,
         None,
     )
-    .with_downgrade_overrides(&config.downgrade_overrides);
+    .with_downgrade_overrides(&config.downgrade_overrides)
+    .with_factory_project(&config.factory_project);
     let grader = daemon_grader_for(config);
     let worker = Worker::new(&gateway, &DryRunExecutor, &config.home_project, dry)
         .with_metrics(metrics)
@@ -3956,7 +3957,8 @@ fn collect_only(
             crate::live_gate::MayAct::resolve(config, dry, testing).live_run(),
         )
         .with_package_overrides(&config.package_overrides)
-        .with_downgrade_overrides(&config.downgrade_overrides);
+        .with_downgrade_overrides(&config.downgrade_overrides)
+        .with_factory_project(&config.factory_project);
     queue.reset_sr_reservations();
     let _timer = metrics.timer(STAGE_COLLECT);
     let report = collect_runs(
@@ -4309,7 +4311,8 @@ pub fn run_pipeline_once_with_state(
     let gateway = if delta_obs.is_empty() {
         let mut gateway = crate::obs_gateway::GeectlObsGateway::new(filing_obs)
             .with_obs_url(filing_url.clone())
-            .with_downgrade_overrides(&config.downgrade_overrides);
+            .with_downgrade_overrides(&config.downgrade_overrides)
+            .with_factory_project(&config.factory_project);
         if let Some(gitea) = gitea_client.as_ref() {
             gateway = gateway.with_gitea(gitea);
         }
@@ -4330,6 +4333,7 @@ pub fn run_pipeline_once_with_state(
         )
         .with_obs_url(filing_url.clone())
         .with_downgrade_overrides(&config.downgrade_overrides)
+        .with_factory_project(&config.factory_project)
     };
     let grader = daemon_grader_for(config);
     let collect_worker = Worker::new(&gateway, &DryRunExecutor, &config.home_project, dry_run)
@@ -4348,7 +4352,8 @@ pub fn run_pipeline_once_with_state(
             crate::live_gate::MayAct::resolve(config, dry_run, testing.enabled()).live_run(),
         )
         .with_package_overrides(&config.package_overrides)
-        .with_downgrade_overrides(&config.downgrade_overrides);
+        .with_downgrade_overrides(&config.downgrade_overrides)
+        .with_factory_project(&config.factory_project);
     queue.retry_scope.clear();
     // The sweep is the caller's, never inferred from the
     // observer: both paths carry a budget observer now, and a
@@ -4558,6 +4563,7 @@ pub fn run_pipeline_once_with_state(
             scan.clone(),
             &filing_url,
             &queue_unresolved_devel_packages,
+            &config.effective_factory_project(),
         ),
         Err(e) => {
             auth_rejected =
@@ -4796,7 +4802,9 @@ pub fn run_pipeline_once_with_state(
     // the other reviewer writes: a handover wakes a review agent,
     // so it is a dispatch, not a record. A failure is logged
     // loudly and the run continues, like the other review stages.
-    if config.report_only || flipped_safe(config) {
+    if config.home_lab() {
+        eprintln!("review queue: review handover dispatch skipped: home lab bound");
+    } else if config.report_only || flipped_safe(config) {
         eprintln!(
             "review queue: review handover dispatch skipped: report_only suppresses reviewer dispatch"
         );
@@ -4849,7 +4857,9 @@ pub fn run_pipeline_once_with_state(
     // failure is logged loudly and the run continues, like the
     // other review stages: the record stays FIXABLE for the next
     // cycle.
-    if let Err(e) = route_hotfix_fix_work(config, &mut *queue, dry_run) {
+    if config.home_lab() {
+        eprintln!("review queue: fix-work routing skipped: home lab bound");
+    } else if let Err(e) = route_hotfix_fix_work(config, &mut *queue, dry_run) {
         auth_rejected =
             auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
         eprintln!("review queue fix-work routing failed: {e}");
@@ -5708,7 +5718,8 @@ pub fn run_pipeline_once_with_state(
             crate::live_gate::MayAct::resolve(config, dry_run, testing.enabled()).live_run(),
         )
         .with_package_overrides(&config.package_overrides)
-        .with_downgrade_overrides(&config.downgrade_overrides);
+        .with_downgrade_overrides(&config.downgrade_overrides)
+        .with_factory_project(&config.factory_project);
     // The dispatch gate reads the
     // store's review records plus live OBS reads. The reviewer
     // record is this run's fresh one when discovery produced
@@ -5768,6 +5779,7 @@ pub fn run_pipeline_once_with_state(
         filing_alias.clone(),
     )
     .with_listed_unknowns(listed_before)
+    .with_factory_project(&config.factory_project)
     .with_devel_resolutions(devel_resolutions);
     // Batched coordinated-release grouping
     // (docs/batched-updates.md section 1): re-run each cycle
@@ -5854,7 +5866,7 @@ pub fn run_pipeline_once_with_state(
                 }
                 match crate::obs_gateway::ObsGateway::devel_project(
                     &gateway,
-                    FACTORY_PROJECT,
+                    &config.effective_factory_project(),
                     &entry.package,
                 ) {
                     Ok(Some((project, package))) => {
@@ -6326,6 +6338,7 @@ fn run_reviewer_discovery(
     scan: crate::review_queue::InstanceScan,
     filing_url: &str,
     queue_unresolved_devel_packages: &[String],
+    factory_project: &str,
 ) -> ReviewerDiscoveryRun {
     run_reviewer_discovery_with(
         geectl_http,
@@ -6336,6 +6349,7 @@ fn run_reviewer_discovery(
         scan,
         filing_url,
         queue_unresolved_devel_packages,
+        factory_project,
     )
 }
 
@@ -6403,6 +6417,7 @@ fn queued_package_set(
     queue: &Queue,
     scan: &crate::review_queue::InstanceScan,
     filing_url: &str,
+    factory_project: &str,
 ) -> QueuedPackageScope {
     // Pending entries plus in_progress ones: the dispatcher
     // resets stranded in_progress back to pending after discovery
@@ -6460,7 +6475,7 @@ fn queued_package_set(
         // contributor item targeting the unknown devel name would
         // otherwise be silently dropped, so the gate fails that
         // package closed instead of filing over it.
-        match devel_project_lookup(&obs, FACTORY_PROJECT, &package) {
+        match devel_project_lookup(&obs, factory_project, &package) {
             Ok(Some(record)) => {
                 devel.insert(
                     package.clone(),
@@ -6862,6 +6877,7 @@ fn run_reviewer_discovery_with(
     scan: crate::review_queue::InstanceScan,
     filing_url: &str,
     queue_unresolved_devel_packages: &[String],
+    factory_project: &str,
 ) -> ReviewerDiscoveryRun {
     // The listed-unknown keys as of BEFORE this run's discovery:
     // the run merges its fresh unknowns into the queue below, so a
@@ -6904,7 +6920,7 @@ fn run_reviewer_discovery_with(
         names: packages,
         unresolved: mut unresolved_devel_packages,
         devel,
-    } = queued_package_set(geectl_http, queue, &scan, filing_url);
+    } = queued_package_set(geectl_http, queue, &scan, filing_url, factory_project);
     // The review queue resolves the same devel names against the
     // same filing instance for admission (see
     // `queued_repositories`): a package unresolved there is
@@ -8906,6 +8922,8 @@ impl PreparedGateReviews {
 /// per entry like the gateway resolves a filing.
 struct PipelineGateSource<'h, 'o> {
     obs: &'o crate::credential_policy::SshObsClient<'h>,
+    /// The Factory-role project devel reads name.
+    factory_project: String,
     identities: InstanceIdentities,
     reviewer_discovery: Option<ReviewerDiscoveryRecord>,
     /// The discovery record prepared for per-entry gate
@@ -9527,7 +9545,8 @@ pub(crate) fn discover_updates(
         // the devel-version check above): the check still runs,
         // just under the Factory name. Missing credentials fail
         // closed in `Queue::add` instead of falling back unchecked.
-        let devel_package = |pkg: &str| match obs.devel_project(FACTORY_PROJECT, pkg) {
+        let factory_project = config.effective_factory_project();
+        let devel_package = |pkg: &str| match obs.devel_project(&factory_project, pkg) {
             Ok(Some(record)) => Ok(Some(record.package)),
             Ok(None) => Ok(None),
             Err(e) if devel_credentials_unavailable(&e) => Err(e),
@@ -9750,6 +9769,7 @@ impl<'h, 'o> PipelineGateSource<'h, 'o> {
             .map(|record| PreparedGateDiscovery::prepare(record, &Default::default()));
         PipelineGateSource {
             obs,
+            factory_project: crate::factory::FACTORY_PROJECT.to_string(),
             identities,
             reviewer_discovery,
             gate_discovery,
@@ -9765,6 +9785,13 @@ impl<'h, 'o> PipelineGateSource<'h, 'o> {
     /// The durable unknown-items list's (alias, key) pairs, for
     /// the gate's listed-unknown exemption (see
     /// `listed_unknowns`).
+    fn with_factory_project(mut self, factory_project: &str) -> Self {
+        if !factory_project.is_empty() {
+            self.factory_project = factory_project.to_string();
+        }
+        self
+    }
+
     fn with_listed_unknowns(
         mut self,
         listed_unknowns: std::collections::BTreeSet<(String, String)>,
@@ -9823,7 +9850,7 @@ impl<'h, 'o> PipelineGateSource<'h, 'o> {
             return Ok(cached.clone());
         }
         let resolved = obs
-            .devel_project(FACTORY_PROJECT, package)?
+            .devel_project(&self.factory_project, package)?
             .map(|record| (record.project, record.package));
         self.devel_cache
             .borrow_mut()
@@ -17192,6 +17219,7 @@ mod discovery_tests {
             unscannable_scan(),
             geectl::obs::OBS_API_BASE,
             &[],
+            FACTORY_PROJECT,
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         // No acting identity on any arm: the map still names
@@ -17294,6 +17322,7 @@ mod discovery_tests {
             unscannable_scan(),
             geectl::obs::OBS_API_BASE,
             &[],
+            FACTORY_PROJECT,
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
@@ -17356,6 +17385,7 @@ mod discovery_tests {
             unscannable_scan(),
             geectl::obs::OBS_API_BASE,
             &[],
+            FACTORY_PROJECT,
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
@@ -17399,6 +17429,7 @@ mod discovery_tests {
             scan,
             geectl::obs::OBS_API_BASE,
             &[],
+            FACTORY_PROJECT,
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
@@ -17468,6 +17499,7 @@ mod discovery_tests {
             unscannable_scan(),
             geectl::obs::OBS_API_BASE,
             &[],
+            FACTORY_PROJECT,
         );
         assert!(!save_failed, "dry-run discovery save succeeds");
         assert!(queue.reviewer_discovery().is_none());
@@ -17557,6 +17589,7 @@ mod discovery_tests {
             scan,
             "https://staging.opensuse.org",
             &[],
+            FACTORY_PROJECT,
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         // The staging OBS identity and the Gitea identity merge
@@ -17674,6 +17707,7 @@ mod discovery_tests {
             scan,
             geectl::obs::OBS_API_BASE,
             &[],
+            FACTORY_PROJECT,
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         // The OBS identity survives the merge: without it the
@@ -18201,6 +18235,7 @@ mod discovery_tests {
             default_dual_scan(),
             geectl::obs::OBS_API_BASE,
             &[],
+            FACTORY_PROJECT,
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
@@ -18317,6 +18352,7 @@ mod discovery_tests {
             default_dual_scan(),
             geectl::obs::OBS_API_BASE,
             &[],
+            FACTORY_PROJECT,
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
@@ -18403,6 +18439,7 @@ mod discovery_tests {
             default_dual_scan(),
             geectl::obs::OBS_API_BASE,
             &[],
+            FACTORY_PROJECT,
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
@@ -18505,6 +18542,7 @@ mod discovery_tests {
             default_dual_scan(),
             geectl::obs::OBS_API_BASE,
             &[],
+            FACTORY_PROJECT,
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
@@ -18588,6 +18626,7 @@ mod discovery_tests {
             default_dual_scan(),
             geectl::obs::OBS_API_BASE,
             &[],
+            FACTORY_PROJECT,
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
@@ -18634,6 +18673,7 @@ mod discovery_tests {
             default_dual_scan(),
             geectl::obs::OBS_API_BASE,
             &[],
+            FACTORY_PROJECT,
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         assert!(
@@ -18707,6 +18747,7 @@ mod discovery_tests {
             default_dual_scan(),
             geectl::obs::OBS_API_BASE,
             &[],
+            FACTORY_PROJECT,
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
@@ -18789,6 +18830,7 @@ mod discovery_tests {
             default_dual_scan(),
             geectl::obs::OBS_API_BASE,
             &[],
+            FACTORY_PROJECT,
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         assert_eq!(
@@ -18902,6 +18944,7 @@ mod discovery_tests {
             default_dual_scan(),
             geectl::obs::OBS_API_BASE,
             &[],
+            FACTORY_PROJECT,
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         assert_eq!(
@@ -18972,6 +19015,7 @@ mod discovery_tests {
             default_dual_scan(),
             geectl::obs::OBS_API_BASE,
             &[],
+            FACTORY_PROJECT,
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
@@ -19101,6 +19145,7 @@ mod discovery_tests {
             scan,
             geectl::obs::OBS_API_BASE,
             &[],
+            FACTORY_PROJECT,
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
@@ -19349,7 +19394,13 @@ mod discovery_tests {
             names: set,
             unresolved,
             ..
-        } = queued_package_set(&http, &queue, &scan, geectl::obs::OBS_API_BASE);
+        } = queued_package_set(
+            &http,
+            &queue,
+            &scan,
+            geectl::obs::OBS_API_BASE,
+            FACTORY_PROJECT,
+        );
         assert!(unresolved.is_empty());
         assert_eq!(
             set,
@@ -19416,7 +19467,13 @@ mod discovery_tests {
             names: set,
             unresolved,
             ..
-        } = queued_package_set(&http, &queue, &scan, geectl::obs::OBS_API_BASE);
+        } = queued_package_set(
+            &http,
+            &queue,
+            &scan,
+            geectl::obs::OBS_API_BASE,
+            FACTORY_PROJECT,
+        );
         assert!(unresolved.is_empty());
         assert_eq!(
             set,
@@ -19480,7 +19537,13 @@ mod discovery_tests {
             names: set,
             unresolved,
             ..
-        } = queued_package_set(&http, &queue, &scan, geectl::obs::OBS_API_BASE);
+        } = queued_package_set(
+            &http,
+            &queue,
+            &scan,
+            geectl::obs::OBS_API_BASE,
+            FACTORY_PROJECT,
+        );
         assert_eq!(set, ["foo".to_string()].into_iter().collect());
         assert_eq!(unresolved, vec!["foo".to_string()]);
         let _ = std::fs::remove_file(&path);
@@ -19552,7 +19615,13 @@ mod discovery_tests {
             names: set,
             unresolved,
             ..
-        } = queued_package_set(&http, &queue, &scan, geectl::obs::OBS_API_BASE);
+        } = queued_package_set(
+            &http,
+            &queue,
+            &scan,
+            geectl::obs::OBS_API_BASE,
+            FACTORY_PROJECT,
+        );
         assert!(unresolved.is_empty());
         assert_eq!(
             set,
@@ -19592,6 +19661,7 @@ mod discovery_tests {
             unscannable_scan(),
             geectl::obs::OBS_API_BASE,
             &[],
+            FACTORY_PROJECT,
         );
         assert!(save_failed, "failed discovery save is reported");
         assert!(
@@ -19620,6 +19690,7 @@ mod discovery_tests {
             unscannable_scan(),
             geectl::obs::OBS_API_BASE,
             &[],
+            FACTORY_PROJECT,
         );
         assert!(!save_failed, "healed-path discovery save succeeds");
         queue.load().unwrap();
@@ -19674,6 +19745,7 @@ mod discovery_tests {
             unscannable_scan(),
             geectl::obs::OBS_API_BASE,
             &["bar".to_string()],
+            FACTORY_PROJECT,
         );
         let record = fresh.expect("a fresh record is returned");
         assert_eq!(

@@ -1966,6 +1966,7 @@ fn candidate_graph_evidence(
     plan: &UpdatePlan,
     maintenance_target: Option<&MaintenanceTarget>,
     branch_package: &str,
+    factory_project: &str,
 ) -> Result<CandidateGraphEvidenceOutcome, GeectlError> {
     let Some(branch_project) = plan.branch_project.as_deref() else {
         return Ok(CandidateGraphEvidenceOutcome::Unknown(
@@ -2004,7 +2005,7 @@ fn candidate_graph_evidence(
                 (projects, vec![specified])
             }
             None => (
-                vec![plan.target.obs_project()],
+                vec![factory_project.to_string()],
                 vec![
                     "openSUSE_Factory".to_string(),
                     "openSUSE_Tumbleweed".to_string(),
@@ -2199,9 +2200,13 @@ fn rdeps_gate_outcome(
 /// beside it whenever the two are distinct. Empty when
 /// the target has no maintenance route: no previous
 /// evidence exists to judge.
-fn soname_previous_projects(target: &Target, maintenance: bool) -> Vec<String> {
+fn soname_previous_projects(
+    target: &Target,
+    maintenance: bool,
+    factory_project: &str,
+) -> Vec<String> {
     if !maintenance {
-        return vec![target.obs_project()];
+        return vec![factory_project.to_string()];
     }
     let release = target.obs_project();
     match target.maintenance_route() {
@@ -3240,6 +3245,7 @@ fn ownership_gate_outcome(
     gateway: &dyn ObsGateway,
     plan: &UpdatePlan,
     maintenance: bool,
+    factory_project: &str,
 ) -> Result<CheckOutcome, GeectlError> {
     if maintenance {
         return Ok(CheckOutcome::Pass);
@@ -3253,7 +3259,7 @@ fn ownership_gate_outcome(
         });
     };
     let devel_package = plan.devel_package.as_deref().unwrap_or(&plan.package);
-    match gateway.source_files(geectl::obs::FACTORY_PROJECT, &plan.package) {
+    match gateway.source_files(factory_project, &plan.package) {
         Ok(_) => return Ok(CheckOutcome::Pass),
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
@@ -3891,6 +3897,11 @@ pub struct Worker<'a> {
     /// The OBS home project from config (empty = unset; see
     /// `resolve_branch_project`).
     home_project: String,
+    /// The Factory-role project: `openSUSE:Factory`, or the
+    /// bounded home-lab `factory_project` subproject. A lab
+    /// value also arms the home bound on the resolved devel
+    /// project (see `resolve_factory_plan`).
+    factory_project: String,
     dry_run: &'a DryRun,
     /// The shared stage-timing store, when the caller attached
     /// one with [`Worker::with_metrics`]: spawn/run/collect
@@ -4022,6 +4033,7 @@ impl<'a> Worker<'a> {
             gateway,
             executor,
             home_project: home_project.to_string(),
+            factory_project: crate::factory::FACTORY_PROJECT.to_string(),
             dry_run,
             metrics: None,
             // Production starts scopeless (tracked Unknown,
@@ -4074,6 +4086,40 @@ impl<'a> Worker<'a> {
     pub fn with_daemon_grader_enabled(mut self, enabled: bool) -> Self {
         self.grader_enabled = enabled;
         self
+    }
+
+    /// Attach the lab Factory-role project from config: a
+    /// builder, so existing `Worker::new` call sites keep the
+    /// real Factory. Empty keeps `openSUSE:Factory`.
+    pub fn with_factory_project(mut self, factory_project: &str) -> Self {
+        if !factory_project.is_empty() {
+            self.factory_project = factory_project.to_string();
+        }
+        self
+    }
+
+    /// True when the bounded home-lab route is configured.
+    fn home_lab(&self) -> bool {
+        self.factory_project != crate::factory::FACTORY_PROJECT
+    }
+
+    /// The OBS project a target's previous surface reads: the
+    /// Factory-role project for Factory, the release project
+    /// for Leap.
+    fn target_project(&self, target: &Target) -> String {
+        match target {
+            Target::Factory => self.factory_project.clone(),
+            Target::Leap { .. } => target.obs_project(),
+        }
+    }
+
+    /// True when `project` stays inside the home bound.
+    fn project_in_home(&self, project: &str) -> bool {
+        !self.home_project.is_empty()
+            && (project == self.home_project
+                || project
+                    .strip_prefix(&self.home_project)
+                    .is_some_and(|rest| rest.starts_with(':') && rest.len() > 1))
     }
 
     /// Attach the daemon spec-cleaner runner: a builder, so the
@@ -4138,7 +4184,7 @@ impl<'a> Worker<'a> {
             return true;
         };
         let Ok(Some((devel_project, devel_package))) =
-            gateway.devel_project(geectl::obs::FACTORY_PROJECT, &entry.package)
+            gateway.devel_project(&self.factory_project, &entry.package)
         else {
             return true;
         };
@@ -4666,7 +4712,7 @@ impl<'a> Worker<'a> {
         // Factory, the target the lookup reads.
         let gateway = self.gateway_for(entry)?;
         let (devel_project, devel_package) =
-            match gateway.devel_project(geectl::obs::FACTORY_PROJECT, &entry.package) {
+            match gateway.devel_project(&self.factory_project, &entry.package) {
                 Ok(Some((project, package))) => (project, package),
                 Ok(None) => return Err(WorkerOutcome::NoDevelProject),
                 Err(e) => {
@@ -4680,6 +4726,20 @@ impl<'a> Worker<'a> {
                     ));
                 }
             };
+        // Home-lab bound: a devel project outside the home
+        // project would file noise outside it. Refuse before
+        // any branch or filing work, solo or batched alike.
+        if self.home_lab() && !self.project_in_home(&devel_project) {
+            return Err(self.escalate(
+                entry,
+                "devel",
+                format!(
+                    "home lab: devel project {devel_project} is outside home project {}; refusing",
+                    self.home_project
+                ),
+                None,
+            ));
+        }
         // Shared-devel alias hold: two Factory aliases of one
         // devel package (`foo` and `foo2` both devel-link to
         // `devel:bar/bar`) share one source tree, so a bump of
@@ -4873,7 +4933,8 @@ impl<'a> Worker<'a> {
         // proof read that fails escalates fail-closed —
         // unjudgeable is never NotSle and never defaults to
         // community filing.
-        let routing = match gateway.sle_membership_kind(&entry.target.obs_project(), &entry.package)
+        let routing = match gateway
+            .sle_membership_kind(&self.target_project(&entry.target), &entry.package)
         {
             Ok(kind) => sle_routing(&kind),
             Err(e) => {
@@ -5095,7 +5156,7 @@ impl<'a> Worker<'a> {
         // escalates: an unresolvable target is UNKNOWN, never
         // targetless-green.
         let resolved_target = match gateway.resolve_changelog_target_server(
-            geectl::obs::FACTORY_PROJECT,
+            &self.factory_project,
             &entry.package,
             Some((devel_project.as_str(), devel_package.as_str())),
         ) {
@@ -6009,6 +6070,7 @@ impl<'a> Worker<'a> {
     fn duplicated_binaries_target(
         plan: &UpdatePlan,
         maintenance: bool,
+        factory_project: &str,
     ) -> (String, ValidationContext, Option<String>) {
         if maintenance {
             let release = maintenance_release_project(&plan.target);
@@ -6018,7 +6080,7 @@ impl<'a> Worker<'a> {
                 release.map(|release| specified_repository(&release)),
             )
         } else {
-            (plan.target.obs_project(), ValidationContext::Devel, None)
+            (factory_project.to_string(), ValidationContext::Devel, None)
         }
     }
 
@@ -6041,9 +6103,10 @@ impl<'a> Worker<'a> {
         candidate_project: &str,
         build_package: &str,
         maintenance_target: Option<&MaintenanceTarget>,
+        factory_project: &str,
     ) -> Result<CheckOutcome, GeectlError> {
         let (target_project, context, specified) =
-            Worker::duplicated_binaries_target(plan, maintenance_target.is_some());
+            Worker::duplicated_binaries_target(plan, maintenance_target.is_some(), factory_project);
         let candidate = match gateway.candidate_binaries(
             candidate_project,
             build_package,
@@ -6535,21 +6598,31 @@ impl<'a> Worker<'a> {
         // The build-cycle and rdeps legs judge one candidate
         // graph evidence read; an unread graph or candidate
         // entry reads Unknown on both, never a pass.
-        let (build_cycle, rdeps) =
-            match candidate_graph_evidence(gateway, plan, maintenance_target, branch_package)? {
-                CandidateGraphEvidenceOutcome::Read(evidence) => (
-                    build_cycle_gate_verdict(&evidence, &plan.package, &self.build_cycle_allowlist),
-                    rdeps_gate_outcome(gateway, &plan.package, &evidence)?,
-                ),
-                CandidateGraphEvidenceOutcome::Unknown(unknown) => (unknown.clone(), unknown),
-            };
+        let (build_cycle, rdeps) = match candidate_graph_evidence(
+            gateway,
+            plan,
+            maintenance_target,
+            branch_package,
+            &self.factory_project,
+        )? {
+            CandidateGraphEvidenceOutcome::Read(evidence) => (
+                build_cycle_gate_verdict(&evidence, &plan.package, &self.build_cycle_allowlist),
+                rdeps_gate_outcome(gateway, &plan.package, &evidence)?,
+            ),
+            CandidateGraphEvidenceOutcome::Unknown(unknown) => (unknown.clone(), unknown),
+        };
         let source_binaries_allow: &[String] = self
             .package_overrides
             .iter()
             .find(|entry| entry.package == plan.package)
             .map(|entry| entry.source_binaries_allow.as_slice())
             .unwrap_or(&[]);
-        let ownership = ownership_gate_outcome(gateway, plan, maintenance_target.is_some())?;
+        let ownership = ownership_gate_outcome(
+            gateway,
+            plan,
+            maintenance_target.is_some(),
+            &self.factory_project,
+        )?;
         // The soname-abi leg: candidate binaries from every
         // credited repository of the branch project (the
         // specified repository for maintenance, every
@@ -6578,7 +6651,7 @@ impl<'a> Worker<'a> {
                 &plan.package,
                 maintenance,
                 specified_repo.as_deref(),
-                &soname_previous_projects(&plan.target, maintenance),
+                &soname_previous_projects(&plan.target, maintenance, &self.factory_project),
                 soname_removal_allow,
             )?
         };
@@ -6608,6 +6681,7 @@ impl<'a> Worker<'a> {
                     candidate_project,
                     build_package,
                     maintenance_target,
+                    &self.factory_project,
                 ) {
                     Ok(outcome) => outcome,
                     Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e.into()),
@@ -6640,7 +6714,7 @@ impl<'a> Worker<'a> {
         let installcheck_target = match maintenance_target {
             Some(_) => maintenance_release_project(&plan.target)
                 .unwrap_or_else(|| plan.target.obs_project()),
-            None => plan.target.obs_project(),
+            None => self.target_project(&plan.target),
         };
         let installcheck = match plan.branch_project.as_deref() {
             Some(candidate_project) => installcheck_leg(
@@ -8373,7 +8447,7 @@ impl<'a> Worker<'a> {
         let mut devel_names: BTreeMap<String, String> = BTreeMap::new();
         for member in &batch.members {
             let Some((project, package)) = gateway
-                .devel_project(geectl::obs::FACTORY_PROJECT, member)
+                .devel_project(&self.factory_project, member)
                 .ok()
                 .flatten()
             else {
@@ -12005,12 +12079,24 @@ mod tests {
         // still pass. Maintenance introduces nothing either.
         let gateway = FakeObsGateway::new();
         assert_eq!(
-            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false).unwrap(),
+            ownership_gate_outcome(
+                &gateway,
+                &factory_plan_with_instance(""),
+                false,
+                crate::factory::FACTORY_PROJECT
+            )
+            .unwrap(),
             CheckOutcome::Pass
         );
         let gateway = new_package_gateway();
         assert_eq!(
-            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), true).unwrap(),
+            ownership_gate_outcome(
+                &gateway,
+                &factory_plan_with_instance(""),
+                true,
+                crate::factory::FACTORY_PROJECT
+            )
+            .unwrap(),
             CheckOutcome::Pass
         );
     }
@@ -12026,13 +12112,26 @@ mod tests {
             .persons
             .insert("alice".to_string(), Ok(confirmed_person("alice")));
         assert_eq!(
-            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false).unwrap(),
+            ownership_gate_outcome(
+                &gateway,
+                &factory_plan_with_instance(""),
+                false,
+                crate::factory::FACTORY_PROJECT
+            )
+            .unwrap(),
             CheckOutcome::Pass
         );
 
         // No holders at all: proven-empty, refuse.
         let gateway = new_package_gateway();
-        match ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false).unwrap() {
+        match ownership_gate_outcome(
+            &gateway,
+            &factory_plan_with_instance(""),
+            false,
+            crate::factory::FACTORY_PROJECT,
+        )
+        .unwrap()
+        {
             CheckOutcome::Fail { reason } => assert!(reason.contains("bugowner"), "{reason}"),
             other => panic!("expected Fail, got {other:?}"),
         }
@@ -12047,7 +12146,14 @@ mod tests {
         gateway
             .persons
             .insert("alice".to_string(), Ok(confirmed_person("alice")));
-        match ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false).unwrap() {
+        match ownership_gate_outcome(
+            &gateway,
+            &factory_plan_with_instance(""),
+            false,
+            crate::factory::FACTORY_PROJECT,
+        )
+        .unwrap()
+        {
             CheckOutcome::Fail { reason } => assert!(reason.contains("ghost"), "{reason}"),
             other => panic!("expected Fail, got {other:?}"),
         }
@@ -12064,7 +12170,14 @@ mod tests {
             .persons
             .insert("alice".to_string(), Ok(confirmed_person("alice")));
         gateway.group_members = Ok(vec!["ghost".to_string()]);
-        match ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false).unwrap() {
+        match ownership_gate_outcome(
+            &gateway,
+            &factory_plan_with_instance(""),
+            false,
+            crate::factory::FACTORY_PROJECT,
+        )
+        .unwrap()
+        {
             CheckOutcome::Fail { reason } => {
                 assert!(reason.contains("team"), "{reason}");
                 assert!(reason.contains("active"), "{reason}");
@@ -12075,7 +12188,13 @@ mod tests {
             .persons
             .insert("ghost".to_string(), Ok(confirmed_person("ghost")));
         assert_eq!(
-            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false).unwrap(),
+            ownership_gate_outcome(
+                &gateway,
+                &factory_plan_with_instance(""),
+                false,
+                crate::factory::FACTORY_PROJECT
+            )
+            .unwrap(),
             CheckOutcome::Pass
         );
     }
@@ -12096,7 +12215,13 @@ mod tests {
             .persons
             .insert("alice".to_string(), Ok(confirmed_person("alice")));
         assert_eq!(
-            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false).unwrap(),
+            ownership_gate_outcome(
+                &gateway,
+                &factory_plan_with_instance(""),
+                false,
+                crate::factory::FACTORY_PROJECT
+            )
+            .unwrap(),
             CheckOutcome::Pass
         );
         // Only the other package's entry: proven-empty here.
@@ -12109,7 +12234,13 @@ mod tests {
             .persons
             .insert("alice".to_string(), Ok(confirmed_person("alice")));
         assert!(matches!(
-            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false).unwrap(),
+            ownership_gate_outcome(
+                &gateway,
+                &factory_plan_with_instance(""),
+                false,
+                crate::factory::FACTORY_PROJECT
+            )
+            .unwrap(),
             CheckOutcome::Fail { .. }
         ));
     }
@@ -12123,9 +12254,14 @@ mod tests {
             .source_files_err_by_key
             .insert(("openSUSE:Factory".to_string(), "foo".to_string()), auth());
         assert_eq!(
-            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false)
-                .unwrap_err()
-                .kind(),
+            ownership_gate_outcome(
+                &gateway,
+                &factory_plan_with_instance(""),
+                false,
+                crate::factory::FACTORY_PROJECT
+            )
+            .unwrap_err()
+            .kind(),
             ErrorKind::AuthFailed
         );
         // Factory listing unread for another reason: Unknown,
@@ -12136,16 +12272,27 @@ mod tests {
             GeectlError::new(ErrorKind::ServerError, "boom"),
         );
         assert!(matches!(
-            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false).unwrap(),
+            ownership_gate_outcome(
+                &gateway,
+                &factory_plan_with_instance(""),
+                false,
+                crate::factory::FACTORY_PROJECT
+            )
+            .unwrap(),
             CheckOutcome::Unknown { .. }
         ));
         // Owner-search auth failure aborts.
         let mut gateway = new_package_gateway();
         gateway.owners = Err(auth());
         assert_eq!(
-            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false)
-                .unwrap_err()
-                .kind(),
+            ownership_gate_outcome(
+                &gateway,
+                &factory_plan_with_instance(""),
+                false,
+                crate::factory::FACTORY_PROJECT
+            )
+            .unwrap_err()
+            .kind(),
             ErrorKind::AuthFailed
         );
         // Person-read auth failure aborts. The acting login
@@ -12159,9 +12306,14 @@ mod tests {
         )]);
         gateway.persons.insert("alice".to_string(), Err(auth()));
         assert_eq!(
-            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false)
-                .unwrap_err()
-                .kind(),
+            ownership_gate_outcome(
+                &gateway,
+                &factory_plan_with_instance(""),
+                false,
+                crate::factory::FACTORY_PROJECT
+            )
+            .unwrap_err()
+            .kind(),
             ErrorKind::AuthFailed
         );
         // Group-read auth failure aborts.
@@ -12175,9 +12327,14 @@ mod tests {
             .insert("alice".to_string(), Ok(confirmed_person("alice")));
         gateway.group_members = Err(auth());
         assert_eq!(
-            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false)
-                .unwrap_err()
-                .kind(),
+            ownership_gate_outcome(
+                &gateway,
+                &factory_plan_with_instance(""),
+                false,
+                crate::factory::FACTORY_PROJECT
+            )
+            .unwrap_err()
+            .kind(),
             ErrorKind::AuthFailed
         );
     }
@@ -12211,7 +12368,13 @@ mod tests {
         );
         gateway.group_members = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
         assert_eq!(
-            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false).unwrap(),
+            ownership_gate_outcome(
+                &gateway,
+                &factory_plan_with_instance(""),
+                false,
+                crate::factory::FACTORY_PROJECT
+            )
+            .unwrap(),
             CheckOutcome::Pass
         );
     }
@@ -12221,7 +12384,13 @@ mod tests {
         let mut gateway = new_package_gateway();
         gateway.owners = Err(GeectlError::new(ErrorKind::ServerError, "boom"));
         assert!(matches!(
-            ownership_gate_outcome(&gateway, &factory_plan_with_instance(""), false).unwrap(),
+            ownership_gate_outcome(
+                &gateway,
+                &factory_plan_with_instance(""),
+                false,
+                crate::factory::FACTORY_PROJECT
+            )
+            .unwrap(),
             CheckOutcome::Unknown { .. }
         ));
     }
@@ -15550,7 +15719,7 @@ mod tests {
     #[test]
     fn soname_previous_projects_shapes() {
         assert_eq!(
-            soname_previous_projects(&Target::Factory, false),
+            soname_previous_projects(&Target::Factory, false, crate::factory::FACTORY_PROJECT),
             vec!["openSUSE:Factory".to_string()]
         );
         assert_eq!(
@@ -15558,7 +15727,8 @@ mod tests {
                 &Target::Leap {
                     version: "15.6".to_string()
                 },
-                true
+                true,
+                crate::factory::FACTORY_PROJECT
             ),
             vec![
                 "openSUSE:Leap:15.6:Update".to_string(),
@@ -15570,7 +15740,8 @@ mod tests {
                 &Target::Leap {
                     version: "16.0".to_string()
                 },
-                true
+                true,
+                crate::factory::FACTORY_PROJECT
             ),
             vec!["openSUSE:Leap:16.0".to_string()]
         );
@@ -23785,7 +23956,13 @@ mod tests {
         branch_package: &str,
         allowlist: &[Vec<String>],
     ) -> Result<CheckOutcome, GeectlError> {
-        match candidate_graph_evidence(gateway, plan, maintenance_target, branch_package)? {
+        match candidate_graph_evidence(
+            gateway,
+            plan,
+            maintenance_target,
+            branch_package,
+            crate::factory::FACTORY_PROJECT,
+        )? {
             CandidateGraphEvidenceOutcome::Read(evidence) => Ok(build_cycle_gate_verdict(
                 &evidence,
                 &plan.package,
@@ -24207,10 +24384,14 @@ mod tests {
                         .to_string(),
             }),
         );
-        let CandidateGraphEvidenceOutcome::Read(evidence) =
-            candidate_graph_evidence(&gateway, &factory_plan_with_instance(""), None, "foo")
-                .unwrap()
-        else {
+        let CandidateGraphEvidenceOutcome::Read(evidence) = candidate_graph_evidence(
+            &gateway,
+            &factory_plan_with_instance(""),
+            None,
+            "foo",
+            crate::factory::FACTORY_PROJECT,
+        )
+        .unwrap() else {
             panic!("expected read evidence");
         };
         let outcome = rdeps_gate_outcome(&gateway, "foo", &evidence).unwrap();
@@ -24231,10 +24412,14 @@ mod tests {
     #[test]
     fn rdeps_gate_no_drop_passes_with_no_query() {
         let gateway = rdeps_gateway(&["foo", "libfoo1"], &["foo", "libfoo1", "libfoo2"]);
-        let CandidateGraphEvidenceOutcome::Read(evidence) =
-            candidate_graph_evidence(&gateway, &factory_plan_with_instance(""), None, "foo")
-                .unwrap()
-        else {
+        let CandidateGraphEvidenceOutcome::Read(evidence) = candidate_graph_evidence(
+            &gateway,
+            &factory_plan_with_instance(""),
+            None,
+            "foo",
+            crate::factory::FACTORY_PROJECT,
+        )
+        .unwrap() else {
             panic!("expected read evidence");
         };
         assert_eq!(
@@ -24250,10 +24435,14 @@ mod tests {
         // names are unread, so the leg is Unknown and no
         // whatdependson query runs over an unproven drop set.
         let gateway = rdeps_gateway(&["foo", "libfoo1"], &[]);
-        let CandidateGraphEvidenceOutcome::Read(evidence) =
-            candidate_graph_evidence(&gateway, &factory_plan_with_instance(""), None, "foo")
-                .unwrap()
-        else {
+        let CandidateGraphEvidenceOutcome::Read(evidence) = candidate_graph_evidence(
+            &gateway,
+            &factory_plan_with_instance(""),
+            None,
+            "foo",
+            crate::factory::FACTORY_PROJECT,
+        )
+        .unwrap() else {
             panic!("expected read evidence");
         };
         assert!(matches!(
@@ -24275,13 +24464,18 @@ mod tests {
                 Ok(Vec::new()),
             );
         }
-        let unknown =
-            match candidate_graph_evidence(&gateway, &factory_plan_with_instance(""), None, "foo")
-                .unwrap()
-            {
-                CandidateGraphEvidenceOutcome::Unknown(unknown) => unknown,
-                CandidateGraphEvidenceOutcome::Read(_) => panic!("expected Unknown evidence"),
-            };
+        let unknown = match candidate_graph_evidence(
+            &gateway,
+            &factory_plan_with_instance(""),
+            None,
+            "foo",
+            crate::factory::FACTORY_PROJECT,
+        )
+        .unwrap()
+        {
+            CandidateGraphEvidenceOutcome::Unknown(unknown) => unknown,
+            CandidateGraphEvidenceOutcome::Read(_) => panic!("expected Unknown evidence"),
+        };
         assert!(
             matches!(unknown, CheckOutcome::Unknown { .. }),
             "{unknown:?}"
@@ -24313,10 +24507,14 @@ mod tests {
             ),
             Ok(vec![rdeps_pkg("foo", &["foo"])]),
         );
-        let CandidateGraphEvidenceOutcome::Read(evidence) =
-            candidate_graph_evidence(&gateway, &factory_plan_with_instance(""), None, "foo")
-                .unwrap()
-        else {
+        let CandidateGraphEvidenceOutcome::Read(evidence) = candidate_graph_evidence(
+            &gateway,
+            &factory_plan_with_instance(""),
+            None,
+            "foo",
+            crate::factory::FACTORY_PROJECT,
+        )
+        .unwrap() else {
             panic!("expected read evidence");
         };
         assert!(matches!(
@@ -24358,10 +24556,14 @@ mod tests {
             ),
             Ok(vec![rdeps_pkg("foo", &["foo"])]),
         );
-        let CandidateGraphEvidenceOutcome::Read(evidence) =
-            candidate_graph_evidence(&gateway, &factory_plan_with_instance(""), None, "foo")
-                .unwrap()
-        else {
+        let CandidateGraphEvidenceOutcome::Read(evidence) = candidate_graph_evidence(
+            &gateway,
+            &factory_plan_with_instance(""),
+            None,
+            "foo",
+            crate::factory::FACTORY_PROJECT,
+        )
+        .unwrap() else {
             panic!("expected read evidence");
         };
         match rdeps_gate_outcome(&gateway, "foo", &evidence).unwrap() {
@@ -24385,10 +24587,14 @@ mod tests {
             ),
             Err(GeectlError::new(ErrorKind::AuthFailed, "auth rejected")),
         );
-        let CandidateGraphEvidenceOutcome::Read(evidence) =
-            candidate_graph_evidence(&gateway, &factory_plan_with_instance(""), None, "foo")
-                .unwrap()
-        else {
+        let CandidateGraphEvidenceOutcome::Read(evidence) = candidate_graph_evidence(
+            &gateway,
+            &factory_plan_with_instance(""),
+            None,
+            "foo",
+            crate::factory::FACTORY_PROJECT,
+        )
+        .unwrap() else {
             panic!("expected read evidence");
         };
         assert!(rdeps_gate_outcome(&gateway, "foo", &evidence).is_err());
@@ -24416,9 +24622,15 @@ mod tests {
             }],
             true,
         ));
-        let outcome =
-            Worker::duplicated_binaries_leg(&gateway, &plan, "home:scarabeus_iv", "foo", None)
-                .unwrap();
+        let outcome = Worker::duplicated_binaries_leg(
+            &gateway,
+            &plan,
+            "home:scarabeus_iv",
+            "foo",
+            None,
+            crate::factory::FACTORY_PROJECT,
+        )
+        .unwrap();
         assert_eq!(outcome, CheckOutcome::Pass);
         assert_eq!(
             gateway.published_binary_calls.borrow().as_slice(),
@@ -24437,9 +24649,15 @@ mod tests {
             }],
             true,
         ));
-        let outcome =
-            Worker::duplicated_binaries_leg(&gateway, &plan, "home:scarabeus_iv", "foo", None)
-                .unwrap();
+        let outcome = Worker::duplicated_binaries_leg(
+            &gateway,
+            &plan,
+            "home:scarabeus_iv",
+            "foo",
+            None,
+            crate::factory::FACTORY_PROJECT,
+        )
+        .unwrap();
         assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
         // A failed published search is a partial listing: Unknown
         // naming the target project, the binary, and the error.
@@ -24447,9 +24665,15 @@ mod tests {
             ErrorKind::ServerError,
             "search unavailable".to_string(),
         ));
-        let outcome =
-            Worker::duplicated_binaries_leg(&gateway, &plan, "home:scarabeus_iv", "foo", None)
-                .unwrap();
+        let outcome = Worker::duplicated_binaries_leg(
+            &gateway,
+            &plan,
+            "home:scarabeus_iv",
+            "foo",
+            None,
+            crate::factory::FACTORY_PROJECT,
+        )
+        .unwrap();
         let CheckOutcome::Unknown { reason } = &outcome else {
             panic!("{outcome:?}");
         };
@@ -24463,9 +24687,15 @@ mod tests {
             ErrorKind::ServerError,
             "results unavailable".to_string(),
         ));
-        let outcome =
-            Worker::duplicated_binaries_leg(&gateway, &plan, "home:scarabeus_iv", "foo", None)
-                .unwrap();
+        let outcome = Worker::duplicated_binaries_leg(
+            &gateway,
+            &plan,
+            "home:scarabeus_iv",
+            "foo",
+            None,
+            crate::factory::FACTORY_PROJECT,
+        )
+        .unwrap();
         let CheckOutcome::Unknown { reason } = &outcome else {
             panic!("{outcome:?}");
         };
@@ -24477,9 +24707,15 @@ mod tests {
         // through the leg, never Pass; only an explicit complete
         // fixture passes.
         let gateway = FakeObsGateway::new();
-        let outcome =
-            Worker::duplicated_binaries_leg(&gateway, &plan, "home:scarabeus_iv", "foo", None)
-                .unwrap();
+        let outcome = Worker::duplicated_binaries_leg(
+            &gateway,
+            &plan,
+            "home:scarabeus_iv",
+            "foo",
+            None,
+            crate::factory::FACTORY_PROJECT,
+        )
+        .unwrap();
         assert!(
             matches!(outcome, CheckOutcome::Unknown { .. }),
             "default incomplete listing must not pass: {outcome:?}"
@@ -24493,9 +24729,15 @@ mod tests {
             }],
             complete: true,
         });
-        let outcome =
-            Worker::duplicated_binaries_leg(&gateway, &plan, "home:scarabeus_iv", "foo", None)
-                .unwrap();
+        let outcome = Worker::duplicated_binaries_leg(
+            &gateway,
+            &plan,
+            "home:scarabeus_iv",
+            "foo",
+            None,
+            crate::factory::FACTORY_PROJECT,
+        )
+        .unwrap();
         assert_eq!(outcome, CheckOutcome::Pass);
         // An unproven-complete listing is partial: own row only
         // still reads Unknown, never Pass.
@@ -24507,9 +24749,15 @@ mod tests {
             }],
             false,
         ));
-        let outcome =
-            Worker::duplicated_binaries_leg(&gateway, &plan, "home:scarabeus_iv", "foo", None)
-                .unwrap();
+        let outcome = Worker::duplicated_binaries_leg(
+            &gateway,
+            &plan,
+            "home:scarabeus_iv",
+            "foo",
+            None,
+            crate::factory::FACTORY_PROJECT,
+        )
+        .unwrap();
         assert!(
             matches!(outcome, CheckOutcome::Unknown { .. }),
             "{outcome:?}"
@@ -24526,18 +24774,30 @@ mod tests {
             }],
             true,
         ));
-        let outcome =
-            Worker::duplicated_binaries_leg(&gateway, &renamed, "home:scarabeus_iv", "foo", None)
-                .unwrap();
+        let outcome = Worker::duplicated_binaries_leg(
+            &gateway,
+            &renamed,
+            "home:scarabeus_iv",
+            "foo",
+            None,
+            crate::factory::FACTORY_PROJECT,
+        )
+        .unwrap();
         assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
         // Auth failure on the published search propagates.
         gateway.published_binary_rows = Err(GeectlError::new(
             ErrorKind::AuthFailed,
             "auth rejected".to_string(),
         ));
-        let err =
-            Worker::duplicated_binaries_leg(&gateway, &plan, "home:scarabeus_iv", "foo", None)
-                .unwrap_err();
+        let err = Worker::duplicated_binaries_leg(
+            &gateway,
+            &plan,
+            "home:scarabeus_iv",
+            "foo",
+            None,
+            crate::factory::FACTORY_PROJECT,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AuthFailed);
         // Maintenance wiring: a Leap 15.6 incident judges the
         // Update project in its specified repository; a Factory
@@ -24547,7 +24807,7 @@ mod tests {
             version: "15.6".to_string(),
         };
         assert_eq!(
-            Worker::duplicated_binaries_target(&leap, true),
+            Worker::duplicated_binaries_target(&leap, true, crate::factory::FACTORY_PROJECT),
             (
                 "openSUSE:Leap:15.6:Update".to_string(),
                 ValidationContext::Maintenance,
@@ -24555,7 +24815,7 @@ mod tests {
             )
         );
         assert_eq!(
-            Worker::duplicated_binaries_target(&plan, false),
+            Worker::duplicated_binaries_target(&plan, false, crate::factory::FACTORY_PROJECT),
             (
                 "openSUSE:Factory".to_string(),
                 ValidationContext::Devel,
@@ -24596,6 +24856,7 @@ mod tests {
             "home:scarabeus_iv",
             "foo",
             Some(&target),
+            crate::factory::FACTORY_PROJECT,
         )
         .unwrap();
         assert_eq!(outcome, CheckOutcome::Pass);

@@ -99,6 +99,7 @@ const KNOWN_KEYS: &[&str] = &[
     "testing",
     "testing_graduate_after",
     "home_project",
+    "factory_project",
     "review_comment_stage",
     "review_request_changes_stage",
     "review_accept_stage",
@@ -829,6 +830,19 @@ pub struct Config {
     /// project to build an SR payload; without it, live filing
     /// escalates and dry-run planning notes the gap.
     pub home_project: String,
+    /// The lab Factory-role project (`factory_project:`): empty
+    /// (the default) reads `openSUSE:Factory`. A non-empty value
+    /// is a bounded proof lab on a live instance: it must be a
+    /// strict subproject of `home_project`, the config must run
+    /// in testing mode with the Factory target only, and every
+    /// devel/branch/filing project the run touches must stay
+    /// inside `home_project` — the review queue, the forward
+    /// leg and the cleanup sweeps do not run at all. That bound
+    /// is what makes a home-only batch proof possible without
+    /// noise outside the home project (docs/batched-updates.md
+    /// section 8). Restart-only: a reload naming another value
+    /// is refused by the mode boundary.
+    pub factory_project: String,
     /// The review-queue stages (steps 5-7). Each stage is off by
     /// default and starts only on an explicit go-ahead: the
     /// comment-only stage first, then request-changes (which needs
@@ -1073,6 +1087,7 @@ impl Default for Config {
             testing: false,
             testing_graduate_after: None,
             home_project: String::new(),
+            factory_project: String::new(),
             review_comment_stage: false,
             review_request_changes_stage: false,
             review_accept_stage: false,
@@ -1124,6 +1139,7 @@ impl Default for Config {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedWatchScope {
     forge: ForgeKind,
+    factory_project: String,
     packages: IdentityMembership,
     exclusions: IdentityMembership,
     jira_projects: std::collections::BTreeSet<String>,
@@ -1133,6 +1149,13 @@ impl PreparedWatchScope {
     /// The forge whose identity rule this scope reads.
     pub fn forge(&self) -> ForgeKind {
         self.forge
+    }
+
+    /// The Factory-role project this scope's devel reads name:
+    /// the lab `factory_project` when set, else
+    /// `openSUSE:Factory`.
+    pub fn factory_project(&self) -> &str {
+        &self.factory_project
     }
 
     /// True when the configured package list is empty: the
@@ -1368,6 +1391,27 @@ impl Config {
     /// needs the explicit list. `leap_cves` without a Leap
     /// target is refused: nothing would read the list.
     pub fn validate_targets(&self, testing: bool) -> Result<Vec<Target>, String> {
+        if self.home_lab() {
+            // The lab bound is structural, not a mode the run
+            // can flip out of: testing held, Factory target
+            // only, home project named. The effective testing
+            // flag is judged here so a `--no-testing` startup
+            // override cannot smuggle the lab live.
+            if !testing {
+                return Err(
+                    "factory_project: the home lab runs in testing mode only: pass --testing (or testing: true) so filings hold for review"
+                        .to_string(),
+                );
+            }
+            if self.targets != [Target::Factory] {
+                return Err(
+                    "factory_project: the home lab runs the factory target only".to_string()
+                );
+            }
+            if self.home_project.is_empty() {
+                return Err("factory_project: the home lab needs home_project named".to_string());
+            }
+        }
         if self.targets.is_empty() {
             return Err("targets: must list at least one target".to_string());
         }
@@ -1564,9 +1608,39 @@ impl Config {
     /// questions: a loop asking once per row prepares once
     /// and reads [`PreparedWatchScope`] instead of re-scanning
     /// the configured lists per row.
+    /// The Factory-role project reads name: the lab
+    /// `factory_project` when set, else `openSUSE:Factory`.
+    pub fn effective_factory_project(&self) -> String {
+        if self.factory_project.is_empty() {
+            crate::factory::FACTORY_PROJECT.to_string()
+        } else {
+            self.factory_project.clone()
+        }
+    }
+
+    /// True when the bounded home-lab route is configured
+    /// (`factory_project:` set): review discovery, forwards
+    /// and cleanup sweeps stay off and every project the run
+    /// writes stays inside `home_project`.
+    pub fn home_lab(&self) -> bool {
+        !self.factory_project.is_empty()
+    }
+
+    /// True when `project` is `home_project` or a subproject
+    /// of it: the home-lab write bound. An unset home project
+    /// bounds nothing in.
+    pub fn project_in_home(&self, project: &str) -> bool {
+        !self.home_project.is_empty()
+            && (project == self.home_project
+                || project
+                    .strip_prefix(&self.home_project)
+                    .is_some_and(|rest| rest.starts_with(':') && rest.len() > 1))
+    }
+
     pub fn prepare_scope(&self, forge: ForgeKind) -> PreparedWatchScope {
         PreparedWatchScope {
             forge,
+            factory_project: self.effective_factory_project(),
             packages: IdentityMembership::prepare(forge, self.packages.iter().map(String::as_str)),
             exclusions: IdentityMembership::prepare(
                 forge,
@@ -2804,12 +2878,15 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
     let packages = validate_packages(require_list(map, "packages")?)?;
     let exclusions = validate_exclusions(require_list(map, "exclusions")?)?;
     let package_overrides = validate_package_overrides(map, &packages, &exclusions)?;
+    let home_project = validate_home_project(require_string(map, "home_project")?)?;
+    let factory_project =
+        validate_factory_project(require_string(map, "factory_project")?, &home_project)?;
     let deprecated_ui_keys = ["ui_bind", "ui_port"]
         .into_iter()
         .filter(|key| map.contains_key(key))
         .collect();
 
-    Ok(Config {
+    let config = Config {
         packages,
         exclusions,
         targets: require_targets(map)?,
@@ -2876,7 +2953,8 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         dry_run: require_bool(map, "dry_run", true)?,
         testing: require_bool(map, "testing", false)?,
         testing_graduate_after: require_opt_u32(map, "testing_graduate_after")?,
-        home_project: validate_home_project(require_string(map, "home_project")?)?,
+        home_project,
+        factory_project,
         review_comment_stage: require_bool(map, "review_comment_stage", false)?,
         review_request_changes_stage: require_bool(map, "review_request_changes_stage", false)?,
         review_accept_stage: require_bool(map, "review_accept_stage", false)?,
@@ -2936,7 +3014,42 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         api_port: require_int(map, "api_port", 0, 65535)? as u16,
         ui_base_url,
         path: String::new(),
-    })
+    };
+    validate_home_lab(&config)?;
+    Ok(config)
+}
+
+/// The structural home-lab bound (`factory_project:` set):
+/// the run can only ever name the listed bare packages on
+/// the OBS forge, with every surface that could write
+/// outside the home project off — review stages, the
+/// releaser, watch-all discovery. The forward leg and the
+/// cleanup sweeps check the same bound at their own entry.
+fn validate_home_lab(config: &Config) -> Result<(), ConfigError> {
+    if !config.home_lab() {
+        return Ok(());
+    }
+    let refuse = |what: &str| Err(ConfigError(format!("factory_project: the home lab {what}")));
+    if config.packages.is_empty() || config.packages.iter().any(|package| package.contains('/')) {
+        return refuse("needs a non-empty packages list of bare package names");
+    }
+    if config.watch_all_packages {
+        return refuse("refuses watch_all_packages");
+    }
+    if config.forges.len() != 1 || config.forges[0].kind() != Some(ForgeKind::Obs) {
+        return refuse("runs the obs forge only");
+    }
+    if config.review_comment_stage
+        || config.review_request_changes_stage
+        || config.review_accept_stage
+        || config.review_follow_up_stage
+    {
+        return refuse("refuses review-queue stages");
+    }
+    if config.releaser_mode != ReleaserMode::Disabled {
+        return refuse("refuses the releaser");
+    }
+    Ok(())
 }
 
 /// Validate the deprecated `ui_bind` value at config load:
@@ -4197,6 +4310,46 @@ pub(crate) fn validate_home_project(raw: String) -> Result<String, ConfigError> 
         return Err(ConfigError(format!(
             "invalid home_project {shown:?}: expected \"home:<username>\" with a valid OBS username",
             shown = redact_label_for_error(&raw)
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate the `factory_project` lab value at config load:
+/// empty means the real `openSUSE:Factory`. A non-empty value
+/// must be a strict subproject of the configured
+/// `home_project` (`home:<login>:<segment>[:<segment>...]`,
+/// every segment a valid OBS name) — the bound that keeps a
+/// lab run's writes inside the home project is checked here,
+/// before any daemon cycle can act on it.
+pub(crate) fn validate_factory_project(
+    raw: String,
+    home_project: &str,
+) -> Result<String, ConfigError> {
+    let Some(trimmed) = trimmed_nonempty(&raw) else {
+        return Ok(String::new());
+    };
+    let shown = redact_label_for_error(&raw);
+    if home_project.is_empty() {
+        return Err(ConfigError(format!(
+            "invalid factory_project {shown:?}: the home lab needs home_project named first"
+        )));
+    }
+    let Some(rest) = trimmed
+        .strip_prefix(home_project)
+        .and_then(|rest| rest.strip_prefix(':'))
+    else {
+        return Err(ConfigError(format!(
+            "invalid factory_project {shown:?}: expected a strict subproject of home_project {home_project:?}"
+        )));
+    };
+    if rest.is_empty()
+        || rest
+            .split(':')
+            .any(|segment| !valid_bare_package_name(segment))
+    {
+        return Err(ConfigError(format!(
+            "invalid factory_project {shown:?}: expected a strict subproject of home_project {home_project:?} with valid OBS name segments"
         )));
     }
     Ok(trimmed.to_string())
@@ -5634,6 +5787,11 @@ pub struct ModeBoundary {
     review_accept_stage: bool,
     review_follow_up_stage: bool,
     releaser_mode: ReleaserMode,
+    /// The startup home-lab bound: a reload naming another
+    /// home or factory project is refused, so the lab bound
+    /// cannot widen mid-run.
+    home_project: String,
+    factory_project: String,
     /// The startup target list: a reload naming other targets
     /// is refused (see the boundary doc).
     targets: Vec<Target>,
@@ -5673,6 +5831,8 @@ impl ModeBoundary {
             review_accept_stage: startup.review_accept_stage,
             review_follow_up_stage: startup.review_follow_up_stage,
             releaser_mode: startup.releaser_mode,
+            home_project: startup.home_project.clone(),
+            factory_project: startup.factory_project.clone(),
             targets: startup.targets.clone(),
             leap_cves: startup.leap_cves.clone(),
             leap_packages: startup
@@ -5782,6 +5942,17 @@ impl ModeBoundary {
         if config.releaser_mode.rank() > self.releaser_mode.rank() {
             config.releaser_mode = self.releaser_mode;
             refused.push("releaser_mode");
+        }
+        // The home bound is restart-only only while the lab
+        // is armed; without factory_project a home_project
+        // reload keeps its existing operator behaviour.
+        if !self.factory_project.is_empty() && config.home_project != self.home_project {
+            config.home_project = self.home_project.clone();
+            refused.push("home_project");
+        }
+        if config.factory_project != self.factory_project {
+            config.factory_project = self.factory_project.clone();
+            refused.push("factory_project");
         }
         if config.targets != self.targets {
             config.targets = self.targets.clone();
@@ -8500,6 +8671,55 @@ mod tests {
             "{err}"
         );
         assert!(load_config_text("home_project: home:foo bar\n").is_err());
+    }
+
+    #[test]
+    fn factory_project_home_lab_bound() {
+        let lab = "home_project: home:alice\n\
+                   factory_project: home:alice:batch-proof-factory\n\
+                   packages:\n  - proof-a\n  - proof-b\n  - proof-c\n\
+                   forges:\n  - obs\ntesting: true\n";
+        let cfg = load_config_text(lab).unwrap();
+        assert!(cfg.home_lab());
+        assert_eq!(
+            cfg.effective_factory_project(),
+            "home:alice:batch-proof-factory"
+        );
+        assert!(cfg.project_in_home("home:alice"));
+        assert!(cfg.project_in_home("home:alice:branches:proof-1.2"));
+        assert!(!cfg.project_in_home("home:alice2:branches:proof-1.2"));
+        assert!(!cfg.project_in_home("devel:tools"));
+        assert!(cfg.validate_targets(true).is_ok());
+        // Testing is structural: a no-testing startup refuses.
+        assert!(cfg.validate_targets(false).is_err());
+        // Outside home, home itself, and no home named refuse.
+        for bad in [
+            "home_project: home:alice\nfactory_project: devel:tools\npackages:\n  - a\nforges:\n  - obs\n",
+            "home_project: home:alice\nfactory_project: home:alice\npackages:\n  - a\nforges:\n  - obs\n",
+            "factory_project: home:alice:lab\npackages:\n  - a\nforges:\n  - obs\n",
+            "home_project: home:alice\nfactory_project: home:alice:bad segment\npackages:\n  - a\nforges:\n  - obs\n",
+        ] {
+            assert!(load_config_text(bad).is_err(), "{bad}");
+        }
+        // Surfaces that could write outside home refuse.
+        for bad in [
+            format!("{lab}watch_all_packages: true\n"),
+            format!("{lab}review_comment_stage: true\n"),
+            lab.replace("forges:\n  - obs\n", "forges:\n  - obs\n  - gitea\n"),
+            lab.replace(
+                "packages:\n  - proof-a\n",
+                "packages:\n  - devel:tools/proof-a\n",
+            ),
+        ] {
+            assert!(load_config_text(&bad).is_err(), "{bad}");
+        }
+        // A reload cannot widen the bound.
+        let mut boundary = ModeBoundary::new(&cfg, None, None);
+        let mut widened = cfg.clone();
+        widened.factory_project = "home:alice:other".to_string();
+        let refused = boundary.clamp_reload(&mut widened);
+        assert!(refused.contains(&"factory_project"), "{refused:?}");
+        assert_eq!(widened.factory_project, "home:alice:batch-proof-factory");
     }
 
     #[test]

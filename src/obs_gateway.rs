@@ -1327,6 +1327,9 @@ pub trait ObsGateway {
 /// every Gitea operation fails closed (see `with_gitea`).
 pub struct GeectlObsGateway<'a> {
     obs: &'a SshObsClient<'a>,
+    /// The Factory-role project: `openSUSE:Factory`, or the
+    /// bounded home-lab `factory_project` subproject.
+    factory_project: String,
     display_client: std::sync::OnceLock<Option<geectl::http::UreqClient>>,
     gitea: Option<&'a GiteaClient<'a>>,
     /// One gateway view per scannable instance, keyed by instance
@@ -1747,6 +1750,7 @@ impl<'a> GeectlObsGateway<'a> {
             resolved: None,
             obs_url: None,
             downgrade_overrides: Vec::new(),
+            factory_project: crate::factory::FACTORY_PROJECT.to_string(),
         }
     }
 
@@ -1808,6 +1812,7 @@ impl<'a> GeectlObsGateway<'a> {
             resolved: None,
             obs_url: None,
             downgrade_overrides: Vec::new(),
+            factory_project: crate::factory::FACTORY_PROJECT.to_string(),
         }
     }
 
@@ -1823,6 +1828,20 @@ impl<'a> GeectlObsGateway<'a> {
     /// Attach the recorded downgrade decisions to this
     /// gateway and every per-instance view, so a filing
     /// through any view judges the same entries.
+    /// Attach the lab Factory-role project to this gateway
+    /// and every per-instance view, so devel reads through
+    /// any view name the lab project. Empty keeps the real
+    /// Factory.
+    pub fn with_factory_project(mut self, factory_project: &str) -> Self {
+        if !factory_project.is_empty() {
+            self.factory_project = factory_project.to_string();
+            for view in self.by_instance.values_mut() {
+                view.factory_project = factory_project.to_string();
+            }
+        }
+        self
+    }
+
     pub fn with_downgrade_overrides(mut self, overrides: &[DowngradeOverride]) -> Self {
         self.downgrade_overrides = overrides.to_vec();
         for view in self.by_instance.values_mut() {
@@ -3324,7 +3343,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
                 .obs
                 .search_packages_by_devel_package(devel_project, devel_package)?
                 .into_iter()
-                .filter(|match_| match_.project.as_str() == crate::factory::FACTORY_PROJECT)
+                .filter(|match_| match_.project.as_str() == self.factory_project.as_str())
                 .map(|match_| match_.name)
                 .collect();
             names.sort();
@@ -3984,7 +4003,25 @@ impl ObsGateway for GeectlObsGateway<'_> {
     }
 
     fn devel_version(&self, package: &str) -> Result<Option<String>, GeectlError> {
-        self.obs.devel_version(package)
+        if self.factory_project == crate::factory::FACTORY_PROJECT {
+            return self.obs.devel_version(package);
+        }
+        // Home lab: geectl's leaf names the real Factory, so
+        // compose the same two typed reads against the lab
+        // project — devel mapping, then the devel spec's
+        // Version through the shared spec reader.
+        let Some((project, devel_package)) =
+            ObsGateway::devel_project(self, &self.factory_project, package)?
+        else {
+            return Ok(None);
+        };
+        let spec = self.obs.cat(
+            &project,
+            &devel_package,
+            &format!("{devel_package}.spec"),
+            None,
+        )?;
+        Ok(crate::factory::parse_spec_version(&spec))
     }
 
     fn has_open_sr(&self, package: &str) -> Result<bool, GeectlError> {

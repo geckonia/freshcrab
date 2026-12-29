@@ -2469,7 +2469,7 @@ fn main() -> ExitCode {
         }
     };
     let http = UreqClient::new();
-    let factory = FactoryClient::new(&obs);
+    let factory = FactoryClient::new(&obs).with_project(&config.factory_project);
     // `--maintainer` resolves here, after the OBS and Factory
     // clients exist and before the watcher is built: the scope is
     // the login's maintained packages, intersected with Factory,
@@ -2566,7 +2566,7 @@ fn main() -> ExitCode {
         return freshcrab::daemon::run_daemon(
             &geectl_http,
             &http,
-            config,
+            config.clone(),
             &config_path,
             &queue_path,
             &cli_review_ruleset,
