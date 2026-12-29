@@ -650,7 +650,7 @@ fn render_releaser_section(config: &Config, audit: Option<&ReleaserAuditDto>) ->
         freshcrab::releaser::ReleaserMode::Disabled => "refused (role disabled)",
         freshcrab::releaser::ReleaserMode::DryRun => "dry-run only (would-do, no writes)",
         freshcrab::releaser::ReleaserMode::Live => {
-            "live (gate-passing decline, supersede, rebuild execute; accept refuses until the merged-repo gates are wired)"
+            "live (gate-passing accept, decline, supersede, rebuild execute)"
         }
     };
     let mut out = format!(
@@ -2572,10 +2572,9 @@ mod releaser_tab_tests {
         };
         let section = render_releaser_section(&config, Some(&empty));
         assert!(
-            section.contains("gate-passing decline, supersede, rebuild execute"),
+            section.contains("gate-passing accept, decline, supersede, rebuild execute"),
             "{section}"
         );
-        assert!(section.contains("accept refuses"), "{section}");
     }
 
     #[test]

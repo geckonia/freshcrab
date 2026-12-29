@@ -144,5 +144,6 @@ These are config and store reads; the tab offers no action.
 
 ## Not wired yet
 
-An autonomous daemon decision source and live execution
-against a real OBS instance are not wired yet.
+An autonomous daemon decision source is not wired yet.
+Accept gates judge openSUSE:Factory targets; another
+target refuses not-proven.

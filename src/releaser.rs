@@ -1184,8 +1184,26 @@ pub fn judge_gates(
     };
     match decision {
         ReleaserDecision::Accept { request } => {
-            let mut gates = vec![state_gate("request-state", request, &["new", "review"])];
-            let stated = forge.map(|forge| forge.accept_gates(request));
+            let state = state_gate("request-state", request, &["new", "review"]);
+            let state_failed = state.verdict == GateVerdictKind::Fail;
+            let mut gates = vec![state];
+            // A settled request needs no merged-repo
+            // evidence read; an unknown stated gate name
+            // poisons the set rather than being dropped.
+            let stated = if state_failed {
+                None
+            } else {
+                forge.map(|forge| forge.accept_gates(request))
+            };
+            let unknown_stated = stated.as_deref().unwrap_or(&[]).iter().any(|verdict| {
+                ![
+                    "installcheck",
+                    "build-cycles",
+                    "duplicated-binaries",
+                    "downgrade-guard",
+                ]
+                .contains(&verdict.gate.as_str())
+            });
             for gate in [
                 "installcheck",
                 "build-cycles",
@@ -1199,11 +1217,18 @@ pub fn judge_gates(
                     .filter(|verdict| verdict.gate == gate)
                     .collect();
                 gates.push(match matches.as_slice() {
+                    _ if unknown_stated => verdict(
+                        gate,
+                        GateVerdictKind::NotProven,
+                        "forge stated an unknown gate verdict".to_string(),
+                    ),
                     [only] => (*only).clone(),
                     [] => verdict(
                         gate,
                         GateVerdictKind::NotProven,
-                        if forge.is_none() {
+                        if state_failed {
+                            "merged-repo evidence not read: request-state failed".to_string()
+                        } else if forge.is_none() {
                             "merged-repo evidence not read: no forge contact".to_string()
                         } else {
                             "forge stated no verdict for this gate".to_string()
