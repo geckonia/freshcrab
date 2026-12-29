@@ -69,9 +69,9 @@ impl SpawnRecord {
         // An SLE incident plan builds the maintained
         // instance's dotted target package; a Leap plan the
         // entry package, a Factory plan the devel package.
-        let package = match &plan.sle_incident {
-            Some(sle) => Some(&sle.target_package),
-            None => match plan.target {
+        let package = match crate::worker::judged_sle_incident(plan) {
+            Ok(Some(sle)) => Some(&sle.target_package),
+            _ => match plan.target {
                 crate::target::Target::Leap { .. } => Some(&plan.package),
                 crate::target::Target::Factory => plan.devel_package.as_ref(),
             },

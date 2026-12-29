@@ -2201,13 +2201,15 @@ fn run_direct_filings(
             });
             continue;
         }
-        // The daily SR cap bounds the run: OBS filings stop when
-        // the cap is reached. Gitea pull requests are not SRs and
-        // do not count against it. Return this filing's reservation
+        // The daily SR cap bounds the run, filing-kind aware:
+        // OBS filings (a submit, or an SLE maintenance-obs
+        // incident from a Leap entry) stop when the cap is
+        // reached. Gitea pull requests are not SRs and do not
+        // count against it. Return this filing's reservation
         // first: the check reads the gate, and a filing that
         // already holds a slot must not count against itself.
         queue.release_sr_slot(&entry);
-        if Queue::sr_bound(&entry) && queue.no_sr_slot_left(config.daily_sr_cap) {
+        if Queue::sr_bound_filing(&entry, &filing) && queue.no_sr_slot_left(config.daily_sr_cap) {
             report.count_direct_cap_stopped(ForgeKind::Obs.as_str(), &instance);
             report.outcomes.push(SubmitterEntryOutcome {
                 package: package.clone(),
@@ -2978,7 +2980,7 @@ fn file_pending_filing(
     // SLE arm's own filing, never a community filing, and it
     // never files on its persisted fields alone.
     match if filing.kind == "maintenance-obs" {
-        judge_sle_filing(gateway, entry, filing)
+        judge_sle_filing(gateway, entry, filing, proven_maintenance_target())
     } else {
         sle_routing_refusal(gateway, entry)
     } {
@@ -4507,14 +4509,22 @@ fn build_submit_payload(
 /// sibling, exactly one maintained instance must stand on
 /// that proven update project for the package, and the
 /// filing's source pair and release project must match that
-/// instance and update project. A read failure is an error:
-/// the caller defers fail-closed. The maintenance target is
-/// judged by the caller: no proven source names one today,
-/// so a filing that passes here still escalates there.
+/// instance and update project, and — when a proven
+/// maintenance target stands — the filing's recorded
+/// `target_project` must equal it: a persisted target
+/// disagreeing with the proven one escalates instead of
+/// being silently ignored in favour of the payload target.
+/// A read failure is an error: the caller defers
+/// fail-closed. No proven source names a maintenance target
+/// today (`proven_maintenance_target` is `None`), so a
+/// filing that passes here still escalates there; the
+/// comparison binds the seam-filling change, which cannot
+/// land a target the persisted filing does not name.
 fn judge_sle_filing(
     gateway: &dyn ObsGateway,
     entry: &QueueEntry,
     filing: &PendingFiling,
+    proven_maintenance_target: Option<&str>,
 ) -> Result<Option<String>, GeectlError> {
     if !matches!(entry.target.maintenance_route(), MaintenanceRoute::Gitea) {
         return Ok(Some(format!(
@@ -4559,6 +4569,14 @@ fn judge_sle_filing(
             instance.target_package
         )));
     }
+    if let Some(proven_target) = proven_maintenance_target
+        && filing.target_project != proven_target
+    {
+        return Ok(Some(format!(
+            "maintenance-obs filing for {} names target project {} but the proven maintenance target is {proven_target}; the named project does not override the proof; determination required",
+            entry.package, filing.target_project
+        )));
+    }
     let _ = sle_project;
     Ok(None)
 }
@@ -4574,8 +4592,11 @@ fn file_maintenance_obs(
     // Re-judge the full proof chain at filing time: a
     // persisted filing never files on its recorded fields
     // alone, and a membership or proof that moved since the
-    // worker built it escalates or defers here.
-    match judge_sle_filing(gateway, entry, filing) {
+    // worker built it escalates or defers here. The proven
+    // maintenance target is read once and judged against
+    // the filing's recorded target project in the same pass.
+    let proven_target = proven_maintenance_target();
+    match judge_sle_filing(gateway, entry, filing, proven_target) {
         Ok(None) => {}
         Ok(Some(reason)) => return FileOutcome::Fatal { reason },
         Err(err) => {
@@ -4602,7 +4623,7 @@ fn file_maintenance_obs(
     // recorded target project is not proof — a persisted
     // Leap-era target or any other name escalates the same
     // way instead of filing to a guessed project.
-    let Some(proven_target) = proven_maintenance_target() else {
+    let Some(proven_target) = proven_target else {
         let sle_project = filing
             .target_releaseproject
             .as_deref()
@@ -4675,7 +4696,12 @@ fn file_maintenance_obs(
 /// (https://github.com/geckonia/freshcrab/issues/1168)
 /// instead of filing. This is the one seam a future proven
 /// source fills; the payload builder already takes the
-/// target as explicit input.
+/// target as explicit input, `judge_sle_filing` already
+/// compares the persisted `target_project` against it, and
+/// the daily SR cap already spends a slot for a
+/// `maintenance-obs` filing (`Queue::sr_bound_filing`), so
+/// filling the seam turns filing on inside those gates,
+/// never around them.
 fn proven_maintenance_target() -> Option<&'static str> {
     None
 }
@@ -10259,13 +10285,36 @@ mod tests {
         gateway.project_update_project = Ok(Some("SUSE:SLE-15-SP6:Update".to_string()));
         gateway.maintained_instances = Ok(vec![crate::test_support::sle_15_sp6_instance()]);
         // Every live link proven and the filing matches it.
-        assert_eq!(judge_sle_filing(&gateway, &leap16, &filing).unwrap(), None);
+        assert_eq!(
+            judge_sle_filing(&gateway, &leap16, &filing, None).unwrap(),
+            None
+        );
+        // Against a proven maintenance target, the recorded
+        // target project must equal it: the matching name
+        // passes, a persisted Leap-era name escalates naming
+        // both instead of being silently ignored.
+        assert_eq!(
+            judge_sle_filing(&gateway, &leap16, &filing, Some("fixture:Maintenance")).unwrap(),
+            None
+        );
+        let mut wrong_target = filing.clone();
+        wrong_target.target_project = "openSUSE:Maintenance".to_string();
+        let reason = judge_sle_filing(
+            &gateway,
+            &leap16,
+            &wrong_target,
+            Some("fixture:Maintenance"),
+        )
+        .unwrap()
+        .expect("disagreeing target project escalates");
+        assert!(reason.contains("openSUSE:Maintenance"), "{reason}");
+        assert!(reason.contains("fixture:Maintenance"), "{reason}");
         // A persisted filing naming a Leap-era release project
         // escalates on the proof, never files on its fields.
         let mut legacy = filing.clone();
         legacy.target_releaseproject = Some("openSUSE:Leap:15.6:Update".to_string());
         legacy.target_project = "openSUSE:Maintenance".to_string();
-        let reason = judge_sle_filing(&gateway, &leap16, &legacy)
+        let reason = judge_sle_filing(&gateway, &leap16, &legacy, None)
             .unwrap()
             .expect("Leap-era filing escalates");
         assert!(reason.contains("SUSE:SLE-15-SP6:Update"), "{reason}");
@@ -10273,7 +10322,7 @@ mod tests {
         // escalates.
         let mut moved = filing.clone();
         moved.source_project = "home:scarabeus_iv:branches:foo-2.0".to_string();
-        let reason = judge_sle_filing(&gateway, &leap16, &moved)
+        let reason = judge_sle_filing(&gateway, &leap16, &moved, None)
             .unwrap()
             .expect("moved source escalates");
         assert!(reason.contains("maintained instance"), "{reason}");
@@ -10281,13 +10330,13 @@ mod tests {
         let leap156 = entry_for(Target::Leap {
             version: "15.6".to_string(),
         });
-        let reason = judge_sle_filing(&gateway, &leap156, &filing)
+        let reason = judge_sle_filing(&gateway, &leap156, &filing, None)
             .unwrap()
             .expect("15.6 entry escalates");
         assert!(reason.contains("leap-15.6"), "{reason}");
         // No recorded update project: unproven, escalates.
         gateway.project_update_project = Ok(None);
-        let reason = judge_sle_filing(&gateway, &leap16, &filing)
+        let reason = judge_sle_filing(&gateway, &leap16, &filing, None)
             .unwrap()
             .expect("unproven update project escalates");
         assert!(reason.contains("records no OBS:UpdateProject"), "{reason}");

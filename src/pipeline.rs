@@ -2768,8 +2768,11 @@ fn route_collected_outcome(
             }
         }
     }
-    // Cap pre-check: a filing needs an SR slot, and the cap
-    // is spent — cap-stop the entry instead of routing it.
+    // Cap pre-check, filing-kind aware (an SLE
+    // maintenance-obs incident needs a slot like a submit; a
+    // Gitea pull request needs none): a filing needs an SR
+    // slot, and the cap is spent — cap-stop the entry instead
+    // of routing it.
     // Routing would reserve, fail, and abort the whole
     // collect (spawn uncleared, spend already recorded). The
     // entry stays parked with its spawn and a heartbeat, so
@@ -2778,10 +2781,10 @@ fn route_collected_outcome(
     // collects it again. Non-filing outcomes need no slot and
     // route normally. A held testing filing never consumes a
     // slot, so it is never cap-stopped (see dispatch).
-    if matches!(outcome, WorkerOutcome::ReadyToFile { .. })
+    if matches!(&outcome, WorkerOutcome::ReadyToFile { filing, .. }
+        if Queue::sr_bound_filing(entry, filing))
         && !gate.drains()
         && queue.no_sr_slot_left(config.daily_sr_cap)
-        && Queue::sr_bound(entry)
         && !entry.testing_hold_applies(
             crate::live_gate::LiveGate::effective(entry.stamped_mode(), gate).holds_filing(),
         )

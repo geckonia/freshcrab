@@ -1506,19 +1506,6 @@ fn run_status_on_to(
     Ok(verdict)
 }
 
-/// The target package a held filing files under: the name the
-/// live rows filter by once the filing lands (`target_package` of
-/// the filed request's target repository), derived from the store
-/// alone so the section stays store-read. A submit SR targets the
-/// devel project under the branch package name (the devel name
-/// for a renamed package — see `filing_for_submit`, and the
-/// submitter's open-SR pre-check, which names the same recorded
-/// package); a maintenance incident targets the maintenance
-/// project with no package, so its live row carries no target
-/// package and a packages filter drops it; a Gitea maintenance PR
-/// targets `owner/repo`, so the live filter reads the repo name.
-/// None when the filing names no target package: the row drops
-/// under a packages filter, like its live row would.
 /// One in-flight entry: the package, its instance, the
 /// step it last reported, who holds it, and since when (epoch
 /// seconds). For a lock the holder is the lock's holder and the
@@ -2108,10 +2095,25 @@ pub fn run_status_in_flight(
     }
 }
 
-fn held_target_package(filing: &PendingFiling) -> Option<&str> {
+/// The package a held filing filters under, derived from the
+/// store alone so the section stays store-read. A submit SR
+/// targets the devel project under the branch package name
+/// (the devel name for a renamed package — see
+/// `filing_for_submit`, and the submitter's open-SR
+/// pre-check, which names the same recorded package); an SLE
+/// maintenance incident filters by the entry package, the
+/// name its held row carries — its source package is the
+/// maintained instance's dotted name, which no operator
+/// scopes `--packages` by, and filtering on it (or on
+/// nothing) would hide the held incident from the review
+/// surface; a Gitea maintenance PR targets `owner/repo`, so
+/// the filter reads the repo name. None when the filing
+/// names no filter package: the row drops under a packages
+/// filter.
+fn held_target_package<'a>(entry: &'a QueueEntry, filing: &'a PendingFiling) -> Option<&'a str> {
     match filing.kind.as_str() {
         "submit" => filing.source_packages.first().map(String::as_str),
-        "maintenance-obs" => None,
+        "maintenance-obs" => Some(entry.package.as_str()),
         "maintenance-gitea" => filing.gitea_repo.as_deref(),
         _ => None,
     }
@@ -2315,9 +2317,9 @@ fn held_filings_section(data: &StatusData, packages: Option<&[String]>) -> Strin
     let filter = package_filter(packages);
     let held: Vec<(&QueueEntry, &PendingFiling)> = held_filings(queue.entries())
         .into_iter()
-        .filter(|(_, filing)| {
+        .filter(|(entry, filing)| {
             filter.as_ref().is_none_or(|filter| {
-                held_target_package(filing).is_some_and(|package| filter.contains(package))
+                held_target_package(entry, filing).is_some_and(|package| filter.contains(package))
             })
         })
         .collect();
@@ -8610,11 +8612,11 @@ mod tests {
     }
 
     #[test]
-    fn held_filings_section_drops_maintenance_incident_under_packages_filter() {
-        // A maintenance incident targets the maintenance project
-        // with no package, so its live row carries no target
-        // package and a packages filter drops it; the held row
-        // matches.
+    fn held_filings_section_filters_maintenance_incident_by_entry_package() {
+        // A held SLE maintenance incident filters by the entry
+        // package its row carries: `--packages foo` shows it on
+        // the review surface, even though its source package is
+        // the instance's dotted name.
         let path = missing_queue_path();
         let mut queue = Queue::open(&path).unwrap();
         let entry = stamped_entry();
@@ -8652,7 +8654,19 @@ mod tests {
             &shipped_ruleset_path(),
         )
         .unwrap();
-        assert!(!view.contains("foo maintenance-obs"), "view was: {view}");
+        assert!(view.contains("foo maintenance-obs"), "view was: {view}");
+        // A filter naming another package still scopes it out.
+        let other = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            Some(&["bar".to_string()]),
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+            &shipped_ruleset_path(),
+        )
+        .unwrap();
+        assert!(!other.contains("foo maintenance-obs"), "view was: {other}");
         let _ = std::fs::remove_file(&path);
     }
 

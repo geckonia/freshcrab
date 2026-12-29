@@ -49,10 +49,13 @@ use std::collections::{BTreeMap, BTreeSet};
 /// methods take freshcrab's [`DryRun`]: in dry-run they record the
 /// would-do plan (via geectl's own dry-run guard) and file nothing;
 /// in live mode they file and return the filed submission. Maintenance
-/// filing is a Gitea pull request: the caller names it in the
-/// target and the gateway files it through geectl's unified
-/// maintenance submission; any other target shape is refused,
-/// never filed through another forge.
+/// filing has two arms, named by the caller's target and filed
+/// through geectl's unified maintenance submission: a Leap 16
+/// Gitea pull request, and an SLE 12/15 OBS incident behind the
+/// fail-closed proof chain (filing escalates while the SLE
+/// maintenance target is unproven; see `docs/leap-and-cve.md`).
+/// There is no fallback between the forges: a target shape that
+/// names neither arm is refused, never filed through the other.
 /// The instance a label resolves to, stamped into the worker
 /// broker scope at spawn: the label the entry carries is not
 /// the key — an unlabeled entry resolves to the filing alias,
