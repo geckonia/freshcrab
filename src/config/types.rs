@@ -1296,6 +1296,16 @@ impl Config {
         self.targets.first().cloned().unwrap_or_default()
     }
 
+    /// Whether a Factory poll runs: Factory is a configured
+    /// target, or the list is empty (a hand-built config
+    /// reading as Factory alone, see [`Config::target`]).
+    /// A Leap-only config runs no Factory poll, so nothing
+    /// resolves the Factory maintainer scope or fetches the
+    /// Factory package list for it.
+    pub fn has_factory_target(&self) -> bool {
+        self.targets.is_empty() || self.targets.contains(&Target::Factory)
+    }
+
     /// Validate the configured targets for a pipeline run and
     /// return them. `testing` is the effective testing mode
     /// (CLI > env > config, resolved by the caller): a Leap

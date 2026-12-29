@@ -423,10 +423,9 @@ impl LeapMaintainedScope {
 /// - `Maintained`: no explicit list; the maintained set
 ///   bounds the Leap sweep. Listed and discovered packages
 ///   inside the set are checked even when the resolved
-///   sweep list (the Factory maintainer scope) does not
-///   name them, listed public packages outside the set
-///   are not checked, and an unread set skips public Leap
-///   work fail-closed. `exclusions` still win over
+///   sweep list does not name them, listed public
+///   packages outside the set are not checked, and an
+///   unread set skips public Leap work fail-closed. `exclusions` still win over
 ///   discovery and listed public work, the public part of
 ///   a package carrying an embargoed listing beside it
 ///   included; only the embargoed hold lands (unless a

@@ -1552,8 +1552,11 @@ pub(crate) const MAINTAINED_PACKAGES_LOOKUP_FAILED: &str = "cannot list maintain
 /// for the maintained resolution, so the OBS-only and the
 /// OBS+git resolutions validate the same way. An explicit
 /// scope (a CLI package list, a non-empty configured
-/// `packages` list) or `watch_all_packages` (the broad
-/// Factory default) resolves to `None` without touching OBS.
+/// `packages` list), `watch_all_packages` (the broad
+/// Factory default), or a config with no Factory target
+/// (the maintainer scope bounds the Factory poll only; a
+/// Leap-only sweep is bounded by the maintained Leap set
+/// in the watcher) resolves to `None` without touching OBS.
 /// A missing or invalid login fails the pass: a failed scope
 /// read must not scope the poll to nothing or to everything.
 /// The login is validated against the server login shape and
@@ -1564,7 +1567,11 @@ pub(crate) fn poll_maintained_login(
     packages: Option<&[String]>,
     login: Option<&str>,
 ) -> Result<Option<String>, String> {
-    if packages.is_some() || !config.packages.is_empty() || config.watch_all_packages {
+    if packages.is_some()
+        || !config.packages.is_empty()
+        || config.watch_all_packages
+        || !config.has_factory_target()
+    {
         return Ok(None);
     }
     let Some(login) = login.filter(|v| !v.trim().is_empty()) else {
@@ -1854,10 +1861,25 @@ pub(crate) fn discover_updates(
         .collect();
     // Narrow a wake only after establishing the same membership as a normal poll.
     let fetched;
+    let leap_listed;
     let list = if let Some(list) = poll_packages {
         list
     } else if !config.packages.is_empty() {
         &config.packages
+    } else if !config.has_factory_target() {
+        // No Factory target: the Factory package list is not
+        // sweep input. The listed Leap packages are the
+        // sweep list; discovered packages inside the
+        // maintained Leap set join it in the watcher, which
+        // bounds the Leap checks by that set.
+        let mut listed: Vec<String> = Vec::new();
+        for entry in &config.leap_cves {
+            if !listed.contains(&entry.package) {
+                listed.push(entry.package.clone());
+            }
+        }
+        leap_listed = listed;
+        &leap_listed
     } else if let Some(all) = &scope.factory_packages {
         all
     } else {
