@@ -1,0 +1,25 @@
+# Daily base-image refresh for the latest release image.
+name: image-refresh
+on:
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: image-refresh
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  refresh:
+    uses: geckonia/shared-ci-actions/.github/workflows/image-refresh.yml@ddce58a15900f8f3166a0cedf8c3e23e3cf53107 # v3.6.0
+    with:
+      image: ghcr.io/geckonia/freshcrab
+      latest: false
+      matrix: '[{"os":"ubuntu-latest","platform":"linux/amd64"}]'
