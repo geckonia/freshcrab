@@ -707,6 +707,7 @@ mod tests {
         };
         let validated = PackageSnapshot {
             files: BTreeMap::from([("Bar.SPEC".into(), "Name: bar\n".into())]),
+            ..Default::default()
         };
         let read = |_file: &PublicDisplayFile| Ok(body.to_vec());
         let mut budget = Budget::default();
@@ -730,6 +731,7 @@ mod tests {
         // under that exact name are drift, never evidence.
         let unvalidated = PackageSnapshot {
             files: BTreeMap::new(),
+            ..Default::default()
         };
         assert_eq!(
             budget
@@ -765,6 +767,7 @@ mod tests {
     fn pinned_public_bytes_must_match_validation_and_fit_before_diffing() {
         let validated = PackageSnapshot {
             files: BTreeMap::from([("foo.changes".into(), "ok".into())]),
+            ..Default::default()
         };
         let calls = std::cell::Cell::new(0);
         let read = |file: &PublicDisplayFile| {

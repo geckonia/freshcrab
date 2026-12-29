@@ -21651,7 +21651,26 @@ fn read_signals_validator_duplicate_byte_copies_differing_never_clean() {
             generated_bytes.clone(),
         );
         let snapshot = validator_snapshot(&source);
-        if *name == "foo.keyring" {
+        if *name == "foo-1.2.tar.gz.sig" {
+            // A signature name with no keyring name refuses
+            // as signature-without-keyring even with the
+            // differing bytes dropped: half a signing pair
+            // is proven by the names alone.
+            assert_eq!(
+                snapshot.validator.status, "errors",
+                "{name}: validator: {:?}",
+                snapshot.validator
+            );
+            assert!(
+                snapshot
+                    .validator
+                    .findings
+                    .iter()
+                    .any(|finding| finding.rule == "signature-without-keyring"),
+                "{name}: findings: {:?}",
+                snapshot.validator.findings
+            );
+        } else if *name == "foo.keyring" {
             // Two keyring names in the view refuse as
             // keyring-multiple even with the differing
             // bytes dropped: the validator counts names,
@@ -21806,23 +21825,31 @@ fn read_signals_validator_generated_only_baselibs_is_read() {
 
 #[test]
 fn read_signals_validator_policy_warning_surfaces_beside_registry() {
-    // A policy warning beside the registry run grades
-    // warnings under its own rule, never dropped and
-    // never an error: a signature with no keyring. The
-    // spec references the signature, so no registry
-    // error rides beside the warning.
+    // A warning-severity finding beside the registry run
+    // grades warnings under its own rule, never dropped
+    // and never an error: a patch applied only in a
+    // comment. The spec references the patch, so no
+    // registry error rides beside the warning.
     let source_spec = validator_spec("1.2", "foo-1.2.tar.gz", false).replace(
         "%changelog\n",
-        "Source1:        foo-1.2.tar.gz.asc\n%changelog\n",
+        "Patch0:         fix.patch\n%prep\n%setup -q\n# %patch0 -p1\n%changelog\n",
+    );
+    // The new entry mentions the added patch, as the
+    // changelog rule requires; the frozen entry below it
+    // stays verbatim.
+    let changes = validator_changes_history("1.2", "1.1").replacen(
+        "* Do the thing",
+        "* Do the thing, adding fix.patch",
+        1,
     );
     let source = validator_both_sides_files(
         &source_spec,
-        &validator_changes_history("1.2", "1.1"),
+        &changes,
         &[
             ("foo.spec", &"b".repeat(32)),
             ("foo.changes", &"c".repeat(32)),
             ("foo-1.2.tar.gz", &"t".repeat(32)),
-            ("foo-1.2.tar.gz.asc", &"s".repeat(32)),
+            ("fix.patch", &"p".repeat(32)),
         ],
         &validator_spec("1.1", "foo-1.1.tar.gz", false),
         &validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026"),
@@ -21835,16 +21862,9 @@ fn read_signals_validator_policy_warning_surfaces_beside_registry() {
     .with_source_file_bytes(
         "home:alice",
         "foo",
-        "foo-1.2.tar.gz.asc",
+        "fix.patch",
         Some(&"a".repeat(32)),
-        b"-----BEGIN PGP SIGNATURE-----\n\nabc\n-----END PGP SIGNATURE-----\n".to_vec(),
-    )
-    .with_source_file_bytes(
-        "home:alice",
-        "foo",
-        "foo-1.2.tar.gz",
-        Some(&"a".repeat(32)),
-        b"payload".to_vec(),
+        b"--- a/foo.c\n+++ b/foo.c\n@@ -1 +1 @@\n-foo\n+bar\n".to_vec(),
     );
     let snapshot = validator_snapshot(&source);
     assert_eq!(
@@ -21856,22 +21876,27 @@ fn read_signals_validator_policy_warning_surfaces_beside_registry() {
         .validator
         .findings
         .iter()
-        .find(|finding| finding.rule == "signature-without-keyring")
+        .find(|finding| finding.rule == "patch-commented-out")
         .unwrap_or_else(|| panic!("findings: {:?}", snapshot.validator.findings));
     assert_eq!(finding.severity, "warning");
 }
 
 #[test]
 fn read_signals_validator_spec_less_policy_warning_surfaces() {
-    // The spec-less branch surfaces policy warnings the
-    // same way: clean-with-skip never hides a signature
-    // with no keyring, and the warning never refuses.
+    // The spec-less branch surfaces warnings the same
+    // way: clean-with-skip never hides a signature that
+    // verifies with a key already expired when it was
+    // made, and the warning never refuses. The vector is
+    // the validator's expired-primary shape over the
+    // payload bytes below; no private material.
     let source = capture_source(
         Ok(test_listing(
             Some(&"a".repeat(32)),
             &[
                 ("config.kiwi", &"e".repeat(32)),
+                ("foo-1.2.tar.gz", &"t".repeat(32)),
                 ("foo-1.2.tar.gz.asc", &"s".repeat(32)),
+                ("foo.keyring", &"k".repeat(32)),
             ],
             None,
         )),
@@ -21884,9 +21909,23 @@ fn read_signals_validator_spec_less_policy_warning_surfaces() {
     .with_source_file_bytes(
         "home:alice",
         "foo",
+        "foo-1.2.tar.gz",
+        Some(&"a".repeat(32)),
+        b"payload bytes for signature tests\n".to_vec(),
+    )
+    .with_source_file_bytes(
+        "home:alice",
+        "foo",
         "foo-1.2.tar.gz.asc",
         Some(&"a".repeat(32)),
-        b"-----BEGIN PGP SIGNATURE-----\n\nabc\n-----END PGP SIGNATURE-----\n".to_vec(),
+        b"-----BEGIN PGP SIGNATURE-----\n\niJEEABYKADkWIQShQPI1CuiHHFJ1YWLp6BodtlQCZwUCXtRFABsUgAAAAAAEAA5t\nYW51MiwyLjUrMS4xMiwyLDIACgkQ6egaHbZUAmfTEAD9EODIhuViKl7BtgRTB3JK\nDCvV0+PT6aKJwCcI79cKw44BAKbddYks/1SrWNxd+iwRbJJFxwOjqjLEUHDJUFRo\nNmoB\n=HtcD\n-----END PGP SIGNATURE-----\n".to_vec(),
+    )
+    .with_source_file_bytes(
+        "home:alice",
+        "foo",
+        "foo.keyring",
+        Some(&"a".repeat(32)),
+        b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmDMEXgvhABYJKwYBBAHaRw8BAQdAen2uGiGsBIIO/AaFQGZnAXS9TE5122J5TVqh\nTfPRZ3e0GUV4cCA8ZXhwQGV4YW1wbGUuaW52YWxpZD6ItQQTFgoAXRsUgAAAAAAE\nAA5tYW51MiwyLjUrMS4xMiwyLDICGwMFCwkIBwICIgIGFQoJCAsCBBYCAwECHgcC\nF4AWIQShQPI1CuiHHFJ1YWLp6BodtlQCZwUCXg0ygAUJAANLwAAKCRDp6BodtlQC\nZ/6+AP9TV4WIJKqsvg9fIa9v6HGZ+VwYgugucNAABNPcEAGbdwEA5mPDm/FQbjEN\nGJ2FhaiG1mcTwsJfUwS+9K+jk2i6xQM=\n-----END PGP PUBLIC KEY BLOCK-----\n".to_vec(),
     );
     let snapshot = validator_snapshot(&source);
     assert_eq!(
@@ -21898,7 +21937,7 @@ fn read_signals_validator_spec_less_policy_warning_surfaces() {
         .validator
         .findings
         .iter()
-        .find(|finding| finding.rule == "signature-without-keyring")
+        .find(|finding| finding.rule == "signature-expired-key")
         .unwrap_or_else(|| panic!("findings: {:?}", snapshot.validator.findings));
     assert_eq!(finding.severity, "warning");
     assert!(

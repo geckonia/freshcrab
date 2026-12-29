@@ -1141,7 +1141,6 @@ dependencies = [
  "pep440_rs",
  "percent-encoding",
  "regex",
- "roxmltree",
  "rpm",
  "rustix",
  "sandogasa-rpmvercmp",
@@ -1198,12 +1197,13 @@ dependencies = [
 
 [[package]]
 name = "geectl"
-version = "0.5.7"
+version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "741226fdb2f84d626b0faa388aeb64c75635db78ffe27f6d173cb6c2b5f18148"
+checksum = "fb1bed75bd583b3453ed3013ad65c40304aea8452fe9d502ce158767f23da973"
 dependencies = [
  "argon2",
  "base64",
+ "bzip2",
  "caseless",
  "clap",
  "cookie_store",
@@ -1213,6 +1213,7 @@ dependencies = [
  "gix-url",
  "html2text",
  "libc",
+ "liblzma",
  "log",
  "md5",
  "opensuse-source-validator",
@@ -1994,11 +1995,14 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "opensuse-source-validator"
-version = "0.5.7"
+version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4661eb23be787a70917dfd88cc4f5fc064046be34cf383c538ed2f31d60832a0"
+checksum = "0af9e78a3d339a7b78d07e58294e32ab4c5072934429c7f5c393cd19eb12bfc6"
 dependencies = [
+ "bzip2",
+ "flate2",
  "libc",
+ "liblzma",
  "md5",
  "minisign-verify",
  "opensuse-spec-model",
@@ -2010,13 +2014,14 @@ dependencies = [
  "time",
  "winapi-util",
  "zip",
+ "zstd",
 ]
 
 [[package]]
 name = "opensuse-spec-model"
-version = "0.5.7"
+version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b66f8572914f18e737580b6c31e57f2f9c5cb6280195a7363ad33d69174a920"
+checksum = "631c59cd1d6fffc7ae53603046d1b91026a0a8702fea9568e5e091f34ef148c7"
 dependencies = [
  "chardetng",
  "encoding_rs",
@@ -2464,15 +2469,6 @@ name = "roff"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "323c417e1d9665a65b263ec744ba09030cfb277e9daa0b018a4ab62e57bc8189"
-
-[[package]]
-name = "roxmltree"
-version = "0.21.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
-dependencies = [
- "memchr",
-]
 
 [[package]]
 name = "rpm"

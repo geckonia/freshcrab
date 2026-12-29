@@ -12839,7 +12839,7 @@ fn exact_forward_rejects_multi_action_branch_and_metadata() {
                 r#"<request id="1005" creator="alice">
   <action type="submit">
 <source project="devel:languages:python" package="foo" rev="0123456789abcdef0123456789abcdef" />
-<target project="openSUSE:Factory" package="foo" rev="0123456789abcdef0123456789abcdef" />
+<target project="openSUSE:Factory" package="foo" />
   </action>
   <action type="submit">
 <source project="devel:languages:python" package="bar" />
@@ -12856,7 +12856,7 @@ fn exact_forward_rejects_multi_action_branch_and_metadata() {
                 r#"<request id="1005" creator="alice">
   <action type="submit">
 <source project="home:alice:branches:devel:languages:python" package="foo" rev="0123456789abcdef0123456789abcdef" />
-<target project="openSUSE:Factory" package="foo" rev="0123456789abcdef0123456789abcdef" />
+<target project="openSUSE:Factory" package="foo" />
   </action>
   <state name="new" who="alice" when="2026-12-02T00:00:00" />
   <description>{description}</description>
@@ -12869,7 +12869,7 @@ fn exact_forward_rejects_multi_action_branch_and_metadata() {
                 r#"<request id="1005" creator="alice">
   <action type="submit">
 <source project="devel:languages:python" package="foo" rev="0123456789abcdef0123456789abcdef" />
-<target project="openSUSE:Factory" package="foo" rev="0123456789abcdef0123456789abcdef" />
+<target project="openSUSE:Factory" package="foo" />
 <options><sourceupdate>cleanup</sourceupdate></options>
   </action>
   <state name="new" who="alice" when="2026-12-02T00:00:00" />
@@ -12883,7 +12883,7 @@ fn exact_forward_rejects_multi_action_branch_and_metadata() {
                 r#"<request id="1005" creator="alice">
   <action type="submit">
 <source project="devel:languages:python" package="foo" rev="0123456789abcdef0123456789abcdef" />
-<target project="openSUSE:Factory" package="foo" rev="0123456789abcdef0123456789abcdef" />
+<target project="openSUSE:Factory" package="foo" />
   </action>
   <state name="new" who="alice" when="2026-12-02T00:00:00" />
   <title>hand shaped</title>
@@ -12908,6 +12908,23 @@ fn exact_forward_rejects_multi_action_branch_and_metadata() {
             "{label} must not adopt as exact"
         );
     }
+    // A search result the parser refuses surfaces as a
+    // search error, never an adoption and never a proven
+    // absence: the exact read propagates it.
+    let mut gateway = forward_filing_gateway();
+    gateway.search_requests = Err(GeectlError::new(
+        ErrorKind::ServerError,
+        "unexpected OBS request search response",
+    ));
+    let exact = exact_forward(
+        &gateway,
+        &candidate,
+        "foo",
+        description,
+        &[RequestState::New, RequestState::Review],
+        crate::test_support::TEST_SOURCE_SRCMD5,
+    );
+    assert!(exact.is_err(), "unparsable search must not adopt");
     let _ = dry;
 }
 

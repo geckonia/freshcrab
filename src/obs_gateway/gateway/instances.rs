@@ -1598,6 +1598,7 @@ pub(crate) fn ambiguous_filing_error_kind(kind: ErrorKind) -> bool {
         | ErrorKind::WorkingCopyOutdated
         | ErrorKind::WorkingCopyInconsistent
         | ErrorKind::ProjectMetaChanged
+        | ErrorKind::PackageMetaChanged
         | ErrorKind::PrePushCheckFailed
         | ErrorKind::FileConflict
         | ErrorKind::NothingToCommit
