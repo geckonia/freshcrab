@@ -791,7 +791,10 @@ impl<'a> SourceRegistry<'a> {
                             // repeat the status.
                             reason: match crate::error::peek_auth_rejection() {
                                 Some(noted) => {
-                                    format!("auth rejection already noted this cycle ({noted})")
+                                    format!(
+                                        "auth rejection already noted this cycle ({})",
+                                        noted.reason
+                                    )
                                 }
                                 None => "auth rejection already noted this cycle".to_string(),
                             },
