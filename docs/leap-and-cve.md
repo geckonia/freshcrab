@@ -33,9 +33,9 @@ fail-closed — the public part of a package carrying an
 embargoed listing beside it included; only the embargoed
 hold still lands, unless a noted auth rejection during
 the maintained read breaks the sweep first, in which case
-the hold lands on the next clean cycle). A
-release with no proven maintained set (15.6) still needs
-the explicit list. A non-empty operator `leap_cves:`
+the hold lands on the next clean cycle). Leap 15.6 is
+end-of-life and refused as a target. A non-empty operator
+`leap_cves:`
 list stays required: discovery covers changes since its
 bootstrap window, not history.
 Leap has its own CVEs: a listed public CVE absent from the
@@ -45,8 +45,8 @@ Leap-only CVE, fixed by backport at the shipped version; SLE
 and Leap can carry fixes Factory does not know yet). A listed
 embargoed CVE (`package:CVE-YYYY-NNNN:embargoed` in
 `leap_cves:`) absent from the changelog queues a held entry
-instead and files nothing: every filing surface (OBS
-incident, Gitea pull request, a `.changes` entry naming the
+instead and files nothing: every filing surface (a Gitea
+pull request, a `.changes` entry naming the
 CVE) is public and no private surface is proven, so embargoed
 work waits for disclosure. The held entry carries no CVE id,
 never dispatches, creates no Factory entry, and holds any
@@ -70,12 +70,14 @@ and never named.)
 Leap maintenance filing is implemented in the worker
 (see "Worker brief changes for Leap" below): the forge routes by
 release (`Target::maintenance_route`, one helper shared by the
-filing and the executor's branch step) — an OBS incident for a
-release with a known update project (15.6), a Gitea pull request
-for git-maintained 16.x (16.0/16.1), and NotMaintained for anything
-else (15.5/15.4 are end-of-life; an unknown version has no
-maintenance to file to), refused before any listing lookup —
-through geectl's unified maintenance submission. The watcher
+filing and the executor's branch step) — a Gitea pull request
+for git-maintained 16.x (16.0/16.1), and NotMaintained for
+anything else (15.6 and older are end-of-life; an unknown
+version has no maintenance to file to), refused before any
+forge read. No Leap release is OBS-maintained, so there is
+no OBS incident arm; a legacy `maintenance-obs` filing in a
+persisted queue escalates for a human and never files. The
+watcher
 reads the Leap spec and changelog from the component
 project the maintained set records the package in (the
 Leap project itself, its Backports and SLFO components —
@@ -329,10 +331,8 @@ CVE validation needs two inputs per (Leap release, package):
   release; a hit for an embargoed
   package is counted redacted and admits nothing, and a
   document naming an embargoed CVE is never fetched,
-  cached, or named. Leap 15.6 discovery does not run (no
-  proven maintained set to scope admission; its CSAF
-  product mapping exists and corroboration below uses
-  it). A `recommended` NEVRA candidate in a discovery
+  cached, or named. Leap 15.6 discovery does not run: the
+  release is end-of-life and refused as a target. A `recommended` NEVRA candidate in a discovery
   document is judged no-hit, like `fixed`, so it cannot
   make the document unjudgeable and lose the
   `known_affected` hits beside it; conflicting
@@ -365,23 +365,21 @@ CVE validation needs two inputs per (Leap release, package):
   contains.** The `.changes` file from OBS for the package in
   the component project the maintained set records it in
   (authenticated read — same as the Factory spec reads;
-  an OBS-incident release and an unjudgeable maintained
-  set read the Leap project itself). A package in several
+  an unjudgeable maintained set reads the Leap project
+  itself). A package in several
   components is fixed only when every component changelog
   names the CVE. This is the text `changelog_names_cve`
   runs over.
-- **OBS maintenance data (corroboration).** Leap 15.x updates are
-  delivered through maintenance incidents (`openSUSE:Maintenance`):
-  an incident references the CVEs it fixes, and the fixed packages
-  land in the release's update project (e.g.
-  `openSUSE:Leap:15.6:Update`, verified to exist). An open incident
-  for a CVE is corroboration that a fix is in flight; the changelog
-  check remains the deciding test.
+- **OBS maintenance data.** No maintained Leap release routes
+  through an OBS incident: Leap 15.6 is end-of-life, its
+  `:Update` project is not a maintenance target, and
+  `openSUSE:Maintenance` records no Leap 15.6 update project
+  in its maintenance list. The changelog check is the
+  deciding test.
 
-One caveat: `openSUSE:Leap:16.0:Update` is absent (404) — Leap 16.0's
-update delivery takes a different shape from 15.6's `:Update` project.
-The Leap SR target per release is routed by the worker: a maintenance
-incident for 15.6, a Gitea pull request for git-maintained 16.x (see
+Leap 16.0 and 16.1 have no `:Update` project. The Leap SR
+target per release is routed by the worker: a Gitea pull
+request for git-maintained 16.x, NotMaintained otherwise (see
 "Different SR target" below).
 
 ## Components
@@ -399,8 +397,8 @@ reservations, and queue-file compaction all carry the target.
 The startup gate refuses a duplicated target, any Leap target
 outside testing mode, a Leap target without listed CVEs, an
 explicit package list that does not name a listed package,
-and a Leap target with no proven maintained set (15.6)
-without an explicit package list; `leap_cves` without a Leap
+and an end-of-life Leap target (15.6 and older); `leap_cves`
+without a Leap
 target is refused. A discovery entry queues beside a live or
 terminal entry for another target, never refreshing into the
 other target's work; testing graduation is per entry, so proof
@@ -451,7 +449,7 @@ not hold. A package with no listed CVE is not Leap work and
 is not probed; an unread changelog fails the check closed. The rule is `changelog_names_cve` /
 `unfixed_cves` in `src/cve.rs`. Leap entries skip the Factory
 devel/open-SR dedup: their dedup is the changelog policy plus
-geectl's open-incident check at filing time. CSAF discovery
+geectl's open-pull-request check at filing time. CSAF discovery
 builds on the same rule (above); the CSAF corroboration is
 evidence beside it, not the discovery input. Discovery is
 sweep-only: a single-package check spends no scan and
@@ -478,45 +476,33 @@ change, not in the gates:
   and adds exactly one `.changes` entry **naming the CVE**.
 - **Different SR target.** The update goes to the Leap maintenance
   process, not to the devel project — implemented in the worker
-  (`Worker::run_maintenance`), routed by release through geectl's
-  one maintenance operation. For 15.6 it files a maintenance
-  incident: the maintained instances are listed and the instance
-  whose source project is the target's update project is selected
-  (the listing's source project is the update project, e.g.
-  `openSUSE:Leap:15.6:Update` — maintenance happens there, the
-  release project is frozen), the incident files from the branch
-  project the listing names (source package is the branch package
-  name, e.g. `foo.openSUSE_Leap_15.6_Update`), the target is
-  `openSUSE:Maintenance`, and the release project is the target's
-  update project when known (`15.6` → `openSUSE:Leap:15.6:Update`)
-  and otherwise omitted (geectl documents the server stores a
-  filing-time-resolved value when none is filed; what it resolves
-  from is unverified). Cleanup is opted in explicitly at every
-  payload builder: OBS deletes the branch package (and its project
-  when it was the last package) when the request is accepted;
-  cleanup applies to home branch sources only, so a filing naming
-  a devel or shared source refuses, and a direct submit filing
-  naming another user's home branch refuses as a wrong source
-  (its source is the per-submission branch under the acting home
-  project; the maintenance branch is the server-derived instance
-  target and may be another maintainer's home branch). The
-  maintenance release project derives from the entry target's
-  route only: a filing naming a different release project, or a
-  kind that does not match the entry route, escalates instead of
-  judging against the named baseline. For
-  a git-maintained release (16.0/16.1, no `:Update` project) it
-  files a Gitea pull request instead: the pool repo
-  (`pool/<package>`) and codestream branch (e.g. `slfo-1.2` for
-  leap-16.0) come from the gateway's pool resolution, the fork owner
-  from the Gitea login, and the fix branch is `{package}-leap-{version}`
-  in the token owner's fork (created by the live executor's apply
-  step before filing). The caller names the forge explicitly in the
-  maintenance target; there is no silent fallback. The
-  open-incident dedup is geectl's filing-time check; a duplicate
-  found there escalates with the blocking id for human triage (the
-  dedup identity carries no fix/CVE identity, so the open incident
-  may be another maintainer's or for a different CVE), and there is
-  no worker-side open-incident check.
+  (`Worker::run_maintenance`), routed by release. For a
+  git-maintained release (16.0/16.1, no `:Update` project) it
+  files a Gitea pull request: the pool repo (`pool/<package>`)
+  and codestream branch (e.g. `slfo-1.2` for leap-16.0) come
+  from the gateway's pool resolution, the fork owner from the
+  Gitea login, and the fix branch is `{package}-leap-{version}`
+  in the token owner's fork (created by the live executor's
+  apply step before filing). Any other Leap release is
+  NotMaintained and refused before any forge read; there is
+  no OBS incident arm. Cleanup is opted in explicitly at the
+  submit payload builder: OBS deletes the branch package (and
+  its project when it was the last package) when the request
+  is accepted; cleanup applies to home branch sources only,
+  so a filing naming a devel or shared source refuses, and a
+  direct submit filing naming another user's home branch
+  refuses as a wrong source. The maintenance release project
+  derives from the entry target's route only: a filing naming
+  a different release project, or a kind that does not match
+  the entry route, escalates instead of judging against the
+  named baseline. The caller names the forge explicitly in
+  the maintenance target; there is no silent fallback. The
+  open-pull-request dedup is geectl's filing-time check; a
+  duplicate found there escalates with the blocking reference
+  for human triage (the dedup identity carries no fix/CVE
+  identity, so the open pull request may be another
+  maintainer's or for a different CVE), and there is no
+  worker-side open-pull-request check.
   - **Embargoed entries never reach the worker.** Dispatch
   excludes them, the worker and submitter refuse them with a
   redacted hold reason, and a package with an embargoed entry
@@ -527,7 +513,7 @@ change, not in the gates:
   SLE-base update therefore holds like any embargoed Leap
   update: it is not filed to the community route, and the SLE
   incident itself stays unproven and unfiled (#1168).
-  - **SLE/SLFO routing.** Before either maintenance arm (and
+  - **SLE/SLFO routing.** Before the maintenance filing (and
   again in the submitter before any direct filing, submit or
   maintenance), the package's SLE/SLFO membership in the entry
   target is read through geectl's `sle_membership` leaf (the
@@ -557,9 +543,7 @@ change, not in the gates:
   routings spend no proof read. A proven target alone
   still files nothing. Freshcrab does not file the SLE
   incident itself
-  (tracked in https://github.com/geckonia/freshcrab/issues/1168): the
-  existing payload targets `openSUSE:Maintenance` with the
-  Leap release project derived from the entry target, and
+  (tracked in https://github.com/geckonia/freshcrab/issues/1168):
   neither maintained-instance discovery for an SLE update
   project nor an SLE maintenance target is established
   live (see the caveat below), so the refusal with the
@@ -568,19 +552,14 @@ change, not in the gates:
   and the incident shape remain unestablished. The forward hop
   to Factory carries geectl's own live SLE/SLFO filing
   refusal.
-  - **Live verification caveat.** The maintained-instances
-  listing returns no instances for real Leap packages on
-  api.opensuse.org, and `openSUSE:Leap:15.6:Update`,
-  `SUSE:SLE-15-SP6:Update` and
+  - **Live verification caveat.** `SUSE:SLE-15-SP6:Update` and
   `openSUSE:Backports:SLE-15-SP6:Update` carry no
-  `OBS:Maintained` attribute. Only 15.6 has a known update
-  project; 16.0 and 16.1 have no `:Update` project, and
-  Leap 16.x is Git-tracked (`scmsync`), so the OBS incident
-  model here covers the 15.x line. The Git-based
-  maintenance flow is implemented on the filing side (the
-  Gitea arm above); discovery for the OBS arm (listing vs
-  explicit `:Update` branch) and live end-to-end
-  verification of both arms remain NOT-PROVEN
+  `OBS:Maintained` attribute. No maintained Leap release has
+  a known update project; 16.0 and 16.1 have no `:Update`
+  project and Leap 16.x is Git-tracked (`scmsync`). The
+  Git-based maintenance flow is implemented on the filing
+  side (the Gitea arm above); live end-to-end verification
+  of that arm remains NOT-PROVEN
   (https://github.com/geckonia/freshcrab/issues/1146,
   https://github.com/geckonia/freshcrab/issues/1168).
 - **Same gates.** spec-cleaner full mode, rpmcrab 0E/0W,
@@ -617,8 +596,8 @@ change, not in the gates:
   CSAF discovery admission on every bound and bounds the
   Leap sweep on the maintained bound (augmenting it with
   listed and discovered packages, Leap targets only); an
-  unread or empty set, a missing Gitea client, and a
-  release with no proven set (15.6) record the derivation
+  unread or empty set and a missing Gitea client record
+  the derivation
   unjudgeable — discovery admits nothing for the release,
   public Leap work skips fail-closed on the maintained
   bound, and the operator list stands on the explicit
@@ -659,48 +638,30 @@ change, not in the gates:
 
 ## Remaining work
 
-- CVE discovery history and Leap 15.6 discovery: CSAF
-  discovery covers changes since its bootstrap window for
-  Leap 16.0/16.1 inside the maintained set and the scope
-  bound (see "CVE sources"); a CVE changed before the
-  window, a Leap 15.6 CVE (maintained set unproven, so
-  discovery admission does not run for it; corroboration
-  of a listed 15.6 CVE does), and a CVE for a package
+- CVE discovery history: CSAF discovery covers changes
+  since its bootstrap window for Leap 16.0/16.1 inside the
+  maintained set and the scope bound (see "CVE sources"); a
+  CVE changed before the window and a CVE for a package
   outside the bound still enter only through the operator
-  `leap_cves:` list, which stays required. A CVE fixed only in an unreleased commit or a
-  same-version patch queues as Leap-only work from the
-  operator list or a discovered hit today. Embargoed
-  discovery is not integrated and must not be: embargoed
-  CVEs are operator input, and a private filing surface
-  for them is unproven, so they hold until disclosure.
-- Live verification of the maintenance path end to end, and the
-  maintenance-discovery question above (listing vs explicit
-  `:Update` branch). Leap runs in testing mode until it lands:
-  filings hold for human approval.
-- A maintained-only Leap scope for 15.6: the maintained
-  set is proven and consumed for git-maintained
-  16.0/16.1 (the explicit `packages:` list is a narrowing
-  override there, not a requirement), and the watcher
-  reads the spec and changelog from the component
-  project each maintained row records. Leap 15.6 has no
-  proven maintained set: no scmsync composition, the
-  update projects carry no `OBS:Maintained` attribute,
-  the public Gitea codestream repos carry no leap-15.6
-  branch, and the public download metadata records
-  shipped and updated binaries, not a maintained source
-  set — so its sweep stays on the explicit list and
-  discovery does not run for it. No maintained set is
-  invented from the shipped binary pool or the
-  updated-package subset.
+  `leap_cves:` list, which stays required. A CVE fixed only
+  in an unreleased commit or a same-version patch queues as
+  Leap-only work from the operator list or a discovered hit
+  today. Embargoed discovery is not integrated and must not
+  be: embargoed CVEs are operator input, and a private
+  filing surface for them is unproven, so they hold until
+  disclosure.
+- Live verification of the Gitea maintenance path end to
+  end. Leap runs in testing mode until it lands: filings
+  hold for human approval.
 - The worker pool-branch resolution for a
-  Backports-only package: geectl's `pool_resolve` maps a
-  Leap release to its SLFO codestream branch, so a
+  Backports-only package: the component-aware pool
+  resolution is implemented in geectl
+  (https://github.com/geckonia/geectl/pull/1586), but
+  freshcrab pins geectl 0.5.7, which predates it, so a
   package maintained only on the Backports component
-  (pool branch `leap-16.0`) resolves no branch and the
-  maintenance filing escalates fail-closed instead of
-  filing to a guessed branch. The component-aware pool
-  resolution is tracked in
-  https://github.com/geckonia/geectl/issues/1584; until
-  it lands, the
-  Gitea filing arm covers only packages carrying the
-  SLFO codestream branch.
+  (pool branch `leap-16.0`) still resolves no branch and
+  the maintenance filing escalates fail-closed instead of
+  filing to a guessed branch. The 0.5.8 bump
+  (https://github.com/geckonia/freshcrab/issues/1320)
+  carries it; until then the Gitea filing arm covers only
+  packages carrying the SLFO codestream branch.

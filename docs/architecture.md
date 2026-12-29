@@ -199,7 +199,7 @@ flowchart TD
   fresh branch listing re-hashes to the same tree. The filing
   also carries the checked revision captured with the listing
   that stamped the tree — the expanded source md5 per source
-  package on the OBS arms, the fork head commit on the Gitea
+  package on the submit arm, the fork head commit on the Gitea
   arm — and the submitter pins the filing to it, so the POST
   files exactly the checked tree or refuses. The plain
   listing's own srcmd5 is the unexpanded revision, so the pin
@@ -220,14 +220,14 @@ flowchart TD
   instead of filing the moved expansion. The gate stamp
   carries the same expanded identity captured when the gate
   evidence was stamped — `source_revs` per source package
-  on the OBS arms, `gitea_head_sha` on the Gitea arm —
+  on the submit arm, `gitea_head_sha` on the Gitea arm —
   captured by the typed `gate-stamp-identity` capture the
   worker runs when the gate stamps — through the daemon
   broker (`worker-obs gate-stamp-identity --tree <tree>`)
   for the container worker, which holds no credential and
   names no coordinate, and through the `gate-stamp-identity`
   leaf for the trusted-host and watcher variants (plain,
-  expanded, plain, expanded listing reads on the OBS arms,
+  expanded, plain, expanded listing reads on the submit arm,
   the expanded files but `_link` and `_service:*` hashing
   to the stamped tree; the fork branch head read on the
   Gitea arm; else `{}` plus the reason) and
@@ -258,11 +258,6 @@ flowchart TD
   (recorded before pins existed) drops the same way and is
   rebuilt pinned; it never files unpinned. A moved
   tree drops the filing; the worker rebuilds it next cycle.
-  For the OBS maintenance arm the tree listing and the
-  changelog snapshot both address the branch package by its
-  dotted name (`foo.openSUSE_Leap_15.6_Update`); the files
-  inside keep the base package's names (`foo.spec`,
-  `foo.changes`).
 - The daily SR cap bounds the submitter run; Gitea pull requests
   are not SRs and do not count against it. A filed forward counts
   toward the cap like a direct filing (it is recorded as a `filed`
@@ -975,16 +970,13 @@ daemon run with a real watcher is not covered.
    pending filing, and the submitter files the SR to the devel
    project via geectl after the gate-stamp re-check (or holds it
    in testing mode). A Leap entry takes the maintenance
-   path instead, routed by release: for 15.6 the maintained instances
-   are listed, the incident payload is built from the matching
-   instance (source package is the branch package name), and the
-   maintenance incident is filed to `openSUSE:Maintenance`; for
-   git-maintained 16.x the update files as a Gitea pull request
-   against the pool repo's codestream branch — both through geectl's
-   one maintenance operation, see `docs/leap-and-cve.md`. The live
-   executor creates the Leap branch with
-   `ObsClient::maintenance_branch` (OBS arm) or forks the pool repo
-   with the gateway's `maintenance_branch_gitea` (Gitea arm), never
+   path instead, routed by release: for git-maintained 16.x
+   the update files as a Gitea pull request against the pool
+   repo's codestream branch through geectl's maintenance
+   operation; any other Leap release is end-of-life or
+   unknown and is refused before any forge read, see
+   `docs/leap-and-cve.md`. The live executor forks the pool
+   repo with the gateway's `maintenance_branch_gitea`, never
    a plain branch, and ensures the candidate project carries the
    specified repository for the release (the release project name
    with `:` folded to `_`, building against the release project's
@@ -994,8 +986,8 @@ daemon run with a real watcher is not covered.
    repositories, and a candidate `standard` or alias-spelled
    repository is not that evidence);
    the daemon verifies the exact definition when the worker
-   finishes and the submitter re-verifies it at filing time on
-   both maintenance arms, escalating drift or a missing
+   finishes and the submitter re-verifies it at filing time,
+   escalating drift or a missing
    repository naming the gap however settled the cells read,
    before the 1:1 judge. The executor
    is the `UpdateExecutor` trait (`src/worker.rs`), selected per
@@ -1907,11 +1899,12 @@ Leap and CVE validation — see `docs/leap-and-cve.md` for the full
 design — provide named, tested seams:
 
 - **Targets** (`src/target.rs`): a `Target` is `Factory` or
-  `Leap { version }`, with the OBS project, the update project
-  (`15.6` → `openSUSE:Leap:15.6:Update`; 16.0/16.1 have no `:Update`
-  project — Leap 16.x is Git-tracked, see `docs/leap-and-cve.md`),
-  and a gate. Config has a `targets:` list (default `[factory]`).
-  Queue entries carry their target.
+  `Leap { version }`, with the OBS project and the maintenance
+  route (git-maintained 16.0/16.1 file a Gitea pull request;
+  Leap 15.6 and older are end-of-life and refused, as is an
+  unknown version — Leap 16.x is Git-tracked, see
+  `docs/leap-and-cve.md`), and a gate. Config has a `targets:`
+  list (default `[factory]`). Queue entries carry their target.
 - **CVE validation** (`src/cve.rs`): the rule is that a security
   fix's changelog (`.changes`) entry must carry the CVE reference,
   and validation compares the changelog against the CVE list. The
@@ -1991,11 +1984,10 @@ never logged.
   operation already executing runs to completion. A broker
   request names no project or package; the daemon resolves
   every coordinate from the stamp and executes the typed
-  operation with its own credential. Branch vs
-  maintenance-branch is authorized from the stamped arm
-  (Factory / Leap-OBS / Leap-Gitea), never from which project
-  fields are present. The operation set is the brief's OBS
-  surface only — branch, maintenance-branch, prjconf,
+  operation with its own credential. Branch authorization
+  comes from the stamped arm (Factory / Leap-Gitea), never
+  from which project fields are present. The operation set
+  is the brief's OBS surface only — branch, prjconf,
   checkout, commit, build display/log, rebuild, RPM download,
   repository and source-file reads — with no filing, delete,
   or credential-read operation. The checkout path is geectl's
