@@ -497,7 +497,7 @@ fn unread_baselibs_unknowns_only_the_source_validator_leg() {
 fn source_validator_remainder_rules_judge_from_the_registry() {
     // The source-policy remainder rules run from the
     // registry beside the policy judge: forbidden %files
-    // paths, baselibs references, the rust audit rule,
+    // paths, baselibs references, the rust service rule,
     // the Name/target stem, and the keyring count each
     // refuse the leg, and an unjudged remainder rule
     // reads Unknown, never Pass.
@@ -542,21 +542,21 @@ fn source_validator_remainder_rules_judge_from_the_registry() {
         "{:?}",
         outcome(&listing, &local)
     );
-    // Rust build requirement beside a _service with no
-    // cargo_audit refuses, as in review grading and at
-    // filing; the exempt packages stay quiet.
+    // Rust build requirement beside an unparsable
+    // _service refuses, as in review grading and at
+    // filing; stock does not judge cargo_audit presence.
     let (mut listing, mut local) = clean_listing_and_snapshot();
     listing.insert("_service".to_string(), "s".repeat(32));
     local.files.insert(
         "_service".to_string(),
-        "<services><service name=\"cargo_vendor\" mode=\"manual\"><param name=\"update\">true</param></service></services>".to_string(),
+        "<services><service name=\"cargo_vendor\"></services>".to_string(),
     );
     local.files.insert(
         "foo.spec".to_string(),
         "Name: foo\nVersion: 2.0\nRelease: 0\nSummary: Foo\nLicense: MIT\nSource0: foo-2.0.tar.gz\nBuildRequires: cargo\n\n%description\nFoo.\n".to_string(),
     );
     assert!(
-        matches!(outcome(&listing, &local), CheckOutcome::Fail { reason } if reason.contains("rust-cargo-audit-missing")),
+        matches!(outcome(&listing, &local), CheckOutcome::Fail { reason } if reason.contains("rust-service-unparsable")),
         "{:?}",
         outcome(&listing, &local)
     );

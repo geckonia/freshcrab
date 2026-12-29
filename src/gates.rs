@@ -2143,7 +2143,6 @@ fn duplicate_ambiguous_finding(rule: &str, policy_unknowns: &[String]) -> bool {
         rule,
         "name-target-mismatch"
             | "files-forbidden-path"
-            | "rust-cargo-audit-missing"
             | "rust-cargo-vendor-update"
             | "rust-service-missing"
             | "rust-service-unparsable"

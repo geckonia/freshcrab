@@ -21401,8 +21401,9 @@ fn read_signals_validator_baselibs_reference_is_read_and_refuses() {
 #[test]
 fn read_signals_validator_rust_rule_is_adopted_in_review() {
     // Review grading adopts the registry rust rule: a
-    // cargo build requirement beside a _service with no
-    // cargo_audit grades error, never clean.
+    // cargo build requirement beside an unparsable
+    // _service grades error, never clean; stock does
+    // not judge cargo_audit presence.
     let spec = validator_spec("1.2", "foo-1.2.tar.gz", false)
         .replace("%changelog", "BuildRequires:  cargo\n%changelog");
     let source = validator_both_sides_files(
@@ -21427,7 +21428,7 @@ fn read_signals_validator_rust_rule_is_adopted_in_review() {
         "foo",
         "_service",
         Some(&"a".repeat(32)),
-        Ok("<services><service name=\"cargo_vendor\" mode=\"manual\"><param name=\"update\">true</param></service></services>".to_string()),
+        Ok("<services><service name=\"cargo_vendor\"></services>".to_string()),
     );
     let snapshot = validator_snapshot(&source);
     assert_eq!(
@@ -21440,7 +21441,7 @@ fn read_signals_validator_rust_rule_is_adopted_in_review() {
             .validator
             .findings
             .iter()
-            .any(|finding| finding.rule == "rust-cargo-audit-missing"),
+            .any(|finding| finding.rule == "rust-service-unparsable"),
         "findings: {:?}",
         snapshot.validator.findings
     );
@@ -21476,7 +21477,7 @@ fn read_signals_validator_duplicate_spec_rust_reads_unknown() {
         "foo",
         "_service",
         Some(&"a".repeat(32)),
-        Ok("<services><service name=\"generate\" mode=\"manual\"/></services>".to_string()),
+        Ok("<services><service name=\"cargo_vendor\"></services>".to_string()),
     )
     .with_source_file(
         "home:alice",
@@ -21491,7 +21492,7 @@ fn read_signals_validator_duplicate_spec_rust_reads_unknown() {
             .validator
             .findings
             .iter()
-            .any(|finding| finding.rule == "rust-cargo-audit-missing"),
+            .any(|finding| finding.rule == "rust-service-unparsable"),
         "findings: {:?}",
         snapshot.validator.findings
     );

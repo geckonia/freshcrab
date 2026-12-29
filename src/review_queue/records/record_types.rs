@@ -3356,7 +3356,6 @@ pub(crate) fn read_validator_signal(
                 finding.rule,
                 "name-target-mismatch"
                     | "files-forbidden-path"
-                    | "rust-cargo-audit-missing"
                     | "rust-cargo-vendor-update"
                     | "rust-service-missing"
                     | "rust-service-unparsable"
