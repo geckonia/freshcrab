@@ -46,7 +46,8 @@ and Leap can carry fixes Factory does not know yet). A listed
 embargoed CVE (`package:CVE-YYYY-NNNN:embargoed` in
 `leap_cves:`) absent from the changelog queues a held entry
 instead and files nothing: every filing surface (a Gitea
-pull request, a `.changes` entry naming the
+pull request, an SLE OBS incident — held unproven and
+unfiled today — and a `.changes` entry naming the
 CVE) is public and no private surface is proven, so embargoed
 work waits for disclosure. The held entry carries no CVE id,
 never dispatches, creates no Factory entry, and holds any

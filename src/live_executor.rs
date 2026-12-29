@@ -38,7 +38,9 @@ use crate::queue::{
     HandoffDecision, HandoffProgress, HandoffRecord, PendingFiling, PrefixedStampIdentity,
     QueueEntry, SpawnRecord,
 };
-use crate::worker::{CompletedSteps, Execution, OcrVerdict, UpdateExecutor, UpdatePlan};
+use crate::worker::{
+    CompletedSteps, Execution, OcrVerdict, UpdateExecutor, UpdatePlan, judged_sle_incident,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -3174,9 +3176,14 @@ impl UpdateExecutor for LiveExecutor {
         // stamps the SLE OBS arm, with the proven SLE update
         // project as its baseline. A Leap release with no
         // maintenance route has no arm to stamp and refuses.
-        let (arm, devel_project, devel_package, release_project) = if let Some(sle) =
-            &plan.sle_incident
-        {
+        // A present SLE incident plan stamps the SLE arm only
+        // beside a Gitea-route Leap target naming a proven
+        // SLE update shape; beside Factory or an end-of-life
+        // Leap target it fails the spawn closed instead of
+        // stamping the arm on the plan field alone.
+        let sle_incident = judged_sle_incident(plan)
+            .map_err(|reason| format!("cannot spawn worker for {}: {reason}", plan.package))?;
+        let (arm, devel_project, devel_package, release_project) = if let Some(sle) = sle_incident {
             if branch_project != sle.target_project {
                 return Err(format!(
                     "cannot spawn worker for {}: SLE incident branch project {} is not the maintained instance target {}",
@@ -5088,6 +5095,45 @@ mod tests {
         );
         // No Gitea pool resolution is spent on the SLE arm.
         assert!(gateway.maintenance_pool_calls().is_empty());
+    }
+
+    #[test]
+    fn sle_spawn_beside_eol_target_refuses() {
+        // An sle_incident plan beside a Leap 15.6 target never
+        // stamps the SLE arm: the spawn refuses before any
+        // container starts.
+        let dir = crate::test_support::ShortWorkdir::new("exec");
+        let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
+        let executor = test_executor(Some(opencode_agent(dir.path())), Box::new(spawner));
+        let mut plan = factory_plan();
+        plan.target = Target::Leap {
+            version: "15.6".into(),
+        };
+        plan.devel_project = None;
+        plan.devel_package = None;
+        plan.branch_project = Some("home:scarabeus_iv:branches:OBS_Maintained:foo".to_string());
+        plan.sle_incident = Some(crate::worker::SleIncidentPlan {
+            sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
+            update_project: "SUSE:SLE-15-SP6:Update".to_string(),
+            source_project: "SUSE:SLE-15-SP6:Update".to_string(),
+            source_package: "foo".to_string(),
+            target_project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+            target_package: "foo.SUSE_SLE-15-SP6_Update".to_string(),
+            proven_maintenance_target: "fixture:Maintenance".to_string(),
+        });
+        let gateway = FakeObsGateway::new();
+        let err = executor
+            .execute(
+                &plan,
+                &gateway,
+                &DryRun::new(false),
+                &mut |_, _| Ok(()),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(err.contains("leap-15.6"), "{err}");
+        assert_eq!(spawned.borrow().len(), 0);
     }
 
     #[test]

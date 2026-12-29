@@ -20584,17 +20584,43 @@ impl Queue {
         self.cleanup_hygiene_first_seen.remove(key);
     }
 
-    /// Whether this entry's filing spends the daily SR cap: a
-    /// Factory submit does; a Leap Gitea pull request does not
-    /// (the cap counts OBS submit requests only), and an
-    /// end-of-life Leap entry files nothing. An SLE incident
-    /// filing arises from a Leap entry but escalates on the
-    /// unproven maintenance target before any POST, so it
-    /// spends no slot today. Target-derived — the worker
-    /// builds the filing kind from this same target, so the
-    /// kind string and this predicate cannot drift apart.
+    /// Whether this entry's filing spends the daily SR cap,
+    /// judged by the filing kind when one stands recorded on
+    /// the entry ([`Queue::sr_bound_filing`]): an OBS filing
+    /// (`submit`, or an SLE `maintenance-obs` incident arising
+    /// from a Leap entry) spends a slot; a Leap
+    /// `maintenance-gitea` pull request does not (the cap
+    /// counts OBS requests only). With no filing recorded the
+    /// kind is not yet known — a Leap entry may still file
+    /// either arm, decided by SLE membership in the worker —
+    /// so the entry alone reads target-derived: Factory
+    /// spends, Leap does not, and the kind-aware predicate
+    /// re-judges at handoff, collect, and submitter time,
+    /// where the filing itself is in hand. An end-of-life
+    /// Leap entry with no filing files nothing and spends
+    /// nothing.
     pub fn sr_bound(entry: &QueueEntry) -> bool {
-        !entry.target.is_leap()
+        match entry.pending_filing.as_ref() {
+            Some(filing) => Self::sr_bound_filing(entry, filing),
+            None => !entry.target.is_leap(),
+        }
+    }
+
+    /// Whether `filing` spends the daily SR cap: the
+    /// filing-kind-aware predicate every cap gate with the
+    /// filing in hand reads, so an SLE OBS incident from a
+    /// Leap entry spends a slot exactly like a Factory
+    /// submit, and a Gitea pull request never does. An
+    /// unknown kind never files (the submitter escalates it
+    /// as malformed), so it keeps the target-derived reading
+    /// instead of spending a slot for a filing that cannot
+    /// land.
+    pub fn sr_bound_filing(entry: &QueueEntry, filing: &PendingFiling) -> bool {
+        match filing.kind.as_str() {
+            "submit" | "maintenance-obs" => true,
+            "maintenance-gitea" => false,
+            _ => !entry.target.is_leap(),
+        }
     }
 
     /// True when no daily-SR-cap slot is left: the filed-plus-
@@ -20624,7 +20650,31 @@ impl Queue {
     /// when the cap is already spent. An unlimited cap (`None`)
     /// reserves nothing and always succeeds.
     pub fn reserve_sr_slot(&mut self, cap: Option<u32>, entry: &QueueEntry) -> bool {
-        if !Self::sr_bound(entry) {
+        self.reserve_sr_slot_when_bound(cap, entry, Self::sr_bound(entry))
+    }
+
+    /// Reserve one daily-SR-cap slot for `filing`, judged
+    /// filing-kind aware ([`Queue::sr_bound_filing`]): the
+    /// handoff reserve, where the filing the worker built is
+    /// in hand but not yet recorded on the entry — an SLE
+    /// `maintenance-obs` incident from a Leap entry reserves
+    /// here, a `maintenance-gitea` pull request does not.
+    pub fn reserve_sr_slot_for_filing(
+        &mut self,
+        cap: Option<u32>,
+        entry: &QueueEntry,
+        filing: &PendingFiling,
+    ) -> bool {
+        self.reserve_sr_slot_when_bound(cap, entry, Self::sr_bound_filing(entry, filing))
+    }
+
+    fn reserve_sr_slot_when_bound(
+        &mut self,
+        cap: Option<u32>,
+        entry: &QueueEntry,
+        bound: bool,
+    ) -> bool {
+        if !bound {
             return true;
         }
         let Some(cap) = cap else {
@@ -29922,13 +29972,37 @@ mod tests {
             },
             UpdateKind::Routine,
         );
-        // The cap bound is target-derived: a Factory submit files
-        // an SR; a Gitea-routed Leap entry files a pull request
-        // the cap does not count, and an end-of-life Leap entry
-        // files nothing.
+        // With no filing recorded the cap bound reads the
+        // target: a Factory submit files an SR; a Leap entry
+        // files nothing the cap counts yet (its arm is decided
+        // by SLE membership in the worker), and an end-of-life
+        // Leap entry files nothing.
         assert!(Queue::sr_bound(&factory));
         assert!(!Queue::sr_bound(&eol_leap));
         assert!(!Queue::sr_bound(&gitea));
+        // With the filing in hand the bound is filing-kind
+        // aware: an SLE maintenance-obs incident from the same
+        // Leap entry spends a slot, a maintenance-gitea pull
+        // request does not, and a recorded maintenance-obs
+        // filing makes the entry itself SR-bound.
+        let mut obs_filing = pending_filing();
+        obs_filing.kind = "maintenance-obs".to_string();
+        let mut gitea_filing = pending_filing();
+        gitea_filing.kind = "maintenance-gitea".to_string();
+        assert!(Queue::sr_bound_filing(&gitea, &obs_filing));
+        assert!(!Queue::sr_bound_filing(&gitea, &gitea_filing));
+        let mut sle_entry = gitea.clone();
+        sle_entry.pending_filing = Some(obs_filing.clone());
+        assert!(Queue::sr_bound(&sle_entry));
+        // The handoff reserve spends the slot for the incident
+        // filing and nothing for the pull request.
+        assert!(q.reserve_sr_slot_for_filing(Some(1), &gitea, &gitea_filing));
+        assert_eq!(q.sr_slots_remaining(Some(1)), Some(1));
+        assert!(q.reserve_sr_slot_for_filing(Some(1), &gitea, &obs_filing));
+        assert_eq!(q.sr_slots_remaining(Some(1)), Some(0));
+        assert!(!q.reserve_sr_slot_for_filing(Some(1), &gitea, &obs_filing));
+        q.release_sr_slot(&gitea);
+        assert_eq!(q.sr_slots_remaining(Some(1)), Some(1));
         // One slot: reserving it exhausts the gate, releasing it
         // frees it, and a second reservation while it is held fails.
         assert_eq!(q.sr_slots_remaining(Some(1)), Some(1));

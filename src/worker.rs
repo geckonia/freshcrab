@@ -101,7 +101,8 @@ use crate::scope::{
 };
 use crate::signing_delta::SigningState;
 use crate::target::{
-    MaintenanceRoute, SleRouting, Target, select_sle_instance, sle_incident_target, sle_routing,
+    MaintenanceRoute, SleRouting, Target, is_sle_update_project, select_sle_instance,
+    sle_incident_target, sle_routing,
 };
 use crate::version::landed_at_or_past;
 use crate::waits::{BuildMatrix, JudgedCellDisposition, judged_main_cells};
@@ -230,6 +231,34 @@ pub struct SleIncidentPlan {
     pub target_project: String,
     pub target_package: String,
     pub proven_maintenance_target: String,
+}
+
+/// The SLE incident plan a consumer may act on, or why a
+/// present one must not be acted on. A stamped `sle_incident`
+/// is not proof on its own: it stands only beside a
+/// git-maintained (Gitea-route) Leap target — the entry an
+/// SLE-base package arrives on — naming a proven-shape SLE
+/// 12/15 update project. Beside a Factory or end-of-life
+/// Leap target, or with any other update-project shape, it
+/// fails closed: the executor, dry-run branch, payload
+/// builder, and evidence readers refuse or read nothing
+/// rather than branching, stamping, or filing as SLE on the
+/// plan field alone. Production builds no such plan today
+/// (the maintenance target is unproven), so this guards the
+/// retained arm's boundary, not a live path.
+pub(crate) fn judged_sle_incident(plan: &UpdatePlan) -> Result<Option<&SleIncidentPlan>, String> {
+    let Some(sle) = &plan.sle_incident else {
+        return Ok(None);
+    };
+    if !matches!(plan.target.maintenance_route(), MaintenanceRoute::Gitea)
+        || !is_sle_update_project(&sle.update_project)
+    {
+        return Err(format!(
+            "SLE incident plan for {} does not match entry target {} with update project {}: no SLE incident branches, stamps, or files beside a target with no Gitea maintenance route or an unproven SLE update shape",
+            plan.package, plan.target, sle.update_project
+        ));
+    }
+    Ok(Some(sle))
 }
 
 /// The batch plan: the shared branch project, devel project
@@ -1940,12 +1969,15 @@ pub trait UpdateExecutor {
 /// repository derives from it ([`specified_repository`]) and
 /// builds against its `standard` repository.
 fn maintenance_release_project(plan: &UpdatePlan) -> Option<String> {
-    if let Some(sle) = &plan.sle_incident {
-        return Some(sle.update_project.clone());
-    }
-    match plan.target.maintenance_route() {
-        MaintenanceRoute::Gitea => Some(plan.target.obs_project()),
-        MaintenanceRoute::NotMaintained => None,
+    match judged_sle_incident(plan) {
+        Ok(Some(sle)) => Some(sle.update_project.clone()),
+        Ok(None) => match plan.target.maintenance_route() {
+            MaintenanceRoute::Gitea => Some(plan.target.obs_project()),
+            MaintenanceRoute::NotMaintained => None,
+        },
+        // A present but unjudged SLE plan names no baseline:
+        // evidence reads fail closed, never on its fields.
+        Err(_) => None,
     }
 }
 
@@ -2103,7 +2135,7 @@ fn candidate_graph_evidence_arch(
                 };
                 let specified = specified_repository(&release_project);
                 let mut projects = vec![release_project.clone()];
-                if let Some(sle) = &plan.sle_incident {
+                if let Ok(Some(sle)) = judged_sle_incident(plan) {
                     projects.push(sle.sle_project.clone());
                 }
                 (projects, vec![specified])
@@ -2304,12 +2336,13 @@ fn soname_previous_projects(plan: &UpdatePlan, maintenance: bool) -> Vec<String>
     if !maintenance {
         return vec![plan.target.obs_project()];
     }
-    if let Some(sle) = &plan.sle_incident {
-        return vec![sle.update_project.clone(), sle.sle_project.clone()];
-    }
-    match plan.target.maintenance_route() {
-        MaintenanceRoute::Gitea => vec![plan.target.obs_project()],
-        MaintenanceRoute::NotMaintained => Vec::new(),
+    match judged_sle_incident(plan) {
+        Ok(Some(sle)) => vec![sle.update_project.clone(), sle.sle_project.clone()],
+        Ok(None) => match plan.target.maintenance_route() {
+            MaintenanceRoute::Gitea => vec![plan.target.obs_project()],
+            MaintenanceRoute::NotMaintained => Vec::new(),
+        },
+        Err(_) => Vec::new(),
     }
 }
 
@@ -3583,6 +3616,11 @@ impl UpdateExecutor for DryRunExecutor {
                     .to_string(),
             );
         }
+        // A present SLE incident plan beside a target with no
+        // Gitea maintenance route (Factory, end-of-life Leap)
+        // or an unproven update shape fails closed here,
+        // before any branch step reads it.
+        let sle_incident = judged_sle_incident(plan)?;
         let branch = plan
             .branch_project
             .clone()
@@ -3613,7 +3651,7 @@ impl UpdateExecutor for DryRunExecutor {
                 // closed rather than branching a release with no
                 // maintenance.
                 let route = plan.target.maintenance_route();
-                if let Some(sle) = &plan.sle_incident {
+                if let Some(sle) = sle_incident {
                     match &plan.branch_project {
                         Some(branch_project) if *branch_project == sle.target_project => {
                             let options = MaintenanceBranchOptions::new()
@@ -5654,6 +5692,9 @@ impl<'a> Worker<'a> {
         // crash-recovery case) moves to the submitter: it checks
         // for an open submission before filing and backs off on a
         // failed filing instead of filing twice.
+        if let Err(reason) = judged_sle_incident(&plan) {
+            return self.escalate(entry, "file", reason, plan.branch_project.as_deref());
+        }
         let filing = match (&target, &plan.sle_incident) {
             (MaintenanceTarget::Obs(_), Some(sle)) => match pin.obs() {
                 Some(pin) => filing_for_maintenance_obs(&plan, sle, tree, pin),
@@ -5675,7 +5716,7 @@ impl<'a> Worker<'a> {
                     repo,
                     options,
                 },
-                _,
+                None,
             ) => match pin.gitea() {
                 Some(pin) => filing_for_maintenance_gitea(&plan, owner, repo, options, tree, pin),
                 None => {
@@ -8212,7 +8253,9 @@ impl<'a> Worker<'a> {
         gateway: &dyn ObsGateway,
         plan: &UpdatePlan,
     ) -> Result<MaintenanceTarget, GeectlError> {
-        if let Some(sle) = &plan.sle_incident {
+        let sle_incident = judged_sle_incident(plan)
+            .map_err(|reason| GeectlError::new(ErrorKind::InvalidInput, reason))?;
+        if let Some(sle) = sle_incident {
             let payload = maintenance_incident_payload_from_plan(plan, sle)?;
             return Ok(MaintenanceTarget::Obs(payload));
         }
@@ -20404,6 +20447,61 @@ mod tests {
         assert!(matches!(execution, Execution::Planned));
         assert_eq!(gateway.maintenance_branch_calls(), vec!["foo".to_string()]);
         assert!(gateway.maintenance_branch_gitea_calls().is_empty());
+    }
+
+    #[test]
+    fn sle_incident_plan_beside_eol_target_fails_closed() {
+        // A present sle_incident beside a Leap 15.6 target (or
+        // an unproven update shape) never branches, builds a
+        // target, or files as SLE: the dry-run executor and
+        // the maintenance-target builder refuse before any
+        // forge read, and the evidence readers name nothing.
+        let dry = DryRun::new(true);
+        let gateway = FakeObsGateway::new();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let sle = sle_incident_plan_fixture();
+        let mut plan = worker
+            .build_plan(
+                &leap_16_entry("foo"),
+                None,
+                None,
+                Some(sle.target_project.clone()),
+            )
+            .unwrap();
+        plan.sle_incident = Some(sle.clone());
+        plan.target = Target::Leap {
+            version: "15.6".to_string(),
+        };
+        let err = DryRunExecutor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap_err();
+        assert!(err.contains("leap-15.6"), "{err}");
+        assert!(gateway.maintenance_branch_calls().is_empty());
+        assert!(gateway.maintenance_branch_gitea_calls().is_empty());
+        assert!(worker.maintenance_target(&gateway, &plan).is_err());
+        assert_eq!(maintenance_release_project(&plan), None);
+        assert!(soname_previous_projects(&plan, true).is_empty());
+        // A Factory target beside the plan refuses the same way.
+        plan.target = Target::Factory;
+        assert!(
+            DryRunExecutor
+                .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+                .is_err()
+        );
+        // A Gitea-route target with an unproven update shape
+        // refuses instead of branching on the named project.
+        plan.target = Target::Leap {
+            version: "16.0".to_string(),
+        };
+        let mut bad_shape = sle;
+        bad_shape.update_project = "openSUSE:Leap:15.6:Update".to_string();
+        plan.sle_incident = Some(bad_shape);
+        let err = DryRunExecutor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap_err();
+        assert!(err.contains("openSUSE:Leap:15.6:Update"), "{err}");
+        assert!(gateway.maintenance_branch_calls().is_empty());
+        assert!(gateway.maintenance_pool_calls().is_empty());
     }
 
     #[test]

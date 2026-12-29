@@ -432,7 +432,8 @@ pub struct DispatchReport {
     /// Entries handed to the worker.
     pub dispatched: usize,
     /// Entries whose request was filed (submit request or
-    /// maintenance pull request).
+    /// maintenance filing: a Gitea pull request or an SLE
+    /// OBS incident).
     pub filed: usize,
     /// Entries planned in dry-run (nothing filed; preview state in shadow).
     pub planned: usize,
@@ -954,11 +955,18 @@ fn route_ready_to_file(
         )?;
     }
     // The handoff spends one of the remaining cap: the submitter
-    // files it in the same pipeline run. A Gitea pull request is
-    // not an SR and spends nothing. No stop fires here in a live
-    // run: an OBS filing can only reach the handoff while the cap
-    // has room — SR-bound entries skip at the top of the loop once
-    // it is exhausted.
+    // files it in the same pipeline run. The reserve is
+    // filing-kind aware: a Gitea pull request is not an SR and
+    // spends nothing; an SLE maintenance-obs incident spends a
+    // slot like a submit. A Factory submit can only reach the
+    // handoff while the cap has room — SR-bound entries skip at
+    // the top of the loop once it is exhausted — but an SLE
+    // incident's kind is decided by membership in the worker,
+    // after that pre-check, so its reserve can legitimately
+    // fail here: the filing still records below and the
+    // submitter's kind-aware cap gate cap-stops it until the
+    // cap resets, instead of aborting the batch for a filing
+    // that is merely over cap.
     // A filing the testing hold will withhold spends none of the
     // daily SR cap: it is held, never filed. The entry is marked
     // testing as the filing is recorded, so a crash after the
@@ -972,24 +980,31 @@ fn route_ready_to_file(
     if !drain && !entry.testing_hold_applies(testing) {
         // Reserve the filing's cap slot in the store gate: the
         // submitter releases it as it decides the filing, so a
-        // stale or duplicate drop never spends the cap. The
-        // pre-check passed, and nothing else consumes a slot
-        // between it and this handoff, so the reservation should
-        // always succeed here — but a pre-check/entry drift must
-        // abort the batch loudly with cleanup instead of crashing
-        // it: the caller releases the observer budget reservation
+        // stale or duplicate drop never spends the cap. For a
+        // submit the pre-check passed and nothing else consumes
+        // a slot between it and this handoff, so the reservation
+        // should always succeed — a pre-check/entry drift aborts
+        // the batch loudly with cleanup instead of crashing it:
+        // the caller releases the observer budget reservation
         // — held since before the worker ran — and unlocks the
-        // entry.
-        // No cap slot is released on this path: the failed
-        // reservation took none, so `reserved` stays false. The
-        // error propagates instead of a panic.
-        if !queue.reserve_sr_slot(config.daily_sr_cap, entry) {
+        // entry, and no cap slot is released on that path (the
+        // failed reservation took none, so `reserved` stays
+        // false). An over-cap maintenance-obs filing is the one
+        // legitimate failure, handled below. `reserved` reads
+        // true only when a slot was actually taken, so cleanup
+        // never releases a reservation this handoff did not make.
+        if queue.reserve_sr_slot_for_filing(config.daily_sr_cap, entry, &filing) {
+            reserved = Queue::sr_bound_filing(entry, &filing) && config.daily_sr_cap.is_some();
+        } else if filing.kind == "maintenance-obs" {
+            // Over cap, not drift (see above): record the
+            // filing unreserved; the submitter cap-stops it.
+            reserved = false;
+        } else {
             return Err(QueueError(format!(
                 "cap reservation failed for pre-check-passed entry {}",
                 entry.package
             )));
         }
-        reserved = true;
     }
     // The caller owns the flag: a slot reserved here must be
     // released by the caller's cleanup when a later step fails,
@@ -4049,12 +4064,15 @@ impl<'a> Dispatcher<'a> {
             // and restoring the cursor to retry it next run would
             // re-run its full worker only to discard the filing
             // again. Whether the entry is SR-bound is a pure
-            // function of its target, known before the worker runs:
-            // a Factory entry always files an SR, and a Leap entry
-            // files one exactly when its maintenance route is OBS
-            // (`Target::maintenance_route`, one helper shared with
-            // the worker's filing) — a Gitea-routed Leap entry hands
-            // over a pull request the cap does not count, and a
+            // function of its target and any recorded filing, known
+            // before the worker runs: a Factory entry always files
+            // an SR, and a Leap entry with a recorded
+            // maintenance-obs filing spends a slot like one. A Leap
+            // entry with no filing recorded passes: whether it
+            // files a Gitea pull request (no slot) or an SLE OBS
+            // incident (a slot) is decided by SLE membership in
+            // the worker, so the kind-aware cap gates at handoff,
+            // collect, and submitter time judge that filing; a
             // NotMaintained one files nothing. The backoff skip
             // above runs first, matching the submitter's order (see
             // `run_direct_filings`): both stages record the same
