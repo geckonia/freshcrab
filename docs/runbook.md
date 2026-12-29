@@ -735,7 +735,7 @@ request a new check for the new instance.
 The planner checks budget, exclusions and the normal maintained scope again.
 Missing OBS identity or lookup failure blocks maintained-only discovery.
 An exhausted budget can stop the daemon with the request still pending.
-No version can be forced. Previously filed versions may need manual review,
+No version can be forced. Filed versions may need manual review,
 including declined requests. Testing, cooldown, concurrency and filing gates
 still apply during scheduled processing.
 
