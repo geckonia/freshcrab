@@ -92,6 +92,14 @@ jobs:
         run: python3 -m unittest discover -s tests/local-obs-batch -p "test_*.py"
       - name: Run the image path parity check tests
         run: python3 scripts/check-image-paths-test.py
+      # The release-source guard is Python, not Rust: its
+      # tests and the check itself run here too, so a manifest
+      # spelling the guard would refuse fails on the pull
+      # request instead of at tag time.
+      - name: Run the release-source guard tests
+        run: python3 scripts/check-release-sources-test.py
+      - name: Check no temporary dependency source is active
+        run: python3 scripts/check-release-sources.py
       - name: Check the image path lists stay aligned
         run: python3 scripts/check-image-paths.py
       - uses: geckonia/shared-ci-actions/rust-checks@9ce6c5a0d8d8fa15b961e4dd05f2f1540d71ce8b # v3.4.0
