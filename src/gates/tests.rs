@@ -494,6 +494,167 @@ fn unread_baselibs_unknowns_only_the_source_validator_leg() {
 }
 
 #[test]
+fn source_validator_remainder_rules_judge_from_the_registry() {
+    // The source-policy remainder rules run from the
+    // registry beside the policy judge: forbidden %files
+    // paths, baselibs references, the rust audit rule,
+    // the Name/target stem, and the keyring count each
+    // refuse the leg, and an unjudged remainder rule
+    // reads Unknown, never Pass.
+    let outcome = |listing: &BTreeMap<String, String>, local: &PackageSnapshot| {
+        source_validator_outcome(&daemon_evidence(
+            listing,
+            Some(local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        ))
+    };
+    // Forbidden %files path.
+    let (listing, mut local) = clean_listing_and_snapshot();
+    local.files.insert(
+        "foo.spec".to_string(),
+        "Name: foo\nVersion: 2.0\nRelease: 0\nSummary: Foo\nLicense: MIT\nSource0: foo-2.0.tar.gz\n\n%description\nFoo.\n\n%files\n/usr/man/man1/foo.1.gz\n".to_string(),
+    );
+    assert!(
+        matches!(outcome(&listing, &local), CheckOutcome::Fail { reason } if reason.contains("files-forbidden-path")),
+        "{:?}",
+        outcome(&listing, &local)
+    );
+    // Name/target mismatch.
+    let (listing, mut local) = clean_listing_and_snapshot();
+    local.files.insert(
+        "foo.spec".to_string(),
+        "Name: bar\nVersion: 2.0\nRelease: 0\nSummary: Foo\nLicense: MIT\nSource0: foo-2.0.tar.gz\n\n%description\nFoo.\n".to_string(),
+    );
+    assert!(
+        matches!(outcome(&listing, &local), CheckOutcome::Fail { reason } if reason.contains("name-target-mismatch")),
+        "{:?}",
+        outcome(&listing, &local)
+    );
+    // Baselibs reference naming no built package.
+    let (mut listing, mut local) = clean_listing_and_snapshot();
+    listing.insert("baselibs.conf".to_string(), "d".repeat(32));
+    local
+        .files
+        .insert("baselibs.conf".to_string(), "libgone1\n".to_string());
+    assert!(
+        matches!(outcome(&listing, &local), CheckOutcome::Fail { reason } if reason.contains("baselibs-stale-package")),
+        "{:?}",
+        outcome(&listing, &local)
+    );
+    // Rust build requirement beside a _service with no
+    // cargo_audit refuses, as in review grading and at
+    // filing; the exempt packages stay quiet.
+    let (mut listing, mut local) = clean_listing_and_snapshot();
+    listing.insert("_service".to_string(), "s".repeat(32));
+    local.files.insert(
+        "_service".to_string(),
+        "<services><service name=\"cargo_vendor\" mode=\"manual\"><param name=\"update\">true</param></service></services>".to_string(),
+    );
+    local.files.insert(
+        "foo.spec".to_string(),
+        "Name: foo\nVersion: 2.0\nRelease: 0\nSummary: Foo\nLicense: MIT\nSource0: foo-2.0.tar.gz\nBuildRequires: cargo\n\n%description\nFoo.\n".to_string(),
+    );
+    assert!(
+        matches!(outcome(&listing, &local), CheckOutcome::Fail { reason } if reason.contains("rust-cargo-audit-missing")),
+        "{:?}",
+        outcome(&listing, &local)
+    );
+    // Multiple keyrings refuse from the names alone, even
+    // with no byte evidence read.
+    let (mut listing, local) = clean_listing_and_snapshot();
+    listing.insert("foo.keyring".to_string(), "k".repeat(32));
+    listing.insert("bar.keyring".to_string(), "k".repeat(32));
+    assert!(
+        matches!(outcome(&listing, &local), CheckOutcome::Fail { reason } if reason.contains("keyring-multiple")),
+        "{:?}",
+        outcome(&listing, &local)
+    );
+    // Duplicate spec copies with differing bytes: the
+    // plain copy's Name/target mismatch is unjudged, so
+    // the leg reads Unknown beside the duplicate, never
+    // Fail from the ambiguous copy.
+    let (mut listing, mut local) = clean_listing_and_snapshot();
+    listing.insert("_service".to_string(), "s".repeat(32));
+    listing.insert("_service:tar_scm:foo.spec".to_string(), "g".repeat(32));
+    local.files.insert(
+        "_service".to_string(),
+        "<services><service name=\"tar_scm\" mode=\"manual\"/></services>".to_string(),
+    );
+    local.files.insert(
+        "foo.spec".to_string(),
+        "Name: bar\nVersion: 2.0\nRelease: 0\nSummary: Foo\nLicense: MIT\nSource0: foo-2.0.tar.gz\n\n%description\nFoo.\n".to_string(),
+    );
+    local.files.insert(
+        "_service:tar_scm:foo.spec".to_string(),
+        "Name: foo\nVersion: 2.0\nRelease: 0\nSummary: Foo\nLicense: MIT\nSource0: foo-2.0.tar.gz\n\n%description\nFoo.\n".to_string(),
+    );
+    assert!(
+        matches!(outcome(&listing, &local), CheckOutcome::Unknown { reason } if reason.contains("duplicate")),
+        "{:?}",
+        outcome(&listing, &local)
+    );
+    // Generated baselibs.conf beside an unread _service:
+    // the defined services are unknown, so its references
+    // claim no finding and the leg reads Unknown.
+    let (mut listing, mut local) = clean_listing_and_snapshot();
+    listing.insert("_service".to_string(), "s".repeat(32));
+    listing.insert(
+        "_service:generate:baselibs.conf".to_string(),
+        "g".repeat(32),
+    );
+    local.files.insert(
+        "_service:generate:baselibs.conf".to_string(),
+        "libgone1\n".to_string(),
+    );
+    assert!(
+        matches!(outcome(&listing, &local), CheckOutcome::Unknown { .. }),
+        "{:?}",
+        outcome(&listing, &local)
+    );
+    // Identical duplicate baselibs.conf copies are
+    // unambiguous: the stale reference still refuses.
+    let (mut listing, mut local) = clean_listing_and_snapshot();
+    listing.insert("_service".to_string(), "s".repeat(32));
+    listing.insert("baselibs.conf".to_string(), "d".repeat(32));
+    listing.insert(
+        "_service:generate:baselibs.conf".to_string(),
+        "g".repeat(32),
+    );
+    local.files.insert(
+        "_service".to_string(),
+        "<services><service name=\"generate\" mode=\"manual\"/></services>".to_string(),
+    );
+    local
+        .files
+        .insert("baselibs.conf".to_string(), "libgone1\n".to_string());
+    local.files.insert(
+        "_service:generate:baselibs.conf".to_string(),
+        "libgone1\n".to_string(),
+    );
+    assert!(
+        matches!(outcome(&listing, &local), CheckOutcome::Fail { reason } if reason.contains("baselibs-stale-package")),
+        "{:?}",
+        outcome(&listing, &local)
+    );
+    // No filing package named: the name-target rule is
+    // unjudged and the leg reads Unknown, never Pass.
+    let (listing, local) = clean_listing_and_snapshot();
+    let mut evidence = daemon_evidence(
+        &listing,
+        Some(&local),
+        CheckOutcome::Pass,
+        CheckOutcome::Pass,
+    );
+    evidence.filing_package = None;
+    assert!(
+        matches!(source_validator_outcome(&evidence), CheckOutcome::Unknown { reason } if reason.contains("name-target")),
+        "{:?}",
+        source_validator_outcome(&evidence)
+    );
+}
+
+#[test]
 fn source_validator_policy_unknowns_surface_beside_unread_text() {
     // An unread spec/changes file reads Unknown naming
     // the unread file and the policy unknowns beside
@@ -517,7 +678,7 @@ fn source_validator_policy_unknowns_surface_beside_unread_text() {
     let outcome = source_validator_outcome(&evidence);
     assert!(
         matches!(&outcome, CheckOutcome::Unknown { reason }
-            if reason.contains("baselibs.conf bytes were not read")
+            if reason.contains("baselibs")
                 && reason.contains("spec/changes the snapshot did not read")),
         "{outcome:?}"
     );
@@ -687,7 +848,7 @@ fn source_validator_fail_names_unjudged_policy_beside_refusal() {
     assert!(
         matches!(&outcome, CheckOutcome::Fail { reason }
             if reason.contains("signing-keyring-dropped")
-                && reason.contains("baselibs.conf bytes were not read")),
+                && reason.contains("baselibs")),
         "{outcome:?}"
     );
 }

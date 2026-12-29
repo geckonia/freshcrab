@@ -21388,13 +21388,112 @@ fn read_signals_validator_baselibs_reference_is_read_and_refuses() {
         .validator
         .findings
         .iter()
-        .find(|finding| finding.rule == "baselibs-reference-not-built")
+        .find(|finding| finding.rule == "baselibs-stale-package")
         .unwrap_or_else(|| panic!("findings: {:?}", snapshot.validator.findings));
     assert_eq!(finding.severity, "error");
     assert!(
         finding.message.contains("libgone1"),
         "message: {}",
         finding.message
+    );
+}
+
+#[test]
+fn read_signals_validator_rust_rule_is_adopted_in_review() {
+    // Review grading adopts the registry rust rule: a
+    // cargo build requirement beside a _service with no
+    // cargo_audit grades error, never clean.
+    let spec = validator_spec("1.2", "foo-1.2.tar.gz", false)
+        .replace("%changelog", "BuildRequires:  cargo\n%changelog");
+    let source = validator_both_sides_files(
+        &spec,
+        &validator_changes_history("1.2", "1.1"),
+        &[
+            ("foo.spec", &"b".repeat(32)),
+            ("foo.changes", &"c".repeat(32)),
+            ("foo-1.2.tar.gz", &"t".repeat(32)),
+            ("_service", &"s".repeat(32)),
+        ],
+        &validator_spec("1.1", "foo-1.1.tar.gz", false),
+        &validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026"),
+        &[
+            ("foo.spec", &"e".repeat(32)),
+            ("foo.changes", &"f".repeat(32)),
+            ("foo-1.1.tar.gz", &"g".repeat(32)),
+        ],
+    )
+    .with_source_file(
+        "home:alice",
+        "foo",
+        "_service",
+        Some(&"a".repeat(32)),
+        Ok("<services><service name=\"cargo_vendor\" mode=\"manual\"><param name=\"update\">true</param></service></services>".to_string()),
+    );
+    let snapshot = validator_snapshot(&source);
+    assert_eq!(
+        snapshot.validator.status, "errors",
+        "validator: {:?}",
+        snapshot.validator
+    );
+    assert!(
+        snapshot
+            .validator
+            .findings
+            .iter()
+            .any(|finding| finding.rule == "rust-cargo-audit-missing"),
+        "findings: {:?}",
+        snapshot.validator.findings
+    );
+}
+
+#[test]
+fn read_signals_validator_duplicate_spec_rust_reads_unknown() {
+    // Differing duplicate spec copies: which copy is
+    // effective is unjudged, so the plain copy's cargo
+    // requirement claims no rust error in review.
+    let spec = validator_spec("1.2", "foo-1.2.tar.gz", false)
+        .replace("%changelog", "BuildRequires:  cargo\n%changelog");
+    let source = validator_both_sides_files(
+        &spec,
+        &validator_changes_history("1.2", "1.1"),
+        &[
+            ("foo.spec", &"b".repeat(32)),
+            ("foo.changes", &"c".repeat(32)),
+            ("foo-1.2.tar.gz", &"t".repeat(32)),
+            ("_service", &"s".repeat(32)),
+            ("_service:generate:foo.spec", &"g".repeat(32)),
+        ],
+        &validator_spec("1.1", "foo-1.1.tar.gz", false),
+        &validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026"),
+        &[
+            ("foo.spec", &"e".repeat(32)),
+            ("foo.changes", &"f".repeat(32)),
+            ("foo-1.1.tar.gz", &"g".repeat(32)),
+        ],
+    )
+    .with_source_file(
+        "home:alice",
+        "foo",
+        "_service",
+        Some(&"a".repeat(32)),
+        Ok("<services><service name=\"generate\" mode=\"manual\"/></services>".to_string()),
+    )
+    .with_source_file(
+        "home:alice",
+        "foo",
+        "_service:generate:foo.spec",
+        Some(&"a".repeat(32)),
+        Ok(validator_spec("1.2", "foo-1.2.tar.gz", false)),
+    );
+    let snapshot = validator_snapshot(&source);
+    assert!(
+        !snapshot
+            .validator
+            .findings
+            .iter()
+            .any(|finding| finding.rule == "rust-cargo-audit-missing"),
+        "findings: {:?}",
+        snapshot.validator.findings
     );
 }
 
