@@ -35,7 +35,10 @@ review stage.
 
 The global dry-run boundary caps the role: a dry-run
 invocation (the default) caps `live` at `dry-run` and
-records in the `.dry-run` shadow audit trail. Live
+records in the `.dry-run` shadow audit trail. A capped
+record names its cap (`mode_cap`: kill switch, global
+dry-run, report-only, testing, or missing `--live`), so
+a kill-switch refusal never reads as a disabled role. Live
 execution also requires the global live gate open (kill switch off, report-only off, testing off) and takes both `releaser_mode: live` and `--live`
 before the subcommand:
 
@@ -139,7 +142,4 @@ These are config and store reads; the tab offers no action.
 
 Accept execution (the merged-repo gate wiring), an
 autonomous daemon decision source, and live execution
-against a real OBS instance are not proven yet. The
-execution path is proven locally against a fake forge;
-the geectl leaves it calls carry their own proof. Each
-remainder lands as its own change with its own proof.
+against a real OBS instance are not wired yet.

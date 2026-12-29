@@ -95,14 +95,6 @@ impl ReleaserMode {
         }
     }
 
-    /// Refuse a mode config may not carry. Every mode is
-    /// carriable: live is an explicit operator opt-in, and
-    /// execution still refuses unless every required gate
-    /// for the decision passed.
-    pub fn validate_config(self) -> Result<(), String> {
-        Ok(())
-    }
-
     /// Permissiveness rank for the config reload boundary:
     /// a reload may move only toward disabled, never away.
     pub(crate) fn rank(self) -> u8 {
@@ -133,6 +125,27 @@ impl ReleaserMode {
             other
         }
     }
+}
+
+/// Why the effective mode stands below the configured
+/// one: a boundary outside `releaser_mode` capped it.
+/// Recorded on the audit record so a refusal or would-do
+/// names the boundary that held it, never just the capped
+/// mode — a kill-switch refusal is not a disabled role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModeCap {
+    /// The global kill switch: refuses outright.
+    KillSwitch,
+    /// A global dry-run invocation caps live at dry-run.
+    GlobalDryRun,
+    /// Report-only caps live at dry-run.
+    ReportOnly,
+    /// Testing mode caps live at dry-run.
+    Testing,
+    /// No explicit `--live` flag: config alone never
+    /// lifts a forge write.
+    MissingLiveFlag,
 }
 
 /// One typed releaser decision, as data. Constructing a
@@ -687,6 +700,12 @@ pub struct AuditRecord {
     pub recorded_at: u64,
     /// The mode the decision was judged under.
     pub mode: ReleaserMode,
+    /// The boundary that capped the configured mode to
+    /// `mode`, when one did. Absent on records judged
+    /// under the configured mode itself, and on records
+    /// written before caps were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_cap: Option<ModeCap>,
     /// The typed decision.
     pub decision: ReleaserDecision,
     /// Gate verdicts, one per gate, in judgement order.
@@ -707,6 +726,20 @@ impl AuditRecord {
         // the forge could have reported. Anything else is
         // forged history and refuses. Invalid decision or
         // gate data refuses here too.
+        // A cap record must stand under the mode its cap
+        // produces: the kill switch only under disabled,
+        // every other cap never under live. Anything else
+        // mislabels why the decision was held.
+        let cap_consistent = match self.mode_cap {
+            Some(ModeCap::KillSwitch) => self.mode == ReleaserMode::Disabled,
+            Some(_) => self.mode != ReleaserMode::Live,
+            None => true,
+        };
+        if !cap_consistent {
+            return Err(ReleaserRefusal::Invalid(
+                "audit mode cap does not match the recorded mode".to_string(),
+            ));
+        }
         let judged = execute(self.mode, &self.decision, &self.gates);
         let allowed = match (&judged, &self.outcome) {
             (Ok(would), DecisionOutcome::WouldDo { line }) => {
@@ -769,6 +802,7 @@ pub fn record_decision(
     let record = AuditRecord {
         recorded_at,
         mode,
+        mode_cap: None,
         decision,
         gates,
         outcome,
@@ -999,6 +1033,15 @@ fn parse_audit_records(path: &Path, bytes: Vec<u8>) -> Result<Vec<AuditRecord>, 
     Ok(records)
 }
 
+/// Take the audit trail's cross-process lock: the one
+/// serialization point every recording seam holds across
+/// judge, execute, and append.
+fn lock_audit(path: &Path) -> Result<std::fs::File, String> {
+    let lock_path = crate::atomic::suffixed_path(path, ".lock");
+    crate::atomic::blocking_lock(&lock_path, &mut || {})
+        .map_err(|error| format!("lock releaser audit {}: {error}", lock_path.display()))
+}
+
 /// Judge `decision` under `mode` and `gates` and append
 /// the audit record to the store at `path`, returning the
 /// record persisted. The one caller seam a decision path
@@ -1015,8 +1058,9 @@ fn parse_audit_records(path: &Path, bytes: Vec<u8>) -> Result<Vec<AuditRecord>, 
 /// the trail, whole or torn, with its durability
 /// unconfirmed, so a caller must read the trail back
 /// before retrying, never retry blind and duplicate it.
-/// Appends are the single writer's step: a caller
-/// serializes them. Nothing here contacts a forge; a
+/// Judge and append serialize under the same audit lock
+/// [`run_decision`] takes, so the two seams cannot
+/// interleave records. Nothing here contacts a forge; a
 /// would-do record is a dry-run plan line, not an action.
 pub fn judge_and_record(
     path: &Path,
@@ -1025,6 +1069,7 @@ pub fn judge_and_record(
     decision: ReleaserDecision,
     gates: Vec<GateVerdict>,
 ) -> Result<AuditRecord, String> {
+    let _lock = lock_audit(path)?;
     let record = record_decision(recorded_at, mode, decision, gates)
         .map_err(|refusal| refusal.to_string())?;
     append_audit_record(path, &record)?;
@@ -1231,6 +1276,7 @@ pub fn run_decision(
     path: &Path,
     recorded_at: u64,
     mode: ReleaserMode,
+    mode_cap: Option<ModeCap>,
     decision: ReleaserDecision,
     forge: Option<&dyn ReleaserForge>,
 ) -> Result<AuditRecord, String> {
@@ -1239,9 +1285,7 @@ pub fn run_decision(
     // and preflight the trail before any forge contact: a
     // torn, forged, oversized, or out-of-order trail refuses
     // here, never after a live write landed unaudited.
-    let lock_path = crate::atomic::suffixed_path(path, ".lock");
-    let _lock = crate::atomic::blocking_lock(&lock_path, &mut || {})
-        .map_err(|error| format!("lock releaser audit {}: {error}", lock_path.display()))?;
+    let _lock = lock_audit(path)?;
     let existing = load_audit_records(path)?;
     let existing_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     if !audit_append_reserve_ok(existing_len) {
@@ -1299,6 +1343,7 @@ pub fn run_decision(
     let record = AuditRecord {
         recorded_at,
         mode,
+        mode_cap,
         decision,
         gates,
         outcome,
@@ -1445,7 +1490,7 @@ mod tests {
     }
 
     #[test]
-    fn live_mode_is_gate_bound_and_config_carries_it() {
+    fn live_mode_is_gate_bound() {
         for decision in sample_decisions() {
             // Every required gate passing permits execution;
             // execute itself touches no forge.
@@ -1476,9 +1521,6 @@ mod tests {
                 );
             }
         }
-        assert!(ReleaserMode::Live.validate_config().is_ok());
-        assert!(ReleaserMode::Disabled.validate_config().is_ok());
-        assert!(ReleaserMode::DryRun.validate_config().is_ok());
     }
 
     #[test]
@@ -1820,6 +1862,7 @@ mod tests {
         let forged = AuditRecord {
             recorded_at: 1,
             mode: ReleaserMode::Disabled,
+            mode_cap: None,
             decision: sample_decisions().remove(0),
             gates: vec![gate.clone()],
             outcome: DecisionOutcome::WouldDo {
@@ -2261,7 +2304,7 @@ mod tests {
             (220, sample_decisions().remove(3)),
         ] {
             let record =
-                run_decision(&path, at, ReleaserMode::Live, decision, Some(&forge)).unwrap();
+                run_decision(&path, at, ReleaserMode::Live, None, decision, Some(&forge)).unwrap();
             assert!(
                 matches!(record.outcome, DecisionOutcome::Executed { .. }),
                 "{:?}",
@@ -2279,6 +2322,7 @@ mod tests {
             &path,
             280,
             ReleaserMode::Live,
+            None,
             sample_decisions().remove(0),
             Some(&forge),
         )
@@ -2302,6 +2346,7 @@ mod tests {
             &path,
             100,
             ReleaserMode::Live,
+            None,
             sample_decisions().remove(1),
             Some(&forge),
         )
@@ -2325,6 +2370,7 @@ mod tests {
             &path,
             100,
             ReleaserMode::Live,
+            None,
             sample_decisions().remove(1),
             Some(&forge),
         )
@@ -2337,6 +2383,7 @@ mod tests {
             &path,
             160,
             ReleaserMode::DryRun,
+            None,
             sample_decisions().remove(1),
             Some(&forge),
         )
@@ -2350,6 +2397,7 @@ mod tests {
             &path,
             220,
             ReleaserMode::Live,
+            None,
             sample_decisions().remove(1),
             Some(&forge),
         )
@@ -2373,6 +2421,7 @@ mod tests {
             &path,
             100,
             ReleaserMode::Disabled,
+            None,
             sample_decisions().remove(1),
             Some(&forge),
         )
@@ -2384,6 +2433,7 @@ mod tests {
             &path,
             160,
             ReleaserMode::DryRun,
+            None,
             sample_decisions().remove(1),
             Some(&forge),
         )
@@ -2395,6 +2445,7 @@ mod tests {
             &path,
             220,
             ReleaserMode::Live,
+            None,
             sample_decisions().remove(1),
             None,
         )
@@ -2410,6 +2461,43 @@ mod tests {
         };
         assert!(append_audit_record(&path, &forged).is_err());
     }
+    #[test]
+    fn mode_cap_records_the_boundary_and_forged_caps_refuse() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("releaser-audit.jsonl");
+        // Kill switch: mode disabled, cap named, so the
+        // refusal never reads as a disabled role.
+        let record = run_decision(
+            &path,
+            100,
+            ReleaserMode::Disabled,
+            Some(ModeCap::KillSwitch),
+            sample_decisions().remove(1),
+            None,
+        )
+        .unwrap();
+        assert_eq!(record.mode_cap, Some(ModeCap::KillSwitch));
+        assert!(matches!(record.outcome, DecisionOutcome::Refused { .. }));
+        // A cap under live is forged history.
+        let forged = AuditRecord {
+            mode: ReleaserMode::Live,
+            mode_cap: Some(ModeCap::ReportOnly),
+            ..record.clone()
+        };
+        assert!(append_audit_record(&path, &forged).is_err());
+        // Kill switch under any mode but disabled likewise.
+        let forged = AuditRecord {
+            mode: ReleaserMode::DryRun,
+            ..record
+        };
+        assert!(append_audit_record(&path, &forged).is_err());
+        // Records written before caps load with no cap.
+        let legacy = std::fs::read_to_string(&path).unwrap();
+        let legacy = legacy.replace(",\"mode_cap\":\"kill-switch\"", "");
+        std::fs::write(&path, legacy).unwrap();
+        assert_eq!(load_audit_records(&path).unwrap()[0].mode_cap, None);
+    }
+
     #[test]
     fn operator_decision_requires_exactly_its_fields() {
         assert!(operator_decision("accept", Some("1"), None, None, None, None, None, None).is_ok());
