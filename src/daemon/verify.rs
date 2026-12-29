@@ -862,10 +862,7 @@ pub(crate) fn cycle_with_state(
     if let Some(rejection) = crate::error::take_typed_auth_rejection() {
         eprintln!(
             "stage auth rejection ({}): auth circuit breaker tripped",
-            rejection
-                .kind
-                .map(crate::error::AuthRejectionKind::label)
-                .unwrap_or("unclassified")
+            rejection.kind_label()
         );
         breaker.trip(now_unix(), fingerprint, rejection.reason);
     }
@@ -906,10 +903,7 @@ pub(crate) fn cycle_with_state(
     if let Some(rejection) = crate::error::take_typed_auth_rejection() {
         eprintln!(
             "stage auth rejection ({}): auth circuit breaker tripped",
-            rejection
-                .kind
-                .map(crate::error::AuthRejectionKind::label)
-                .unwrap_or("unclassified")
+            rejection.kind_label()
         );
         breaker.trip(now_unix(), fingerprint, rejection.reason);
     }
@@ -1740,10 +1734,7 @@ pub fn run_daemon(
                 if let Some(rejection) = crate::error::take_typed_auth_rejection() {
                     eprintln!(
                         "OBS build auth rejection ({}): auth circuit breaker tripped",
-                        rejection
-                            .kind
-                            .map(crate::error::AuthRejectionKind::label)
-                            .unwrap_or("unclassified")
+                        rejection.kind_label()
                     );
                     auth_breaker.trip(now_unix(), &fingerprint, rejection.reason);
                 }
