@@ -179,6 +179,18 @@ pub struct AuthRejection {
     pub reason: String,
 }
 
+impl AuthRejection {
+    /// The operator label for this rejection kind, named in the
+    /// daemon breaker trip log. A kindless rejection is
+    /// unclassified; the fallback lives here so every handler
+    /// names it the same.
+    pub fn kind_label(&self) -> &'static str {
+        self.kind
+            .map(AuthRejectionKind::label)
+            .unwrap_or("unclassified")
+    }
+}
+
 /// The typed kind of an auth rejection, classified once at this
 /// shared layer. Callers that still hold a typed error note the
 /// rejection directly (`note_auth_rejection`,
@@ -567,13 +579,14 @@ mod tests {
         note_possible_auth_rejection("http status: 401 from the forge");
         let noted = take_typed_auth_rejection().expect("noted");
         assert_eq!(noted.kind, Some(AuthRejectionKind::Http401));
-        assert_eq!(noted.kind.map(AuthRejectionKind::label), Some("http 401"));
+        assert_eq!(noted.kind_label(), "http 401");
         assert_eq!(noted.reason, "http status: 401 from the forge");
         // A typed-site note with no marker phrase has no kind and
         // still drains as a rejection.
         note_auth_rejection("credentials refused".to_string());
         let noted = take_typed_auth_rejection().expect("noted");
         assert_eq!(noted.kind, None);
+        assert_eq!(noted.kind_label(), "unclassified");
         assert_eq!(noted.reason, "credentials refused");
     }
 
