@@ -15189,6 +15189,96 @@ pub(crate) mod tests {
         }
     }
 
+    /// A worker that hands back an SLE maintenance-obs filing
+    /// ready to file for a Leap 16.0 entry: the arm whose kind
+    /// is decided by SLE membership in the worker, after the
+    /// dispatcher's target-derived cap pre-check.
+    struct MaintenanceObsReadyWorker {
+        verdict: OcrVerdict,
+    }
+
+    impl WorkerRunner for MaintenanceObsReadyWorker {
+        fn run(&self, entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+            WorkerOutcome::ReadyToFile {
+                plan: UpdatePlan {
+                    package: entry.package.clone(),
+                    instance: entry.instance.clone(),
+                    factory_version: entry.factory_version.clone(),
+                    upstream_version: entry.upstream_version.clone(),
+                    source: "repology".to_string(),
+                    devel_project: None,
+                    devel_package: None,
+                    branch_project: Some(
+                        "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                    ),
+                    kind: UpdateKind::Security,
+                    target: Target::Leap {
+                        version: "16.0".to_string(),
+                    },
+                    changes_entry: "- Update to 2.0.".to_string(),
+                    description: "Update foo to 2.0.".to_string(),
+                    cves: entry
+                        .cves
+                        .iter()
+                        .map(|cve| geectl::obs::CveId::parse(cve).expect("fixture CVE parses"))
+                        .collect(),
+                    cve_regression_test: None,
+                    dispatch_run_id: None,
+                    mode: None,
+                    batch: None,
+                    sle_incident: Some(crate::worker::SleIncidentPlan {
+                        sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
+                        update_project: "SUSE:SLE-15-SP6:Update".to_string(),
+                        source_project: "SUSE:SLE-15-SP6:Update".to_string(),
+                        source_package: "foo".to_string(),
+                        target_project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                        target_package: "foo.SUSE_SLE-15-SP6_Update".to_string(),
+                        proven_maintenance_target: "fixture:Maintenance".to_string(),
+                    }),
+                },
+                filing: Box::new(PendingFiling {
+                    kind: "maintenance-obs".to_string(),
+                    source_project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                    source_packages: vec!["foo.SUSE_SLE-15-SP6_Update".to_string()],
+                    target_project: "fixture:Maintenance".to_string(),
+                    target_releaseproject: Some("SUSE:SLE-15-SP6:Update".to_string()),
+                    description: "Update foo to 2.0.".to_string(),
+                    changes_entry: "- Update to 2.0.".to_string(),
+                    cves: vec!["CVE-2026-12345".to_string()],
+                    tree: "tree".to_string(),
+                    identity: crate::queue::StampIdentity {
+                        source_revs: [(
+                            "foo.SUSE_SLE-15-SP6_Update".to_string(),
+                            crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+                        )]
+                        .into_iter()
+                        .collect(),
+                        gitea_head_sha: None,
+                    },
+                    gitea_owner: None,
+                    gitea_repo: None,
+                    gitea_head: None,
+                    gitea_base: None,
+                    gitea_title: None,
+                    retry_after: None,
+                    validator_refusal_rule: None,
+                    validator_refusal_count: 0,
+                }),
+                ocr_verdict: Box::new(self.verdict.clone()),
+            }
+        }
+        fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+            // Fake confirmer: this runner spawns no container,
+            // so no orphan stands — never shell host podman.
+            true
+        }
+
+        fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+            // Spawns nothing: the intent names no backend.
+            None
+        }
+    }
+
     #[test]
     fn dispatch_testing_ready_to_file_marks_and_keeps_cap() {
         let path = tmp_path();
@@ -15813,6 +15903,131 @@ pub(crate) mod tests {
         assert_eq!(third.outcomes[0].package, "foo");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn maintenance_obs_handoff_over_cap_records_and_submitter_cap_stops() {
+        // The over-cap maintenance-obs handoff, end to end: a
+        // Leap entry passes the target-derived cap pre-check
+        // (its arm is decided in the worker), the worker hands
+        // back an SLE incident filing, and the handoff reserve
+        // legitimately fails — the filing records unreserved
+        // instead of aborting the batch, and the submitter's
+        // kind-aware cap gate cap-stops it with zero POSTs.
+        // With room, the handoff spends exactly one slot: the
+        // submitter releases that reservation before its cap
+        // check, so the filing is judged (the membership read
+        // runs) instead of cap-stopping on its own slot, still
+        // POSTing nothing on the unjudged route.
+        for cap_spent in [true, false] {
+            let path = tmp_path();
+            let mut queue = Queue::open(&path).unwrap();
+            let live = DryRun::new(false);
+            queue
+                .add(leap_entry("foo"), DedupChecks::none(), &live)
+                .unwrap();
+            queue.save(&live).unwrap();
+            drop(queue);
+
+            let mut queue = Queue::open(&path).unwrap();
+            let cfg = config(4, Some(1));
+            if cap_spent {
+                // Another filing holds the one slot: the cap is
+                // spent before foo's worker runs.
+                assert!(queue.reserve_sr_slot(Some(1), &entry("bar", UpdateKind::Routine)));
+                assert_eq!(queue.sr_slots_remaining(Some(1)), Some(0));
+            } else {
+                assert_eq!(queue.sr_slots_remaining(Some(1)), Some(1));
+            }
+            let worker = MaintenanceObsReadyWorker {
+                verdict: go_verdict("tree"),
+            };
+            let gate = allow_gate();
+            let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+            let report = dispatcher
+                .dispatch(&mut queue, None)
+                .expect("over-cap maintenance-obs handoff records, never aborts");
+            assert_eq!(report.outcomes.len(), 1, "cap_spent {cap_spent}");
+            assert_eq!(
+                report.outcomes[0].outcome, "pending-filing",
+                "cap_spent {cap_spent}"
+            );
+            assert_eq!(report.cap_stopped, 0, "cap_spent {cap_spent}");
+            let found = queue.find("foo").unwrap();
+            assert_eq!(
+                found
+                    .pending_filing
+                    .as_ref()
+                    .map(|filing| filing.kind.as_str()),
+                Some("maintenance-obs"),
+                "cap_spent {cap_spent}"
+            );
+            // Exactly one slot is spent either way — bar's when
+            // the cap was already spent, foo's reservation when
+            // it had room — so no second reservation fits.
+            assert_eq!(queue.sr_slots_remaining(Some(1)), Some(0));
+            assert!(!queue.reserve_sr_slot(Some(1), &entry("baz", UpdateKind::Routine)));
+
+            // The submitter, armed to POST if it ever tried.
+            let mut gateway = FakeObsGateway::new();
+            gateway.file_submit = Ok(Some(("1400002".to_string(), Vec::new())));
+            gateway.file_maintenance_update = Ok(Some(Submitted {
+                reference: PullRequestRef::Obs(1400002),
+                superseded: Vec::new(),
+                warnings: Vec::new(),
+                validator_findings: Vec::new(),
+                validator_skipped: Vec::new(),
+                provenance: None,
+                freshness: None,
+            }));
+            let submitter =
+                crate::submitter::run_submitter(&mut queue, &gateway, &cfg, None, &live, false)
+                    .expect("submitter run");
+            assert_eq!(submitter.direct_filed, 0, "cap_spent {cap_spent}");
+            assert!(
+                gateway.file_maintenance_update_calls().is_empty(),
+                "cap_spent {cap_spent}: no maintenance POST"
+            );
+            assert!(
+                gateway.file_submit_payloads.borrow().is_empty(),
+                "cap_spent {cap_spent}: no submit POST"
+            );
+            assert_eq!(queue.srs_filed_today(), 0, "cap_spent {cap_spent}");
+            if cap_spent {
+                // Cap-stopped before any judging or POST: the
+                // filing stands pending for the cap reset, and
+                // bar's slot is untouched.
+                assert_eq!(submitter.direct_cap_stopped, 1);
+                assert_eq!(submitter.outcomes.len(), 1);
+                assert_eq!(submitter.outcomes[0].outcome, "cap-stopped");
+                assert_eq!(
+                    submitter.outcomes[0].reason,
+                    crate::queue::DAILY_SR_CAP_REASON
+                );
+                assert!(
+                    gateway.sle_membership_calls().is_empty(),
+                    "cap-stop precedes the SLE re-judgement"
+                );
+                let found = queue.find("foo").unwrap();
+                assert_eq!(found.status, "pending");
+                assert!(found.pending_filing.is_some());
+                assert_eq!(queue.sr_slots_remaining(Some(1)), Some(0));
+            } else {
+                // With room the one reserved slot is foo's own:
+                // the submitter releases it before the cap
+                // check, so the filing reaches the SLE
+                // re-judgement instead of cap-stopping on
+                // itself, and the decision frees the slot.
+                assert_eq!(submitter.direct_cap_stopped, 0);
+                assert_eq!(
+                    gateway.sle_membership_calls(),
+                    vec![("openSUSE:Leap:16.0".to_string(), "foo".to_string())]
+                );
+                assert_eq!(queue.sr_slots_remaining(Some(1)), Some(1));
+            }
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(format!("{path}.lock"));
+        }
     }
 
     #[test]

@@ -68,13 +68,20 @@ impl SpawnRecord {
     ) -> Self {
         // An SLE incident plan builds the maintained
         // instance's dotted target package; a Leap plan the
-        // entry package, a Factory plan the devel package.
+        // entry package, a Factory plan the devel package. A
+        // present but unjudged SLE plan stamps nothing: it
+        // never folds into the plain Leap arm, and a target
+        // an earlier stamp left on the record does not stand.
         let package = match crate::worker::judged_sle_incident(plan) {
             Ok(Some(sle)) => Some(&sle.target_package),
-            _ => match plan.target {
+            Ok(None) => match plan.target {
                 crate::target::Target::Leap { .. } => Some(&plan.package),
                 crate::target::Target::Factory => plan.devel_package.as_ref(),
             },
+            Err(_) => {
+                self.build_target = None;
+                return self;
+            }
         };
         if let (Some(project), Some(package)) = (&plan.branch_project, package)
             && !resolved.url.is_empty()
@@ -1562,6 +1569,76 @@ mod tests {
             |entry, target, revision, _| inspect(entry, target, revision),
             &live(),
         )
+    }
+
+    #[test]
+    fn with_build_target_stamps_nothing_for_an_unjudged_sle_plan() {
+        // A present sle_incident the judge refuses (end-of-life
+        // Leap target, or an unproven update shape beside the
+        // Gitea-route target) stamps no build target: the
+        // evidence reader must not observe the plain Leap
+        // package as if the plan were a community Leap plan,
+        // and a stamp already on the record is cleared. The
+        // judged SLE shape stamps the dotted target package;
+        // no SLE plan stamps the entry package.
+        let resolved = ResolvedInstance {
+            alias: "default".to_string(),
+            alias_configured: true,
+            is_default: true,
+            url: "https://api.opensuse.org".to_string(),
+        };
+        let sle_plan = |version: &str, update_project: &str| {
+            let mut plan = crate::test_support::factory_plan();
+            plan.target = crate::target::Target::Leap {
+                version: version.to_string(),
+            };
+            plan.devel_project = None;
+            plan.devel_package = None;
+            plan.branch_project = Some("home:scarabeus_iv:branches:OBS_Maintained:foo".to_string());
+            plan.sle_incident = Some(crate::worker::SleIncidentPlan {
+                sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
+                update_project: update_project.to_string(),
+                source_project: "SUSE:SLE-15-SP6:Update".to_string(),
+                source_package: "foo".to_string(),
+                target_project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                target_package: "foo.SUSE_SLE-15-SP6_Update".to_string(),
+                proven_maintenance_target: "fixture:Maintenance".to_string(),
+            });
+            plan
+        };
+        let stamped_package = |plan: &crate::worker::UpdatePlan| {
+            SpawnRecord::new_muse("run-1", "/srv/handover/run-1.json", "/srv/work/run-1")
+                .with_build_target(plan, &resolved)
+                .build_target
+                .map(|target| target.package)
+        };
+        assert_eq!(
+            stamped_package(&sle_plan("15.6", "SUSE:SLE-15-SP6:Update")),
+            None
+        );
+        assert_eq!(
+            stamped_package(&sle_plan("16.0", "openSUSE:Leap:15.6:Update")),
+            None
+        );
+        assert_eq!(
+            stamped_package(&sle_plan("16.0", "SUSE:SLE-15-SP6:Update")).as_deref(),
+            Some("foo.SUSE_SLE-15-SP6_Update")
+        );
+        let mut plain = sle_plan("16.0", "SUSE:SLE-15-SP6:Update");
+        plain.sle_incident = None;
+        assert_eq!(stamped_package(&plain).as_deref(), Some("foo"));
+        // A stamp already on the record does not survive the
+        // refused plan.
+        let mut spawn =
+            SpawnRecord::new_muse("run-1", "/srv/handover/run-1.json", "/srv/work/run-1");
+        spawn.build_target = Some(Target {
+            instance: "default".to_string(),
+            project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+            package: "foo".to_string(),
+            server: server("https://api.opensuse.org"),
+        });
+        let spawn = spawn.with_build_target(&sle_plan("15.6", "SUSE:SLE-15-SP6:Update"), &resolved);
+        assert!(spawn.build_target.is_none());
     }
 
     #[test]

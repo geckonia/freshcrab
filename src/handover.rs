@@ -30,7 +30,9 @@ use crate::queue::{
     HandoffDecision, HandoffProgress, HandoffRecord, Queue, SpawnRecord, UpdateKind, now_unix,
 };
 use crate::target::Target;
-use crate::worker::{Execution, SkillVerdictSource, UpdateExecutor, UpdatePlan};
+use crate::worker::{
+    Execution, SkillVerdictSource, UpdateExecutor, UpdatePlan, judged_sle_incident,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -2226,6 +2228,14 @@ impl UpdateExecutor for HandoverExecutor {
         handoff: Option<&HandoffRecord>,
         handoff_decision: Option<&HandoffDecision>,
     ) -> Result<Execution, String> {
+        // A present SLE incident plan beside a target with no
+        // Gitea maintenance route (Factory, end-of-life Leap)
+        // or an unproven update shape fails closed here,
+        // before the dry-run note, the report, or any file:
+        // the handover never carries a plan the branch,
+        // payload, and filing legs would refuse.
+        judged_sle_incident(plan)
+            .map_err(|reason| format!("cannot hand over {}: {reason}", plan.package))?;
         if !dry_run.live() {
             let backend_name = match self.backend {
                 AgentBackend::Muse => "Muse",
@@ -6146,6 +6156,114 @@ always `null`
         );
         // The workdir exists for the worker's completion + verdict.
         assert!(Path::new(&back.workdir).is_dir());
+    }
+
+    #[test]
+    fn execute_refuses_an_unjudged_sle_incident_plan() {
+        // A stamped sle_incident beside an end-of-life Leap
+        // target, a Factory target, or an unproven update
+        // shape never hands over, in dry-run or live, on
+        // either handover backend: no report, no handover
+        // dir, no spawn. A judged SLE plan beside the
+        // Gitea-route Leap target hands over and stamps the
+        // maintained instance's target package.
+        fn sle_plan(target: Target, update_project: &str) -> UpdatePlan {
+            let mut plan = factory_plan();
+            plan.target = target;
+            plan.devel_project = None;
+            plan.devel_package = None;
+            plan.branch_project = Some("home:scarabeus_iv:branches:OBS_Maintained:foo".to_string());
+            plan.sle_incident = Some(crate::worker::SleIncidentPlan {
+                sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
+                update_project: update_project.to_string(),
+                source_project: "SUSE:SLE-15-SP6:Update".to_string(),
+                source_package: "foo".to_string(),
+                target_project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                target_package: "foo.SUSE_SLE-15-SP6_Update".to_string(),
+                proven_maintenance_target: "fixture:Maintenance".to_string(),
+            });
+            plan
+        }
+        let leap = |version: &str| Target::Leap {
+            version: version.to_string(),
+        };
+        for (backend, agent) in [
+            (AgentBackend::Muse, muse_agent()),
+            (AgentBackend::External, external_agent()),
+        ] {
+            for plan in [
+                sle_plan(leap("15.6"), "SUSE:SLE-15-SP6:Update"),
+                sle_plan(Target::Factory, "SUSE:SLE-15-SP6:Update"),
+                sle_plan(leap("16.0"), "openSUSE:Leap:15.6:Update"),
+            ] {
+                for live in [false, true] {
+                    let dir = crate::test_support::test_tempdir().unwrap();
+                    let executor = HandoverExecutor::new(
+                        dir.path().to_path_buf(),
+                        Some(agent.clone()),
+                        backend,
+                        "/srv/freshcrab/config.yaml".to_string(),
+                        "/srv/freshcrab/queue.json".to_string(),
+                    );
+                    let gateway = FakeObsGateway::new();
+                    let mut reports = 0;
+                    let err = executor
+                        .execute(
+                            &plan,
+                            &gateway,
+                            &DryRun::new(!live),
+                            &mut |_, _| {
+                                reports += 1;
+                                Ok(())
+                            },
+                            None,
+                            None,
+                        )
+                        .unwrap_err();
+                    assert!(
+                        err.contains("does not match entry target"),
+                        "backend {backend:?} live {live}: {err}"
+                    );
+                    assert_eq!(reports, 0, "backend {backend:?} live {live}");
+                    assert!(
+                        !dir.path().join("handover").exists(),
+                        "backend {backend:?} live {live}: refused plan wrote a handover"
+                    );
+                }
+            }
+        }
+        // The judged shape hands over: the spawn stamps the
+        // maintained instance's dotted target package, never
+        // the plain entry package.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let executor = HandoverExecutor::new(
+            dir.path().to_path_buf(),
+            Some(muse_agent()),
+            AgentBackend::Muse,
+            "/srv/freshcrab/config.yaml".to_string(),
+            "/srv/freshcrab/queue.json".to_string(),
+        );
+        let plan = sle_plan(leap("16.0"), "SUSE:SLE-15-SP6:Update");
+        let gateway = FakeObsGateway::new();
+        let execution = executor
+            .execute(
+                &plan,
+                &gateway,
+                &DryRun::new(false),
+                &mut |_, _| Ok(()),
+                None,
+                None,
+            )
+            .unwrap();
+        let Execution::Started { spawn } = execution else {
+            panic!("expected Started");
+        };
+        let target = serde_json::to_value(spawn.build_target).unwrap();
+        assert_eq!(target["package"], "foo.SUSE_SLE-15-SP6_Update");
+        assert_eq!(
+            target["project"],
+            "home:scarabeus_iv:branches:OBS_Maintained:foo"
+        );
     }
 
     #[test]
