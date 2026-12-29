@@ -434,8 +434,8 @@ pub(crate) fn cycle_with_state(
                 false
             })
         };
-        if let Some(reason) = crate::error::take_auth_rejection() {
-            breaker.trip(now, fingerprint, reason);
+        if let Some(rejection) = crate::error::take_typed_auth_rejection() {
+            breaker.trip(now, fingerprint, rejection.reason);
         }
         eprintln!("kill switch is on: daemon paused, nothing polled or filed this cycle");
         let queue_clean = queue_clean && clean;
@@ -859,9 +859,15 @@ pub(crate) fn cycle_with_state(
     };
     drop(pipeline_timer);
     queue.report_progress();
-    if let Some(reason) = crate::error::take_auth_rejection() {
-        breaker.trip(now_unix(), fingerprint, reason);
-        eprintln!("stage auth rejection: auth circuit breaker tripped");
+    if let Some(rejection) = crate::error::take_typed_auth_rejection() {
+        eprintln!(
+            "stage auth rejection ({}): auth circuit breaker tripped",
+            rejection
+                .kind
+                .map(crate::error::AuthRejectionKind::label)
+                .unwrap_or("unclassified")
+        );
+        breaker.trip(now_unix(), fingerprint, rejection.reason);
     }
     let mut cleanup_timer = metrics.timer(STAGE_CLEANUP);
     // Boundary recheck before cleanup enforcement: a safe
@@ -897,9 +903,15 @@ pub(crate) fn cycle_with_state(
     }
     drop(cleanup_timer);
     queue.report_progress();
-    if let Some(reason) = crate::error::take_auth_rejection() {
-        breaker.trip(now_unix(), fingerprint, reason);
-        eprintln!("stage auth rejection: auth circuit breaker tripped");
+    if let Some(rejection) = crate::error::take_typed_auth_rejection() {
+        eprintln!(
+            "stage auth rejection ({}): auth circuit breaker tripped",
+            rejection
+                .kind
+                .map(crate::error::AuthRejectionKind::label)
+                .unwrap_or("unclassified")
+        );
+        breaker.trip(now_unix(), fingerprint, rejection.reason);
     }
     if let Some(reason) = &run.auth_rejected {
         breaker.trip(now_unix(), fingerprint, reason.clone());
@@ -1725,9 +1737,15 @@ pub fn run_daemon(
                 drop(observer);
                 drop(queue);
                 let changed = crate::obs_build::poll(&shared_queue, &summary.down, dry_run);
-                if let Some(reason) = crate::error::take_auth_rejection() {
-                    auth_breaker.trip(now_unix(), &fingerprint, reason);
-                    eprintln!("OBS build auth rejection: auth circuit breaker tripped");
+                if let Some(rejection) = crate::error::take_typed_auth_rejection() {
+                    eprintln!(
+                        "OBS build auth rejection ({}): auth circuit breaker tripped",
+                        rejection
+                            .kind
+                            .map(crate::error::AuthRejectionKind::label)
+                            .unwrap_or("unclassified")
+                    );
+                    auth_breaker.trip(now_unix(), &fingerprint, rejection.reason);
                 }
                 queue = lock_queue(&shared_queue);
                 observer = lock_observer(&shared_observer);

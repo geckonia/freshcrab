@@ -54,26 +54,37 @@ thread_local! {
     /// into a log line, drained by the daemon cycle to trip the
     /// circuit breaker. Thread-local: the daemon cycle is
     /// single-threaded, and stages run on it.
-    static NOTED_AUTH_REJECTION: std::cell::RefCell<Option<String>> =
+    static NOTED_AUTH_REJECTION: std::cell::RefCell<Option<AuthRejection>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// Note a swallowed stage error if it classifies as an auth
-/// rejection (see [`auth_rejection_reason`]).
+/// rejection (see [`classify_auth_rejection`]).
 pub fn note_possible_auth_rejection(message: &str) {
-    if let Some(reason) = auth_rejection_reason(message) {
-        note_auth_rejection(reason);
+    if let Some(kind) = classify_auth_rejection(message) {
+        note_typed_auth_rejection(AuthRejection {
+            kind: Some(kind),
+            reason: message.to_string(),
+        });
     }
 }
 
-/// Note an auth rejection whose kind is already known typed at
-/// the presentation site (a geectl `AuthFailed`, a source
-/// `AuthRejected`): no text classification, the kind decided.
+/// Note an auth rejection known typed at the presentation site
+/// (a geectl `AuthFailed`, a source `AuthRejected`): the reason
+/// is classified for its kind, and a reason with no marker
+/// phrase notes kindless and still trips the breaker.
 pub fn note_auth_rejection(reason: String) {
+    let kind = classify_auth_rejection(&reason);
+    note_typed_auth_rejection(AuthRejection { kind, reason });
+}
+
+/// Note a rejection with its kind already classified: the first
+/// noted rejection wins, later notes do not replace it.
+fn note_typed_auth_rejection(rejection: AuthRejection) {
     NOTED_AUTH_REJECTION.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.is_none() {
-            *slot = Some(reason);
+            *slot = Some(rejection);
         }
     });
 }
@@ -92,10 +103,10 @@ pub fn auth_rejection_noted() -> bool {
     NOTED_AUTH_REJECTION.with(|slot| slot.borrow().is_some())
 }
 
-/// The noted auth rejection's reason, without draining it:
-/// a stop message names the rejection that stopped the work,
-/// never the credential that was never presented.
-pub fn peek_auth_rejection() -> Option<String> {
+/// The noted auth rejection, without draining it: a stop
+/// message names the rejection that stopped the work, never
+/// the credential that was never presented.
+pub fn peek_auth_rejection() -> Option<AuthRejection> {
     NOTED_AUTH_REJECTION.with(|slot| slot.borrow().clone())
 }
 
@@ -105,7 +116,7 @@ pub fn peek_auth_rejection() -> Option<String> {
 /// presentation within an item.
 pub fn auth_guard_error() -> geectl::error::GeectlError {
     let noted = peek_auth_rejection()
-        .map(|reason| format!(" ({reason})"))
+        .map(|rejection| format!(" ({})", rejection.reason))
         .unwrap_or_default();
     geectl::error::GeectlError::new(
         geectl::error::ErrorKind::AuthFailed,
@@ -146,9 +157,26 @@ pub fn guarded_geectl<T>(
     result
 }
 
-/// Drain a noted auth rejection, if any.
+/// Drain a noted auth rejection's reason, if any.
 pub fn take_auth_rejection() -> Option<String> {
+    take_typed_auth_rejection().map(|rejection| rejection.reason)
+}
+
+/// Drain a noted auth rejection with its kind, if any: the
+/// daemon breaker trip log names the kind, and the breaker
+/// records the reason.
+pub fn take_typed_auth_rejection() -> Option<AuthRejection> {
     NOTED_AUTH_REJECTION.with(|slot| slot.borrow_mut().take())
+}
+
+/// A noted auth rejection: the typed kind when the message
+/// classified, and the reason text the breaker records. A
+/// rejection noted from a typed error whose message carries no
+/// marker phrase has no kind; it trips the breaker the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthRejection {
+    pub kind: Option<AuthRejectionKind>,
+    pub reason: String,
 }
 
 /// The typed kind of an auth rejection, classified once at this
@@ -177,6 +205,20 @@ pub enum AuthRejectionKind {
 }
 
 impl AuthRejectionKind {
+    /// The operator label for this kind, named in the daemon
+    /// breaker trip log.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RunLevel => "run-level",
+            Self::Gate => "dispatch gate",
+            Self::AuthenticationFailed => "authentication failed",
+            Self::Http401 => "http 401",
+            Self::TokenRejected => "token rejected",
+            Self::SshPublickey => "ssh publickey",
+            Self::BugzillaKey => "bugzilla key",
+        }
+    }
+
     /// The marker phrase this kind is recognised by. Single-sourced
     /// here so producers and the classifier cannot drift apart.
     pub fn marker(self) -> &'static str {
@@ -517,6 +559,22 @@ mod tests {
             assert_eq!(classify_auth_rejection(message), Some(kind), "{message}");
         }
         assert_eq!(classify_auth_rejection("connection timed out"), None);
+    }
+
+    #[test]
+    fn noted_auth_rejection_carries_its_kind() {
+        let _ = take_typed_auth_rejection();
+        note_possible_auth_rejection("http status: 401 from the forge");
+        let noted = take_typed_auth_rejection().expect("noted");
+        assert_eq!(noted.kind, Some(AuthRejectionKind::Http401));
+        assert_eq!(noted.kind.map(AuthRejectionKind::label), Some("http 401"));
+        assert_eq!(noted.reason, "http status: 401 from the forge");
+        // A typed-site note with no marker phrase has no kind and
+        // still drains as a rejection.
+        note_auth_rejection("credentials refused".to_string());
+        let noted = take_typed_auth_rejection().expect("noted");
+        assert_eq!(noted.kind, None);
+        assert_eq!(noted.reason, "credentials refused");
     }
 
     #[test]
