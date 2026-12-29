@@ -191,9 +191,10 @@ use geectl::changelog::validate::{ExpectedRefs, Rule};
 use geectl::changelog::{PackageSnapshot, ValidateOptions};
 use geectl::local_build::UrlDownloader;
 use geectl::validators::{
-    ByteContentValidator, ChangelogInputs, ChangelogValidator, CopyrightHolderValidator,
-    EffectivePackage, PatchesAppliedValidator, Severity, SourceFilesValidator, SourceUrlValidator,
-    SourceValidator, SpecShapeValidator, ValidationCtx, target_kind_for,
+    BaselibsValidator, ByteContentValidator, ChangelogInputs, ChangelogValidator,
+    CopyrightHolderValidator, EffectivePackage, ForbiddenFilesPathsValidator, NameTargetValidator,
+    PatchesAppliedValidator, RustServiceValidator, Severity, SourceFilesValidator,
+    SourceUrlValidator, SourceValidator, SpecShapeValidator, ValidationCtx, target_kind_for,
 };
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
@@ -2024,14 +2025,60 @@ fn listing_package(
         pairs.entry(plain.to_string()).or_insert(content);
     }
     let view = EffectivePackage::new(pairs.into_iter().collect());
-    match byte_files {
-        Some(bytes) => view.with_file_bytes(
+    let bytes = listing_bytes(listing, local, byte_files);
+    if bytes.is_empty() {
+        view
+    } else {
+        view.with_file_bytes(bytes)
+    }
+}
+
+/// The byte view beside the name-and-content view: the byte
+/// evidence, plus the `_service` and `baselibs.conf` text the
+/// snapshot already read, as bytes for the registry rules
+/// that judge them (`RustServiceValidator`,
+/// `BaselibsValidator`). A `baselibs.conf` the listing
+/// carries under more than one entry (a plain copy beside
+/// generated output) carries no bytes: which copy is
+/// effective is unjudged, so the baselibs rule reports
+/// skipped instead of claiming one copy's references. An
+/// unread `_service` or `baselibs.conf` likewise carries no
+/// bytes and its rule reports skipped, never a pass.
+fn listing_bytes(
+    listing: &BTreeMap<String, String>,
+    local: &PackageSnapshot,
+    byte_files: Option<&BTreeMap<String, Vec<u8>>>,
+) -> BTreeMap<String, Vec<u8>> {
+    let mut bytes: BTreeMap<String, Vec<u8>> = byte_files
+        .map(|bytes| {
             bytes
                 .iter()
-                .map(|(name, bytes)| (name.clone(), bytes.clone())),
-        ),
-        None => view,
+                .map(|(name, bytes)| (name.clone(), bytes.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if listing.contains_key("_service")
+        && let Some(text) = local.files.get("_service")
+    {
+        bytes
+            .entry("_service".to_string())
+            .or_insert_with(|| text.clone().into_bytes());
     }
+    let baselibs_copies: Vec<&String> = listing
+        .keys()
+        .filter(|name| generated_plain_name(name).unwrap_or(name.as_str()) == "baselibs.conf")
+        .collect();
+    if let [copy] = baselibs_copies.as_slice()
+        && let Some(text) = local
+            .files
+            .get(copy.as_str())
+            .or_else(|| local.files.get("baselibs.conf"))
+    {
+        bytes
+            .entry("baselibs.conf".to_string())
+            .or_insert_with(|| text.clone().into_bytes());
+    }
+    bytes
 }
 
 /// Whether one `source-urls` skipped line is a pure skip: a
@@ -2071,10 +2118,12 @@ fn url_skip_is_pure(line: &str) -> bool {
 /// analysis; verification alone passes a dropped keyring
 /// vacuously), and
 /// the source-policy judge (`_service` modes, stray
-/// generated files, `Name:`/spec/target match, and the
-/// ingested Factory rules: keyring count, stale `.changes`,
-/// forbidden `%files` paths, `baselibs.conf` references,
-/// rust audit warnings), over the
+/// generated files, and stale `.changes`), and the registry
+/// rules beside it (keyring count in the byte-content
+/// check, forbidden `%files` paths, `baselibs.conf`
+/// references, the rust audit rule, and the
+/// `Name:`/spec/changes stem against the filing package),
+/// over the
 /// exact listing and snapshot. The downgrade leg judges
 /// the submitted EVR against the target EVR on every
 /// target kind, Factory included, through the consumer
@@ -2190,13 +2239,33 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     }
     if !local.files.keys().any(|name| is_spec_file(name)) {
         // A proven byte-content refusal stands beside the
-        // policy findings even with no spec to judge.
+        // policy findings even with no spec to judge, as do
+        // the registry remainder rules the view can judge
+        // (baselibs references, the Name/target stem over a
+        // generated spec the listing names); a rule the view
+        // cannot judge reports skipped and reads Unknown
+        // beside the no-spec reason, never a pass.
         let byte_view = listing_package(evidence.listing, local, evidence.byte_files);
-        let byte_pairs: Vec<(String, String)> = ByteContentValidator
-            .validate(&byte_view, None, ValidationCtx::default())
-            .into_iter()
+        let ctx = ValidationCtx {
+            target_package: evidence.filing_package,
+            ..ValidationCtx::default()
+        };
+        let remainder: [&dyn SourceValidator; 5] = [
+            &ByteContentValidator,
+            &BaselibsValidator,
+            &ForbiddenFilesPathsValidator,
+            &RustServiceValidator,
+            &NameTargetValidator,
+        ];
+        let byte_pairs: Vec<(String, String)> = remainder
+            .iter()
+            .flat_map(|validator| validator.validate(&byte_view, None, ctx))
             .filter(|finding| finding.severity == Severity::Error)
             .map(|finding| (finding.rule.to_string(), finding.message.clone()))
+            .collect();
+        let remainder_skipped: Vec<String> = remainder
+            .iter()
+            .flat_map(|validator| validator.skipped(&byte_view, None, ctx))
             .collect();
         if !policy.findings.is_empty()
             || !byte_pairs.is_empty()
@@ -2218,6 +2287,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                 .unknowns
                 .iter()
                 .chain(signing_delta.unknowns.iter())
+                .chain(remainder_skipped.iter())
                 .map(String::as_str)
                 .collect();
             return CheckOutcome::Fail {
@@ -2227,6 +2297,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         let mut reasons = vec!["branch snapshot carries no spec to validate".to_string()];
         reasons.extend(policy.unknowns.iter().cloned());
         reasons.extend(signing_delta.unknowns.iter().cloned());
+        reasons.extend(remainder_skipped.iter().cloned());
         return CheckOutcome::Unknown {
             reason: reasons.join("; "),
         };
@@ -2273,6 +2344,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                     .map(|message| ("version-downgrade".to_string(), message.clone())),
             );
         }
+        let remainder_skipped: Vec<String>;
         // The registry validators over the proven view:
         // every listing name, with bytes only for the
         // files the snapshot read — an unread file stands
@@ -2301,13 +2373,11 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                 proven.entry(plain.to_string()).or_insert(content);
             }
             let new_files = EffectivePackage::new(proven.into_iter().collect());
-            let new_files = match evidence.byte_files {
-                Some(bytes) => new_files.with_file_bytes(
-                    bytes
-                        .iter()
-                        .map(|(name, bytes)| (name.clone(), bytes.clone())),
-                ),
-                None => new_files,
+            let bytes = listing_bytes(evidence.listing, local, evidence.byte_files);
+            let new_files = if bytes.is_empty() {
+                new_files
+            } else {
+                new_files.with_file_bytes(bytes)
             };
             let base_files = evidence
                 .target
@@ -2317,11 +2387,21 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             };
             let ctx = ValidationCtx {
                 target_kind: evidence.target_project.map(target_kind_for),
+                target_package: evidence.filing_package,
                 downloader: evidence.url_downloader,
                 committed: Some(&committed),
                 ..ValidationCtx::default()
             };
             let spec_unread = unread.iter().any(|name| is_spec_file(name));
+            remainder_skipped = [
+                &BaselibsValidator as &dyn SourceValidator,
+                &ForbiddenFilesPathsValidator,
+                &RustServiceValidator,
+                &NameTargetValidator,
+            ]
+            .iter()
+            .flat_map(|validator| validator.skipped(&new_files, base_files.as_ref(), ctx))
+            .collect();
             pairs.extend(
                 [
                     &CopyrightHolderValidator as &dyn SourceValidator,
@@ -2329,12 +2409,21 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                     &PatchesAppliedValidator,
                     &ByteContentValidator,
                     &SpecShapeValidator,
+                    &BaselibsValidator,
+                    &ForbiddenFilesPathsValidator,
+                    &RustServiceValidator,
+                    &NameTargetValidator,
                     &SourceUrlValidator,
                 ]
                 .iter()
                 .flat_map(|validator| validator.validate(&new_files, base_files.as_ref(), ctx))
                 .filter(|finding| finding.severity == Severity::Error)
                 .filter(|finding| !(spec_unread && finding.rule == "source-file-unreferenced"))
+                // A baselibs reference is proven stale only
+                // over every spec: an unread spec could build
+                // the named package, so the finding waits and
+                // the unread remainder reads Unknown instead.
+                .filter(|finding| !(spec_unread && finding.rule == "baselibs-stale-package"))
                 // An unread spec stands empty in the proven
                 // view: its missing-Name/Version shape
                 // findings are artifacts of the empty bytes,
@@ -2350,6 +2439,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         if !pairs.is_empty() {
             let mut unknowns: Vec<String> = policy.unknowns.clone();
             unknowns.extend(signing_delta.unknowns.iter().cloned());
+            unknowns.extend(remainder_skipped.iter().cloned());
             unknowns.push(format!(
                 "branch listing carries spec/changes the snapshot did not read: {}",
                 unread.join(", ")
@@ -2363,6 +2453,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         }
         let mut reasons = policy.unknowns.clone();
         reasons.extend(signing_delta.unknowns.iter().cloned());
+        reasons.extend(remainder_skipped.iter().cloned());
         reasons.push(format!(
             "branch listing carries spec/changes the snapshot did not read: {}",
             unread.join(", ")
@@ -2381,6 +2472,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     };
     let ctx = ValidationCtx {
         target_kind,
+        target_package: evidence.filing_package,
         downloader: evidence.url_downloader,
         committed: Some(&committed),
         ..ValidationCtx::default()
@@ -2391,6 +2483,10 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         &PatchesAppliedValidator,
         &ByteContentValidator,
         &SpecShapeValidator,
+        &BaselibsValidator,
+        &ForbiddenFilesPathsValidator,
+        &RustServiceValidator,
+        &NameTargetValidator,
         &SourceUrlValidator,
     ]
     .iter()
@@ -2444,45 +2540,51 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             .iter()
             .map(|(rule, message)| (rule.to_string(), message.clone())),
     );
+    // A registry rule the scan could not judge is unknown,
+    // never a silent pass beside the findings that did run:
+    // the byte rules skip when the evidence carries no
+    // bytes for a byte-judged file or a zip/signature shape
+    // cannot be classified, and the baselibs, forbidden
+    // %files, rust-service, and name-target rules skip over
+    // unread bytes, an inexact spec context, or no filing
+    // package named.
+    let shape_skipped: Vec<String> = [
+        &PatchesAppliedValidator as &dyn SourceValidator,
+        &SpecShapeValidator,
+        &ByteContentValidator,
+        &BaselibsValidator,
+        &ForbiddenFilesPathsValidator,
+        &RustServiceValidator,
+        &NameTargetValidator,
+    ]
+    .iter()
+    .flat_map(|validator| validator.skipped(&new_files, base_files.as_ref(), ctx))
+    .collect();
     if !pairs.is_empty() {
         // A proven red on the bytes read stays Fail whatever
         // comparison could not run beside it; the unjudged
-        // source-policy and signing comparisons are named
-        // beside it, as on the spec-less and unread paths.
+        // comparisons are named beside it, as on the
+        // spec-less and unread paths.
         let unknowns: Vec<&str> = policy
             .unknowns
             .iter()
             .chain(signing_delta.unknowns.iter())
+            .chain(shape_skipped.iter())
             .map(String::as_str)
             .collect();
         return CheckOutcome::Fail {
             reason: fail_reason(&pairs, &unknowns),
         };
     }
-    if !policy.unknowns.is_empty() || !signing_delta.unknowns.is_empty() {
+    if !policy.unknowns.is_empty()
+        || !signing_delta.unknowns.is_empty()
+        || !shape_skipped.is_empty()
+    {
         let mut reasons = policy.unknowns.clone();
         reasons.extend(signing_delta.unknowns.iter().cloned());
+        reasons.extend(shape_skipped.iter().cloned());
         return CheckOutcome::Unknown {
             reason: reasons.join("; "),
-        };
-    }
-    // A patches-applied, spec-shape, or byte-content rule
-    // the scan could not judge is unknown, never a silent
-    // pass beside the findings that did run. The byte rules
-    // skip when the evidence carries no bytes for a
-    // byte-judged file, or a zip/signature shape cannot be
-    // classified.
-    let shape_skipped: Vec<String> = [
-        &PatchesAppliedValidator as &dyn SourceValidator,
-        &SpecShapeValidator,
-        &ByteContentValidator,
-    ]
-    .iter()
-    .flat_map(|validator| validator.skipped(&new_files, base_files.as_ref(), ctx))
-    .collect();
-    if !shape_skipped.is_empty() {
-        return CheckOutcome::Unknown {
-            reason: shape_skipped.join("; "),
         };
     }
     // A download past the size cap warns in the validator;
@@ -4441,6 +4543,100 @@ mod tests {
     }
 
     #[test]
+    fn source_validator_remainder_rules_judge_from_the_registry() {
+        // The source-policy remainder rules run from the
+        // registry beside the policy judge: forbidden %files
+        // paths, baselibs references, the rust audit rule,
+        // the Name/target stem, and the keyring count each
+        // refuse the leg, and an unjudged remainder rule
+        // reads Unknown, never Pass.
+        let outcome = |listing: &BTreeMap<String, String>, local: &PackageSnapshot| {
+            source_validator_outcome(&daemon_evidence(
+                listing,
+                Some(local),
+                CheckOutcome::Pass,
+                CheckOutcome::Pass,
+            ))
+        };
+        // Forbidden %files path.
+        let (listing, mut local) = clean_listing_and_snapshot();
+        local.files.insert(
+            "foo.spec".to_string(),
+            "Name: foo\nVersion: 2.0\nRelease: 0\nSummary: Foo\nLicense: MIT\nSource0: foo-2.0.tar.gz\n\n%description\nFoo.\n\n%files\n/usr/man/man1/foo.1.gz\n".to_string(),
+        );
+        assert!(
+            matches!(outcome(&listing, &local), CheckOutcome::Fail { reason } if reason.contains("files-forbidden-path")),
+            "{:?}",
+            outcome(&listing, &local)
+        );
+        // Name/target mismatch.
+        let (listing, mut local) = clean_listing_and_snapshot();
+        local.files.insert(
+            "foo.spec".to_string(),
+            "Name: bar\nVersion: 2.0\nRelease: 0\nSummary: Foo\nLicense: MIT\nSource0: foo-2.0.tar.gz\n\n%description\nFoo.\n".to_string(),
+        );
+        assert!(
+            matches!(outcome(&listing, &local), CheckOutcome::Fail { reason } if reason.contains("name-target-mismatch")),
+            "{:?}",
+            outcome(&listing, &local)
+        );
+        // Baselibs reference naming no built package.
+        let (mut listing, mut local) = clean_listing_and_snapshot();
+        listing.insert("baselibs.conf".to_string(), "d".repeat(32));
+        local
+            .files
+            .insert("baselibs.conf".to_string(), "libgone1\n".to_string());
+        assert!(
+            matches!(outcome(&listing, &local), CheckOutcome::Fail { reason } if reason.contains("baselibs-stale-package")),
+            "{:?}",
+            outcome(&listing, &local)
+        );
+        // Rust build requirement beside a _service with no
+        // cargo_audit refuses, as in review grading and at
+        // filing; the exempt packages stay quiet.
+        let (mut listing, mut local) = clean_listing_and_snapshot();
+        listing.insert("_service".to_string(), "s".repeat(32));
+        local.files.insert(
+            "_service".to_string(),
+            "<services><service name=\"cargo_vendor\" mode=\"manual\"><param name=\"update\">true</param></service></services>".to_string(),
+        );
+        local.files.insert(
+            "foo.spec".to_string(),
+            "Name: foo\nVersion: 2.0\nRelease: 0\nSummary: Foo\nLicense: MIT\nSource0: foo-2.0.tar.gz\nBuildRequires: cargo\n\n%description\nFoo.\n".to_string(),
+        );
+        assert!(
+            matches!(outcome(&listing, &local), CheckOutcome::Fail { reason } if reason.contains("rust-cargo-audit-missing")),
+            "{:?}",
+            outcome(&listing, &local)
+        );
+        // Multiple keyrings refuse from the names alone, even
+        // with no byte evidence read.
+        let (mut listing, local) = clean_listing_and_snapshot();
+        listing.insert("foo.keyring".to_string(), "k".repeat(32));
+        listing.insert("bar.keyring".to_string(), "k".repeat(32));
+        assert!(
+            matches!(outcome(&listing, &local), CheckOutcome::Fail { reason } if reason.contains("keyring-multiple")),
+            "{:?}",
+            outcome(&listing, &local)
+        );
+        // No filing package named: the name-target rule is
+        // unjudged and the leg reads Unknown, never Pass.
+        let (listing, local) = clean_listing_and_snapshot();
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.filing_package = None;
+        assert!(
+            matches!(source_validator_outcome(&evidence), CheckOutcome::Unknown { reason } if reason.contains("name-target")),
+            "{:?}",
+            source_validator_outcome(&evidence)
+        );
+    }
+
+    #[test]
     fn source_validator_policy_unknowns_surface_beside_unread_text() {
         // An unread spec/changes file reads Unknown naming
         // the unread file and the policy unknowns beside
@@ -4464,7 +4660,7 @@ mod tests {
         let outcome = source_validator_outcome(&evidence);
         assert!(
             matches!(&outcome, CheckOutcome::Unknown { reason }
-                if reason.contains("baselibs.conf bytes were not read")
+                if reason.contains("baselibs")
                     && reason.contains("spec/changes the snapshot did not read")),
             "{outcome:?}"
         );
@@ -4634,7 +4830,7 @@ mod tests {
         assert!(
             matches!(&outcome, CheckOutcome::Fail { reason }
                 if reason.contains("signing-keyring-dropped")
-                    && reason.contains("baselibs.conf bytes were not read")),
+                    && reason.contains("baselibs")),
             "{outcome:?}"
         );
     }

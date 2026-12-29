@@ -324,8 +324,8 @@ use geectl::pull_request::{
     ReviewComment, ReviewOpinion,
 };
 use geectl::validators::{
-    ByteContentValidator, EffectivePackage, SourceValidator, ValidationCtx, ValidatorRegistry,
-    target_kind_for,
+    BaselibsValidator, ByteContentValidator, EffectivePackage, NameTargetValidator,
+    SourceValidator, ValidationCtx, ValidatorRegistry, target_kind_for,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -3002,6 +3002,22 @@ fn read_effective_package(
             files.push((entry.name.clone(), text));
         }
     }
+    // The `_service` and `baselibs.conf` text already read
+    // rides as bytes for the registry rules that judge
+    // them (rust-service, baselibs): without bytes those
+    // rules report skipped, and a skip the grading reads
+    // unknown must name a real unread file, not a read one
+    // whose bytes never reached the view. Every copy rides
+    // under its raw name; differing duplicate copies drop
+    // below, so no copy's references are claimed while
+    // which copy is effective is unjudged.
+    if side == "source" {
+        for (name, text) in &files {
+            if name == "_service" || plain_name(name) == "baselibs.conf" {
+                byte_files.push((name.clone(), text.clone().into_bytes()));
+            }
+        }
+    }
     // Duplicate byte-judged copies under one plain name
     // collapse to one effective file: differing copies
     // carry no bytes into the view, so the byte rule
@@ -3111,14 +3127,23 @@ fn guarded_source_policy(
 
 /// Whether a registry skip line names a rule the run could
 /// not judge, as the daemon leg reads it: a patches-applied,
-/// spec-shape, or byte-content skip is unknown on both
+/// spec-shape, byte-content, baselibs, forbidden-%files,
+/// rust-service, or name-target skip is unknown on both
 /// paths, never clean beside the rules that did run. Other
 /// recorded skips (an authorized downgrade, a first
 /// submission) are decisions, not unjudged evidence.
 fn unjudged_validator_skip(skip: &str) -> bool {
-    ["patches-applied", "spec-shape", "byte-content"]
-        .iter()
-        .any(|rule| skip.contains(rule))
+    [
+        "patches-applied",
+        "spec-shape",
+        "byte-content",
+        "baselibs",
+        "forbidden-files-paths",
+        "rust-service",
+        "name-target",
+    ]
+    .iter()
+    .any(|rule| skip.contains(rule))
 }
 
 /// One view's signing state for the delta guard: plain
@@ -3304,10 +3329,31 @@ fn read_validator_signal(
         // submission is a finding, never clean-with-skip.
         // The view carries the byte files read above; a
         // failed byte read already returned unknown.
+        // The baselibs and name-target registry rules judge
+        // spec-less too: a baselibs.conf reference beside no
+        // spec is unjudged (no built set), never clean, and
+        // a generated stem spec the view names plain judges
+        // its Name against the target. The name-target rule
+        // is silent over a truly spec-less view.
+        let ctx = ValidationCtx {
+            target_package: Some(target_package),
+            ..ValidationCtx::default()
+        };
         let byte_run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let remainder: [&dyn SourceValidator; 3] = [
+                &ByteContentValidator,
+                &BaselibsValidator,
+                &NameTargetValidator,
+            ];
             (
-                ByteContentValidator.validate(&source_view, None, ValidationCtx::default()),
-                ByteContentValidator.skipped(&source_view, None, ValidationCtx::default()),
+                remainder
+                    .iter()
+                    .flat_map(|validator| validator.validate(&source_view, None, ctx))
+                    .collect::<Vec<_>>(),
+                remainder
+                    .iter()
+                    .flat_map(|validator| validator.skipped(&source_view, None, ctx))
+                    .collect::<Vec<_>>(),
             )
         }));
         let (byte_findings, byte_skipped) = match byte_run {
@@ -3465,6 +3511,7 @@ fn read_validator_signal(
     let registry = ValidatorRegistry::new();
     let ctx = ValidationCtx {
         target_kind: Some(target_kind_for(target_project)),
+        target_package: Some(target_package),
         downloader: None,
         committed: None,
         ..ValidationCtx::default()
@@ -3560,8 +3607,8 @@ fn read_validator_signal(
         }
     };
     // The source-policy judge beside the registry: `_service`
-    // modes, stray generated files, and the Name/spec/target
-    // match, over the raw listing files (the validator view
+    // modes, stray generated files, and stale `.changes`,
+    // over the raw listing files (the validator view
     // names generated output plain, which would hide the
     // generated entries from the policy rules). The registry's
     // byte-content rules judge the source view's byte files
@@ -38580,7 +38627,7 @@ mod tests {
             .validator
             .findings
             .iter()
-            .find(|finding| finding.rule == "baselibs-reference-not-built")
+            .find(|finding| finding.rule == "baselibs-stale-package")
             .unwrap_or_else(|| panic!("findings: {:?}", snapshot.validator.findings));
         assert_eq!(finding.severity, "error");
         assert!(
