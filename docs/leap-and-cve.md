@@ -74,9 +74,14 @@ filing and the executor's branch step) — a Gitea pull request
 for git-maintained 16.x (16.0/16.1), and NotMaintained for
 anything else (15.6 and older are end-of-life; an unknown
 version has no maintenance to file to), refused before any
-forge read. No Leap release is OBS-maintained, so there is
-no OBS incident arm; a legacy `maintenance-obs` filing in a
-persisted queue escalates for a human and never files. The
+forge read. No Leap release routes to an OBS incident. The
+OBS incident arm is the SLE path: SLE 12/15 are supported
+and still use OBS Maintenance workflows, so Leap 15.6
+end-of-life removes Leap's use of the arm, not the arm's
+merit. An SLE-base package takes the SLE 12/15 incident
+arm, gated on the proof chain below; a persisted
+`maintenance-obs` filing re-judges that chain before filing
+and escalates on any unproven link. The
 watcher
 reads the Leap spec and changelog from the component
 project the maintained set records the package in (the
@@ -371,11 +376,13 @@ CVE validation needs two inputs per (Leap release, package):
   names the CVE. This is the text `changelog_names_cve`
   runs over.
 - **OBS maintenance data.** No maintained Leap release routes
-  through an OBS incident: Leap 15.6 is end-of-life, its
-  `:Update` project is not a maintenance target, and
-  `openSUSE:Maintenance` records no Leap 15.6 update project
-  in its maintenance list. The changelog check is the
-  deciding test.
+  through an OBS incident: Leap 15.6 is end-of-life and its
+  `:Update` project is not a maintenance target. The OBS
+  incident arm serves SLE 12/15, which are supported and
+  still use OBS Maintenance workflows; its maintained
+  instances and recorded update project are judged live
+  (see "SLE/SLFO routing" below). The changelog check is
+  the deciding test.
 
 Leap 16.0 and 16.1 have no `:Update` project. The Leap SR
 target per release is routed by the worker: a Gitea pull
@@ -484,18 +491,22 @@ change, not in the gates:
   Gitea login, and the fix branch is `{package}-leap-{version}`
   in the token owner's fork (created by the live executor's
   apply step before filing). Any other Leap release is
-  NotMaintained and refused before any forge read; there is
-  no OBS incident arm. Cleanup is opted in explicitly at the
-  submit payload builder: OBS deletes the branch package (and
+  NotMaintained and refused before any forge read; no Leap
+  release routes to an OBS incident. The OBS incident arm
+  is the SLE 12/15 path below. Cleanup is opted in
+  explicitly at the payload builders: OBS deletes the
+  branch package (and
   its project when it was the last package) when the request
   is accepted; cleanup applies to home branch sources only,
   so a filing naming a devel or shared source refuses, and a
   direct submit filing naming another user's home branch
-  refuses as a wrong source. The maintenance release project
-  derives from the entry target's route only: a filing naming
-  a different release project, or a kind that does not match
-  the entry route, escalates instead of judging against the
-  named baseline. The caller names the forge explicitly in
+  refuses as a wrong source. The Gitea release project
+  derives from the entry target's route only, and the SLE
+  incident release project is the proven SLE update
+  project: a filing naming a different release project, or
+  a kind that does not match the entry route, escalates
+  instead of judging against the named baseline. The caller
+  names the forge explicitly in
   the maintenance target; there is no silent fallback. The
   open-pull-request dedup is geectl's filing-time check; a
   duplicate found there escalates with the blocking reference
@@ -519,49 +530,57 @@ change, not in the gates:
   target is read through geectl's `sle_membership` leaf (the
   target's `OSRT:Config` routing, mirroring check_source's
   decline). Only a not-SLE verdict takes the
-  community route. An SLE-base package refuses naming the SLE
-  workflow and its maintenance-incident update project
-  (`SUSE:SLE-15-SP6:GA` -> `SUSE:SLE-15-SP6:Update`; an SLE
-  project shape with no proven update sibling names the SLE
-  project itself, never a guessed project); an SLFO package
+  community route. An SLE-base package takes the SLE
+  incident arm when its `sle_project` is exactly
+  `SUSE:SLE-12[-SP<digits>]:GA` or
+  `SUSE:SLE-15[-SP<digits>]:GA` (major 12 or 15 only); any
+  other major or shape refuses naming the SLE workflow
+  redirect, never a guessed project. An SLFO package
   refuses naming the Leap feature-request route
   (https://code.opensuse.org/leap/features/issues) with its
   packagelist coordinates. A membership read that fails
   escalates/defers fail-closed — unjudgeable is never not-SLE
   and never defaults to Factory or community Leap filing.
-  The refusal judges the SLE incident target by its live
-  proof: geectl's `project_update_project` leaf reads the
-  server-recorded `OBS:UpdateProject` of the SLE project,
-  and only a recorded value exactly matching the derived
-  sibling (`SUSE:SLE-15-SP6:GA` ->
-  `SUSE:SLE-15-SP6:Update`) proves the target the refusal
-  may name. A missing recorded value (the live SLE GA
-  shape), a mismatch, or an unproven project shape refuses
-  naming the SLE project and the failed proof, never the
-  derived name as a target; a failed proof read
+  The arm is gated on a fail-closed proof chain, judged
+  live before any incident filing, with no fallback to
+  Factory, community Leap, or Gitea and no guessed
+  coordinate: (a) geectl's `project_update_project` leaf
+  reads the server-recorded `OBS:UpdateProject` of the SLE
+  project, and only a recorded value exactly matching the
+  derived sibling (`SUSE:SLE-15-SP6:GA` ->
+  `SUSE:SLE-15-SP6:Update`) proves the update project — a
+  missing recorded value (the live SLE GA shape) or a
+  mismatch refuses naming the failed proof, never the
+  derived name as a target; (b) the maintained-instances
+  listing must contain exactly one instance whose source
+  project is that proven update project and whose source
+  package is the package — zero or multiple refuse, and
+  the branch source/target come from that instance only;
+  (c) the incident target project must come from a proven
+  source, never a hardcoded or guessed maintenance
+  project. No geectl or server proof source names the SLE
+  maintenance target today, so the payload builder takes
+  the proven target as explicit input and production
+  escalates `maintenance target unproven` after judging
+  (a) and (b) instead of filing
+  (https://github.com/geckonia/freshcrab/issues/1168
+  tracks the live proof). A persisted `maintenance-obs`
+  filing re-judges the whole chain and its route match in
+  the submitter before filing: a filing naming a Leap
+  target or an unproven SLE link escalates, never files on
+  its persisted fields alone. A failed proof read
   escalates/defers fail-closed; Community and SLFO
-  routings spend no proof read. A proven target alone
-  still files nothing. Freshcrab does not file the SLE
-  incident itself
-  (tracked in https://github.com/geckonia/freshcrab/issues/1168):
-  neither maintained-instance discovery for an SLE update
-  project nor an SLE maintenance target is established
-  live (see the caveat below), so the refusal with the
-  redirect named is the routing, not a claimed SLE filing,
-  and a proven target files no incident while discovery
-  and the incident shape remain unestablished. The forward hop
-  to Factory carries geectl's own live SLE/SLFO filing
-  refusal.
+  routings spend no proof read. The forward hop to Factory
+  carries geectl's own live SLE/SLFO filing refusal.
   - **Live verification caveat.** `SUSE:SLE-15-SP6:Update` and
   `openSUSE:Backports:SLE-15-SP6:Update` carry no
-  `OBS:Maintained` attribute. No maintained Leap release has
-  a known update project; 16.0 and 16.1 have no `:Update`
-  project and Leap 16.x is Git-tracked (`scmsync`). The
-  Git-based maintenance flow is implemented on the filing
-  side (the Gitea arm above); live end-to-end verification
-  of that arm remains NOT-PROVEN
-  (https://github.com/geckonia/freshcrab/issues/1146,
-  https://github.com/geckonia/freshcrab/issues/1168).
+  `OBS:Maintained` attribute, and no proven source names
+  the SLE maintenance target, so the SLE incident arm is
+  retained and judged but files nothing yet (#1168). Leap
+  16.0 and 16.1 have no `:Update` project and Leap 16.x is
+  Git-tracked (`scmsync`); live end-to-end verification of
+  the Gitea arm remains NOT-PROVEN
+  (https://github.com/geckonia/freshcrab/issues/1146).
 - **Same gates.** spec-cleaner full mode, rpmcrab 0E/0W,
   pre-filing adversarial audit evaluated for every product the spec
   builds for, one `.changes` entry per SR, and the CVE changelog
@@ -650,6 +669,11 @@ change, not in the gates:
   be: embargoed CVEs are operator input, and a private
   filing surface for them is unproven, so they hold until
   disclosure.
+- A proven source for the SLE maintenance target: the SLE
+  12/15 incident arm judges the recorded update project and
+  the maintained instance live, then escalates on the
+  unproven target (#1168) instead of filing to a guessed
+  project.
 - Live verification of the Gitea maintenance path end to
   end. Leap runs in testing mode until it lands: filings
   hold for human approval.

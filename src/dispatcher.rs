@@ -15106,6 +15106,7 @@ pub(crate) mod tests {
                     dispatch_run_id: None,
                     mode: None,
                     batch: None,
+                    sle_incident: None,
                 },
                 filing: Box::new(PendingFiling {
                     kind: "submit".to_string(),

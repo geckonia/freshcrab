@@ -2326,18 +2326,21 @@ assignment at spawn (plan arm, resolved instance URL, package,
 devel project, branch project, release project). The worker
 runs `freshcrab worker-obs <operation>`; the per-run token in
 its environment authorizes only the typed operations for that
-assignment (branch, prjconf-show/set, checkout, commit,
-build-display, build-log, rebuild, download-rpms,
-list-repositories, ensure-specified-repository, source-files,
+assignment (branch, maintenance-branch, prjconf-show/set,
+checkout, commit, build-display, build-log, rebuild,
+download-rpms, list-repositories,
+ensure-specified-repository, source-files,
 gate-stamp-identity), and the daemon executes them with its own
 credential through geectl's typed library. That credential
 is the SSH-only Signature credential: a password or API-key
 resolution refuses the operation and latches the broker,
 never presented. Branch vs
-ensure-specified-repository is authorized from the stamped arm
-(Factory / Leap-Gitea): a git-maintained Leap plan carries the
-release project only as its specified-repository baseline and
-cannot run the Factory branch, and a Factory plan cannot run
+maintenance-branch is authorized from the stamped arm
+(Factory / SLE-OBS / Leap-Gitea): a git-maintained Leap plan
+carries the release project only as its
+specified-repository baseline and cannot run either OBS
+branch operation, an SLE incident plan runs
+maintenance-branch only, and a Factory plan cannot run
 ensure-specified-repository. A request
 names no project or package, so a compromised worker cannot
 reach another project, file a submit request, or read the

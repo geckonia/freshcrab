@@ -261,6 +261,14 @@ impl<'a> SshObsClient<'a> {
     ) -> Result<Vec<geectl::obs::Request>, geectl::error::GeectlError> {
         crate::error::guarded_geectl(|| self.inner.search_requests(search))
     }
+    pub fn maintenance_branch(
+        &self,
+        package: &str,
+        options: &geectl::obs::MaintenanceBranchOptions,
+        dry_run: &geectl::obs::DryRun,
+    ) -> Result<Option<geectl::obs::MaintenanceBranchResult>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.maintenance_branch(package, options, dry_run))
+    }
     pub fn job_history(
         &self,
         project: &str,
@@ -448,6 +456,13 @@ impl<'a> SshObsClient<'a> {
         project: &str,
     ) -> Result<Option<String>, geectl::error::GeectlError> {
         crate::error::guarded_geectl(|| self.inner.project_update_project(project))
+    }
+    pub fn maintained_instances(
+        &self,
+        package: &str,
+        options: &geectl::obs::MaintenanceBranchOptions,
+    ) -> Result<Vec<geectl::obs::MaintainedInstance>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.maintained_instances(package, options))
     }
     /// The maintained package set of a git-maintained Leap
     /// release (geectl's `maintained_packages` leaf): the OBS

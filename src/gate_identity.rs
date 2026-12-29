@@ -4,7 +4,7 @@
 //! The gate tree key drops `_link` and `_service:*`, so it cannot
 //! see a link retarget or a service rerun after the gate stamps.
 //! The stamp identity names that expansion: `source_revs`
-//! (`{<package>: <expanded srcmd5>}`, the submit arm) or
+//! (`{<package>: <expanded srcmd5>}`, the OBS arms) or
 //! `gitea_head_sha` (the fork head commit, `maintenance-gitea`),
 //! captured when the gate stamps and carried beside the tree.
 //! The packaging skill's gate.sh stamps the tree only; this
@@ -45,7 +45,7 @@ use crate::queue::{QueueEntry, StampIdentity};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StampIdentityCapture {
     /// The proven identity: `{<package>: <expanded srcmd5>}`
-    /// on the submit arm, the fork head commit on
+    /// on the OBS arms, the fork head commit on
     /// `maintenance-gitea`; empty when unproven.
     #[serde(flatten)]
     pub identity: StampIdentity,

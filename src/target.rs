@@ -19,7 +19,7 @@
 
 use crate::cve::{CveId, changelog_names_cve};
 use crate::version::{is_newer, strip_version_prefix};
-use geectl::obs::SleMembershipKind;
+use geectl::obs::{MaintainedInstance, SleMembershipKind};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -129,11 +129,17 @@ pub enum MaintenanceRoute {
 /// may file through freshcrab's Factory submit or community Leap
 /// maintenance routes. An SLE-base package routes through the
 /// SLE workflow and an SLFO package through a Leap feature
-/// request; freshcrab files neither itself — no SLE
-/// maintenance target is proven live (see
-/// `docs/leap-and-cve.md`) — so both refuse before any pool
-/// read, branch, or filing, naming the redirect instead of
-/// filing a request check_source would decline.
+/// request. SLE 12/15 are supported and still use OBS
+/// Maintenance workflows, so the OBS incident arm is retained
+/// as the SLE 12/15 incident path: Leap 15.6 reaching
+/// end-of-life removes Leap's use of the arm, not the arm's
+/// merit. The arm is gated on the proof chain in
+/// [`sle_incident_target`] and [`select_sle_instance`], and
+/// filing waits a proven maintenance target (see
+/// `docs/leap-and-cve.md`); until then both routings refuse
+/// the community routes before any pool read, branch, or
+/// filing, naming the redirect instead of filing a request
+/// check_source would decline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SleRouting {
     /// Neither decline applies: the community route stands.
@@ -181,23 +187,66 @@ pub fn sle_routing(kind: &SleMembershipKind) -> SleRouting {
     }
 }
 
-/// The SLE update project beside a proven-shape SLE GA
-/// project (`SUSE:SLE-<digits>:GA` or
-/// `SUSE:SLE-<digits>-SP<digits>:GA`), or `None` for any
-/// other shape: the derivation is the one verified live
-/// (`SUSE:SLE-15-SP6:GA` / `SUSE:SLE-15-SP6:Update`), never
-/// a guess from an arbitrary configured project name.
-fn sle_update_project(sle_project: &str) -> Option<String> {
-    let release = sle_project.strip_prefix("SUSE:SLE-")?.strip_suffix(":GA")?;
+/// The SLE release beside a proven-shape SLE GA or update
+/// project: exactly `SUSE:SLE-12[-SP<digits>]` or
+/// `SUSE:SLE-15[-SP<digits>]` before the suffix. SLE 12/15
+/// are the supported OBS-maintenance lines; any other major
+/// or shape derives nothing rather than guessing a sibling
+/// from an arbitrary configured project name.
+fn sle_release<'a>(project: &'a str, suffix: &str) -> Option<&'a str> {
+    let release = project.strip_prefix("SUSE:SLE-")?.strip_suffix(suffix)?;
     let (major, service_pack) = match release.split_once("-SP") {
         Some((major, service_pack)) => (major, Some(service_pack)),
         None => (release, None),
     };
     let digits = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit());
-    if digits(major) && service_pack.is_none_or(digits) {
-        Some(format!("SUSE:SLE-{release}:Update"))
+    if matches!(major, "12" | "15") && service_pack.is_none_or(digits) {
+        Some(release)
     } else {
         None
+    }
+}
+
+/// The SLE update project beside a proven-shape SLE GA
+/// project (`SUSE:SLE-12[-SP<digits>]:GA` or
+/// `SUSE:SLE-15[-SP<digits>]:GA`), or `None` for any other
+/// shape or major.
+fn sle_update_project(sle_project: &str) -> Option<String> {
+    sle_release(sle_project, ":GA").map(|release| format!("SUSE:SLE-{release}:Update"))
+}
+
+/// Whether `project` is a proven-shape SLE 12/15 update
+/// project (`SUSE:SLE-12[-SP<digits>]:Update` or
+/// `SUSE:SLE-15[-SP<digits>]:Update`). Shape only: a filing
+/// baseline still needs the server-recorded proof in
+/// [`sle_incident_target`] before it may file.
+pub fn is_sle_update_project(project: &str) -> bool {
+    sle_release(project, ":Update").is_some()
+}
+
+/// The one maintained instance an SLE incident may branch
+/// from: exactly the instance whose source project is the
+/// proven update project and whose source package is the
+/// entry package. Zero matches prove the package is not
+/// maintained there; several matches are ambiguous. Both
+/// refuse — the branch source and target come from that one
+/// instance only, never from a first-match guess.
+pub fn select_sle_instance<'a>(
+    instances: &'a [MaintainedInstance],
+    update_project: &str,
+    package: &str,
+) -> Result<&'a MaintainedInstance, String> {
+    let mut matches = instances
+        .iter()
+        .filter(|i| i.source_project == update_project && i.source_package == package);
+    match (matches.next(), matches.next()) {
+        (Some(instance), None) => Ok(instance),
+        (None, _) => Err(format!(
+            "no maintained instance for {package} on {update_project}: the package is not maintained there, so no SLE incident can be filed"
+        )),
+        (Some(_), Some(_)) => Err(format!(
+            "multiple maintained instances for {package} on {update_project}: the SLE incident branch is ambiguous, so none is chosen"
+        )),
     }
 }
 
@@ -211,10 +260,11 @@ fn sle_update_project(sle_project: &str) -> Option<String> {
 /// the derived sibling proves the target. No recorded value,
 /// a mismatching one, an unproven project shape, and every
 /// non-SLE routing refuse — there is no guessed project and
-/// no community-filing fallback. A proven target still does
-/// not file: maintained-instance discovery and the incident
-/// shape need their own live proof before an incident arm
-/// may claim them.
+/// no community-filing fallback. A proven update project is
+/// one link of the chain: the maintained instance must also
+/// match exactly ([`select_sle_instance`]) and the incident's
+/// maintenance target must come from a proven source before
+/// anything files.
 pub fn sle_incident_target(routing: &SleRouting, recorded: Option<&str>) -> Result<String, String> {
     let SleRouting::SleWorkflow {
         sle_project,
@@ -246,10 +296,11 @@ pub fn sle_incident_target(routing: &SleRouting, recorded: Option<&str>) -> Resu
 /// an SLE-base routing whose project shape derives an update
 /// sibling — Community, SLFO, and an unproven SLE shape fetch
 /// nothing. Only a recorded value exactly matching the derived
-/// sibling proves the target, and a proven target alone still
-/// files nothing: maintained-instance discovery and the SLE
-/// incident shape are unproven live, so the refusal names the
-/// proven target and files no incident. A missing or
+/// sibling proves the update project, and a proven update
+/// project alone still files nothing on a community route:
+/// the SLE incident arm judges its own proof chain and its
+/// maintenance target is unproven, so the refusal names the
+/// proven update project and files no incident. A missing or
 /// mismatching recorded value refuses naming the SLE project
 /// and the failed proof, never the derived name as a target. A
 /// failed recorded-value read is an error: the caller defers
@@ -271,7 +322,7 @@ pub fn sle_refusal_reason<E>(
     Ok(Some(
         match sle_incident_target(routing, recorded.as_deref()) {
             Ok(proven) => format!(
-                "{package} is an SLE-base package on {target} (it exists in {sle_project}): no Factory or community Leap filing; route it through the SLE workflow, as a maintenance incident to {proven}, instead; the target is proven by the server-recorded OBS:UpdateProject, but a proven target alone files nothing while SLE maintained-instance discovery and the incident shape are unproven live"
+                "{package} is an SLE-base package on {target} (it exists in {sle_project}): no Factory or community Leap filing; route it through the SLE workflow, as a maintenance incident to {proven}, instead; the update project is proven by the server-recorded OBS:UpdateProject, but a proven update project alone files nothing while the SLE maintenance target is unproven"
             ),
             Err(proof) => format!(
                 "{package} is an SLE-base package on {target} (it exists in {sle_project}): no Factory or community Leap filing; submit it to {sle_project} through the SLE workflow instead; {proof}"
@@ -584,6 +635,92 @@ mod tests {
         assert!(sle_incident_target(&odd, Some("SUSE:Something:Update")).is_err());
         // Non-SLE routings name no SLE incident target.
         assert!(sle_incident_target(&SleRouting::Community, None).is_err());
+    }
+
+    #[test]
+    fn sle_incident_shape_is_sle_12_and_15_only() {
+        // SLE 12 and 15, with or without a service pack, derive
+        // an update sibling; every other major or shape refuses
+        // naming the redirect, never a guessed sibling.
+        for (ga, update) in [
+            ("SUSE:SLE-12:GA", "SUSE:SLE-12:Update"),
+            ("SUSE:SLE-12-SP5:GA", "SUSE:SLE-12-SP5:Update"),
+            ("SUSE:SLE-15:GA", "SUSE:SLE-15:Update"),
+            ("SUSE:SLE-15-SP6:GA", "SUSE:SLE-15-SP6:Update"),
+        ] {
+            let routing = sle_routing(&SleMembershipKind::SleBase {
+                sle_project: ga.to_string(),
+            });
+            assert_eq!(
+                sle_incident_target(&routing, Some(update)).unwrap(),
+                update,
+                "{ga}"
+            );
+            assert!(is_sle_update_project(update), "{update}");
+        }
+        for ga in [
+            "SUSE:SLE-11-SP4:GA",
+            "SUSE:SLE-16:GA",
+            "SUSE:SLE-15-SP:GA",
+            "SUSE:SLE-15-SP6:Update",
+            "openSUSE:Leap:15.6",
+        ] {
+            let routing = sle_routing(&SleMembershipKind::SleBase {
+                sle_project: ga.to_string(),
+            });
+            assert!(
+                sle_incident_target(&routing, Some("SUSE:SLE-15-SP6:Update")).is_err(),
+                "{ga} derives no incident target"
+            );
+        }
+        for project in [
+            "SUSE:SLE-16:Update",
+            "SUSE:SLE-15-SP6:GA",
+            "openSUSE:Leap:15.6:Update",
+            "openSUSE:Maintenance",
+        ] {
+            assert!(!is_sle_update_project(project), "{project}");
+        }
+    }
+
+    #[test]
+    fn sle_instance_selection_needs_exactly_one_match() {
+        let instance = |source_project: &str, source_package: &str| MaintainedInstance {
+            source_project: source_project.to_string(),
+            source_package: source_package.to_string(),
+            devel_project: None,
+            devel_package: None,
+            target_project: "home:alice:branches:OBS_Maintained:foo".to_string(),
+            target_package: "foo.SUSE_SLE-15-SP6_Update".to_string(),
+        };
+        let exact = instance("SUSE:SLE-15-SP6:Update", "foo");
+        // Instances for other projects/packages beside the exact
+        // one do not disturb the selection.
+        let listing = vec![
+            instance("SUSE:SLE-15-SP5:Update", "foo"),
+            exact.clone(),
+            instance("SUSE:SLE-15-SP6:Update", "bar"),
+        ];
+        assert_eq!(
+            select_sle_instance(&listing, "SUSE:SLE-15-SP6:Update", "foo").unwrap(),
+            &exact
+        );
+        // The SLE 12 shape selects the same way.
+        let sle12 = crate::test_support::sle_12_sp5_instance();
+        let selected = select_sle_instance(
+            std::slice::from_ref(&sle12),
+            "SUSE:SLE-12-SP5:Update",
+            "foo",
+        )
+        .unwrap();
+        assert_eq!(selected.target_package, "foo.SUSE_SLE-12-SP5_Update");
+        // Zero matches: not maintained there.
+        let reason = select_sle_instance(&listing, "SUSE:SLE-12-SP5:Update", "foo").unwrap_err();
+        assert!(reason.contains("no maintained instance"), "{reason}");
+        // Multiple exact matches: ambiguous, none is chosen.
+        let listing = vec![exact.clone(), exact];
+        let reason = select_sle_instance(&listing, "SUSE:SLE-15-SP6:Update", "foo").unwrap_err();
+        assert!(reason.contains("multiple maintained instances"), "{reason}");
     }
 
     #[test]

@@ -91,17 +91,20 @@ use crate::queue::{
 use crate::review_queue::{FORWARD_INTENT_PREFIX, ReviewQueue, ReviewRecord, is_forward_intent};
 use crate::scope::{ValidationContext, specified_repository};
 use crate::sources::ForgeKind;
-use crate::target::{MaintenanceRoute, sle_refusal_reason, sle_routing};
+use crate::target::{
+    MaintenanceRoute, SleRouting, is_sle_update_project, sle_refusal_reason, sle_routing,
+};
 use crate::version::landed_at_or_past;
 use crate::waits::{BuildMatrix, BuildWaitVerdict, judge_build_parity, judge_maintenance};
 use crate::worker::{
-    OcrVerdict, cleanup_source_refusal, own_home_project, verify_specified_repository,
+    OcrVerdict, SleProofFailure, cleanup_source_refusal, judge_sle_incident_proofs,
+    own_home_project, sle_maintenance_target_unproven, verify_specified_repository,
 };
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::PrCreateOptions;
 use geectl::obs::{
-    CveId, ForwardLine, NamedRole, Owner, Request, RequestAction, RequestSearch, RequestState,
-    RevisionSpec, SourceUpdate, SrPayload,
+    CveId, ForwardLine, MaintenanceIncidentPayload, NamedRole, Owner, Request, RequestAction,
+    RequestSearch, RequestState, RevisionSpec, SourceUpdate, SrPayload,
 };
 use geectl::pull_request::{MaintenanceTarget, PullRequestRef, Submitted};
 use std::collections::BTreeMap;
@@ -2620,52 +2623,33 @@ fn save_direct_outcomes(queue: &mut Queue, dry_run: &DryRun) -> Result<(), Geect
 }
 
 /// Why a pending filing kind this submitter does not file
-/// escalates: a legacy `maintenance-obs` filing is named as
-/// the known deleted-arm kind it is, with any recorded action
-/// intent beside it — the intent was recorded before a POST
-/// that may have landed, so the human reconciles it instead
-/// of reading a bare unknown-kind refusal — and any other
-/// kind is unknown. The intent itself stays on the entry.
+/// escalates: the kind is unknown. (`maintenance-obs` is a
+/// live kind — the SLE incident arm — and never reaches
+/// here; its proof chain judges it.)
 fn unfileable_kind_reason(entry: &QueueEntry, kind: &str) -> String {
-    match kind {
-        "maintenance-obs" => {
-            let intent = entry
-                .action_intent
-                .as_deref()
-                .map(|intent| {
-                    format!(
-                        "; recorded action intent {intent:?} may have landed and needs human reconciliation"
-                    )
-                })
-                .unwrap_or_default();
-            format!(
-                "legacy pending filing kind {kind:?} for {}: the OBS maintenance arm is deleted, so this filing escalates for a human and never files{intent}",
-                entry.package
-            )
-        }
-        other => format!(
-            "unknown pending filing kind {other:?} for {}",
-            entry.package
-        ),
-    }
+    format!("unknown pending filing kind {kind:?} for {}", entry.package)
 }
 
 /// The shape defect of a pending filing, when the filing is
 /// malformed: a filing that names no source package, a kind
-/// this submitter does not file (including a legacy
-/// `maintenance-obs` filing persisted before the OBS arm was
-/// deleted — it escalates for a human, never POSTs), or a
-/// maintenance-gitea filing whose head is not `login:branch`
-/// or that names no repo. These reach the submitter only
-/// through a corrupted queue file, a worker bug, or a store
-/// written by an older build — the worker always records a
-/// well-formed filing — so a malformed filing is Fatal
+/// this submitter does not file, or a maintenance-gitea
+/// filing whose head is not `login:branch` or that names no
+/// repo. A `maintenance-obs` filing is a live kind (the SLE
+/// incident arm); its proof chain is re-judged before filing,
+/// never its persisted fields alone. These reach the
+/// submitter only through a corrupted queue file, a worker
+/// bug, or a store written by an older build — the worker
+/// always records a well-formed filing — so a malformed
+/// filing is Fatal
 /// (escalate for a human) instead of Stale: the stamp check
 /// below returns `Ok(false)` for the same conditions, which
 /// would drop the filing silently and rebuild the same broken
 /// filing next cycle forever.
 fn malformed_filing_reason(entry: &QueueEntry, filing: &PendingFiling) -> Option<String> {
-    if !matches!(filing.kind.as_str(), "submit" | "maintenance-gitea") {
+    if !matches!(
+        filing.kind.as_str(),
+        "submit" | "maintenance-obs" | "maintenance-gitea"
+    ) {
         return Some(unfileable_kind_reason(entry, &filing.kind));
     }
     if filing.source_packages.is_empty() {
@@ -2707,8 +2691,8 @@ fn filing_intent(package: &str, filing: &PendingFiling) -> String {
     // package — the intent must name what the SR actually
     // targets, or a human triaging the residue looks for the
     // wrong package. Other kinds keep the entry package (the
-    // pull request names the repo, which the entry package
-    // identifies).
+    // incident covers the filing's packages; the pull request
+    // names the repo, which the entry package identifies).
     let filed = match filing.kind.as_str() {
         "submit" => filing
             .source_packages
@@ -2719,6 +2703,7 @@ fn filing_intent(package: &str, filing: &PendingFiling) -> String {
     };
     match filing.kind.as_str() {
         "submit" => format!("file SR for {filed}"),
+        "maintenance-obs" => format!("file maintenance incident for {filed}"),
         "maintenance-gitea" => format!("file maintenance pull request for {filed}"),
         // An unknown kind is not a submit: name it, so a crash
         // recovery reads what was actually attempted.
@@ -2783,8 +2768,9 @@ fn record_filing_intent(
 /// `crate::target::sle_routing`, with the SLE incident target
 /// judged by the server-recorded `OBS:UpdateProject` proof
 /// (`crate::target::sle_refusal_reason`): only a recorded
-/// value exactly matching the derived sibling names a target,
-/// and a proven target alone files nothing. A membership or
+/// value exactly matching the derived sibling names the update
+/// project, and a proven update project alone files nothing
+/// on a community route. A membership or
 /// proof read failure is an error: the caller defers
 /// fail-closed, never files unjudged.
 fn sle_routing_refusal(
@@ -2987,7 +2973,15 @@ fn file_pending_filing(
     // SLE-base/SLFO verdict is Fatal with the redirect named;
     // a membership read that fails defers fail-closed (auth
     // stops the run) — unjudgeable never defaults to filing.
-    match sle_routing_refusal(gateway, entry) {
+    // A maintenance-obs filing instead re-judges the full SLE
+    // proof chain here (and again at filing time): it is the
+    // SLE arm's own filing, never a community filing, and it
+    // never files on its persisted fields alone.
+    match if filing.kind == "maintenance-obs" {
+        judge_sle_filing(gateway, entry, filing)
+    } else {
+        sle_routing_refusal(gateway, entry)
+    } {
         Ok(None) => {}
         Ok(Some(reason)) => {
             let _ = queue.unlock_entry_for_target(
@@ -3260,6 +3254,9 @@ fn file_pending_filing(
             lock_fresh,
             dry_run,
         ),
+        "maintenance-obs" => {
+            file_maintenance_obs(queue, gateway, entry, filing, lock_fresh, dry_run)
+        }
         "maintenance-gitea" => {
             file_maintenance_gitea(queue, gateway, entry, filing, lock_fresh, dry_run)
         }
@@ -3361,7 +3358,7 @@ enum StampProof {
 /// Why a filing's checked-revision pins prove nothing by
 /// shape alone, or `None` when they are well-formed: no
 /// duplicated or unfiled source package, every pin present
-/// an expanded srcmd5 digest on the submit arm or a commit
+/// an expanded srcmd5 digest on the OBS arms or a commit
 /// SHA on the Gitea arm, and no pin from the other arm. A
 /// missing pin is not judged here: the caller drops the
 /// filing for it beside the listing it would pin.
@@ -3434,7 +3431,7 @@ fn pin_shape_refusal(entry: &QueueEntry, filing: &PendingFiling) -> Option<Strin
 /// The live tree files behind a filing's checked pin, judged
 /// against the source as it stands now: `Ok(Ok(files))` when
 /// every pin still names the live tree (the first source
-/// package's files on the submit arm, the fork branch's on the
+/// package's files on the OBS arms, the fork branch's on the
 /// Gitea arm), `Ok(Err(reason))` when a pin is missing or the
 /// source moved past it, and `Err` when a live read fails.
 /// Shared by the stamp check and the post-parity pin bracket,
@@ -3717,14 +3714,30 @@ fn ocr_nogo_reason(entry: &QueueEntry, verdict: &OcrVerdict) -> String {
     )
 }
 
+/// Why a maintenance incident is never adopted as filed: the
+/// payload pins every source package's revision, but geectl's
+/// `RequestAction::MaintenanceIncident` exposes no source
+/// revision to judge against the pins, so an otherwise-exact
+/// incident may pin an older tree. Exact adoption is refused
+/// until the type exposes the revision, and no search can
+/// change that answer — the residue and filed-foreign arms
+/// escalate on this wording directly instead of searching
+/// and deferring on a login, search, or truncation error.
+/// One wording for both arms, so neither claims no exact
+/// incident stands or that one could be reconciled yet.
+const MAINTENANCE_UNADOPTABLE: &str = "an exact maintenance incident may stand, but its pinned source revision cannot be judged: the incident type exposes no source revision to judge against the filing's pins, so no incident is recorded as filed";
+
 /// Reconcile a residue filing intent exactly, before any
 /// re-POST: adopt the open request that is exactly this filing
 /// as filed, defer unresolved when the reconcile read fails,
 /// and escalate (Duplicate) otherwise — including the Gitea
 /// arm, which has no exact pull-request lookup in the gateway,
 /// so its intent escalates for a human instead of re-POSTing
-/// into the head-branch dedup blind. A legacy or unknown kind
-/// escalates the same way: nothing is adopted or re-POSTed.
+/// into the head-branch dedup blind, and the maintenance arm,
+/// whose exact adoption is refused outright
+/// ([`MAINTENANCE_UNADOPTABLE`]) with no search at all. An
+/// unknown kind escalates the same way: nothing is adopted or
+/// re-POSTed.
 fn reconcile_residue_intent(
     queue: &mut Queue,
     gateway: &dyn ObsGateway,
@@ -3742,6 +3755,22 @@ fn reconcile_residue_intent(
                 .map(String::as_str)
                 .unwrap_or(entry.package.as_str());
             exact_open_submit_request(gateway, filing, package)
+        }
+        "maintenance-obs" => {
+            // No search: the answer is refused adoption
+            // whatever stands, so a login, search, or
+            // truncation error must not gate the escalation.
+            let _ = queue.unlock_entry_for_target(
+                &entry.target,
+                &entry.package,
+                &entry.instance,
+                dry_run,
+            );
+            return FileOutcome::Duplicate {
+                reason: format!(
+                    "unreconciled action intent: {intent} ({MAINTENANCE_UNADOPTABLE}; a human must check whether it landed)"
+                ),
+            };
         }
         _ => {
             let _ = queue.unlock_entry_for_target(
@@ -4467,6 +4496,246 @@ fn build_submit_payload(
     Ok(payload)
 }
 
+/// Re-judge a persisted `maintenance-obs` filing against the
+/// full SLE proof chain, or `None` when every live link
+/// proves and the filing matches it. The persisted fields
+/// alone prove nothing: the entry must be a maintained Leap
+/// entry (a Leap 15.6 or Factory entry naming an incident
+/// escalates), the package must still route SLE-base with a
+/// proven SLE 12/15 shape, the server-recorded
+/// `OBS:UpdateProject` must exactly equal the derived update
+/// sibling, exactly one maintained instance must stand on
+/// that proven update project for the package, and the
+/// filing's source pair and release project must match that
+/// instance and update project. A read failure is an error:
+/// the caller defers fail-closed. The maintenance target is
+/// judged by the caller: no proven source names one today,
+/// so a filing that passes here still escalates there.
+fn judge_sle_filing(
+    gateway: &dyn ObsGateway,
+    entry: &QueueEntry,
+    filing: &PendingFiling,
+) -> Result<Option<String>, GeectlError> {
+    if !matches!(entry.target.maintenance_route(), MaintenanceRoute::Gitea) {
+        return Ok(Some(format!(
+            "maintenance-obs filing for {} does not match entry target {}: no Leap release routes to an OBS incident and an end-of-life or Factory entry files no SLE incident; determination required",
+            entry.package, entry.target
+        )));
+    }
+    let kind = gateway.sle_membership_kind(&entry.target.obs_project(), &entry.package)?;
+    let routing = sle_routing(&kind);
+    let SleRouting::SleWorkflow { sle_project, .. } = &routing else {
+        return Ok(Some(
+            match routing.refusal_reason(&entry.target, &entry.package) {
+                Some(reason) => reason,
+                None => format!(
+                    "maintenance-obs filing for {} on {}: the package is not SLE-base, so no SLE incident route stands; determination required",
+                    entry.package, entry.target
+                ),
+            },
+        ));
+    };
+    let (update_project, instance) =
+        match judge_sle_incident_proofs(gateway, &routing, &entry.target, &entry.package) {
+            Ok(proven) => proven,
+            Err(SleProofFailure::Refused(reason)) => return Ok(Some(reason)),
+            Err(SleProofFailure::Read(err)) => return Err(err),
+        };
+    if filing.target_releaseproject.as_deref() != Some(update_project.as_str()) {
+        return Ok(Some(format!(
+            "maintenance-obs filing for {} names target release project {:?} but the proven SLE update project is {update_project}; the named project does not override the proof; determination required",
+            entry.package, filing.target_releaseproject
+        )));
+    }
+    if filing.source_project != instance.target_project
+        || filing.source_packages != [instance.target_package.clone()]
+    {
+        return Ok(Some(format!(
+            "maintenance-obs filing for {} names source {}/{} but the one maintained instance on {update_project} targets {}/{}; determination required",
+            entry.package,
+            filing.source_project,
+            filing.source_packages.join(","),
+            instance.target_project,
+            instance.target_package
+        )));
+    }
+    let _ = sle_project;
+    Ok(None)
+}
+
+fn file_maintenance_obs(
+    queue: &mut Queue,
+    gateway: &dyn ObsGateway,
+    entry: &QueueEntry,
+    filing: &PendingFiling,
+    lock_fresh: bool,
+    dry_run: &DryRun,
+) -> FileOutcome {
+    // Re-judge the full proof chain at filing time: a
+    // persisted filing never files on its recorded fields
+    // alone, and a membership or proof that moved since the
+    // worker built it escalates or defers here.
+    match judge_sle_filing(gateway, entry, filing) {
+        Ok(None) => {}
+        Ok(Some(reason)) => return FileOutcome::Fatal { reason },
+        Err(err) => {
+            if is_auth_error(&err) {
+                return FileOutcome::AuthFailed {
+                    forge: "OBS",
+                    unresolved: false,
+                };
+            }
+            restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
+            return FileOutcome::Retryable {
+                reason: format!(
+                    "cannot judge the SLE incident proof chain for {} on {}: {err}; refusing to file unjudged",
+                    entry.package, entry.target
+                ),
+                validator_refusal_rule: None,
+                reached_post: false,
+                unresolved: false,
+            };
+        }
+    }
+    // The final link: the incident target must come from a
+    // proven source, and none exists today. The filing's
+    // recorded target project is not proof — a persisted
+    // Leap-era target or any other name escalates the same
+    // way instead of filing to a guessed project.
+    let Some(proven_target) = proven_maintenance_target() else {
+        let sle_project = filing
+            .target_releaseproject
+            .as_deref()
+            .and_then(|update| update.strip_suffix(":Update"))
+            .map(|release| format!("{release}:GA"))
+            .unwrap_or_default();
+        return FileOutcome::Fatal {
+            reason: sle_maintenance_target_unproven(
+                &entry.package,
+                &sle_project,
+                filing.target_releaseproject.as_deref().unwrap_or_default(),
+            ),
+        };
+    };
+    let payload = match build_maintenance_payload(entry, filing, proven_target) {
+        Ok(payload) => payload,
+        Err(reason) => return FileOutcome::Fatal { reason },
+    };
+    if let Err(reason) = record_filing_intent(queue, entry, filing, dry_run) {
+        // The record runs before the POST: nothing was attempted,
+        // so give back the attempt the lock take spent.
+        restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
+        return FileOutcome::Retryable {
+            reason,
+            validator_refusal_rule: None,
+            reached_post: false,
+            unresolved: false,
+        };
+    }
+    match post_error::post_once(|| {
+        gateway
+            .file_maintenance_update(&MaintenanceTarget::Obs(payload), dry_run)
+            .map_err(FilingError::from_error)
+    }) {
+        Ok(Some(submitted)) => FileOutcome::Filed(submitted_id(&submitted)),
+        Ok(None) => FileOutcome::Planned,
+        Err(err) => {
+            if dry_run.live() && is_filed_foreign_duplicate(&err.error().error) {
+                // No exact lookup: adoption is refused whatever
+                // stands ([`MAINTENANCE_UNADOPTABLE`]), so the
+                // escalation is immediate with no id recorded,
+                // like the Gitea arm — a login, search, or
+                // truncation error must not defer it.
+                return FileOutcome::FiledForeign {
+                    reason: format!(
+                        "maintenance incident filed for {} but a foreign duplicate stands next to it; {MAINTENANCE_UNADOPTABLE}: {}",
+                        entry.package,
+                        err.error().error
+                    ),
+                    filed_id: None,
+                };
+            }
+            map_filing_error(
+                err,
+                &entry.package,
+                "OBS",
+                "filing the maintenance incident",
+                "maintenance incident",
+                is_open_maintenance_incident_duplicate,
+            )
+        }
+    }
+}
+
+/// The proven maintenance target an SLE incident files to,
+/// from a proven source — or `None` while none exists. No
+/// geectl or server proof source names the SLE incident
+/// target today, and no target is hardcoded or guessed in
+/// its place: production escalates on the unproven target
+/// (https://github.com/geckonia/freshcrab/issues/1168)
+/// instead of filing. This is the one seam a future proven
+/// source fills; the payload builder already takes the
+/// target as explicit input.
+fn proven_maintenance_target() -> Option<&'static str> {
+    None
+}
+
+/// Build the incident payload from a filing and a proven
+/// maintenance target, taken as explicit input: no target is
+/// hardcoded or guessed here, and production passes none
+/// while no proven source names one (see
+/// [`file_maintenance_obs`]).
+fn build_maintenance_payload(
+    entry: &QueueEntry,
+    filing: &PendingFiling,
+    proven_maintenance_target: &str,
+) -> Result<MaintenanceIncidentPayload, String> {
+    let packages: Vec<&str> = filing.source_packages.iter().map(String::as_str).collect();
+    // Cleanup deletes the branch package (and its project when it
+    // was the last package) on acceptance; it is opted into
+    // explicitly and applies only to a home branch, so a filing
+    // naming a devel or shared source refuses here instead of
+    // deleting it. The maintenance branch is the server-derived
+    // instance target and may be another maintainer's home
+    // branch, so no own-home check applies here, unlike the
+    // direct submit source.
+    if let Some(refusal) = cleanup_source_refusal(&filing.source_project, None) {
+        return Err(format!(
+            "cannot build the maintenance incident payload for {}: {refusal}",
+            filing.source_project
+        ));
+    }
+    // The release project is the proven SLE update project
+    // the filing names, shape-judged here and proof-judged by
+    // `judge_sle_filing` before filing: a filing naming a Leap
+    // project or no release project refuses instead of filing
+    // the incident against the named release.
+    let release_project = maintenance_release_project(entry, filing)?;
+    // Every package pins its checked revision, all-or-none:
+    // the incident files the trees the gate stamped or refuses.
+    let pins: Vec<(&str, &str)> = packages
+        .iter()
+        .map(|package| {
+            checked_source_pin(filing, package, "maintenance").map(|pin| (*package, pin))
+        })
+        .collect::<Result<_, _>>()?;
+    MaintenanceIncidentPayload::new(
+        &filing.source_project,
+        &packages,
+        proven_maintenance_target,
+        &filing.description,
+    )
+    .and_then(|payload| payload.with_cleanup())
+    .and_then(|payload| payload.with_release_project(&release_project))
+    .and_then(|payload| payload.with_source_revs(&pins))
+    .map_err(|err| {
+        format!(
+            "cannot build the maintenance incident payload for {}: {err}",
+            filing.source_project
+        )
+    })
+}
+
 fn file_maintenance_gitea(
     queue: &mut Queue,
     gateway: &dyn ObsGateway,
@@ -4852,6 +5121,22 @@ fn is_foreign_open_forward(err: &GeectlError) -> bool {
         && err.context.contains("already exists for the same hop")
 }
 
+/// The maintenance-incident dedup refusal arrives as
+/// AlreadyExists with the incident guard's wording ("an open
+/// maintenance_incident request already targets ...; not filing
+/// a duplicate"). The kind alone is not enough: the OBS arm
+/// passes every error from the whole `file_maintenance_update`
+/// call here, so a generic 409 with no evidence of an open
+/// incident would otherwise read as an existing incident and
+/// escalate instead of retrying. The wording anchor reads the
+/// error's context, where the guard wording lives.
+fn is_open_maintenance_incident_duplicate(err: &GeectlError) -> bool {
+    err.kind() == ErrorKind::AlreadyExists
+        && err
+            .context
+            .contains("an open maintenance_incident request already targets")
+}
+
 /// A 409 from the Gitea pull-request create is the open-PR dedup
 /// refusal: a pull request already exists for the head branch.
 /// The wording anchor reads the error's context, not its Display:
@@ -5165,17 +5450,19 @@ enum CandidateParity {
 
 /// The release project a maintenance filing's specified
 /// repository and baseline derive from, or the escalation
-/// reason when the entry target names none. The entry target's
-/// maintenance route decides it — the Leap project itself on
-/// the Gitea arm — never the filing: a named
-/// `target_releaseproject` that differs from the entry-derived
-/// project escalates instead of driving the definition
-/// re-verification and the 1:1 baseline from a self-consistent
-/// wrong baseline, a filing kind that does not match the entry
-/// target's route escalates the same way, and an unknown kind
-/// (including a legacy `maintenance-obs` filing) escalates
-/// here, the same outcome the dispatch gives it, instead of
-/// judging cells against a guessed baseline.
+/// reason when none is proven. On the Gitea arm the entry
+/// target decides it — the Leap project itself — never the
+/// filing: a named `target_releaseproject` that differs from
+/// the entry-derived project escalates instead of driving
+/// the definition re-verification and the 1:1 baseline from
+/// a self-consistent wrong baseline. On the SLE incident arm
+/// the filing must name a proven-shape SLE 12/15 update
+/// project (the full recorded-proof chain is re-judged by
+/// [`judge_sle_filing`] before filing); a Leap project, an
+/// unproven shape, or no name escalates. A kind that does
+/// not match the entry target's route and an unknown kind
+/// escalate the same way, instead of judging cells against a
+/// guessed baseline.
 fn maintenance_release_project(
     entry: &QueueEntry,
     filing: &PendingFiling,
@@ -5184,33 +5471,38 @@ fn maintenance_release_project(
         MaintenanceRoute::Gitea => entry.target.obs_project(),
         MaintenanceRoute::NotMaintained => {
             return Err(format!(
-                "candidate build parity escalates filing for {}: {} filing entry target {} names no Leap baseline project; determination required",
+                "candidate build parity escalates filing for {}: {} filing entry target {} names no maintenance baseline project; determination required",
                 entry.package, filing.kind, entry.target
             ));
         }
     };
-    if filing.kind != "maintenance-gitea" {
-        return Err(match filing.kind.as_str() {
-            "maintenance-obs" => format!(
-                "candidate build parity escalates filing for {}: {} filing does not match entry target {} maintenance route (maintenance-gitea); determination required",
-                entry.package, filing.kind, entry.target
-            ),
-            other => format!(
-                "candidate build parity escalates filing for {}: unknown pending filing kind {other:?}; determination required",
-                entry.package
-            ),
-        });
-    }
-    match filing
-        .target_releaseproject
-        .as_deref()
-        .filter(|project| !project.is_empty())
-    {
-        Some(named) if named != expected => Err(format!(
-            "candidate build parity escalates filing for {}: filing names target release project {named} but entry target {} derives {expected}; the named project does not override the entry baseline; determination required",
-            entry.package, entry.target
+    match filing.kind.as_str() {
+        "maintenance-obs" => match filing
+            .target_releaseproject
+            .as_deref()
+            .filter(|project| is_sle_update_project(project))
+        {
+            Some(named) => Ok(named.to_string()),
+            None => Err(format!(
+                "candidate build parity escalates filing for {}: maintenance-obs filing names target release project {:?}, not a proven-shape SLE 12/15 update project; determination required",
+                entry.package, filing.target_releaseproject
+            )),
+        },
+        "maintenance-gitea" => match filing
+            .target_releaseproject
+            .as_deref()
+            .filter(|project| !project.is_empty())
+        {
+            Some(named) if named != expected => Err(format!(
+                "candidate build parity escalates filing for {}: filing names target release project {named} but entry target {} derives {expected}; the named project does not override the entry baseline; determination required",
+                entry.package, entry.target
+            )),
+            _ => Ok(expected),
+        },
+        other => Err(format!(
+            "candidate build parity escalates filing for {}: unknown pending filing kind {other:?}; determination required",
+            entry.package
         )),
-        _ => Ok(expected),
     }
 }
 
@@ -5237,8 +5529,9 @@ fn maintenance_release_project(
 ///   copied shapes with legitimate path variants, and the
 ///   devel model is the parity subset over the gate stamp,
 ///   not an exact-definition 1:1 comparison.
-/// * Every maintenance kind, `maintenance-gitea` and unknown
-///   kinds included: 100% 1:1 old/new across every arch, cell
+/// * Every maintenance kind, `maintenance-obs`,
+///   `maintenance-gitea` and unknown kinds included: 100% 1:1
+///   old/new across every arch, cell
 ///   and multibuild flavor of the specified repository, exact
 ///   same settled build status, zero regression — no subset
 ///   sampling, and equality of unsettled cells is no
@@ -9473,11 +9766,49 @@ mod tests {
     fn filed_payloads_clean_up_branch_on_acceptance() {
         // OBS deletes the source branch package (and its project
         // when it was the last package) on acceptance when the
-        // payload carries cleanup; the submit payload must
-        // carry it.
+        // payload carries cleanup; both filing kinds must carry it.
         let submit =
             build_submit_payload(&submit_filing("tree".to_string()), Some("home:alice")).unwrap();
         assert_eq!(submit.source_update(), SourceUpdate::Cleanup);
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Leap {
+                version: "16.0".to_string(),
+            },
+            crate::queue::UpdateKind::Routine,
+        );
+        // The proven maintenance target is a fixture input.
+        let incident = build_maintenance_payload(
+            &entry,
+            &maintenance_obs_filing("tree".to_string()),
+            "fixture:Maintenance",
+        )
+        .unwrap();
+        assert_eq!(incident.source_update(), Some(SourceUpdate::Cleanup));
+    }
+
+    #[test]
+    fn maintenance_cleanup_refuses_foreign_source() {
+        // Cleanup deletes the source on acceptance and applies to
+        // home projects only: a filing naming a foreign source
+        // refuses instead of deleting someone else's branch.
+        let mut filing = maintenance_obs_filing("tree".to_string());
+        filing.source_project = "devel:languages:python".to_string();
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Leap {
+                version: "16.0".to_string(),
+            },
+            crate::queue::UpdateKind::Routine,
+        );
+        let err = build_maintenance_payload(&entry, &filing, "fixture:Maintenance").unwrap_err();
+        assert!(err.contains("cleanup"), "{err}");
     }
 
     #[test]
@@ -9886,13 +10217,117 @@ mod tests {
         let mut filing = maintenance_gitea_filing("tree".to_string());
         filing.target_releaseproject = Some("openSUSE:Leap:15.6:Update".to_string());
         assert!(maintenance_release_project(&factory, &filing).is_err());
-        let mut legacy = maintenance_gitea_filing("tree".into());
-        legacy.kind = "maintenance-obs".to_string();
+        // The SLE incident arm names its proven-shape SLE
+        // update project; a Leap-era name or no name escalates.
+        let obs = maintenance_obs_filing("tree".into());
+        assert_eq!(
+            maintenance_release_project(&leap16, &obs).unwrap(),
+            "SUSE:SLE-15-SP6:Update"
+        );
+        let mut legacy = obs.clone();
+        legacy.target_releaseproject = Some("openSUSE:Leap:15.6:Update".to_string());
         assert!(maintenance_release_project(&leap16, &legacy).is_err());
+        legacy.target_releaseproject = None;
+        assert!(maintenance_release_project(&leap16, &legacy).is_err());
+        assert!(maintenance_release_project(&leap156, &obs).is_err());
         assert!(
             maintenance_release_project(&leap156, &maintenance_gitea_filing("tree".into()))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn judge_sle_filing_rejudges_the_proof_chain() {
+        let entry_for = |target: Target| {
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &target,
+                crate::queue::UpdateKind::Routine,
+            )
+        };
+        let leap16 = entry_for(Target::Leap {
+            version: "16.0".to_string(),
+        });
+        let filing = maintenance_obs_filing("tree".to_string());
+        let mut gateway = FakeObsGateway::new();
+        gateway.sle_membership = Ok(geectl::obs::SleMembershipKind::SleBase {
+            sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
+        });
+        gateway.project_update_project = Ok(Some("SUSE:SLE-15-SP6:Update".to_string()));
+        gateway.maintained_instances = Ok(vec![crate::test_support::sle_15_sp6_instance()]);
+        // Every live link proven and the filing matches it.
+        assert_eq!(judge_sle_filing(&gateway, &leap16, &filing).unwrap(), None);
+        // A persisted filing naming a Leap-era release project
+        // escalates on the proof, never files on its fields.
+        let mut legacy = filing.clone();
+        legacy.target_releaseproject = Some("openSUSE:Leap:15.6:Update".to_string());
+        legacy.target_project = "openSUSE:Maintenance".to_string();
+        let reason = judge_sle_filing(&gateway, &leap16, &legacy)
+            .unwrap()
+            .expect("Leap-era filing escalates");
+        assert!(reason.contains("SUSE:SLE-15-SP6:Update"), "{reason}");
+        // A source that is not the one instance's target
+        // escalates.
+        let mut moved = filing.clone();
+        moved.source_project = "home:scarabeus_iv:branches:foo-2.0".to_string();
+        let reason = judge_sle_filing(&gateway, &leap16, &moved)
+            .unwrap()
+            .expect("moved source escalates");
+        assert!(reason.contains("maintained instance"), "{reason}");
+        // An end-of-life Leap entry files no SLE incident.
+        let leap156 = entry_for(Target::Leap {
+            version: "15.6".to_string(),
+        });
+        let reason = judge_sle_filing(&gateway, &leap156, &filing)
+            .unwrap()
+            .expect("15.6 entry escalates");
+        assert!(reason.contains("leap-15.6"), "{reason}");
+        // No recorded update project: unproven, escalates.
+        gateway.project_update_project = Ok(None);
+        let reason = judge_sle_filing(&gateway, &leap16, &filing)
+            .unwrap()
+            .expect("unproven update project escalates");
+        assert!(reason.contains("records no OBS:UpdateProject"), "{reason}");
+    }
+
+    #[test]
+    fn file_maintenance_obs_escalates_target_unproven_without_post() {
+        // Full live proofs judged, filing matches: production
+        // still escalates on the unproven maintenance target
+        // and POSTs nothing.
+        let dry = live();
+        let mut queue = test_queue();
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Leap {
+                version: "16.0".to_string(),
+            },
+            crate::queue::UpdateKind::Routine,
+        );
+        let filing = maintenance_obs_filing("tree".to_string());
+        let mut gateway = FakeObsGateway::new();
+        gateway.sle_membership = Ok(geectl::obs::SleMembershipKind::SleBase {
+            sle_project: "SUSE:SLE-15-SP6:GA".to_string(),
+        });
+        gateway.project_update_project = Ok(Some("SUSE:SLE-15-SP6:Update".to_string()));
+        gateway.maintained_instances = Ok(vec![crate::test_support::sle_15_sp6_instance()]);
+        match file_maintenance_obs(&mut queue, &gateway, &entry, &filing, true, &dry) {
+            FileOutcome::Fatal { reason } => {
+                assert!(
+                    reason.contains("maintenance target is unproven"),
+                    "{reason}"
+                );
+                assert!(reason.contains("issues/1168"), "{reason}");
+            }
+            _ => panic!("expected Fatal"),
+        }
+        assert!(gateway.file_maintenance_update_calls().is_empty());
     }
 
     #[test]
@@ -9945,13 +10380,13 @@ mod tests {
 
     #[test]
     fn legacy_maintenance_obs_filing_escalates_without_filing() {
-        // A persisted legacy maintenance-obs filing (the OBS
-        // maintenance arm is deleted) escalates end to end for
-        // a human and files nothing, even carrying a recorded
-        // action intent from a run that may have POSTed before
-        // the arm went away: the escalation reason names the
-        // legacy kind and the intent, and the intent stays on
-        // the entry for reconciliation.
+        // A persisted Leap-era maintenance-obs filing escalates
+        // end to end for a human and files nothing: the proof
+        // chain re-judges it (the package is not SLE-base, and
+        // its named Leap release project proves nothing), even
+        // carrying a recorded action intent from a run that
+        // may have POSTed; the intent stays on the entry for
+        // reconciliation.
         let dry = live();
         let mut queue = test_queue();
         let tree = add_stamped_leap_entry(&mut queue);
@@ -9988,10 +10423,8 @@ mod tests {
         assert_eq!(report.direct_filed, 0, "{:?}", report.outcomes);
         assert_eq!(report.escalated, 1, "{:?}", report.outcomes);
         let reason = &report.outcomes[0].reason;
-        assert!(reason.contains("legacy pending filing kind"), "{reason}");
-        assert!(reason.contains("maintenance-obs"), "{reason}");
-        assert!(reason.contains("file maintenance-obs for foo"), "{reason}");
-        assert!(reason.contains("may have landed"), "{reason}");
+        assert!(reason.contains("unreconciled action intent"), "{reason}");
+        assert!(reason.contains("maintenance incident"), "{reason}");
         assert!(
             gateway.file_maintenance_update_calls().is_empty(),
             "no maintenance POST"
@@ -10362,6 +10795,37 @@ mod tests {
                 report.outcomes[0].reason
             );
             assert!(queue.find("foo").unwrap().pending_filing.is_some());
+        }
+    }
+
+    fn maintenance_obs_filing(tree: String) -> PendingFiling {
+        PendingFiling {
+            kind: "maintenance-obs".to_string(),
+            source_project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+            source_packages: vec!["foo.SUSE_SLE-15-SP6_Update".to_string()],
+            target_project: "fixture:Maintenance".to_string(),
+            target_releaseproject: Some("SUSE:SLE-15-SP6:Update".to_string()),
+            description: "Update foo to 2.0".to_string(),
+            changes_entry: "- Update to 2.0".to_string(),
+            cves: vec!["CVE-2026-12345".to_string()],
+            tree,
+            identity: crate::queue::StampIdentity {
+                source_revs: [(
+                    "foo.SUSE_SLE-15-SP6_Update".to_string(),
+                    crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+                )]
+                .into_iter()
+                .collect(),
+                gitea_head_sha: None,
+            },
+            gitea_owner: None,
+            gitea_repo: None,
+            gitea_head: None,
+            gitea_base: None,
+            gitea_title: None,
+            retry_after: None,
+            validator_refusal_rule: None,
+            validator_refusal_count: 0,
         }
     }
 
@@ -10973,7 +11437,7 @@ mod tests {
         assert!(
             report.outcomes[0]
                 .reason
-                .contains("no Leap baseline project"),
+                .contains("no maintenance baseline project"),
             "{}",
             report.outcomes[0].reason
         );
@@ -12976,16 +13440,15 @@ mod tests {
         }
         let filing = maintenance_gitea_filing("tree".to_string());
         assert_eq!(malformed_filing_reason(&entry, &filing), None);
-        // A legacy maintenance-obs filing persisted by an older
-        // build is malformed here: it escalates for a human and
-        // never reaches a POST.
-        let mut legacy = maintenance_gitea_filing("tree".to_string());
-        legacy.kind = "maintenance-obs".to_string();
+        // A maintenance-obs filing is a live kind: shape alone
+        // does not refuse it; the proof chain judges it.
+        let obs = maintenance_obs_filing("tree".to_string());
+        assert_eq!(malformed_filing_reason(&entry, &obs), None);
+        let mut unknown = maintenance_gitea_filing("tree".to_string());
+        unknown.kind = "frobnicate".to_string();
         let reason =
-            malformed_filing_reason(&entry, &legacy).expect("legacy kind must be malformed");
-        assert!(reason.contains("legacy pending filing kind"), "{reason}");
-        assert!(reason.contains("maintenance-obs"), "{reason}");
-        assert!(!reason.contains("unknown pending filing kind"), "{reason}");
+            malformed_filing_reason(&entry, &unknown).expect("unknown kind must be malformed");
+        assert!(reason.contains("unknown pending filing kind"), "{reason}");
     }
 
     #[test]
@@ -13008,7 +13471,7 @@ mod tests {
 
     #[test]
     fn stamp_proves_tree_judges_obs_stamp_identity() {
-        // The stamp identity leg on the submit arm: a filing pinned
+        // The stamp identity leg on the OBS arms: a filing pinned
         // to a revision the stamp was not taken against drops
         // to be rebuilt stamped, even when the live tree still
         // matches — the gate evidence never judged that pin.
@@ -17110,11 +17573,9 @@ mod tests {
             filing_intent("foo", &submit_filing("a".repeat(64))),
             "file SR for foo"
         );
-        let mut legacy = maintenance_gitea_filing("a".repeat(64));
-        legacy.kind = "maintenance-obs".to_string();
         assert_eq!(
-            filing_intent("foo", &legacy),
-            "file maintenance-obs for foo"
+            filing_intent("foo", &maintenance_obs_filing("a".repeat(64))),
+            "file maintenance incident for foo"
         );
         assert_eq!(
             filing_intent("foo", &maintenance_gitea_filing("a".repeat(64))),
