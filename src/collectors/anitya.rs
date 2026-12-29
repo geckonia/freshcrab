@@ -59,16 +59,22 @@ struct AnityaProject {
 
 impl AnityaProject {
     /// The project's candidate version: its first
-    /// stable-shaped stable version. Every entry is
-    /// shape-validated first: an empty or garbage entry
-    /// (`""`, `foo`) anywhere in the list is a shape change
-    /// and reads Lost, never silently skipped for a later
-    /// entry and never picked as the stable candidate. A
+    /// stable-shaped stable version. Entries up to and
+    /// including the candidate are shape-validated: an empty
+    /// or garbage entry (`""`, `foo`) at or before the
+    /// candidate is a shape change and reads Lost, never
+    /// silently skipped for a later entry and never picked
+    /// as the stable candidate. Entries after the candidate
+    /// are older history the decision never reads, so a
+    /// garbage tail entry (a stray tag name in the history)
+    /// does not poison a clean candidate. A
     /// prerelease-shaped entry (`2.0-rc1` in
     /// `stable_versions`) never outranks a stable one later
     /// in the list; with no stable-shaped entry at all the
     /// first entry is the candidate, demoted downstream in
-    /// `confirmed_candidate`.
+    /// `confirmed_candidate`; with no candidate picked the
+    /// whole list validates, since a garbage entry there
+    /// could be the stable release the scan missed.
     fn candidate_version(&self) -> Result<Option<String>, HttpError> {
         let Some(versions) = self.stable_versions.as_deref() else {
             return Ok(None);
@@ -84,12 +90,22 @@ impl AnityaProject {
             .iter()
             .map(|version| strip_version_prefix(version.trim()).to_string())
             .collect();
-        // A version entry starts with a digit (an epoch or a
+        // The candidate index: the first stable-shaped entry,
+        // or none when every entry is prerelease-shaped.
+        let candidate = normalized
+            .iter()
+            .position(|version| !is_prerelease_shaped_version(version));
+        // Validate every entry the decision reads: up to and
+        // including the candidate, or the whole list when no
+        // stable-shaped entry exists (a garbage entry there
+        // could be the stable release the scan missed). A
+        // version entry starts with a digit (an epoch or a
         // release number) and carries only version
         // characters: `foo`, `vfoo`, and an empty entry are
         // garbage, not versions, however sane their
         // characters are on their own.
-        if normalized.iter().any(|version| {
+        let judged = candidate.map_or(normalized.len(), |index| index + 1);
+        if normalized[..judged].iter().any(|version| {
             !version.bytes().next().is_some_and(|b| b.is_ascii_digit())
                 || !sane_candidate_version(version)
         }) {
@@ -97,12 +113,10 @@ impl AnityaProject {
                 "invalid Anitya response: stable version entry is not a version".to_string(),
             ));
         }
-        let stable = normalized
-            .iter()
-            .find(|version| !is_prerelease_shaped_version(version));
-        Ok(Some(
-            stable.cloned().unwrap_or_else(|| normalized[0].clone()),
-        ))
+        Ok(Some(match candidate {
+            Some(index) => normalized[index].clone(),
+            None => normalized[0].clone(),
+        }))
     }
 }
 
@@ -1006,21 +1020,40 @@ mod tests {
 
     #[test]
     fn later_stable_version_entries_are_shape_validated() {
-        // Every entry is validated, not only the first or the
-        // picked one: an empty or garbage later entry is a
+        // Every entry at or before the picked candidate is
+        // validated: an empty or garbage entry there is a
         // shape change, never silently skipped for a stable
         // entry after it, and a garbage entry is never picked
-        // as the stable candidate.
+        // as the stable candidate. With no stable-shaped
+        // entry the whole list validates.
         for body in [
             r#"{"items": [{"name": "foo", "stable_versions": ["2.0-rc1", "", "2.0"]}]}"#,
-            r#"{"items": [{"name": "foo", "stable_versions": ["2.0", ""]}]}"#,
-            r#"{"items": [{"name": "foo", "stable_versions": ["2.0", "foo"]}]}"#,
             r#"{"items": [{"name": "foo", "stable_versions": ["foo"]}]}"#,
             r#"{"items": [{"name": "foo", "stable_versions": ["2.0-rc1", "foo"]}]}"#,
             r#"{"items": [{"name": "foo", "stable_versions": ["  ", "2.0"]}]}"#,
             r#"{"items": [{"name": "foo", "stable_versions": ["vfoo", "2.0"]}]}"#,
         ] {
             assert!(parse_anitya_response(body, "foo").is_err(), "{body}");
+        }
+        // Entries after the candidate are older history the
+        // decision never reads: a garbage tail entry does not
+        // poison a clean candidate.
+        for (body, expected) in [
+            (
+                r#"{"items": [{"name": "foo", "stable_versions": ["2.0", ""]}]}"#,
+                "2.0",
+            ),
+            (
+                r#"{"items": [{"name": "foo", "stable_versions": ["2.0", "foo"]}]}"#,
+                "2.0",
+            ),
+            (
+                r#"{"items": [{"name": "foo", "stable_versions": ["26.12.0", "26.11.90", "poppler-21.06.1"]}]}"#,
+                "26.12.0",
+            ),
+        ] {
+            let version = parse_anitya_response(body, "foo").unwrap().unwrap().version;
+            assert_eq!(version, expected, "{body}");
         }
         // A garbage entry on another project does not poison
         // the queried one.
