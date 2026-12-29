@@ -95,8 +95,8 @@ pub fn select_maintenance_gitea_client<'a>(
     }
     if let Some(name) = pool_host.filter(|name| !name.is_empty()) {
         // Two buildable Gitea instances carrying the named
-        // alias (or case variants of it) on different URLs are
-        // ambiguous: refusing to guess, like the unnamed
+        // alias (or case variants of it) are ambiguous, even
+        // on the same URL: refusing to guess, like the unnamed
         // multi-buildable arm below, instead of filing to
         // whichever instance enumerates first.
         let named: Vec<_> = buildable

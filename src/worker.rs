@@ -1417,9 +1417,8 @@ pub(crate) fn carries_no_go_excerpt(text: &str) -> bool {
     let mut last_space = false;
     for ch in text.chars() {
         let ch = match ch {
-            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2212}' | '_' => {
-                '-'
-            }
+            '\u{00ad}' | '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}'
+            | '\u{2015}' | '\u{2212}' | '_' => '-',
             _ => ch,
         };
         if ch.is_whitespace() {
@@ -1432,6 +1431,10 @@ pub(crate) fn carries_no_go_excerpt(text: &str) -> bool {
             last_space = false;
         }
     }
+    // A spaced hyphen ("NO - GO", "NO -GO", "NO- GO") is the
+    // same spelling; joining it cannot create the needle out
+    // of ordinary text ("no - good" joins to "no-good").
+    let normalized = normalized.replace(" -", "-").replace("- ", "-");
     // Bounded on both sides, so ordinary text ("no good
     // build") does not collapse.
     let bounded = |needle: &str| {
@@ -10008,6 +10011,11 @@ mod tests {
             "OCR NO_GO: finding",
             "OCR NO\u{2011}GO: finding",
             "OCR NO GO: finding",
+            "OCR NO - GO: finding",
+            "OCR NO -GO: finding",
+            "OCR NO- GO: finding",
+            "OCR NO\u{00ad}GO: finding",
+            "OCR NO\u{2015}GO: finding",
             "NO-GO: finding",
             "nogo finding",
         ] {
@@ -10017,7 +10025,7 @@ mod tests {
                 "{reason}"
             );
         }
-        for reason in ["no good build", "build failed", "nogood"] {
+        for reason in ["no good build", "no - good build", "build failed", "nogood"] {
             assert_eq!(public_escalation_reason(reason), reason);
         }
     }

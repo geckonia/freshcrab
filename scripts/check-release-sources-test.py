@@ -166,6 +166,43 @@ check(
     run(extra={".cargo/config.toml": config}) != [],
 )
 
+for name, source in {
+    "lockfile sparse alternative registry": "sparse+https://example.invalid/",
+    "lockfile registry alternative registry": "registry+https://example.invalid/index",
+}.items():
+    alt_lock = LOCK + f'''
+[[package]]
+name = "geectl"
+version = "0.5.7"
+source = "{source}"
+'''
+    check(name, run(lock_text=alt_lock) != [])
+
+for name, source in {
+    "lockfile crates.io sparse source": "sparse+https://index.crates.io/",
+    "lockfile crates.io registry source": "registry+https://github.com/rust-lang/crates.io-index",
+}.items():
+    crates_lock = LOCK + f'''
+[[package]]
+name = "geectl"
+version = "0.5.7"
+source = "{source}"
+'''
+    check(name, run(lock_text=crates_lock) == [], run(lock_text=crates_lock))
+
+check(
+    "cargo config alternative default registry",
+    run(extra={".cargo/config.toml": '[registry]\ndefault = "elsewhere"\n\n[registries.elsewhere]\nindex = "sparse+https://example.invalid/"\n'}) != [],
+)
+check(
+    "cargo config named alternative registry",
+    run(extra={".cargo/config.toml": '[registries.elsewhere]\nindex = "sparse+https://example.invalid/"\n'}) != [],
+)
+check(
+    "cargo config crates-io default registry",
+    run(extra={".cargo/config.toml": '[registry]\ndefault = "crates-io"\n'}) == [],
+)
+
 check("unparsable manifest", run(root_text="[package\n") != [])
 check(
     "dependency table of the wrong shape",
