@@ -9330,6 +9330,195 @@ mod tests {
         assert!(!hold(&["bar"], &["foo"], None));
     }
 
+    fn forward_candidate() -> ForwardCandidate {
+        ForwardCandidate {
+            instance: "default".to_string(),
+            reference: "obs:1001".to_string(),
+            package: "foo".to_string(),
+            factory_package: "foo".to_string(),
+            mapping: MappingCheck::Unconfirmed,
+            devel_project: "devel:languages:python".to_string(),
+            binding_head: None,
+            fingerprint: String::new(),
+            hold: false,
+            approver: None,
+            review_id: None,
+            snapshot: None,
+            head: None,
+        }
+    }
+
+    #[test]
+    fn resolve_destination_swallows_not_found_only_beside_an_alias() {
+        // The primary mapping read may answer NotFound only
+        // when an alias name carries the destination instead:
+        // with no alias the failure propagates, and with an
+        // alias the destination resolves through it.
+        let queue = test_queue();
+        let reviews = ReviewIndex::prepare(&queue);
+        let mut gateway = FakeObsGateway::new();
+        gateway.factory_packages_for_devel = Ok(Vec::new());
+        gateway.devel_project = Err(GeectlError::new(ErrorKind::NotFound, "no devel"));
+        let mut candidate = forward_candidate();
+        assert!(
+            candidate
+                .resolve_destination(&queue, &reviews, &gateway)
+                .is_err(),
+            "a NotFound primary mapping with no alias is an error, not a resolution"
+        );
+        gateway.factory_packages_for_devel = Ok(vec!["bar".to_string()]);
+        gateway.devel_project_by_key.insert(
+            "bar".to_string(),
+            ("devel:languages:python".to_string(), "foo".to_string()),
+        );
+        let mut candidate = forward_candidate();
+        assert!(matches!(
+            candidate.resolve_destination(&queue, &reviews, &gateway),
+            Ok(ForwardMapping::Resolved)
+        ));
+        assert_eq!(candidate.factory_package, "bar");
+        assert!(candidate.mapping == MappingCheck::Confirmed);
+    }
+
+    #[test]
+    fn resolve_destination_mismatch_is_unresolved_when_a_name_answers_back() {
+        // A primary mapping naming another devel project is
+        // unresolved, not wrong-devel, whenever the Factory
+        // side answers back for this package — a name listed
+        // for the devel project, or a rename recorded on the
+        // review record — each leg alone.
+        let mut gateway = FakeObsGateway::new();
+        gateway.devel_project = Ok(Some(("other:project".to_string(), "foo".to_string())));
+        // A listed name, no recorded rename.
+        gateway.factory_packages_for_devel = Ok(vec!["foo".to_string()]);
+        let queue = test_queue();
+        let reviews = ReviewIndex::prepare(&queue);
+        let mut candidate = forward_candidate();
+        assert!(matches!(
+            candidate.resolve_destination(&queue, &reviews, &gateway),
+            Ok(ForwardMapping::Unresolved)
+        ));
+        // A recorded rename, no listed name.
+        gateway.factory_packages_for_devel = Ok(Vec::new());
+        let mut queue = test_queue();
+        let mut record = forward_record();
+        record.testing_factory_package = Some("bar".to_string());
+        queue.reviews_mut().push(record);
+        let reviews = ReviewIndex::prepare(&queue);
+        let mut candidate = forward_candidate();
+        assert!(matches!(
+            candidate.resolve_destination(&queue, &reviews, &gateway),
+            Ok(ForwardMapping::Unresolved)
+        ));
+        // Neither leg: the mismatch is wrong-devel.
+        let queue = test_queue();
+        let reviews = ReviewIndex::prepare(&queue);
+        let mut candidate = forward_candidate();
+        assert!(matches!(
+            candidate.resolve_destination(&queue, &reviews, &gateway),
+            Ok(ForwardMapping::WrongDevel)
+        ));
+    }
+
+    #[test]
+    fn matches_devel_without_a_mapping_needs_both_legs() {
+        // No mapping answers only for the candidate's own name
+        // while the mapping is still unconfirmed: a confirmed
+        // mapping or another factory name never matches on
+        // absence alone.
+        let mut candidate = forward_candidate();
+        assert!(candidate.matches_devel("foo", None));
+        assert!(!candidate.matches_devel("bar", None));
+        candidate.mapping = MappingCheck::Confirmed;
+        assert!(!candidate.matches_devel("foo", None));
+        assert!(candidate.matches_devel(
+            "bar",
+            Some(&("devel:languages:python".to_string(), "foo".to_string()))
+        ));
+        assert!(!candidate.matches_devel(
+            "bar",
+            Some(&("other:project".to_string(), "foo".to_string()))
+        ));
+        assert!(!candidate.matches_devel(
+            "bar",
+            Some(&("devel:languages:python".to_string(), "bar".to_string()))
+        ));
+    }
+
+    #[test]
+    fn forward_source_needs_obs_backend_and_own_change_role() {
+        // Each leg alone refuses: an own-change record on
+        // another backend, and an OBS record in another role,
+        // name no forward source at any status.
+        let record = forward_record();
+        assert_eq!(
+            forward_source(&record),
+            Some(("devel:languages:python", "foo"))
+        );
+        let mut other_backend = forward_record();
+        other_backend.backend = "gitea".to_string();
+        assert_eq!(forward_source(&other_backend), None);
+        assert_eq!(forward_source_any_status(&other_backend), None);
+        let mut other_role = forward_record();
+        other_role.verdict_role = "review".to_string();
+        assert_eq!(forward_source(&other_role), None);
+        assert_eq!(forward_source_any_status(&other_role), None);
+        // Status gates only the eligible-status form.
+        let mut escalated = forward_record();
+        escalated.status = "escalated".to_string();
+        assert_eq!(forward_source(&escalated), None);
+        assert_eq!(
+            forward_source_any_status(&escalated),
+            Some(("devel:languages:python", "foo"))
+        );
+    }
+
+    #[test]
+    fn forward_candidates_embargo_legs_each_exclude_alone() {
+        // A config embargo marking alone, and an embargoed
+        // entry for the candidate package alone, each keep the
+        // forward out; an embargoed entry for another package
+        // does not.
+        let dry = live();
+        let embargoed_entry = |package: &str| {
+            let mut entry = QueueEntry::new(
+                package,
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                crate::queue::UpdateKind::Routine,
+            );
+            entry.embargoed = true;
+            entry
+        };
+        let candidates = |queue: &Queue, config_embargoed: &[&str]| {
+            let config_embargoed: std::collections::BTreeSet<&str> =
+                config_embargoed.iter().copied().collect();
+            forward_candidates(queue, "default", 1_000_000, &config_embargoed)
+        };
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        assert_eq!(candidates(&queue, &[]).len(), 1);
+        assert!(
+            candidates(&queue, &["foo"]).is_empty(),
+            "a config embargo marking alone excludes the forward"
+        );
+        queue
+            .add(embargoed_entry("bar"), DedupChecks::none(), &dry)
+            .expect("queue add");
+        let found = candidates(&queue, &[]);
+        assert_eq!(found.len(), 1, "another package's embargo excludes nothing");
+        assert_eq!(found[0].package, "foo");
+        queue
+            .add(embargoed_entry("foo"), DedupChecks::none(), &dry)
+            .expect("queue add");
+        assert!(
+            candidates(&queue, &[]).is_empty(),
+            "an embargoed entry for the package alone excludes the forward"
+        );
+    }
+
     fn gate_files() -> BTreeMap<String, String> {
         BTreeMap::from([
             (
