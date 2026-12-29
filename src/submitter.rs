@@ -10379,14 +10379,58 @@ mod tests {
     }
 
     #[test]
+    fn legacy_maintenance_obs_filing_escalates_on_proof_chain_without_intent() {
+        // A persisted Leap-era maintenance-obs filing with no
+        // recorded action intent escalates end to end on the
+        // proof-chain re-judgement and files nothing: the
+        // package is not SLE-base, so no SLE incident route
+        // stands for its named Leap release project.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_leap_entry(&mut queue);
+        let mut filing = maintenance_gitea_filing(tree);
+        filing.kind = "maintenance-obs".to_string();
+        filing.target_project = "openSUSE:Leap:15.6:Update".to_string();
+        filing.target_releaseproject = Some("openSUSE:Leap:15.6:Update".to_string());
+        queue
+            .record_pending_filing("foo", filing, &dry)
+            .expect("record filing");
+        let gateway = FakeObsGateway::new();
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0, "{:?}", report.outcomes);
+        assert_eq!(report.escalated, 1, "{:?}", report.outcomes);
+        let reason = &report.outcomes[0].reason;
+        assert!(reason.contains("not SLE-base"), "{reason}");
+        assert!(reason.contains("no SLE incident route stands"), "{reason}");
+        assert!(!reason.contains("unreconciled action intent"), "{reason}");
+        // The membership read proves judge_sle_filing ran.
+        assert_eq!(
+            gateway.sle_membership_calls(),
+            vec![("openSUSE:Leap:16.0".to_string(), "foo".to_string())]
+        );
+        assert!(
+            gateway.file_maintenance_update_calls().is_empty(),
+            "no maintenance POST"
+        );
+        assert!(
+            gateway.file_submit_payloads.borrow().is_empty(),
+            "no submit POST"
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.pending_filing.is_none());
+    }
+
+    #[test]
     fn legacy_maintenance_obs_filing_escalates_without_filing() {
-        // A persisted Leap-era maintenance-obs filing escalates
-        // end to end for a human and files nothing: the proof
-        // chain re-judges it (the package is not SLE-base, and
-        // its named Leap release project proves nothing), even
-        // carrying a recorded action intent from a run that
-        // may have POSTed; the intent stays on the entry for
-        // reconciliation.
+        // A persisted Leap-era maintenance-obs filing carrying
+        // a recorded action intent from a run that may have
+        // POSTed escalates for a human and files nothing: the
+        // unreconciled intent escalates before the proof-chain
+        // re-judgement (pinned without an intent by
+        // `legacy_maintenance_obs_filing_escalates_on_proof_chain_without_intent`),
+        // and the intent stays on the entry for reconciliation.
         let dry = live();
         let mut queue = test_queue();
         let tree = add_stamped_leap_entry(&mut queue);
@@ -10425,6 +10469,10 @@ mod tests {
         let reason = &report.outcomes[0].reason;
         assert!(reason.contains("unreconciled action intent"), "{reason}");
         assert!(reason.contains("maintenance incident"), "{reason}");
+        assert!(
+            gateway.sle_membership_calls().is_empty(),
+            "intent escalates before judge_sle_filing"
+        );
         assert!(
             gateway.file_maintenance_update_calls().is_empty(),
             "no maintenance POST"
