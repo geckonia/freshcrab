@@ -14,8 +14,9 @@ refuse. A path dependency in a `publish = false` workspace
 member is the workspace's own wiring and passes only while it
 resolves inside the workspace to the package it names; the
 self-referential path dev-dependency packaging strips passes
-the same way. A git source in Cargo.lock and a source
-replacement in .cargo/config refuse too: both make the release
+the same way. A Cargo.lock source other than crates.io, and a
+source replacement, alternative default registry, or named
+registry in .cargo/config refuse too: each makes the release
 build resolve code the published manifest does not name. A
 manifest this parser cannot read refuses as well, so a spelling
 only a newer TOML accepts still fails closed.
@@ -205,11 +206,25 @@ def check_lockfile(problems):
     data = load_toml(lock, problems)
     if data is None:
         return
-    for package in data.get("package", []):
-        source = package.get("source", "") if isinstance(package, dict) else ""
-        if isinstance(source, str) and source.startswith("git+"):
+    # Only crates.io sources name code the published manifest
+    # can resolve; git and alternative-registry sources refuse.
+    crates_io = {
+        "registry+https://github.com/rust-lang/crates.io-index",
+        "sparse+https://index.crates.io/",
+    }
+    packages = data.get("package", [])
+    if not isinstance(packages, list):
+        problems.append("Cargo.lock: [[package]] is not a list")
+        return
+    for package in packages:
+        if not isinstance(package, dict):
+            problems.append("Cargo.lock: a [[package]] entry is not a table")
+            continue
+        source = package.get("source")
+        if source is not None and not (isinstance(source, str) and source in crates_io):
             problems.append(
-                f"Cargo.lock: package {package.get('name', '?')} resolves from git"
+                f"Cargo.lock: package {package.get('name', '?')} "
+                f"resolves from {source!r}, not crates.io"
             )
 
 
@@ -222,6 +237,8 @@ def check_cargo_config(problems):
         if config is None:
             continue
         source = config.get("source")
+        if source is not None and not isinstance(source, dict):
+            problems.append(f".cargo/{name}: [source] is not a table")
         if isinstance(source, dict):
             for registry, table in source.items():
                 if isinstance(table, dict) and "replace-with" in table:
@@ -229,6 +246,25 @@ def check_cargo_config(problems):
                         f".cargo/{name}: source {registry} is replaced; "
                         "remove the source replacement before tagging"
                     )
+        registry = config.get("registry")
+        if registry is not None and not isinstance(registry, dict):
+            problems.append(f".cargo/{name}: [registry] is not a table")
+        if isinstance(registry, dict):
+            default = registry.get("default")
+            if default is not None and default != "crates-io":
+                problems.append(
+                    f".cargo/{name}: default registry is {default!r}; "
+                    "restore crates.io before tagging"
+                )
+        registries = config.get("registries")
+        if registries is not None and not isinstance(registries, dict):
+            problems.append(f".cargo/{name}: [registries] is not a table")
+        if isinstance(registries, dict):
+            for named in registries:
+                problems.append(
+                    f".cargo/{name}: alternative registry {named} is "
+                    "configured; remove it before tagging"
+                )
 
 
 def main():
