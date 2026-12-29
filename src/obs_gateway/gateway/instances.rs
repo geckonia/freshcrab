@@ -833,7 +833,7 @@ pub trait ObsGateway {
     /// an unsettled or unread cell, an empty cell, an unsafe
     /// or duplicate name, a missing size, a count or total
     /// size over bound, a short download — returns the set
-    /// incomplete naming why, and the leg reads NOT-PROVEN
+    /// incomplete naming why, and the leg reads UNJUDGED
     /// over it. Only an auth failure (or the build-results
     /// read itself) is an error.
     fn candidate_rpms(

@@ -6531,7 +6531,7 @@ fn dispatch_live_maintenance_escalates_on_unproven_gate() {
     assert_eq!(report.outcomes.len(), 1);
     assert_eq!(report.outcomes[0].outcome, "escalated");
     assert!(
-        report.outcomes[0].reason.contains("not proven"),
+        report.outcomes[0].reason.contains("unjudged"),
         "escalation names the unproven gate: {}",
         report.outcomes[0].reason
     );

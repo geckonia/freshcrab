@@ -71,7 +71,7 @@ it may would-do or execute:
   non-submit action, no target, a non-Factory target, an
   unpinned or moved source revision, updatelink or
   makeoriginolder, cleanup of a non-home source) or an
-  unreadable evidence read judges not-proven and refuses
+  unreadable evidence read judges unjudged and refuses
   fail-closed.
 - decline: `request-state` (new or review).
 - supersede: `request-state` (new, review, or declined)
@@ -81,9 +81,9 @@ it may would-do or execute:
 - rebuild: `rebuild-target` (the project/package cell has
   a known build status in the named repository/arch).
 
-An unreadable request or cell judges not-proven; a settled
-one fails. A missing required verdict refuses as not
-proven, never as judged. Accept never forces past open
+An unreadable request or cell judges unjudged; a settled
+one fails. A missing required verdict refuses as 
+unjudged, never as judged. Accept never forces past open
 reviews.
 
 ## Decisions
@@ -149,4 +149,4 @@ These are config and store reads; the tab offers no action.
 
 An autonomous daemon decision source is not wired yet.
 Accept gates judge openSUSE:Factory targets; another
-target refuses not-proven.
+target refuses unjudged.

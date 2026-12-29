@@ -2884,7 +2884,7 @@ fn downgrade_authorized_wiring_is_exact() {
 fn run_live_missing_audit_escalates_naming_adversarial_audit() {
     // A completed executor attesting a clean GO cannot file
     // live when the daemon grader is unavailable: the
-    // adversarial-audit leg stays NOT-PROVEN and the run
+    // adversarial-audit leg stays UNJUDGED and the run
     // escalates naming it — a forged or self-attested GO
     // never substitutes for the daemon-run grader.
     struct NoAuditExecutor;
@@ -8087,7 +8087,7 @@ fn deferred_grading_strips_a_forged_proven_claim() {
 fn grader_is_not_spent_when_another_leg_is_not_green() {
     // The daemon grader is an agent run: it grades only
     // when every other leg passes. An incomplete built-RPM
-    // set leaves spec-notices NOT-PROVEN — the executor's
+    // set leaves spec-notices UNJUDGED — the executor's
     // clean reported counters prove nothing — so no grader
     // spend and no stamp.
     struct CountingGrader {
@@ -9615,7 +9615,7 @@ fn run_maintenance_gitea_routes_16x_to_pool_pr() {
 fn run_maintenance_gitea_escalates_on_unproven_gate() {
     // A completed Leap 16.0 executor in live mode escalates:
     // the changelog check reads Note, so the gate run stays
-    // NOT-PROVEN — even with a GREEN gate stamp on the entry —
+    // UNJUDGED — even with a GREEN gate stamp on the entry —
     // and no pool stamp is bound, no filing handed over.
     struct CompletedExecutor;
     impl UpdateExecutor for CompletedExecutor {
@@ -9686,7 +9686,7 @@ fn run_maintenance_gitea_escalates_on_unproven_gate() {
     match worker.run(&entry, &mut queue) {
         WorkerOutcome::Escalated { reason, .. } => {
             assert!(
-                reason.contains("not proven"),
+                reason.contains("unjudged"),
                 "escalation names the unproven gate: {reason}"
             );
             assert!(
@@ -9696,7 +9696,7 @@ fn run_maintenance_gitea_escalates_on_unproven_gate() {
         }
         other => panic!("expected Escalated, got {other:?}"),
     }
-    // No pool stamp is bound: the gate run stayed NOT-PROVEN,
+    // No pool stamp is bound: the gate run stayed UNJUDGED,
     // so the worker escalated before the pool-gate bind.
     assert!(
         queue
@@ -9710,8 +9710,8 @@ fn run_maintenance_gitea_escalates_on_unproven_gate() {
 fn run_maintenance_gitea_arm_never_resolves_changelog_target() {
     // The Gitea arm has no OBS target snapshot, so it never
     // calls the server-side resolution: the gate records with
-    // no target and the changelog check reads as a note, not
-    // proven. A worker that resolved a target for the Gitea
+    // no target and the changelog check reads as a note,
+    // unjudged. A worker that resolved a target for the Gitea
     // arm anyway would fail this pin on the empty call record.
     struct CompletedExecutor;
     impl UpdateExecutor for CompletedExecutor {
@@ -9776,7 +9776,7 @@ fn run_maintenance_gitea_arm_never_resolves_changelog_target() {
     match worker.run(&entry, &mut queue) {
         WorkerOutcome::Escalated { reason, .. } => {
             assert!(
-                reason.contains("not proven"),
+                reason.contains("unjudged"),
                 "escalation names the unproven gate: {reason}"
             );
         }
@@ -9959,7 +9959,7 @@ fn run_maintenance_gitea_incomplete_tree_escalates_without_filing() {
 #[test]
 fn run_maintenance_gitea_without_gate_stamp_escalates_without_filing() {
     // No gate stamp and no readable changelog on the branch: the
-    // worker records the gate run itself, the run is not proven,
+    // worker records the gate run itself, the run is unjudged,
     // and the worker escalates instead of handing a filing to
     // the submitter — the gateway is never called.
     struct CompletedExecutor;
@@ -9998,7 +9998,7 @@ fn run_maintenance_gitea_without_gate_stamp_escalates_without_filing() {
     match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
         WorkerOutcome::Escalated { reason, .. } => {
             assert!(
-                reason.contains("not proven"),
+                reason.contains("unjudged"),
                 "escalation names the unproven gate: {reason}"
             );
         }
@@ -12014,7 +12014,7 @@ fn external_completion_accepts_metered_tokens_and_model() {
 }
 
 #[test]
-fn muse_completion_missing_verdict_sidecar_is_not_proven() {
+fn muse_completion_missing_verdict_sidecar_is_unjudged() {
     assert!(!muse_completion_proven(&muse_completion(), None));
 }
 
@@ -12027,7 +12027,7 @@ fn muse_completion_matching_sidecar_is_proven() {
 }
 
 #[test]
-fn muse_completion_tree_mismatch_is_not_proven() {
+fn muse_completion_tree_mismatch_is_unjudged() {
     let sidecar = OcrVerdict::go(
         "different-tree".to_string(),
         "ocr-run-1".to_string(),
@@ -12039,14 +12039,14 @@ fn muse_completion_tree_mismatch_is_not_proven() {
 }
 
 #[test]
-fn muse_completion_worker_verdict_is_not_proven() {
+fn muse_completion_worker_verdict_is_unjudged() {
     let mut completion = muse_completion();
     completion.verdict = Some(test_verdict());
     assert!(!muse_completion_proven(&completion, Some(&test_verdict())));
 }
 
 #[test]
-fn muse_completion_unattested_step_is_not_proven() {
+fn muse_completion_unattested_step_is_unjudged() {
     let mut completion = muse_completion();
     completion.steps.rpmcrab = false;
     assert!(!muse_completion_proven(&completion, Some(&test_verdict())));

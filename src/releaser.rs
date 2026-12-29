@@ -11,7 +11,7 @@
 //! merged-repo gates (installcheck, build cycles, duplicated
 //! binaries, downgrade guard), judged by the forge from the
 //! request's single submit action; a request shape or read
-//! the gates cannot judge refuses not-proven. Decline, supersede,
+//! the gates cannot judge refuses unjudged. Decline, supersede,
 //! and rebuild judge from forge state reads and execute live
 //! when their gates pass. Disabled refuses without forge
 //! contact; dry-run records a would-do line and writes
@@ -357,7 +357,7 @@ impl ReleaserDecision {
     /// it may would-do or execute. Accept carries the
     /// merged-repo inventory; the other decisions judge
     /// from forge state. A missing required gate refuses
-    /// as not proven, never as judged.
+    /// as unjudged, never as judged.
     pub fn required_gates(&self) -> &'static [&'static str] {
         match self {
             ReleaserDecision::Accept { .. } => &ACCEPT_REQUIRED_GATES,
@@ -454,7 +454,7 @@ pub enum ReleaserRefusal {
     /// A gate could not judge the decision; the detail
     /// names the gate and its verdict detail. Unproven is
     /// a refusal, never a silent pass.
-    GateNotProven(String),
+    GateUnjudged(String),
     /// The decision data is invalid; the detail names why.
     Invalid(String),
 }
@@ -469,8 +469,8 @@ impl fmt::Display for ReleaserRefusal {
             ReleaserRefusal::GateFailed(detail) => {
                 write!(f, "releaser gate failed: {detail}")
             }
-            ReleaserRefusal::GateNotProven(detail) => {
-                write!(f, "releaser gate not proven: {detail}")
+            ReleaserRefusal::GateUnjudged(detail) => {
+                write!(f, "releaser gate unjudged: {detail}")
             }
             ReleaserRefusal::Invalid(detail) => write!(f, "invalid releaser decision: {detail}"),
         }
@@ -497,9 +497,9 @@ pub struct ReleaserWouldDo {
 /// unjudged never reads as judged. Disabled refuses
 /// whatever the gates said. Dry-run and live both require
 /// every required gate present and passing: a missing
-/// required gate refuses as not proven, a failed gate
-/// refuses as failed, and an unproven gate refuses as not
-/// proven, fail first when several stand. The returned
+/// required gate refuses as unjudged, a failed gate
+/// refuses as failed, and an unproven gate refuses as
+/// unjudged, fail first when several stand. The returned
 /// would-do line is the dry-run outcome; in live mode it
 /// is the permission [`run_decision`] executes under, and
 /// nothing here touches a forge. A caller that records
@@ -526,16 +526,16 @@ pub fn execute(
             }
             for required in decision.required_gates() {
                 if !gates.iter().any(|gate| gate.gate == *required) {
-                    return Err(ReleaserRefusal::GateNotProven(format!(
+                    return Err(ReleaserRefusal::GateUnjudged(format!(
                         "{required}: required gate verdict missing"
                     )));
                 }
             }
             if let Some(gate) = gates
                 .iter()
-                .find(|gate| gate.verdict == GateVerdictKind::NotProven)
+                .find(|gate| gate.verdict == GateVerdictKind::Unjudged)
             {
-                return Err(ReleaserRefusal::GateNotProven(format!(
+                return Err(ReleaserRefusal::GateUnjudged(format!(
                     "{}: {}",
                     gate.gate,
                     gate.detail.trim()
@@ -597,7 +597,7 @@ pub(crate) const ACCEPT_GATES: &[&str] = ACCEPT_REQUIRED_GATES.split_at(1).1;
 /// One gate's verdict on a decision, as recorded in the
 /// audit trail. [`judge_gates`] produces the verdicts for
 /// the gates it can read; the merged-repo accept gates
-/// judge not-proven there until their evidence is wired
+/// judge unjudged there until their evidence is wired
 /// to a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -607,8 +607,10 @@ pub enum GateVerdictKind {
     /// The gate judged the decision and it failed.
     Fail,
     /// The gate could not judge; the decision is unproven
-    /// under it, never a silent pass.
-    NotProven,
+    /// under it, never a silent pass. The alias reads audit
+    /// records written with the previous wire spelling.
+    #[serde(alias = "not-proven")]
+    Unjudged,
 }
 
 impl GateVerdictKind {
@@ -618,7 +620,7 @@ impl GateVerdictKind {
         match self {
             GateVerdictKind::Pass => "pass",
             GateVerdictKind::Fail => "fail",
-            GateVerdictKind::NotProven => "not-proven",
+            GateVerdictKind::Unjudged => "unjudged",
         }
     }
 }
@@ -1091,7 +1093,7 @@ pub fn judge_and_record(
 /// `SshObsClient` in `crate::credential_policy`, over the
 /// geectl typed leaves; tests drive a fake. Errors are
 /// plain strings naming the failure — a read error judges
-/// its gate not-proven, a write error records as a forge
+/// its gate unjudged, a write error records as a forge
 /// failure, and neither is ever a pass.
 pub trait ReleaserForge {
     /// The state name of request `request` (`new`,
@@ -1113,7 +1115,7 @@ pub trait ReleaserForge {
     /// `duplicated-binaries`, `downgrade-guard`) for
     /// request `request`, judged from forge evidence.
     /// [`judge_gates`] normalizes the set: a missing,
-    /// duplicated, or unknown gate judges not-proven,
+    /// duplicated, or unknown gate judges unjudged,
     /// never a pass the forge did not state.
     fn accept_gates(&self, request: &str) -> Vec<GateVerdict>;
     /// Execute a gate-passing decision on the forge.
@@ -1153,10 +1155,10 @@ fn verdict(gate: &str, kind: GateVerdictKind, detail: String) -> GateVerdict {
 /// Judge the required gates for `decision` from forge
 /// reads. Request-state gates pass only from a state the
 /// decision may act on; an unreadable request judges
-/// not-proven and a settled one fails. The merged-repo
+/// unjudged and a settled one fails. The merged-repo
 /// accept gates are the forge's request-scoped verdicts,
 /// normalized to exactly the required set. A `None`
-/// forge judges every gate not-proven
+/// forge judges every gate unjudged
 /// without contact, for the disabled mode.
 pub fn judge_gates(
     forge: Option<&dyn ReleaserForge>,
@@ -1166,7 +1168,7 @@ pub fn judge_gates(
         let Some(forge) = forge else {
             return verdict(
                 gate,
-                GateVerdictKind::NotProven,
+                GateVerdictKind::Unjudged,
                 format!("request {request} state not read: no forge contact"),
             );
         };
@@ -1183,7 +1185,7 @@ pub fn judge_gates(
             ),
             Err(error) => verdict(
                 gate,
-                GateVerdictKind::NotProven,
+                GateVerdictKind::Unjudged,
                 format!(
                     "request {request} state unreadable: {}",
                     clean_forge_error(&error)
@@ -1219,13 +1221,13 @@ pub fn judge_gates(
                 gates.push(match matches.as_slice() {
                     _ if unknown_stated => verdict(
                         gate,
-                        GateVerdictKind::NotProven,
+                        GateVerdictKind::Unjudged,
                         "forge stated an unknown gate verdict".to_string(),
                     ),
                     [only] => (*only).clone(),
                     [] => verdict(
                         gate,
-                        GateVerdictKind::NotProven,
+                        GateVerdictKind::Unjudged,
                         if forge.is_none() {
                             "merged-repo evidence not read: no forge contact".to_string()
                         } else if state_failed {
@@ -1236,7 +1238,7 @@ pub fn judge_gates(
                     ),
                     _ => verdict(
                         gate,
-                        GateVerdictKind::NotProven,
+                        GateVerdictKind::Unjudged,
                         "forge stated duplicate verdicts for this gate".to_string(),
                     ),
                 });
@@ -1266,7 +1268,7 @@ pub fn judge_gates(
             let gate = match forge {
                 None => verdict(
                     "rebuild-target",
-                    GateVerdictKind::NotProven,
+                    GateVerdictKind::Unjudged,
                     format!("{project}/{package} cell not read: no forge contact"),
                 ),
                 Some(forge) => match forge.rebuild_target(project, package, repository, arch) {
@@ -1286,7 +1288,7 @@ pub fn judge_gates(
                     ),
                     Err(error) => verdict(
                         "rebuild-target",
-                        GateVerdictKind::NotProven,
+                        GateVerdictKind::Unjudged,
                         format!(
                             "{project}/{package} cell unreadable: {}",
                             clean_forge_error(&error)
@@ -1313,7 +1315,7 @@ fn audit_append_reserve_ok(existing_len: u64) -> bool {
 /// `path`, returning the record persisted. Disabled
 /// records the refusal without forge contact (`forge` may
 /// be `None` only then; a dry-run or live decision with
-/// no forge judges every gate not-proven and refuses).
+/// no forge judges every gate unjudged and refuses).
 /// Dry-run records the would-do line. Live executes only
 /// with every required gate passing, then records the
 /// executed line; a forge error records as a refusal
@@ -1367,7 +1369,7 @@ pub fn run_decision(
         Ok(_) => {
             // Live with every required gate passing: the
             // forge is present, because gates judged
-            // without one are not-proven and refuse above.
+            // without one are unjudged and refuse above.
             // Passing gates were read from a forge, so one
             // is present; refuse rather than panic if a
             // future gate source breaks that invariant.
@@ -1546,7 +1548,7 @@ mod tests {
                 "{} with passing gates must permit live",
                 decision.kind()
             );
-            // A missing required gate refuses not-proven.
+            // A missing required gate refuses unjudged.
             assert!(
                 matches!(
                     execute(ReleaserMode::Live, &decision, &[]),
@@ -1561,7 +1563,7 @@ mod tests {
                 assert!(
                     matches!(
                         execute(ReleaserMode::Live, &decision, &gates),
-                        Err(ReleaserRefusal::GateNotProven(_))
+                        Err(ReleaserRefusal::GateUnjudged(_))
                     ),
                     "{} missing a required gate must refuse",
                     decision.kind()
@@ -1813,7 +1815,7 @@ mod tests {
         assert_eq!(mode, ReleaserMode::Live);
         assert!(matches!(
             execute(mode, &decision, &passing_gates()[..1]),
-            Err(ReleaserRefusal::GateNotProven(_))
+            Err(ReleaserRefusal::GateUnjudged(_))
         ));
         assert!(
             record_decision(1, mode, decision.clone(), passing_gates()).is_err(),
@@ -1821,6 +1823,20 @@ mod tests {
         );
         assert!(serde_json::from_str::<ReleaserMode>(r#""enabled""#).is_err());
         assert!(serde_json::from_str::<Role>(r#""admin""#).is_err());
+    }
+
+    #[test]
+    fn unjudged_verdict_kind_reads_the_previous_wire_spelling() {
+        // Audit records written before the rename carry the
+        // previous spelling; reading them gives the same
+        // verdict kind, and writing uses the current one.
+        let kind: GateVerdictKind = serde_json::from_str(r#""not-proven""#).unwrap();
+        assert_eq!(kind, GateVerdictKind::Unjudged);
+        assert_eq!(
+            serde_json::to_string(&GateVerdictKind::Unjudged).unwrap(),
+            r#""unjudged""#
+        );
+        assert_eq!(GateVerdictKind::Unjudged.label(), "unjudged");
     }
 
     #[test]
@@ -1836,7 +1852,7 @@ mod tests {
             },
             GateVerdict {
                 gate: "build-cycles".to_string(),
-                verdict: GateVerdictKind::NotProven,
+                verdict: GateVerdictKind::Unjudged,
                 detail: "no cycle evidence yet".to_string(),
             },
         ];
@@ -2067,11 +2083,11 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_refuses_when_a_gate_fails_or_is_not_proven() {
+    fn dry_run_refuses_when_a_gate_fails_or_is_unjudged() {
         // A would-do under a failed or unproven gate is
         // fail-open: dry-run judges only when every gate
         // passed, and the refusal is what the trail records.
-        for verdict in [GateVerdictKind::Fail, GateVerdictKind::NotProven] {
+        for verdict in [GateVerdictKind::Fail, GateVerdictKind::Unjudged] {
             let record = record_decision(
                 1,
                 ReleaserMode::DryRun,
@@ -2089,7 +2105,7 @@ mod tests {
                 record.outcome
             );
         }
-        // Fail stands before not-proven whatever the order,
+        // Fail stands before unjudged whatever the order,
         // and the recorded reason names the failing gate.
         let record = record_decision(
             2,
@@ -2098,7 +2114,7 @@ mod tests {
             vec![
                 GateVerdict {
                     gate: "build-cycles".to_string(),
-                    verdict: GateVerdictKind::NotProven,
+                    verdict: GateVerdictKind::Unjudged,
                     detail: "no cycle evidence yet".to_string(),
                 },
                 GateVerdict {
@@ -2462,7 +2478,7 @@ mod tests {
         .unwrap();
         assert!(matches!(record.outcome, DecisionOutcome::Refused { .. }));
         assert!(forge.executed.borrow().is_empty());
-        // Unreadable request: not-proven, no execution.
+        // Unreadable request: unjudged, no execution.
         let forge = forge_with(&[]);
         let record = run_decision(
             &path,
@@ -2525,7 +2541,7 @@ mod tests {
         .unwrap();
         assert!(matches!(record.outcome, DecisionOutcome::WouldDo { .. }));
         assert!(forge.executed.borrow().is_empty());
-        // No forge in live: gates not-proven, refusal.
+        // No forge in live: gates unjudged, refusal.
         let record = run_decision(
             &path,
             220,

@@ -638,7 +638,7 @@ pre-submit checks recorded in the single store; drop the shell /
 transfers: `rpmspec` and `%prep` execute package code, so they run
 only inside an OS-enforced sandbox — no network, read-only inputs,
 a fresh HOME, an empty env — and without a sandbox on the host they
-end UNKNOWN ("not proven on this host"), never GREEN. Reimplemented
+end UNKNOWN ("unjudged on this host"), never GREEN. Reimplemented
 in Rust: keeps the check list, the stamp semantics (exact-tree
 binding, separable sub-records, changelog-only carry rules) and the
 sandbox + UNKNOWN-on-no-sandbox rule as daemon pre-submit checks.
@@ -655,8 +655,8 @@ Also: the stamp exists only for osc checkouts (git checkouts have no
 stamp file, so nothing is stamped or deleted); `--review` /
 `--obs-build` are separate modes with their own `VERDICT` lines and
 exit codes 0/1/2/3/4, not part of the main run; and several gates can
-end UNKNOWN-not-red (rpmspec/%prep host limits), surfacing as "not
-proven on this host" on the verdict line — a daemon must not treat
+end UNKNOWN-not-red (rpmspec/%prep host limits), surfacing as
+"unjudged on this host" on the verdict line — a daemon must not treat
 that GREEN as fully proven.
 
 ## `scripts/target-gate.sh` + `scripts/pool-pr.sh` — Adapt, reimplemented in Rust
@@ -933,7 +933,7 @@ stay informational.").
   spec-cleaner, changelog-validate, changes-guard, changes-patches,
   build-summary, spec-notices, spec-header, spec-comments, patch-tags,
   changes-entry, source-binaries. A check that ends UNKNOWN (host
-  limits) is "not proven on this host", never green.
+  limits) is "unjudged on this host", never green.
 - `rpmspec` and `%prep` run only inside an OS-enforced sandbox (no
   network, read-only inputs, fresh HOME, empty env); without a
   sandbox on the host they end UNKNOWN, never GREEN.

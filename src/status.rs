@@ -2577,7 +2577,7 @@ fn batch_reservation_evidence(batch: &BatchRecord, data: &StatusData) -> BatchRe
 /// or project name would forge rows in the operator view.
 /// Absent legs read as a dash, never as proven: no stamp, no
 /// verdict, no pending filing, no spawn and no SR id are
-/// exactly the NOT-PROVEN shape the proof record must state.
+/// exactly the UNJUDGED shape the proof record must state.
 /// The escalation reason renders on the row, like the
 /// escalated section: the status word alone does not say why
 /// the batch waits on a human.

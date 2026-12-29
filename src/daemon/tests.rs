@@ -1306,7 +1306,7 @@ fn blocked_cancellation(throttle: bool, tripped: bool) {
     crate::pipeline::tests::muse_collect(&mut queue, &live, &mut Some(&mut observer));
     if throttle {
         // The throttled budget denies the fresh grader even
-        // at a zero estimate: the leg stays NOT-PROVEN and
+        // at a zero estimate: the leg stays UNJUDGED and
         // no filing records until the budget recovers.
         let foo = queue.find("foo").unwrap();
         assert!(

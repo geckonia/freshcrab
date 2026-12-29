@@ -731,16 +731,16 @@ impl<'a> SshObsClient<'a> {
 
 /// One accept gate verdict from a gate leg outcome: only
 /// a proven Pass passes; Fail fails; Unknown, Note, and
-/// Skipped judge not-proven, never a silent pass.
+/// Skipped judge unjudged, never a silent pass.
 fn accept_verdict(gate: &str, outcome: crate::gates::CheckOutcome) -> crate::releaser::GateVerdict {
     use crate::gates::CheckOutcome;
     use crate::releaser::GateVerdictKind;
     let (verdict, detail) = match outcome {
         CheckOutcome::Pass => (GateVerdictKind::Pass, "judged clean".to_string()),
         CheckOutcome::Fail { reason } => (GateVerdictKind::Fail, reason),
-        CheckOutcome::Unknown { reason } => (GateVerdictKind::NotProven, reason),
-        CheckOutcome::Note { detail } => (GateVerdictKind::NotProven, detail),
-        CheckOutcome::Skipped { reason } => (GateVerdictKind::NotProven, reason),
+        CheckOutcome::Unknown { reason } => (GateVerdictKind::Unjudged, reason),
+        CheckOutcome::Note { detail } => (GateVerdictKind::Unjudged, detail),
+        CheckOutcome::Skipped { reason } => (GateVerdictKind::Unjudged, reason),
     };
     crate::releaser::GateVerdict {
         gate: gate.to_string(),
@@ -763,25 +763,25 @@ fn accept_verdict_detail(
     verdict
 }
 
-fn accept_not_proven(detail: String) -> Vec<crate::releaser::GateVerdict> {
+fn accept_unjudged(detail: String) -> Vec<crate::releaser::GateVerdict> {
     crate::releaser::ACCEPT_GATES
         .iter()
         .map(|gate| crate::releaser::GateVerdict {
             gate: gate.to_string(),
-            verdict: crate::releaser::GateVerdictKind::NotProven,
+            verdict: crate::releaser::GateVerdictKind::Unjudged,
             detail: crate::releaser::clean_forge_error(&detail),
         })
         .collect()
 }
 
 /// Pair gate outcomes with [`crate::releaser::ACCEPT_GATES`]
-/// in order. A count mismatch refuses every gate not-proven
+/// in order. A count mismatch refuses every gate unjudged
 /// rather than dropping the unpaired gate.
 fn accept_verdicts(
     outcomes: Vec<(crate::gates::CheckOutcome, Option<String>)>,
 ) -> Vec<crate::releaser::GateVerdict> {
     if outcomes.len() != crate::releaser::ACCEPT_GATES.len() {
-        return accept_not_proven(format!(
+        return accept_unjudged(format!(
             "accept gate producer stated {} outcomes for {} gates",
             outcomes.len(),
             crate::releaser::ACCEPT_GATES.len()
@@ -865,7 +865,7 @@ fn duplicated_accept_outcome(
 /// action, several actions, a non-submit action, a submit
 /// naming no target, updatelink/makeoriginolder, cleanup
 /// of a non-home source) is not judgeable and refuses
-/// not-proven naming the shape.
+/// unjudged naming the shape.
 fn accept_action(
     request: &geectl::obs::Request,
 ) -> Result<(String, String, Option<String>, String, String), String> {
@@ -962,30 +962,30 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
         let shown = match self.show_request(request) {
             Ok(shown) => shown,
             Err(error) => {
-                return accept_not_proven(format!("request {request} unreadable: {error}"));
+                return accept_unjudged(format!("request {request} unreadable: {error}"));
             }
         };
         let (source_project, source_package, source_rev, target_project, target_package) =
             match accept_action(&shown) {
                 Ok(action) => action,
-                Err(detail) => return accept_not_proven(detail),
+                Err(detail) => return accept_unjudged(detail),
             };
         // The merged-repo evidence reads judge the
         // Factory staging accept; another target's
         // repository resolution is not judged here.
         if target_project != "openSUSE:Factory" {
-            return accept_not_proven(format!(
+            return accept_unjudged(format!(
                 "merged-repo gates judge openSUSE:Factory accepts; target {target_project} is not judged"
             ));
         }
         // Evidence reads address the current source tree;
         // accept lands the pinned revision. A pin that no
-        // longer carries current refuses not-proven.
+        // longer carries current refuses unjudged.
         if source_rev
             .as_deref()
             .is_none_or(|rev| rev.trim().is_empty())
         {
-            return accept_not_proven(format!(
+            return accept_unjudged(format!(
                 "request {request} names no pinned source revision; the judged tree cannot be bound to the accepted tree"
             ));
         }
@@ -996,12 +996,12 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
         ) {
             Ok(true) => {}
             Ok(false) => {
-                return accept_not_proven(format!(
+                return accept_unjudged(format!(
                     "request {request} pins a source revision that no longer carries current {source_project}/{source_package}; the pinned tree is not the judged tree"
                 ));
             }
             Err(error) => {
-                return accept_not_proven(format!(
+                return accept_unjudged(format!(
                     "request {request} source revision unreadable: {error}"
                 ));
             }
@@ -1406,7 +1406,7 @@ mod tests {
         });
         assert_eq!(calls, ["aaa"], "auth failure stops the search");
         let verdict = accept_verdict("duplicated-binaries", outcome);
-        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::NotProven);
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Unjudged);
         assert!(
             verdict.detail.contains("aaa") && verdict.detail.contains("openSUSE:Factory"),
             "inconclusive search keeps binary and project: {}",
@@ -1749,7 +1749,7 @@ mod tests {
             assert!(accept_action(&request(actions)).is_err());
         }
         // Gate details record bounded and format-stripped.
-        let verdicts = accept_not_proven(format!("bad\u{202e}detail{}", "x".repeat(600)));
+        let verdicts = accept_unjudged(format!("bad\u{202e}detail{}", "x".repeat(600)));
         assert!(verdicts.iter().all(|verdict| {
             verdict.detail.chars().count() <= 512 && !verdict.detail.contains('\u{202e}')
         }));
