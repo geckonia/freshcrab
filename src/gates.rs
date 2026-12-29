@@ -82,7 +82,8 @@
 //! recomputes the source validators over the expanded listing
 //! view (service-generated files under their plain names, every
 //! spec read) beside the source-policy judge (`_service`
-//! modes, stray generated files, `Name:`/spec/target match)
+//! modes, stray generated files; the registry remainder
+//! rules beside it)
 //! and the URL enforce comparison, runs the pinned
 //! spec-cleaner over every spec,
 //! reads OBS build state for `rpmspec`/`prep`/`build-summary`,
@@ -191,9 +192,12 @@ use geectl::changelog::validate::{ExpectedRefs, Rule};
 use geectl::changelog::{PackageSnapshot, ValidateOptions};
 use geectl::local_build::UrlDownloader;
 use geectl::validators::{
-    ByteContentValidator, ChangelogInputs, ChangelogValidator, CopyrightHolderValidator,
-    EffectivePackage, PatchesAppliedValidator, Severity, SourceFilesValidator, SourceUrlValidator,
-    SourceValidator, SpecShapeValidator, StaleChangesValidator, ValidationCtx, target_kind_for,
+    BaselibsValidator, ByteContentValidator, ChangelogInputs, ChangelogValidator,
+    CopyrightHolderValidator, EffectivePackage, ForbiddenFilesPathsValidator, NameTargetValidator,
+    PatchesAppliedValidator, RustServiceValidator, ServiceListingKind, ServicePolicy, Severity,
+    SourceFilesValidator, SourceUrlValidator, SourceValidator, SpecShapeValidator,
+    StaleChangesValidator, ValidationCtx, generated_service_entry, judge_service_listing,
+    target_kind_for,
 };
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
@@ -2024,12 +2028,31 @@ fn listing_package(
         pairs.entry(plain.to_string()).or_insert(content);
     }
     let view = EffectivePackage::new(pairs.into_iter().collect());
-    // The `_service` definition rides as bytes beside the
-    // byte evidence: the stale-changes validator reads the
-    // defined services from them (a `product_converter`
-    // service skips the rule), and a `_service` the snapshot
-    // did not read carries no bytes, so the rule reports
-    // itself skipped instead of guessing the defined set.
+    let bytes = listing_bytes(listing, local, byte_files);
+    if bytes.is_empty() {
+        view
+    } else {
+        view.with_file_bytes(bytes)
+    }
+}
+
+/// The byte view beside the name-and-content view: the byte
+/// evidence, plus the `_service` and `baselibs.conf` text the
+/// snapshot already read, as bytes for the registry rules
+/// that judge them (`RustServiceValidator`,
+/// `BaselibsValidator`). A `baselibs.conf` carried under
+/// more than one entry supplies bytes only when every copy
+/// was read identical; differing or unread copies withhold
+/// them, so the baselibs rule reports skipped instead of
+/// claiming one copy's references. A sole generated copy
+/// supplies bytes only when its service is defined. An
+/// unread `_service` or `baselibs.conf` likewise carries no
+/// bytes and its rule reports skipped, never a pass.
+fn listing_bytes(
+    listing: &BTreeMap<String, String>,
+    local: &PackageSnapshot,
+    byte_files: Option<&BTreeMap<String, Vec<u8>>>,
+) -> BTreeMap<String, Vec<u8>> {
     let mut bytes: BTreeMap<String, Vec<u8>> = byte_files
         .map(|bytes| {
             bytes
@@ -2045,11 +2068,90 @@ fn listing_package(
             .entry("_service".to_string())
             .or_insert_with(|| text.clone().into_bytes());
     }
-    if bytes.is_empty() {
-        view
-    } else {
-        view.with_file_bytes(bytes)
+    let baselibs_copies: Vec<&String> = listing
+        .keys()
+        .filter(|name| generated_plain_name(name).unwrap_or(name.as_str()) == "baselibs.conf")
+        .collect();
+    // Every copy read with identical bytes is unambiguous,
+    // plain or generated; differing or unread copies withhold
+    // the bytes and the rule reports skipped. A sole generated
+    // copy is effective only when its service is defined: an
+    // unread or malformed `_service` leaves the defined set
+    // unknown, so the generated copy claims no finding.
+    let copy_texts: Vec<Option<&String>> = baselibs_copies
+        .iter()
+        .map(|copy| {
+            local
+                .files
+                .get(copy.as_str())
+                .or_else(|| local.files.get("baselibs.conf"))
+        })
+        .collect();
+    let identical = copy_texts.len() > 1
+        && copy_texts.iter().all(|text| text.is_some())
+        && copy_texts.iter().all(|text| *text == copy_texts[0]);
+    let sole_generated_defined = match baselibs_copies.as_slice() {
+        [copy] => match generated_service_entry(copy) {
+            None => true,
+            Some((service, _)) => local.files.get("_service").is_some_and(|text| {
+                judge_service_listing(
+                    listing.keys().map(String::as_str),
+                    Some(text.as_bytes()),
+                    ServicePolicy::submission(ServiceListingKind::Obs),
+                )
+                .defined
+                .is_some_and(|defined| defined.contains(service))
+            }),
+        },
+        _ => false,
+    };
+    let identical_effective = identical
+        && baselibs_copies.iter().any(|copy| {
+            generated_service_entry(copy).is_none()
+                || local.files.get("_service").is_some_and(|text| {
+                    judge_service_listing(
+                        listing.keys().map(String::as_str),
+                        Some(text.as_bytes()),
+                        ServicePolicy::submission(ServiceListingKind::Obs),
+                    )
+                    .defined
+                    .is_some_and(|defined| {
+                        generated_service_entry(copy)
+                            .is_some_and(|(service, _)| defined.contains(service))
+                    })
+                })
+        });
+    if (identical_effective || sole_generated_defined)
+        && let Some(Some(text)) = copy_texts.first()
+    {
+        bytes
+            .entry("baselibs.conf".to_string())
+            .or_insert_with(|| (*text).clone().into_bytes());
     }
+    bytes
+}
+
+/// Whether a registry finding claims a judgement from a
+/// spec copy the duplicate judge read Unknown: a plain spec
+/// beside generated output of the same plain name with
+/// differing or unread bytes. The gates view collapses the
+/// duplicate to one entry, so the registry cannot see the
+/// ambiguity; findings from the ambiguous copy wait beside
+/// the duplicate unknown instead of proving a Fail.
+fn duplicate_ambiguous_finding(rule: &str, policy_unknowns: &[String]) -> bool {
+    matches!(
+        rule,
+        "name-target-mismatch"
+            | "files-forbidden-path"
+            | "rust-cargo-audit-missing"
+            | "rust-cargo-vendor-update"
+            | "rust-service-missing"
+            | "rust-service-unparsable"
+            | "baselibs-stale-package"
+            | "stale-changes-file"
+    ) && policy_unknowns
+        .iter()
+        .any(|unknown| unknown.contains("duplicate entries carry the plain name"))
 }
 
 /// Whether one `source-urls` skipped line is a pure skip: a
@@ -2089,16 +2191,13 @@ fn url_skip_is_pure(line: &str) -> bool {
 /// analysis; verification alone passes a dropped keyring
 /// vacuously), the stale-changes validator (a `.changes`
 /// naming no built (sub)package refuses; a rule the view
-/// cannot judge — unread or macro-bearing spec, unknown
-/// defined services beside a stale candidate, a multibuild
-/// flavour name — is unknown, never a pass), and
-/// the source-policy judge (the validator's `_service`
-/// mode/stray judgement folded in, `Name:`/spec/target
-/// match, and the
-/// ingested Factory rules: keyring count,
+/// cannot judge is unknown, never a pass), and the registry
+/// remainder rules, beside the source-policy judge (the
+/// validator's `_service` mode/stray judgement folded in),
+/// and the ingested Factory rules (keyring count,
 /// forbidden `%files` paths, `baselibs.conf` references,
-/// rust audit warnings), over the
-/// exact listing and snapshot. The downgrade leg judges
+/// rust audit, Name/target), over the exact listing and
+/// snapshot. The downgrade leg judges
 /// the submitted EVR against the target EVR on every
 /// target kind, Factory included, through the consumer
 /// policy over the validator's full-EVR judgement: the
@@ -2213,25 +2312,36 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     }
     if !local.files.keys().any(|name| is_spec_file(name)) {
         // A proven byte-content refusal stands beside the
-        // policy findings even with no spec to judge. The
-        // stale-changes validator runs here too: a spec the
-        // listing names but the snapshot did not read stands
-        // empty in the view, so its built names are unjudged
-        // and the rule reports skipped beside the no-spec
-        // unknown; a listing naming no spec at all is the
-        // rule's silent inapplicable case.
+        // policy findings even with no spec to judge, as do
+        // the registry remainder rules the view can judge
+        // (baselibs references, the Name/target stem over a
+        // generated spec the listing names); a rule the view
+        // cannot judge reports skipped and reads Unknown
+        // beside the no-spec reason, never a pass.
         let byte_view = listing_package(evidence.listing, local, evidence.byte_files);
-        let byte_pairs: Vec<(String, String)> = [
-            &ByteContentValidator as &dyn SourceValidator,
+        let ctx = ValidationCtx {
+            target_package: evidence.filing_package,
+            ..ValidationCtx::default()
+        };
+        let remainder: [&dyn SourceValidator; 6] = [
+            &ByteContentValidator,
             &StaleChangesValidator,
-        ]
-        .iter()
-        .flat_map(|validator| validator.validate(&byte_view, None, ValidationCtx::default()))
-        .filter(|finding| finding.severity == Severity::Error)
-        .map(|finding| (finding.rule.to_string(), finding.message.clone()))
-        .collect();
-        let stale_skipped =
-            StaleChangesValidator.skipped(&byte_view, None, ValidationCtx::default());
+            &BaselibsValidator,
+            &ForbiddenFilesPathsValidator,
+            &RustServiceValidator,
+            &NameTargetValidator,
+        ];
+        let byte_pairs: Vec<(String, String)> = remainder
+            .iter()
+            .flat_map(|validator| validator.validate(&byte_view, None, ctx))
+            .filter(|finding| finding.severity == Severity::Error)
+            .filter(|finding| !duplicate_ambiguous_finding(finding.rule, &policy.unknowns))
+            .map(|finding| (finding.rule.to_string(), finding.message.clone()))
+            .collect();
+        let remainder_skipped: Vec<String> = remainder
+            .iter()
+            .flat_map(|validator| validator.skipped(&byte_view, None, ctx))
+            .collect();
         if !policy.findings.is_empty()
             || !byte_pairs.is_empty()
             || !signing_delta.findings.is_empty()
@@ -2252,7 +2362,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                 .unknowns
                 .iter()
                 .chain(signing_delta.unknowns.iter())
-                .chain(stale_skipped.iter())
+                .chain(remainder_skipped.iter())
                 .map(String::as_str)
                 .collect();
             return CheckOutcome::Fail {
@@ -2262,7 +2372,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         let mut reasons = vec!["branch snapshot carries no spec to validate".to_string()];
         reasons.extend(policy.unknowns.iter().cloned());
         reasons.extend(signing_delta.unknowns.iter().cloned());
-        reasons.extend(stale_skipped.iter().cloned());
+        reasons.extend(remainder_skipped.iter().cloned());
         return CheckOutcome::Unknown {
             reason: reasons.join("; "),
         };
@@ -2309,7 +2419,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                     .map(|message| ("version-downgrade".to_string(), message.clone())),
             );
         }
-        let stale_skipped: Vec<String>;
+        let remainder_skipped: Vec<String>;
         // The registry validators over the proven view:
         // every listing name, with bytes only for the
         // files the snapshot read — an unread file stands
@@ -2338,27 +2448,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                 proven.entry(plain.to_string()).or_insert(content);
             }
             let new_files = EffectivePackage::new(proven.into_iter().collect());
-            // The `_service` bytes ride as in
-            // `listing_package`, so the stale-changes
-            // validator judges the defined services the
-            // snapshot read and reports skipped over an
-            // unread definition.
-            let mut bytes: BTreeMap<String, Vec<u8>> = evidence
-                .byte_files
-                .map(|bytes| {
-                    bytes
-                        .iter()
-                        .map(|(name, bytes)| (name.clone(), bytes.clone()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if evidence.listing.contains_key("_service")
-                && let Some(text) = local.files.get("_service")
-            {
-                bytes
-                    .entry("_service".to_string())
-                    .or_insert_with(|| text.clone().into_bytes());
-            }
+            let bytes = listing_bytes(evidence.listing, local, evidence.byte_files);
             let new_files = if bytes.is_empty() {
                 new_files
             } else {
@@ -2372,12 +2462,22 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             };
             let ctx = ValidationCtx {
                 target_kind: evidence.target_project.map(target_kind_for),
+                target_package: evidence.filing_package,
                 downloader: evidence.url_downloader,
                 committed: Some(&committed),
                 ..ValidationCtx::default()
             };
             let spec_unread = unread.iter().any(|name| is_spec_file(name));
-            stale_skipped = StaleChangesValidator.skipped(&new_files, base_files.as_ref(), ctx);
+            remainder_skipped = [
+                &StaleChangesValidator as &dyn SourceValidator,
+                &BaselibsValidator,
+                &ForbiddenFilesPathsValidator,
+                &RustServiceValidator,
+                &NameTargetValidator,
+            ]
+            .iter()
+            .flat_map(|validator| validator.skipped(&new_files, base_files.as_ref(), ctx))
+            .collect();
             pairs.extend(
                 [
                     &CopyrightHolderValidator as &dyn SourceValidator,
@@ -2386,6 +2486,10 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                     &ByteContentValidator,
                     &SpecShapeValidator,
                     &StaleChangesValidator,
+                    &BaselibsValidator,
+                    &ForbiddenFilesPathsValidator,
+                    &RustServiceValidator,
+                    &NameTargetValidator,
                     &SourceUrlValidator,
                 ]
                 .iter()
@@ -2399,6 +2503,12 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                 // and the rule's skipped line names the
                 // unjudged remainder instead.
                 .filter(|finding| !(spec_unread && finding.rule == "stale-changes-file"))
+                // A baselibs reference is proven stale only
+                // over every spec: an unread spec could build
+                // the named package, so the finding waits and
+                // the unread remainder reads Unknown instead.
+                .filter(|finding| !(spec_unread && finding.rule == "baselibs-stale-package"))
+                .filter(|finding| !duplicate_ambiguous_finding(finding.rule, &policy.unknowns))
                 // An unread spec stands empty in the proven
                 // view: its missing-Name/Version shape
                 // findings are artifacts of the empty bytes,
@@ -2414,7 +2524,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         if !pairs.is_empty() {
             let mut unknowns: Vec<String> = policy.unknowns.clone();
             unknowns.extend(signing_delta.unknowns.iter().cloned());
-            unknowns.extend(stale_skipped.iter().cloned());
+            unknowns.extend(remainder_skipped.iter().cloned());
             unknowns.push(format!(
                 "branch listing carries spec/changes the snapshot did not read: {}",
                 unread.join(", ")
@@ -2428,7 +2538,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         }
         let mut reasons = policy.unknowns.clone();
         reasons.extend(signing_delta.unknowns.iter().cloned());
-        reasons.extend(stale_skipped.iter().cloned());
+        reasons.extend(remainder_skipped.iter().cloned());
         reasons.push(format!(
             "branch listing carries spec/changes the snapshot did not read: {}",
             unread.join(", ")
@@ -2447,6 +2557,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     };
     let ctx = ValidationCtx {
         target_kind,
+        target_package: evidence.filing_package,
         downloader: evidence.url_downloader,
         committed: Some(&committed),
         ..ValidationCtx::default()
@@ -2458,6 +2569,10 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         &ByteContentValidator,
         &SpecShapeValidator,
         &StaleChangesValidator,
+        &BaselibsValidator,
+        &ForbiddenFilesPathsValidator,
+        &RustServiceValidator,
+        &NameTargetValidator,
         &SourceUrlValidator,
     ]
     .iter()
@@ -2491,6 +2606,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     let mut pairs: Vec<(String, String)> = findings
         .iter()
         .filter(|finding| finding.severity == Severity::Error)
+        .filter(|finding| !duplicate_ambiguous_finding(finding.rule, &policy.unknowns))
         .map(|finding| (finding.rule.to_string(), finding.message.clone()))
         .collect();
     pairs.extend(
@@ -2511,20 +2627,24 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             .iter()
             .map(|(rule, message)| (rule.to_string(), message.clone())),
     );
-    // A patches-applied, spec-shape, byte-content, or
-    // stale-changes rule the scan could not judge is
-    // unknown, never a silent pass beside the findings
-    // that did run. The byte rules skip when the evidence
-    // carries no bytes for a byte-judged file, or a
-    // zip/signature shape cannot be classified; the
-    // stale-changes rule skips over an unread or
-    // macro-bearing spec, unknown defined services beside
-    // a stale candidate, or a multibuild flavour name.
+    // A registry rule the scan could not judge is unknown,
+    // never a silent pass beside the findings that did run:
+    // the byte rules skip when the evidence carries no
+    // bytes for a byte-judged file or a zip/signature shape
+    // cannot be classified, and the stale-changes, baselibs,
+    // forbidden %files, rust-service, and name-target rules
+    // skip over unread or macro-bearing specs, unknown
+    // defined services, unread bytes, an inexact spec
+    // context, or no filing package named.
     let shape_skipped: Vec<String> = [
         &PatchesAppliedValidator as &dyn SourceValidator,
         &SpecShapeValidator,
         &ByteContentValidator,
         &StaleChangesValidator,
+        &BaselibsValidator,
+        &ForbiddenFilesPathsValidator,
+        &RustServiceValidator,
+        &NameTargetValidator,
     ]
     .iter()
     .flat_map(|validator| validator.skipped(&new_files, base_files.as_ref(), ctx))

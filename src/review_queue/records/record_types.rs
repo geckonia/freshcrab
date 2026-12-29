@@ -2690,6 +2690,22 @@ pub(crate) fn read_effective_package(
             files.push((entry.name.clone(), text));
         }
     }
+    // The `_service` and `baselibs.conf` text already read
+    // rides as bytes for the registry rules that judge
+    // them (rust-service, baselibs): without bytes those
+    // rules report skipped, and a skip the grading reads
+    // unknown must name a real unread file, not a read one
+    // whose bytes never reached the view. Every copy rides
+    // under its raw name; differing duplicate copies drop
+    // below, so no copy's references are claimed while
+    // which copy is effective is unjudged.
+    if side == "source" {
+        for (name, text) in &files {
+            if name == "_service" || plain_name(name) == "baselibs.conf" {
+                byte_files.push((name.clone(), text.clone().into_bytes()));
+            }
+        }
+    }
     // Duplicate byte-judged copies under one plain name
     // collapse to one effective file: differing copies
     // carry no bytes into the view, so the byte rule
@@ -2799,7 +2815,8 @@ pub(crate) fn guarded_source_policy(
 
 /// Whether a registry skip line names a rule the run could
 /// not judge, as the daemon leg reads it: a patches-applied,
-/// spec-shape, byte-content, or stale-changes skip is
+/// spec-shape, byte-content, stale-changes, baselibs,
+/// forbidden-%files, rust-service, or name-target skip is
 /// unknown on both paths, never clean beside the rules
 /// that did run. Other recorded skips (an authorized
 /// downgrade, a first submission) are decisions, not
@@ -2810,6 +2827,10 @@ pub(crate) fn unjudged_validator_skip(skip: &str) -> bool {
         "spec-shape",
         "byte-content",
         "stale-changes",
+        "baselibs",
+        "forbidden-files-paths",
+        "rust-service",
+        "name-target",
     ]
     .iter()
     .any(|rule| skip.contains(rule))
@@ -2998,10 +3019,31 @@ pub(crate) fn read_validator_signal(
         // submission is a finding, never clean-with-skip.
         // The view carries the byte files read above; a
         // failed byte read already returned unknown.
+        // The baselibs and name-target registry rules judge
+        // spec-less too: a baselibs.conf reference beside no
+        // spec is unjudged (no built set), never clean, and
+        // a generated stem spec the view names plain judges
+        // its Name against the target. The name-target rule
+        // is silent over a truly spec-less view.
+        let ctx = ValidationCtx {
+            target_package: Some(target_package),
+            ..ValidationCtx::default()
+        };
         let byte_run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let remainder: [&dyn SourceValidator; 3] = [
+                &ByteContentValidator,
+                &BaselibsValidator,
+                &NameTargetValidator,
+            ];
             (
-                ByteContentValidator.validate(&source_view, None, ValidationCtx::default()),
-                ByteContentValidator.skipped(&source_view, None, ValidationCtx::default()),
+                remainder
+                    .iter()
+                    .flat_map(|validator| validator.validate(&source_view, None, ctx))
+                    .collect::<Vec<_>>(),
+                remainder
+                    .iter()
+                    .flat_map(|validator| validator.skipped(&source_view, None, ctx))
+                    .collect::<Vec<_>>(),
             )
         }));
         let (byte_findings, byte_skipped) = match byte_run {
@@ -3159,6 +3201,7 @@ pub(crate) fn read_validator_signal(
     let registry = ValidatorRegistry::new();
     let ctx = ValidationCtx {
         target_kind: Some(target_kind_for(target_project)),
+        target_package: Some(target_package),
         downloader: None,
         committed: None,
         ..ValidationCtx::default()
@@ -3177,22 +3220,10 @@ pub(crate) fn read_validator_signal(
         let mut findings = registry.run(&source_view, target_view.as_ref(), ctx);
         let mut skipped: Vec<String> = registry.skipped(&source_view, target_view.as_ref(), ctx);
         // The `_service` bytes ride the view for the
-        // stale-changes validator's defined-service read.
-        // The registry rust-service rule over the same
-        // bytes is not adopted in review grading: the
-        // policy judge's rust audit warnings are the
-        // grading's rust verdict, so the registry rule's
-        // findings and skips do not ride beside them.
-        findings.retain(|finding| {
-            !matches!(
-                finding.rule,
-                "rust-cargo-audit-missing"
-                    | "rust-cargo-vendor-update"
-                    | "rust-service-missing"
-                    | "rust-service-unparsable"
-            )
-        });
-        skipped.retain(|skip| !skip.starts_with("skipped: rust-service:"));
+        // stale-changes validator's defined-service read
+        // and the registry rust-service rule over the same
+        // bytes: both are adopted in review grading, and
+        // a rust skip reads unknown beside the findings.
         let downgrade = judge_downgrade(
             source_view.files(),
             target_view.as_ref().map(|view| view.files()),
@@ -3271,13 +3302,13 @@ pub(crate) fn read_validator_signal(
         }
     };
     // The source-policy judge beside the registry: the
-    // validator's `_service` mode/stray judgement folded in
-    // and the Name/spec/target match, over the raw listing
-    // files (the validator view names generated output
-    // plain, which would hide the generated entries from
-    // the stray rule; the registry arm therefore runs with
-    // no service policy and records its skip, the policy
-    // judge being the arm that judged the raw listing). The registry's
+    // validator's `_service` mode/stray judgement folded in,
+    // over the raw listing files (the validator view
+    // names generated output plain, which would hide the
+    // generated entries from the stray rule; the registry arm
+    // therefore runs with no service policy and records its
+    // skip, the policy judge being the arm that judged the
+    // raw listing). The registry's
     // byte-content rules judge the source view's byte files
     // read above; a byte read that failed already returned
     // unknown, and a byte-content skip (corrupt zip,
@@ -3311,6 +3342,29 @@ pub(crate) fn read_validator_signal(
             );
         }
     };
+    // A duplicate plain name with differing copies is
+    // unjudged: remainder findings claimed from one copy
+    // (the rust rule scans every copy) wait beside the
+    // duplicate unknown instead of proving an error.
+    if policy
+        .unknowns
+        .iter()
+        .any(|unknown| unknown.contains("duplicate entries carry the plain name"))
+    {
+        findings.retain(|finding| {
+            !matches!(
+                finding.rule,
+                "name-target-mismatch"
+                    | "files-forbidden-path"
+                    | "rust-cargo-audit-missing"
+                    | "rust-cargo-vendor-update"
+                    | "rust-service-missing"
+                    | "rust-service-unparsable"
+                    | "baselibs-stale-package"
+                    | "stale-changes-file"
+            )
+        });
+    }
     let mut skipped = skipped;
     skipped.extend(
         policy

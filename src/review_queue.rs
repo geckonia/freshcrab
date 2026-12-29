@@ -324,8 +324,8 @@ use geectl::pull_request::{
     ReviewComment, ReviewOpinion,
 };
 use geectl::validators::{
-    ByteContentValidator, EffectivePackage, SourceValidator, ValidationCtx, ValidatorRegistry,
-    target_kind_for,
+    BaselibsValidator, ByteContentValidator, EffectivePackage, NameTargetValidator,
+    SourceValidator, ValidationCtx, ValidatorRegistry, target_kind_for,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

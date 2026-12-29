@@ -1308,7 +1308,7 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   completion is a claim, not evidence. The daemon recomputes the
   source validators and changelog validation through geectl typed
   surfaces beside the source-policy judge (`_service` modes,
-  stray generated files, `Name:`/spec/target match) and the
+  stray generated files; registry remainder rules beside it) and the
   URL enforce download comparison, over the expanded listing
   view (service-generated
   files under their plain names, so a generated tarball

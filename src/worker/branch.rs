@@ -573,8 +573,8 @@ pub(crate) fn filing_for_maintenance_gitea(
 /// keyrings. The suffix set mirrors the validator's
 /// byte-content set (its exported `is_byte_judged_file`
 /// additionally names `baselibs.conf` and `_service`, which
-/// freshcrab judges through the source-policy text view, not
-/// the byte view); drift fails closed — a byte-judged file
+/// ride the registry byte view beside this set); drift
+/// fails closed — a byte-judged file
 /// this set misses reports skipped in the validator and the
 /// source leg reads Unknown, never Pass. Signed payloads
 /// ride beside this set through the validator's own
