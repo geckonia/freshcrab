@@ -845,9 +845,8 @@ pub struct Config {
     /// The releaser role mode (`releaser_mode:`): disabled
     /// by default, dry-run turns gate-passing typed
     /// decisions into would-do lines and writes nothing to
-    /// the forge, and live executes gate-passing decline,
-    /// supersede, and rebuild decisions (accept refuses
-    /// until the merged-repo gates are wired; see
+    /// the forge, and live executes gate-passing accept,
+    /// decline, supersede, and rebuild decisions (see
     /// `crate::releaser` and `docs/releaser.md`). A config
     /// reload may move only toward disabled; enabling a
     /// less-safe mode takes a restart (see `ModeBoundary`).

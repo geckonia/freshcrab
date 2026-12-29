@@ -9,9 +9,9 @@
 //! the [`ReleaserForge`] seam only in live mode with every
 //! required gate passing. Accept additionally requires the
 //! merged-repo gates (installcheck, build cycles, duplicated
-//! binaries, downgrade guard); their evidence is not wired to
-//! a request yet, so an accept judges not-proven and refuses
-//! in every mode until that wiring lands. Decline, supersede,
+//! binaries, downgrade guard), judged by the forge from the
+//! request's single submit action; a request shape or read
+//! the gates cannot judge refuses not-proven. Decline, supersede,
 //! and rebuild judge from forge state reads and execute live
 //! when their gates pass. Disabled refuses without forge
 //! contact; dry-run records a would-do line and writes
@@ -1099,6 +1099,14 @@ pub trait ReleaserForge {
         repository: &str,
         arch: &str,
     ) -> Result<bool, String>;
+    /// The four merged-repo accept gate verdicts
+    /// (`installcheck`, `build-cycles`,
+    /// `duplicated-binaries`, `downgrade-guard`) for
+    /// request `request`, judged from forge evidence.
+    /// [`judge_gates`] normalizes the set: a missing,
+    /// duplicated, or unknown gate judges not-proven,
+    /// never a pass the forge did not state.
+    fn accept_gates(&self, request: &str) -> Vec<GateVerdict>;
     /// Execute a gate-passing decision on the forge.
     fn execute_decision(&self, decision: &ReleaserDecision) -> Result<(), String>;
 }
@@ -1137,11 +1145,9 @@ fn verdict(gate: &str, kind: GateVerdictKind, detail: String) -> GateVerdict {
 /// reads. Request-state gates pass only from a state the
 /// decision may act on; an unreadable request judges
 /// not-proven and a settled one fails. The merged-repo
-/// accept gates judge not-proven: their evidence
-/// (installcheck, build cycles, duplicated binaries,
-/// downgrade guard over the merged repo) is not wired to
-/// a request yet, so an accept refuses fail-closed until
-/// it is. A `None` forge judges every gate not-proven
+/// accept gates are the forge's request-scoped verdicts,
+/// normalized to exactly the required set. A `None`
+/// forge judges every gate not-proven
 /// without contact, for the disabled mode.
 pub fn judge_gates(
     forge: Option<&dyn ReleaserForge>,
@@ -1179,17 +1185,36 @@ pub fn judge_gates(
     match decision {
         ReleaserDecision::Accept { request } => {
             let mut gates = vec![state_gate("request-state", request, &["new", "review"])];
+            let stated = forge.map(|forge| forge.accept_gates(request));
             for gate in [
                 "installcheck",
                 "build-cycles",
                 "duplicated-binaries",
                 "downgrade-guard",
             ] {
-                gates.push(verdict(
-                    gate,
-                    GateVerdictKind::NotProven,
-                    "merged-repo evidence is not wired to a request yet".to_string(),
-                ));
+                let matches: Vec<&GateVerdict> = stated
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|verdict| verdict.gate == gate)
+                    .collect();
+                gates.push(match matches.as_slice() {
+                    [only] => (*only).clone(),
+                    [] => verdict(
+                        gate,
+                        GateVerdictKind::NotProven,
+                        if forge.is_none() {
+                            "merged-repo evidence not read: no forge contact".to_string()
+                        } else {
+                            "forge stated no verdict for this gate".to_string()
+                        },
+                    ),
+                    _ => verdict(
+                        gate,
+                        GateVerdictKind::NotProven,
+                        "forge stated duplicate verdicts for this gate".to_string(),
+                    ),
+                });
             }
             gates
         }
@@ -1416,10 +1441,7 @@ pub fn status_section(mode: ReleaserMode) -> String {
     let execution = match mode {
         ReleaserMode::Disabled => "refused (role disabled)",
         ReleaserMode::DryRun => "dry-run only (would-do, no writes)",
-        ReleaserMode::Live => {
-            "live (gate-passing decline, supersede, rebuild execute; accept refuses \
-             until the merged-repo gates are wired)"
-        }
+        ReleaserMode::Live => "live (gate-passing accept, decline, supersede, rebuild execute)",
     };
     format!(
         "== releaser ==\nrole: {}\nmode: {}\nexecution: {execution}\ndecisions: accept, decline, supersede, rebuild (typed, gate-bound, audited)\n",
@@ -2241,7 +2263,7 @@ mod tests {
         );
         let section = status_section(ReleaserMode::Live);
         assert!(section.contains("mode: live\n"), "{section}");
-        assert!(section.contains("accept refuses"), "{section}");
+        assert!(section.contains("gate-passing accept"), "{section}");
         assert!(section.contains("gate-bound, audited"), "{section}");
     }
 
@@ -2251,6 +2273,7 @@ mod tests {
         target: Option<Result<bool, String>>,
         executed: std::cell::RefCell<Vec<String>>,
         execute_error: Option<String>,
+        accept: Vec<GateVerdict>,
         reads: std::cell::Cell<usize>,
     }
 
@@ -2272,6 +2295,10 @@ mod tests {
             self.reads.set(self.reads.get() + 1);
             self.target.clone().unwrap_or(Ok(false))
         }
+        fn accept_gates(&self, _request: &str) -> Vec<GateVerdict> {
+            self.reads.set(self.reads.get() + 1);
+            self.accept.clone()
+        }
         fn execute_decision(&self, decision: &ReleaserDecision) -> Result<(), String> {
             if let Some(error) = &self.execute_error {
                 return Err(error.clone());
@@ -2288,6 +2315,19 @@ mod tests {
                 .map(|(id, state)| (id.to_string(), Ok(state.to_string())))
                 .collect(),
             target: Some(Ok(true)),
+            accept: [
+                "installcheck",
+                "build-cycles",
+                "duplicated-binaries",
+                "downgrade-guard",
+            ]
+            .iter()
+            .map(|gate| GateVerdict {
+                gate: gate.to_string(),
+                verdict: GateVerdictKind::Pass,
+                detail: "judged clean".to_string(),
+            })
+            .collect(),
             ..FakeForge::default()
         }
     }
@@ -2297,11 +2337,12 @@ mod tests {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("releaser-audit.jsonl");
         let forge = forge_with(&[("123", "review"), ("124", "new")]);
-        // Decline, supersede, and rebuild execute live.
+        // All four decisions execute live gate-passing.
         for (at, decision) in [
             (100, sample_decisions().remove(1)),
             (160, sample_decisions().remove(2)),
             (220, sample_decisions().remove(3)),
+            (280, sample_decisions().remove(0)),
         ] {
             let record =
                 run_decision(&path, at, ReleaserMode::Live, None, decision, Some(&forge)).unwrap();
@@ -2313,27 +2354,46 @@ mod tests {
         }
         assert_eq!(
             *forge.executed.borrow(),
-            vec!["decline", "supersede", "rebuild"]
+            vec!["decline", "supersede", "rebuild", "accept"]
         );
-        assert_eq!(load_audit_records(&path).unwrap().len(), 3);
-        // Accept refuses: the merged-repo gates judge
-        // not-proven, and nothing executes.
-        let record = run_decision(
-            &path,
-            280,
-            ReleaserMode::Live,
-            None,
-            sample_decisions().remove(0),
-            Some(&forge),
-        )
-        .unwrap();
-        assert!(
-            matches!(&record.outcome, DecisionOutcome::Refused { reason }
-                if reason.contains("installcheck")),
-            "{:?}",
-            record.outcome
-        );
-        assert_eq!(forge.executed.borrow().len(), 3);
+        assert_eq!(load_audit_records(&path).unwrap().len(), 4);
+        // A forge stating no, duplicate, or failing
+        // merged-repo verdicts refuses accept: the
+        // normalization never invents a pass.
+        for accept in [
+            Vec::new(),
+            vec![
+                GateVerdict {
+                    gate: "installcheck".to_string(),
+                    verdict: GateVerdictKind::Pass,
+                    detail: "clean".to_string(),
+                };
+                2
+            ],
+            vec![GateVerdict {
+                gate: "installcheck".to_string(),
+                verdict: GateVerdictKind::Fail,
+                detail: "unresolved requirement".to_string(),
+            }],
+        ] {
+            let mut forge = forge_with(&[("123", "review")]);
+            forge.accept = accept;
+            let record = run_decision(
+                &path,
+                340,
+                ReleaserMode::Live,
+                None,
+                sample_decisions().remove(0),
+                Some(&forge),
+            )
+            .unwrap();
+            assert!(
+                matches!(record.outcome, DecisionOutcome::Refused { .. }),
+                "{:?}",
+                record.outcome
+            );
+            assert!(forge.executed.borrow().is_empty());
+        }
     }
 
     #[test]

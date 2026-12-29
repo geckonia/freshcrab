@@ -21,10 +21,9 @@ is no autonomous daemon decision source yet.
   gate refuses instead, fail first when several stand.
   Nothing is accepted, declined, superseded, or rebuilt on
   a forge.
-- `live`: a gate-passing decline, supersede, or rebuild
-  executes through the geectl typed surface. Accept
-  refuses in every mode until its merged-repo gates are
-  wired (below).
+- `live`: a gate-passing accept, decline, supersede, or
+  rebuild executes through the geectl typed surface.
+  Accept never forces past open reviews.
 
 An absent `releaser_mode` key is `disabled`; a present
 empty or unknown value refuses at load like any config typo.
@@ -47,7 +46,7 @@ freshcrab --live releaser decline --request 123 --reason "does not build"
 freshcrab --live releaser supersede --request 123 --by 124
 freshcrab --live releaser rebuild --project openSUSE:Factory \
     --package foo --repository standard --arch x86_64
-freshcrab releaser accept --request 123   # refuses: gates not wired
+freshcrab --live releaser accept --request 123
 ```
 
 Each kind requires exactly its own fields; a missing or
@@ -63,9 +62,14 @@ it may would-do or execute:
 
 - accept: `request-state` (new or review) plus the
   merged-repo inventory — `installcheck`, `build-cycles`,
-  `duplicated-binaries`, `downgrade-guard`. The merged-repo
-  evidence is not wired to a request yet, so those gates
-  judge not-proven and an accept refuses fail-closed.
+  `duplicated-binaries`, `downgrade-guard` — judged from
+  the request's single submit action: the candidate build
+  in its source project against the target project it
+  lands in, with the config `build_cycle_allowlist` and
+  `downgrade_overrides` as the operator policy. A request
+  shape the gates cannot judge (several actions, a
+  non-submit action, no target) or an unreadable evidence
+  read judges not-proven and refuses fail-closed.
 - decline: `request-state` (new or review).
 - supersede: `request-state` (new, review, or declined)
   and `superseding-request-state` (new, review, or
@@ -140,6 +144,5 @@ These are config and store reads; the tab offers no action.
 
 ## Not wired yet
 
-Accept execution (the merged-repo gate wiring), an
-autonomous daemon decision source, and live execution
+An autonomous daemon decision source and live execution
 against a real OBS instance are not wired yet.
