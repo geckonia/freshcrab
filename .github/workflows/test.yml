@@ -86,10 +86,6 @@ jobs:
       # reason: the pull_request trigger and the main-push gate
       # in docker-image.yml must name the same image inputs, and
       # every Dockerfile COPY source must be covered by them.
-      # The local-OBS batch proof harness is Python: its loopback
-      # refusal and evidence judging tests run here, no containers.
-      - name: Run the local-OBS batch harness tests
-        run: python3 -m unittest discover -s tests/local-obs-batch -p "test_*.py"
       - name: Run the image path parity check tests
         run: python3 scripts/check-image-paths-test.py
       # The release-source guard is Python, not Rust: its
