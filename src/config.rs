@@ -1367,9 +1367,8 @@ impl Config {
     /// sweep instead — only for git-maintained releases
     /// (16.0/16.1), whose composition the leaf reads; an
     /// implemented release with no proven maintained set
-    /// would still need the explicit list. `leap_cves`
-    /// without a Leap
-    /// target is refused: nothing would read the list.
+    /// would still need the explicit list. `leap_cves` without
+    /// a Leap target is refused: nothing would read the list.
     pub fn validate_targets(&self, testing: bool) -> Result<Vec<Target>, String> {
         if self.targets.is_empty() {
             return Err("targets: must list at least one target".to_string());

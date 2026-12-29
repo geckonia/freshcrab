@@ -1259,8 +1259,8 @@ impl<'a> Watcher<'a> {
         // the spec and changelog read there, not in the
         // Leap project most maintained packages do not
         // exist in. Empty on every other path (Factory, an
-        // OBS-incident Leap release, an unjudgeable set):
-        // the target's own project is read, as before.
+        // unjudgeable set): the target's own project is read,
+        // as before.
         component_projects: &[String],
     ) -> Result<PackageCheck, WatchError> {
         // An unmaintained Leap release fails loudly before any
