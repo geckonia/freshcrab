@@ -742,11 +742,40 @@ fn accept_verdict(gate: &str, outcome: crate::gates::CheckOutcome) -> crate::rel
         CheckOutcome::Note { detail } => (GateVerdictKind::NotProven, detail),
         CheckOutcome::Skipped { reason } => (GateVerdictKind::NotProven, reason),
     };
+    // Bounded, control-stripped detail: a raw forge
+    // reason must still record as one auditable line.
+    let detail: String = detail
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(512)
+        .collect();
     crate::releaser::GateVerdict {
         gate: gate.to_string(),
         verdict,
-        detail,
+        detail: if detail.trim().is_empty() {
+            "no readable detail".to_string()
+        } else {
+            detail
+        },
     }
+}
+
+fn accept_verdict_detail(
+    gate: &str,
+    outcome: crate::gates::CheckOutcome,
+    pass_detail: Option<String>,
+) -> crate::releaser::GateVerdict {
+    let mut verdict = accept_verdict(gate, outcome);
+    if verdict.verdict == crate::releaser::GateVerdictKind::Pass
+        && let Some(detail) = pass_detail
+    {
+        verdict.detail = detail
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(512)
+            .collect();
+    }
+    verdict
 }
 
 fn accept_not_proven(detail: String) -> Vec<crate::releaser::GateVerdict> {
@@ -772,7 +801,7 @@ fn accept_not_proven(detail: String) -> Vec<crate::releaser::GateVerdict> {
 /// not-proven naming the shape.
 fn accept_action(
     request: &geectl::obs::Request,
-) -> Result<(String, String, String, String), String> {
+) -> Result<(String, String, Option<String>, String, String), String> {
     let [action] = request.actions.as_slice() else {
         return Err(format!(
             "request {} carries {} actions; releaser accept judges a single submit action",
@@ -784,12 +813,14 @@ fn accept_action(
         geectl::obs::RequestAction::Submit {
             source_project,
             source_package,
+            source_rev,
             target_project: Some(target_project),
             target_package,
             ..
         } => Ok((
             source_project.clone(),
             source_package.clone(),
+            source_rev.clone(),
             target_project.clone(),
             target_package
                 .clone()
@@ -841,21 +872,66 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                 return accept_not_proven(format!("request {request} unreadable: {error}"));
             }
         };
-        let (source_project, source_package, target_project, target_package) =
+        let (source_project, source_package, source_rev, target_project, target_package) =
             match accept_action(&shown) {
                 Ok(action) => action,
                 Err(detail) => return accept_not_proven(detail),
             };
+        // The merged-repo evidence reads judge the
+        // Factory staging accept; another target's
+        // repository resolution is not judged here.
+        if target_project != "openSUSE:Factory" {
+            return accept_not_proven(format!(
+                "merged-repo gates judge openSUSE:Factory accepts; target {target_project} is not judged"
+            ));
+        }
+        // Evidence reads address the current source tree;
+        // accept lands the pinned revision. A pin that no
+        // longer carries current refuses not-proven.
+        match self.source_revision_carries_current(
+            &source_project,
+            &source_package,
+            source_rev.as_deref(),
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                return accept_not_proven(format!(
+                    "request {request} pins a source revision that no longer carries current {source_project}/{source_package}; the pinned tree is not the judged tree"
+                ));
+            }
+            Err(error) => {
+                return accept_not_proven(format!(
+                    "request {request} source revision unreadable: {error}"
+                ));
+            }
+        }
         let gateway = crate::obs_gateway::GeectlObsGateway::new(self);
         // Installcheck over the merged repo the candidate
         // lands in.
-        let installcheck =
-            match gateway.merged_repo_cells(&source_project, &source_package, &target_project) {
-                Ok(cells) => crate::installcheck::installcheck_outcome(Some(&cells)),
-                Err(error) => CheckOutcome::Unknown {
-                    reason: format!("merged-repo read failed: {error}"),
-                },
-            };
+        let installcheck = match gateway.merged_repo_cells(
+            &source_project,
+            &source_package,
+            &target_project,
+        ) {
+            Ok(cells)
+                if cells.is_empty()
+                    || crate::installcheck::snapshot_bound(
+                        &cells,
+                        &target_project,
+                        &source_package,
+                    ) =>
+            {
+                crate::installcheck::installcheck_outcome(Some(&cells))
+            }
+            Ok(_) => CheckOutcome::Unknown {
+                reason: format!(
+                    "merged-repo snapshot does not name {target_project} with a judged candidate cell for source {source_package}"
+                ),
+            },
+            Err(error) => CheckOutcome::Unknown {
+                reason: format!("merged-repo read failed: {error}"),
+            },
+        };
         // Duplicated binaries: candidate binaries against
         // the target repository's published rows.
         let duplicated = match gateway.candidate_binaries(
@@ -962,9 +1038,18 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
             }
         };
         // Downgrade guard over the spec EVRs both sides.
-        let downgrade = {
+        let (downgrade, downgrade_pass_detail) = {
+            // Listing absence is a first submission; a
+            // listed spec that cannot be read is unreadable
+            // evidence, never absence.
             let specs = |project: &str, package: &str| {
-                let listing = gateway.source_files(project, package)?;
+                let listing = match gateway.source_files(project, package) {
+                    Ok(listing) => listing,
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        return Ok::<_, GeectlError>(None);
+                    }
+                    Err(error) => return Err(error),
+                };
                 let mut files = Vec::new();
                 for name in listing
                     .keys()
@@ -975,21 +1060,34 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                         gateway.source_file(project, package, name, None)?,
                     ));
                 }
-                Ok::<_, GeectlError>(files)
+                Ok::<_, GeectlError>(Some(files))
             };
             match specs(&source_project, &source_package) {
-                Err(error) => CheckOutcome::Unknown {
-                    reason: format!("source specs unreadable: {error}"),
-                },
-                Ok(new_files) if new_files.is_empty() => CheckOutcome::Unknown {
-                    reason: format!(
-                        "source package {source_project}/{source_package} carries no spec to judge"
-                    ),
-                },
-                Ok(new_files) => {
+                Err(error) => (
+                    CheckOutcome::Unknown {
+                        reason: format!("source specs unreadable: {error}"),
+                    },
+                    None,
+                ),
+                Ok(None) => (
+                    CheckOutcome::Unknown {
+                        reason: format!(
+                            "source package {source_project}/{source_package} is absent; no spec to judge"
+                        ),
+                    },
+                    None,
+                ),
+                Ok(Some(new_files)) if new_files.is_empty() => (
+                    CheckOutcome::Unknown {
+                        reason: format!(
+                            "source package {source_project}/{source_package} carries no spec to judge"
+                        ),
+                    },
+                    None,
+                ),
+                Ok(Some(new_files)) => {
                     let base = match specs(&target_project, &target_package) {
-                        Ok(files) => Some(files),
-                        Err(error) if error.kind() == ErrorKind::NotFound => None,
+                        Ok(files) => files,
                         Err(error) => {
                             return vec![
                                 accept_verdict("installcheck", installcheck),
@@ -1012,15 +1110,37 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                         &self.releaser_downgrade_overrides,
                     );
                     if !judgement.downgrades.is_empty() {
-                        CheckOutcome::Fail {
-                            reason: judgement.downgrades.join("; "),
-                        }
+                        (
+                            CheckOutcome::Fail {
+                                reason: judgement.downgrades.join("; "),
+                            },
+                            None,
+                        )
                     } else if !judgement.unknowns.is_empty() {
-                        CheckOutcome::Unknown {
-                            reason: judgement.unknowns.join("; "),
-                        }
+                        (
+                            CheckOutcome::Unknown {
+                                reason: judgement.unknowns.join("; "),
+                            },
+                            None,
+                        )
+                    } else if base.is_some()
+                        && let Some(skipped) = &judgement.skipped
+                    {
+                        // A comparison that never ran
+                        // against a present target (spec-less
+                        // or disjoint specs) is unjudged.
+                        (
+                            CheckOutcome::Unknown {
+                                reason: skipped.clone(),
+                            },
+                            None,
+                        )
+                    } else if !judgement.allowed.is_empty() {
+                        // Authorized downgrade passes, and
+                        // the audit detail names the decision.
+                        (CheckOutcome::Pass, Some(judgement.allowed.join("; ")))
                     } else {
-                        CheckOutcome::Pass
+                        (CheckOutcome::Pass, None)
                     }
                 }
             }
@@ -1029,7 +1149,7 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
             accept_verdict("installcheck", installcheck),
             accept_verdict("build-cycles", build_cycles),
             accept_verdict("duplicated-binaries", duplicated),
-            accept_verdict("downgrade-guard", downgrade),
+            accept_verdict_detail("downgrade-guard", downgrade, downgrade_pass_detail),
         ]
     }
 
@@ -1460,6 +1580,7 @@ mod tests {
             (
                 "devel:foo".to_string(),
                 "foo".to_string(),
+                None,
                 "openSUSE:Factory".to_string(),
                 "foo".to_string()
             )
