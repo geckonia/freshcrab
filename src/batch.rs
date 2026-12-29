@@ -27,8 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// configure (`batch_min_size`) and the config default: below
 /// it, solo submissions are cheaper than batch machinery and a
 /// shared version pair is not yet evidence. 0 disables grouping;
-/// a lab proving the route lowers the minimum in its own
-/// config.
+/// a lab config may lower the minimum explicitly.
 pub const RECOMMENDED_MIN_SIZE: u32 = 8;
 
 /// One batched coordinated release: the operation-level record

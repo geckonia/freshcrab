@@ -8,7 +8,7 @@
 //! batch filings alike), and a batches section lists
 //! the batched coordinated-release records (members, branch
 //! subproject, stamp, combined verdict, pending filing, SR id)
-//! the batch proof evidence record is read from:
+//! the batch records are read from:
 //! that section reads the queue store, never the forges, and is
 //! labelled store-read so it is never mistaken for live forge
 //! state. Below it, an escalated section lists the entries the
@@ -1837,7 +1837,7 @@ fn open_item_json(entry: &QueueEntry, now: u64) -> serde_json::Value {
 /// `packages` narrows the open items (and the counts) to the
 /// named packages, and `batches` lists the batched
 /// coordinated-release records with a member in the filter
-/// (every batch unfiltered): the batch proof evidence record
+/// (every batch unfiltered): the batch record
 /// (batch id, branch subproject, per-member filing trees the
 /// combined stamp recomputes from, verdict, pending filing,
 /// the one worker run, the daily-SR-cap count, the scaled
@@ -2459,7 +2459,7 @@ fn batch_matches_filter(
 
 /// The batches section: batched coordinated-release records
 /// read from the queue store, one row per batch with the
-/// evidence the batch proof record names — batch id, release
+/// batch record fields — batch id, release
 /// key, members, branch subproject, combined stamp, verdict,
 /// pending filing, testing hold and SR id. The section renders
 /// whenever the store reads, with its count, so an empty store
@@ -2695,9 +2695,9 @@ fn batch_row(batch: &BatchRecord, data: &StatusData) -> String {
     )
 }
 
-/// One batch as the `status --json` evidence record: every leg
-/// the batch proof names, with absent legs `null` — never an
-/// attested stand-in for a leg that has not run. The member
+/// One batch as a `status --json` record: every field,
+/// with absent legs `null` — never an attested stand-in
+/// for a leg that has not run. The member
 /// filing trees let the combined `batch_stamp` recompute from
 /// this document alone; `member_sr_ids` carries the SR id
 /// mirrored onto every member (done members included, who

@@ -15,7 +15,7 @@
 //! be a `csaf_vex` 2.0 document naming the listed CVE, its
 //! product tree must relate the package as a component of the
 //! exact Leap product (`openSUSE Leap 15.6` / `16.0` /
-//! `16.1`, the products proven live in the CSAF tree), and
+//! `16.1`), and
 //! the vulnerability's `product_status` must place that
 //! exact product/package id in exactly one known status.
 //! Anything else — an unread or malformed document, a

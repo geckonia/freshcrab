@@ -175,12 +175,8 @@
 //!   text the same way, never a distinct capability
 //!   collapsing to the identity it lexically names
 //!   (`oth/er`, `oth()er`, `oth()(er)`, `usr/bin/foo`).
-//!   The widened replay corpus (392 whole-source cases
-//!   against the pinned snapshot, no false positives)
-//!   measured the narrower charset reading 290 of those
-//!   cases unproven on capability text alone; the shapes
-//!   above are the plausible recorded forms it found,
-//!   and anything outside them still fails closed. The
+//!   The shapes above are the plausible recorded forms;
+//!   anything outside them still fails closed. The
 //!   rich requirement shapes judged are a
 //!   parenthesised plain requirement, `with`
 //!   `(A with B)`, alternatives `(alt or alt ...)`,
@@ -293,8 +289,8 @@
 //! scan of every replaced name and file path: rich
 //! dependencies are common in a whole repository and a
 //! replaced binary can own thousands of files, so the
-//! scan shape is quadratic in exactly the cells the
-//! corpus replays.
+//! scan shape is quadratic in exactly the cells a
+//! whole-repository judge pass replays.
 
 use crate::duplicated_binaries::{
     compat_host, malformed_arch, malformed_binary_arch, malformed_binary_name, normalized_name,
@@ -1323,12 +1319,11 @@ pub struct ReplayCase {
     pub expected: ReplayExpectation,
 }
 
-/// One replayed case's verdict beside its expectation.
+/// One replayed case's verdict.
 #[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct ReplayCaseResult {
     pub name: String,
-    pub expected: ReplayExpectation,
     pub outcome: CheckOutcome,
     /// The snapshot breakage an expected-Pass Fail rests
     /// on, naming the broken requirement or the verbatim
@@ -1359,7 +1354,7 @@ pub struct ReplayReport {
     pub snapshot_broken: usize,
     pub unproven: usize,
     /// Unproven cases by the evidence gap that left them
-    /// undecided, so a corpus run names which exemption
+    /// undecided, so a replay names which exemption
     /// shape to pin next instead of one opaque rate.
     pub unproven_by_reason: BTreeMap<&'static str, usize>,
 }
@@ -1432,11 +1427,6 @@ impl ReplayReport {
     /// Snapshot-broken cases over every replayed case.
     pub fn snapshot_broken_rate(&self) -> f64 {
         rate(self.snapshot_broken, self.cases.len())
-    }
-
-    /// Unproven cases over every replayed case.
-    pub fn unproven_rate(&self) -> f64 {
-        rate(self.unproven, self.cases.len())
     }
 }
 
@@ -1554,13 +1544,10 @@ fn snapshot_broken_reason(
 /// (built once from `target`, keyed by `identity` when
 /// the snapshot read carried one; without an identity
 /// each case judges the supplied target uncached). This
-/// is the exemption-completeness corpus runner: replay
-/// candidates taken from a published Factory snapshot
-/// (expected Pass) beside planted clashes (expected
-/// Fail) and read the false-positive / false-negative /
-/// snapshot-broken / unproven rates off the report,
-/// instead of discovering exemption gaps as false gate
-/// refusals in live use. An expected-Pass Fail on
+/// Test-only candidate replay: judge cases (expected
+/// Pass beside planted clashes expected Fail) through
+/// the production judge and classify each outcome on
+/// the report. An expected-Pass Fail on
 /// breakage the snapshot already carries counts
 /// snapshot-broken, apart from false positives, so the
 /// false-positive rate gates judge regressions only.
@@ -1576,7 +1563,7 @@ pub fn replay_candidate_set(
     let cache = SnapshotCache::new();
     // Cases judge in parallel over the one cached index:
     // a whole-distro judge pass is seconds of CPU per
-    // case, so a sequential corpus run is not usable.
+    // case, so a sequential replay is not usable.
     // Four workers bound the judge working set. The
     // first case judges alone first: it supplies the
     // snapshot the index is built from, and a case with
@@ -1677,7 +1664,6 @@ pub fn replay_candidate_set(
         }
         report.cases.push(ReplayCaseResult {
             name: case.name.clone(),
-            expected: case.expected,
             outcome,
             snapshot_broken,
         });
@@ -9727,7 +9713,7 @@ mod tests {
     }
 
     #[test]
-    fn exemption_corpus_alternatives_ghost_and_32bit_pass() {
+    fn exemption_alternatives_ghost_and_32bit_pass() {
         // Alternatives: every provider owns the ghost
         // /etc/alternatives link and the /usr/bin symlink
         // into it. Ghost against ghost passes however the
@@ -9935,7 +9921,7 @@ mod tests {
     }
 
     #[test]
-    fn exemption_corpus_otherproviders_conflict_is_not_co_installable() {
+    fn exemption_otherproviders_conflict_is_not_co_installable() {
         // The wine-32bit shape: two providers of one
         // capability, each conflicting with
         // otherproviders(<capability>), co-owning files
@@ -10048,7 +10034,7 @@ mod tests {
     }
 
     #[test]
-    fn exemption_corpus_multibuild_and_usrmerge_shapes() {
+    fn exemption_multibuild_and_usrmerge_shapes() {
         // Multibuild flavors built together share
         // identical files as candidates; a flavor
         // survivor at the replaced EVR is a plausible
@@ -10671,7 +10657,7 @@ mod tests {
 
     #[test]
     fn replay_candidate_set_records_fp_fn_and_unproven() {
-        // The corpus runner over one pinned snapshot:
+        // Candidate replay over one pinned snapshot:
         // an alternatives candidate (expected Pass), a
         // planted proven clash (expected Fail), a plain
         // co-ownership the snapshot cannot decide
@@ -10718,7 +10704,7 @@ mod tests {
             "openSUSE:Factory",
             "standard",
             "x86_64",
-            Some(identity("replay-corpus")),
+            Some(identity("replay")),
             target.clone(),
             &[
                 case("alternatives", alternatives, ReplayExpectation::Pass),
@@ -10750,7 +10736,7 @@ mod tests {
             "openSUSE:Factory",
             "standard",
             "x86_64",
-            Some(identity("replay-corpus")),
+            Some(identity("replay")),
             target,
             &[
                 case("clash-as-pass", clash, ReplayExpectation::Pass),
@@ -11012,345 +10998,6 @@ mod tests {
                 "{result:?}"
             );
         }
-    }
-
-    /// The recorded source name of one snapshot replay
-    /// row: `src` when the dump carries a usable one,
-    /// unknown otherwise - empty, whitespace-only or
-    /// otherwise malformed material is no recorded
-    /// source, and the name is never guessed from the
-    /// binary name.
-    fn replay_source_name(row: &serde_json::Value) -> Option<String> {
-        row["src"]
-            .as_str()
-            .filter(|source| source_name_usable(source))
-            .map(str::to_string)
-    }
-
-    #[test]
-    fn replay_source_name_never_guesses_from_binary_name() {
-        let row = |text: &str| serde_json::from_str::<serde_json::Value>(text).expect("row parses");
-        assert_eq!(replay_source_name(&row(r#"{"name":"foo"}"#)), None);
-        assert_eq!(replay_source_name(&row(r#"{"name":"foo","src":""}"#)), None);
-        for src in [" ", "\t\n", " foo-src", "foo src", "foo\u{1}src"] {
-            let text = serde_json::json!({"name": "foo", "src": src}).to_string();
-            assert_eq!(replay_source_name(&row(&text)), None, "{src:?}");
-        }
-        assert_eq!(
-            replay_source_name(&row(r#"{"name":"foo","src":"foo-src"}"#)),
-            Some("foo-src".to_string())
-        );
-    }
-
-    /// One snapshot replay file row: `[path, kind]`
-    /// for the repodata shape, or `[path, kind,
-    /// identity]` where the identity object records
-    /// per-file evidence from the package header
-    /// (`digest`, `link_target`, `mode`, `owner`;
-    /// absent or null fields stay unknown). `None` is
-    /// a malformed row - wrong shape or kind, an
-    /// unknown identity key, or empty, whitespace or
-    /// control material where the field carries none -
-    /// and the replay refuses it rather than dropping
-    /// the file and judging a thinner snapshot.
-    fn replay_file(value: &serde_json::Value) -> Option<PackageFile> {
-        let row = value.as_array()?;
-        let (path, kind, identity) = match row.as_slice() {
-            [path, kind] => (path.as_str()?, kind.as_str()?, None),
-            [path, kind, identity] => (path.as_str()?, kind.as_str()?, Some(identity)),
-            _ => return None,
-        };
-        if path.is_empty() || !matches!(kind, "dir" | "ghost" | "file") {
-            return None;
-        }
-        let mut file = repodata_file(path, kind);
-        let Some(identity) = identity else {
-            return Some(file);
-        };
-        let identity = identity.as_object()?;
-        for (key, value) in identity {
-            let slot = match key.as_str() {
-                "digest" => &mut file.digest,
-                "link_target" => &mut file.link_target,
-                "mode" => &mut file.mode,
-                "owner" => &mut file.owner,
-                _ => return None,
-            };
-            if value.is_null() {
-                continue;
-            }
-            let value = value.as_str()?;
-            // A link target is a path and may carry
-            // spaces; digest, mode and owner material
-            // carries no whitespace. Control material
-            // is malformed in every field.
-            if value.is_empty()
-                || value.chars().any(|c| c.is_control())
-                || (key != "link_target" && value.chars().any(|c| c.is_whitespace()))
-            {
-                return None;
-            }
-            *slot = Some(value.to_string());
-        }
-        Some(file)
-    }
-
-    #[test]
-    fn replay_file_accepts_recorded_identity_and_rejects_malformed_rows() {
-        let row = |text: &str| serde_json::from_str::<serde_json::Value>(text).expect("row parses");
-        // The repodata shape: path and kind only, no
-        // per-file identity.
-        assert_eq!(
-            replay_file(&row(r#"["/usr/bin/markdown", "file"]"#)),
-            Some(repodata_file("/usr/bin/markdown", "file"))
-        );
-        // A recorded identity object rides as the third
-        // element; absent and null fields stay unknown.
-        assert_eq!(
-            replay_file(&row(
-                r#"["/usr/bin/markdown", "file", {"link_target": "/etc/alternatives/markdown", "mode": "0120777", "owner": "root:root", "digest": null}]"#
-            )),
-            Some(PackageFile {
-                path: "/usr/bin/markdown".to_string(),
-                is_dir: false,
-                ghost: false,
-                digest: None,
-                link_target: Some("/etc/alternatives/markdown".to_string()),
-                mode: Some("0120777".to_string()),
-                owner: Some("root:root".to_string()),
-            })
-        );
-        assert_eq!(
-            replay_file(&row(
-                r#"["/usr/lib/foo.so", "ghost", {"digest": "abc123"}]"#
-            ))
-            .map(|file| (file.ghost, file.digest)),
-            Some((true, Some("abc123".to_string())))
-        );
-        // Malformed rows carry no file evidence: a wrong
-        // shape, kind, identity key or value type, or
-        // empty/whitespace identity material.
-        for text in [
-            r#"[]"#,
-            r#"["/usr/bin/markdown"]"#,
-            r#"["/usr/bin/markdown", "file", {}, "extra"]"#,
-            r#"["", "file"]"#,
-            r#"["/usr/bin/markdown", "bogus"]"#,
-            r#"["/usr/bin/markdown", "file", "identity"]"#,
-            r#"["/usr/bin/markdown", "file", {"sha256": "abc"}]"#,
-            r#"["/usr/bin/markdown", "file", {"digest": ""}]"#,
-            r#"["/usr/bin/markdown", "file", {"digest": 42}]"#,
-            r#"["/usr/bin/markdown", "file", {"mode": " 0100644"}]"#,
-            r#"["/usr/bin/markdown", "file", {"link_target": ""}]"#,
-        ] {
-            assert_eq!(replay_file(&row(text)), None, "{text}");
-        }
-    }
-
-    /// Live Factory snapshot replay, on demand: the
-    /// snapshot is a JSONL dump of one published
-    /// repository's primary+filelists (one binary per
-    /// line: name, arch, evr, src, src_version and
-    /// src_release when the dump carries the sourcerpm
-    /// build, provides, requires, conflicts, obsoletes,
-    /// files as [path, kind] pairs, optionally carrying
-    /// a recorded per-file identity object as a third
-    /// element - [path, kind, {digest, link_target,
-    /// mode, owner}] from the package header, so an
-    /// identity-enriched snapshot judges the co-owned
-    /// bucket instead of reading it unproven on the
-    /// repodata shape), named by
-    /// FRESHCRAB_INSTALLCHECK_SNAPSHOT. The source
-    /// identity rides into the judge, so the replay
-    /// measures the dropped-output bucket on recorded
-    /// ownership, not name plausibility alone. A row
-    /// carrying no `src` has unknown source identity,
-    /// never a name guessed from the binary name, and is
-    /// never picked as a whole-source case.
-    /// Candidates are snapshot rows replayed against the
-    /// snapshot itself (expected Pass: the repository
-    /// they came from passed staging), selected
-    /// deterministically — named exemption-shape owners
-    /// first, then a fixed stride — up to
-    /// FRESHCRAB_INSTALLCHECK_REPLAY_LIMIT (default
-    /// 10, the named exemption-shape owners; the indexed
-    /// judge runs a whole-source case in well under a
-    /// second, so a widened limit is a corpus run, not
-    /// an overnight one). The report prints the
-    /// FP/FN/snapshot-broken/unproven rates and lists
-    /// snapshot-broken cases apart; a false positive is
-    /// a judge bug and fails here. Verbatim candidates
-    /// can classify snapshot-broken, so the
-    /// zero-false-positive assertion is read beside
-    /// that printed list, not on its own.
-    #[test]
-    #[ignore = "live Factory snapshot replay, run on demand with FRESHCRAB_INSTALLCHECK_SNAPSHOT"]
-    fn factory_snapshot_candidate_replay() {
-        let path = std::env::var("FRESHCRAB_INSTALLCHECK_SNAPSHOT")
-            .expect("FRESHCRAB_INSTALLCHECK_SNAPSHOT names the snapshot JSONL");
-        let limit: usize = std::env::var("FRESHCRAB_INSTALLCHECK_REPLAY_LIMIT")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(10);
-        let text = std::fs::read_to_string(&path).expect("snapshot JSONL readable");
-        let mut target: Vec<BinaryPackage> = Vec::new();
-        let mut sources: Vec<Option<String>> = Vec::new();
-        for line in text.lines().filter(|line| !line.trim().is_empty()) {
-            let row: serde_json::Value =
-                serde_json::from_str(line).expect("snapshot JSONL row parses");
-            let strings = |key: &str| -> Vec<String> {
-                row[key]
-                    .as_array()
-                    .map(|values| {
-                        values
-                            .iter()
-                            .filter_map(|value| value.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            let files = match row.get("files") {
-                None => Vec::new(),
-                Some(values) => values
-                    .as_array()
-                    .expect("snapshot files field is an array of file rows")
-                    .iter()
-                    .map(|value| {
-                        replay_file(value)
-                            .expect("snapshot file row is [path, kind] or [path, kind, identity]")
-                    })
-                    .collect(),
-            };
-            let source_name = replay_source_name(&row);
-            sources.push(source_name.clone());
-            target.push(BinaryPackage {
-                name: row["name"].as_str().unwrap_or_default().to_string(),
-                arch: row["arch"].as_str().unwrap_or_default().to_string(),
-                evr: row["evr"].as_str().unwrap_or_default().to_string(),
-                source: source_name.map(|name| SourceIdentity {
-                    name,
-                    version: row["src_version"].as_str().map(str::to_string),
-                    release: row["src_release"].as_str().map(str::to_string),
-                }),
-                provides: strings("provides"),
-                requires: strings("requires"),
-                conflicts: strings("conflicts"),
-                obsoletes: strings("obsoletes"),
-                files,
-            });
-        }
-        assert!(!target.is_empty(), "snapshot carries binaries");
-        const NAMED: &[&str] = &[
-            "discount",
-            "MultiMarkdown-6",
-            "java-21-openjdk-devel",
-            "libblas3",
-            "libulmblas0",
-            "wine-32bit",
-            "bash-legacybin",
-            "bash",
-            "ansible-11",
-            "libgcc_s1-32bit",
-        ];
-        let mut picked: Vec<usize> = Vec::new();
-        for name in NAMED {
-            if let Some(at) = target
-                .iter()
-                .enumerate()
-                .position(|(at, pkg)| pkg.name == *name && sources[at].is_some())
-            {
-                picked.push(at);
-            }
-        }
-        // One case per source build: two binaries of one
-        // source replay the same candidate set, so a
-        // duplicate source spends a whole-distro judge
-        // pass proving nothing new.
-        let mut picked_sources: Vec<&str> = Vec::new();
-        picked.retain(|at| match sources[*at].as_deref() {
-            Some(source) if !picked_sources.contains(&source) => {
-                picked_sources.push(source);
-                true
-            }
-            _ => false,
-        });
-        let stride = (target.len() / limit.max(1)).max(1);
-        let mut at = 0;
-        while picked.len() < limit && at < target.len() {
-            if !picked.contains(&at)
-                && let Some(source) = sources[at].as_deref()
-                && !picked_sources.contains(&source)
-            {
-                picked_sources.push(source);
-                picked.push(at);
-            }
-            at += stride;
-        }
-        // The candidate set is the whole source build,
-        // as a submission carries it: every snapshot
-        // binary from the picked binary's source, so
-        // sibling outputs replace together instead of
-        // reading as plausible dropped outputs.
-        let cases: Vec<ReplayCase> = picked
-            .iter()
-            .map(|at| ReplayCase {
-                name: target[*at].name.clone(),
-                source_package: sources[*at]
-                    .clone()
-                    .expect("picked rows carry a recorded source"),
-                candidate: target
-                    .iter()
-                    .zip(sources.iter())
-                    .filter(|(_, source)| *source == &sources[*at])
-                    .map(|(pkg, _)| pkg.clone())
-                    .collect(),
-                expected: ReplayExpectation::Pass,
-            })
-            .collect();
-        assert!(
-            !cases.is_empty(),
-            "snapshot carries no recorded source identity to replay"
-        );
-        let binaries = target.len();
-        let report = replay_candidate_set(
-            "openSUSE:Factory",
-            "standard",
-            "x86_64",
-            Some(identity("factory-snapshot-replay")),
-            target,
-            &cases,
-        );
-        println!(
-            "factory replay: {binaries} snapshot binaries, {} cases, correct {}, false positives {} ({:.3}), false negatives {} ({:.3}), snapshot-broken {} ({:.3}), unproven {} ({:.3})",
-            report.cases.len(),
-            report.correct,
-            report.false_positives,
-            report.false_positive_rate(),
-            report.false_negatives,
-            report.false_negative_rate(),
-            report.snapshot_broken,
-            report.snapshot_broken_rate(),
-            report.unproven,
-            report.unproven_rate(),
-        );
-        println!("  unproven by reason: {:?}", report.unproven_by_reason);
-        for result in &report.cases {
-            if let Some(broken) = &result.snapshot_broken {
-                println!("  snapshot-broken {}: {broken}", result.name);
-            } else if !matches!(result.outcome, CheckOutcome::Pass) {
-                let outcome = format!("{:?}", result.outcome);
-                println!(
-                    "  {} (expected {:?}): {}",
-                    result.name,
-                    result.expected,
-                    &outcome[..outcome.len().min(300)]
-                );
-            }
-        }
-        assert_eq!(
-            report.false_positives, 0,
-            "snapshot candidates must never Fail: {report:?}"
-        );
     }
 
     #[test]

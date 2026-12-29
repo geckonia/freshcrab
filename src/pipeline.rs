@@ -31580,8 +31580,8 @@ pub(crate) mod tests {
         // collector over those simulated states: requested ->
         // claimed -> unattested park -> attested collect ->
         // pending, spawn/lock cleared, handover collected ->
-        // second collect is a no-op. A live daemon with a real
-        // watcher remains operator proof.
+        // second collect is a no-op. A live daemon run with
+        // a real watcher is not covered here.
         let (dir, mut queue, dry, workdir, completion, verdict) =
             muse_valid_setup("m8-collector-integration", HANDOVER_STATE_REQUESTED, false);
         queue.set_status("foo", "in_progress", &dry).unwrap();

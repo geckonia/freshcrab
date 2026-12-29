@@ -1540,7 +1540,7 @@ mod tests {
     }
 
     #[test]
-    fn version_library_classification_corpus() {
+    fn version_library_classification_cases() {
         // PEP 440 (PyPI): pre/dev segments are pre-releases even
         // combined with post/local segments; a post or local
         // segment alone stays stable; anything the grammar does
