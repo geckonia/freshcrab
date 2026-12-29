@@ -76,10 +76,16 @@ for git-maintained 16.x (16.0/16.1), and NotMaintained for anything
 else (15.5/15.4 are end-of-life; an unknown version has no
 maintenance to file to), refused before any listing lookup —
 through geectl's unified maintenance submission. The watcher
-reads the Leap spec and changelog from the Leap project and
-queues a security entry when a listed public CVE is absent
-from the changelog — at the newer upstream version when one
-is confirmed, at the shipped version when none is. An
+reads the Leap spec and changelog from the component
+project the maintained set records the package in (the
+Leap project itself, its Backports and SLFO components —
+most maintained packages exist only in a component, not
+in the Leap project; a package recorded in several
+components is judged against every one of them, and
+components shipping different versions refuse the check
+fail-closed) and queues a security entry when a listed
+public CVE is absent from any component changelog — at the newer upstream
+version when one is confirmed, at the shipped version when none is. An
 embargoed CVE absent from the changelog queues held before
 any collector probes a public source, and holds the package's
 public CVEs with it. The pieces are:
@@ -356,10 +362,14 @@ CVE validation needs two inputs per (Leap release, package):
   the package holds before any public probe, and discovery
   skips its document the same way.
 - **The package changelog: what the Leap package actually
-  contains.** The `.changes` file from OBS for the package on the
-  Leap project (authenticated read — same as the Factory
-  spec reads). This is the text `changelog_names_cve` runs
-  over.
+  contains.** The `.changes` file from OBS for the package in
+  the component project the maintained set records it in
+  (authenticated read — same as the Factory spec reads;
+  an OBS-incident release and an unjudgeable maintained
+  set read the Leap project itself). A package in several
+  components is fixed only when every component changelog
+  names the CVE. This is the text `changelog_names_cve`
+  runs over.
 - **OBS maintenance data (corroboration).** Leap 15.x updates are
   delivered through maintenance incidents (`openSUSE:Maintenance`):
   an incident references the CVEs it fixes, and the fixed packages
@@ -673,21 +683,30 @@ change, not in the gates:
   maintenance-discovery question above (listing vs explicit
   `:Update` branch). Leap runs in testing mode until it lands:
   filings hold for human approval.
-- A maintained-only Leap scope for 15.6, and the
-  component-project read: the maintained set is proven
-  and consumed for git-maintained 16.0/16.1 (the explicit
-  `packages:` list is a narrowing override there, not a
-  requirement). Leap 15.6 has no proven maintained set:
-  no scmsync composition, the update projects carry no
-  `OBS:Maintained` attribute, the public Gitea codestream
-  repos carry no leap-15.6 branch, and the public
-  download metadata records shipped and updated
-  binaries, not a maintained source set — so its sweep
-  stays on the explicit list and discovery does not run
-  for it. No maintained set is invented from the shipped
-  binary pool or the updated-package subset. The
-  Leap watcher still reads the spec and changelog from
-  the Leap project; a maintained row whose component is
-  Backports or SLFO is checked through that project, and
-  whether every component package reads there is part of
-  the live maintenance-path verification above.
+- A maintained-only Leap scope for 15.6: the maintained
+  set is proven and consumed for git-maintained
+  16.0/16.1 (the explicit `packages:` list is a narrowing
+  override there, not a requirement), and the watcher
+  reads the spec and changelog from the component
+  project each maintained row records. Leap 15.6 has no
+  proven maintained set: no scmsync composition, the
+  update projects carry no `OBS:Maintained` attribute,
+  the public Gitea codestream repos carry no leap-15.6
+  branch, and the public download metadata records
+  shipped and updated binaries, not a maintained source
+  set — so its sweep stays on the explicit list and
+  discovery does not run for it. No maintained set is
+  invented from the shipped binary pool or the
+  updated-package subset.
+- The worker pool-branch resolution for a
+  Backports-only package: geectl's `pool_resolve` maps a
+  Leap release to its SLFO codestream branch, so a
+  package maintained only on the Backports component
+  (pool branch `leap-16.0`) resolves no branch and the
+  maintenance filing escalates fail-closed instead of
+  filing to a guessed branch. The component-aware pool
+  resolution is tracked in
+  https://github.com/geckonia/geectl/issues/1584; until
+  it lands, the
+  Gitea filing arm is proven only for packages carrying
+  the SLFO codestream branch.

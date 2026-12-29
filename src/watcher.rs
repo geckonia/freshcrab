@@ -83,6 +83,14 @@ pub enum WatchError {
     /// The id is not carried: it may be embargoed detail, and
     /// the error reaches logs.
     InvalidLeapCve,
+    /// The component projects the maintained set records for
+    /// one git-maintained Leap package ship different
+    /// versions: which copy the release ships is unjudgeable,
+    /// so the check refuses instead of queueing against a
+    /// guessed shipped version. Neither the package nor the
+    /// versions are carried: the package may carry an
+    /// embargoed listing, and the error reaches logs.
+    LeapComponentVersionMismatch,
 }
 
 impl fmt::Display for WatchError {
@@ -96,6 +104,12 @@ impl fmt::Display for WatchError {
             ),
             WatchError::InvalidLeapCve => {
                 write!(f, "invalid leap_cves CVE id (redacted)")
+            }
+            WatchError::LeapComponentVersionMismatch => {
+                write!(
+                    f,
+                    "the maintained Leap component projects ship different versions; the shipped copy is unjudgeable (redacted)"
+                )
             }
         }
     }
@@ -693,9 +707,16 @@ pub struct Watcher<'a> {
 type DiscoveredListings = Vec<(Target, Vec<LeapCve>)>;
 
 /// The maintained package set per Leap target for one
-/// sweep: the unique maintained names, or why the set is
-/// unjudgeable for that release.
-type MaintainedSets = Vec<(Target, Result<std::collections::BTreeSet<String>, String>)>;
+/// sweep: each maintained package with the component
+/// projects the set records it in (the Leap project
+/// itself, its Backports and SLFO components — most
+/// packages live in a component, not in the Leap
+/// project), or why the set is unjudgeable for that
+/// release.
+type MaintainedSets = Vec<(
+    Target,
+    Result<std::collections::BTreeMap<String, Vec<String>>, String>,
+)>;
 
 /// Where CSAF discovery persists its watermark/cache, and
 /// the store namespace that path belongs to. The namespace
@@ -973,7 +994,7 @@ impl<'a> Watcher<'a> {
         else {
             return false;
         };
-        if !set.contains(package) {
+        if !set.contains_key(package) {
             return false;
         }
         match &self.leap_scope_bound {
@@ -1001,7 +1022,7 @@ impl<'a> Watcher<'a> {
         packages: &[&str],
     ) -> (
         LeapMaintainedScope,
-        Result<std::collections::BTreeSet<String>, String>,
+        Result<std::collections::BTreeMap<String, Vec<String>>, String>,
     ) {
         let sweep: std::collections::BTreeSet<&str> = packages.iter().copied().collect();
         let leap_cve_packages: std::collections::BTreeSet<&str> = self
@@ -1048,11 +1069,26 @@ impl<'a> Watcher<'a> {
             }
         };
         scope.components = set.components.len();
-        let maintained: std::collections::BTreeSet<String> =
-            set.packages.into_iter().map(|row| row.package).collect();
+        // Keep the component project of every row: the
+        // Leap check reads the spec and changelog from the
+        // component the package lives in, and a package
+        // recorded in several components is judged against
+        // every one of them. Projects sort and dedupe, so
+        // the read order is deterministic.
+        let mut maintained: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for row in set.packages {
+            let projects = maintained.entry(row.package).or_default();
+            if !projects.contains(&row.project) {
+                projects.push(row.project);
+            }
+        }
+        for projects in maintained.values_mut() {
+            projects.sort();
+        }
         scope.maintained_packages = Some(maintained.len());
         for package in &sweep {
-            if maintained.contains(*package) {
+            if maintained.contains_key(*package) {
                 scope.sweep_in_maintained += 1;
             } else if self.embargoed_listing(package) {
                 // Counted, never named: which package carries
@@ -1064,7 +1100,7 @@ impl<'a> Watcher<'a> {
         }
         scope.leap_cve_packages_in_maintained = leap_cve_packages
             .iter()
-            .filter(|package| maintained.contains(**package))
+            .filter(|package| maintained.contains_key(**package))
             .count();
         (scope, Ok(maintained))
     }
@@ -1157,6 +1193,27 @@ impl<'a> Watcher<'a> {
     /// to compare against. The sweep (`check_packages`) applies them.
     pub fn check_package(&self, package: &str) -> Result<PackageCheck, WatchError> {
         let target = self.targets.first().cloned().unwrap_or_default();
+        // A git-maintained Leap package lives in its
+        // component project, not the Leap project: where
+        // the sweep would read the maintained set (testing
+        // mode, or the maintained bound), the single check
+        // spends the same read, so it reads the component
+        // the sweep would. Without the read (neither mode,
+        // no Gitea client, an unjudgeable set) the check
+        // reads the Leap project itself, as the sweep does
+        // on an unjudgeable set.
+        let component_projects: Vec<String> = if (self.testing_mode
+            || matches!(self.leap_scope_bound, LeapScopeBound::Maintained { .. }))
+            && target.is_git_maintained()
+            && !crate::error::auth_rejection_noted()
+        {
+            match self.derive_maintained_scope(&target, &[package]).1 {
+                Ok(set) => set.get(package).cloned().unwrap_or_default(),
+                Err(_) => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
         let check = self.check_in_sweep(
             &target,
             package,
@@ -1165,6 +1222,7 @@ impl<'a> Watcher<'a> {
             &CredentialSettle::new(),
             &[],
             None,
+            &component_projects,
         )?;
         // The single-package check has no sweep filter after it, so
         // the queue decision is final here: report it now. The sweep
@@ -1196,6 +1254,14 @@ impl<'a> Watcher<'a> {
         // with no embargoed listing never reaches the check
         // at all.
         public_refusal: Option<&PublicRefusal>,
+        // The component projects the maintained set records
+        // this package in for a git-maintained Leap target:
+        // the spec and changelog read there, not in the
+        // Leap project most maintained packages do not
+        // exist in. Empty on every other path (Factory, an
+        // OBS-incident Leap release, an unjudgeable set):
+        // the target's own project is read, as before.
+        component_projects: &[String],
     ) -> Result<PackageCheck, WatchError> {
         // An unmaintained Leap release fails loudly before any
         // network I/O, so no rate-limited collector requests are
@@ -1205,6 +1271,12 @@ impl<'a> Watcher<'a> {
         // maintenance, so an unlisted package is not probed and
         // the suppression notes instead of passing silently.
         let project = target.obs_project();
+        let read_projects: Vec<String> =
+            if target.is_git_maintained() && !component_projects.is_empty() {
+                component_projects.to_vec()
+            } else {
+                vec![project.clone()]
+            };
         let shipped_label = match target {
             Target::Factory => "Factory".to_string(),
             Target::Leap { version } => format!("Leap {version}"),
@@ -1301,12 +1373,31 @@ impl<'a> Watcher<'a> {
             }
         }
 
-        // Fetch the spec once: the shipped version and the upstream
-        // resolution (`URL:` / `Source0:`) both read it. When the spec
-        // is unavailable (404), the collector calls below are wasted
-        // work.
-        let spec = self.factory.get_spec_from(&project, package)?;
-        let factory_version = match parse_spec_version(&spec) {
+        // Fetch the spec once per read project: the shipped
+        // version and the upstream resolution (`URL:` /
+        // `Source0:`) both read it. A git-maintained Leap
+        // package recorded in several components must ship
+        // one version across them — differing versions
+        // leave which copy the release ships unjudgeable,
+        // so the check refuses rather than queueing
+        // against a guessed shipped version. When a spec
+        // is unavailable (404), the collector calls below
+        // are wasted work.
+        let mut specs: Vec<String> = Vec::new();
+        let mut shipped_version: Option<Option<String>> = None;
+        for read_project in &read_projects {
+            let component_spec = self.factory.get_spec_from(read_project, package)?;
+            let version = parse_spec_version(&component_spec);
+            match &shipped_version {
+                None => shipped_version = Some(version),
+                Some(known) if *known != version => {
+                    return Err(WatchError::LeapComponentVersionMismatch);
+                }
+                Some(_) => {}
+            }
+            specs.push(component_spec);
+        }
+        let factory_version = match shipped_version.flatten() {
             Some(version) => version,
             None => {
                 // A public refusal standing over this package
@@ -1366,11 +1457,17 @@ impl<'a> Watcher<'a> {
         // The per-target policy is built here, per package;
         // a policy set through `with_policy` replaces it.
         let leap_policy = if target.is_leap() {
-            let changelog = self.factory.get_changes_from(&project, package)?;
-            Some(LeapPolicy::new(
+            // Every component changelog decides: a CVE one
+            // component names and another does not is
+            // unfixed in the other component's copy.
+            let mut changelogs = Vec::new();
+            for read_project in &read_projects {
+                changelogs.push(self.factory.get_changes_from(read_project, package)?);
+            }
+            Some(LeapPolicy::from_changelogs(
                 listed_cves,
                 listed_embargoed_cves,
-                changelog,
+                &changelogs,
             ))
         } else {
             None
@@ -1525,20 +1622,52 @@ impl<'a> Watcher<'a> {
         // remote tarball `Source0:` never pays an authenticated
         // OBS `_service` read per sweep for a file that is almost
         // always a 404.
-        let sources = parse_spec_sources(&spec);
-        let mut resolution = resolve_upstream(sources.url.as_deref(), sources.source0.as_deref());
-        if resolution.registry.is_none()
-            && resolution.forge.is_none()
-            && sources.source0.as_deref().is_some_and(is_local_source0)
-        {
-            match self.factory.get_service_from(&project, package) {
-                Ok(service) => {
-                    if let Some(scm_url) = crate::collectors::source0::service_scm_url(&service) {
-                        resolution = resolve_upstream(Some(&scm_url), None);
-                    }
+        // Upstream resolution reads every component spec:
+        // the first that resolves wins, so a component
+        // whose spec names no upstream does not hide the
+        // upstream another component declares. The parsed
+        // sources stay aligned with `read_projects` (one
+        // spec was read per project, in order), so local
+        // `Source0:` eligibility is retained per component
+        // for the `_service` fallback below: a first
+        // component with no `Source0:` must not hide a
+        // later component's local snapshot.
+        let component_sources: Vec<_> = specs
+            .iter()
+            .map(|component_spec| parse_spec_sources(component_spec))
+            .collect();
+        let mut resolution = resolve_upstream(None, None);
+        for sources in &component_sources {
+            let component_resolution =
+                resolve_upstream(sources.url.as_deref(), sources.source0.as_deref());
+            if component_resolution.registry.is_some() || component_resolution.forge.is_some() {
+                resolution = component_resolution;
+                break;
+            }
+        }
+        if resolution.registry.is_none() && resolution.forge.is_none() {
+            // The `_service` fallback tries the service of
+            // each component whose own spec carries the
+            // local snapshot, in read order: a missing file
+            // (or no obs_scm URL) in one eligible component
+            // does not hide the service another eligible
+            // component carries, and a component without a
+            // local `Source0:` never pays the read.
+            for (read_project, sources) in read_projects.iter().zip(&component_sources) {
+                if !sources.source0.as_deref().is_some_and(is_local_source0) {
+                    continue;
                 }
-                Err(e) if e.kind() == geectl::error::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
+                match self.factory.get_service_from(read_project, package) {
+                    Ok(service) => {
+                        if let Some(scm_url) = crate::collectors::source0::service_scm_url(&service)
+                        {
+                            resolution = resolve_upstream(Some(&scm_url), None);
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == geectl::error::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
         }
         let registry = resolution.registry.clone();
@@ -2392,7 +2521,7 @@ impl<'a> Watcher<'a> {
                             .find(|(known, _)| known == target)
                             .map(|(_, set)| set)
                         {
-                            Some(Ok(set)) if set.contains(package) => None,
+                            Some(Ok(set)) if set.contains_key(package) => None,
                             Some(Ok(_)) => Some(format!(
                                 "{package} is not maintained for Leap {version}; not checked for Leap {version} security updates"
                             )),
@@ -2420,6 +2549,13 @@ impl<'a> Watcher<'a> {
                         }
                     }
                 }
+                let component_projects: &[String] = maintained
+                    .iter()
+                    .find(|(known, _)| known == target)
+                    .and_then(|(_, set)| set.as_ref().ok())
+                    .and_then(|set| set.get(package))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
                 match self.check_in_sweep(
                     target,
                     package,
@@ -2428,6 +2564,7 @@ impl<'a> Watcher<'a> {
                     &settle,
                     target_discovered,
                     public_refusal.as_ref(),
+                    component_projects,
                 ) {
                     Ok(check) => {
                         if let Some(entry) = check.entry {
@@ -2560,7 +2697,8 @@ impl<'a> Watcher<'a> {
                             }
                             WatchError::Http(_)
                             | WatchError::LeapNotMaintained
-                            | WatchError::InvalidLeapCve => {}
+                            | WatchError::InvalidLeapCve
+                            | WatchError::LeapComponentVersionMismatch => {}
                         }
                         // A public refusal standing over this
                         // package notes even when the Leap
@@ -4291,9 +4429,9 @@ mod tests {
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert_eq!(entries[0].package, "foo");
         assert!(
-            http.gets().iter().all(|url| !url.contains("extra/")),
+            http.authed_gets().iter().all(|url| !url.contains("extra/")),
             "{:?}",
-            http.gets()
+            http.authed_gets()
         );
         assert_eq!(
             coverage.maintained_scope.len(),
@@ -4315,6 +4453,249 @@ mod tests {
     }
 
     #[test]
+    fn leap_component_package_reads_component_project() {
+        // A maintained package recorded only in the
+        // Backports component does not exist in the Leap
+        // project: the spec and changelog read from the
+        // component, and the unfixed listed CVE queues.
+        // The Leap-project spec read never happens.
+        let http = with_maintained_set(leap_http(Some("- Update to 1.9.\n")), &["bar"], &["foo"])
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Backports:SLE-16.0/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Backports:SLE-16.0/foo/foo.changes",
+                "- Update to 1.9.\n",
+            )
+            .with_status(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.spec",
+                404,
+                "not found",
+            )
+            .with_status(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.changes",
+                404,
+                "not found",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = leap_watcher(http)
+            .with_testing_mode(true)
+            .with_leap_gitea_client(Some(leap_gitea(http)));
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].factory_version, "1.9");
+        assert_eq!(entries[0].cves, vec!["CVE-2026-12345".to_string()]);
+        assert!(
+            http.authed_gets()
+                .iter()
+                .all(|url| !url.contains("openSUSE:Leap:16.0/foo/")),
+            "{:?}",
+            http.authed_gets()
+        );
+        assert_eq!(coverage.maintained_scope[0].error, None);
+    }
+
+    #[test]
+    fn leap_multi_component_changelog_must_name_cve_everywhere() {
+        // Recorded in both components: one changelog naming
+        // the CVE leaves the other component's copy
+        // unfixed, so the entry queues; both naming it is
+        // the landed backport and queues nothing.
+        let build = |leap_changes: &str, component_changes: &str| {
+            let http = with_maintained_set(leap_http(Some(leap_changes)), &["foo"], &["foo"])
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Backports:SLE-16.0/foo/foo.spec",
+                    "Name: foo\nVersion: 1.9\n",
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Backports:SLE-16.0/foo/foo.changes",
+                    component_changes,
+                );
+            let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+            leap_watcher(http)
+                .with_testing_mode(true)
+                .with_leap_gitea_client(Some(leap_gitea(http)))
+        };
+        let (entries, _) =
+            build("- Fix CVE-2026-12345.\n", "- Update to 1.9.\n").check_packages(&["foo"], &[]);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        let (entries, coverage) = build("- Fix CVE-2026-12345.\n", "- Fix CVE-2026-12345.\n")
+            .check_packages(&["foo"], &[]);
+        assert!(entries.is_empty(), "{entries:?}");
+        assert!(
+            coverage
+                .notes
+                .iter()
+                .any(|note| note.reason.contains("backport landed")),
+            "{:?}",
+            coverage.notes
+        );
+    }
+
+    #[test]
+    fn leap_second_component_local_snapshot_reads_its_service() {
+        // Only the second component (the Leap project,
+        // after Backports in the sorted read order) carries
+        // a local snapshot: its spec names no upstream, so
+        // the `_service` obs_scm URL in that same component
+        // is the fallback and wires the forge date veto.
+        // The first component has no `Source0:` at all, so
+        // its `_service` is never read — eligibility is
+        // per component, and the service tried is the
+        // eligible component's own.
+        let http = with_maintained_set(leap_http(Some("- Update to 1.9.\n")), &["foo"], &["foo"])
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Backports:SLE-16.0/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Backports:SLE-16.0/foo/foo.changes",
+                "- Update to 1.9.\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\nSource0: foo-1.9.tar.gz\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/_service",
+                "<services><service name=\"obs_scm\"><param name=\"url\">https://github.com/owner/foo.git</param></service></services>",
+            )
+            .with(
+                "https://api.github.com/repos/owner/foo/releases?per_page=100",
+                r#"[{"tag_name": "v2.0", "draft": false, "prerelease": false, "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "v1.9", "draft": false, "prerelease": false, "published_at": "2021-06-01T00:00:00Z"}]"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = leap_watcher(http)
+            .with_testing_mode(true)
+            .with_leap_gitea_client(Some(leap_gitea(http)));
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        // The date veto on the service-resolved forge
+        // suppresses the 2.0 candidate, so the Leap-only
+        // entry queues at the shipped version instead.
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].upstream_version, "1.9", "{entries:?}");
+        assert_eq!(entries[0].cves, vec!["CVE-2026-12345".to_string()]);
+        assert!(coverage.failed.is_empty(), "{coverage:?}");
+        let gets = http.authed_gets();
+        assert!(
+            gets.iter()
+                .any(|url| url == "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/_service"),
+            "{gets:?}"
+        );
+        assert!(
+            gets.iter()
+                .all(|url| !url.contains("Backports:SLE-16.0/foo/_service")),
+            "{gets:?}"
+        );
+    }
+
+    #[test]
+    fn leap_component_version_mismatch_fails_closed() {
+        // Components shipping different versions leave the
+        // shipped copy unjudgeable: no entry, the package
+        // records failed, and the warning carries neither
+        // the package's versions nor a guessed verdict.
+        let http = with_maintained_set(leap_http(Some("- Update to 1.9.\n")), &["foo"], &["foo"])
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Backports:SLE-16.0/foo/foo.spec",
+                "Name: foo\nVersion: 1.8\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Backports:SLE-16.0/foo/foo.changes",
+                "- Update to 1.8.\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = leap_watcher(http)
+            .with_testing_mode(true)
+            .with_leap_gitea_client(Some(leap_gitea(http)));
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert!(entries.is_empty(), "{entries:?}");
+        assert_eq!(coverage.failed, vec!["foo".to_string()]);
+    }
+
+    #[test]
+    fn leap_component_single_check_reads_component_project() {
+        // The single-package check in testing mode spends
+        // the maintained read and reads the component, like
+        // the sweep: a Backports-only package queues
+        // instead of 404ing in the Leap project.
+        let http = with_maintained_set(leap_http(Some("- Update to 1.9.\n")), &["bar"], &["foo"])
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Backports:SLE-16.0/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Backports:SLE-16.0/foo/foo.changes",
+                "- Update to 1.9.\n",
+            )
+            .with_status(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.spec",
+                404,
+                "not found",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = leap_watcher(http)
+            .with_testing_mode(true)
+            .with_leap_gitea_client(Some(leap_gitea(http)));
+        let check = watcher.check_package("foo").unwrap();
+        assert!(check.entry.is_some(), "{check:?}");
+    }
+
+    #[test]
+    fn leap_component_versionless_in_one_component_refuses() {
+        // One component's spec carries no parseable
+        // version, the other's does: which copy ships is
+        // unjudgeable, so the check refuses fail-closed
+        // instead of trusting the parseable copy.
+        let http = with_maintained_set(leap_http(Some("- Update.\n")), &["foo"], &["foo"])
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Leap:16.0/foo/foo.spec",
+                "Name: foo\nVersion: %{version}\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Backports:SLE-16.0/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Backports:SLE-16.0/foo/foo.changes",
+                "- Update to 1.9.\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = leap_watcher(http)
+            .with_testing_mode(true)
+            .with_leap_gitea_client(Some(leap_gitea(http)));
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert!(entries.is_empty(), "{entries:?}");
+        assert_eq!(coverage.failed, vec!["foo".to_string()]);
+    }
+
+    #[test]
+    fn leap_embargoed_component_mismatch_still_holds() {
+        // An embargoed listing under a component version
+        // mismatch: the held entry lands with no CVE id,
+        // exactly as on any unread embargo state.
+        let http = with_maintained_set(leap_http(Some("- Update to 1.9.\n")), &["foo"], &["foo"])
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Backports:SLE-16.0/foo/foo.spec",
+                "Name: foo\nVersion: 1.8\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Backports:SLE-16.0/foo/foo.changes",
+                "- Update to 1.8.\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = leap_watcher_embargoed(http)
+            .with_testing_mode(true)
+            .with_leap_gitea_client(Some(leap_gitea(http)));
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(entries[0].embargoed);
+        assert!(entries[0].cves.is_empty(), "{:?}", entries[0].cves);
+        assert_eq!(coverage.failed, vec!["foo".to_string()]);
+    }
+
+    #[test]
     fn leap_maintained_scope_absent_outside_testing() {
         // Without testing mode (and off the maintained
         // bound) no maintained read is spent.
@@ -4323,9 +4704,11 @@ mod tests {
         let (_entries, coverage) = leap_watcher(http).check_packages(&["foo"], &[]);
         assert!(coverage.maintained_scope.is_empty());
         assert!(
-            http.gets().iter().all(|url| !url.ends_with("/_meta")),
+            http.authed_gets()
+                .iter()
+                .all(|url| !url.ends_with("/_meta")),
             "{:?}",
-            http.gets()
+            http.authed_gets()
         );
     }
 
@@ -4399,9 +4782,11 @@ mod tests {
         let error = coverage.maintained_scope[0].error.as_deref().unwrap();
         assert!(error.contains("15.6"), "{error}");
         assert!(
-            http.gets().iter().all(|url| !url.ends_with("/_meta")),
+            http.authed_gets()
+                .iter()
+                .all(|url| !url.ends_with("/_meta")),
             "{:?}",
-            http.gets()
+            http.authed_gets()
         );
     }
 
@@ -4464,11 +4849,11 @@ mod tests {
             }
         );
         assert!(
-            http.gets()
+            http.authed_gets()
                 .iter()
                 .all(|url| !url.contains("openSUSE:Factory/foo")),
             "{:?}",
-            http.gets()
+            http.authed_gets()
         );
     }
 
@@ -4494,11 +4879,11 @@ mod tests {
             coverage.notes
         );
         assert!(
-            http.gets()
+            http.authed_gets()
                 .iter()
                 .all(|url| !url.contains("openSUSE:Leap:16.0/foo")),
             "{:?}",
-            http.gets()
+            http.authed_gets()
         );
     }
 
@@ -5573,12 +5958,13 @@ mod tests {
         assert_eq!(entry.upstream_version, "1.9");
         assert!(entry.cves.is_empty(), "{:?}", entry.cves);
         assert!(!check.probed);
+        assert!(http.gets().is_empty(), "{:?}", http.gets());
         assert!(
-            http.gets()
+            http.authed_gets()
                 .iter()
                 .all(|url| url.contains("api.opensuse.org")),
             "{:?}",
-            http.gets()
+            http.authed_gets()
         );
         assert!(
             check
