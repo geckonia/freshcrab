@@ -36,7 +36,7 @@ review stage.
 The global dry-run boundary caps the role: a dry-run
 invocation (the default) caps `live` at `dry-run` and
 records in the `.dry-run` shadow audit trail. Live
-execution takes both `releaser_mode: live` and `--live`
+execution also requires the global live gate open (kill switch off, report-only off, testing off) and takes both `releaser_mode: live` and `--live`
 before the subcommand:
 
 ```

@@ -735,10 +735,13 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
         use crate::releaser::ReleaserDecision;
         let live = geectl::obs::DryRun::new(false);
         let result = match decision {
-            ReleaserDecision::Accept { request } => crate::error::guarded_geectl(|| {
-                self.inner
-                    .accept_request(request, "accepted by freshcrab releaser", false, &live)
-            }),
+            // Accept refuses at the seam until the merged-repo
+            // gates are wired to a request; the not-proven
+            // judgement in run_decision is not the only guard.
+            ReleaserDecision::Accept { .. } => Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                "releaser accept is not proven: merged-repo gates are not wired".to_string(),
+            )),
             ReleaserDecision::Decline { request, reason } => {
                 crate::error::guarded_geectl(|| self.inner.decline_request(request, reason, &live))
             }
