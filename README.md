@@ -37,11 +37,13 @@ start live without a finite observer budget, and without an
 `agent:` section live entries escalate instead of filing. Start
 there.
 
-Leap and CVE validation are the remaining work — see
-`docs/leap-and-cve.md`. The scaffold exists (distribution targets
-with Leap gated off, the CVE validation rule, security-first queue
-ordering); the Leap watcher logic, the CVE data-source integration,
-and Leap SR filing are still open. Do not add a Leap target.
+Leap and CVE validation run beside Factory — see
+`docs/leap-and-cve.md`. A maintained Leap target runs in testing
+mode only: the Leap watcher checks the configured `leap_cves`
+against the Leap changelog, corroborates and discovers CVEs
+against the SUSE CSAF/VEX tree, and holds embargoed listings
+without filing anything public; Leap filings stay held for
+testing review, and the SLE incident itself is not filed.
 
 ## Ten minutes to a first report
 
