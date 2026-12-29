@@ -6,7 +6,8 @@
 //! stages that drive the gate; tests stay in the parent.
 
 use super::{
-    Classification, ReviewQueue, ReviewRecord, SignalSnapshot, VERDICT_GRADES, obs_stamp_key,
+    Classification, ReviewQueue, ReviewRecord, SignalSnapshot, VERDICT_GRADES, VERDICTS,
+    obs_stamp_key,
 };
 use crate::digest::is_stamp_key;
 use crate::dry_run::DryRun;
@@ -109,11 +110,25 @@ fn ocr_stamp_bound(record: &ReviewRecord, snapshot: &SignalSnapshot) -> bool {
 /// exact-binding PASS is GO, FIXABLE is low/nit-only, BLOCK is
 /// medium-or-worse, a verdict whose stamp does not revalidate
 /// against the current snapshot/head is unbound (never GO),
-/// and no verdict is `none`.
+/// and no verdict is `none`. A staged grade blocks the same
+/// way the recorded verdict would: a pending BLOCK, a grade
+/// outside low/nit, a FIXABLE touching secrets, auth, or the
+/// secrecy rule, and a borderline FIXABLE all read blocked
+/// beside any earlier verdict, so no act rides the older
+/// verdict while the staged grade waits to be refused or
+/// escalated at record time.
 pub(super) fn ocr_state(record: &ReviewRecord, snapshot: &SignalSnapshot) -> &'static str {
     if let Some(pending) = &record.pending_grade {
         let grade = pending.finding.grade.as_str();
-        if pending.verdict == "BLOCK" || (!grade.is_empty() && !VERDICT_GRADES.contains(&grade)) {
+        let finding = &pending.finding;
+        if !VERDICTS.contains(&pending.verdict.as_str())
+            || pending.verdict == "BLOCK"
+            || (!grade.is_empty() && !VERDICT_GRADES.contains(&grade))
+            || finding.touches_secrets
+            || finding.touches_auth
+            || finding.touches_secrecy
+            || finding.borderline
+        {
             return "blocked";
         }
     }

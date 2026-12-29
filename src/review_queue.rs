@@ -57619,6 +57619,42 @@ mod tests {
             autonomous_gate(&record, &snapshot, &verdict, "request-changes", false),
             AutonomousGate::Escalate(_, _)
         ));
+        // A staged FIXABLE touching secrets, auth, or the
+        // secrecy rule, or a borderline one, blocks beside a
+        // bound PASS: the act never rides the older verdict
+        // while the grade waits to be refused or escalated.
+        record.verdict = Some("PASS".to_string());
+        record.stamp_key = Some("a".repeat(64));
+        for flag in ["secrets", "auth", "secrecy", "borderline"] {
+            let mut grade = pending_grade("FIXABLE", "low");
+            match flag {
+                "secrets" => grade.finding.touches_secrets = true,
+                "auth" => grade.finding.touches_auth = true,
+                "secrecy" => grade.finding.touches_secrecy = true,
+                _ => grade.finding.borderline = true,
+            }
+            record.pending_grade = Some(grade);
+            assert_eq!(ocr_state(&record, &snapshot), "blocked", "{flag}");
+            assert!(
+                matches!(
+                    autonomous_gate(&record, &snapshot, &verdict, "request-changes", false),
+                    AutonomousGate::Escalate(_, _)
+                ),
+                "{flag}"
+            );
+        }
+        // Beside no verdict, a staged borderline FIXABLE
+        // blocks the OCR-exempt mechanical rule too.
+        record.verdict = None;
+        record.stamp_key = None;
+        let mut grade = pending_grade("FIXABLE", "nit");
+        grade.finding.borderline = true;
+        record.pending_grade = Some(grade);
+        assert!(matches!(
+            autonomous_gate(&record, &snapshot, &verdict, "request-changes", false),
+            AutonomousGate::Escalate(_, _)
+        ));
+        record.pending_grade = None;
         // Accept/merge always human.
         record.stamp_key = Some("a".repeat(64));
         assert!(matches!(
