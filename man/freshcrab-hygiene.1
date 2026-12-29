@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH freshcrab-hygiene 1  "freshcrab-hygiene 0.2.2" 
 .SH NAME
-freshcrab\-hygiene \- run both project\-hygiene sweeps over the resolved projects and print the findings as JSON; report\-only unless \-\-enforce
+freshcrab\-hygiene \- run both project\-hygiene sweeps over the resolved projects and print the findings as JSON; report\-only unless \-\-enforce or \-\-rebuild\-trigger
 .SH SYNOPSIS
-\fBfreshcrab hygiene\fR [\fB\-\-config\fR] [\fB\-\-packages\fR] [\fB\-\-project\fR] [\fB\-\-packages\-file\fR] [\fB\-\-rebuild\-plan\fR] [\fB\-\-enforce\fR] [\fB\-\-maintainer\fR] [\fB\-h\fR|\fB\-\-help\fR] 
+\fBfreshcrab hygiene\fR [\fB\-\-config\fR] [\fB\-\-packages\fR] [\fB\-\-project\fR] [\fB\-\-packages\-file\fR] [\fB\-\-rebuild\-plan\fR] [\fB\-\-maintainer\fR] [\fB\-\-rebuild\-trigger\fR] [\fB\-\-rebuild\-state\fR] [\fB\-\-enforce\fR] [\fB\-h\fR|\fB\-\-help\fR] 
 .SH DESCRIPTION
-run both project\-hygiene sweeps over the resolved projects and print the findings as JSON; report\-only unless \-\-enforce
+run both project\-hygiene sweeps over the resolved projects and print the findings as JSON; report\-only unless \-\-enforce or \-\-rebuild\-trigger
 .SH OPTIONS
 .TP
 \fB\-\-config\fR \fI<path>\fR
@@ -22,13 +22,19 @@ sweep this OBS project (repeatable; overrides the auto\-populated project list)
 check only the packages listed in the file (one per line, `#` comments, blank lines skipped). Combines with \-\-packages; conflicts with \-\-maintainer. Global: available after a subcommand too
 .TP
 \fB\-\-rebuild\-plan\fR
-print the dry\-run leaf rebuild plan instead of the hygiene findings: stale succeeded leaf packages (dirty cell, no dependents in the cell), capped per project, as JSON. Plans only, never triggers a rebuild; cannot combine with \-\-enforce
-.TP
-\fB\-\-enforce\fR
-run the enforcement sweep instead of the report\-only sweeps: delete/remove due entries after grace, with the same guards as the daemon path (open\-requests guard, grace, delivery\-gated notifications). Dry\-run by default: first\-seen and last\-run state records in the shadow preview and deletions are would\-do; pass \-\-live before hygiene for live enforcement and deletions (\-\-live is a top\-level flag, not a hygiene flag)
+print the dry\-run leaf rebuild plan instead of the hygiene findings: stale succeeded leaf packages (dirty cell, no dependents in the cell), capped per project, as JSON. Plans only, never triggers a rebuild; cannot combine with \-\-enforce or \-\-rebuild\-trigger
 .TP
 \fB\-\-maintainer\fR \fI<login>\fR
 check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with \-\-packages and \-\-packages\-file. Global: available after a subcommand too
+.TP
+\fB\-\-rebuild\-trigger\fR
+record stale\-leaf observations in \-\-rebuild\-state and trigger rebuilds only for leaves observed stale at least 7 days apart and still stale, capped per project, as JSON. Dry\-run by default (would\-trigger only, state in the shadow fork); pass \-\-live before hygiene for live triggers (\-\-live is a top\-level flag, not a hygiene flag; report_only and testing still keep triggering dry). Cannot combine with \-\-enforce or \-\-rebuild\-plan
+.TP
+\fB\-\-rebuild\-state\fR \fI<path>\fR
+path to the rebuild observation state file recording stale\-leaf sightings (required with \-\-rebuild\-trigger, must not end in .dry\-run; dry\-run reads/writes its .dry\-run shadow fork)
+.TP
+\fB\-\-enforce\fR
+run the enforcement sweep instead of the report\-only sweeps: delete/remove due entries after grace, with the same guards as the daemon path (open\-requests guard, grace, delivery\-gated notifications). Dry\-run by default: first\-seen and last\-run state records in the shadow preview and deletions are would\-do; pass \-\-live before hygiene for live enforcement and deletions (\-\-live is a top\-level flag, not a hygiene flag)
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

@@ -1286,18 +1286,24 @@ fn main() -> ExitCode {
         config,
         project,
         rebuild_plan,
+        rebuild_trigger,
+        rebuild_state,
         enforce,
     }) = cli.command
     {
         // A `--config` before `hygiene` is the top-level one: it
         // reaches the subcommand when the subcommand has none of its
-        // own. Without `--enforce` the sweeps are report-only by
-        // nature, so the top-level `--dry-run` and `--live` flags
-        // parse before the subcommand and are refused. With
-        // `--enforce` the run is the daemon's enforcement body on
-        // demand: `--live` selects live enforcement (dry-run is the
-        // default), and `--queue` names the queue store the run
-        // reads and writes (first-seen records, last-run time).
+        // own. Without `--enforce` or `--rebuild-trigger` the
+        // sweeps are report-only by nature, so the top-level
+        // `--dry-run` and `--live` flags parse before the
+        // subcommand and are refused. With `--enforce` the run is
+        // the daemon's enforcement body on demand: `--live`
+        // selects live enforcement (dry-run is the default), and
+        // `--queue` names the queue store the run reads and writes
+        // (first-seen records, last-run time). With
+        // `--rebuild-trigger`, `--live` selects live triggering
+        // (dry-run is the default) and `--rebuild-state` names
+        // the observation store.
         // Every other top-level flag hygiene does not consume is
         // refused: silently dropping one would mislead — a
         // `--review-decide` the user thought was recorded, or a
@@ -1311,13 +1317,13 @@ fn main() -> ExitCode {
         let refusals: [(&str, &str, bool); 10] = [
             (
                 "live",
-                "the sweeps are report-only without --enforce",
-                cli.live && !enforce,
+                "the sweeps are report-only without --enforce or --rebuild-trigger",
+                cli.live && !enforce && !rebuild_trigger,
             ),
             (
                 "dry-run",
-                "the sweeps are report-only without --enforce",
-                cli.dry_run && !enforce,
+                "the sweeps are report-only without --enforce or --rebuild-trigger",
+                cli.dry_run && !enforce && !rebuild_trigger,
             ),
             (
                 "packages",
@@ -1372,8 +1378,45 @@ fn main() -> ExitCode {
             );
             return ExitCode::from(1);
         }
+        if rebuild_trigger && enforce {
+            eprintln!("hygiene --rebuild-trigger cannot combine with --enforce");
+            return ExitCode::from(1);
+        }
+        if rebuild_trigger && rebuild_plan {
+            eprintln!(
+                "hygiene --rebuild-trigger already plans; it cannot combine with --rebuild-plan"
+            );
+            return ExitCode::from(1);
+        }
+        if rebuild_trigger && rebuild_state.is_none() {
+            eprintln!(
+                "hygiene --rebuild-trigger requires --rebuild-state <path> to record stale-leaf sightings"
+            );
+            return ExitCode::from(1);
+        }
+        if !rebuild_trigger && rebuild_state.is_some() {
+            eprintln!("hygiene --rebuild-state is only used with --rebuild-trigger");
+            return ExitCode::from(1);
+        }
         if rebuild_plan {
             return run_hygiene_rebuild_plan_cli(config_path, project);
+        }
+        if rebuild_trigger {
+            // The dry-run mode resolves like the one-shot path:
+            // CLI flag > env var > config, dry-run by default.
+            let cli_dry_run = if cli.dry_run {
+                Some(true)
+            } else if cli.live {
+                Some(false)
+            } else {
+                None
+            };
+            return run_hygiene_rebuild_trigger_cli(
+                config_path,
+                project,
+                rebuild_state.expect("checked above"),
+                cli_dry_run,
+            );
         }
         if enforce {
             // The dry-run mode resolves like the one-shot path:
@@ -3728,6 +3771,153 @@ fn run_hygiene_rebuild_plan_cli(config_path: String, projects: Vec<String>) -> E
         }
     }
     ExitCode::from(0)
+}
+
+/// The `hygiene --rebuild-trigger` surface: record stale-leaf
+/// observations in the state file and trigger rebuilds only
+/// for leaves proven persistent (observed stale at least
+/// seven days apart and still stale), capped per project,
+/// as JSON. Dry-run by default: would-trigger only and the
+/// state lands in the shadow fork. Live triggering needs
+/// the daemon's own gate, like `--enforce`: `report_only`
+/// and testing keep triggering dry despite `--live`, while
+/// sightings still record in the resolved namespace. The
+/// kill switch pauses it like the sweeps, printing an empty
+/// report list and recording nothing. There is no time
+/// override: the run reads the real clock, so eligibility
+/// cannot be faked by an operator flag. Exit code 1 when
+/// the run refuses, a trigger fails, or triggered leaves
+/// could not be forgotten on disk (the report still prints,
+/// with `persist_error`).
+fn run_hygiene_rebuild_trigger_cli(
+    config_path: String,
+    projects: Vec<String>,
+    state_path: String,
+    cli_dry_run: Option<bool>,
+) -> ExitCode {
+    let config = match load_config(&config_path) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    // The mode resolves like the enforcement starter (CLI
+    // flag > env var > config) and is logged loudly; `live`
+    // adds the daemon's own gate — `report_only` and testing
+    // keep triggering dry despite an explicit `--live`, the
+    // same way they keep enforcement dry.
+    let env_dry_run = std::env::var("FRESHCRAB_DRY_RUN").ok();
+    let dry_run = match resolve_dry_run(cli_dry_run, env_dry_run, config.dry_run) {
+        Ok(dry_run) => dry_run,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    dry_run.log_mode();
+    let env_testing = std::env::var("FRESHCRAB_TESTING").ok();
+    let testing = match resolve_testing(None, env_testing, config.testing) {
+        Ok(testing) => testing,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    let testing = testing.enabled();
+    // The token is the triggering authority: report-only and
+    // testing both keep triggering dry despite `--live`.
+    let may_act = freshcrab::live_gate::MayAct::resolve(&config, &dry_run, testing);
+    let live = may_act.may_trigger_rebuilds();
+    if dry_run.live() && config.report_only {
+        eprintln!("report_only is on: rebuild triggering stays dry despite --live");
+    }
+    if dry_run.live() && !config.report_only && testing {
+        eprintln!("testing is on: rebuild triggering stays dry despite --live");
+    }
+    if config.kill_switch {
+        eprintln!(
+            "kill switch is on: hygiene rebuild trigger paused, nothing recorded or triggered."
+        );
+        println!("[]");
+        return ExitCode::from(0);
+    }
+    let geectl_http = match geectl::http::UreqClient::new(geectl::http::Timeout::default()) {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("cannot build the OBS HTTP client: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let (obs_url, credentials) = match obs_credentials_for_default() {
+        Ok(credentials) => credentials,
+        Err(e) => {
+            eprintln!("invalid OBS credentials ({OBS_CREDENTIAL_SOURCES}): {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let obs = match obs_client(&geectl_http, &obs_url, &credentials) {
+        Ok(obs) => obs,
+        Err(e) => {
+            eprintln!("cannot build the OBS client: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let projects =
+        match freshcrab::hygiene::resolve_hygiene_projects_for_obs(&config, &projects, &obs) {
+            Ok(projects) => projects,
+            Err(e) => {
+                report_resolution_error(&e);
+                return ExitCode::from(1);
+            }
+        };
+    eprintln!(
+        "hygiene --rebuild-trigger ({}): {} project(s): {}; state {state_path}",
+        if live {
+            "live"
+        } else {
+            "dry-run, triggers nothing"
+        },
+        projects.len(),
+        projects.join(", ")
+    );
+    let reports = match freshcrab::rebuild_plan::trigger_persistent_rebuilds(
+        &obs,
+        &projects,
+        std::path::Path::new(&state_path),
+        &dry_run,
+        may_act,
+    ) {
+        Ok(reports) => reports,
+        Err(e) => {
+            eprintln!("hygiene rebuild trigger failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    // A persist failure still prints the report below: what
+    // fired is in the JSON, and the error is loud on stderr
+    // so the operator repairs the store before a later live
+    // run can re-trigger those leaves.
+    for report in &reports {
+        if let Some(persist_error) = &report.persist_error {
+            eprintln!("hygiene rebuild trigger: {persist_error}");
+        }
+    }
+    let failed = reports
+        .iter()
+        .any(|report| report.failed.is_some() || report.persist_error.is_some());
+    match serde_json::to_string_pretty(&reports) {
+        Ok(json) => println!("{json}"),
+        Err(e) => {
+            eprintln!("cannot serialize hygiene rebuild trigger report: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::from(0)
+    }
 }
 
 /// The `freshcrab hygiene` subcommand: run both project-hygiene

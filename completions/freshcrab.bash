@@ -1055,7 +1055,7 @@ _freshcrab() {
             return 0
             ;;
         freshcrab__subcmd__hygiene)
-            opts="-h --config --project --rebuild-plan --enforce --packages --packages-file --maintainer --help"
+            opts="-h --config --project --rebuild-plan --rebuild-trigger --rebuild-state --enforce --packages --packages-file --maintainer --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1066,6 +1066,10 @@ _freshcrab() {
                     return 0
                     ;;
                 --project)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --rebuild-state)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
