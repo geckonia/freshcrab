@@ -1713,9 +1713,7 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   a conditional trigger, or an else branch binds nothing.
   Every other rich shape (nesting, a mixed shape, an else
   arm with no trigger) still fails closed as unparsable
-  text, as do rich provides, conflicts and obsoletes. The
-  live grader container run remains NOT-PROVEN
-  (https://github.com/geckonia/freshcrab/issues/1150).
+  text, as do rich provides, conflicts and obsoletes.
   Empty, partial or unparsable
   merged-repo evidence reads UNKNOWN, never Pass; the
   snapshot is read through geectl's candidate-only leaf

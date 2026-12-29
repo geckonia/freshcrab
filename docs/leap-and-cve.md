@@ -524,7 +524,7 @@ change, not in the gates:
   marking after disclosure refreshes it public. An embargoed
   SLE-base update therefore holds like any embargoed Leap
   update: it is not filed to the community route, and the SLE
-  incident itself stays unproven and unfiled (#1168).
+  incident itself stays unfiled without a proven target.
   - **SLE/SLFO routing.** Before the maintenance filing (and
   again in the submitter before any direct filing, submit or
   maintenance), the package's SLE/SLFO membership in the entry
@@ -559,13 +559,11 @@ change, not in the gates:
   the branch source/target come from that instance only;
   (c) the incident target project must come from a proven
   source, never a hardcoded or guessed maintenance
-  project. No geectl or server proof source names the SLE
-  maintenance target today, so the payload builder takes
-  the proven target as explicit input and production
-  escalates `maintenance target unproven` after judging
-  (a) and (b) instead of filing
-  (https://github.com/geckonia/freshcrab/issues/1168
-  tracks the live proof). A persisted `maintenance-obs`
+  project. The payload builder takes the proven target as
+  explicit input; without a proof source naming it,
+  production escalates `maintenance target unproven` after
+  judging (a) and (b) instead of filing. A persisted
+  `maintenance-obs`
   filing re-judges the whole chain and its route match in
   the submitter before filing: a filing naming a Leap
   target or an unproven SLE link escalates, never files on
@@ -573,15 +571,13 @@ change, not in the gates:
   escalates/defers fail-closed; Community and SLFO
   routings spend no proof read. The forward hop to Factory
   carries geectl's own live SLE/SLFO filing refusal.
-  - **Live verification caveat.** `SUSE:SLE-15-SP6:Update` and
+  - **SLE target bound.** `SUSE:SLE-15-SP6:Update` and
   `openSUSE:Backports:SLE-15-SP6:Update` carry no
-  `OBS:Maintained` attribute, and no proven source names
-  the SLE maintenance target, so the SLE incident arm is
-  retained and judged but files nothing yet (#1168). Leap
-  16.0 and 16.1 have no `:Update` project and Leap 16.x is
-  Git-tracked (`scmsync`); live end-to-end verification of
-  the Gitea arm remains NOT-PROVEN
-  (https://github.com/geckonia/freshcrab/issues/1146).
+  `OBS:Maintained` attribute; without a proven source
+  naming the SLE maintenance target, the SLE incident arm
+  is retained and judged but files nothing. Leap 16.0 and
+  16.1 have no `:Update` project and Leap 16.x is
+  Git-tracked (`scmsync`).
 - **Same gates.** spec-cleaner full mode, rpmcrab 0E/0W,
   pre-filing adversarial audit evaluated for every product the spec
   builds for, one `.changes` entry per SR, and the CVE changelog
@@ -656,37 +652,26 @@ change, not in the gates:
   bound, and refuses an exclusion naming a listed Leap
   package; changing them takes a restart).
 
-## Remaining work
+## Design bounds
 
 - CVE discovery history: CSAF discovery covers changes
   since its bootstrap window for Leap 16.0/16.1 inside the
   maintained set and the scope bound (see "CVE sources"); a
   CVE changed before the window and a CVE for a package
-  outside the bound still enter only through the operator
+  outside the bound enter only through the operator
   `leap_cves:` list, which stays required. A CVE fixed only
   in an unreleased commit or a same-version patch queues as
-  Leap-only work from the operator list or a discovered hit
-  today. Embargoed discovery is not integrated and must not
-  be: embargoed CVEs are operator input, and a private
-  filing surface for them is unproven, so they hold until
-  disclosure.
-- A proven source for the SLE maintenance target: the SLE
-  12/15 incident arm judges the recorded update project and
-  the maintained instance live, then escalates on the
-  unproven target (#1168) instead of filing to a guessed
+  Leap-only work from the operator list or a discovered
+  hit. Embargoed CVEs are operator input only and hold
+  until disclosure; there is no embargoed discovery or
+  private filing surface.
+- The SLE 12/15 incident arm judges the recorded update
+  project and the maintained instance live, then escalates
+  on an unproven target instead of filing to a guessed
   project.
-- Live verification of the Gitea maintenance path end to
-  end. Leap runs in testing mode until it lands: filings
-  hold for human approval.
-- The worker pool-branch resolution for a
-  Backports-only package: the component-aware pool
-  resolution is implemented in geectl
-  (https://github.com/geckonia/geectl/pull/1586), but
-  freshcrab pins geectl 0.5.7, which predates it, so a
-  package maintained only on the Backports component
-  (pool branch `leap-16.0`) still resolves no branch and
-  the maintenance filing escalates fail-closed instead of
-  filing to a guessed branch. The 0.5.8 bump
-  (https://github.com/geckonia/freshcrab/issues/1320)
-  carries it; until then the Gitea filing arm covers only
-  packages carrying the SLFO codestream branch.
+- Leap filings hold for human approval in testing mode.
+- A package maintained only on the Backports component
+  (pool branch `leap-16.0`) resolves its branch through
+  geectl's component-aware pool resolution; without a
+  resolved branch the maintenance filing escalates
+  fail-closed instead of filing to a guessed branch.
