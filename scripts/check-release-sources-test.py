@@ -190,17 +190,59 @@ source = "{source}"
 '''
     check(name, run(lock_text=crates_lock) == [], run(lock_text=crates_lock))
 
-check(
+
+def refuses(name, fragment, **kwargs):
+    problems = run(**kwargs)
+    check(name, any(fragment in problem for problem in problems), problems)
+
+
+refuses(
     "cargo config alternative default registry",
-    run(extra={".cargo/config.toml": '[registry]\ndefault = "elsewhere"\n\n[registries.elsewhere]\nindex = "sparse+https://example.invalid/"\n'}) != [],
+    "default registry is 'elsewhere'",
+    extra={".cargo/config.toml": '[registry]\ndefault = "elsewhere"\n'},
 )
-check(
+refuses(
     "cargo config named alternative registry",
-    run(extra={".cargo/config.toml": '[registries.elsewhere]\nindex = "sparse+https://example.invalid/"\n'}) != [],
+    "alternative registry elsewhere is configured",
+    extra={".cargo/config.toml": '[registries.elsewhere]\nindex = "sparse+https://example.invalid/"\n'},
 )
 check(
     "cargo config crates-io default registry",
     run(extra={".cargo/config.toml": '[registry]\ndefault = "crates-io"\n'}) == [],
+)
+
+# Malformed shapes refuse in isolation: each fixture is valid
+# TOML and triggers only the named shape guard, so removing
+# that guard turns exactly its case red.
+refuses(
+    "lockfile package is not a list",
+    "[[package]] is not a list",
+    lock_text='version = 4\npackage = "freshcrab"\n',
+)
+refuses(
+    "lockfile package entry is not a table",
+    "a [[package]] entry is not a table",
+    lock_text='version = 4\npackage = ["freshcrab"]\n',
+)
+refuses(
+    "cargo config source is not a table",
+    "[source] is not a table",
+    extra={".cargo/config.toml": 'source = "vendored"\n'},
+)
+refuses(
+    "cargo config registry is not a table",
+    "[registry] is not a table",
+    extra={".cargo/config.toml": 'registry = "elsewhere"\n'},
+)
+refuses(
+    "cargo config registries is not a table",
+    "[registries] is not a table",
+    extra={".cargo/config.toml": 'registries = "elsewhere"\n'},
+)
+refuses(
+    "cargo config registry default is not a string",
+    "default registry is 1",
+    extra={".cargo/config.toml": "[registry]\ndefault = 1\n"},
 )
 
 check("unparsable manifest", run(root_text="[package\n") != [])
