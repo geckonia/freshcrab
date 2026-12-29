@@ -557,7 +557,7 @@ pub(crate) fn binary_abi_arches(
 
 /// The most built RPM files one daemon rpmcrab leg
 /// downloads across its judged cells. A package past the
-/// bound reads NOT-PROVEN naming it, never a partial set.
+/// bound reads UNJUDGED naming it, never a partial set.
 pub(crate) const MAX_CANDIDATE_RPMS: usize = 4096;
 /// The most listed bytes one daemon rpmcrab leg downloads
 /// across its judged cells, verified per file against the

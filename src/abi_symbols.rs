@@ -13,7 +13,7 @@
 //!
 //! Warning only, never red: the leg is non-red-able like
 //! `parse-surface` and `changes-range`, because a Note or
-//! Unknown on a red-able leg reads NOT-PROVEN and blocks
+//! Unknown on a red-able leg reads UNJUDGED and blocks
 //! filing, which is stronger than a warning. Removed symbols
 //! record a Note naming the soname, arch and symbols;
 //! retained symbols Pass; unjudgeable evidence (a download,

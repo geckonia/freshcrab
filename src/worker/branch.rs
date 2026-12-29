@@ -1200,7 +1200,7 @@ pub(crate) fn audit_sha_for_plan(plan: &UpdatePlan) -> String {
 }
 
 /// The gate verdict as a reason line: GREEN, or the failed /
-/// unproven check names for a RED / not-proven run.
+/// unproven check names for a RED / unjudged run.
 pub(crate) fn gate_verdict_reason(verdict: &GateVerdict) -> String {
     match verdict {
         GateVerdict::Green => "GREEN".to_string(),
@@ -1212,8 +1212,8 @@ pub(crate) fn gate_verdict_reason(verdict: &GateVerdict) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        GateVerdict::NotProven { unproven } => format!(
-            "not proven: {}",
+        GateVerdict::Unjudged { unproven } => format!(
+            "unjudged: {}",
             unproven
                 .iter()
                 .map(|check| check.name())
@@ -1337,7 +1337,7 @@ pub(crate) use tests::factory_gateway;
 /// read, whose identity read covers this candidate's
 /// co-owners. No judged cell, an unbound snapshot, or
 /// a failed read reads Unknown and the run stays
-/// NOT-PROVEN — never a defaulted Pass. An auth failure
+/// UNJUDGED — never a defaulted Pass. An auth failure
 /// propagates, like the build read.
 pub(crate) fn installcheck_leg(
     gateway: &dyn ObsGateway,

@@ -195,9 +195,9 @@ pub enum Execution {
     /// over the built RPMs it downloaded, and skill-scripts
     /// reads the attested branch+bump steps — a bare
     /// Completed with no attested steps leaves both
-    /// Unknown, so the run stays NOT-PROVEN however clean the
+    /// Unknown, so the run stays UNJUDGED however clean the
     /// daemon legs read, and a forged GREEN claim recomputes
-    /// RED or NOT-PROVEN on daemon evidence. The reported verdict is
+    /// RED or UNJUDGED on daemon evidence. The reported verdict is
     /// only a blocking signal (a NO-GO blocks): live filing
     /// rests on the daemon-run grader's verdict over the exact
     /// checked tree (see `crate::grader`), never on this claim.
@@ -1163,7 +1163,7 @@ pub(crate) fn cap_skill_finding_evidence(item: &str) -> String {
 /// the schema test below pins the contract.
 pub type MuseCompletion = CompletionFile;
 
-/// Why a Muse completion is not proven: the
+/// Why a Muse completion is unjudged: the
 /// one proof-failure taxonomy `muse_completion_proven` and
 /// `merge_muse_verdict` both read — the four gate conditions,
 /// kind judgment excluded. A NO-GO sidecar on the matching tree

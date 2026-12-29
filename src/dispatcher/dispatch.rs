@@ -1433,7 +1433,7 @@ pub(crate) struct OrphanRun<'a> {
 /// deny the fresh grade when the budget is exhausted or
 /// throttled (cached verdict reuse stays free — the worker
 /// never consults the decision for a recorded verdict, and
-/// the worker still runs with the leg NOT-PROVEN). No
+/// the worker still runs with the leg UNJUDGED). No
 /// observer, or no grader that can spawn, reserves nothing.
 /// A ledger that cannot account the estimate denies the
 /// fresh grade fail-closed instead of running it unmetered.

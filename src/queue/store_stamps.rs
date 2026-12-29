@@ -6,7 +6,7 @@ impl Queue {
     /// proven source-binaries scan passes (see record_gate_run);
     /// in dry-run records the would-do and mutates the shadow
     /// preview. Returns Stamped, Dropped (run RED), or
-    /// LeftUntouched (not proven, or no entry).
+    /// LeftUntouched (unjudged, or no entry).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn stamp_gate_run_for(
         &mut self,

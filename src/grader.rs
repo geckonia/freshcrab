@@ -28,7 +28,7 @@
 //! stamp and the verdict both carry. A verdict for another
 //! tree, a verdict naming another grader, a grader that cannot
 //! run, or a tree the daemon could not stage completely reads
-//! unavailable and the gate leg stays NOT-PROVEN: live filing
+//! unavailable and the gate leg stays UNJUDGED: live filing
 //! refuses instead of falling back to the worker's attested GO.
 
 #[cfg(any(test, not(feature = "test-support")))]
@@ -309,7 +309,7 @@ pub trait DaemonGrader {
 
 /// The grader of a deployment with no daemon grader
 /// configured: always unavailable, so the adversarial leg
-/// stays NOT-PROVEN and no live filing rests on a
+/// stays UNJUDGED and no live filing rests on a
 /// worker-attested GO.
 #[cfg(any(test, not(feature = "test-support")))]
 pub struct UnavailableGrader {

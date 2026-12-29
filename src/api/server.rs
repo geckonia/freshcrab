@@ -694,7 +694,7 @@ pub(crate) fn refresh_published_stage(
 /// size catches the tick rewrite only when the length
 /// changes, and inode/ctime catch the replacement on Unix.
 /// Off Unix, a same-length rewrite inside one tick carries
-/// the same stamp and is not proven changed.
+/// the same stamp, so the change is unproven.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FileStamp {
     pub(crate) modified: Option<SystemTime>,

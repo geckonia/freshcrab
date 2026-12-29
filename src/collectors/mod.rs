@@ -367,7 +367,7 @@ pub struct Confirmation {
     /// (the checker answered, and the version has no tag there).
     /// Present whether or not an older candidate confirmed; a
     /// candidate whose check errored is never recorded here —
-    /// absence is unknown, not proven.
+    /// absence is unknown, never proof.
     pub tag_rejected: Option<Candidate>,
 }
 

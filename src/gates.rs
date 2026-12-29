@@ -44,7 +44,7 @@
 //! soname; see `crate::abi_symbols`). Twenty-three red-able
 //! checks in all, twenty-six with the three non-red ones
 //! (`parse-surface`, `changes-range`, `abi-symbols`): a Note
-//! or Unknown on a red-able leg would read NOT-PROVEN and
+//! or Unknown on a red-able leg would read UNJUDGED and
 //! block filing, so the warning leg is non-red-able like
 //! the two notes. The inventory is single-source: [`GateCheck::all`]
 //! is the list and [`GateCheck::red_able_count`] derives the
@@ -92,7 +92,7 @@
 //! over the exact checked tree, its verdict bound to the tree,
 //! pin identity, listing and staged snapshots by an evidence
 //! digest — a worker-attested GO never proves it, and an
-//! unavailable grader leaves the leg NOT-PROVEN. The
+//! unavailable grader leaves the leg UNJUDGED. The
 //! `spec-notices` leg is likewise daemon-proven: the daemon
 //! downloads the built RPMs from the judged build cells and
 //! runs the pinned rpmcrab itself over them plus the branch
@@ -100,7 +100,7 @@
 //! tree and the RPM bytes. The executor's reported counters
 //! prove nothing here — a fabricated clean claim stamps
 //! nothing — and an unavailable download or tool leaves the
-//! leg NOT-PROVEN, never an attested fallback.
+//! leg UNJUDGED, never an attested fallback.
 //! Legs the daemon does not judge itself are attested, never
 //! proven: `target` (the caller's resolved filing target),
 //! `skill-scripts` (the executor's attested skill-driven
@@ -132,11 +132,11 @@
 //! and a maintenance filing, introduce nothing and pass.
 //! A gate that ends UNKNOWN-not-red (no verified snapshot, an
 //! unread spec in the listing, no settled build cell, the pinned
-//! tool unavailable) surfaces as "not proven" and is never read
+//! tool unavailable) surfaces as "unjudged" and is never read
 //! as proven. Only a run in which every
 //! red-able check passed is GREEN: a red-able check that ends
 //! Unknown, Skipped, or Note — or that the run never recorded at
-//! all — leaves the run NOT-PROVEN, just as `gate.sh` reddens a
+//! all — leaves the run UNJUDGED, just as `gate.sh` reddens a
 //! skipped check instead of reading it green.
 //!
 //! Every check outcome carries its provenance (see
@@ -325,7 +325,7 @@ impl GateCheck {
     /// three never redden a run — `parse-surface` and
     /// `changes-range` are notes only, and `abi-symbols` is
     /// a warning leg whose Note/Unknown must not read
-    /// NOT-PROVEN and block filing.
+    /// UNJUDGED and block filing.
     pub fn is_red_able(&self) -> bool {
         !matches!(
             self,
@@ -535,7 +535,7 @@ impl LegEvidence {
         }
     }
 
-    /// No daemon rpmcrab run: NOT-PROVEN, never an attested
+    /// No daemon rpmcrab run: UNJUDGED, never an attested
     /// fallback. The executor's reported counters prove
     /// nothing here; only the daemon's own run over the
     /// built RPMs it downloaded proves the leg.
@@ -548,7 +548,7 @@ impl LegEvidence {
         }
     }
 
-    /// No daemon grader verdict: NOT-PROVEN, never an attested
+    /// No daemon grader verdict: UNJUDGED, never an attested
     /// fallback.
     pub fn grader_unavailable(reason: String) -> Self {
         Self {
@@ -599,7 +599,7 @@ impl LegEvidence {
 /// bytes the gateway verified against the cell listing. The
 /// leg re-verifies the staged bytes against this digest
 /// before running rpmcrab, so a swapped file reads
-/// NOT-PROVEN instead of judging other bytes under this
+/// UNJUDGED instead of judging other bytes under this
 /// evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateRpm {
@@ -624,7 +624,7 @@ pub struct CandidateRpm {
 /// and whether the set is complete — every judged cell
 /// settled succeeded and listed, every listed RPM downloaded
 /// and verified within bounds. An incomplete set proves
-/// nothing: the leg reads NOT-PROVEN naming why, and rpmcrab
+/// nothing: the leg reads UNJUDGED naming why, and rpmcrab
 /// never runs over a partial set under a proven label.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateRpms {
@@ -653,8 +653,8 @@ pub struct RpmcrabRun {
 /// worker tooling; a host without it reads Unknown, never
 /// an attested fallback.
 pub trait RpmcrabRunner {
-    /// The run's report, or the reason the leg is not
-    /// proven on this host.
+    /// The run's report, or the reason the leg is
+    /// unjudged on this host.
     fn run(&self, inputs: &[std::path::PathBuf]) -> Result<RpmcrabRun, String>;
 }
 
@@ -694,7 +694,7 @@ impl RpmcrabRunner for SystemRpmcrab {
         match rpmcrab_program() {
             Some(program) => run_rpmcrab(&program, inputs),
             None => Err(
-                "pinned rpmcrab (/usr/local/bin/rpmcrab) is absent on this host; off-image the leg is not proven, never judged by an unpinned tool"
+                "pinned rpmcrab (/usr/local/bin/rpmcrab) is absent on this host; off-image the leg is unjudged, never judged by an unpinned tool"
                     .to_string(),
             ),
         }
@@ -714,8 +714,8 @@ const MAX_RPMCRAB_REPORT_BYTES: u64 = 64 * 1024 * 1024;
 /// a well-formed report is the tool's findings verdict
 /// (exit 64 on errors, exit 3 on parse failures), judged
 /// by the counters; any other exit, a malformed report, or
-/// a report whose summary contradicts its counters is not
-/// proven.
+/// a report whose summary contradicts its counters is
+/// unjudged.
 #[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 fn run_rpmcrab(
     program: &std::path::Path,
@@ -800,7 +800,7 @@ fn run_rpmcrab(
 /// code: the program/version identity, the summary counters
 /// cross-checked against the summary totals, and the exit
 /// code the summary itself records. Anything malformed or
-/// contradictory is not proven, never a clean run.
+/// contradictory is unjudged, never a clean run.
 #[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 fn parse_rpmcrab_report(report: &[u8], exit_code: Option<i32>) -> Result<RpmcrabRun, String> {
     let value: serde_json::Value = serde_json::from_slice(report)
@@ -846,7 +846,7 @@ fn parse_rpmcrab_report(report: &[u8], exit_code: Option<i32>) -> Result<Rpmcrab
     // dominating the findings exit; else 64 on errors; else
     // 0, warning-only included. The summary records the
     // same code. A recorded code contradicting the counters
-    // is not proven, and any other exit is a tool failure,
+    // is unjudged, and any other exit is a tool failure,
     // not a findings verdict.
     let expected = if metrics.parse_failures > 0 {
         3
@@ -881,7 +881,7 @@ fn parse_rpmcrab_report(report: &[u8], exit_code: Option<i32>) -> Result<Rpmcrab
 /// daemon's own run found problems. No RPMs, no spec, a
 /// staged RPM whose bytes moved, a runner failure, no
 /// checks run, or counters that do not reconcile with the
-/// inputs read Unknown (NOT-PROVEN) — never an attested
+/// inputs read Unknown (UNJUDGED) — never an attested
 /// fallback on the executor's reported counters.
 pub fn daemon_spec_notices_evidence(
     runner: &dyn RpmcrabRunner,
@@ -1107,15 +1107,15 @@ pub enum GateVerdict {
     Green,
     /// At least one check failed, naming the failed checks.
     Red { failed: Vec<GateCheck> },
-    /// No check failed, but at least one red-able check is not
-    /// proven — unknown, skipped, noted, or missing from the run —
-    /// naming them: "not proven on this host", never read as
+    /// No check failed, but at least one red-able check is
+    /// unjudged — unknown, skipped, noted, or missing from the run —
+    /// naming them: "unjudged on this host", never read as
     /// proven.
-    NotProven { unproven: Vec<GateCheck> },
+    Unjudged { unproven: Vec<GateCheck> },
 }
 
 impl GateVerdict {
-    /// True only for GREEN. A NotProven run is never GREEN,
+    /// True only for GREEN. An Unjudged run is never GREEN,
     /// however few checks are unproven. GREEN alone does not say
     /// the daemon proved the checks — see `GateRun::provenance`.
     pub fn is_green(&self) -> bool {
@@ -1127,7 +1127,7 @@ impl GateVerdict {
         match self {
             GateVerdict::Green => "GREEN",
             GateVerdict::Red { .. } => "RED",
-            GateVerdict::NotProven { .. } => "NOT-PROVEN",
+            GateVerdict::Unjudged { .. } => "UNJUDGED",
         }
     }
 }
@@ -1148,13 +1148,13 @@ pub struct GateRun {
 }
 
 impl GateRun {
-    /// The checks that are not proven, by name — the "not proven
+    /// The checks that are unjudged, by name — the "unjudged
     /// on this host" list for the verdict line: the run's
-    /// `NotProven` checks, in check order (an empty list unless the
-    /// verdict is NOT-PROVEN).
+    /// `Unjudged` checks, in check order (an empty list unless the
+    /// verdict is UNJUDGED).
     pub fn unproven_checks(&self) -> Vec<&'static str> {
         match &self.verdict {
-            GateVerdict::NotProven { unproven } => {
+            GateVerdict::Unjudged { unproven } => {
                 unproven.iter().map(|check| check.name()).collect()
             }
             _ => Vec::new(),
@@ -1233,8 +1233,8 @@ impl GateRun {
 /// reddens it too). Otherwise the run is GREEN only when every
 /// red-able check is present and passed: a red-able check that ends
 /// Unknown, Skipped, or Note — or that the run never recorded at
-/// all — leaves it NOT-PROVEN, naming the checks that are not
-/// proven. Notes, unknowns and skips on the three never-red
+/// all — leaves it UNJUDGED, naming the checks that are
+/// unjudged. Notes, unknowns and skips on the three never-red
 /// checks (`parse-surface`, `changes-range`, `abi-symbols`)
 /// never redden a run and never
 /// prove it. A duplicated check is malformed input — the run
@@ -1243,12 +1243,12 @@ impl GateRun {
 /// depend on which copy came first: divergent copies `[(Target,
 /// Pass), (Target, Unknown)]` would read GREEN on an unproven
 /// tree. The guard keys on the check alone, whatever the outcomes,
-/// and fails closed to NOT-PROVEN, naming the duplicated checks,
+/// and fails closed to UNJUDGED, naming the duplicated checks,
 /// never GREEN.
 pub fn evaluate_gate(results: Vec<GateOutcome>) -> GateRun {
     // A duplicated check is malformed input, not two recordings:
     // fail closed before the Fail scan, so a duplicated check is
-    // NOT-PROVEN even when the duplicated outcome is a Fail. The
+    // UNJUDGED even when the duplicated outcome is a Fail. The
     // guard keys on the check alone: divergent copies with
     // different outcomes are still one check recorded twice.
     let mut seen: Vec<GateCheck> = Vec::new();
@@ -1266,7 +1266,7 @@ pub fn evaluate_gate(results: Vec<GateOutcome>) -> GateRun {
         return GateRun {
             results,
             identity: StampIdentity::default(),
-            verdict: GateVerdict::NotProven {
+            verdict: GateVerdict::Unjudged {
                 unproven: duplicated,
             },
         };
@@ -1285,7 +1285,7 @@ pub fn evaluate_gate(results: Vec<GateOutcome>) -> GateRun {
     }
     // Completeness: the full red-able set must be present and
     // passed. A missing check proves nothing — an empty run, or a
-    // run that never recorded a check, is NOT-PROVEN, never GREEN.
+    // run that never recorded a check, is UNJUDGED, never GREEN.
     let unproven: Vec<GateCheck> = GateCheck::all()
         .into_iter()
         .filter(|check| check.is_red_able())
@@ -1300,7 +1300,7 @@ pub fn evaluate_gate(results: Vec<GateOutcome>) -> GateRun {
         return GateRun {
             results,
             identity: StampIdentity::default(),
-            verdict: GateVerdict::NotProven { unproven },
+            verdict: GateVerdict::Unjudged { unproven },
         };
     }
     GateRun {
@@ -1317,7 +1317,7 @@ pub enum GateRecord {
     Stamped,
     /// The run was RED: the stamp is dropped.
     Dropped,
-    /// The run left the stamp untouched: not proven (never stamped
+    /// The run left the stamp untouched: unjudged (never stamped
     /// GREEN, never deleted), or a GREEN run over a tree with
     /// nothing tracked.
     LeftUntouched,
@@ -1325,7 +1325,7 @@ pub enum GateRecord {
 
 /// Record a gate run against an entry, through the existing
 /// `QueueEntry` stamp API. GREEN stamps the exact tree;
-/// RED drops the stamp; NOT-PROVEN leaves it untouched — an
+/// RED drops the stamp; UNJUDGED leaves it untouched — an
 /// unproven run is not a verdict on the tree, so it neither
 /// stamps nor deletes.
 pub fn record_gate_run(
@@ -1373,7 +1373,7 @@ pub fn record_gate_run(
                 GateRecord::LeftUntouched
             }
         }
-        GateVerdict::NotProven { .. } => GateRecord::LeftUntouched,
+        GateVerdict::Unjudged { .. } => GateRecord::LeftUntouched,
     }
 }
 
@@ -1424,7 +1424,7 @@ pub enum ChangelogTarget {
 ///   prints them (`skipped <rule>: <reason>`) — the caller may
 ///   supply releases and identity through `options` to judge
 ///   those rules instead of skipping them. A Note leaves the
-///   run NOT-PROVEN, never GREEN: the CLI passes with skips
+///   run UNJUDGED, never GREEN: the CLI passes with skips
 ///   noted in its output, but this check does not read an
 ///   unjudged rule as proven.
 #[cfg(test)]
@@ -1464,7 +1464,7 @@ pub fn validate_changelog(
             return CheckOutcome::Pass;
         }
         // No findings but skips: the skipped rules are unjudged,
-        // so the check is not proven — Note, never Pass.
+        // so the check is unjudged — Note, never Pass.
         // Sorted like the Fail suffix, so the same rules read
         // in the same order from either outcome.
         let mut skipped_notes: Vec<String> = report
@@ -1656,7 +1656,7 @@ pub fn validate_changelog_snapshots(
         // version: the daemon cannot fetch the upstream release
         // list — the plan carries the confirmed upstream version,
         // not the list — so that rule always skips here. Any other
-        // skipped rule is unjudged, so the check is not proven —
+        // skipped rule is unjudged, so the check is unjudged —
         // Note, never Pass.
         let only_upstream_releases = report
             .skipped
@@ -1824,7 +1824,7 @@ pub struct DaemonGateEvidence<'a> {
     /// build and branch-tree legs were not daemon-computed
     /// and their trees are not stamp-bound, so every
     /// per-package leg reads Unknown naming them — the run
-    /// stays NOT-PROVEN, never a proven GREEN over unjudged
+    /// stays UNJUDGED, never a proven GREEN over unjudged
     /// siblings. Empty for the single-package filings the
     /// payload builders construct.
     pub sibling_packages: &'a [String],
@@ -2338,7 +2338,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                 // An unread spec stands empty in the proven
                 // view: its missing-Name/Version shape
                 // findings are artifacts of the empty bytes,
-                // not proven problems.
+                // unjudged problems.
                 .filter(|finding| {
                     !unread.iter().any(|name| {
                         is_spec_file(name) && finding.message.starts_with(&format!("{name}:"))
@@ -2561,7 +2561,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
 /// view (a committed file, or another service's generated
 /// output under its plain name); a service definition whose
 /// output does not cover an unresolved source is Unknown — the
-/// download the filing depends on is not proven — never an
+/// download the filing depends on is unjudged — never an
 /// attested Pass.
 fn download_files_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     let Some(local) = evidence.local else {
@@ -2627,7 +2627,7 @@ fn download_files_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         .any(|finding| finding.rule == "source-entry-unresolved");
     if unresolved {
         return CheckOutcome::Unknown {
-            reason: "a spec source resolves to no file in the branch listing, so the download the filing depends on is not proven".to_string(),
+            reason: "a spec source resolves to no file in the branch listing, so the download the filing depends on is unjudged".to_string(),
         };
     }
     // Every spec source resolves in the expanded view (the
@@ -2648,8 +2648,8 @@ fn download_files_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
 /// foreign-project or other-package statuses, stale statuses
 /// in a broken/locked/excluded repository, successes only
 /// outside the judged scope (the devel subset, or the
-/// maintenance specified repository) — is Unknown: not
-/// proven, never filed on. A mixed matrix passes this leg:
+/// maintenance specified repository) — is Unknown:
+/// unjudged, never filed on. A mixed matrix passes this leg:
 /// the submitter's parity (devel) and 1:1 (maintenance)
 /// judges remain the filing authority over broken cells, so a
 /// pre-existing broken cell is not re-judged stricter here.
@@ -2770,7 +2770,7 @@ pub struct OwnershipRead {
 /// never a pass and never a proven refusal: the unread holder
 /// might be the live one. Proven failures dominate Unknown
 /// across roles, so a proven-unowned role beside an unread
-/// one is RED, not merely not-proven.
+/// one is RED, not merely unjudged.
 pub fn ownership_outcome(read: &OwnershipRead) -> CheckOutcome {
     let mut failures: BTreeSet<String> = BTreeSet::new();
     let mut unknowns: BTreeSet<String> = BTreeSet::new();
@@ -2907,7 +2907,7 @@ impl SpecCleanerRunner for SystemSpecCleaner {
         match spec_cleaner_program() {
             Some(program) => run_spec_cleaner(&program, spec_name, spec_text),
             None => CheckOutcome::Unknown {
-                reason: "pinned spec-cleaner (/usr/local/bin/spec-cleaner) is absent on this host; off-image the leg is not proven, never judged by an unpinned tool".to_string(),
+                reason: "pinned spec-cleaner (/usr/local/bin/spec-cleaner) is absent on this host; off-image the leg is unjudged, never judged by an unpinned tool".to_string(),
             },
         }
     }
@@ -3608,7 +3608,7 @@ fn source_binaries_outcome(listing: &BTreeMap<String, String>, allow: &[String])
 /// neither leg is a parse of every spec. A filing naming
 /// sibling source packages beyond the branch package
 /// ([`DaemonGateEvidence::sibling_packages`]) is a named
-/// NOT-PROVEN residual, not another attested leg: the
+/// UNJUDGED residual, not another attested leg: the
 /// per-package legs read Unknown naming the siblings, so no
 /// proven GREEN stamps over trees the daemon never judged.
 pub fn daemon_gate_outcomes(

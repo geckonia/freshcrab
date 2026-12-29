@@ -1743,8 +1743,8 @@ fn stalled_body_after_headers_is_a_timeout() {
         drop(response);
         // Time the public GET on its own: the elapsed time
         // below pins the body timeout on this request, not
-        // the two requests combined. The header phase is NOT
-        // proven by the first call() above — that proves
+        // the two requests combined. The header phase is
+        // unproven by the first call() above — that proves
         // headers only for the first connection. This
         // request's header phase has its own 600 ms deadline
         // (timeout_recv_response on this client), distinct

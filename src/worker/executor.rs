@@ -361,7 +361,7 @@ pub struct Worker<'a> {
     /// taken by the pipeline/dispatcher (which owns the
     /// observer) before the worker runs: a reservation to
     /// commit on spawn and release without one, or a denial
-    /// that leaves the leg NOT-PROVEN without launching the
+    /// that leaves the leg UNJUDGED without launching the
     /// grader. Cached verdict reuse never consults it, so
     /// reuse stays free even on an exhausted budget.
     pub(crate) grader_budget: std::cell::RefCell<GraderBudget>,
@@ -2404,7 +2404,7 @@ impl<'a> Worker<'a> {
     /// executor committed. The tree comes from the branch listing
     /// on OBS — the tree the filing files and the OBS build built.
     /// The run is GREEN only when every red-able check passed; a
-    /// RED or not-proven run stamps nothing and the caller
+    /// RED or unjudged run stamps nothing and the caller
     /// escalates instead of handing over a filing with no proof.
     /// The error keeps the failure kind: a failed read (a 401 on
     /// the changelog snapshots, a failed tree listing) reaches the
@@ -2829,7 +2829,7 @@ impl<'a> Worker<'a> {
         );
         // Sibling source packages beyond the branch package:
         // the gate evidence binds one tree, so a payload
-        // naming more stays NOT-PROVEN naming them (the
+        // naming more stays UNJUDGED naming them (the
         // payload builders construct single-package filings;
         // a multi-package payload must not stamp proven over
         // trees the daemon never judged).
@@ -2955,7 +2955,7 @@ impl<'a> Worker<'a> {
         // The merged-repo installcheck leg: the gateway
         // snapshot judged by the typed judge. No judged
         // cell, a failed read, or no candidate project
-        // reads Unknown and the run stays NOT-PROVEN —
+        // reads Unknown and the run stays UNJUDGED —
         // never a defaulted Pass.
         // An auth failure propagates, like the build read.
         // The repository the candidate lands in, derived
@@ -3045,7 +3045,7 @@ impl<'a> Worker<'a> {
         // The download is real spend, so it runs only when
         // every other non-grader leg passes: a gate that
         // cannot stamp GREEN downloads no RPMs, and the leg
-        // reads NOT-PROVEN naming why. The decided leg
+        // reads UNJUDGED naming why. The decided leg
         // replaces the placeholder entry above; no leg is
         // recomputed for the final verdict. An auth failure
         // on the download propagates like the build read.
@@ -3088,7 +3088,7 @@ impl<'a> Worker<'a> {
         // text files (patches and the like) are read by the
         // daemon and verified against the listing before
         // staging; anything the daemon cannot stage completely
-        // leaves the leg NOT-PROVEN instead of grading a
+        // leaves the leg UNJUDGED instead of grading a
         // partial tree. The worker's attested adversarial step
         // decides nothing here and its GO claim proves
         // nothing — a NO-GO claim was judged at the finish

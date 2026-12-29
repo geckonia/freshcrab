@@ -189,7 +189,7 @@ fn daemon_gate_parse_surface_is_a_note_never_a_proven_pass() {
 fn daemon_gate_installcheck_unknown_and_fail_bind_the_verdict() {
     // The installcheck leg is red-able daemon evidence:
     // Unknown (unread merged repo) leaves the run
-    // NOT-PROVEN naming it, Fail reddens it, and a
+    // UNJUDGED naming it, Fail reddens it, and a
     // sibling filing guards its Pass to Unknown.
     let (listing, local) = clean_listing_and_snapshot();
     let mut evidence = daemon_evidence(
@@ -874,7 +874,7 @@ fn source_validator_shape_skipped_reads_unknown() {
 }
 
 #[test]
-fn daemon_gate_missing_snapshot_is_not_proven_never_attested_pass() {
+fn daemon_gate_missing_snapshot_is_unjudged_never_attested_pass() {
     // Moved/missing identity: no verified snapshot, so the
     // snapshot legs read Unknown proven — a full worker claim
     // cannot stamp them.
@@ -886,7 +886,7 @@ fn daemon_gate_missing_snapshot_is_not_proven_never_attested_pass() {
         &spec_notices_leg(),
     ));
     match &run.verdict {
-        GateVerdict::NotProven { unproven } => {
+        GateVerdict::Unjudged { unproven } => {
             for check in [
                 GateCheck::SourceValidator,
                 GateCheck::DownloadFiles,
@@ -895,14 +895,14 @@ fn daemon_gate_missing_snapshot_is_not_proven_never_attested_pass() {
                 assert!(unproven.contains(&check), "{check:?} in {unproven:?}");
             }
         }
-        other => panic!("expected NOT-PROVEN, got {other:?}"),
+        other => panic!("expected UNJUDGED, got {other:?}"),
     }
 }
 
 #[test]
-fn daemon_gate_unattested_residuals_stay_not_proven() {
+fn daemon_gate_unattested_residuals_stay_unjudged() {
     // Daemon legs clean but no grader verdict and no
-    // daemon rpmcrab run: NOT-PROVEN naming only the
+    // daemon rpmcrab run: UNJUDGED naming only the
     // residuals; daemon-judged legs Pass proven, unjudged
     // legs Pass attested.
     let (listing, local) = clean_listing_and_snapshot();
@@ -948,7 +948,7 @@ fn daemon_gate_unattested_residuals_stay_not_proven() {
         }
     }
     let run = evaluate_gate(outcomes);
-    assert!(matches!(run.verdict, GateVerdict::NotProven { .. }));
+    assert!(matches!(run.verdict, GateVerdict::Unjudged { .. }));
 }
 
 #[test]
@@ -1209,10 +1209,10 @@ fn daemon_gate_parse_surface_note_and_rpmspec_bind_to_evidence() {
 }
 
 #[test]
-fn daemon_gate_sibling_packages_stay_not_proven() {
+fn daemon_gate_sibling_packages_stay_unjudged() {
     // A multi-package filing whose branch package is clean:
     // the per-package legs read Unknown naming the sibling
-    // the daemon never judged, so the run stays NOT-PROVEN
+    // the daemon never judged, so the run stays UNJUDGED
     // — never a proven GREEN over an unjudged sibling tree.
     // A proven red on the branch package stays RED.
     let (listing, local) = clean_listing_and_snapshot();
@@ -1261,7 +1261,7 @@ fn daemon_gate_sibling_packages_stay_not_proven() {
     }
     let run = evaluate_gate(outcomes);
     assert!(
-        matches!(run.verdict, GateVerdict::NotProven { .. }),
+        matches!(run.verdict, GateVerdict::Unjudged { .. }),
         "{run:?}"
     );
     let mut evidence = daemon_evidence(
@@ -1408,7 +1408,7 @@ fn daemon_spec_notices_proves_only_on_the_daemon_rpmcrab_run() {
     // bytes. Dirty counters read Fail (RED); a runner
     // failure, no RPMs, a swapped RPM, or counters that
     // do not reconcile with the inputs read Unknown
-    // (NOT-PROVEN), never Pass.
+    // (UNJUDGED), never Pass.
     let (listing, local) = clean_listing_and_snapshot();
     let identity = crate::queue::StampIdentity::default();
     let tree = "a".repeat(64);
@@ -1526,7 +1526,7 @@ fn daemon_spec_notices_proves_only_on_the_daemon_rpmcrab_run() {
     }
     // A listing rpmlintrc stages beside the spec (rpmcrab
     // discovers it there) and rides the digest; the same
-    // listing without the staged filter is NOT-PROVEN,
+    // listing without the staged filter is UNJUDGED,
     // never a run that false-reds filtered findings.
     let mut filtered_listing = listing.clone();
     filtered_listing.insert("foo-rpmlintrc".to_string(), "d".repeat(32));
@@ -2479,7 +2479,7 @@ fn rpmcrab_exec_judges_the_json_report_and_scrubs_the_environment() {
     // the environment is cleared except the fixed PATH
     // and a temp-dir HOME. A malformed report, a summary
     // contradicting its counters, and an unrecorded exit
-    // are not proven.
+    // are unjudged.
     let report = |errors: u64, parse_failures: u64, exit: i64| {
         format!(
             "{{\"program\":\"rpmcrab\",\"version\":\"0.4.8\",\"summary\":{{\"errors\":{errors},\"warnings\":0,\"filtered\":0,\"exit_code\":{exit},\"metrics\":{{\"checks_run\":10,\"checks_skipped\":0,\"packages_parsed\":2,\"specfiles_parsed\":1,\"parse_failures\":{parse_failures},\"findings_error\":{errors},\"findings_warning\":0,\"findings_info\":0,\"findings_filtered\":0}}}}}}"
@@ -2526,7 +2526,7 @@ fn rpmcrab_exec_judges_the_json_report_and_scrubs_the_environment() {
     // The recorded exit code cross-checks the counters:
     // 3 exactly on parse failures, else 64 exactly on
     // errors, else 0. A report contradicting its own
-    // counters is not proven.
+    // counters is unjudged.
     for body in [
         "printf 'not json'\nexit 0".to_string(),
         format!("printf '%s' '{}'\nexit 0", report(1, 0, 64)),
@@ -2559,8 +2559,8 @@ fn verdict_as_str_spellings() {
     assert_eq!(GateVerdict::Green.as_str(), "GREEN");
     assert_eq!(GateVerdict::Red { failed: vec![] }.as_str(), "RED");
     assert_eq!(
-        GateVerdict::NotProven { unproven: vec![] }.as_str(),
-        "NOT-PROVEN"
+        GateVerdict::Unjudged { unproven: vec![] }.as_str(),
+        "UNJUDGED"
     );
 }
 
@@ -2717,17 +2717,17 @@ fn pool_route_refuses_unknown_provenance() {
 }
 
 #[test]
-fn a_duplicated_pair_is_not_proven_never_green() {
+fn a_duplicated_pair_is_unjudged_never_green() {
     // A duplicated check is malformed input: the run records
     // each check once, so the evaluation fails closed to
-    // NOT-PROVEN, naming the duplicated check — never GREEN,
+    // UNJUDGED, naming the duplicated check — never GREEN,
     // whatever the duplicated outcome is.
     let mut results = all_pass();
     results.push(GateOutcome::proven(GateCheck::Target, CheckOutcome::Pass));
     let run = evaluate_gate(results);
     assert_eq!(
         run.verdict,
-        GateVerdict::NotProven {
+        GateVerdict::Unjudged {
             unproven: vec![GateCheck::Target]
         }
     );
@@ -2739,19 +2739,19 @@ fn a_duplicated_pair_is_not_proven_never_green() {
     results.push(GateOutcome::proven(
         GateCheck::Target,
         CheckOutcome::Unknown {
-            reason: "not proven on this host".to_string(),
+            reason: "unjudged on this host".to_string(),
         },
     ));
     let run = evaluate_gate(results);
     assert_eq!(
         run.verdict,
-        GateVerdict::NotProven {
+        GateVerdict::Unjudged {
             unproven: vec![GateCheck::Target]
         }
     );
     assert!(!run.verdict.is_green());
     // A duplicated Fail pair is malformed input too: the run
-    // is NOT-PROVEN rather than RED.
+    // is UNJUDGED rather than RED.
     let mut results = all_pass();
     with_outcome(
         &mut results,
@@ -2769,7 +2769,7 @@ fn a_duplicated_pair_is_not_proven_never_green() {
     let run = evaluate_gate(results);
     assert_eq!(
         run.verdict,
-        GateVerdict::NotProven {
+        GateVerdict::Unjudged {
             unproven: vec![GateCheck::SpecCleaner]
         }
     );
@@ -2797,7 +2797,7 @@ fn one_fail_is_red() {
 }
 
 #[test]
-fn unknown_is_not_proven_not_red() {
+fn unknown_is_unjudged_not_red() {
     let mut results = all_pass();
     with_outcome(
         &mut results,
@@ -2809,7 +2809,7 @@ fn unknown_is_not_proven_not_red() {
     let run = evaluate_gate(results);
     assert_eq!(
         run.verdict,
-        GateVerdict::NotProven {
+        GateVerdict::Unjudged {
             unproven: vec![GateCheck::Rpmspec]
         }
     );
@@ -2877,9 +2877,9 @@ fn abi_symbols_warning_never_dead_legs_the_run() {
 }
 
 #[test]
-fn skip_on_a_red_able_check_is_not_proven() {
+fn skip_on_a_red_able_check_is_unjudged() {
     // A skip on a red-able check proves nothing: build-summary
-    // without a build log leaves the run NOT-PROVEN, never
+    // without a build log leaves the run UNJUDGED, never
     // GREEN — gate.sh reddens a skipped check for the same
     // reason.
     let mut results = all_pass();
@@ -2893,7 +2893,7 @@ fn skip_on_a_red_able_check_is_not_proven() {
     let run = evaluate_gate(results);
     assert_eq!(
         run.verdict,
-        GateVerdict::NotProven {
+        GateVerdict::Unjudged {
             unproven: vec![GateCheck::BuildSummary]
         }
     );
@@ -2902,7 +2902,7 @@ fn skip_on_a_red_able_check_is_not_proven() {
 }
 
 #[test]
-fn note_on_a_red_able_check_is_not_proven() {
+fn note_on_a_red_able_check_is_unjudged() {
     let mut results = all_pass();
     with_outcome(
         &mut results,
@@ -2914,7 +2914,7 @@ fn note_on_a_red_able_check_is_not_proven() {
     let run = evaluate_gate(results);
     assert_eq!(
         run.verdict,
-        GateVerdict::NotProven {
+        GateVerdict::Unjudged {
             unproven: vec![GateCheck::SpecCleaner]
         }
     );
@@ -2922,13 +2922,13 @@ fn note_on_a_red_able_check_is_not_proven() {
 }
 
 #[test]
-fn a_partial_run_is_not_proven_never_green() {
+fn a_partial_run_is_unjudged_never_green() {
     // An empty run proves nothing, and neither does a run that
     // never recorded one red-able check.
     let run = evaluate_gate(Vec::new());
     assert_eq!(
         run.verdict,
-        GateVerdict::NotProven {
+        GateVerdict::Unjudged {
             unproven: GateCheck::all()
                 .into_iter()
                 .filter(|c| c.is_red_able())
@@ -2940,7 +2940,7 @@ fn a_partial_run_is_not_proven_never_green() {
     let run = evaluate_gate(results);
     assert_eq!(
         run.verdict,
-        GateVerdict::NotProven {
+        GateVerdict::Unjudged {
             unproven: vec![GateCheck::Prep]
         }
     );
@@ -3201,7 +3201,7 @@ fn check_list_inventory_recounts_mechanically() {
     assert!(!GateCheck::ParseSurface.is_red_able());
     assert!(!GateCheck::ChangesRange.is_red_able());
     // The abi-symbols warning leg is non-red-able: its
-    // Note/Unknown must never read NOT-PROVEN.
+    // Note/Unknown must never read UNJUDGED.
     assert!(!GateCheck::AbiSymbols.is_red_able());
     // The order is gate.sh's: parse-surface runs 4th, right
     // after skill-scripts, and changes-range runs as a note
@@ -4319,7 +4319,7 @@ fn gate_files() -> BTreeMap<String, String> {
 }
 
 #[test]
-fn record_green_stamps_red_drops_not_proven_leaves() {
+fn record_green_stamps_red_drops_unjudged_leaves() {
     use crate::queue::QueueEntry;
     use crate::queue::UpdateKind;
     use crate::target::Target;
@@ -4510,8 +4510,8 @@ fn validate_changelog_passes_a_clean_tree_with_a_mentioned_patch() {
 #[test]
 fn validate_changelog_notes_a_clean_tree_with_skipped_rules() {
     // No releases fetched, no identity resolved: the leaf
-    // skips those rules, so the check reads Note — not
-    // proven — naming the skipped rules, never a bare Pass.
+    // skips those rules, so the check reads Note —
+    // unjudged — naming the skipped rules, never a bare Pass.
     let (local_dir, target_dir) = changelog_pair(true);
     let target =
         ChangelogTarget::Snapshot(PackageSnapshot::from_dir(&target_dir).expect("target snapshot"));
@@ -5057,7 +5057,7 @@ fn validate_changelog_snapshots_refuses_a_missing_expected_issue_tag() {
 }
 
 #[test]
-fn validate_changelog_snapshots_without_target_is_not_proven() {
+fn validate_changelog_snapshots_without_target_is_unjudged() {
     // Targetless (Gitea arm): the patch/history delta cannot
     // be judged, so a clean-looking tree reads Note, never
     // Pass.

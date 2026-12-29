@@ -2924,7 +2924,7 @@ fn unparsable_conflict_and_provide_spellings_hide_nothing() {
         );
     }
     // A survivor's split conflict naming the candidate
-    // beside a file clash: the clash is not proven
+    // beside a file clash: the clash is unjudged
     // co-installable.
     let mut other = pkg("other", "1.0-1");
     other.conflicts = vec!["foo ()".to_string()];
@@ -4131,7 +4131,7 @@ fn rich_text_touch_matches_whole_capability_atoms() {
 }
 
 #[test]
-fn malformed_survivor_file_overlap_is_unknown_not_proven_clash() {
+fn malformed_survivor_file_overlap_is_unknown_unjudged_clash() {
     // A survivor on a valid arch with a malformed EVR or
     // name: its conflicts were stripped with its parsed
     // capabilities, so an overlapping candidate path is

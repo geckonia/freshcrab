@@ -10,7 +10,7 @@ impl<'a> Worker<'a> {
     /// and hash-verified against the stamped listing staged
     /// beside the specs. An
     /// incomplete RPM set, no candidate project, or no
-    /// verified snapshot reads NOT-PROVEN naming why — never
+    /// verified snapshot reads UNJUDGED naming why — never
     /// the executor's reported counters. An auth failure on
     /// the download propagates: it aborts the run, it does
     /// not escalate one package.
@@ -50,7 +50,7 @@ impl<'a> Worker<'a> {
         // branch source and verified against the stamped
         // listing hashes before any download spend: a filter
         // the daemon cannot read or verify leaves the leg
-        // NOT-PROVEN instead of judging unfiltered.
+        // UNJUDGED instead of judging unfiltered.
         let mut filters: Vec<(String, String)> = Vec::new();
         let mut filter_bytes = 0usize;
         for (name, listed) in stamped_files
@@ -160,7 +160,7 @@ impl<'a> Worker<'a> {
     /// silently absent from both sides. `Ok(Err)` is
     /// grader-unavailable (a text file the daemon cannot
     /// read, verify, or stage within bounds — the leg stays
-    /// NOT-PROVEN rather than grading a partial tree); an
+    /// UNJUDGED rather than grading a partial tree); an
     /// auth failure propagates as `Err`, aborting the run
     /// like every other daemon read.
     #[allow(clippy::too_many_arguments)]
@@ -295,7 +295,7 @@ impl<'a> Worker<'a> {
         // additions, changes and deletions against. A target
         // naming no package is an absent base (a new package),
         // stated as such; any other failed read leaves the
-        // leg NOT-PROVEN instead of grading without a base.
+        // leg UNJUDGED instead of grading without a base.
         let base_read = match &source {
             Source::Obs { target, .. } => target
                 .as_ref()

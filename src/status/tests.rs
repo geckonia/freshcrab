@@ -3097,7 +3097,7 @@ fn last_cycle_dispatch_section_warns_on_unreadable_store() {
 
 /// A store holding one formed batch of three members moving
 /// 1.0 -> 2.0 in one devel project, nothing proven yet: the
-/// NOT-PROVEN shape the proof record must state plainly.
+/// UNJUDGED shape the proof record must state plainly.
 fn store_with_batch(path: &str) -> String {
     let mut queue = Queue::open(path).unwrap();
     for package in ["foo", "bar", "baz"] {

@@ -1277,7 +1277,7 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   or parse failure, bounds exceeded, no common arch)
   reads Unknown, and neither reddens nor dead-legs the
   run, because a Note or Unknown on a red-able leg would
-  read NOT-PROVEN and block filing — the leg is
+  read UNJUDGED and block filing — the leg is
   non-red-able like `parse-surface` and `changes-range`,
   so the red-able count and the stamp shape are
   unchanged): `changes-patches` is gone —
@@ -1320,7 +1320,7 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   OBS build state through
   the gateway for `rpmspec`/`prep`/`build-summary`, and proves
   `branch-attestation` by the branch tree it read itself — a
-  forged or stale GREEN claim recomputes RED or NOT-PROVEN and
+  forged or stale GREEN claim recomputes RED or UNJUDGED and
   escalates. The `adversarial-audit` leg is the daemon-run
   grader: in testing/live mode the daemon stages the exact
   checked tree (hash-verified snapshot, verified text files,
@@ -1347,7 +1347,7 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   still meters it. Collect and dispatch both reserve the
   estimate against the observer budget before a fresh
   grader can launch — an exhausted or throttled budget
-  leaves the leg NOT-PROVEN without spawning, cached reuse
+  leaves the leg UNJUDGED without spawning, cached reuse
   stays free, and a zero estimate waives only the reservation
   and the grader price, never the eligibility: a degraded
   ledger or already-over-cap spend still refuses a fresh
@@ -1406,7 +1406,7 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   external-only deployment without the opencode container
   fields), cannot stage, times out, exits nonzero, or
   returns a malformed/mismatched verdict leaves the leg
-  UNKNOWN (NOT-PROVEN) and live filing refuses — there is no
+  UNKNOWN (UNJUDGED) and live filing refuses — there is no
   attested fallback. A claimed NO-GO blocks on every path
   that carries one — collect and the live Completed finish
   alike — recorded with the `ocr-review` handoff and the
@@ -1442,7 +1442,7 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   the daemon's own run found problems. An incomplete RPM
   set, an unavailable pinned tool, no checks run, or
   counters that do not reconcile with the inputs leave it
-  UNKNOWN (NOT-PROVEN). The executor's reported counters
+  UNKNOWN (UNJUDGED). The executor's reported counters
   prove nothing here: a worker fabricating clean counters
   stamps nothing, and there is no attested fallback. The
   download runs only when every other non-grader leg
@@ -1454,7 +1454,7 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   state), and passing `spec-header`/`spec-comments`/
   `patch-tags` (inferred from the spec-cleaner run); an
   unattested skill-scripts leg leaves its check UNKNOWN
-  with unknown provenance and the run NOT-PROVEN, and an
+  with unknown provenance and the run UNJUDGED, and an
   unresolved target likewise reads UNKNOWN with unknown
   provenance. `tracked` is proven from the daemon's
   config-scope read, or UNKNOWN when no scope was supplied.
@@ -1587,7 +1587,7 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   scrubbed environment, the staging dir as working
   directory, and discarded stderr. A filing naming sibling
   source packages beyond the branch package the gate binds
-  stays NOT-PROVEN naming them: their legs were not
+  stays UNJUDGED naming them: their legs were not
   daemon-computed and their trees are not stamp-bound, so no
   proven GREEN stamps over unjudged siblings. Collect still
   requires all six steps attested as a completeness contract
@@ -1735,7 +1735,7 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   The Leap 16.0 arm validates against the pool base branch it files
   against, so its target-dependent rules are judged instead of
   skipped. A check that ends UNKNOWN (host
-  limits) is "not proven on this host", never green.
+  limits) is "unjudged on this host", never green.
 - `rpmspec` and `%prep` are judged from the OBS build state the
   daemon reads, with the shared evidence discipline: an
   in-scope settled succeeded cell for the package in the
