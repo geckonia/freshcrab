@@ -214,10 +214,10 @@ pub struct BatchDrive {
 }
 
 /// The filing payload a plan carries: a submit request for Factory,
-/// a maintenance target for Leap (OBS incident or Gitea pull
-/// request, routed by release). The dispatcher treats both the
-/// same (a filed id marks the entry done); only the worker builds
-/// them — the submitter files them.
+/// a maintenance target for Leap (a Gitea pull request). The
+/// dispatcher treats both the same (a filed id marks the entry
+/// done); only the worker builds them — the submitter files
+/// them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilingPayload {
     Submit(SrPayload),
@@ -5309,11 +5309,10 @@ impl<'a> Worker<'a> {
         // pool-stamp store and the route reads the store record —
         // the gate stamp alone never authorizes a filing. No stamp,
         // or a stamp without the build or the review, escalates
-        // instead of filing. The OBS arm files maintenance
-        // incidents, not pool PRs, so the gate does not apply
-        // there. The own-open-PR flag is false — no own PR known
-        // open — because the gateway exposes no pull-request search
-        // to ask; a route that opens when one is already open
+        // instead of filing. The own-open-PR flag is false — no
+        // own PR known open — because the gateway exposes no
+        // pull-request search to ask; a route that opens when
+        // one is already open
         // fails at the create, and the submitter backs off on the
         // duplicate refusal instead of filing twice (see
         // `crate::submitter`).
@@ -5815,12 +5814,9 @@ impl<'a> Worker<'a> {
 
     /// The duplicated-binaries leg's target project and
     /// judged-cell discipline for one plan: a maintenance
-    /// incident judges the maintenance release project (the
-    /// Update project on the OBS arm) in its specified
-    /// repository — never the release project an update
-    /// shadows, whose duplicates the update does not carry —
-    /// and a Factory submission judges the target project in
-    /// the devel subset.
+    /// filing judges the Leap release project in its specified
+    /// repository, and a Factory submission judges the target
+    /// project in the devel subset.
     fn duplicated_binaries_target(
         plan: &UpdatePlan,
         maintenance: bool,
@@ -7523,7 +7519,7 @@ impl<'a> Worker<'a> {
     /// validation over the fix branch's spec + changes against no
     /// target snapshot (the Gitea arm has no OBS target). A file
     /// the branch has no copy of (404) is skipped; any other failed
-    /// read is an error, like the OBS arm.
+    /// read is an error, like the submit arm.
     #[allow(clippy::too_many_arguments)]
     fn gitea_changelog_outcome(
         &self,
@@ -7586,7 +7582,7 @@ impl<'a> Worker<'a> {
         // changelog comparison itself reads Note, never Pass);
         // a base with nothing read escalates instead of
         // filing. The target
-        // is advisory for validation, like the OBS arm's: its
+        // is advisory for validation, like the submit arm's: its
         // movement cannot misbind the stamp, which binds the
         // fix branch tree alone.
         // The base snapshot carries the same names the branch
@@ -8723,7 +8719,7 @@ fn pending_filing_mismatch(
 }
 
 /// The checked revision a completed plan's gate stamped: the
-/// expanded source md5 for the OBS arms, the fork head commit
+/// expanded source md5 for the submit arm, the fork head commit
 /// for the Gitea arm. Captured from the same listing that
 /// stamped the gate tree, carried on the pending filing, and
 /// pinned by the submitter so the filing files the checked
@@ -8735,7 +8731,7 @@ enum CheckedPin {
 }
 
 impl CheckedPin {
-    /// The expanded srcmd5, when this is an OBS pin. A filing
+    /// The expanded srcmd5, when this is a submit pin. A filing
     /// builder for one arm never receives the other arm's pin
     /// and silently files unpinned: the caller escalates.
     fn obs(&self) -> Option<&str> {
@@ -19695,7 +19691,7 @@ mod tests {
     fn run_maintenance_gitea_without_gitea_arm_plans_without_target() {
         // No Gitea client wired: the target cannot be built, so in
         // dry-run the outcome is Planned with no payload (and a
-        // note), not an escalation — mirroring the OBS arm's
+        // note), not an escalation — mirroring the submit arm's
         // payload-not-built shape.
         let dry = DryRun::new(true);
         let mut gateway = FakeObsGateway::new();

@@ -27326,10 +27326,8 @@ pub(crate) mod tests {
         // before the submitter sees the hold.
         let (dir, mut queue, dry, workdir, completion) =
             valid_setup_factory("collect-testing-flip");
-        // The fixture entry is graduated;
-        // whatever run files them, so the machinery fixtures
-        // graduate); revoke it so the flip holds a
-        // non-graduated result.
+        // Mark the entry testing-held and ungraduated so the
+        // flip holds the result instead of releasing it live.
         queue.mark_drain_held_for("foo", "", &dry).unwrap();
         write_completion(&workdir, &completion);
         let gateway = factory_gateway();

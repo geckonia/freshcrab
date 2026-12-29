@@ -48,10 +48,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// methods take freshcrab's [`DryRun`]: in dry-run they record the
 /// would-do plan (via geectl's own dry-run guard) and file nothing;
 /// in live mode they file and return the filed submission. Maintenance
-/// filing is one operation over both forges: the caller names the
-/// forge in the target (OBS incident or Gitea pull request) and the
-/// gateway files it through geectl's unified maintenance submission;
-/// there is no silent fallback between forges.
+/// filing is a Gitea pull request: the caller names it in the
+/// target and the gateway files it through geectl's unified
+/// maintenance submission; any other target shape is refused,
+/// never filed through another forge.
 /// The instance a label resolves to, stamped into the worker
 /// broker scope at spawn: the label the entry carries is not
 /// the key — an unlabeled entry resolves to the filing alias,
@@ -8177,8 +8177,7 @@ mod tests {
     /// refusal must match the shared `is_missing_gitea_arm`
     /// predicate (geectl fails closed itself, but with a different
     /// message the worker fail-closed branches would not
-    /// recognise). The OBS arm is unaffected: the dry-run test
-    /// above files an incident with no client wired.
+    /// recognise).
     #[test]
     fn file_maintenance_update_gitea_target_without_client_fails_closed() {
         let http = FakeHttpClient::new();

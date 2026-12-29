@@ -3464,7 +3464,6 @@ mod tests {
         let scope = scope();
         assert!(authorize(&scope, &BrokerOp::Branch).is_ok());
         assert!(authorize(&scope, &BrokerOp::EnsureSpecifiedRepository).is_err());
-        assert!(authorize(&scope, &BrokerOp::EnsureSpecifiedRepository).is_err());
         assert!(
             authorize(
                 &scope,

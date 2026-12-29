@@ -409,7 +409,7 @@ pub enum Commands {
         #[arg(long, value_name = "tree", value_parser = parse_gate_stamp_tree, conflicts_with = "watcher")]
         gate_stamp_tree: Option<String>,
 
-        /// the gate stamp's expanded identity for one source package, as <package>=<expanded-srcmd5>, reported with the stamp tree when the stamp is known (repeat per source package; OBS arms)
+        /// the gate stamp's expanded identity for one source package, as <package>=<expanded-srcmd5>, reported with the stamp tree when the stamp is known (repeat per source package; submit arm)
         #[arg(long = "gate-stamp-source-rev", value_name = "package=srcmd5", value_parser = parse_gate_stamp_source_rev, conflicts_with = "watcher")]
         gate_stamp_source_revs: Vec<String>,
 
@@ -503,18 +503,18 @@ pub enum Commands {
         json: bool,
     },
 
-    /// capture the gate stamp identity for a stamped tree and print it as one JSON document ({"source_revs": {<package>: <expanded srcmd5>}, "gitea_head_sha": <sha|null>, "reason": <why|null>}): the OBS arms bracket the branch package with plain, expanded, plain, expanded listing reads and prove the expanded files hash to --tree, the maintenance-gitea arm reads the fork branch head; exit 0 when an identity is proven, 3 when none could be ({} plus the reason, never a guessed identity), 2 usage; read-only, it files nothing and writes nothing
+    /// capture the gate stamp identity for a stamped tree and print it as one JSON document ({"source_revs": {<package>: <expanded srcmd5>}, "gitea_head_sha": <sha|null>, "reason": <why|null>}): the submit arm bracket the branch package with plain, expanded, plain, expanded listing reads and prove the expanded files hash to --tree, the maintenance-gitea arm reads the fork branch head; exit 0 when an identity is proven, 3 when none could be ({} plus the reason, never a guessed identity), 2 usage; read-only, it files nothing and writes nothing
     #[command(group(ArgGroup::new("gate_stamp_identity_arm").args(["project", "gitea_owner"]).required(true)))]
     GateStampIdentity {
-        /// the branch project the stamped package lives in (OBS arms; with --package and --tree)
+        /// the branch project the stamped package lives in (submit arm; with --package and --tree)
         #[arg(long, value_name = "project", requires_all = ["package", "tree"], conflicts_with_all = ["gitea_owner", "gitea_repo", "gitea_branch"])]
         project: Option<String>,
 
-        /// the stamped package (OBS arms)
+        /// the stamped package (submit arm)
         #[arg(long, value_name = "package", requires_all = ["project", "tree"], conflicts_with_all = ["gitea_owner", "gitea_repo", "gitea_branch"])]
         package: Option<String>,
 
-        /// the stamped gate tree key the expanded files must hash to (OBS arms)
+        /// the stamped gate tree key the expanded files must hash to (submit arm)
         #[arg(long, value_name = "tree", value_parser = parse_gate_stamp_tree, requires_all = ["project", "package"], conflicts_with_all = ["gitea_owner", "gitea_repo", "gitea_branch"])]
         tree: Option<String>,
 
@@ -530,7 +530,7 @@ pub enum Commands {
         #[arg(long, value_name = "branch", requires_all = ["gitea_owner", "gitea_repo"])]
         gitea_branch: Option<String>,
 
-        /// the instance to read on: the OBS instance on the OBS arms, the Gitea instance on maintenance-gitea (default: the default instance / the one buildable Gitea instance)
+        /// the instance to read on: the OBS instance on the submit arm, the Gitea instance on maintenance-gitea (default: the default instance / the one buildable Gitea instance)
         #[arg(long, value_name = "instance")]
         instance: Option<String>,
     },

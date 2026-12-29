@@ -32,15 +32,15 @@
 //!   submitter (or raced it), and adopting records the sr_id the
 //!   delta watch then tracks. A different open request is a
 //!   foreign duplicate and still escalates. A maintenance
-//!   incident is stricter: 100% 1:1 old/new across
+//!   filing is stricter: 100% 1:1 old/new across
 //!   every arch, cell and multibuild flavor of the specified
 //!   repository, exact same settled build status, zero
 //!   regression — the devel subset sampling never applies
-//!   there, on any maintenance arm: a filing with no candidate
+//!   there: a filing with no candidate
 //!   or baseline build matrix to compare defers undetermined
 //!   instead of filing on the gate stamp alone. The candidate
 //!   project's specified-repository definition is re-verified
-//!   at filing time on both maintenance arms: drift or a
+//!   at filing time: drift or a
 //!   missing repository escalates naming the gap, however
 //!   settled the cells read. The daily SR cap
 //!   bounds the run; a filed SR is marked and saved immediately so
@@ -683,8 +683,7 @@ enum FileOutcome {
     /// cap count must not be lost — and escalate for a human to
     /// decline the duplicates. `None` when no exact id can be
     /// recorded for the arm (the Gitea pull request has no
-    /// exact lookup; a maintenance incident's pinned revision
-    /// cannot be judged, so exact adoption is refused): the
+    /// exact lookup, so exact adoption is refused there): the
     /// escalation reason carries the filing error, which names
     /// the filed request.
     FiledForeign {
@@ -2620,6 +2619,37 @@ fn save_direct_outcomes(queue: &mut Queue, dry_run: &DryRun) -> Result<(), Geect
     })
 }
 
+/// Why a pending filing kind this submitter does not file
+/// escalates: a legacy `maintenance-obs` filing is named as
+/// the known deleted-arm kind it is, with any recorded action
+/// intent beside it — the intent was recorded before a POST
+/// that may have landed, so the human reconciles it instead
+/// of reading a bare unknown-kind refusal — and any other
+/// kind is unknown. The intent itself stays on the entry.
+fn unfileable_kind_reason(entry: &QueueEntry, kind: &str) -> String {
+    match kind {
+        "maintenance-obs" => {
+            let intent = entry
+                .action_intent
+                .as_deref()
+                .map(|intent| {
+                    format!(
+                        "; recorded action intent {intent:?} may have landed and needs human reconciliation"
+                    )
+                })
+                .unwrap_or_default();
+            format!(
+                "legacy pending filing kind {kind:?} for {}: the OBS maintenance arm is deleted, so this filing escalates for a human and never files{intent}",
+                entry.package
+            )
+        }
+        other => format!(
+            "unknown pending filing kind {other:?} for {}",
+            entry.package
+        ),
+    }
+}
+
 /// The shape defect of a pending filing, when the filing is
 /// malformed: a filing that names no source package, a kind
 /// this submitter does not file (including a legacy
@@ -2636,10 +2666,7 @@ fn save_direct_outcomes(queue: &mut Queue, dry_run: &DryRun) -> Result<(), Geect
 /// filing next cycle forever.
 fn malformed_filing_reason(entry: &QueueEntry, filing: &PendingFiling) -> Option<String> {
     if !matches!(filing.kind.as_str(), "submit" | "maintenance-gitea") {
-        return Some(format!(
-            "unknown pending filing kind {:?} for {}",
-            filing.kind, entry.package
-        ));
+        return Some(unfileable_kind_reason(entry, &filing.kind));
     }
     if filing.source_packages.is_empty() {
         return Some(format!(
@@ -3237,10 +3264,7 @@ fn file_pending_filing(
             file_maintenance_gitea(queue, gateway, entry, filing, lock_fresh, dry_run)
         }
         other => FileOutcome::Fatal {
-            reason: format!(
-                "unknown pending filing kind {other:?} for {}",
-                entry.package
-            ),
+            reason: unfileable_kind_reason(entry, other),
         },
     };
     match &outcome {
@@ -3337,7 +3361,7 @@ enum StampProof {
 /// Why a filing's checked-revision pins prove nothing by
 /// shape alone, or `None` when they are well-formed: no
 /// duplicated or unfiled source package, every pin present
-/// an expanded srcmd5 digest on the OBS arms or a commit
+/// an expanded srcmd5 digest on the submit arm or a commit
 /// SHA on the Gitea arm, and no pin from the other arm. A
 /// missing pin is not judged here: the caller drops the
 /// filing for it beside the listing it would pin.
@@ -3410,7 +3434,7 @@ fn pin_shape_refusal(entry: &QueueEntry, filing: &PendingFiling) -> Option<Strin
 /// The live tree files behind a filing's checked pin, judged
 /// against the source as it stands now: `Ok(Ok(files))` when
 /// every pin still names the live tree (the first source
-/// package's files on the OBS arms, the fork branch's on the
+/// package's files on the submit arm, the fork branch's on the
 /// Gitea arm), `Ok(Err(reason))` when a pin is missing or the
 /// source moved past it, and `Err` when a live read fails.
 /// Shared by the stamp check and the post-parity pin bracket,
@@ -9920,6 +9944,73 @@ mod tests {
     }
 
     #[test]
+    fn legacy_maintenance_obs_filing_escalates_without_filing() {
+        // A persisted legacy maintenance-obs filing (the OBS
+        // maintenance arm is deleted) escalates end to end for
+        // a human and files nothing, even carrying a recorded
+        // action intent from a run that may have POSTed before
+        // the arm went away: the escalation reason names the
+        // legacy kind and the intent, and the intent stays on
+        // the entry for reconciliation.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_leap_entry(&mut queue);
+        let mut filing = maintenance_gitea_filing(tree);
+        filing.kind = "maintenance-obs".to_string();
+        filing.target_project = "openSUSE:Leap:15.6:Update".to_string();
+        filing.target_releaseproject = Some("openSUSE:Leap:15.6:Update".to_string());
+        queue
+            .record_pending_filing("foo", filing, &dry)
+            .expect("record filing");
+        queue
+            .lock_entry_for("foo", "", SUBMITTER_LOCK_OWNER, now_unix(), &dry)
+            .expect("lock entry");
+        queue
+            .record_action_intent_for("foo", "", "file maintenance-obs for foo", &dry)
+            .expect("record intent");
+        let mut gateway = FakeObsGateway::new();
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        gateway.file_maintenance_update = Ok(Some(geectl::pull_request::Submitted {
+            reference: geectl::pull_request::PullRequestRef::Gitea {
+                owner: "pool".to_string(),
+                repo: "foo".to_string(),
+                number: 7,
+            },
+            superseded: Vec::new(),
+            warnings: Vec::new(),
+            validator_findings: Vec::new(),
+            validator_skipped: Vec::new(),
+            provenance: None,
+            freshness: None,
+        }));
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0, "{:?}", report.outcomes);
+        assert_eq!(report.escalated, 1, "{:?}", report.outcomes);
+        let reason = &report.outcomes[0].reason;
+        assert!(reason.contains("legacy pending filing kind"), "{reason}");
+        assert!(reason.contains("maintenance-obs"), "{reason}");
+        assert!(reason.contains("file maintenance-obs for foo"), "{reason}");
+        assert!(reason.contains("may have landed"), "{reason}");
+        assert!(
+            gateway.file_maintenance_update_calls().is_empty(),
+            "no maintenance POST"
+        );
+        assert!(
+            gateway.file_submit_payloads.borrow().is_empty(),
+            "no submit POST"
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.pending_filing.is_none());
+        assert_eq!(
+            entry.action_intent.as_deref(),
+            Some("file maintenance-obs for foo"),
+            "the intent stays for human reconciliation"
+        );
+    }
+
+    #[test]
     fn deferred_routed_fix_checks_factory_scope_before_retry() {
         let mut queue = test_queue();
         crate::review_queue::route_obs_fix(&mut queue, "bar");
@@ -12892,7 +12983,9 @@ mod tests {
         legacy.kind = "maintenance-obs".to_string();
         let reason =
             malformed_filing_reason(&entry, &legacy).expect("legacy kind must be malformed");
-        assert!(reason.contains("unknown pending filing kind"), "{reason}");
+        assert!(reason.contains("legacy pending filing kind"), "{reason}");
+        assert!(reason.contains("maintenance-obs"), "{reason}");
+        assert!(!reason.contains("unknown pending filing kind"), "{reason}");
     }
 
     #[test]
@@ -12915,7 +13008,7 @@ mod tests {
 
     #[test]
     fn stamp_proves_tree_judges_obs_stamp_identity() {
-        // The stamp identity leg on the OBS arm: a filing pinned
+        // The stamp identity leg on the submit arm: a filing pinned
         // to a revision the stamp was not taken against drops
         // to be rebuilt stamped, even when the live tree still
         // matches — the gate evidence never judged that pin.
@@ -20668,7 +20761,7 @@ mod tests {
     #[test]
     fn direct_maintenance_gitea_duplicate_drops_and_escalates() {
         // A 409 from the Gitea create is the open-PR dedup refusal:
-        // drop the filing and escalate, as on the OBS arm.
+        // drop the filing and escalate, as on the submit arm.
         let dry = live();
         let mut queue = test_queue();
         let tree = add_stamped_leap_entry(&mut queue);

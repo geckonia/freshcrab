@@ -486,15 +486,15 @@ mod tests {
         // own page plus a help page: twenty-seven, plus the
         // freshcrab-ui page: twenty-eight. `worker-obs` adds its
         // page, its help page, the `help worker-obs` page, and
-        // per operation (fourteen) an operation page, a
+        // per operation (thirteen) an operation page, a
         // `help worker-obs <op>` page and a
         // `worker-obs help <op>` page, plus `worker-obs help
-        // help`: forty-six more, seventy-four in all.
+        // help`: forty-three more, seventy-one in all.
         // `worker-egress-proxy` adds its page and the
-        // `help worker-egress-proxy` page: seventy-six.
+        // `help worker-egress-proxy` page: seventy-three.
         // `releaser` adds its page and the `help releaser` page:
-        // seventy-eight.
-        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 78);
+        // seventy-five.
+        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 75);
         assert_eq!(fs::read_dir(root.join("completions")).unwrap().count(), 4);
         assert!(root.join("man").join("freshcrab-ui.1").exists());
         assert!(root.join("completions").join("freshcrab-ui.bash").exists());
@@ -596,7 +596,6 @@ mod tests {
             "freshcrab-help-worker-obs-ensure-specified-repository.1",
             "freshcrab-help-worker-obs-gate-stamp-identity.1",
             "freshcrab-help-worker-obs-list-repositories.1",
-            "freshcrab-help-worker-obs-maintenance-branch.1",
             "freshcrab-help-worker-obs-prjconf-set.1",
             "freshcrab-help-worker-obs-prjconf-show.1",
             "freshcrab-help-worker-obs-rebuild.1",
@@ -620,14 +619,12 @@ mod tests {
             "freshcrab-worker-obs-help-gate-stamp-identity.1",
             "freshcrab-worker-obs-help-help.1",
             "freshcrab-worker-obs-help-list-repositories.1",
-            "freshcrab-worker-obs-help-maintenance-branch.1",
             "freshcrab-worker-obs-help-prjconf-set.1",
             "freshcrab-worker-obs-help-prjconf-show.1",
             "freshcrab-worker-obs-help-rebuild.1",
             "freshcrab-worker-obs-help-source-files.1",
             "freshcrab-worker-obs-help.1",
             "freshcrab-worker-obs-list-repositories.1",
-            "freshcrab-worker-obs-maintenance-branch.1",
             "freshcrab-worker-obs-prjconf-set.1",
             "freshcrab-worker-obs-prjconf-show.1",
             "freshcrab-worker-obs-rebuild.1",
@@ -647,7 +644,7 @@ mod tests {
         run(root.clone()).unwrap();
         assert!(!root.join("man").join("freshcrab-old.1").exists());
         assert!(!root.join("completions").join("freshcrab.old.bash").exists());
-        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 78);
+        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 75);
         assert_eq!(fs::read_dir(root.join("completions")).unwrap().count(), 4);
     }
 }
