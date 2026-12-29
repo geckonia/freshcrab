@@ -84,49 +84,26 @@ impl Target {
         matches!(self, Target::Leap { .. })
     }
 
-    /// The maintenance update project this Leap release publishes
-    /// into, when it is known. Only `15.6` has one
-    /// (`openSUSE:Leap:15.6:Update`); 16.0 and 16.1 have no
-    /// `:Update` project at all — Leap 16.x is Git-tracked via
-    /// scmsync, so the OBS incident model here covers the 15.x
-    /// line. An incident for a release with no
-    /// known update project omits the release project; geectl
-    /// documents the server stores a filing-time-resolved value when
-    /// none is filed (see `docs/leap-and-cve.md`). Unreachable via
-    /// `run_maintenance`: a release with no known update project is
-    /// refused before any payload is built. Factory has no update
-    /// project.
-    pub fn update_project(&self) -> Option<String> {
-        match self {
-            Target::Factory => None,
-            Target::Leap { version } if version == "15.6" => {
-                Some("openSUSE:Leap:15.6:Update".to_string())
-            }
-            Target::Leap { .. } => None,
-        }
-    }
-
-    /// Whether this release is maintained on git (Gitea), not OBS:
+    /// Whether this release is maintained on git (Gitea):
     /// 16.0 and 16.1 have no `:Update` project and are
     /// maintained on the pool repos. The allowlist is explicit:
-    /// a future git-maintained release is added here, never inferred
-    /// from the absence of an update project.
+    /// a future git-maintained release is added here, never
+    /// inferred from the version shape.
     pub fn is_git_maintained(&self) -> bool {
         matches!(self, Target::Leap { version } if version == "16.0" || version == "16.1")
     }
 
-    /// Which forge a maintenance update for this target files to.
-    /// One helper, shared by `run_maintenance` and the executor's
-    /// branch step, so the two can never route the same release to
-    /// different forges: a known update project means OBS, a
-    /// git-maintained release means Gitea, anything else is not
-    /// maintained (15.5/15.4 are end-of-life; an unknown version
-    /// has no maintenance to file to). Factory is not maintained
-    /// either — it files submit requests, never maintenance updates.
+    /// Which forge a maintenance update for this target files
+    /// to. One helper, shared by `run_maintenance` and the
+    /// executor's branch step, so the two can never route the
+    /// same release differently: a git-maintained release files
+    /// a Gitea pull request; anything else is not maintained
+    /// (15.6 and older are end-of-life; an unknown version has
+    /// no maintenance to file to). Factory is not maintained
+    /// either — it files submit requests, never maintenance
+    /// updates.
     pub fn maintenance_route(&self) -> MaintenanceRoute {
-        if let Some(update_project) = self.update_project() {
-            MaintenanceRoute::Obs { update_project }
-        } else if self.is_git_maintained() {
+        if self.is_git_maintained() {
             MaintenanceRoute::Gitea
         } else {
             MaintenanceRoute::NotMaintained
@@ -134,15 +111,12 @@ impl Target {
     }
 }
 
-/// Which forge a Leap maintenance update files to, decided once
-/// from the release: a release with a known update project files
-/// an OBS incident; a git-maintained release files a Gitea pull
-/// request; anything else is not maintained — no listing lookup,
-/// no Gitea filing.
+/// Which forge a Leap maintenance update files to, decided
+/// once from the release: a git-maintained release files a
+/// Gitea pull request; anything else is not maintained — no
+/// pool read, no filing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MaintenanceRoute {
-    /// File an OBS incident into this update project.
-    Obs { update_project: String },
     /// File a Gitea pull request against the pool repo.
     Gitea,
     /// Not a maintained release: refuse, do not file anywhere.
@@ -155,13 +129,11 @@ pub enum MaintenanceRoute {
 /// may file through freshcrab's Factory submit or community Leap
 /// maintenance routes. An SLE-base package routes through the
 /// SLE workflow and an SLFO package through a Leap feature
-/// request; freshcrab files neither itself — the existing
-/// maintenance payload targets `openSUSE:Maintenance` with the
-/// Leap release project derived from the entry target, and no
-/// maintained-instance discovery or SLE maintenance target is
-/// proven live (see `docs/leap-and-cve.md`) — so both refuse
-/// before any listing, branch, or filing, naming the redirect
-/// instead of filing a request check_source would decline.
+/// request; freshcrab files neither itself — no SLE
+/// maintenance target is proven live (see
+/// `docs/leap-and-cve.md`) — so both refuse before any pool
+/// read, branch, or filing, naming the redirect instead of
+/// filing a request check_source would decline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SleRouting {
     /// Neither decline applies: the community route stands.
@@ -541,39 +513,21 @@ mod tests {
     }
 
     #[test]
-    fn update_project() {
-        assert_eq!(Target::Factory.update_project(), None);
-        assert_eq!(
-            Target::Leap {
-                version: "15.6".to_string()
-            }
-            .update_project()
-            .as_deref(),
-            Some("openSUSE:Leap:15.6:Update")
-        );
-        // 16.0 has no `:Update` project (see docs/leap-and-cve.md):
-        // the incident omits the release project and the server
-        // resolves it from the link target.
-        assert_eq!(
-            Target::Leap {
-                version: "16.0".to_string()
-            }
-            .update_project(),
-            None
-        );
-    }
-
-    #[test]
     fn maintenance_route() {
-        // 15.6 files an OBS incident into its update project.
+        // 15.6 is end-of-life: no maintenance route
+        // remains for it.
         assert_eq!(
             Target::Leap {
                 version: "15.6".to_string()
             }
             .maintenance_route(),
-            MaintenanceRoute::Obs {
-                update_project: "openSUSE:Leap:15.6:Update".to_string()
+            MaintenanceRoute::NotMaintained
+        );
+        assert!(
+            !Target::Leap {
+                version: "15.6".to_string()
             }
+            .is_implemented()
         );
         // 16.0/16.1 are allowlisted for Gitea.
         for version in ["16.0", "16.1"] {
@@ -585,11 +539,11 @@ mod tests {
                 MaintenanceRoute::Gitea
             );
         }
-        // Anything else with no update project is not maintained:
-        // 15.5/15.4 are end-of-life, an unknown version has no
+        // Anything else is not maintained: 15.6 and older are
+        // end-of-life, an unknown version has no
         // maintenance to file to — and none of them may fall
         // through to the Gitea arm.
-        for version in ["15.5", "15.4", "99.9"] {
+        for version in ["15.6", "15.5", "15.4", "99.9"] {
             assert_eq!(
                 Target::Leap {
                     version: version.to_string()
@@ -808,7 +762,7 @@ mod tests {
     #[test]
     fn implemented_gate() {
         assert!(Target::Factory.is_implemented());
-        for version in ["15.6", "16.0", "16.1"] {
+        for version in ["16.0", "16.1"] {
             assert!(
                 Target::Leap {
                     version: version.to_string()
@@ -817,12 +771,15 @@ mod tests {
                 "leap-{version}"
             );
         }
-        assert!(
-            !Target::Leap {
-                version: "15.5".to_string()
-            }
-            .is_implemented()
-        );
+        for version in ["15.6", "15.5"] {
+            assert!(
+                !Target::Leap {
+                    version: version.to_string()
+                }
+                .is_implemented(),
+                "leap-{version} is end-of-life"
+            );
+        }
         assert!(
             Target::Leap {
                 version: "16.0".to_string()

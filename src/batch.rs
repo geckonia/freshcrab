@@ -51,7 +51,7 @@ pub struct BatchRecord {
     /// The upstream version every member moves to.
     pub upstream_version: String,
     /// The distribution the batch is for. Factory only: a Leap
-    /// maintenance incident has no devel project and no SR, so
+    /// maintenance filing has no devel project and no SR, so
     /// Leap entries never batch.
     #[serde(default)]
     pub target: Target,

@@ -16,9 +16,8 @@ use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{GiteaMaintenanceBranchOptions, GiteaMaintenanceBranchResult, PoolResolution};
 use geectl::maintainership::Maintainership;
 use geectl::obs::{
-    ChangeDevelPayload, DeletePayload, ExpandedLink, FiledRequest, MaintainedInstance,
-    MaintenanceBranchOptions, MaintenanceBranchResult, Owner, Request, RequestSearch, RevisionSpec,
-    SleMembershipKind, SrPayload,
+    ChangeDevelPayload, DeletePayload, ExpandedLink, FiledRequest, Owner, Request, RequestSearch,
+    RevisionSpec, SleMembershipKind, SrPayload,
 };
 use geectl::pull_request::{MaintenanceTarget, Submitted};
 use std::collections::BTreeMap;
@@ -2753,7 +2752,6 @@ pub struct FakeObsGateway {
     /// Payloads `file_submit` was called with, in call order.
     pub file_submit_payloads: std::cell::RefCell<Vec<SrPayload>>,
     pub source_files_at_rev_err_by_key: BTreeMap<(String, String, String), GeectlError>,
-    pub maintained_instances: Result<Vec<MaintainedInstance>, GeectlError>,
     pub file_submit: Result<Option<(String, Vec<String>)>, GeectlError>,
     /// The validator refusal rule a canned `file_submit` error
     /// carries, if any: the fake has no validator report, so a
@@ -2810,7 +2808,6 @@ pub struct FakeObsGateway {
     pub file_maintenance_update: Result<Option<Submitted>, GeectlError>,
     pub maintenance_pool: Result<PoolResolution, GeectlError>,
     pub gitea_login: Result<String, GeectlError>,
-    pub maintenance_branch: Result<Option<MaintenanceBranchResult>, GeectlError>,
     pub maintenance_branch_gitea: Result<Option<GiteaMaintenanceBranchResult>, GeectlError>,
     pub file_change_devel: Result<Option<String>, GeectlError>,
     pub file_delete_request: Result<Option<String>, GeectlError>,
@@ -2843,14 +2840,6 @@ pub struct FakeObsGateway {
     /// Projects `factory_devel_membership_allows` was called
     /// for, in call order.
     pub factory_devel_membership_calls: std::cell::RefCell<Vec<String>>,
-    /// Packages `maintained_instances` was called for, in call order
-    /// (test pin: routing must refuse a not-maintained release before
-    /// any listing lookup, so no round-trip is spent on it).
-    pub maintained_instances_calls: std::cell::RefCell<Vec<String>>,
-    /// Packages `maintenance_branch` was called for, in call order
-    /// (test pin: the executor's Leap branch step must request the
-    /// branch for the plan's package).
-    pub maintenance_branch_calls: std::cell::RefCell<Vec<String>>,
     /// (package, release) pairs `maintenance_branch_gitea` was called
     /// for, in call order (test pin: the executor Gitea branch step
     /// must request the branch for the plan package on the plan release — a wrong-codestream bug must fail the test).
@@ -3020,7 +3009,6 @@ impl FakeObsGateway {
             gitea_head_sha: TEST_GITEA_HEAD_SHA.to_string(),
             file_submit_payloads: std::cell::RefCell::new(Vec::new()),
             source_files_at_rev_err_by_key: BTreeMap::new(),
-            maintained_instances: Ok(Vec::new()),
             file_submit: Ok(None),
             file_submit_refusal_rule: None,
             file_submit_filing_error: None,
@@ -3038,7 +3026,6 @@ impl FakeObsGateway {
             file_maintenance_update: Ok(None),
             maintenance_pool: Err(crate::obs_gateway::missing_gitea_arm()),
             gitea_login: Err(crate::obs_gateway::missing_gitea_arm()),
-            maintenance_branch: Ok(None),
             maintenance_branch_gitea: Err(crate::obs_gateway::missing_gitea_arm()),
             file_change_devel: Ok(None),
             file_delete_request: Ok(None),
@@ -3052,8 +3039,6 @@ impl FakeObsGateway {
             project_update_project_calls: std::cell::RefCell::new(Vec::new()),
             factory_devel_membership: Ok(true),
             factory_devel_membership_calls: std::cell::RefCell::new(Vec::new()),
-            maintained_instances_calls: std::cell::RefCell::new(Vec::new()),
-            maintenance_branch_calls: std::cell::RefCell::new(Vec::new()),
             maintenance_branch_gitea_calls: std::cell::RefCell::new(Vec::new()),
             maintenance_pool_calls: std::cell::RefCell::new(Vec::new()),
             file_maintenance_update_calls: std::cell::RefCell::new(Vec::new()),
@@ -3128,11 +3113,6 @@ impl FakeObsGateway {
         self.project_update_project_calls.borrow().clone()
     }
 
-    /// Packages `maintained_instances` was called for, in call order.
-    pub fn maintained_instances_calls(&self) -> Vec<String> {
-        self.maintained_instances_calls.borrow().clone()
-    }
-
     pub fn package_log_calls(&self) -> Vec<(String, String)> {
         self.package_log_calls.borrow().clone()
     }
@@ -3140,11 +3120,6 @@ impl FakeObsGateway {
     /// Payloads `file_forward` received, in call order.
     pub fn file_forward_payloads(&self) -> Vec<SrPayload> {
         self.file_forward_payloads.borrow().clone()
-    }
-
-    /// Packages `maintenance_branch` was called for, in call order.
-    pub fn maintenance_branch_calls(&self) -> Vec<String> {
-        self.maintenance_branch_calls.borrow().clone()
     }
 
     /// (package, release, target project) triples
@@ -4131,17 +4106,6 @@ impl ObsGateway for FakeObsGateway {
         self.factory_devel_membership.clone()
     }
 
-    fn maintained_instances(
-        &self,
-        package: &str,
-        _options: &MaintenanceBranchOptions,
-    ) -> Result<Vec<MaintainedInstance>, GeectlError> {
-        self.maintained_instances_calls
-            .borrow_mut()
-            .push(package.to_string());
-        self.maintained_instances.clone()
-    }
-
     fn file_submit(
         &self,
         payload: &SrPayload,
@@ -4244,18 +4208,6 @@ impl ObsGateway for FakeObsGateway {
 
     fn gitea_login(&self) -> Result<String, GeectlError> {
         self.gitea_login.clone()
-    }
-
-    fn maintenance_branch(
-        &self,
-        package: &str,
-        _options: &MaintenanceBranchOptions,
-        _dry_run: &DryRun,
-    ) -> Result<Option<MaintenanceBranchResult>, GeectlError> {
-        self.maintenance_branch_calls
-            .borrow_mut()
-            .push(package.to_string());
-        self.maintenance_branch.clone()
     }
 
     fn maintenance_branch_gitea(
@@ -5489,34 +5441,6 @@ pub(crate) fn gateway_for_foo(devel_version: &str, open_sr: bool) -> FakeObsGate
     gateway
 }
 
-/// The 15.6 maintained instance for `foo`: the source project is
-/// the update project, and the branch project is the listing's
-/// target project.
-#[cfg(test)]
-pub(crate) fn leap_15_6_instance() -> MaintainedInstance {
-    MaintainedInstance {
-        source_project: "openSUSE:Leap:15.6:Update".to_string(),
-        source_package: "foo".to_string(),
-        devel_project: Some("devel:languages:python".to_string()),
-        devel_package: Some("foo".to_string()),
-        target_project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
-        target_package: "foo.openSUSE_Leap_15.6_Update".to_string(),
-    }
-}
-
-/// The 15.5 maintained instance for `foo` (no devel project).
-#[cfg(test)]
-pub(crate) fn leap_15_5_instance() -> MaintainedInstance {
-    MaintainedInstance {
-        source_project: "openSUSE:Leap:15.5:Update".to_string(),
-        source_package: "foo".to_string(),
-        devel_project: None,
-        devel_package: None,
-        target_project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
-        target_package: "foo.openSUSE_Leap_15.5_Update".to_string(),
-    }
-}
-
 /// One project repository definition for the canned Leap
 /// gateways: name, architectures, rebuild paths.
 #[cfg(test)]
@@ -5628,59 +5552,134 @@ pub(crate) fn gateway_for_leap_16_foo() -> FakeObsGateway {
     gateway
 }
 
-/// A canned gateway for a Leap `foo`: the maintained-instances
-/// listing for 15.6 (plus the 15.5 instance the listing carries).
+/// Pin the OBS files for the canned Factory `foo`: the branch
+/// package in the per-submission branch project carrying
+/// `branch_spec`/`branch_changes`, and the devel package
+/// carrying `target_spec`/`target_changes`, with both listings
+/// keyed apart so the grader verifies each snapshot against
+/// its own listing.
 #[cfg(test)]
-pub(crate) fn gateway_for_leap_foo() -> FakeObsGateway {
-    let mut gateway = FakeObsGateway::new();
-    // Explicit complete-listing fixture: this canned world is
-    // the green-gate world, so the duplicated-binaries and
-    // installcheck legs carry complete evidence here — stated,
-    // not the default fake masking either geectl dependency.
-    gateway.complete_gate_listings();
-    gateway.acting_login = Some("scarabeus_iv".to_string());
-    // Production repository shape: the update project builds
-    // in `standard`; the maintenance branch project carries
-    // the specified repository against it.
-    gateway.repositories_by_project.borrow_mut().insert(
-        "openSUSE:Leap:15.6:Update".to_string(),
-        Ok(vec![repository(
-            "standard",
-            &["x86_64", "aarch64", "ppc64le", "s390x"],
-            &[("openSUSE:Leap:15.6:Update", "standard")],
-        )]),
+pub(crate) fn can_factory_foo_files(
+    gateway: &mut FakeObsGateway,
+    branch_spec: &str,
+    branch_changes: &str,
+    target_spec: &str,
+    target_changes: &str,
+) {
+    let listing = |spec: &str, changes: &str| {
+        let source = spec
+            .lines()
+            .find_map(|line| line.strip_prefix("Source0:"))
+            .map(|value| value.trim().rsplit('/').next().unwrap_or("").to_string())
+            .unwrap_or_else(|| "foo-1.9.tar.gz".to_string());
+        BTreeMap::from([
+            ("foo.spec".to_string(), crate::worker::obs_content_md5(spec)),
+            (
+                "foo.changes".to_string(),
+                crate::worker::obs_content_md5(changes),
+            ),
+            (source, crate::worker::obs_content_md5("tarball")),
+        ])
+    };
+    gateway.source_files = Ok(listing(branch_spec, branch_changes));
+    gateway.source_files_by_key.insert(
+        ("devel:languages:python".to_string(), "foo".to_string()),
+        listing(target_spec, target_changes),
     );
-    gateway.repositories_by_project.borrow_mut().insert(
-        "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
-        Ok(vec![repository(
-            "openSUSE_Leap_15.6_Update",
-            &["x86_64", "aarch64", "ppc64le", "s390x"],
-            &[("openSUSE:Leap:15.6:Update", "standard")],
-        )]),
-    );
-    // The candidate build the daemon gate reads: settled
-    // succeeded in the specified repository, the only
-    // maintenance build evidence the gate credits.
-    gateway.build_results_by_key.insert(
+    for (project, spec, changes) in [
         (
-            "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
-            "foo.openSUSE_Leap_15.6_Update".to_string(),
+            "home:scarabeus_iv:branches:foo-2.0",
+            branch_spec,
+            branch_changes,
         ),
-        Ok(build_matrix(
-            "home:scarabeus_iv:branches:OBS_Maintained:foo",
-            "openSUSE_Leap_15.6_Update",
-            "foo.openSUSE_Leap_15.6_Update",
-            "succeeded",
-        )),
+        ("devel:languages:python", target_spec, target_changes),
+    ] {
+        gateway.source_file_by_key.insert(
+            (
+                project.to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            spec.to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                project.to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changes.to_string(),
+        );
+    }
+}
+
+/// Pin the Gitea files for the canned Leap 16.0 `foo`: the fix
+/// branch in the acting login's fork (`foo-leap-16.0`) carrying
+/// `branch_spec`/`branch_changes`, and the pool base
+/// (`pool/foo` on `slfo-1.2`) carrying
+/// `target_spec`/`target_changes`, with both listings keyed
+/// apart so the grader verifies each snapshot against its own
+/// listing. Listing hashes are git blob SHAs, as the Gitea arm
+/// reads them.
+#[cfg(test)]
+pub(crate) fn can_leap_16_gitea_foo_files(
+    gateway: &mut FakeObsGateway,
+    branch_spec: &str,
+    branch_changes: &str,
+    target_spec: &str,
+    target_changes: &str,
+) {
+    let listing = |spec: &str, changes: &str| {
+        let version = spec
+            .lines()
+            .find_map(|line| line.strip_prefix("Version:"))
+            .map(str::trim)
+            .unwrap_or("1.9");
+        let tarball = format!("foo-{version}.tar.gz");
+        BTreeMap::from([
+            ("foo.spec".to_string(), crate::worker::gitea_blob_sha(spec)),
+            (
+                "foo.changes".to_string(),
+                crate::worker::gitea_blob_sha(changes),
+            ),
+            (
+                tarball.clone(),
+                crate::worker::gitea_blob_sha(&format!("tarball:{tarball}")),
+            ),
+        ])
+    };
+    gateway.gitea_branch_files = Ok(listing(branch_spec, branch_changes));
+    gateway.gitea_branch_files_by_key.insert(
+        (
+            "pool".to_string(),
+            "foo".to_string(),
+            "slfo-1.2".to_string(),
+        ),
+        listing(target_spec, target_changes),
     );
-    gateway.maintained_instances = Ok(vec![leap_15_6_instance(), leap_15_5_instance()]);
-    // The server-side target for the fixture: the branch
-    // package's link origin is the maintained source.
-    gateway.resolve_changelog_target_server = Ok(Some((
-        "openSUSE:Leap:15.6:Update".to_string(),
-        "foo".to_string(),
-    )));
-    gateway
+    for (owner, branch, spec, changes) in [
+        ("scarabeus_iv", "foo-leap-16.0", branch_spec, branch_changes),
+        ("pool", "slfo-1.2", target_spec, target_changes),
+    ] {
+        gateway.gitea_file_by_key.insert(
+            (
+                owner.to_string(),
+                "foo".to_string(),
+                branch.to_string(),
+                "foo.spec".to_string(),
+            ),
+            spec.to_string(),
+        );
+        gateway.gitea_file_by_key.insert(
+            (
+                owner.to_string(),
+                "foo".to_string(),
+                branch.to_string(),
+                "foo.changes".to_string(),
+            ),
+            changes.to_string(),
+        );
+    }
 }
 
 /// Test double for the daemon spec-cleaner leg: the branch spec

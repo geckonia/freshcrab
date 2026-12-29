@@ -95,14 +95,13 @@ use crate::target::{MaintenanceRoute, sle_refusal_reason, sle_routing};
 use crate::version::landed_at_or_past;
 use crate::waits::{BuildMatrix, BuildWaitVerdict, judge_build_parity, judge_maintenance};
 use crate::worker::{
-    MAINTENANCE_PROJECT, OcrVerdict, cleanup_source_refusal, own_home_project,
-    verify_specified_repository,
+    OcrVerdict, cleanup_source_refusal, own_home_project, verify_specified_repository,
 };
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::PrCreateOptions;
 use geectl::obs::{
-    CveId, ForwardLine, MaintenanceIncidentPayload, NamedRole, Owner, Request, RequestAction,
-    RequestSearch, RequestState, RevisionSpec, SourceUpdate, SrPayload,
+    CveId, ForwardLine, NamedRole, Owner, Request, RequestAction, RequestSearch, RequestState,
+    RevisionSpec, SourceUpdate, SrPayload,
 };
 use geectl::pull_request::{MaintenanceTarget, PullRequestRef, Submitted};
 use std::collections::BTreeMap;
@@ -2622,16 +2621,26 @@ fn save_direct_outcomes(queue: &mut Queue, dry_run: &DryRun) -> Result<(), Geect
 }
 
 /// The shape defect of a pending filing, when the filing is
-/// malformed: a filing that names no source package, or a
-/// maintenance-gitea filing whose head is not `login:branch` or
-/// that names no repo. These reach the submitter only through a
-/// corrupted queue file or a worker bug — the worker always
-/// records a well-formed filing — so a malformed filing is Fatal
-/// (escalate for a human) instead of Stale: the stamp check below
-/// returns `Ok(false)` for the same conditions, which would drop
-/// the filing silently and rebuild the same broken filing next
-/// cycle forever.
+/// malformed: a filing that names no source package, a kind
+/// this submitter does not file (including a legacy
+/// `maintenance-obs` filing persisted before the OBS arm was
+/// deleted — it escalates for a human, never POSTs), or a
+/// maintenance-gitea filing whose head is not `login:branch`
+/// or that names no repo. These reach the submitter only
+/// through a corrupted queue file, a worker bug, or a store
+/// written by an older build — the worker always records a
+/// well-formed filing — so a malformed filing is Fatal
+/// (escalate for a human) instead of Stale: the stamp check
+/// below returns `Ok(false)` for the same conditions, which
+/// would drop the filing silently and rebuild the same broken
+/// filing next cycle forever.
 fn malformed_filing_reason(entry: &QueueEntry, filing: &PendingFiling) -> Option<String> {
+    if !matches!(filing.kind.as_str(), "submit" | "maintenance-gitea") {
+        return Some(format!(
+            "unknown pending filing kind {:?} for {}",
+            filing.kind, entry.package
+        ));
+    }
     if filing.source_packages.is_empty() {
         return Some(format!(
             "pending filing for {} names no source package",
@@ -2671,8 +2680,8 @@ fn filing_intent(package: &str, filing: &PendingFiling) -> String {
     // package — the intent must name what the SR actually
     // targets, or a human triaging the residue looks for the
     // wrong package. Other kinds keep the entry package (the
-    // incident covers the filing's packages; the pull request
-    // names the repo, which the entry package identifies).
+    // pull request names the repo, which the entry package
+    // identifies).
     let filed = match filing.kind.as_str() {
         "submit" => filing
             .source_packages
@@ -2683,7 +2692,6 @@ fn filing_intent(package: &str, filing: &PendingFiling) -> String {
     };
     match filing.kind.as_str() {
         "submit" => format!("file SR for {filed}"),
-        "maintenance-obs" => format!("file maintenance incident for {filed}"),
         "maintenance-gitea" => format!("file maintenance pull request for {filed}"),
         // An unknown kind is not a submit: name it, so a crash
         // recovery reads what was actually attempted.
@@ -3225,9 +3233,6 @@ fn file_pending_filing(
             lock_fresh,
             dry_run,
         ),
-        "maintenance-obs" => {
-            file_maintenance_obs(queue, gateway, entry, filing, lock_fresh, dry_run)
-        }
         "maintenance-gitea" => {
             file_maintenance_gitea(queue, gateway, entry, filing, lock_fresh, dry_run)
         }
@@ -3688,28 +3693,14 @@ fn ocr_nogo_reason(entry: &QueueEntry, verdict: &OcrVerdict) -> String {
     )
 }
 
-/// Why a maintenance incident is never adopted as filed: the
-/// payload pins every source package's revision, but geectl's
-/// `RequestAction::MaintenanceIncident` exposes no source
-/// revision to judge against the pins, so an otherwise-exact
-/// incident may pin an older tree. Exact adoption is refused
-/// until the type exposes the revision, and no search can
-/// change that answer — the residue and filed-foreign arms
-/// escalate on this wording directly instead of searching
-/// and deferring on a login, search, or truncation error.
-/// One wording for both arms, so neither claims no exact
-/// incident stands or that one could be reconciled yet.
-const MAINTENANCE_UNADOPTABLE: &str = "an exact maintenance incident may stand, but its pinned source revision cannot be judged: the incident type exposes no source revision to judge against the filing's pins, so no incident is recorded as filed";
-
 /// Reconcile a residue filing intent exactly, before any
 /// re-POST: adopt the open request that is exactly this filing
 /// as filed, defer unresolved when the reconcile read fails,
 /// and escalate (Duplicate) otherwise — including the Gitea
 /// arm, which has no exact pull-request lookup in the gateway,
 /// so its intent escalates for a human instead of re-POSTing
-/// into the head-branch dedup blind, and the maintenance arm,
-/// whose exact adoption is refused outright
-/// ([`MAINTENANCE_UNADOPTABLE`]) with no search at all.
+/// into the head-branch dedup blind. A legacy or unknown kind
+/// escalates the same way: nothing is adopted or re-POSTed.
 fn reconcile_residue_intent(
     queue: &mut Queue,
     gateway: &dyn ObsGateway,
@@ -3727,22 +3718,6 @@ fn reconcile_residue_intent(
                 .map(String::as_str)
                 .unwrap_or(entry.package.as_str());
             exact_open_submit_request(gateway, filing, package)
-        }
-        "maintenance-obs" => {
-            // No search: the answer is refused adoption
-            // whatever stands, so a login, search, or
-            // truncation error must not gate the escalation.
-            let _ = queue.unlock_entry_for_target(
-                &entry.target,
-                &entry.package,
-                &entry.instance,
-                dry_run,
-            );
-            return FileOutcome::Duplicate {
-                reason: format!(
-                    "unreconciled action intent: {intent} ({MAINTENANCE_UNADOPTABLE}; a human must check whether it landed)"
-                ),
-            };
         }
         _ => {
             let _ = queue.unlock_entry_for_target(
@@ -3850,8 +3825,7 @@ fn reconcile_residue_intent(
 /// adopted and the caller defers instead of adopting blind.
 /// One helper for the direct and forward exact lookups (and
 /// the stranded leg's identical refusal), so no sibling
-/// abstains loginless. The maintenance arm runs no exact
-/// lookup at all ([`MAINTENANCE_UNADOPTABLE`]).
+/// abstains loginless.
 fn require_acting_login(gateway: &dyn ObsGateway, what: &str) -> Result<String, GeectlError> {
     gateway
         .acting_login()
@@ -4469,113 +4443,6 @@ fn build_submit_payload(
     Ok(payload)
 }
 
-fn file_maintenance_obs(
-    queue: &mut Queue,
-    gateway: &dyn ObsGateway,
-    entry: &QueueEntry,
-    filing: &PendingFiling,
-    lock_fresh: bool,
-    dry_run: &DryRun,
-) -> FileOutcome {
-    let payload = match build_maintenance_payload(entry, filing) {
-        Ok(payload) => payload,
-        Err(reason) => return FileOutcome::Fatal { reason },
-    };
-    if let Err(reason) = record_filing_intent(queue, entry, filing, dry_run) {
-        // The record runs before the POST: nothing was attempted,
-        // so give back the attempt the lock take spent.
-        restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
-        return FileOutcome::Retryable {
-            reason,
-            validator_refusal_rule: None,
-            reached_post: false,
-            unresolved: false,
-        };
-    }
-    match post_error::post_once(|| {
-        gateway
-            .file_maintenance_update(&MaintenanceTarget::Obs(payload), dry_run)
-            .map_err(FilingError::from_error)
-    }) {
-        Ok(Some(submitted)) => FileOutcome::Filed(submitted_id(&submitted)),
-        Ok(None) => FileOutcome::Planned,
-        Err(err) => {
-            if dry_run.live() && is_filed_foreign_duplicate(&err.error().error) {
-                // No exact lookup: adoption is refused whatever
-                // stands ([`MAINTENANCE_UNADOPTABLE`]), so the
-                // escalation is immediate with no id recorded,
-                // like the Gitea arm — a login, search, or
-                // truncation error must not defer it.
-                return FileOutcome::FiledForeign {
-                    reason: format!(
-                        "maintenance incident filed for {} but a foreign duplicate stands next to it; {MAINTENANCE_UNADOPTABLE}: {}",
-                        entry.package,
-                        err.error().error
-                    ),
-                    filed_id: None,
-                };
-            }
-            map_filing_error(
-                err,
-                &entry.package,
-                "OBS",
-                "filing the maintenance incident",
-                "maintenance incident",
-                is_open_maintenance_incident_duplicate,
-            )
-        }
-    }
-}
-
-fn build_maintenance_payload(
-    entry: &QueueEntry,
-    filing: &PendingFiling,
-) -> Result<MaintenanceIncidentPayload, String> {
-    let packages: Vec<&str> = filing.source_packages.iter().map(String::as_str).collect();
-    // Cleanup deletes the branch package (and its project when it
-    // was the last package) on acceptance; it is opted into
-    // explicitly and applies only to a home branch, so a filing
-    // naming a devel or shared source refuses here instead of
-    // deleting it. The maintenance branch is the server-derived
-    // instance target and may be another maintainer's home
-    // branch, so no own-home check applies here, unlike the
-    // direct submit source.
-    if let Some(refusal) = cleanup_source_refusal(&filing.source_project, None) {
-        return Err(format!(
-            "cannot build the maintenance incident payload for {}: {refusal}",
-            filing.source_project
-        ));
-    }
-    // The release project derives from the entry target only
-    // (see `maintenance_release_project`): a filing naming a
-    // different one refuses instead of filing the incident
-    // against the named release.
-    let release_project = maintenance_release_project(entry, filing)?;
-    // Every package pins its checked revision, all-or-none:
-    // the incident files the trees the gate stamped or refuses.
-    let pins: Vec<(&str, &str)> = packages
-        .iter()
-        .map(|package| {
-            checked_source_pin(filing, package, "maintenance").map(|pin| (*package, pin))
-        })
-        .collect::<Result<_, _>>()?;
-    MaintenanceIncidentPayload::new(
-        &filing.source_project,
-        &packages,
-        MAINTENANCE_PROJECT,
-        &filing.description,
-    )
-    .and_then(|payload| payload.with_cleanup())
-    .and_then(|payload| payload.with_release_project(&release_project))
-    .and_then(|payload| payload.with_source_revs(&pins))
-    .map_err(|err| {
-        format!(
-            "cannot build the maintenance incident payload for {}: {err}",
-            filing.source_project
-        )
-    })
-}
-
 fn file_maintenance_gitea(
     queue: &mut Queue,
     gateway: &dyn ObsGateway,
@@ -4961,28 +4828,12 @@ fn is_foreign_open_forward(err: &GeectlError) -> bool {
         && err.context.contains("already exists for the same hop")
 }
 
-/// The maintenance-incident dedup refusal arrives as
-/// AlreadyExists with the incident guard's wording ("an open
-/// maintenance_incident request already targets ...; not filing
-/// a duplicate"). The kind alone is not enough: the OBS arm
-/// passes every error from the whole `file_maintenance_update`
-/// call here, so a generic 409 with no evidence of an open
-/// incident would otherwise read as an existing incident and
-/// escalate instead of retrying. The wording anchor reads the
-/// error's context, where the guard wording lives.
-fn is_open_maintenance_incident_duplicate(err: &GeectlError) -> bool {
-    err.kind() == ErrorKind::AlreadyExists
-        && err
-            .context
-            .contains("an open maintenance_incident request already targets")
-}
-
 /// A 409 from the Gitea pull-request create is the open-PR dedup
 /// refusal: a pull request already exists for the head branch.
 /// The wording anchor reads the error's context, not its Display:
 /// Display always carries the kind message ("the resource already
 /// exists"), so matching on it would call every AlreadyExists a
-/// Gitea duplicate — including the maintenance-incident wording.
+/// Gitea duplicate.
 fn is_open_gitea_pr_duplicate(err: &GeectlError) -> bool {
     err.kind() == ErrorKind::AlreadyExists && err.context.contains("already exists")
 }
@@ -5291,25 +5142,22 @@ enum CandidateParity {
 /// The release project a maintenance filing's specified
 /// repository and baseline derive from, or the escalation
 /// reason when the entry target names none. The entry target's
-/// maintenance route decides it — the update project on the
-/// OBS arm, the Leap project itself on the Gitea arm — never
-/// the filing: a named `target_releaseproject` that differs
-/// from the entry-derived project escalates instead of driving
-/// the definition re-verification and the 1:1 baseline from a
-/// self-consistent wrong baseline, a filing kind that does not
-/// match the entry target's route escalates the same way, and
-/// an unknown kind escalates here, the same outcome the
-/// dispatch gives it, instead of judging cells against a
-/// guessed baseline. The OBS filing must name the derived
-/// project (production filings carry it); the Gitea filing
-/// carries none and derives it.
+/// maintenance route decides it — the Leap project itself on
+/// the Gitea arm — never the filing: a named
+/// `target_releaseproject` that differs from the entry-derived
+/// project escalates instead of driving the definition
+/// re-verification and the 1:1 baseline from a self-consistent
+/// wrong baseline, a filing kind that does not match the entry
+/// target's route escalates the same way, and an unknown kind
+/// (including a legacy `maintenance-obs` filing) escalates
+/// here, the same outcome the dispatch gives it, instead of
+/// judging cells against a guessed baseline.
 fn maintenance_release_project(
     entry: &QueueEntry,
     filing: &PendingFiling,
 ) -> Result<String, String> {
-    let (expected, route_kind) = match entry.target.maintenance_route() {
-        MaintenanceRoute::Obs { update_project } => (update_project, "maintenance-obs"),
-        MaintenanceRoute::Gitea => (entry.target.obs_project(), "maintenance-gitea"),
+    let expected = match entry.target.maintenance_route() {
+        MaintenanceRoute::Gitea => entry.target.obs_project(),
         MaintenanceRoute::NotMaintained => {
             return Err(format!(
                 "candidate build parity escalates filing for {}: {} filing entry target {} names no Leap baseline project; determination required",
@@ -5317,10 +5165,10 @@ fn maintenance_release_project(
             ));
         }
     };
-    if filing.kind != route_kind {
+    if filing.kind != "maintenance-gitea" {
         return Err(match filing.kind.as_str() {
-            "maintenance-obs" | "maintenance-gitea" => format!(
-                "candidate build parity escalates filing for {}: {} filing does not match entry target {} maintenance route ({route_kind}); determination required",
+            "maintenance-obs" => format!(
+                "candidate build parity escalates filing for {}: {} filing does not match entry target {} maintenance route (maintenance-gitea); determination required",
                 entry.package, filing.kind, entry.target
             ),
             other => format!(
@@ -5338,12 +5186,7 @@ fn maintenance_release_project(
             "candidate build parity escalates filing for {}: filing names target release project {named} but entry target {} derives {expected}; the named project does not override the entry baseline; determination required",
             entry.package, entry.target
         )),
-        Some(_) => Ok(expected),
-        None if route_kind == "maintenance-obs" => Err(format!(
-            "candidate build parity escalates filing for {}: maintenance-obs filing names no target release project: no specified repository or baseline to verify against; determination required",
-            entry.package
-        )),
-        None => Ok(expected),
+        _ => Ok(expected),
     }
 }
 
@@ -9602,58 +9445,15 @@ mod tests {
         }
     }
 
-    fn maintenance_obs_filing(tree: String) -> PendingFiling {
-        PendingFiling {
-            kind: "maintenance-obs".to_string(),
-            source_project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
-            source_packages: vec!["foo.openSUSE_Leap_15.6_Update".to_string()],
-            target_project: "openSUSE:Maintenance".to_string(),
-            target_releaseproject: Some("openSUSE:Leap:15.6:Update".to_string()),
-            description: "Update foo to 2.0".to_string(),
-            changes_entry: "- Update to 2.0".to_string(),
-            cves: vec!["CVE-2026-12345".to_string()],
-            tree,
-            identity: crate::queue::StampIdentity {
-                source_revs: [(
-                    "foo.openSUSE_Leap_15.6_Update".to_string(),
-                    crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
-                )]
-                .into_iter()
-                .collect(),
-                gitea_head_sha: None,
-            },
-            gitea_owner: None,
-            gitea_repo: None,
-            gitea_head: None,
-            gitea_base: None,
-            gitea_title: None,
-            retry_after: None,
-            validator_refusal_rule: None,
-            validator_refusal_count: 0,
-        }
-    }
-
     #[test]
     fn filed_payloads_clean_up_branch_on_acceptance() {
         // OBS deletes the source branch package (and its project
         // when it was the last package) on acceptance when the
-        // payload carries cleanup; both filing kinds must carry it.
+        // payload carries cleanup; the submit payload must
+        // carry it.
         let submit =
             build_submit_payload(&submit_filing("tree".to_string()), Some("home:alice")).unwrap();
         assert_eq!(submit.source_update(), SourceUpdate::Cleanup);
-        let entry = QueueEntry::new(
-            "foo",
-            "1.9",
-            "2.0",
-            "repology",
-            &Target::Leap {
-                version: "15.6".to_string(),
-            },
-            crate::queue::UpdateKind::Routine,
-        );
-        let incident =
-            build_maintenance_payload(&entry, &maintenance_obs_filing("tree".to_string())).unwrap();
-        assert_eq!(incident.source_update(), Some(SourceUpdate::Cleanup));
     }
 
     #[test]
@@ -9777,7 +9577,7 @@ mod tests {
         // Maintenance filing under the unmarked alias holds
         // through the entry package's devel identity.
         let mut maint = filing.clone();
-        maint.kind = "maintenance-obs".to_string();
+        maint.kind = "maintenance-gitea".to_string();
         let mut gateway = gateway;
         gateway.devel_project = Ok(Some(("devel:bar".to_string(), "bar".to_string())));
         assert!(embargo_alias_hold(
@@ -9807,7 +9607,7 @@ mod tests {
             sle_routing_refusal(&gateway, &entry_for(Target::Factory)).unwrap(),
             None
         );
-        // SLE-base on Leap 15.6 with no recorded
+        // SLE-base on Leap 16.0 with no recorded
         // OBS:UpdateProject (the live SLE GA shape): refused,
         // no guessed SLE update target named, proof read spent
         // on the SLE project.
@@ -9818,7 +9618,7 @@ mod tests {
         let reason = sle_routing_refusal(
             &gateway,
             &entry_for(Target::Leap {
-                version: "15.6".to_string(),
+                version: "16.0".to_string(),
             }),
         )
         .unwrap()
@@ -9827,7 +9627,7 @@ mod tests {
         assert!(!reason.contains("maintenance incident to"), "{reason}");
         assert_eq!(
             gateway.sle_membership_calls(),
-            vec![("openSUSE:Leap:15.6".to_string(), "bash".to_string())]
+            vec![("openSUSE:Leap:16.0".to_string(), "bash".to_string())]
         );
         assert_eq!(
             gateway.project_update_project_calls(),
@@ -9844,7 +9644,7 @@ mod tests {
         let reason = sle_routing_refusal(
             &gateway,
             &entry_for(Target::Leap {
-                version: "15.6".to_string(),
+                version: "16.0".to_string(),
             }),
         )
         .unwrap()
@@ -9868,7 +9668,7 @@ mod tests {
             sle_routing_refusal(
                 &gateway,
                 &entry_for(Target::Leap {
-                    version: "15.6".to_string(),
+                    version: "16.0".to_string(),
                 }),
             )
             .is_err()
@@ -9902,7 +9702,7 @@ mod tests {
             sle_routing_refusal(
                 &gateway,
                 &entry_for(Target::Leap {
-                    version: "15.6".to_string(),
+                    version: "16.0".to_string(),
                 }),
             )
             .is_err()
@@ -10019,8 +9819,8 @@ mod tests {
     #[test]
     fn maintenance_named_release_project_must_match_entry_target() {
         // The release project derives from the entry target only:
-        // a filing naming a different one escalates on both
-        // maintenance arms instead of driving the definition
+        // a filing naming a different one escalates instead of
+        // driving the definition
         // re-verification and the 1:1 baseline from the named
         // (wrong) project, and a kind that does not match the
         // entry target's route escalates the same way.
@@ -10055,15 +9855,6 @@ mod tests {
         let leap156 = entry_for(Target::Leap {
             version: "15.6".to_string(),
         });
-        let mut filing = maintenance_obs_filing("tree".to_string());
-        assert_eq!(
-            maintenance_release_project(&leap156, &filing).unwrap(),
-            "openSUSE:Leap:15.6:Update"
-        );
-        filing.target_releaseproject = Some("openSUSE:Leap:16.0".to_string());
-        assert!(maintenance_release_project(&leap156, &filing).is_err());
-        filing.target_releaseproject = None;
-        assert!(maintenance_release_project(&leap156, &filing).is_err());
 
         // Kind/route mismatches and unmaintained targets name no
         // baseline, whatever the filing names.
@@ -10071,9 +9862,9 @@ mod tests {
         let mut filing = maintenance_gitea_filing("tree".to_string());
         filing.target_releaseproject = Some("openSUSE:Leap:15.6:Update".to_string());
         assert!(maintenance_release_project(&factory, &filing).is_err());
-        assert!(
-            maintenance_release_project(&leap16, &maintenance_obs_filing("tree".into())).is_err()
-        );
+        let mut legacy = maintenance_gitea_filing("tree".into());
+        legacy.kind = "maintenance-obs".to_string();
+        assert!(maintenance_release_project(&leap16, &legacy).is_err());
         assert!(
             maintenance_release_project(&leap156, &maintenance_gitea_filing("tree".into()))
                 .is_err()
@@ -10113,7 +9904,7 @@ mod tests {
             provenance: None,
             freshness: None,
         }));
-        pin_maintenance_builds(&mut gateway);
+        pin_gitea_builds(&mut gateway);
         let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0, "{:?}", report.outcomes);
@@ -10126,145 +9917,6 @@ mod tests {
             report.outcomes[0].reason
         );
         assert!(queue.find("foo").unwrap().pending_filing.is_none());
-    }
-
-    #[test]
-    fn maintenance_cleanup_refuses_foreign_source() {
-        // Cleanup deletes the source on acceptance and applies to
-        // home projects only: a filing naming a foreign source
-        // refuses instead of deleting someone else's branch.
-        let mut filing = maintenance_obs_filing("tree".to_string());
-        filing.source_project = "devel:languages:python".to_string();
-        let entry = QueueEntry::new(
-            "foo",
-            "1.9",
-            "2.0",
-            "repology",
-            &Target::Leap {
-                version: "15.6".to_string(),
-            },
-            crate::queue::UpdateKind::Routine,
-        );
-        let err = build_maintenance_payload(&entry, &filing).unwrap_err();
-        assert!(err.contains("cleanup"), "{err}");
-    }
-
-    fn maintenance_gitea_filing(tree: String) -> PendingFiling {
-        PendingFiling {
-            kind: "maintenance-gitea".to_string(),
-            source_project: "home:scarabeus_iv:branches:openSUSE:Leap:16.0:foo".to_string(),
-            source_packages: vec!["foo".to_string()],
-            target_project: "pool/foo".to_string(),
-            target_releaseproject: None,
-            description: "Update foo to 2.0".to_string(),
-            changes_entry: "- Update to 2.0".to_string(),
-            cves: vec!["CVE-2026-12345".to_string()],
-            tree,
-            identity: crate::queue::StampIdentity {
-                source_revs: Default::default(),
-                gitea_head_sha: Some(crate::test_support::TEST_GITEA_HEAD_SHA.to_string()),
-            },
-            gitea_owner: Some("pool".to_string()),
-            gitea_repo: Some("foo".to_string()),
-            gitea_head: Some("scarabeus_iv:foo-leap-16.0".to_string()),
-            gitea_base: Some("slfo-1.2".to_string()),
-            gitea_title: Some("Update foo to 2.0".to_string()),
-            retry_after: None,
-            validator_refusal_rule: None,
-            validator_refusal_count: 0,
-        }
-    }
-
-    fn stamped_entry_for(package: &str) -> QueueEntry {
-        let mut entry = QueueEntry::new(
-            package,
-            "1.9",
-            "2.0",
-            "repology",
-            &Target::Factory,
-            crate::queue::UpdateKind::Routine,
-        );
-        let files = gate_files();
-        assert!(entry.record_gate_green_stamped(
-            files,
-            crate::provenance::EvidenceProvenance::Attested,
-            crate::test_support::attested_gate_checks()
-        ));
-        assert!(
-            entry.record_gate_identity(&crate::queue::StampIdentity::obs(
-                package,
-                crate::test_support::TEST_SOURCE_SRCMD5,
-            ))
-        );
-        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
-        assert!(
-            entry.record_gate_build_stamped("obs", crate::provenance::EvidenceProvenance::Attested)
-        );
-        assert!(entry.record_gate_review_stamped(
-            &tree[..12],
-            crate::test_support::TEST_GRADER_EVIDENCE_DIGEST,
-            crate::provenance::EvidenceProvenance::Proven
-        ));
-        entry
-    }
-
-    use crate::test_support::go_verdict;
-
-    fn record_verdict(
-        queue: &mut Queue,
-        package: &str,
-        verdict: OcrVerdict,
-        tree: &str,
-        dry: &DryRun,
-    ) {
-        if verdict.is_daemon_proven() {
-            queue
-                .record_daemon_ocr_verdict(package, "", verdict, tree, dry)
-                .expect("record daemon verdict");
-        } else {
-            queue
-                .record_ocr_verdict(package, "", verdict, tree, dry)
-                .expect("record verdict");
-        }
-    }
-
-    fn record_go_verdict(queue: &mut Queue, package: &str, tree: &str, dry: &DryRun) {
-        // The stamped filing's verdict is the daemon grader's,
-        // bound to the stamp — the shape the dispatcher records.
-        let entry = queue.find(package).expect("entry").clone();
-        let verdict = crate::test_support::daemon_go_verdict(&entry);
-        record_verdict(queue, package, verdict, tree, dry);
-    }
-
-    fn daemon_nits(queue: &Queue, package: &str) -> OcrVerdict {
-        crate::test_support::daemon_nits_verdict(queue.find(package).expect("entry"))
-    }
-
-    fn add_stamped_entry(queue: &mut Queue) -> String {
-        // A stamped entry carries the clean GO verdict the
-        // dispatcher records beside a filing: the
-        // submitter's verdict leg passes, so tests that file a
-        // stamped filing exercise the filing, not the verdict.
-        // Tests that pin the verdict leg itself build the entry
-        // without the verdict (see `add_unjudged_entry`).
-        let entry = stamped_entry();
-        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
-        queue
-            .add(entry, DedupChecks::none(), &live())
-            .expect("add entry");
-        record_go_verdict(queue, "foo", &tree, &live());
-        tree
-    }
-
-    /// A stamped entry with no recorded verdict: the verdict leg
-    /// pins (absent, mismatched, GO-with-nits, NO-GO) start here.
-    fn add_unjudged_entry(queue: &mut Queue) -> String {
-        let entry = stamped_entry();
-        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
-        queue
-            .add(entry, DedupChecks::none(), &live())
-            .expect("add entry");
-        tree
     }
 
     #[test]
@@ -10622,99 +10274,121 @@ mod tests {
         }
     }
 
-    fn maintenance_build_matrix(
-        project: &str,
-        package: &str,
-        cells: Vec<(&str, &str)>,
-    ) -> geectl::obs::BuildResults {
-        // Production shape: the candidate branch project
-        // carries the specified repository, the release
-        // (update) project builds in `standard`.
-        let repository = if project == "openSUSE:Leap:15.6:Update" {
-            "standard"
-        } else {
-            "openSUSE_Leap_15.6_Update"
-        };
-        geectl::obs::BuildResults {
-            state: None,
-            results: cells
-                .into_iter()
-                .map(|(arch, code)| geectl::obs::BuildResult {
-                    project: project.to_string(),
-                    repository: repository.to_string(),
-                    arch: arch.to_string(),
-                    code: "published".to_string(),
-                    state: "published".to_string(),
-                    dirty: false,
-                    details: None,
-                    statuses: vec![geectl::obs::PackageBuildStatus {
-                        package: package.to_string(),
-                        code: code.to_string(),
-                        details: None,
-                    }],
-                })
-                .collect(),
+    fn maintenance_gitea_filing(tree: String) -> PendingFiling {
+        PendingFiling {
+            kind: "maintenance-gitea".to_string(),
+            source_project: "home:scarabeus_iv:branches:openSUSE:Leap:16.0:foo".to_string(),
+            source_packages: vec!["foo".to_string()],
+            target_project: "pool/foo".to_string(),
+            target_releaseproject: None,
+            description: "Update foo to 2.0".to_string(),
+            changes_entry: "- Update to 2.0".to_string(),
+            cves: vec!["CVE-2026-12345".to_string()],
+            tree,
+            identity: crate::queue::StampIdentity {
+                source_revs: Default::default(),
+                gitea_head_sha: Some(crate::test_support::TEST_GITEA_HEAD_SHA.to_string()),
+            },
+            gitea_owner: Some("pool".to_string()),
+            gitea_repo: Some("foo".to_string()),
+            gitea_head: Some("scarabeus_iv:foo-leap-16.0".to_string()),
+            gitea_base: Some("slfo-1.2".to_string()),
+            gitea_title: Some("Update foo to 2.0".to_string()),
+            retry_after: None,
+            validator_refusal_rule: None,
+            validator_refusal_count: 0,
         }
     }
 
-    /// Pin identical 1:1 maintenance build matrices (candidate
-    /// branch package against release-project package, every
-    /// arch succeeded) so a maintenance filing test exercises
-    /// its own leg, not the parity leg.
-    fn pin_maintenance_builds(gateway: &mut FakeObsGateway) {
-        pin_maintenance_repositories(gateway);
-        let archs = vec![
-            ("x86_64", "succeeded"),
-            ("aarch64", "succeeded"),
-            ("ppc64le", "succeeded"),
-            ("s390x", "succeeded"),
-        ];
-        gateway.build_results_by_key.insert(
-            (
-                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
-                "foo.openSUSE_Leap_15.6_Update".to_string(),
-            ),
-            Ok(maintenance_build_matrix(
-                "home:scarabeus_iv:branches:OBS_Maintained:foo",
-                "foo.openSUSE_Leap_15.6_Update",
-                archs.clone(),
-            )),
+    fn stamped_entry_for(package: &str) -> QueueEntry {
+        let mut entry = QueueEntry::new(
+            package,
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            crate::queue::UpdateKind::Routine,
         );
-        gateway.build_results_by_key.insert(
-            ("openSUSE:Leap:15.6:Update".to_string(), "foo".to_string()),
-            Ok(maintenance_build_matrix(
-                "openSUSE:Leap:15.6:Update",
-                "foo",
-                archs,
-            )),
-        );
-    }
-
-    /// A stamped entry on the Leap 16.0 target, with the clean
-    /// GO verdict recorded beside it.
-    /// A stamped entry on the Leap 15.6 target (the OBS
-    /// maintenance route), with the clean GO verdict recorded
-    /// beside it.
-    fn add_stamped_leap156_entry(queue: &mut Queue) -> String {
-        let mut entry = stamped_entry();
-        entry.target = Target::Leap {
-            version: "15.6".to_string(),
-        };
-        // A Leap entry holds for testing review whatever run
-        // files it; the fixture is graduated, so the filing
-        // machinery under test files live.
-        entry.testing_graduated = true;
+        let files = gate_files();
+        assert!(entry.record_gate_green_stamped(
+            files,
+            crate::provenance::EvidenceProvenance::Attested,
+            crate::test_support::attested_gate_checks()
+        ));
         assert!(
             entry.record_gate_identity(&crate::queue::StampIdentity::obs(
-                "foo.openSUSE_Leap_15.6_Update",
+                package,
                 crate::test_support::TEST_SOURCE_SRCMD5,
             ))
         );
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        assert!(
+            entry.record_gate_build_stamped("obs", crate::provenance::EvidenceProvenance::Attested)
+        );
+        assert!(entry.record_gate_review_stamped(
+            &tree[..12],
+            crate::test_support::TEST_GRADER_EVIDENCE_DIGEST,
+            crate::provenance::EvidenceProvenance::Proven
+        ));
+        entry
+    }
+
+    use crate::test_support::go_verdict;
+
+    fn record_verdict(
+        queue: &mut Queue,
+        package: &str,
+        verdict: OcrVerdict,
+        tree: &str,
+        dry: &DryRun,
+    ) {
+        if verdict.is_daemon_proven() {
+            queue
+                .record_daemon_ocr_verdict(package, "", verdict, tree, dry)
+                .expect("record daemon verdict");
+        } else {
+            queue
+                .record_ocr_verdict(package, "", verdict, tree, dry)
+                .expect("record verdict");
+        }
+    }
+
+    fn record_go_verdict(queue: &mut Queue, package: &str, tree: &str, dry: &DryRun) {
+        // The stamped filing's verdict is the daemon grader's,
+        // bound to the stamp — the shape the dispatcher records.
+        let entry = queue.find(package).expect("entry").clone();
+        let verdict = crate::test_support::daemon_go_verdict(&entry);
+        record_verdict(queue, package, verdict, tree, dry);
+    }
+
+    fn daemon_nits(queue: &Queue, package: &str) -> OcrVerdict {
+        crate::test_support::daemon_nits_verdict(queue.find(package).expect("entry"))
+    }
+
+    fn add_stamped_entry(queue: &mut Queue) -> String {
+        // A stamped entry carries the clean GO verdict the
+        // dispatcher records beside a filing: the
+        // submitter's verdict leg passes, so tests that file a
+        // stamped filing exercise the filing, not the verdict.
+        // Tests that pin the verdict leg itself build the entry
+        // without the verdict (see `add_unjudged_entry`).
+        let entry = stamped_entry();
         let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
         queue
             .add(entry, DedupChecks::none(), &live())
             .expect("add entry");
         record_go_verdict(queue, "foo", &tree, &live());
+        tree
+    }
+
+    /// A stamped entry with no recorded verdict: the verdict leg
+    /// pins (absent, mismatched, GO-with-nits, NO-GO) start here.
+    fn add_unjudged_entry(queue: &mut Queue) -> String {
+        let entry = stamped_entry();
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        queue
+            .add(entry, DedupChecks::none(), &live())
+            .expect("add entry");
         tree
     }
 
@@ -10812,19 +10486,23 @@ mod tests {
     #[test]
     fn maintenance_regression_on_unsampled_arch_defers_filing() {
         // Maintenance is 100% 1:1: ppc64le breaking blocks the
-        // incident even with x86_64/aarch64 green. Exact 1:1
+        // pull request even with x86_64/aarch64 green. Exact 1:1
         // files.
         for (ppc_code, filed) in [("unresolvable", 0), ("succeeded", 1)] {
             let dry = live();
             let mut queue = test_queue();
-            let tree = add_stamped_leap156_entry(&mut queue);
+            let tree = add_stamped_leap_entry(&mut queue);
             queue
-                .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
+                .record_pending_filing("foo", maintenance_gitea_filing(tree), &dry)
                 .expect("record filing");
             let mut gateway = FakeObsGateway::new();
-            gateway.source_files = Ok(gate_files());
+            gateway.gitea_branch_files = Ok(gate_files());
             gateway.file_maintenance_update = Ok(Some(geectl::pull_request::Submitted {
-                reference: geectl::pull_request::PullRequestRef::Obs(1400002),
+                reference: geectl::pull_request::PullRequestRef::Gitea {
+                    owner: "pool".to_string(),
+                    repo: "foo".to_string(),
+                    number: 7,
+                },
                 superseded: Vec::new(),
                 warnings: Vec::new(),
                 validator_findings: Vec::new(),
@@ -10832,20 +10510,28 @@ mod tests {
                 provenance: None,
                 freshness: None,
             }));
-            pin_maintenance_builds(&mut gateway);
+            pin_gitea_builds(&mut gateway);
             gateway.build_results_by_key.insert(
                 (
-                    "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
-                    "foo.openSUSE_Leap_15.6_Update".to_string(),
+                    "home:scarabeus_iv:branches:openSUSE:Leap:16.0:foo".to_string(),
+                    "foo".to_string(),
                 ),
-                Ok(maintenance_build_matrix(
-                    "home:scarabeus_iv:branches:OBS_Maintained:foo",
-                    "foo.openSUSE_Leap_15.6_Update",
+                Ok(gitea_build_matrix(
+                    "home:scarabeus_iv:branches:openSUSE:Leap:16.0:foo",
+                    "openSUSE_Leap_16.0",
                     vec![
-                        ("x86_64", "succeeded"),
-                        ("aarch64", "succeeded"),
-                        ("ppc64le", ppc_code),
-                        ("s390x", "succeeded"),
+                        (
+                            "x86_64",
+                            vec![("foo", "succeeded"), ("foo:flavor", "succeeded")],
+                        ),
+                        (
+                            "aarch64",
+                            vec![("foo", "succeeded"), ("foo:flavor", "succeeded")],
+                        ),
+                        (
+                            "ppc64le",
+                            vec![("foo", ppc_code), ("foo:flavor", "succeeded")],
+                        ),
                     ],
                 )),
             );
@@ -10870,30 +10556,6 @@ mod tests {
                 assert!(queue.find("foo").unwrap().pending_filing.is_some());
             }
         }
-    }
-
-    /// Pin the exact specified-repository definitions for the
-    /// maintenance-obs fixture: the release project's
-    /// `standard` and the candidate's specified repository
-    /// against it, every arch.
-    fn pin_maintenance_repositories(gateway: &mut FakeObsGateway) {
-        let archs = ["x86_64", "aarch64", "ppc64le", "s390x"];
-        gateway.repositories_by_project.borrow_mut().insert(
-            "openSUSE:Leap:15.6:Update".to_string(),
-            Ok(vec![crate::test_support::repository(
-                "standard",
-                &archs,
-                &[("openSUSE:Leap:15.6:Update", "standard")],
-            )]),
-        );
-        gateway.repositories_by_project.borrow_mut().insert(
-            "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
-            Ok(vec![crate::test_support::repository(
-                "openSUSE_Leap_15.6_Update",
-                &archs,
-                &[("openSUSE:Leap:15.6:Update", "standard")],
-            )]),
-        );
     }
 
     /// Pin the exact specified-repository definitions for the
@@ -10923,7 +10585,7 @@ mod tests {
         // Settled exact 1:1 cells are not filing evidence when
         // the candidate repository definition drifted after
         // the worker finished, or was never there (a legacy
-        // pending filing): both maintenance arms escalate
+        // pending filing): the maintenance arm escalates
         // naming the gap instead of filing on wrong-baseline
         // cells or deferring undetermined hourly forever.
         let submitted = || {
@@ -10937,7 +10599,7 @@ mod tests {
                 freshness: None,
             }))
         };
-        // Gitea arm: definition repointed at Factory.
+        // Definition repointed at Factory.
         {
             let dry = live();
             let mut queue = test_queue();
@@ -10970,22 +10632,22 @@ mod tests {
             assert!(queue.find("foo").unwrap().pending_filing.is_none());
             assert!(gateway.file_maintenance_update_calls.borrow().is_empty());
         }
-        // OBS arm: candidate never got the specified
-        // repository; stale settled cells do not file.
+        // Candidate never got the specified repository;
+        // stale settled cells do not file.
         {
             let dry = live();
             let mut queue = test_queue();
-            let tree = add_stamped_leap156_entry(&mut queue);
+            let tree = add_stamped_leap_entry(&mut queue);
             queue
-                .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
+                .record_pending_filing("foo", maintenance_gitea_filing(tree), &dry)
                 .expect("record filing");
             let mut gateway = FakeObsGateway::new();
-            gateway.source_files = Ok(gate_files());
+            gateway.gitea_branch_files = Ok(gate_files());
             gateway.file_maintenance_update = submitted();
-            pin_maintenance_builds(&mut gateway);
-            pin_maintenance_repositories(&mut gateway);
+            pin_gitea_builds(&mut gateway);
+            pin_gitea_repositories(&mut gateway);
             gateway.repositories_by_project.borrow_mut().insert(
-                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "home:scarabeus_iv:branches:openSUSE:Leap:16.0:foo".to_string(),
                 Ok(Vec::new()),
             );
             let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
@@ -10993,33 +10655,31 @@ mod tests {
             assert_eq!(report.direct_filed, 0, "{:?}", report.outcomes);
             assert_eq!(report.escalated, 1, "{:?}", report.outcomes);
             assert!(
-                report.outcomes[0]
-                    .reason
-                    .contains("openSUSE_Leap_15.6_Update"),
+                report.outcomes[0].reason.contains("openSUSE_Leap_16.0"),
                 "{}",
                 report.outcomes[0].reason
             );
             assert!(queue.find("foo").unwrap().pending_filing.is_none());
             assert!(gateway.file_maintenance_update_calls.borrow().is_empty());
         }
-        // OBS arm: exact path/archs plus a download-on-demand
-        // source is another definition at filing time too.
+        // Exact path/archs plus a download-on-demand source
+        // is another definition at filing time too.
         {
             let dry = live();
             let mut queue = test_queue();
-            let tree = add_stamped_leap156_entry(&mut queue);
+            let tree = add_stamped_leap_entry(&mut queue);
             queue
-                .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
+                .record_pending_filing("foo", maintenance_gitea_filing(tree), &dry)
                 .expect("record filing");
             let mut gateway = FakeObsGateway::new();
-            gateway.source_files = Ok(gate_files());
+            gateway.gitea_branch_files = Ok(gate_files());
             gateway.file_maintenance_update = submitted();
-            pin_maintenance_builds(&mut gateway);
-            pin_maintenance_repositories(&mut gateway);
+            pin_gitea_builds(&mut gateway);
+            pin_gitea_repositories(&mut gateway);
             let mut repository = crate::test_support::repository(
-                "openSUSE_Leap_15.6_Update",
-                &["x86_64", "aarch64", "ppc64le", "s390x"],
-                &[("openSUSE:Leap:15.6:Update", "standard")],
+                "openSUSE_Leap_16.0",
+                &["x86_64", "aarch64", "ppc64le"],
+                &[("openSUSE:Leap:16.0", "standard")],
             );
             repository.downloads.push(geectl::obs::RepositoryDownload {
                 arch: Some("x86_64".to_string()),
@@ -11030,7 +10690,7 @@ mod tests {
                 master: None,
             });
             gateway.repositories_by_project.borrow_mut().insert(
-                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "home:scarabeus_iv:branches:openSUSE:Leap:16.0:foo".to_string(),
                 Ok(vec![repository]),
             );
             let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
@@ -11110,34 +10770,39 @@ mod tests {
         for pin_baseline in [true, false] {
             let dry = live();
             let mut queue = test_queue();
-            let tree = add_stamped_leap156_entry(&mut queue);
+            let tree = add_stamped_leap_entry(&mut queue);
             queue
-                .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
+                .record_pending_filing("foo", maintenance_gitea_filing(tree), &dry)
                 .expect("record filing");
             let mut gateway = FakeObsGateway::new();
-            gateway.source_files = Ok(gate_files());
-            pin_maintenance_builds(&mut gateway);
+            gateway.gitea_branch_files = Ok(gate_files());
+            pin_gitea_builds(&mut gateway);
             if pin_baseline {
-                // Candidate missing s390x.
+                // Candidate missing ppc64le.
                 gateway.build_results_by_key.insert(
                     (
-                        "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
-                        "foo.openSUSE_Leap_15.6_Update".to_string(),
+                        "home:scarabeus_iv:branches:openSUSE:Leap:16.0:foo".to_string(),
+                        "foo".to_string(),
                     ),
-                    Ok(maintenance_build_matrix(
-                        "home:scarabeus_iv:branches:OBS_Maintained:foo",
-                        "foo.openSUSE_Leap_15.6_Update",
+                    Ok(gitea_build_matrix(
+                        "home:scarabeus_iv:branches:openSUSE:Leap:16.0:foo",
+                        "openSUSE_Leap_16.0",
                         vec![
-                            ("x86_64", "succeeded"),
-                            ("aarch64", "succeeded"),
-                            ("ppc64le", "succeeded"),
+                            (
+                                "x86_64",
+                                vec![("foo", "succeeded"), ("foo:flavor", "succeeded")],
+                            ),
+                            (
+                                "aarch64",
+                                vec![("foo", "succeeded"), ("foo:flavor", "succeeded")],
+                            ),
                         ],
                     )),
                 );
             } else {
                 gateway
                     .build_results_by_key
-                    .remove(&("openSUSE:Leap:15.6:Update".to_string(), "foo".to_string()));
+                    .remove(&("openSUSE:Leap:16.0".to_string(), "foo".to_string()));
             }
             let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
                 .expect("submitter run");
@@ -11603,93 +11268,51 @@ mod tests {
     }
 
     #[test]
-    fn maintenance_second_source_package_regression_defers() {
+    fn maintenance_second_source_package_parity_defers() {
         // Every source package judges 1:1: the second package
-        // regressing on an unsampled arch defers the incident
-        // even with the first package exact.
-        let dry = live();
-        let mut queue = test_queue();
+        // regressing on an unsampled arch defers parity even
+        // with the first package exact.
         let mut entry = stamped_entry();
         entry.target = Target::Leap {
-            version: "15.6".to_string(),
+            version: "16.0".to_string(),
         };
-        // A Leap entry holds for testing review whatever run
-        // files it; the fixture is graduated, so the filing
-        // machinery under test files live.
-        entry.testing_graduated = true;
-        assert!(
-            entry.record_gate_identity(&crate::queue::StampIdentity {
-                source_revs: [
-                    (
-                        "foo.openSUSE_Leap_15.6_Update".to_string(),
-                        crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
-                    ),
-                    (
-                        "bar.openSUSE_Leap_15.6_Update".to_string(),
-                        crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
-                    ),
-                ]
-                .into_iter()
-                .collect(),
-                gitea_head_sha: None,
-            })
-        );
-        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
-        queue.add(entry, DedupChecks::none(), &dry).expect("add");
-        record_go_verdict(&mut queue, "foo", &tree, &dry);
-        let mut filing = maintenance_obs_filing(tree);
-        filing
-            .source_packages
-            .push("bar.openSUSE_Leap_15.6_Update".to_string());
-        filing.identity.source_revs.insert(
-            "bar.openSUSE_Leap_15.6_Update".to_string(),
-            crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
-        );
-        queue
-            .record_pending_filing("foo", filing, &dry)
-            .expect("record filing");
+        let mut filing = maintenance_gitea_filing("tree".to_string());
+        filing.source_packages.push("bar".to_string());
         let mut gateway = FakeObsGateway::new();
-        gateway.source_files = Ok(gate_files());
-        gateway.file_maintenance_update = Ok(None);
-        pin_maintenance_builds(&mut gateway);
+        pin_gitea_builds(&mut gateway);
         gateway.build_results_by_key.insert(
             (
-                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
-                "bar.openSUSE_Leap_15.6_Update".to_string(),
+                "home:scarabeus_iv:branches:openSUSE:Leap:16.0:foo".to_string(),
+                "bar".to_string(),
             ),
-            Ok(maintenance_build_matrix(
-                "home:scarabeus_iv:branches:OBS_Maintained:foo",
-                "bar.openSUSE_Leap_15.6_Update",
+            Ok(gitea_build_matrix(
+                "home:scarabeus_iv:branches:openSUSE:Leap:16.0:foo",
+                "openSUSE_Leap_16.0",
                 vec![
-                    ("x86_64", "succeeded"),
-                    ("aarch64", "succeeded"),
-                    ("ppc64le", "unresolvable"),
-                    ("s390x", "succeeded"),
+                    ("x86_64", vec![("bar", "succeeded")]),
+                    ("aarch64", vec![("bar", "succeeded")]),
+                    ("ppc64le", vec![("bar", "unresolvable")]),
                 ],
             )),
         );
         gateway.build_results_by_key.insert(
-            ("openSUSE:Leap:15.6:Update".to_string(), "bar".to_string()),
-            Ok(maintenance_build_matrix(
-                "openSUSE:Leap:15.6:Update",
-                "bar",
+            ("openSUSE:Leap:16.0".to_string(), "bar".to_string()),
+            Ok(gitea_build_matrix(
+                "openSUSE:Leap:16.0",
+                "standard",
                 vec![
-                    ("x86_64", "succeeded"),
-                    ("aarch64", "succeeded"),
-                    ("ppc64le", "succeeded"),
-                    ("s390x", "succeeded"),
+                    ("x86_64", vec![("bar", "succeeded")]),
+                    ("aarch64", vec![("bar", "succeeded")]),
+                    ("ppc64le", vec![("bar", "succeeded")]),
                 ],
             )),
         );
-        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
-            .expect("submitter run");
-        assert_eq!(report.direct_filed, 0);
-        assert!(
-            report.outcomes[0].reason.contains("maintenance regression"),
-            "{}",
-            report.outcomes[0].reason
-        );
-        assert!(queue.find("foo").unwrap().pending_filing.is_some());
+        match candidate_parity(&gateway, &entry, &filing).expect("parity judgement") {
+            CandidateParity::Defer(reason) => {
+                assert!(reason.contains("maintenance regression"), "{reason}");
+            }
+            _ => panic!("second package regression defers parity"),
+        }
     }
 
     #[test]
@@ -11699,7 +11322,7 @@ mod tests {
         // escalates it before parity in the filing path).
         let entry = stamped_entry();
         let gateway = FakeObsGateway::new();
-        let mut filing = maintenance_obs_filing("tree".to_string());
+        let mut filing = maintenance_gitea_filing("tree".to_string());
         filing.source_packages.clear();
         match candidate_parity(&gateway, &entry, &filing).expect("parity judgement") {
             CandidateParity::Escalate(reason) => {
@@ -13100,36 +12723,17 @@ mod tests {
     }
 
     #[test]
-    fn maintenance_payloads_pin_the_checked_revisions() {
-        // The incident payload carries the checked revision
-        // per package and refuses without one, like the
-        // submit payload. The Gitea options' checked head is
-        // asserted where the filing files
+    fn submit_payload_pins_the_checked_revisions() {
+        // The submit payload carries the checked revision per
+        // package and refuses without one. The Gitea options'
+        // checked head is asserted where the filing files
         // (`maintenance_gitea_judged_exact_1to1_files_and_plans`).
-        let entry = QueueEntry::new(
-            "foo",
-            "1.9",
-            "2.0",
-            "repology",
-            &Target::Leap {
-                version: "15.6".to_string(),
-            },
-            crate::queue::UpdateKind::Routine,
-        );
-        let incident =
-            build_maintenance_payload(&entry, &maintenance_obs_filing("tree".to_string())).unwrap();
+        let payload =
+            build_submit_payload(&submit_filing("tree".to_string()), Some("home:alice")).unwrap();
         assert_eq!(
-            incident.source_revs(),
-            [(
-                "foo.openSUSE_Leap_15.6_Update".to_string(),
-                crate::test_support::TEST_SOURCE_SRCMD5.to_string()
-            )]
-            .as_slice()
+            payload.source_rev(),
+            Some(crate::test_support::TEST_SOURCE_SRCMD5)
         );
-        let mut filing = maintenance_obs_filing("tree".to_string());
-        filing.identity.source_revs.clear();
-        let err = build_maintenance_payload(&entry, &filing).unwrap_err();
-        assert!(err.contains("no checked revision pin"), "{err}");
         let mut filing = submit_filing("tree".to_string());
         filing.identity.source_revs.clear();
         let err = build_submit_payload(&filing, Some("home:alice")).unwrap_err();
@@ -13143,14 +12747,6 @@ mod tests {
             .source_revs
             .insert("foo".to_string(), "not-a-digest".to_string());
         let err = build_submit_payload(&filing, Some("home:alice")).unwrap_err();
-        assert!(err.contains("malformed checked revision pin"), "{err}");
-        assert!(!err.contains("no checked revision pin"), "{err}");
-        let mut filing = maintenance_obs_filing("tree".to_string());
-        filing.identity.source_revs.insert(
-            "foo.openSUSE_Leap_15.6_Update".to_string(),
-            "not-a-digest".to_string(),
-        );
-        let err = build_maintenance_payload(&entry, &filing).unwrap_err();
         assert!(err.contains("malformed checked revision pin"), "{err}");
         assert!(!err.contains("no checked revision pin"), "{err}");
     }
@@ -13206,9 +12802,8 @@ mod tests {
     }
 
     #[test]
-    fn stamp_proves_tree_judges_every_obs_pin() {
-        // Every source package's pin is judged, not only the
-        // first: a second package with no pin, a duplicated
+    fn stamp_proves_tree_judges_every_source_pin() {
+        // The source pin is judged: no pin, a duplicated
         // source package, and a listing carrying no expanded
         // srcmd5 all leave the tree unproved. Pin digests
         // compare case-insensitively, like the listings that
@@ -13217,16 +12812,10 @@ mod tests {
         let mut stamped = stamped_entry();
         assert!(
             stamped.record_gate_identity(&crate::queue::StampIdentity {
-                source_revs: [
-                    (
-                        "foo.openSUSE_Leap_15.6_Update".to_string(),
-                        crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
-                    ),
-                    (
-                        "bar.openSUSE_Leap_15.6_Update".to_string(),
-                        crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
-                    ),
-                ]
+                source_revs: [(
+                    "foo".to_string(),
+                    crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+                ),]
                 .into_iter()
                 .collect(),
                 gitea_head_sha: None,
@@ -13238,25 +12827,15 @@ mod tests {
             .expect("add");
         record_go_verdict(&mut queue, "foo", &tree, &live());
         let entry = queue.find("foo").expect("entry").clone();
-        let two_package_filing = |tree: String| {
-            let mut filing = maintenance_obs_filing(tree);
-            filing
-                .source_packages
-                .push("bar.openSUSE_Leap_15.6_Update".to_string());
-            filing.identity.source_revs.insert(
-                "bar.openSUSE_Leap_15.6_Update".to_string(),
-                crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
-            );
-            filing
-        };
+        let pinned_filing = |tree: String| submit_filing(tree);
         for (label, mutate, needle) in [
             ("matching", 0, ""),
             ("uppercase pins", 1, ""),
-            ("second pin missing", 2, "no checked revision pin for bar"),
-            ("duplicated package", 3, "twice: dropping it"),
+            ("pin missing", 2, "no checked revision pin for foo"),
+            ("duplicated package", 3, "names 2 source packages"),
             ("no expanded srcmd5", 4, "no expanded srcmd5"),
         ] {
-            let mut filing = two_package_filing(tree.clone());
+            let mut filing = pinned_filing(tree.clone());
             let mut gateway = FakeObsGateway::new();
             gateway.source_files = Ok(gate_files());
             match mutate {
@@ -13267,14 +12846,9 @@ mod tests {
                     }
                 }
                 2 => {
-                    filing
-                        .identity
-                        .source_revs
-                        .remove("bar.openSUSE_Leap_15.6_Update");
+                    filing.identity.source_revs.remove("foo");
                 }
-                3 => filing
-                    .source_packages
-                    .push("foo.openSUSE_Leap_15.6_Update".to_string()),
+                3 => filing.source_packages.push("foo".to_string()),
                 _ => gateway.source_srcmd5 = None,
             }
             match stamp_proves_tree(&gateway, &entry, &filing).expect("proof") {
@@ -13311,6 +12885,14 @@ mod tests {
         }
         let filing = maintenance_gitea_filing("tree".to_string());
         assert_eq!(malformed_filing_reason(&entry, &filing), None);
+        // A legacy maintenance-obs filing persisted by an older
+        // build is malformed here: it escalates for a human and
+        // never reaches a POST.
+        let mut legacy = maintenance_gitea_filing("tree".to_string());
+        legacy.kind = "maintenance-obs".to_string();
+        let reason =
+            malformed_filing_reason(&entry, &legacy).expect("legacy kind must be malformed");
+        assert!(reason.contains("unknown pending filing kind"), "{reason}");
     }
 
     #[test]
@@ -13444,21 +13026,16 @@ mod tests {
         // 1:1 evidence: it defers, it does not stop the run
         // like an auth failure.
         let entry = stamped_entry();
-        let filing = maintenance_obs_filing("tree".to_string());
+        let filing = maintenance_gitea_filing("tree".to_string());
         let mut gateway = FakeObsGateway::new();
         gateway.build_results_by_key.insert(
-            ("openSUSE:Leap:15.6:Update".to_string(), "foo".to_string()),
+            ("openSUSE:Leap:16.0".to_string(), "foo".to_string()),
             Err(GeectlError::new(ErrorKind::NetworkError, "boom")),
         );
-        let reason = maintenance_package_parity(
-            &gateway,
-            &entry,
-            &filing,
-            "foo.openSUSE_Leap_15.6_Update",
-            "openSUSE:Leap:15.6:Update",
-        )
-        .expect("transient baseline failure defers")
-        .expect("defer reason");
+        let reason =
+            maintenance_package_parity(&gateway, &entry, &filing, "foo", "openSUSE:Leap:16.0")
+                .expect("transient baseline failure defers")
+                .expect("defer reason");
         assert!(reason.contains("baseline build evidence"), "{reason}");
     }
 
@@ -13519,17 +13096,20 @@ mod tests {
     }
 
     #[test]
-    fn direct_maintenance_obs_no_go_refuses_and_escalates() {
+    fn direct_maintenance_gitea_no_go_refuses_and_escalates() {
         // The verdict leg applies to every filing kind: a NO-GO
         // on a maintenance filing refuses and escalates the same
         // way, before any maintenance call.
         let dry = live();
         let mut queue = test_queue();
         let mut entry = stamped_entry();
+        entry.target = Target::Leap {
+            version: "16.0".to_string(),
+        };
+        entry.testing_graduated = true;
         assert!(
-            entry.record_gate_identity(&crate::queue::StampIdentity::obs(
-                "foo.openSUSE_Leap_15.6_Update",
-                crate::test_support::TEST_SOURCE_SRCMD5,
+            entry.record_gate_identity(&crate::queue::StampIdentity::gitea(
+                crate::test_support::TEST_GITEA_HEAD_SHA,
             ))
         );
         let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
@@ -13549,10 +13129,10 @@ mod tests {
         .expect("a Low builds a NO-GO");
         record_verdict(&mut queue, "foo", verdict, &tree, &dry);
         queue
-            .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
+            .record_pending_filing("foo", maintenance_gitea_filing(tree), &dry)
             .expect("record filing");
         let mut gateway = FakeObsGateway::new();
-        gateway.source_files = Ok(gate_files());
+        gateway.gitea_branch_files = Ok(gate_files());
         let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
@@ -14291,52 +13871,6 @@ mod tests {
             }
             _ => panic!("expected Duplicate"),
         }
-        let incident = GeectlError::new(
-            ErrorKind::AlreadyExists,
-            "an open maintenance_incident request already targets foo",
-        );
-        match map_filing_error(
-            post_error::post_once(|| Err::<(), _>(FilingError::from_error(incident.clone())))
-                .unwrap_err(),
-            "foo",
-            "OBS",
-            "filing the maintenance incident",
-            "maintenance incident",
-            is_open_maintenance_incident_duplicate,
-        ) {
-            FileOutcome::Duplicate { reason } => assert_eq!(
-                reason,
-                "maintenance incident already open for foo: already_exists: the resource already exists (an open maintenance_incident request already targets foo)"
-            ),
-            _ => panic!("expected Duplicate"),
-        }
-        // An unrelated 409 on the incident arm is retryable:
-        // the AlreadyExists kind alone carries no evidence of
-        // an open incident.
-        match map_filing_error(
-            post_error::post_once(|| Err::<(), _>(FilingError::from_error(dup.clone())))
-                .unwrap_err(),
-            "foo",
-            "OBS",
-            "filing the maintenance incident",
-            "maintenance incident",
-            is_open_maintenance_incident_duplicate,
-        ) {
-            FileOutcome::Retryable {
-                reason,
-                reached_post,
-                unresolved,
-                validator_refusal_rule: None,
-            } => {
-                assert!(reached_post, "map_filing_error only maps POST errors");
-                assert!(!unresolved, "a 409 refusal proves nothing landed");
-                assert_eq!(
-                    reason,
-                    "filing the maintenance incident for foo failed: already_exists: the resource already exists (already exists)"
-                )
-            }
-            _ => panic!("expected Retryable"),
-        }
         let other = GeectlError::new(ErrorKind::ServerError, "boom");
         match map_filing_error(
             post_error::post_once(|| Err::<(), _>(FilingError::from_error(other))).unwrap_err(),
@@ -14417,23 +13951,19 @@ mod tests {
             }
             _ => panic!("expected FiledForeign"),
         }
-        // The incident matcher keys on the kind AND the guard
-        // wording in the context: a generic AlreadyExists with
-        // no evidence of an open incident is retryable, not a
-        // duplicate — the OBS arm passes every error from the
-        // whole file_maintenance_update call here.
+        // The Gitea matcher keys on the kind AND the wording in
+        // the context: a maintenance-incident wording is not a
+        // Gitea duplicate.
+        let incident = GeectlError::new(
+            ErrorKind::AlreadyExists,
+            "an open maintenance_incident request already targets foo",
+        );
         assert!(!is_open_gitea_pr_duplicate(&incident));
-        assert!(!is_open_maintenance_incident_duplicate(&dup));
         // The submit matcher reads the context, not Display: an
         // AlreadyExists whose context says nothing about an
         // existing request is retryable, not a duplicate.
         let no_request = GeectlError::new(ErrorKind::AlreadyExists, "quota exceeded");
         assert!(!is_open_submit_duplicate(&no_request));
-        let old_wording = GeectlError::new(
-            ErrorKind::InvalidInput,
-            "an open maintenance_incident request already targets foo",
-        );
-        assert!(!is_open_maintenance_incident_duplicate(&old_wording));
     }
 
     #[test]
@@ -17487,9 +17017,11 @@ mod tests {
             filing_intent("foo", &submit_filing("a".repeat(64))),
             "file SR for foo"
         );
+        let mut legacy = maintenance_gitea_filing("a".repeat(64));
+        legacy.kind = "maintenance-obs".to_string();
         assert_eq!(
-            filing_intent("foo", &maintenance_obs_filing("a".repeat(64))),
-            "file maintenance incident for foo"
+            filing_intent("foo", &legacy),
+            "file maintenance-obs for foo"
         );
         assert_eq!(
             filing_intent("foo", &maintenance_gitea_filing("a".repeat(64))),
@@ -17951,7 +17483,6 @@ mod tests {
         for (filing, forge) in [
             (maintenance_gitea_filing("tree".to_string()), "Gitea"),
             (submit_filing("tree".to_string()), "OBS"),
-            (maintenance_obs_filing("tree".to_string()), "OBS"),
         ] {
             let outcome = tree_reread_failure(
                 &mut queue,
@@ -18214,56 +17745,6 @@ mod tests {
             "the Retryable names the failed intent persist: {reason}"
         );
         assert!(!posted.get(), "the POST never ran");
-        assert_eq!(queue.find("foo").unwrap().attempts, 0);
-    }
-
-    #[test]
-    fn submitter_intent_record_failure_does_not_spend_an_attempt_for_maintenance_obs() {
-        // The maintenance-obs arm records the same pre-POST intent:
-        // a failed persist must give back the attempt too.
-        let dry = live();
-        let (dir, path) = temp_queue_dir("intent-unspend-maintenance-obs");
-        let mut queue = Queue::open(&path).expect("open queue in temp dir");
-        let tree = add_stamped_leap156_entry(&mut queue);
-        queue
-            .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
-            .expect("record filing");
-        queue.save(&dry).expect("save baseline");
-        let entry = queue.find("foo").expect("entry").clone();
-        let filing = entry.pending_filing.clone().expect("filing");
-        let mut gateway = FakeObsGateway::new();
-        gateway.source_files = Ok(gate_files());
-        gateway.file_maintenance_update = Ok(None);
-        pin_maintenance_builds(&mut gateway);
-        std::fs::remove_dir_all(&dir).expect("remove temp dir");
-        let outcome = file_pending_filing(
-            &mut queue,
-            &gateway,
-            &config(None),
-            &entry,
-            &filing,
-            None,
-            &dry,
-        );
-        let FileOutcome::Retryable {
-            reason,
-            reached_post,
-            unresolved,
-            validator_refusal_rule: None,
-        } = outcome
-        else {
-            panic!("expected Retryable for a failed intent persist");
-        };
-        assert!(!reached_post, "the intent persist runs before the POST");
-        assert!(!unresolved, "a pre-POST failure is never unresolved");
-        assert!(
-            reason.contains("cannot persist the filing intent"),
-            "the Retryable names the failed intent persist: {reason}"
-        );
-        assert!(
-            gateway.file_maintenance_update_calls.borrow().is_empty(),
-            "the POST never ran"
-        );
         assert_eq!(queue.find("foo").unwrap().attempts, 0);
     }
 
@@ -21152,64 +20633,22 @@ mod tests {
     }
 
     #[test]
-    fn direct_maintenance_obs_duplicate_drops_and_escalates() {
-        // An open incident already targets this package: the filing
-        // is dropped and the entry escalated — the open incident may
-        // be another maintainer's or for a different CVE.
-        let dry = live();
-        let mut queue = test_queue();
-        let tree = add_stamped_leap156_entry(&mut queue);
-        queue
-            .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
-            .expect("record filing");
-        let mut gateway = FakeObsGateway::new();
-        gateway.source_files = Ok(gate_files());
-        pin_maintenance_builds(&mut gateway);
-        gateway.file_maintenance_update = Err(GeectlError::new(
-            ErrorKind::AlreadyExists,
-            "an open maintenance_incident request already targets openSUSE:Maintenance for foo.openSUSE_Leap_15.6_Update (1399001); not filing a duplicate",
-        ));
-        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
-            .expect("submitter run");
-        assert_eq!(report.direct_filed, 0);
-        // An escalation is not a skip.
-        assert_eq!(report.direct_skipped, 0);
-        assert_eq!(report.escalated, 1);
-        let entry = queue
-            .entries()
-            .iter()
-            .find(|entry| entry.package == "foo")
-            .expect("entry");
-        assert!(entry.pending_filing.is_none());
-        assert_eq!(entry.status, "escalated");
-        assert!(
-            entry
-                .escalation_reason
-                .as_deref()
-                .unwrap_or_default()
-                .contains("already open"),
-            "escalation names the open incident: {:?}",
-            entry.escalation_reason
-        );
-    }
-
-    #[test]
-    fn direct_maintenance_obs_unrelated_409_retries() {
-        // A generic 409 with no evidence of an open incident is
+    fn direct_maintenance_gitea_unrelated_409_retries() {
+        // A generic 409 with no evidence of an open pull request is
         // a retryable failure, not a duplicate: the filing is
         // kept and retried after an hour instead of escalated.
         let dry = live();
         let mut queue = test_queue();
-        let tree = add_stamped_leap156_entry(&mut queue);
+        let tree = add_stamped_leap_entry(&mut queue);
         queue
-            .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
+            .record_pending_filing("foo", maintenance_gitea_filing(tree), &dry)
             .expect("record filing");
         let mut gateway = FakeObsGateway::new();
-        gateway.source_files = Ok(gate_files());
-        pin_maintenance_builds(&mut gateway);
+        gateway.gitea_branch_files = Ok(gate_files());
+        pin_gitea_builds(&mut gateway);
         gateway.file_maintenance_update = Err(GeectlError::new(
             ErrorKind::AlreadyExists,
-            "quota exceeded for openSUSE:Maintenance",
+            "quota exceeded for pool/foo",
         ));
         let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
             .expect("submitter run");
@@ -21266,13 +20705,13 @@ mod tests {
         // would retry the same way.
         let dry = live();
         let mut queue = test_queue();
-        let tree = add_stamped_leap156_entry(&mut queue);
+        let tree = add_stamped_leap_entry(&mut queue);
         queue
-            .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
+            .record_pending_filing("foo", maintenance_gitea_filing(tree), &dry)
             .expect("record filing");
         let mut gateway = FakeObsGateway::new();
-        gateway.source_files = Ok(gate_files());
-        pin_maintenance_builds(&mut gateway);
+        gateway.gitea_branch_files = Ok(gate_files());
+        pin_gitea_builds(&mut gateway);
         gateway.file_maintenance_update =
             Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
         let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
@@ -21297,13 +20736,13 @@ mod tests {
         // as "nothing landed".
         let dry = live();
         let mut queue = test_queue();
-        let tree = add_stamped_leap156_entry(&mut queue);
+        let tree = add_stamped_leap_entry(&mut queue);
         queue
-            .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
+            .record_pending_filing("foo", maintenance_gitea_filing(tree), &dry)
             .expect("record filing");
         let mut gateway = FakeObsGateway::new();
-        gateway.source_files = Ok(gate_files());
-        pin_maintenance_builds(&mut gateway);
+        gateway.gitea_branch_files = Ok(gate_files());
+        pin_gitea_builds(&mut gateway);
         gateway.file_maintenance_update =
             Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
         let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
@@ -21739,36 +21178,24 @@ mod tests {
     fn ambiguous_maintenance_residue_escalates_without_adopting_a_lookalike() {
         let dry = live();
         let mut queue = test_queue();
-        let tree = add_stamped_leap156_entry(&mut queue);
+        let tree = add_stamped_leap_entry(&mut queue);
         queue
-            .record_pending_filing("foo", maintenance_obs_filing(tree.clone()), &dry)
+            .record_pending_filing("foo", maintenance_gitea_filing(tree.clone()), &dry)
             .expect("record filing");
         let mut gateway = FakeObsGateway::new();
-        gateway.source_files = Ok(gate_files());
+        gateway.gitea_branch_files = Ok(gate_files());
         gateway.acting_login = Some("alice".to_string());
-        pin_maintenance_builds(&mut gateway);
+        pin_gitea_builds(&mut gateway);
         gateway.file_maintenance_update =
             Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
         run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
             .expect("submitter run");
         assert!(queue.find("foo").expect("entry").action_intent.is_some());
-        let mut filing = maintenance_obs_filing(tree);
+        let mut filing = maintenance_gitea_filing(tree);
         filing.retry_after = Some("1".to_string());
         queue
             .record_pending_filing("foo", filing, &dry)
             .expect("re-record filing");
-        gateway.search_requests = Ok(vec![parse_request(
-            r#"<request id="1407900" creator="alice">
-  <action type="maintenance_incident">
-    <source project="home:scarabeus_iv:branches:OBS_Maintained:foo" package="foo.openSUSE_Leap_15.6_Update" />
-    <target project="openSUSE:Maintenance" package="foo" />
-    <options><sourceupdate>cleanup</sourceupdate></options>
-  </action>
-  <state name="new" who="alice" when="2026-12-02T00:00:00" />
-  <description>Update foo to 2.0</description>
-</request>"#,
-        )
-        .expect("parse exact incident")]);
         gateway.file_maintenance_update = Ok(Some(geectl::pull_request::Submitted {
             reference: geectl::pull_request::PullRequestRef::Obs(9999999),
             superseded: Vec::new(),
@@ -21780,10 +21207,10 @@ mod tests {
         }));
         let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
             .expect("submitter run");
-        // The incident type exposes no pinned revision, so the
-        // otherwise-exact incident may pin an older tree: it is
-        // never adopted or recorded as filed, and the residue
-        // escalates for a human instead of re-posting.
+        // The Gitea arm has no exact pull-request lookup, so
+        // the residue is never adopted or recorded as filed:
+        // it escalates for a human instead of re-posting into
+        // the head-branch dedup blind.
         assert_eq!(report.direct_filed, 0, "{:?}", report.outcomes);
         assert_eq!(report.escalated, 1, "{:?}", report.outcomes);
         assert_eq!(report.outcomes[0].sr_id, None);
@@ -21799,13 +21226,10 @@ mod tests {
 
     #[test]
     fn ambiguous_maintenance_residue_escalates_despite_dead_search() {
-        // Maintenance exact adoption is refused outright (the
-        // incident type exposes no pinned revision), so the
-        // search outcome cannot change the answer: a missing
-        // acting login, a failed search, or a truncated search
-        // must not defer the residue forever. The escalation
-        // reason says an exact incident may stand but its pin
-        // cannot be judged — never that no exact request stands.
+        // The Gitea arm has no exact pull-request lookup, so
+        // no search outcome can change the answer: a missing
+        // acting login, a failed search, or an empty search
+        // must not defer the residue forever.
         for (login, search) in [
             (
                 None,
@@ -21819,20 +21243,20 @@ mod tests {
         ] {
             let dry = live();
             let mut queue = test_queue();
-            let tree = add_stamped_leap156_entry(&mut queue);
+            let tree = add_stamped_leap_entry(&mut queue);
             queue
-                .record_pending_filing("foo", maintenance_obs_filing(tree.clone()), &dry)
+                .record_pending_filing("foo", maintenance_gitea_filing(tree.clone()), &dry)
                 .expect("record filing");
             let mut gateway = FakeObsGateway::new();
-            gateway.source_files = Ok(gate_files());
+            gateway.gitea_branch_files = Ok(gate_files());
             gateway.acting_login = Some("alice".to_string());
-            pin_maintenance_builds(&mut gateway);
+            pin_gitea_builds(&mut gateway);
             gateway.file_maintenance_update =
                 Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
             run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
                 .expect("submitter run");
             assert!(queue.find("foo").expect("entry").action_intent.is_some());
-            let mut filing = maintenance_obs_filing(tree);
+            let mut filing = maintenance_gitea_filing(tree);
             filing.retry_after = Some("1".to_string());
             queue
                 .record_pending_filing("foo", filing, &dry)
@@ -21854,8 +21278,7 @@ mod tests {
             assert_eq!(report.escalated, 1, "{:?}", report.outcomes);
             assert_eq!(report.outcomes[0].sr_id, None);
             let reason = &report.outcomes[0].reason;
-            assert!(reason.contains("may stand"), "{reason}");
-            assert!(reason.contains("pinned source revision"), "{reason}");
+            assert!(reason.contains("unreconciled action intent"), "{reason}");
             assert!(!reason.contains("no exact open request stands"), "{reason}");
             assert_eq!(queue.find("foo").expect("entry").status, "escalated");
         }
@@ -21863,26 +21286,24 @@ mod tests {
 
     #[test]
     fn filed_foreign_maintenance_escalates_despite_dead_search() {
-        // The incident filed beside a foreign duplicate: the
-        // exact id cannot be adopted (its pin cannot be
-        // judged), so the escalation is immediate with no id
-        // recorded — a dead search or missing login must not
-        // defer it, and the reason must not claim no exact
-        // incident could be reconciled yet.
+        // The pull request filed beside a foreign duplicate:
+        // the Gitea arm records no exact id, so the escalation
+        // is immediate — a dead search or missing login must
+        // not defer it.
         let dry = live();
         let mut queue = test_queue();
-        let tree = add_stamped_leap156_entry(&mut queue);
+        let tree = add_stamped_leap_entry(&mut queue);
         queue
-            .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
+            .record_pending_filing("foo", maintenance_gitea_filing(tree), &dry)
             .expect("record filing");
         let mut gateway = FakeObsGateway::new();
-        gateway.source_files = Ok(gate_files());
+        gateway.gitea_branch_files = Ok(gate_files());
         gateway.acting_login = None;
-        pin_maintenance_builds(&mut gateway);
+        pin_gitea_builds(&mut gateway);
         gateway.search_requests = Err(GeectlError::new(ErrorKind::NetworkError, "search down"));
         gateway.file_maintenance_update = Err(GeectlError::new(
             ErrorKind::FiledForeignDuplicate,
-            "filed maintenance incident 1407900: duplicates foreign open maintenance incident 1407000; the duplicate stands, do not retry",
+            "filed maintenance pull request pool/foo#7: duplicates foreign open pull request pool/foo#5; the duplicate stands, do not retry",
         ));
         let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
             .expect("submitter run");
@@ -21890,10 +21311,7 @@ mod tests {
         assert_eq!(report.escalated, 1, "{:?}", report.outcomes);
         assert_eq!(report.outcomes[0].sr_id, None);
         let reason = &report.outcomes[0].reason;
-        assert!(reason.contains("may stand"), "{reason}");
-        assert!(reason.contains("pinned source revision"), "{reason}");
         assert!(reason.contains("foreign duplicate"), "{reason}");
-        assert!(!reason.contains("could be reconciled yet"), "{reason}");
         assert_eq!(queue.find("foo").expect("entry").status, "escalated");
     }
 
@@ -22820,16 +22238,16 @@ mod tests {
         // a duplicate: the filing is kept and retried after an hour.
         let dry = live();
         let mut queue = test_queue();
-        let tree = add_stamped_leap156_entry(&mut queue);
+        let tree = add_stamped_leap_entry(&mut queue);
         queue
-            .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
+            .record_pending_filing("foo", maintenance_gitea_filing(tree), &dry)
             .expect("record filing");
         let mut gateway = FakeObsGateway::new();
-        gateway.source_files = Ok(gate_files());
-        pin_maintenance_builds(&mut gateway);
+        gateway.gitea_branch_files = Ok(gate_files());
+        pin_gitea_builds(&mut gateway);
         gateway.file_maintenance_update = Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            "maintenance incident payload failed validation: unknown field",
+            "maintenance pull request failed validation: unknown field",
         ));
         let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
             .expect("submitter run");
@@ -22859,29 +22277,31 @@ mod tests {
             .expect("record foo filing");
         let mut bar = stamped_entry_for("bar");
         bar.target = Target::Leap {
-            version: "15.6".to_string(),
+            version: "16.0".to_string(),
         };
         // A Leap entry holds for testing review whatever run
         // files it; the fixture is graduated, so the filing
         // machinery under test files live.
         bar.testing_graduated = true;
-        assert!(bar.record_gate_identity(&crate::queue::StampIdentity::obs(
-            "foo.openSUSE_Leap_15.6_Update",
-            crate::test_support::TEST_SOURCE_SRCMD5,
-        )));
+        assert!(
+            bar.record_gate_identity(&crate::queue::StampIdentity::gitea(
+                crate::test_support::TEST_GITEA_HEAD_SHA,
+            ))
+        );
         let bar_tree = bar.gate_stamp.as_ref().unwrap().tree.clone();
         queue.add(bar, DedupChecks::none(), &dry).expect("add bar");
         queue
-            .record_pending_filing("bar", maintenance_obs_filing(bar_tree.clone()), &dry)
+            .record_pending_filing("bar", maintenance_gitea_filing(bar_tree.clone()), &dry)
             .expect("record bar filing");
         record_go_verdict(&mut queue, "bar", &bar_tree, &dry);
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Ok(gate_files());
-        pin_maintenance_builds(&mut gateway);
+        gateway.gitea_branch_files = Ok(gate_files());
+        pin_gitea_builds(&mut gateway);
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         gateway.file_maintenance_update = Err(GeectlError::new(
             ErrorKind::AlreadyExists,
-            "an open maintenance_incident request already targets openSUSE:Maintenance for foo.openSUSE_Leap_15.6_Update (1399001); not filing a duplicate",
+            "a pull request already exists for scarabeus_iv:foo-leap-16.0",
         ));
         let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
             .expect("submitter run");
@@ -22904,7 +22324,7 @@ mod tests {
             .find(|outcome| outcome.package == "bar")
             .expect("bar outcome");
         assert_eq!(bar.outcome, "escalated");
-        assert!(bar.reason.contains("already targets"), "{}", bar.reason);
+        assert!(bar.reason.contains("already exists"), "{}", bar.reason);
         assert!(!bar.forward);
     }
 

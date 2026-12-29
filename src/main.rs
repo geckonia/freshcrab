@@ -511,7 +511,6 @@ fn run_worker_obs(op: &freshcrab::cli::WorkerObsOp) -> ExitCode {
     };
     let broker_op = match op {
         WorkerObsOp::Branch => BrokerOp::Branch,
-        WorkerObsOp::MaintenanceBranch => BrokerOp::MaintenanceBranch,
         WorkerObsOp::PrjconfShow => BrokerOp::PrjconfShow,
         WorkerObsOp::PrjconfSet { from_file } => match std::fs::read_to_string(from_file) {
             Ok(config) => BrokerOp::PrjconfSet { config },

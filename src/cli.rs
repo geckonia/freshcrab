@@ -599,8 +599,6 @@ pub enum Commands {
 pub enum WorkerObsOp {
     /// branch the devel package into the stamped branch project with the source repositories
     Branch,
-    /// branch the package as a maintenance incident into the stamped branch project
-    MaintenanceBranch,
     /// print the stamped branch project's prjconf as JSON
     PrjconfShow,
     /// set the stamped branch project's prjconf from a file

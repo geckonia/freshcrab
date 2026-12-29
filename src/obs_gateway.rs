@@ -29,8 +29,7 @@ use geectl::gitea::{
 use geectl::maintainership::Maintainership;
 use geectl::obs::{
     AddRepositoryOutcome, BuildResults, ChangeDevelPayload, CreateRequestPayload, DeletePayload,
-    FiledRequest, HistoryEntry, MaintainedInstance, MaintenanceBranchOptions,
-    MaintenanceBranchResult, NamedRole, Owner, PackageDeps, Person, Repository, Request,
+    FiledRequest, HistoryEntry, NamedRole, Owner, PackageDeps, Person, Repository, Request,
     RequestSearch, ResultsQuery, RevisionSpec, SleMembershipKind, SrFiling, SrPayload,
 };
 use geectl::pull_request::{MaintenanceTarget, Submitted};
@@ -731,7 +730,7 @@ pub trait ObsGateway {
     /// previous version before filing: parity over the judged
     /// subset for a devel update, 100% 1:1 across every arch,
     /// cell and flavor of the specified repository for a
-    /// maintenance incident. A failed read is an error: the
+    /// maintenance filing. A failed read is an error: the
     /// caller fails closed instead of filing unjudged.
     fn build_results(&self, project: &str, package: &str) -> Result<BuildResults, GeectlError>;
     /// The solver-resolved build dependency graph of one
@@ -838,7 +837,7 @@ pub trait ObsGateway {
     /// The binaries the candidate build produced in its judged
     /// cells — the same cell discipline as the build leg: the
     /// devel subset for a devel update, the specified
-    /// repository only for a maintenance incident — every RPM
+    /// repository only for a maintenance filing — every RPM
     /// file name in every succeeded, non-dirty judged cell for
     /// the package (multibuild flavors included), parsed to
     /// name and arch. `complete` is false when a judged cell
@@ -1110,11 +1109,6 @@ pub trait ObsGateway {
         package: &str,
         rev: &RevisionSpec,
     ) -> Result<SourceTree, GeectlError>;
-    fn maintained_instances(
-        &self,
-        package: &str,
-        options: &MaintenanceBranchOptions,
-    ) -> Result<Vec<MaintainedInstance>, GeectlError>;
     /// The SLE/SLFO membership verdict for `package` in the
     /// target project (geectl's `sle_membership` leaf over the
     /// target's `OSRT:Config` routing): `NotSle` only when the
@@ -1177,14 +1171,12 @@ pub trait ObsGateway {
         payload: &CreateRequestPayload,
         dry_run: &DryRun,
     ) -> Result<Option<FiledRequest>, FilingError>;
-    /// File one maintenance update through geectl's unified
-    /// maintenance submission: an OBS incident for a
-    /// `MaintenanceTarget::Obs` target, a Gitea pull request for a
-    /// `MaintenanceTarget::Gitea` target. Returns the filed
-    /// submission (backend-neutral handle) in live mode, None in
-    /// dry-run. The Gitea arm needs a Gitea client on the gateway
-    /// (see `GeectlObsGateway::with_gitea`); without one it fails
-    /// closed.
+    /// File one maintenance update: a Gitea pull request for a
+    /// `MaintenanceTarget::Gitea` target; any other target shape
+    /// is refused, never filed. Returns the filed submission in
+    /// live mode, None in dry-run. The Gitea arm needs a Gitea
+    /// client on the gateway (see `GeectlObsGateway::with_gitea`);
+    /// without one it fails closed.
     fn file_maintenance_update(
         &self,
         target: &MaintenanceTarget,
@@ -1236,20 +1228,6 @@ pub trait ObsGateway {
         branch: &str,
         path: &str,
     ) -> Result<String, GeectlError>;
-    /// Branch `package` into its maintenance branch project and
-    /// return where it landed (None in dry-run: nothing branched).
-    /// The branch project defaults to the server-derived
-    /// `home:<user>:branches:OBS_Maintained:<package>`; pass a target
-    /// project in `options` to land it elsewhere. A target naming a
-    /// maintained product is refused. The live executor's branch step
-    /// for a Leap plan goes through here, never through geectl's
-    /// `SshObsClient` directly.
-    fn maintenance_branch(
-        &self,
-        package: &str,
-        options: &MaintenanceBranchOptions,
-        dry_run: &DryRun,
-    ) -> Result<Option<MaintenanceBranchResult>, GeectlError>;
     /// Branch `package` for a git-maintained Leap release: fork the
     /// pool repo and set up the OBS package behind it (scmsync).
     /// The fix branch itself is created separately, by the live
@@ -4199,14 +4177,6 @@ impl ObsGateway for GeectlObsGateway<'_> {
         crate::error::guarded_geectl(|| self.list_source_tree(project, package, Some(rev)))
     }
 
-    fn maintained_instances(
-        &self,
-        package: &str,
-        options: &MaintenanceBranchOptions,
-    ) -> Result<Vec<MaintainedInstance>, GeectlError> {
-        self.obs.maintained_instances(package, options)
-    }
-
     fn sle_membership_kind(
         &self,
         target_project: &str,
@@ -4286,15 +4256,21 @@ impl ObsGateway for GeectlObsGateway<'_> {
         dry_run: &DryRun,
     ) -> Result<Option<Submitted>, GeectlError> {
         crate::error::guarded_geectl(|| {
-            // The Gitea arm needs a Gitea client on the gateway; refuse
-            // locally with the shared missing-arm wording instead of
-            // letting geectl refuse with its own message, which the
-            // worker fail-closed branches would not recognise as the
-            // missing arm. The OBS arm files without one (the dry-run
-            // test below files an incident with no client wired).
-            if matches!(target, MaintenanceTarget::Gitea { .. }) {
-                self.gitea.ok_or_else(missing_gitea_arm)?;
+            // Only the Gitea target shape files: no Leap release
+            // is OBS-maintained, so any other shape refuses
+            // locally instead of reaching geectl. The Gitea arm
+            // needs a Gitea client on the gateway; refuse with
+            // the shared missing-arm wording instead of letting
+            // geectl refuse with its own message, which the
+            // worker fail-closed branches would not recognise as
+            // the missing arm.
+            if !matches!(target, MaintenanceTarget::Gitea { .. }) {
+                return Err(GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "maintenance target is not a Gitea pull request".to_string(),
+                ));
             }
+            self.gitea.ok_or_else(missing_gitea_arm)?;
             let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
             let filing = SshPullRequestClient::new(Some(self.obs), self.gitea);
             let result = filing.submit_maintenance(target, &geectl_dry);
@@ -4377,20 +4353,6 @@ impl ObsGateway for GeectlObsGateway<'_> {
                 return Err(missing_gitea_arm());
             };
             gitea.raw_file(owner, repo, path, Some(branch))
-        })
-    }
-
-    fn maintenance_branch(
-        &self,
-        package: &str,
-        options: &MaintenanceBranchOptions,
-        dry_run: &DryRun,
-    ) -> Result<Option<MaintenanceBranchResult>, GeectlError> {
-        crate::error::guarded_geectl(|| {
-            let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-            let result = self.obs.maintenance_branch(package, options, &geectl_dry);
-            dry_run.merge_plan(&geectl_dry.plan());
-            result
         })
     }
 
@@ -5473,7 +5435,6 @@ mod tests {
     use crate::credential_policy::SshObsClient;
     use crate::http::FakeHttpClient;
     use geectl::gitea::PrCreateOptions;
-    use geectl::obs::MaintenanceIncidentPayload;
 
     #[test]
     fn display_reads_fix_the_origin_revision_and_limit() {
@@ -8076,61 +8037,6 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("file submit request for foo")),
             "submit filing line missing from plan: {:?}",
-            dry.plan()
-        );
-
-        let incident = MaintenanceIncidentPayload::new(
-            "home:scarabeus_iv",
-            &["foo.openSUSE_Leap_15.6_Update"],
-            "openSUSE:Maintenance",
-            "Backport the fix for foo",
-        )
-        .unwrap();
-        assert_eq!(
-            gateway
-                .file_maintenance_update(&MaintenanceTarget::Obs(incident), &dry)
-                .unwrap(),
-            None
-        );
-        assert!(
-            dry.plan()
-                .iter()
-                .any(|l| l.contains("maintenance incident")),
-            "incident filing line missing from plan: {:?}",
-            dry.plan()
-        );
-
-        // The maintenance branch step: in dry-run nothing is
-        // branched and the would-branch line lands in the plan.
-        assert_eq!(
-            gateway
-                .maintenance_branch("foo", &MaintenanceBranchOptions::new(), &dry)
-                .unwrap(),
-            None
-        );
-        assert!(
-            dry.plan()
-                .iter()
-                .any(|l| l.contains("branch maintained package foo")),
-            "maintenance branch line missing from plan: {:?}",
-            dry.plan()
-        );
-
-        // A target project override names the landing project in
-        // the would-branch line: the executor passes the plan's
-        // branch project this way.
-        let targeted = MaintenanceBranchOptions::new()
-            .with_target_project("home:scarabeus_iv:branches:OBS_Maintained:foo")
-            .unwrap();
-        assert_eq!(
-            gateway.maintenance_branch("foo", &targeted, &dry).unwrap(),
-            None
-        );
-        assert!(
-            dry.plan().iter().any(|l| l.contains(
-                "branch maintained package foo to home:scarabeus_iv:branches:OBS_Maintained:foo"
-            )),
-            "targeted maintenance branch line missing from plan: {:?}",
             dry.plan()
         );
 

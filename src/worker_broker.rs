@@ -55,20 +55,16 @@ const MAX_REQUEST_BYTES: u64 = 1_048_576;
 const MAX_RESPONSE_BYTES: u64 = 8_388_608;
 
 /// Which plan arm a broker scope was stamped for. The arm is
-/// explicit authorization state: branch vs maintenance-branch is
-/// decided from it, never inferred from which project fields are
-/// present — a git-maintained Leap plan carries a release project
-/// as its specified-repository baseline and must not gain the OBS
-/// maintenance branch from that presence.
+/// explicit authorization state: branch authorization is
+/// decided from it, never inferred from which project fields
+/// are present — a git-maintained Leap plan carries a release
+/// project as its specified-repository baseline and must not
+/// gain a branch operation from that presence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BrokerArm {
     /// Factory: branch from the devel project.
     Factory,
-    /// Leap maintained on OBS: maintenance-branch into the
-    /// branch project, specified repository against the update
-    /// project.
-    LeapObs,
     /// Leap maintained on Gitea: no OBS branch operation at all;
     /// the release project is only the specified-repository
     /// baseline.
@@ -95,8 +91,7 @@ pub struct BrokerScope {
     /// The package name in the branch project the gate stamp
     /// identity capture reads: the devel package on the
     /// Factory arm (a rename lands under its devel name), the
-    /// maintained instance's target package on the Leap OBS
-    /// arm, the entry package on the Gitea arm.
+    /// entry package on the Gitea arm.
     pub branch_package: String,
     /// The fork the Gitea arm's stamp identity reads, stamped
     /// at spawn from the pool resolution and the Gitea login.
@@ -104,7 +99,7 @@ pub struct BrokerScope {
     pub gitea_fork: Option<GiteaForkScope>,
     /// The release project a Leap candidate builds against, for
     /// the specified-repository operations. `Some` exactly on
-    /// the Leap arms.
+    /// the Leap arm.
     pub release_project: Option<String>,
     /// The resolved instance alias: it selects the alias-scoped
     /// Gitea transport credential when `instance_alias_configured`
@@ -803,7 +798,7 @@ impl BrokerScope {
                     );
                 }
             }
-            BrokerArm::LeapObs | BrokerArm::LeapGitea => {
+            BrokerArm::LeapGitea => {
                 if self.devel_project.is_some() || self.devel_package.is_some() {
                     return Err(
                         "worker broker scope is a Leap arm carrying a devel project".to_string()
@@ -864,9 +859,6 @@ pub enum BrokerOp {
     /// Branch the devel package into the branch project with
     /// the source repositories (Factory plans).
     Branch,
-    /// Branch the package as a maintenance incident into the
-    /// branch project (Leap OBS-arm plans).
-    MaintenanceBranch,
     /// Read the branch project's prjconf.
     PrjconfShow,
     /// Set the branch project's prjconf to the candidate.
@@ -907,7 +899,7 @@ pub enum BrokerOp {
     /// their md5s.
     SourceFiles { project: ScopeProject },
     /// Capture the gate stamp identity for the stamped tree:
-    /// the expanded srcmd5 of the branch package (OBS arms,
+    /// the expanded srcmd5 of the branch package (Factory arm,
     /// bracket-read daemon-side) or the fork head commit
     /// (Gitea arm), as the `gate-stamp-identity` leaf's JSON
     /// document. The worker names only the tree it stamped;
@@ -917,7 +909,7 @@ pub enum BrokerOp {
 
 impl BrokerOp {
     /// Whether the operation mutates OBS state: branch,
-    /// maintenance-branch, prjconf-set, commit, rebuild and
+    /// prjconf-set, commit, rebuild and
     /// ensure-specified-repository write to the forge; the
     /// rest read (checkout and download-rpms write only the
     /// per-run workdir). A safe gate refuses mutating
@@ -926,7 +918,6 @@ impl BrokerOp {
         matches!(
             self,
             BrokerOp::Branch
-                | BrokerOp::MaintenanceBranch
                 | BrokerOp::PrjconfSet { .. }
                 | BrokerOp::Commit { .. }
                 | BrokerOp::Rebuild { .. }
@@ -938,7 +929,6 @@ impl BrokerOp {
     pub fn name(&self) -> &'static str {
         match self {
             BrokerOp::Branch => "branch",
-            BrokerOp::MaintenanceBranch => "maintenance-branch",
             BrokerOp::PrjconfShow => "prjconf-show",
             BrokerOp::PrjconfSet { .. } => "prjconf-set",
             BrokerOp::Checkout => "checkout",
@@ -979,14 +969,6 @@ pub fn authorize(scope: &BrokerScope, op: &BrokerOp) -> Result<(), String> {
             if scope.arm != BrokerArm::Factory {
                 return Err(
                     "branch is not authorized for this run: the plan is not a Factory plan"
-                        .to_string(),
-                );
-            }
-        }
-        BrokerOp::MaintenanceBranch => {
-            if scope.arm != BrokerArm::LeapObs {
-                return Err(
-                    "maintenance-branch is not authorized for this run: the plan is not an OBS-maintained Leap plan"
                         .to_string(),
                 );
             }
@@ -2792,32 +2774,6 @@ impl GeectlBrokerOps {
                     "target_package": result.target_package,
                 }))
             }
-            BrokerOp::MaintenanceBranch => {
-                let options = geectl::obs::MaintenanceBranchOptions::new()
-                    .with_target_project(branch)
-                    .map_err(|e| e.to_string())?;
-                let result = client
-                    .maintenance_branch(package, &options, &live())
-                    .map_err(|e| note_obs_auth(auth_failed, e))?
-                    .ok_or_else(|| {
-                        "maintenance branch returned no result in live mode".to_string()
-                    })?;
-                if result.target_project != branch
-                    || result
-                        .target_package
-                        .as_deref()
-                        .is_some_and(|landed| landed != package)
-                {
-                    return Err(format!(
-                        "maintenance branch landed in {}/{:?} instead of the stamped {branch}/{package}",
-                        result.target_project, result.target_package
-                    ));
-                }
-                Ok(serde_json::json!({
-                    "target_project": result.target_project,
-                    "target_package": result.target_package,
-                }))
-            }
             BrokerOp::PrjconfShow => {
                 let config = client
                     .project_config(branch)
@@ -3264,14 +3220,14 @@ impl GeectlBrokerOps {
                 // The typed capture, daemon-side: the worker
                 // names only the tree it stamped, and every
                 // coordinate resolves from the stamped scope —
-                // the branch project/package on the OBS arms,
+                // the branch project/package on the Factory arm,
                 // the fork on the Gitea arm. An unproven
                 // identity is the capture document with its
                 // reason, never a guessed identity; the
                 // worker escalates on it like the leaf's
                 // exit 3.
                 let capture = match scope.arm {
-                    BrokerArm::Factory | BrokerArm::LeapObs => {
+                    BrokerArm::Factory => {
                         crate::gate_identity::capture_obs_stamp_identity(
                             branch,
                             &scope.branch_package,
@@ -3507,7 +3463,7 @@ mod tests {
     fn authorize_refuses_out_of_scope_operations() {
         let scope = scope();
         assert!(authorize(&scope, &BrokerOp::Branch).is_ok());
-        assert!(authorize(&scope, &BrokerOp::MaintenanceBranch).is_err());
+        assert!(authorize(&scope, &BrokerOp::EnsureSpecifiedRepository).is_err());
         assert!(authorize(&scope, &BrokerOp::EnsureSpecifiedRepository).is_err());
         assert!(
             authorize(
@@ -3806,7 +3762,7 @@ mod tests {
         assert_eq!(result["op"], "branch");
         assert!(call_at(&socket, "token-2", &BrokerOp::Branch).is_err());
         assert!(
-            call_at(&socket, "token-1", &BrokerOp::MaintenanceBranch).is_err(),
+            call_at(&socket, "token-1", &BrokerOp::EnsureSpecifiedRepository).is_err(),
             "an out-of-scope operation refuses before the executor"
         );
         assert_eq!(seen.lock().unwrap().as_slice(), ["branch"]);
@@ -4072,10 +4028,9 @@ mod tests {
     #[test]
     fn authorize_decides_branch_operations_from_the_arm() {
         // The Gitea arm carries a release project as its
-        // specified-repository baseline and gains no OBS
-        // maintenance branch from that presence.
+        // specified-repository baseline and gains no branch
+        // operation from that presence.
         let gitea = leap_scope(BrokerArm::LeapGitea);
-        assert!(authorize(&gitea, &BrokerOp::MaintenanceBranch).is_err());
         assert!(authorize(&gitea, &BrokerOp::Branch).is_err());
         assert!(authorize(&gitea, &BrokerOp::EnsureSpecifiedRepository).is_ok());
         assert!(
@@ -4096,14 +4051,11 @@ mod tests {
             )
             .is_err()
         );
-        let obs = leap_scope(BrokerArm::LeapObs);
-        assert!(authorize(&obs, &BrokerOp::MaintenanceBranch).is_ok());
-        assert!(authorize(&obs, &BrokerOp::Branch).is_err());
         // A scope whose fields disagree with its arm never
         // validates, so both branch operations can never be
         // authorized together.
         let mut both = scope();
-        both.release_project = Some("openSUSE:Leap:15.6:Update".to_string());
+        both.release_project = Some("openSUSE:Leap:16.0".to_string());
         assert!(both.validate().is_err());
         assert!(authorize(&both, &BrokerOp::Branch).is_err());
         let mut leap_with_devel = leap_scope(BrokerArm::LeapGitea);
@@ -4119,11 +4071,7 @@ mod tests {
         // Gitea scope without one, and an OBS scope carrying
         // one, never validate.
         let tree = "a".repeat(64);
-        for scope in [
-            scope(),
-            leap_scope(BrokerArm::LeapObs),
-            leap_scope(BrokerArm::LeapGitea),
-        ] {
+        for scope in [scope(), leap_scope(BrokerArm::LeapGitea)] {
             assert!(authorize(&scope, &BrokerOp::GateStampIdentity { tree: tree.clone() }).is_ok());
             assert!(
                 authorize(

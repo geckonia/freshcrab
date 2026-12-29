@@ -24046,7 +24046,10 @@ pub(crate) mod tests {
         HandoffDecision, HandoffProgress, ItemLock, PendingFiling, SpawnRecord, UpdateKind,
     };
     use crate::target::Target;
-    use crate::test_support::{FakeObsGateway, gateway_for_leap_foo, tmp_queue};
+    use crate::test_support::{
+        FakeObsGateway, can_factory_foo_files, can_leap_16_gitea_foo_files, gateway_for_foo,
+        gateway_for_leap_16_foo, tmp_queue,
+    };
     use crate::worker::{
         CompletedSteps, Execution, MuseCompletion, OcrFinding, OcrGrade, OcrVerdict,
         UpdateExecutor, UpdatePlan,
@@ -24897,12 +24900,41 @@ pub(crate) mod tests {
             "2.0",
             "repology",
             &Target::Leap {
-                version: "15.6".to_string(),
+                version: "16.0".to_string(),
             },
             UpdateKind::Routine,
         );
         entry.testing_graduated = true;
         entry
+    }
+
+    /// A Factory entry for `foo`: the SR-bound target the daily
+    /// SR cap stops (a Gitea Leap filing spends no SR slot).
+    fn factory_entry() -> QueueEntry {
+        QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        )
+    }
+
+    fn changelog_branch_changes_factory() -> String {
+        "-------------------------------------------------------------------\nSun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to version 2.0.\n- Update foo from 1.9 to 2.0.\n\n-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.9.\n".to_string()
+    }
+
+    fn factory_gateway() -> FakeObsGateway {
+        let mut gateway = gateway_for_foo("1.9", false);
+        can_factory_foo_files(
+            &mut gateway,
+            &changelog_spec("2.0"),
+            &changelog_branch_changes_factory(),
+            &changelog_spec("1.9"),
+            &changelog_target_changes(),
+        );
+        gateway
     }
 
     fn test_verdict() -> OcrVerdict {
@@ -25948,84 +25980,17 @@ pub(crate) mod tests {
 
     fn can_leap_branch_files(gateway: &mut FakeObsGateway) {
         gateway.source_files = Err(GeectlError::new(ErrorKind::NotFound, "no listing canned"));
-        let branch_spec = changelog_spec("1.9");
-        let branch_changes = changelog_branch_changes_backport();
-        gateway.source_files_by_key.insert(
-            (
-                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
-                "foo.openSUSE_Leap_15.6_Update".to_string(),
-            ),
-            std::collections::BTreeMap::from([
-                (
-                    "foo.spec".to_string(),
-                    crate::worker::obs_content_md5(&branch_spec),
-                ),
-                (
-                    "foo.changes".to_string(),
-                    crate::worker::obs_content_md5(&branch_changes),
-                ),
-                (
-                    "foo-1.9.tar.gz".to_string(),
-                    crate::worker::obs_content_md5("tarball"),
-                ),
-            ]),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
-                "foo.openSUSE_Leap_15.6_Update".to_string(),
-                "foo.spec".to_string(),
-            ),
-            branch_spec,
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
-                "foo.openSUSE_Leap_15.6_Update".to_string(),
-                "foo.changes".to_string(),
-            ),
-            branch_changes,
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Leap:15.6:Update".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            changelog_spec("1.9"),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Leap:15.6:Update".to_string(),
-                "foo".to_string(),
-                "foo.changes".to_string(),
-            ),
-            changelog_target_changes(),
-        );
-        // The update project's listing, keyed apart from the
-        // branch listing: the grader verifies the target
-        // snapshot against it.
-        gateway.source_files_by_key.insert(
-            ("openSUSE:Leap:15.6:Update".to_string(), "foo".to_string()),
-            std::collections::BTreeMap::from([
-                (
-                    "foo.spec".to_string(),
-                    crate::worker::obs_content_md5(&changelog_spec("1.9")),
-                ),
-                (
-                    "foo.changes".to_string(),
-                    crate::worker::obs_content_md5(&changelog_target_changes()),
-                ),
-                (
-                    "foo-1.9.tar.gz".to_string(),
-                    crate::worker::obs_content_md5("tarball"),
-                ),
-            ]),
+        can_leap_16_gitea_foo_files(
+            gateway,
+            &changelog_spec("1.9"),
+            &changelog_branch_changes_backport(),
+            &changelog_spec("1.9"),
+            &changelog_target_changes(),
         );
     }
 
     fn leap_gateway() -> FakeObsGateway {
-        let mut gateway = gateway_for_leap_foo();
+        let mut gateway = gateway_for_leap_16_foo();
         can_leap_branch_files(&mut gateway);
         gateway
     }
@@ -26193,18 +26158,42 @@ pub(crate) mod tests {
         std::path::PathBuf,
         CompletionFile,
     ) {
+        valid_setup_with(tag, leap_entry(), leap_gateway())
+    }
+
+    fn valid_setup_factory(
+        tag: &str,
+    ) -> (
+        std::path::PathBuf,
+        Queue,
+        DryRun,
+        std::path::PathBuf,
+        CompletionFile,
+    ) {
+        valid_setup_with(tag, factory_entry(), factory_gateway())
+    }
+
+    fn valid_setup_with(
+        tag: &str,
+        mut entry: QueueEntry,
+        gateway: FakeObsGateway,
+    ) -> (
+        std::path::PathBuf,
+        Queue,
+        DryRun,
+        std::path::PathBuf,
+        CompletionFile,
+    ) {
         let dir = test_dir(tag);
         let workdir = dir.join("run-1");
         std::fs::create_dir_all(&workdir).unwrap();
         let mut queue = tmp_queue(&dir);
         let dry = DryRun::new(false);
-        let gateway = leap_gateway();
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         // The spawn the dispatcher would have recorded for the
         // run: preset before `run()`, which must not drop it —
         // the collect step keys on it.
-        let mut entry = leap_entry();
         entry.spawn_record = Some(SpawnRecord::new(
             "run-1",
             "c1",
@@ -26250,7 +26239,7 @@ pub(crate) mod tests {
         queue.save(&dry).unwrap();
         write_completion(&workdir, &completion);
         let gateway = leap_gateway();
-        let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &dry);
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
         let inspector = FakeInspector::new();
         inspector.state("c1", ContainerState::Exited { exit_code: 0 });
         let config = Config {
@@ -26800,7 +26789,7 @@ pub(crate) mod tests {
         intent.container_name = Some("renamed-extra".to_string());
         queue.add_dispatch_intent_for(
             &crate::target::Target::Leap {
-                version: "15.6".to_string(),
+                version: "16.0".to_string(),
             },
             "foo",
             "",
@@ -26846,7 +26835,7 @@ pub(crate) mod tests {
         intent.handover_path = Some(second.to_string_lossy().to_string());
         queue.add_dispatch_intent_for(
             &crate::target::Target::Leap {
-                version: "15.6".to_string(),
+                version: "16.0".to_string(),
             },
             "foo",
             "",
@@ -26896,7 +26885,7 @@ pub(crate) mod tests {
         );
         queue.add_dispatch_intent_for(
             &crate::target::Target::Leap {
-                version: "15.6".to_string(),
+                version: "16.0".to_string(),
             },
             "foo",
             "",
@@ -26937,7 +26926,7 @@ pub(crate) mod tests {
         intent.extra_container_targets = vec!["cid-extra".to_string()];
         queue.add_dispatch_intent_for(
             &crate::target::Target::Leap {
-                version: "15.6".to_string(),
+                version: "16.0".to_string(),
             },
             "foo",
             "",
@@ -26990,7 +26979,7 @@ pub(crate) mod tests {
         intent.container_name = Some("renamed-extra".to_string());
         queue.add_dispatch_intent_for(
             &crate::target::Target::Leap {
-                version: "15.6".to_string(),
+                version: "16.0".to_string(),
             },
             "foo",
             "",
@@ -27067,7 +27056,7 @@ pub(crate) mod tests {
             intent.container_id = Some("cid-extra".to_string());
             queue.add_dispatch_intent_for(
                 &crate::target::Target::Leap {
-                    version: "15.6".to_string(),
+                    version: "16.0".to_string(),
                 },
                 "foo",
                 "",
@@ -27335,14 +27324,15 @@ pub(crate) mod tests {
         // gate, so the non-graduated result holds
         // instead of cap-stopping (or reserving a slot)
         // before the submitter sees the hold.
-        let (dir, mut queue, dry, workdir, completion) = valid_setup("collect-testing-flip");
-        // The fixture entry is graduated (Leap entries hold
+        let (dir, mut queue, dry, workdir, completion) =
+            valid_setup_factory("collect-testing-flip");
+        // The fixture entry is graduated;
         // whatever run files them, so the machinery fixtures
         // graduate); revoke it so the flip holds a
         // non-graduated result.
         queue.mark_drain_held_for("foo", "", &dry).unwrap();
         write_completion(&workdir, &completion);
-        let gateway = leap_gateway();
+        let gateway = factory_gateway();
         let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
         let inspector = FakeInspector::new();
         inspector.state("c1", ContainerState::Exited { exit_code: 0 });
@@ -27601,6 +27591,54 @@ pub(crate) mod tests {
         MuseCompletion,
         OcrVerdict,
     ) {
+        muse_valid_setup_with(
+            backend,
+            tag,
+            handover_state,
+            stale_lock,
+            leap_entry(),
+            leap_gateway(),
+        )
+    }
+
+    fn muse_valid_setup_factory_for(
+        backend: AgentBackend,
+        tag: &str,
+        handover_state: &str,
+        stale_lock: bool,
+    ) -> (
+        std::path::PathBuf,
+        Queue,
+        DryRun,
+        std::path::PathBuf,
+        MuseCompletion,
+        OcrVerdict,
+    ) {
+        muse_valid_setup_with(
+            backend,
+            tag,
+            handover_state,
+            stale_lock,
+            factory_entry(),
+            factory_gateway(),
+        )
+    }
+
+    fn muse_valid_setup_with(
+        backend: AgentBackend,
+        tag: &str,
+        handover_state: &str,
+        stale_lock: bool,
+        entry: QueueEntry,
+        gateway: FakeObsGateway,
+    ) -> (
+        std::path::PathBuf,
+        Queue,
+        DryRun,
+        std::path::PathBuf,
+        MuseCompletion,
+        OcrVerdict,
+    ) {
         let dir = test_dir(tag);
         let handover_dir = dir.join("handover");
         std::fs::create_dir_all(&handover_dir).unwrap();
@@ -27612,13 +27650,11 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&workdir).unwrap();
         let mut queue = tmp_queue(&dir);
         let dry = DryRun::new(false);
-        let gateway = leap_gateway();
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         // No spawn preset: run() never reads the spawn record,
         // and record_spawn_for refuses a second live spawn — the
         // Muse spawn is recorded after run() returns the filing.
-        let entry = leap_entry();
         queue
             .add(entry.clone(), DedupChecks::none(), &dry)
             .expect("queue add");
@@ -27656,9 +27692,7 @@ pub(crate) mod tests {
             instance: "default".into(),
             factory_version: "1.9".to_string(),
             upstream_version: "2.0".to_string(),
-            target: Target::Leap {
-                version: "15.6".to_string(),
-            },
+            target: entry.target.clone(),
             kind: UpdateKind::Routine,
             brief_text: "brief".to_string(),
             plan: factory_plan(),
@@ -27995,7 +28029,7 @@ pub(crate) mod tests {
         let receipt = path.with_extension("cancelled");
         let mut read_only = Queue::open_read(queue.path()).unwrap();
         let gateway = leap_gateway();
-        let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &dry);
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
         let error = collect_finished_runs(
             &mut read_only,
             &mut None,
@@ -28172,7 +28206,7 @@ pub(crate) mod tests {
 
     fn collect_cancel_at(queue: &mut Queue, dry: &DryRun, inspector: &FakeInspector, now: u64) {
         let gateway = leap_gateway();
-        let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", dry);
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", dry);
         collect_finished_runs(
             queue,
             &mut None,
@@ -28270,7 +28304,7 @@ pub(crate) mod tests {
         let (dir, mut queue, dry, _) = crashed_setup("cancel-inspect-error");
         request_cancel(&mut queue, &dry);
         let gateway = leap_gateway();
-        let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &dry);
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
         let mut collect = |inspector: &FakeInspector| {
             collect_finished_runs(
                 &mut queue,
@@ -28962,7 +28996,7 @@ pub(crate) mod tests {
             let mut observer = Observer::initialize(&settings, &store, &DryRun::new(true)).unwrap();
             assert!(observer.path().exists(), "shadow ledger persisted");
             let gateway = leap_gateway();
-            let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &dry);
+            let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
             let result = collect_finished_runs(
                 &mut queue,
                 &mut Some(&mut observer),
@@ -29059,7 +29093,7 @@ pub(crate) mod tests {
             }
             queue.save(&dry).unwrap();
             let gateway = leap_gateway();
-            let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &dry);
+            let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
             let inspector = FakeInspector::new();
             inspector.state("c1", ContainerState::Exited { exit_code: 0 });
             let collect = |queue: &mut Queue, mut observer: Option<&mut Observer>| {
@@ -29144,8 +29178,8 @@ pub(crate) mod tests {
             let mut observer = Observer::initialize(&metered_settings(), &store, &dry).unwrap();
             let gateway = leap_gateway();
             let metrics = Metrics::new();
-            let worker =
-                Worker::new(&gateway, &DryRunExecutor, "home:test", &dry).with_metrics(&metrics);
+            let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry)
+                .with_metrics(&metrics);
             let collect = |q: &mut Queue, obs: &mut Observer| {
                 collect_finished_runs(
                     q,
@@ -29183,7 +29217,7 @@ pub(crate) mod tests {
                 queue = Queue::open(&store).unwrap();
                 observer = Observer::load(&metered_settings(), &store, &dry).unwrap();
                 let restarted = Metrics::new();
-                let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &dry)
+                let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry)
                     .with_metrics(&restarted);
                 collect_finished_runs(
                     &mut queue,
@@ -29232,8 +29266,8 @@ pub(crate) mod tests {
             let mut observer = Observer::initialize(&settings, &store, &dry).unwrap();
             let gateway = leap_gateway();
             let metrics = Metrics::new();
-            let worker =
-                Worker::new(&gateway, &DryRunExecutor, "home:test", &dry).with_metrics(&metrics);
+            let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry)
+                .with_metrics(&metrics);
             let collect = |queue: &mut Queue, observer: &mut Observer| {
                 collect_finished_runs(
                     queue,
@@ -29354,7 +29388,7 @@ pub(crate) mod tests {
             );
             let mut original = Observer::initialize(&settings, &store, &dry).unwrap();
             let gateway = leap_gateway();
-            let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &dry);
+            let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
             crate::atomic::FAIL_DIR_SYNC.replace(Some(store.clone().into()));
             let err = collect_finished_runs(
                 &mut queue,
@@ -29504,7 +29538,7 @@ pub(crate) mod tests {
                     )
                     .unwrap();
                 }
-                assert!(gateway.maintained_instances_calls().is_empty());
+                assert!(gateway.maintenance_pool_calls().is_empty());
                 assert_eq!(std::fs::read(&handover).unwrap(), evidence);
                 assert_eq!(observer.spent_in_current_month(), (0, 0));
                 drop(queue);
@@ -29525,7 +29559,7 @@ pub(crate) mod tests {
                 )
                 .unwrap();
             }
-            assert!(!gateway.maintained_instances_calls().is_empty());
+            assert!(!gateway.maintenance_pool_calls().is_empty());
             assert!(queue.find("foo").unwrap().pending_filing.is_some());
             assert_eq!(observer.spent_in_current_month(), (3_500_000, 5500));
             assert!(!handover.exists());
@@ -29550,7 +29584,7 @@ pub(crate) mod tests {
 
     fn capped_fallback(landed: Option<bool>) {
         use crate::atomic::FAIL_DIR_SYNC;
-        let (dir, mut queue, dry, workdir, mut completion, verdict) = muse_valid_setup_for(
+        let (dir, mut queue, dry, workdir, mut completion, verdict) = muse_valid_setup_factory_for(
             AgentBackend::External,
             "cancel-capped-poll",
             "completed",
@@ -29565,7 +29599,7 @@ pub(crate) mod tests {
         completion.rpmcrab_metrics = Some(reported.clone());
         write_muse_completion(&workdir, &completion);
         write_muse_verdict(&workdir, &verdict);
-        let mut other = leap_entry();
+        let mut other = factory_entry();
         other.package = "unrelated".into();
         other.spawn_record = Some(SpawnRecord::new("other", "c2", "c2", dir.to_str().unwrap()));
         queue.add(other, DedupChecks::none(), &dry).unwrap();
@@ -29594,7 +29628,7 @@ pub(crate) mod tests {
             },
         );
         let mut observer = Observer::initialize(&settings, &store, &dry).unwrap();
-        let gateway = leap_gateway();
+        let gateway = factory_gateway();
         let inspector = FakeInspector::new();
         let metrics = Metrics::new();
         inspector.state("c2", ContainerState::Running);
@@ -29606,8 +29640,8 @@ pub(crate) mod tests {
                     report_only,
                     ..test_config()
                 };
-                let worker =
-                    Worker::new(&gateway, &DryRunExecutor, "home:test", dry).with_metrics(&metrics);
+                let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", dry)
+                    .with_metrics(&metrics);
                 if cap > 0
                     && dry.live()
                     && !paused
@@ -29657,7 +29691,7 @@ pub(crate) mod tests {
                 }
                 assert_eq!(queue.find("unrelated").unwrap(), &unrelated);
             };
-        let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &dry);
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
         let config = Config {
             daily_sr_cap: Some(0),
             report_only: false,
@@ -29867,7 +29901,7 @@ pub(crate) mod tests {
             ..test_config()
         };
         for dry in [DryRun::new(true), live] {
-            let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &dry);
+            let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
             let watcher = Watcher::new(&http, FactoryClient::new(&obs), None, &dry);
             let broker_state = crate::worker_broker::BrokerState::default();
             let err = poll_or_reconcile(
@@ -29929,7 +29963,7 @@ pub(crate) mod tests {
             kill_switch: false,
             ..test_config()
         };
-        let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &dry);
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
         let broker_state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
             crate::live_gate::LiveGate::Live,
         ));
@@ -29981,8 +30015,8 @@ pub(crate) mod tests {
                 report_only,
                 ..test_config()
             };
-            let worker =
-                Worker::new(&gateway, &DryRunExecutor, "home:test", dry).with_metrics(&metrics);
+            let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", dry)
+                .with_metrics(&metrics);
             let watcher = Watcher::new(&http, FactoryClient::new(&obs), None, dry);
             let broker_state = crate::worker_broker::BrokerState::default();
             let err = poll_or_reconcile(
@@ -30057,7 +30091,7 @@ pub(crate) mod tests {
                     report_only,
                     ..test_config()
                 };
-                let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", dry);
+                let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", dry);
                 let watcher = Watcher::new(&http, FactoryClient::new(&obs), None, dry);
                 let broker_state = crate::worker_broker::BrokerState::default();
                 let err = poll_or_reconcile(
@@ -30360,7 +30394,7 @@ pub(crate) mod tests {
             }
             inspector.state("c1", ContainerState::Exited { exit_code: 137 });
             let gateway = leap_gateway();
-            let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &dry);
+            let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
             collect_finished_runs(
                 &mut queue,
                 &mut None,
@@ -30411,7 +30445,7 @@ pub(crate) mod tests {
         inspector.state("c1", ContainerState::Running);
         inspector.fail_kill("unavailable\r\nsecond line");
         let gateway = leap_gateway();
-        let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &dry);
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
         let collect = |q: &mut Queue, mode: &DryRun| {
             collect_finished_runs(
                 q,
@@ -32039,7 +32073,7 @@ pub(crate) mod tests {
     }
 
     fn collect_nonzero_exit(queue: &mut Queue, dry: &DryRun) {
-        let gateway = gateway_for_leap_foo();
+        let gateway = leap_gateway();
         let executor = DryRunExecutor;
         let metrics = Metrics::new();
         let worker = crash_worker(&gateway, &executor, dry).with_metrics(&metrics);
@@ -32078,7 +32112,7 @@ pub(crate) mod tests {
         // same crash handoff: the dwell records once, and no
         // worker run records without a completion.
         let (dir, mut queue, dry, _workdir) = crashed_setup("exited-nonzero-metrics");
-        let gateway = gateway_for_leap_foo();
+        let gateway = leap_gateway();
         let executor = DryRunExecutor;
         let metrics = Metrics::new();
         let worker =
@@ -32127,7 +32161,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&workdir).unwrap();
         let mut queue = tmp_queue(&dir);
         let dry = DryRun::new(false);
-        let gateway = gateway_for_leap_foo();
+        let gateway = leap_gateway();
         let executor = DryRunExecutor;
         let metrics = Metrics::new();
         let worker =
@@ -32589,7 +32623,7 @@ pub(crate) mod tests {
         queue
             .revoked_sidecar_wait_elapsed_secs(
                 &crate::target::Target::Leap {
-                    version: "15.6".to_string(),
+                    version: "16.0".to_string(),
                 },
                 "foo",
                 "",
@@ -32897,7 +32931,7 @@ pub(crate) mod tests {
         // alone instead of rebuilding the crash handoff with
         // attempt+1 and escalating it to a human.
         let (dir, mut queue, dry, _workdir) = crashed_setup("crash-no-recollect");
-        let gateway = gateway_for_leap_foo();
+        let gateway = leap_gateway();
         let executor = DryRunExecutor;
         let worker = crash_worker(&gateway, &executor, &dry);
         let inspector = FakeInspector::new();
@@ -32951,7 +32985,7 @@ pub(crate) mod tests {
         // read-only queue dir fails the routing save (the atomic
         // write allocates its tmp file there).
         let (dir, mut queue, dry, _workdir) = crashed_setup("crash-save-fails");
-        let gateway = gateway_for_leap_foo();
+        let gateway = leap_gateway();
         let executor = DryRunExecutor;
         let metrics = Metrics::new();
         let worker =
@@ -33148,7 +33182,7 @@ pub(crate) mod tests {
     #[test]
     fn collect_running_fresh_leaves_parked() {
         let (dir, mut queue, dry, _workdir) = crashed_setup("running-fresh");
-        let gateway = gateway_for_leap_foo();
+        let gateway = leap_gateway();
         let executor = DryRunExecutor;
         let worker = crash_worker(&gateway, &executor, &dry);
         let inspector = FakeInspector::new();
@@ -33186,7 +33220,7 @@ pub(crate) mod tests {
         // container fails closed: collect force-kills it
         // and routes the crash, never parks it unbounded.
         let (dir, mut queue, dry, _workdir) = crashed_setup("running-arm-failure");
-        let gateway = gateway_for_leap_foo();
+        let gateway = leap_gateway();
         let executor = DryRunExecutor;
         let worker = crash_worker(&gateway, &executor, &dry);
         let inspector = FakeInspector::new();
@@ -33230,7 +33264,7 @@ pub(crate) mod tests {
         queue
             .add(entry, DedupChecks::none(), &dry)
             .expect("queue add");
-        let gateway = gateway_for_leap_foo();
+        let gateway = leap_gateway();
         let executor = DryRunExecutor;
         let worker = crash_worker(&gateway, &executor, &dry);
         let inspector = FakeInspector::new();
@@ -33277,7 +33311,7 @@ pub(crate) mod tests {
         queue
             .add(entry, DedupChecks::none(), &dry)
             .expect("queue add");
-        let gateway = gateway_for_leap_foo();
+        let gateway = leap_gateway();
         let executor = DryRunExecutor;
         let worker = crash_worker(&gateway, &executor, &dry);
         let inspector = FakeInspector::new();
@@ -33391,7 +33425,7 @@ pub(crate) mod tests {
         spawn.container_id = None;
         queue.add_dispatch_intent_for(
             &crate::target::Target::Leap {
-                version: "15.6".to_string(),
+                version: "16.0".to_string(),
             },
             "foo",
             "",
@@ -34223,7 +34257,7 @@ pub(crate) mod tests {
             &test_config(),
             &dry,
             false,
-            &crash_worker(&gateway_for_leap_foo(), &DryRunExecutor, &dry),
+            &crash_worker(&leap_gateway(), &DryRunExecutor, &dry),
             &inspector,
             now_unix(),
             crate::live_gate::LiveGate::resolve(&test_config(), &dry, false),
@@ -34962,7 +34996,6 @@ pub(crate) mod tests {
                     }
                 );
                 assert!(entry.spawn_record.is_some());
-                assert!(gateway.maintained_instances_calls().is_empty());
                 for _ in 0..2 {
                     collect_finished_runs(
                         &mut queue,
@@ -35026,7 +35059,7 @@ pub(crate) mod tests {
                 Ok(true)
             }
         }
-        let (dir, mut queue, dry, workdir, mut completion) = valid_setup("cancel-spend");
+        let (dir, mut queue, dry, workdir, mut completion) = valid_setup_factory("cancel-spend");
         let before_downtime = now_unix() - 7200;
         queue
             .lock_entry("foo", "worker", before_downtime, &dry)
@@ -35054,7 +35087,7 @@ pub(crate) mod tests {
             workdir,
             completion,
         };
-        let gateway = leap_gateway();
+        let gateway = factory_gateway();
         let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
         let mut config = test_config();
         config.report_only = false;
@@ -35072,7 +35105,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(observer.spent_in_current_month().0, 0);
-        let mut other = leap_entry();
+        let mut other = factory_entry();
         other.package = "stale".into();
         queue.add(other, DedupChecks::none(), &dry).unwrap();
         queue.set_status("stale", "in_progress", &dry).unwrap();
@@ -35695,20 +35728,20 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&workdir).unwrap();
         let mut queue = tmp_queue(&dir);
         let dry = DryRun::new(false);
-        let mut gateway = leap_gateway();
+        let mut gateway = factory_gateway();
         // The entries are tagged "first"/"second": the worker
         // resolves each through its own gateway view, so the
         // gateway carries a view per tag (a fresh helper has the
         // same canned answers as the root).
         gateway
             .by_instance
-            .insert("first".to_string(), leap_gateway());
+            .insert("first".to_string(), factory_gateway());
         gateway
             .by_instance
-            .insert("second".to_string(), leap_gateway());
+            .insert("second".to_string(), factory_gateway());
         let executor = CompletedExecutor;
         let run_worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
-        let mut entry = leap_entry();
+        let mut entry = factory_entry();
         entry.instance = "first".to_string();
         entry.spawn_record = Some(SpawnRecord::new(
             "run-1",
@@ -35747,7 +35780,7 @@ pub(crate) mod tests {
         // so use a short workdir and the listener can bind there.
         let workdir2 = crate::test_support::ShortWorkdir::new("cap-run-2");
         let workdir2 = workdir2.path();
-        let mut second = leap_entry();
+        let mut second = factory_entry();
         second.instance = "second".to_string();
         second.status = "in_progress".to_string();
         second.lock = Some(ItemLock::new("worker", now_unix()));
@@ -35781,17 +35814,17 @@ pub(crate) mod tests {
         let mut config = test_config();
         config.report_only = false;
         config.daily_sr_cap = Some(1);
-        let mut gateway = leap_gateway();
+        let mut gateway = factory_gateway();
         // The entries are tagged "first"/"second": the worker
         // resolves each through its own gateway view, so the
         // gateway carries a view per tag (a fresh helper has the
         // same canned answers as the root).
         gateway
             .by_instance
-            .insert("first".to_string(), leap_gateway());
+            .insert("first".to_string(), factory_gateway());
         gateway
             .by_instance
-            .insert("second".to_string(), leap_gateway());
+            .insert("second".to_string(), factory_gateway());
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let inspector = FakeInspector::new();
@@ -35856,16 +35889,16 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&workdir).unwrap();
         let mut queue = tmp_queue(&dir);
         let dry = DryRun::new(false);
-        let mut gateway = leap_gateway();
+        let mut gateway = factory_gateway();
         gateway
             .by_instance
-            .insert("first".to_string(), leap_gateway());
+            .insert("first".to_string(), factory_gateway());
         gateway
             .by_instance
-            .insert("second".to_string(), leap_gateway());
+            .insert("second".to_string(), factory_gateway());
         let executor = CompletedExecutor;
         let run_worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
-        let mut entry = leap_entry();
+        let mut entry = factory_entry();
         entry.instance = "first".to_string();
         entry.spawn_record = Some(SpawnRecord::new(
             "run-1",
@@ -35903,7 +35936,7 @@ pub(crate) mod tests {
         write_completion(&workdir, &completion);
         let workdir2 = dir.join("run-2");
         std::fs::create_dir_all(&workdir2).unwrap();
-        let mut second = leap_entry();
+        let mut second = factory_entry();
         second.instance = "second".to_string();
         second.status = "in_progress".to_string();
         second.lock = Some(ItemLock::new("worker", now_unix()));
@@ -35929,13 +35962,13 @@ pub(crate) mod tests {
     }
 
     fn collect_two_finished(queue: &mut Queue, dry: &DryRun) -> Result<DispatchReport, String> {
-        let mut gateway = leap_gateway();
+        let mut gateway = factory_gateway();
         gateway
             .by_instance
-            .insert("first".to_string(), leap_gateway());
+            .insert("first".to_string(), factory_gateway());
         gateway
             .by_instance
-            .insert("second".to_string(), leap_gateway());
+            .insert("second".to_string(), factory_gateway());
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", dry);
         let inspector = FakeInspector::new();
@@ -36038,7 +36071,7 @@ pub(crate) mod tests {
         // on every collect attempt — the cap-stopped cycles
         // re-collect the same run, and recording there would
         // count it three times.
-        let (dir, mut queue, dry, workdir, completion, verdict) = muse_valid_setup_for(
+        let (dir, mut queue, dry, workdir, completion, verdict) = muse_valid_setup_factory_for(
             AgentBackend::Muse,
             "metrics-once-per-run",
             "completed",
@@ -36047,7 +36080,7 @@ pub(crate) mod tests {
         write_muse_completion(&workdir, &completion);
         write_muse_verdict(&workdir, &verdict);
         let metrics = Metrics::new();
-        let gateway = leap_gateway();
+        let gateway = factory_gateway();
         let executor = DryRunExecutor;
         let worker =
             Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry).with_metrics(&metrics);
@@ -36183,7 +36216,7 @@ pub(crate) mod tests {
         queue
             .add(entry, DedupChecks::none(), &dry)
             .expect("queue add");
-        let gateway = gateway_for_leap_foo();
+        let gateway = leap_gateway();
         let executor = DryRunExecutor;
         let worker = crash_worker(&gateway, &executor, &dry);
         let inspector = FakeInspector::new();
@@ -36300,7 +36333,7 @@ pub(crate) mod tests {
         // workdir change between the two runs, the fingerprint
         // must not.
         let (dir, mut queue, dry, _workdir) = crashed_setup("bad-completion-repeat");
-        let gateway = gateway_for_leap_foo();
+        let gateway = leap_gateway();
         let executor = DryRunExecutor;
         let worker = crash_worker(&gateway, &executor, &dry);
         let inspector = FakeInspector::new();
@@ -36388,7 +36421,7 @@ pub(crate) mod tests {
         queue
             .add(entry, DedupChecks::none(), &dry)
             .expect("queue add");
-        let gateway = gateway_for_leap_foo();
+        let gateway = leap_gateway();
         let executor = DryRunExecutor;
         let worker = crash_worker(&gateway, &executor, &dry);
         let inspector = FakeInspector::new();
@@ -36558,7 +36591,7 @@ pub(crate) mod tests {
                 .add(entry, DedupChecks::none(), &dry)
                 .expect("queue add");
         }
-        let gateway = gateway_for_leap_foo();
+        let gateway = leap_gateway();
         let executor = DryRunExecutor;
         let worker = crash_worker(&gateway, &executor, &dry);
         let inspector = FakeInspector::new();
@@ -36630,7 +36663,7 @@ pub(crate) mod tests {
         queue
             .add(entry, DedupChecks::none(), &dry)
             .expect("queue add");
-        let gateway = gateway_for_leap_foo();
+        let gateway = leap_gateway();
         let executor = DryRunExecutor;
         let worker = crash_worker(&gateway, &executor, &dry);
         let inspector = FakeInspector::new();
@@ -36702,7 +36735,7 @@ pub(crate) mod tests {
         queue
             .add(entry, DedupChecks::none(), &dry)
             .expect("queue add");
-        let gateway = gateway_for_leap_foo();
+        let gateway = leap_gateway();
         let executor = DryRunExecutor;
         let worker = crash_worker(&gateway, &executor, &dry);
         let inspector = FakeInspector::new();
@@ -36775,7 +36808,7 @@ pub(crate) mod tests {
         queue
             .add(entry, DedupChecks::none(), &dry)
             .expect("queue add");
-        let gateway = gateway_for_leap_foo();
+        let gateway = leap_gateway();
         let executor = DryRunExecutor;
         let worker = crash_worker(&gateway, &executor, &dry);
         let inspector = FakeInspector::new();
@@ -36848,7 +36881,7 @@ pub(crate) mod tests {
         queue
             .add(entry, DedupChecks::none(), &dry)
             .expect("queue add");
-        let gateway = gateway_for_leap_foo();
+        let gateway = leap_gateway();
         let executor = DryRunExecutor;
         let worker = crash_worker(&gateway, &executor, &dry);
         let inspector = FakeInspector::new();

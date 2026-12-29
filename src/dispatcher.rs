@@ -432,7 +432,7 @@ pub struct DispatchReport {
     /// Entries handed to the worker.
     pub dispatched: usize,
     /// Entries whose request was filed (submit request or
-    /// maintenance incident).
+    /// maintenance pull request).
     pub filed: usize,
     /// Entries planned in dry-run (nothing filed; preview state in shadow).
     pub planned: usize,
@@ -5682,7 +5682,8 @@ pub(crate) mod tests {
     use crate::sources::registry::{ForgePoll, PollOutcome};
     use crate::target::Target;
     use crate::test_support::{
-        factory_plan_with_instance, gateway_for_foo, gateway_for_leap_foo, go_verdict_with_model,
+        can_leap_16_gitea_foo_files, factory_plan_with_instance, gateway_for_foo,
+        gateway_for_leap_16_foo, go_verdict_with_model,
     };
     use crate::worker::{
         CompletedSteps, DryRunExecutor, Execution, OcrFinding, OcrGrade, OcrVerdict,
@@ -6045,41 +6046,15 @@ pub(crate) mod tests {
     }
 
     /// Pin the changelog content the worker's gate recording reads
-    /// for a live Leap 15.6 dispatch: the maintenance branch
-    /// snapshot (2.0, security) and the Update project's snapshot.
+    /// for a live Leap 16.0 dispatch: the fix-branch snapshot
+    /// (2.0, security) and the pool base snapshot.
     fn pin_leap_changelog(gateway: &mut FakeObsGateway) {
-        gateway.source_files = Ok(gate_tree_files("foo"));
-        gateway.source_file_by_key.insert(
-            (
-                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
-                "foo.openSUSE_Leap_15.6_Update".to_string(),
-                "foo.spec".to_string(),
-            ),
-            changelog_spec("foo", "2.0"),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
-                "foo.openSUSE_Leap_15.6_Update".to_string(),
-                "foo.changes".to_string(),
-            ),
-            changelog_branch_changes(Some("CVE-2026-12345")),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Leap:15.6:Update".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            changelog_spec("foo", "1.9"),
-        );
-        gateway.source_file_by_key.insert(
-            (
-                "openSUSE:Leap:15.6:Update".to_string(),
-                "foo".to_string(),
-                "foo.changes".to_string(),
-            ),
-            changelog_target_changes(),
+        can_leap_16_gitea_foo_files(
+            gateway,
+            &changelog_spec("foo", "2.0"),
+            &changelog_branch_changes(Some("CVE-2026-12345")),
+            &changelog_spec("foo", "1.9"),
+            &changelog_target_changes(),
         );
     }
 
@@ -6100,9 +6075,29 @@ pub(crate) mod tests {
             // for this plan's branch listing: the dispatcher
             // binds the verdict to the filing's tree, so a verdict
             // on any other tree escalates instead of filing.
+            let tree = if plan.target.is_git_maintained() {
+                std::collections::BTreeMap::from([
+                    (
+                        format!("{}.spec", plan.package),
+                        crate::worker::gitea_blob_sha(&changelog_spec(&plan.package, "2.0")),
+                    ),
+                    (
+                        format!("{}.changes", plan.package),
+                        crate::worker::gitea_blob_sha(&changelog_branch_changes(Some(
+                            "CVE-2026-12345",
+                        ))),
+                    ),
+                    (
+                        "foo-2.0.tar.gz".to_string(),
+                        crate::worker::gitea_blob_sha("tarball:foo-2.0.tar.gz"),
+                    ),
+                ])
+            } else {
+                gate_tree_files(&plan.package)
+            };
             Ok(Execution::Completed(
                 CompletedSteps::all(),
-                go_verdict(&QueueEntry::gate_tree_key(&gate_tree_files(&plan.package))),
+                go_verdict(&QueueEntry::gate_tree_key(&tree)),
                 crate::worker::CompletedEvidence::clean(),
             ))
         }
@@ -7152,7 +7147,7 @@ pub(crate) mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
-        let gateway = gateway_for_leap_foo();
+        let gateway = gateway_for_leap_16_foo();
         let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(20));
@@ -7205,7 +7200,7 @@ pub(crate) mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
-        let gateway = gateway_for_leap_foo();
+        let gateway = gateway_for_leap_16_foo();
         let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(20));
@@ -9950,8 +9945,8 @@ pub(crate) mod tests {
         // without filing — the point is that it ran at all. A
         // loop-top break on the cap would leave it unevaluated
         // with no outcome.
-        // With a spent cap the OBS-routed Leap entry skips instead
-        // (see `dispatch_spent_cap_obs_entry_skips_but_gitea_entry_behind_it_evaluates`).
+        // With a spent cap the Factory entry skips instead (see
+        // `dispatch_spent_cap_factory_entry_skips_but_gitea_entry_behind_it_evaluates`).
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -9965,7 +9960,7 @@ pub(crate) mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
-        let gateway = gateway_for_leap_foo();
+        let gateway = gateway_for_leap_16_foo();
         let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, None);
@@ -9982,8 +9977,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn dispatch_spent_cap_obs_entry_skips_but_gitea_entry_behind_it_evaluates() {
-        // With the cap spent, an OBS-routed Leap entry must skip
+    fn dispatch_spent_cap_factory_entry_skips_but_gitea_entry_behind_it_evaluates() {
+        // With the cap spent, a Factory entry must skip
         // at the loop top with an outcome row, and the loop must
         // continue: running its full worker and discarding the
         // filing at the handoff would break with the cursor
@@ -9997,7 +9992,11 @@ pub(crate) mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
         queue
-            .add(leap_entry("foo"), DedupChecks::none(), &live)
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
             .unwrap();
         let mut bar = leap_entry("bar");
         bar.target = Target::Leap {
@@ -10019,7 +10018,7 @@ pub(crate) mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
-        let gateway = gateway_for_leap_foo();
+        let gateway = gateway_for_leap_16_foo();
         let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let cfg = config(4, Some(1));
@@ -12125,7 +12124,7 @@ pub(crate) mod tests {
         queue.save(&live).unwrap();
         drop(queue);
 
-        // The package is maintained nowhere: the worker reports
+        // Leap 15.6 is end-of-life: the worker reports
         // NotMaintained and the dispatcher escalates the entry.
         let mut queue = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
@@ -12142,7 +12141,7 @@ pub(crate) mod tests {
         assert!(
             report.outcomes[0]
                 .reason
-                .contains("no maintained instance for foo on leap-15.6")
+                .contains("leap-15.6 is not a maintained Leap release")
         );
         // Dry-run changed no queue state: the entry is still pending.
         assert_eq!(queue.find("foo").unwrap().status, "pending");
@@ -12150,8 +12149,8 @@ pub(crate) mod tests {
         let _ = fs::remove_file(format!("{path}.lock"));
     }
 
-    /// A Leap 15.6 security entry for `foo` (CVE-driven, as the Leap
-    /// watcher will produce; see docs/leap-and-cve.md).
+    /// A Leap 16.0 security entry for `package` (CVE-driven, as
+    /// the Leap watcher produces; see docs/leap-and-cve.md).
     fn leap_entry(package: &str) -> QueueEntry {
         let mut e = QueueEntry::new(
             package,
@@ -12159,7 +12158,7 @@ pub(crate) mod tests {
             "2.0",
             "repology",
             &Target::Leap {
-                version: "15.6".to_string(),
+                version: "16.0".to_string(),
             },
             UpdateKind::Security,
         );
@@ -12183,7 +12182,7 @@ pub(crate) mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let mut gateway = gateway_for_leap_foo();
+        let mut gateway = gateway_for_leap_16_foo();
         pin_leap_changelog(&mut gateway);
         gateway.file_maintenance_update = Ok(Some(Submitted {
             reference: PullRequestRef::Obs(1400002),
@@ -12230,16 +12229,18 @@ pub(crate) mod tests {
 
     #[test]
     fn dispatch_live_maintenance_not_maintained_persists_escalation() {
-        // Live mode, no maintained instance for the target: the
-        // worker reports NotMaintained and the dispatcher persists
-        // the escalation — the entry is not marked done and carries
-        // no incident id.
+        // Live mode, end-of-life target: the worker reports
+        // NotMaintained and the dispatcher persists the
+        // escalation — the entry is not marked done and carries
+        // no filing id.
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
-        queue
-            .add(leap_entry("foo"), DedupChecks::none(), &live)
-            .unwrap();
+        let mut eol = leap_entry("foo");
+        eol.target = Target::Leap {
+            version: "15.6".to_string(),
+        };
+        queue.add(eol, DedupChecks::none(), &live).unwrap();
         queue.save(&live).unwrap();
         drop(queue);
 
@@ -12262,7 +12263,7 @@ pub(crate) mod tests {
                 .escalation_reason
                 .as_deref()
                 .unwrap_or_default()
-                .contains("no maintained instance for foo on leap-15.6")
+                .contains("leap-15.6 is not a maintained Leap release")
         );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));

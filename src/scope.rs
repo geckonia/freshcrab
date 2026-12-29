@@ -7,7 +7,7 @@
 //! in the candidate is a regression to determine, and a broken
 //! candidate cell with no previous-version evidence is
 //! undetermined, never parity by assumption. That subset is the
-//! devel-project validation economy; a maintenance incident
+//! devel-project validation economy; a maintenance filing
 //! compares 100% 1:1 across every arch, cell and multibuild
 //! flavor of its specified repository, exact settled status
 //! only ([`ValidationContext`], [`cell_is_settled_evidence`]):
@@ -147,7 +147,7 @@ pub fn cell_parity(candidate: CellBuildState, previous: Option<CellBuildState>) 
 ///   the judged subset (Tumbleweed/Factory and Leap 16 arms,
 ///   x86_64 and aarch64): sampling repositories is a
 ///   validation economy here.
-/// * `Maintenance` — a maintenance incident. A 100% 1:1
+/// * `Maintenance` — a maintenance filing. A 100% 1:1
 ///   old/new comparison across every arch, cell and multibuild
 ///   flavor of the specified repository, zero regression,
 ///   exact same settled build status. No subset, no sampling,

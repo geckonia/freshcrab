@@ -4077,22 +4077,22 @@ mod tests {
                 "Name: foo\nVersion: 1.9\n",
             )
             .with(
-                "https://api.opensuse.org/source/openSUSE:Leap:15.6/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Leap:16.1/foo/foo.spec",
                 "Name: foo\nVersion: 1.8\n",
             )
             .with(
-                "https://api.opensuse.org/source/openSUSE:Leap:15.6/foo/foo.changes",
+                "https://api.opensuse.org/source/openSUSE:Leap:16.1/foo/foo.changes",
                 "- Update to 1.8.\n",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let leap16 = Target::Leap {
             version: "16.0".to_string(),
         };
-        let leap156 = Target::Leap {
-            version: "15.6".to_string(),
+        let leap161 = Target::Leap {
+            version: "16.1".to_string(),
         };
         let watcher = watcher_with_http(http, live())
-            .with_targets(vec![Target::Factory, leap16.clone(), leap156.clone()])
+            .with_targets(vec![Target::Factory, leap16.clone(), leap161.clone()])
             .with_leap_cves(vec![crate::config::LeapCve {
                 package: "foo".to_string(),
                 cve: "CVE-2026-12345".to_string(),
@@ -4108,13 +4108,13 @@ mod tests {
         };
         assert_eq!(by_target(&Target::Factory).kind, UpdateKind::Routine);
         assert!(by_target(&Target::Factory).cves.is_empty());
-        for target in [&leap16, &leap156] {
+        for target in [&leap16, &leap161] {
             assert_eq!(by_target(target).kind, UpdateKind::Security);
             assert_eq!(by_target(target).cves, vec!["CVE-2026-12345".to_string()]);
         }
         assert_eq!(coverage.checked, 3);
         let covered: Vec<&Target> = coverage.packages.iter().map(|p| &p.target).collect();
-        assert_eq!(covered, vec![&Target::Factory, &leap16, &leap156]);
+        assert_eq!(covered, vec![&Target::Factory, &leap16, &leap161]);
     }
 
     #[test]
@@ -4252,47 +4252,14 @@ mod tests {
     }
 
     #[test]
-    fn leap_156_public_cve_csaf_corroboration_rides_the_check() {
-        // Leap 15.6 corroboration: the CSAF tree names the
-        // exact openSUSE Leap 15.6 product/package, so a
-        // listed public CVE absent from the 15.6 changelog
-        // carries the corroborated verdict as evidence
-        // beside the queued entry. Discovery admission is
-        // unchanged (no proven 15.6 maintained set).
-        let http = FakeHttpClient::new()
-            .with(
-                "https://repology.org/api/v1/project/foo",
-                r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
-            )
-            .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
-                r#"{"items": []}"#,
-            )
-            .with(
-                "https://distrowatch.com/table.php?distribution=opensuse",
-                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Leap:15.6/foo/foo.spec",
-                "Name: foo\nVersion: 1.9\n",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Leap:15.6/foo/foo.changes",
-                "- Update to 1.9.\n",
-            )
-            .with(
-                "https://ftp.suse.com/pub/projects/security/csaf-vex/2026/cve-2026-12345.json",
-                r#"{"document": {"category": "csaf_vex", "csaf_version": "2.0"},
-  "product_tree": {"relationships": [
-    {"category": "default_component_of",
-     "full_product_name": {"name": "foo as component of openSUSE Leap 15.6", "product_id": "openSUSE Leap 15.6:foo"},
-     "product_reference": "foo",
-     "relates_to_product_reference": "openSUSE Leap 15.6"}]},
-  "vulnerabilities": [{"cve": "CVE-2026-12345",
-    "product_status": {"known_affected": ["openSUSE Leap 15.6:foo"]}}]}"#,
-            );
+    fn leap_156_target_refused_before_csaf_check() {
+        // Leap 15.6 is end-of-life: the target refuses before
+        // any check reads run, so no CSAF document is fetched
+        // for it. The CSAF product mapping itself still
+        // corroborates a 15.6 product name (collectors).
+        let http = leap_http(Some("- Update to 1.9.\n"));
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
-        let check = watcher_with_http(http, live())
+        let err = watcher_with_http(http, live())
             .with_target(Target::Leap {
                 version: "15.6".to_string(),
             })
@@ -4302,16 +4269,9 @@ mod tests {
                 embargoed: false,
             }])
             .check_package("foo")
-            .unwrap();
-        assert!(check.entry.is_some());
-        assert_eq!(check.csaf.len(), 1, "{:?}", check.csaf);
-        assert_eq!(check.csaf[0].leap_version, "15.6");
-        assert_eq!(
-            check.csaf[0].verdict,
-            crate::collectors::suse_cve::CsafVerdict::Corroborated(
-                crate::collectors::suse_cve::CsafStatus::KnownAffected
-            )
-        );
+            .unwrap_err();
+        assert!(matches!(err, WatchError::LeapNotMaintained));
+        assert!(http.gets().is_empty(), "{:?}", http.gets());
     }
 
     #[test]
@@ -4751,10 +4711,10 @@ mod tests {
     }
 
     #[test]
-    fn leap_maintained_scope_156_unjudgeable_explicit_stands() {
-        // Leap 15.6 has no proven maintained set: the scope
-        // records that without spending a leaf read, and the
-        // explicit operator list still queues its work.
+    fn leap_156_target_refused_no_entries_queued() {
+        // Leap 15.6 is end-of-life: the target refuses, no
+        // entry queues for it and no maintained-scope read
+        // is spent on it.
         let http = leap_http(Some("- Update to 1.9.\n"))
             .with(
                 "https://api.opensuse.org/source/openSUSE:Leap:15.6/foo/foo.spec",
@@ -4777,10 +4737,8 @@ mod tests {
             .with_testing_mode(true)
             .with_leap_gitea_client(Some(leap_gitea(http)));
         let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
-        assert_eq!(entries.len(), 1, "{entries:?}");
-        assert_eq!(coverage.maintained_scope.len(), 1);
-        let error = coverage.maintained_scope[0].error.as_deref().unwrap();
-        assert!(error.contains("15.6"), "{error}");
+        assert!(entries.is_empty(), "{entries:?}");
+        assert!(coverage.maintained_scope.is_empty(), "{coverage:?}");
         assert!(
             http.authed_gets()
                 .iter()
@@ -5680,11 +5638,11 @@ mod tests {
         let dry_run = dry();
         let http = leap_http(Some("- Fix CVE-2026-99999.\n"))
             .with(
-                "https://api.opensuse.org/source/openSUSE:Leap:15.6/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Leap:16.1/foo/foo.spec",
                 "Name: foo\nVersion: 1.8\n",
             )
             .with(
-                "https://api.opensuse.org/source/openSUSE:Leap:15.6/foo/foo.changes",
+                "https://api.opensuse.org/source/openSUSE:Leap:16.1/foo/foo.changes",
                 "- Fix CVE-2026-99999.\n",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -5694,7 +5652,7 @@ mod tests {
                     version: "16.0".to_string(),
                 },
                 Target::Leap {
-                    version: "15.6".to_string(),
+                    version: "16.1".to_string(),
                 },
             ])
             .with_leap_cves(vec![

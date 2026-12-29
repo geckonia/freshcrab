@@ -1365,9 +1365,10 @@ impl Config {
     /// package. When it is empty, the maintained Leap set
     /// (geectl's `maintained_packages` leaf) bounds the Leap
     /// sweep instead — only for git-maintained releases
-    /// (16.0/16.1), whose composition the leaf reads; a
-    /// release with no proven maintained set (15.6) still
-    /// needs the explicit list. `leap_cves` without a Leap
+    /// (16.0/16.1), whose composition the leaf reads; an
+    /// implemented release with no proven maintained set
+    /// would still need the explicit list. `leap_cves`
+    /// without a Leap
     /// target is refused: nothing would read the list.
     pub fn validate_targets(&self, testing: bool) -> Result<Vec<Target>, String> {
         if self.targets.is_empty() {
@@ -1418,7 +1419,7 @@ impl Config {
                 .any(|target| !target.is_git_maintained())
         {
             return Err(
-                "packages: a Leap target with no proven maintained set (15.6) needs an explicit package list naming the leap_cves packages; the maintained-only scope covers git-maintained Leap 16.0/16.1"
+                "packages: a Leap target with no proven maintained set needs an explicit package list naming the leap_cves packages; the maintained-only scope covers git-maintained Leap 16.0/16.1"
                     .to_string(),
             );
         }
@@ -6643,15 +6644,15 @@ mod tests {
             load_config_text("packages:\n  - foo\nleap_cves:\n  - foo:CVE-2026-12345\n").unwrap();
         assert!(cfg.validate_targets(true).is_err());
         // Leap with no listed CVE, an explicit list missing
-        // the listed package, no explicit list on a release
-        // with no proven maintained set (15.6, alone or
-        // beside a git-maintained release), and an
-        // end-of-life release each refuse.
+        // the listed package, and an end-of-life release
+        // (15.6, alone, beside a git-maintained release, or
+        // with an explicit list) each refuse.
         for text in [
             "targets:\n  - leap-16.0\npackages:\n  - foo\n",
             "targets:\n  - leap-15.6\nleap_cves:\n  - foo:CVE-2026-12345\n",
             "targets:\n  - leap-15.6\n  - leap-16.0\nleap_cves:\n  - foo:CVE-2026-12345\n",
             "targets:\n  - leap-16.0\npackages:\n  - bar\nleap_cves:\n  - foo:CVE-2026-12345\n",
+            "targets:\n  - leap-15.6\npackages:\n  - foo\nleap_cves:\n  - foo:CVE-2026-12345\n",
             "targets:\n  - leap-15.5\npackages:\n  - foo\nleap_cves:\n  - foo:CVE-2026-12345\n",
             // An excluded leap_cves package would never queue.
             "targets:\n  - leap-16.0\npackages:\n  - foo\nexclusions:\n  - foo\nleap_cves:\n  - foo:CVE-2026-12345\n",
@@ -6690,7 +6691,7 @@ mod tests {
         // together in testing mode with the bounded scope.
         for text in [
             "targets:\n  - factory\n  - leap-16.0\npackages:\n  - foo\nleap_cves:\n  - foo:CVE-2026-12345\n",
-            "targets:\n  - leap-15.6\n  - leap-16.0\npackages:\n  - foo\nleap_cves:\n  - foo:CVE-2026-12345\n",
+            "targets:\n  - leap-16.0\n  - leap-16.1\npackages:\n  - foo\nleap_cves:\n  - foo:CVE-2026-12345\n",
         ] {
             let cfg = load_config_text(text).unwrap();
             assert_eq!(cfg.validate_targets(true).unwrap(), cfg.targets, "{text}");

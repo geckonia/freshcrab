@@ -43,7 +43,7 @@ use crate::review_queue::{
     repair_review_records,
 };
 use crate::sources::ForgeKind;
-use crate::target::{MaintenanceRoute, Target};
+use crate::target::Target;
 use crate::version::{compare_evr, is_newer, landed_at_or_past};
 pub(crate) mod checks;
 pub use crate::waits::{BuildWaitVerdict, WaitState};
@@ -2979,26 +2979,28 @@ pub struct QueueEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingFiling {
-    /// `submit` (an SR to the devel project), `maintenance-obs` (an
-    /// OBS maintenance incident), or `maintenance-gitea` (a Gitea
-    /// pull request to a pool repo).
+    /// `submit` (an SR to the devel project) or
+    /// `maintenance-gitea` (a Gitea pull request to a pool
+    /// repo). A legacy `maintenance-obs` kind in a persisted
+    /// store is refused by the submitter, never filed.
     pub kind: String,
-    /// The project the filing comes from (the branch project for a
-    /// submit, the maintenance branch for an incident, the
-    /// candidate build project for a Gitea maintenance filing).
+    /// The project the filing comes from (the branch project
+    /// for a submit, the candidate build project for a Gitea
+    /// maintenance filing).
     pub source_project: String,
     /// The packages in the source project, one action each.
     pub source_packages: Vec<String>,
-    /// The project the filing targets (the devel project, the
-    /// maintenance project, or the pool repo's project for Gitea —
-    /// see the `gitea_*` fields for the Gitea target).
+    /// The project the filing targets (the devel project, or
+    /// the pool repo's project for Gitea — see the `gitea_*`
+    /// fields for the Gitea target).
     pub target_project: String,
-    /// The maintained product the incident releases into, if any
-    /// (`maintenance-obs` only).
+    /// The release project a maintenance filing names, if any;
+    /// the submitter derives the baseline from the entry
+    /// target and refuses a differing name.
     #[serde(default)]
     pub target_releaseproject: Option<String>,
-    /// The filing description text (the SR description, the incident
-    /// description, or the pull-request body for Gitea).
+    /// The filing description text (the SR description or the
+    /// pull-request body for Gitea).
     pub description: String,
     /// The one `.changes` entry for this submission (`submit` only).
     #[serde(default)]
@@ -3009,7 +3011,7 @@ pub struct PendingFiling {
     /// The gate-stamp tree key the filing was built from.
     pub tree: String,
     /// The checked-revision pin: the expanded source md5 per
-    /// source package (OBS arms) or the fork head commit
+    /// source package (submit arm) or the fork head commit
     /// (`maintenance-gitea`) of the tree the gate stamped,
     /// captured from the same listing that stamped it. The
     /// submitter files exactly that revision and drops the
@@ -3054,7 +3056,7 @@ pub struct PendingFiling {
 }
 
 /// The expanded identity a gate stamp judged: the expanded
-/// srcmd5 per source package on the OBS arms, the fork head
+/// srcmd5 per source package on the submit arm, the fork head
 /// commit on the Gitea arm — the same shape as the filing's
 /// checked-revision pin, captured at gate time (the gate.sh
 /// `gate-stamp-identity` capture's `source_revs` /
@@ -3070,7 +3072,7 @@ pub struct PendingFiling {
 /// the freeze pin alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct StampIdentity {
-    /// Expanded srcmd5 per source package (OBS arms).
+    /// Expanded srcmd5 per source package (submit arm).
     #[serde(default)]
     pub source_revs: BTreeMap<String, String>,
     /// Fork head commit (`maintenance-gitea` only).
@@ -3079,7 +3081,7 @@ pub struct StampIdentity {
 }
 
 impl StampIdentity {
-    /// The OBS-arm identity for one source package.
+    /// The submit-arm identity for one source package.
     pub fn obs(package: &str, srcmd5: &str) -> Self {
         StampIdentity {
             source_revs: [(package.to_string(), srcmd5.to_string())]
@@ -20577,17 +20579,13 @@ impl Queue {
     }
 
     /// Whether this entry's filing spends the daily SR cap: a
-    /// Factory submit or an OBS maintenance incident does; a Gitea
-    /// pull request does not (the cap counts OBS submit requests
-    /// only). Target-derived — the worker builds the filing kind
-    /// from this same target, so the kind string and this predicate
-    /// cannot drift apart.
+    /// Factory submit does; a Leap Gitea pull request does not
+    /// (the cap counts OBS submit requests only), and an
+    /// end-of-life Leap entry files nothing. Target-derived —
+    /// the worker builds the filing kind from this same target,
+    /// so the kind string and this predicate cannot drift apart.
     pub fn sr_bound(entry: &QueueEntry) -> bool {
         !entry.target.is_leap()
-            || matches!(
-                entry.target.maintenance_route(),
-                MaintenanceRoute::Obs { .. }
-            )
     }
 
     /// True when no daily-SR-cap slot is left: the filed-plus-
@@ -28996,7 +28994,9 @@ mod tests {
     fn sr_reservations_are_per_target() {
         // The daily cap is global, but a reservation belongs
         // to its (target, package, instance): releasing the
-        // Leap slot twice never frees the Factory slot.
+        // second instance's slot twice never frees the first
+        // instance's slot. A Leap entry reserves nothing: its
+        // Gitea pull request spends no SR slot.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         let factory = QueueEntry::new(
@@ -29007,21 +29007,24 @@ mod tests {
             &Target::Factory,
             UpdateKind::Routine,
         );
+        let mut second = factory.clone();
+        second.instance = "second".to_string();
         let leap = QueueEntry::new(
             "foo",
             "1.8",
             "2.0",
             "leap-cve",
             &Target::Leap {
-                version: "15.6".to_string(),
+                version: "16.0".to_string(),
             },
             UpdateKind::Security,
         );
         assert!(q.reserve_sr_slot(Some(2), &factory));
+        assert!(q.reserve_sr_slot(Some(2), &second));
         assert!(q.reserve_sr_slot(Some(2), &leap));
         assert_eq!(q.sr_slots_remaining(Some(2)), Some(0));
-        q.release_sr_slot(&leap);
-        q.release_sr_slot(&leap);
+        q.release_sr_slot(&second);
+        q.release_sr_slot(&second);
         assert_eq!(q.sr_slots_remaining(Some(2)), Some(1));
         q.release_sr_slot(&factory);
         assert_eq!(q.sr_slots_remaining(Some(2)), Some(2));
@@ -29900,7 +29903,7 @@ mod tests {
             },
             UpdateKind::Routine,
         );
-        let obs_leap = QueueEntry::new(
+        let eol_leap = QueueEntry::new(
             "baz",
             "1.9",
             "2.0",
@@ -29910,11 +29913,12 @@ mod tests {
             },
             UpdateKind::Routine,
         );
-        // The cap bound is target-derived: a Factory submit and an
-        // OBS-routed Leap incident file SRs; a Gitea-routed Leap
-        // entry files a pull request the cap does not count.
+        // The cap bound is target-derived: a Factory submit files
+        // an SR; a Gitea-routed Leap entry files a pull request
+        // the cap does not count, and an end-of-life Leap entry
+        // files nothing.
         assert!(Queue::sr_bound(&factory));
-        assert!(Queue::sr_bound(&obs_leap));
+        assert!(!Queue::sr_bound(&eol_leap));
         assert!(!Queue::sr_bound(&gitea));
         // One slot: reserving it exhausts the gate, releasing it
         // frees it, and a second reservation while it is held fails.
@@ -47640,26 +47644,22 @@ third"
         // between the worker capturing the pin and the
         // submitter judging it.
         let text = r#"{
-            "kind": "maintenance-obs",
-            "source_project": "home:scarabeus_iv:branches:OBS_Maintained:foo",
-            "source_packages": ["foo.openSUSE_Leap_15.6_Update"],
-            "target_project": "openSUSE:Maintenance",
+            "kind": "submit",
+            "source_project": "home:scarabeus_iv:branches:foo-2.0",
+            "source_packages": ["foo"],
+            "target_project": "devel:languages:python",
             "description": "Update foo to 2.0.",
             "changes_entry": "- Update to 2.0.\n",
             "cves": [],
             "tree": "abc123",
             "source_revs": {
-                "foo.openSUSE_Leap_15.6_Update": "0123456789abcdef0123456789abcdef"
+                "foo": "0123456789abcdef0123456789abcdef"
             },
             "gitea_head_sha": null
         }"#;
         let filing: PendingFiling = serde_json::from_str(text).expect("pinned filing reads");
         assert_eq!(
-            filing
-                .identity
-                .source_revs
-                .get("foo.openSUSE_Leap_15.6_Update")
-                .map(String::as_str),
+            filing.identity.source_revs.get("foo").map(String::as_str),
             Some("0123456789abcdef0123456789abcdef")
         );
         let written = serde_json::to_string(&filing).expect("filing writes");
