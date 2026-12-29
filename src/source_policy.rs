@@ -16,7 +16,15 @@
 //! geectl's `StaleChangesValidator`; callers run those beside
 //! this judge over the same view, so each rule has one
 //! definition. This module supplies the gate's committed side
-//! and downloader inputs for the URL validator.
+//! and downloader inputs for the URL validator. The `_service`
+//! grammar, the submission mode allowlist, and the stray
+//! generated-file judgement are the validator's
+//! `judge_service_listing` (the registry's
+//! `ServiceModeValidator` core): this judge supplies the
+//! listing kind and folds its findings and unknowns in, and
+//! reads the defined services and `cargo_vendor` update
+//! parameters from the same judgement instead of parsing
+//! `_service` itself.
 //!
 //! The judge is pure over names and the contents the caller
 //! already read (specs, `_service`, `baselibs.conf`). A rule
@@ -76,20 +84,17 @@
 //! between. Resolution failure fails closed.
 
 use crate::diagnostic::{bounded_message, sampled_join};
-use crate::validate::{generated_entry, has_suffix_ignore_case};
+use crate::validate::has_suffix_ignore_case;
 use geectl::local_build::{ServiceUrlOutcome, UrlDownloader};
 use geectl::validators::{CommittedFiles, EffectivePackage};
 use opensuse_source_validator::baselibs::{
     BaselibsReferenceLine, BaselibsUnjudgedReason, baselibs_package_references,
 };
 use opensuse_source_validator::error::Error as ValidatorError;
+use opensuse_source_validator::validators::{
+    ServiceListingKind, ServicePolicy, generated_service_entry, judge_service_listing,
+};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// The `_service` modes a submission may carry. Any other
-/// mode — including an absent mode, which runs the service
-/// server-side by default — is declined by Factory's source
-/// check, so it refuses here.
-const ALLOWED_SERVICE_MODES: &[&str] = &["localonly", "disabled", "buildtime", "manual"];
 
 /// One source-policy problem: its rule and the evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,9 +249,34 @@ pub fn judge_source_policy(
     contents: &BTreeMap<String, String>,
 ) -> SourcePolicyVerdict {
     let mut verdict = SourcePolicyVerdict::default();
-    let service = judge_service_file(names, contents, &mut verdict);
+    // The validator's service judgement over the raw listing:
+    // modes against the submission allowlist, stray generated
+    // files by listing kind, unread or malformed `_service`
+    // bytes unknown or refusing, never a pass. Absence from
+    // the contents map is the unread mark: the callers read
+    // `_service` whenever the listing names it, so a present
+    // empty string is a verified zero-byte file — malformed,
+    // never an unread unknown.
+    let listing = match kind {
+        ListingKind::Obs => ServiceListingKind::Obs,
+        ListingKind::GitTree => ServiceListingKind::GitTree,
+    };
+    let judgement = judge_service_listing(
+        names.iter().map(String::as_str),
+        contents.get("_service").map(|text| text.as_bytes()),
+        ServicePolicy::submission(listing),
+    );
+    for finding in &judgement.findings {
+        verdict.finding(finding.rule, finding.message.clone());
+    }
+    for unknown in &judgement.unknowns {
+        verdict.unknown(unknown.clone());
+    }
+    let service = ServiceInfo {
+        defined: judgement.defined,
+        cargo_vendor_updates: judgement.cargo_vendor_updates,
+    };
     let defined = service.defined.as_ref();
-    judge_generated_files(kind, names, defined, &mut verdict);
     let effective = effective_names(kind, names, defined);
     let duplicate_unknowns =
         judge_duplicate_plain_names(kind, names, defined, contents, &mut verdict);
@@ -301,7 +331,7 @@ fn effective_plain_name(
     name: &str,
     defined: Option<&BTreeSet<String>>,
 ) -> Option<String> {
-    match generated_entry(name) {
+    match generated_service_entry(name) {
         Some((service, file)) => match (kind, defined) {
             (ListingKind::Obs, Some(defined)) if defined.contains(service) => {
                 Some(file.to_string())
@@ -409,7 +439,7 @@ fn spec_views(
     // either; it stands unread the same way.
     let mut groups: BTreeMap<String, Vec<&String>> = BTreeMap::new();
     for name in names {
-        let judged = match generated_entry(name) {
+        let judged = match generated_service_entry(name) {
             Some((_service, file)) => file,
             None => name.as_str(),
         };
@@ -543,7 +573,7 @@ fn judge_keyring(
     // generated output could be the keyring.
     let generated_unjudged = defined.is_none()
         && names.iter().any(|name| {
-            generated_entry(name).is_some_and(|(_service, file)| {
+            generated_service_entry(name).is_some_and(|(_service, file)| {
                 file.ends_with(".keyring")
                     || [".sig", ".sign", ".asc", ".minisig"]
                         .iter()
@@ -610,7 +640,8 @@ fn judge_baselibs(
         // services is unjudged, never silently absent.
         if defined.is_none()
             && names.iter().any(|name| {
-                generated_entry(name).is_some_and(|(_service, file)| file == "baselibs.conf")
+                generated_service_entry(name)
+                    .is_some_and(|(_service, file)| file == "baselibs.conf")
             })
         {
             verdict.unknown(
@@ -888,207 +919,6 @@ struct ServiceInfo {
     cargo_vendor_updates: Vec<String>,
 }
 
-/// The services the `_service` file defines, judging each
-/// mode against the allowlist.
-fn judge_service_file(
-    names: &BTreeSet<String>,
-    contents: &BTreeMap<String, String>,
-    verdict: &mut SourcePolicyVerdict,
-) -> ServiceInfo {
-    if !names.contains("_service") {
-        return ServiceInfo {
-            defined: Some(BTreeSet::new()),
-            cargo_vendor_updates: Vec::new(),
-        };
-    }
-    // Absence from the contents map is the unread mark: the
-    // callers read `_service` whenever the listing names it
-    // (the review grading's validator content names and the
-    // daemon snapshot's text files both carry it), so a
-    // present empty string is a verified zero-byte file —
-    // malformed XML below, never an unread unknown.
-    let Some(text) = contents.get("_service") else {
-        verdict.unknown("the _service bytes were not read, so its modes are unjudged".to_string());
-        return ServiceInfo {
-            defined: None,
-            cargo_vendor_updates: Vec::new(),
-        };
-    };
-    let document = match roxmltree::Document::parse(text) {
-        Ok(document) => document,
-        Err(err) => {
-            verdict.finding(
-                "service-file-malformed",
-                format!("_service is not well-formed XML: {err}"),
-            );
-            return ServiceInfo {
-                defined: None,
-                cargo_vendor_updates: Vec::new(),
-            };
-        }
-    };
-    // Element and attribute names match exactly and
-    // unqualified: OBS parses `_service` case-sensitively, so
-    // a `MODE=` or namespace-qualified `x:mode=` attribute is
-    // no mode there and the service runs server-side.
-    let root = document.root_element();
-    if root.tag_name().name() != "services" || root.tag_name().namespace().is_some() {
-        verdict.finding(
-            "service-file-malformed",
-            format!(
-                "_service root element is <{}>, not <services>",
-                root.tag_name().name()
-            ),
-        );
-        return ServiceInfo {
-            defined: None,
-            cargo_vendor_updates: Vec::new(),
-        };
-    }
-    let mut defined = BTreeSet::new();
-    let mut malformed = false;
-    let mut cargo_vendor_updates = Vec::new();
-    for service in root.children().filter(|node| node.is_element()) {
-        // Anything but a plain unqualified <service> is
-        // malformed here, never silently dropped: a
-        // namespace-qualified service element still names a
-        // service to a non-namespace-aware parser, and its
-        // mode rule must judge or refuse.
-        if service.tag_name().name() != "service" || service.tag_name().namespace().is_some() {
-            malformed = true;
-            verdict.finding(
-                "service-file-malformed",
-                format!(
-                    "_service carries a <{}> element, not a plain <service>",
-                    service.tag_name().name()
-                ),
-            );
-            continue;
-        }
-        let attribute = |wanted: &str| {
-            service
-                .attributes()
-                .find(|attr| attr.name() == wanted && attr.namespace().is_none())
-                .map(|attr| attr.value())
-        };
-        let Some(name) = attribute("name").filter(|name| !name.is_empty()) else {
-            malformed = true;
-            verdict.finding(
-                "service-file-malformed",
-                "_service carries a <service> with no name".to_string(),
-            );
-            continue;
-        };
-        if name == "cargo_vendor" {
-            // Every update parameter of every cargo_vendor
-            // service, in file order: the rust audit warns
-            // when any of them is not true, so none may
-            // overwrite another. An empty value is a set
-            // parameter that is not true, never an absent
-            // (default-true) one.
-            cargo_vendor_updates.extend(
-                service
-                    .children()
-                    .filter(|node| node.is_element())
-                    .filter(|param| {
-                        param.tag_name().name() == "param"
-                            && param.tag_name().namespace().is_none()
-                            && param.attributes().any(|attr| {
-                                attr.name() == "name"
-                                    && attr.namespace().is_none()
-                                    && attr.value() == "update"
-                            })
-                    })
-                    .map(|param| param.text().unwrap_or_default().trim().to_string()),
-            );
-        }
-        defined.insert(name.to_string());
-        match attribute("mode") {
-            Some(mode) if ALLOWED_SERVICE_MODES.contains(&mode) => {}
-            Some(mode) => verdict.finding(
-                "service-mode-not-allowed",
-                format!(
-                    "service {name} runs with mode {mode:?}; only {} are allowed in a submission",
-                    ALLOWED_SERVICE_MODES.join(", ")
-                ),
-            ),
-            None => verdict.finding(
-                "service-mode-not-allowed",
-                format!(
-                    "service {name} names no mode, so it runs server-side by default; only {} are allowed in a submission",
-                    ALLOWED_SERVICE_MODES.join(", ")
-                ),
-            ),
-        }
-    }
-    ServiceInfo {
-        // A malformed element could define a service the
-        // well-formed ones do not name, so the defined set
-        // is unknown beside the malformed finding.
-        defined: (!malformed).then_some(defined),
-        cargo_vendor_updates,
-    }
-}
-
-/// A generated `_service:<service>:<file>` entry is the stored
-/// output of a defined service. One naming no defined
-/// service — or no file at all — is a generated file committed
-/// to the checkout, which Factory's source check declines.
-fn judge_generated_files(
-    kind: ListingKind,
-    names: &BTreeSet<String>,
-    defined: Option<&BTreeSet<String>>,
-    verdict: &mut SourcePolicyVerdict,
-) {
-    let generated: Vec<&String> = names
-        .iter()
-        .filter(|name| name.starts_with("_service:"))
-        .collect();
-    if generated.is_empty() {
-        return;
-    }
-    if kind == ListingKind::GitTree {
-        for name in generated {
-            if verdict.findings_truncated() {
-                break;
-            }
-            verdict.finding(
-                "generated-service-file-stray",
-                format!("{name} is a generated _service file committed to the checkout"),
-            );
-        }
-        return;
-    }
-    let Some(defined) = defined else {
-        verdict.unknown(
-            "generated _service:* files are present but the defined services are unknown"
-                .to_string(),
-        );
-        return;
-    };
-    for name in generated {
-        if verdict.findings_truncated() {
-            break;
-        }
-        match generated_entry(name) {
-            Some((service, _file)) => {
-                if !defined.contains(service) {
-                    verdict.finding(
-                        "generated-service-file-stray",
-                        format!(
-                            "{name} is generated output of service {service}, which _service does not define"
-                        ),
-                    );
-                }
-            }
-            None => verdict.finding(
-                "generated-service-file-stray",
-                format!("{name} is a generated _service file naming no service output"),
-            ),
-        }
-    }
-}
-
 /// The submission builds as the target package: a stem
 /// `<target>.spec` and `<target>.changes` in the listing, and
 /// the stem spec's `Name:` naming the target. A spec-less
@@ -1118,7 +948,7 @@ fn judge_name_target(
         kind: ListingKind,
         defined: Option<&BTreeSet<String>>,
     ) -> Option<&'a str> {
-        match generated_entry(name) {
+        match generated_service_entry(name) {
             Some((service, file)) => match (kind, defined) {
                 (ListingKind::Obs, Some(defined)) if defined.contains(service) => Some(file),
                 _ => None,
@@ -1133,7 +963,7 @@ fn judge_name_target(
     // as stem evidence, so an undefined service's spec
     // reads stray plus stem-missing, never spec-less.
     if !names.iter().any(|name| {
-        let judged = match generated_entry(name) {
+        let judged = match generated_service_entry(name) {
             Some((_service, file)) => file,
             None => name.as_str(),
         };
@@ -1166,7 +996,7 @@ fn judge_name_target(
         kind == ListingKind::Obs
             && defined.is_none()
             && names.iter().any(|name| {
-                generated_entry(name).is_some_and(|(_service, file)| {
+                generated_service_entry(name).is_some_and(|(_service, file)| {
                     text_stem(file, suffix).is_some_and(|stem| {
                         git_normalize(stem).eq_ignore_ascii_case(&git_normalize(target))
                     })
@@ -1277,7 +1107,7 @@ pub struct ListingCommitted<'a> {
 impl ListingCommitted<'_> {
     fn generated_md5(&self, name: &str) -> Option<String> {
         self.listing.iter().find_map(|(entry, hash)| {
-            let (_service, file) = generated_entry(entry)?;
+            let (_service, file) = generated_service_entry(entry)?;
             (file == name && is_md5_digest(hash)).then(|| hash.to_ascii_lowercase())
         })
     }
@@ -1305,10 +1135,9 @@ impl CommittedFiles for ListingCommitted<'_> {
 
     fn contains(&self, name: &str) -> bool {
         self.listing.contains_key(name)
-            || self
-                .listing
-                .keys()
-                .any(|entry| generated_entry(entry).is_some_and(|(_service, file)| file == name))
+            || self.listing.keys().any(|entry| {
+                generated_service_entry(entry).is_some_and(|(_service, file)| file == name)
+            })
     }
 }
 
@@ -2911,8 +2740,9 @@ mod tests {
 
     #[test]
     fn namespace_qualified_mode_is_no_mode() {
-        // A namespace-qualified `x:mode=` is no mode to OBS,
-        // so the service runs server-side.
+        // A namespace-qualified `x:mode=` is no mode to OBS;
+        // the shared strict grammar refuses it as malformed,
+        // never passes it as the manual mode it spells.
         let (mut names, mut contents) = clean_view();
         names.insert("_service".to_string());
         contents.insert(
@@ -2922,7 +2752,7 @@ mod tests {
         );
         let verdict = judge_source_policy(Some("foo"), ListingKind::Obs, &names, &contents);
         assert_eq!(verdict.findings.len(), 1, "{verdict:?}");
-        assert_eq!(verdict.findings[0].rule, "service-mode-not-allowed");
+        assert_eq!(verdict.findings[0].rule, "service-file-malformed");
 
         // A namespace-qualified service element refuses as
         // malformed, never drops silently.
