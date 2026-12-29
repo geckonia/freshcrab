@@ -2768,11 +2768,8 @@ fn require_releaser_mode(map: &serde_yaml::Mapping) -> Result<ReleaserMode, Conf
     if map.get("releaser_mode").is_none() {
         return Ok(ReleaserMode::Disabled);
     }
-    let mode = ReleaserMode::parse(&require_string(map, "releaser_mode")?)
-        .map_err(|detail| ConfigError(format!("releaser_mode: {detail}")))?;
-    mode.validate_config()
-        .map_err(|detail| ConfigError(format!("releaser_mode: {detail}")))?;
-    Ok(mode)
+    ReleaserMode::parse(&require_string(map, "releaser_mode")?)
+        .map_err(|detail| ConfigError(format!("releaser_mode: {detail}")))
 }
 
 /// Validate a parsed mapping into a Config.
