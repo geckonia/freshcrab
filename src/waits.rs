@@ -716,7 +716,7 @@ struct MaintenanceCell {
 /// unknown). Foreign-project cells earn no credit. Cells key
 /// by that repository key, arch and flavor suffix, so the
 /// candidate branch project's specified repository
-/// (`openSUSE_Leap_16.0`, `openSUSE_Leap_15.6_Update`) and the
+/// (`openSUSE_Leap_16.0`) and the
 /// release project's `standard` are one cell, and the dotted
 /// branch package's flavor keys as the plain package's.
 /// Conflicting duplicate cells read as an unsettled unknown
@@ -902,7 +902,7 @@ pub(crate) fn judged_main_cells(
 /// undetermined and fails closed: no 1:1 comparison is
 /// possible. `candidate_package` and `previous_package` differ
 /// when the branch package carries the repository suffix
-/// (`foo.openSUSE_Leap_15.6_Update` against `foo`); their
+/// (`foo.openSUSE_Leap_16.0` against `foo`); their
 /// flavors share one identity either way.
 pub fn judge_maintenance(
     candidate: &BuildMatrix,
@@ -2446,14 +2446,14 @@ mod tests {
     }
 
     /// The previous-version matrix in production shape: the
-    /// update project builds in `standard`.
+    /// release project builds in `standard`.
     fn maintenance_matrix(cells: Vec<(&str, &str)>) -> BuildMatrix {
         results(
             cells
                 .into_iter()
                 .map(|(arch, code)| {
                     cell(
-                        "openSUSE:Leap:15.6:Update",
+                        "openSUSE:Leap:16.0",
                         "standard",
                         arch,
                         "published",
@@ -2466,20 +2466,20 @@ mod tests {
     }
 
     /// The candidate matrix in production shape: the
-    /// maintenance branch project carries the specified
-    /// repository, the branch package its suffix.
+    /// candidate project carries the specified repository,
+    /// the branch package its suffix.
     fn maintenance_candidate_matrix(cells: Vec<(&str, &str)>) -> BuildMatrix {
         results(
             cells
                 .into_iter()
                 .map(|(arch, code)| {
                     cell(
-                        "home:alice:branches:OBS_Maintained:foo",
-                        "openSUSE_Leap_15.6_Update",
+                        "home:alice:branches:openSUSE:Leap:16.0:foo",
+                        "openSUSE_Leap_16.0",
                         arch,
                         "published",
                         false,
-                        vec![status("foo.openSUSE_Leap_15.6_Update", code)],
+                        vec![status("foo.openSUSE_Leap_16.0", code)],
                     )
                 })
                 .collect(),
@@ -2488,8 +2488,8 @@ mod tests {
 
     #[test]
     fn maintenance_1to1_exact_status_moves_any_change_blocks() {
-        let repo = Some("openSUSE_Leap_15.6_Update");
-        let candidate_package = "foo.openSUSE_Leap_15.6_Update";
+        let repo = Some("openSUSE_Leap_16.0");
+        let candidate_package = "foo.openSUSE_Leap_16.0";
         let previous = maintenance_matrix(vec![
             ("x86_64", "succeeded"),
             ("aarch64", "succeeded"),
@@ -2582,9 +2582,9 @@ mod tests {
 
     #[test]
     fn maintenance_flavor_cells_judge_1to1() {
-        let repo = Some("openSUSE_Leap_15.6_Update");
+        let repo = Some("openSUSE_Leap_16.0");
         let previous = flavor_matrix(
-            "openSUSE:Leap:15.6:Update",
+            "openSUSE:Leap:16.0",
             "standard",
             "published",
             false,
@@ -2594,7 +2594,7 @@ mod tests {
         // identical.
         let candidate = flavor_matrix(
             "home:alice:branches:foo",
-            "openSUSE_Leap_15.6_Update",
+            "openSUSE_Leap_16.0",
             "published",
             false,
             vec![("foo", "succeeded"), ("foo:flavor", "failed")],
@@ -2606,7 +2606,7 @@ mod tests {
         // blocks.
         let candidate = flavor_matrix(
             "home:alice:branches:foo",
-            "openSUSE_Leap_15.6_Update",
+            "openSUSE_Leap_16.0",
             "published",
             false,
             vec![("foo", "succeeded")],
@@ -2616,7 +2616,7 @@ mod tests {
             BuildWaitVerdict::Failed
         );
         let previous_main = flavor_matrix(
-            "openSUSE:Leap:15.6:Update",
+            "openSUSE:Leap:16.0",
             "standard",
             "published",
             false,
@@ -2630,7 +2630,7 @@ mod tests {
         // in both versions and a flavor excluded in both.
         for flavor_code in ["succeeded", "failed", "excluded"] {
             let previous = flavor_matrix(
-                "openSUSE:Leap:15.6:Update",
+                "openSUSE:Leap:16.0",
                 "standard",
                 "published",
                 false,
@@ -2638,7 +2638,7 @@ mod tests {
             );
             let candidate = flavor_matrix(
                 "home:alice:branches:foo",
-                "openSUSE_Leap_15.6_Update",
+                "openSUSE_Leap_16.0",
                 "published",
                 false,
                 vec![("foo", "succeeded"), ("foo:flavor", flavor_code)],
@@ -2653,19 +2653,19 @@ mod tests {
         // identity as the plain package's.
         let candidate = flavor_matrix(
             "home:alice:branches:foo",
-            "openSUSE_Leap_15.6_Update",
+            "openSUSE_Leap_16.0",
             "published",
             false,
             vec![
-                ("foo.openSUSE_Leap_15.6_Update", "succeeded"),
-                ("foo.openSUSE_Leap_15.6_Update:flavor", "failed"),
+                ("foo.openSUSE_Leap_16.0", "succeeded"),
+                ("foo.openSUSE_Leap_16.0:flavor", "failed"),
             ],
         );
         assert_eq!(
             judge_maintenance(
                 &candidate,
                 Some(&previous),
-                "foo.openSUSE_Leap_15.6_Update",
+                "foo.openSUSE_Leap_16.0",
                 "foo",
                 repo
             )
@@ -2674,12 +2674,12 @@ mod tests {
         );
         let candidate = flavor_matrix(
             "home:alice:branches:foo",
-            "openSUSE_Leap_15.6_Update",
+            "openSUSE_Leap_16.0",
             "published",
             false,
             vec![
-                ("foo.openSUSE_Leap_15.6_Update", "succeeded"),
-                ("foo.openSUSE_Leap_15.6_Update:flavor", "succeeded"),
+                ("foo.openSUSE_Leap_16.0", "succeeded"),
+                ("foo.openSUSE_Leap_16.0:flavor", "succeeded"),
                 // Another package and its flavor are not this
                 // package's cells.
                 ("bar", "failed"),
@@ -2691,7 +2691,7 @@ mod tests {
             judge_maintenance(
                 &candidate,
                 Some(&previous),
-                "foo.openSUSE_Leap_15.6_Update",
+                "foo.openSUSE_Leap_16.0",
                 "foo",
                 repo
             )
@@ -2702,7 +2702,7 @@ mod tests {
 
     #[test]
     fn maintenance_unsettled_equality_defers_pending() {
-        let repo = Some("openSUSE_Leap_15.6_Update");
+        let repo = Some("openSUSE_Leap_16.0");
         // Equality of unsettled codes is no evidence: unknown,
         // in-flight, locked and unrecognized codes defer on
         // either side, never Green and never Failed on the
@@ -2721,13 +2721,13 @@ mod tests {
         ] {
             let candidate = flavor_matrix(
                 "home:alice:branches:foo",
-                "openSUSE_Leap_15.6_Update",
+                "openSUSE_Leap_16.0",
                 "published",
                 false,
                 vec![("foo", code)],
             );
             let previous = flavor_matrix(
-                "openSUSE:Leap:15.6:Update",
+                "openSUSE:Leap:16.0",
                 "standard",
                 "published",
                 false,
@@ -2739,7 +2739,7 @@ mod tests {
                 "{code} == {code}"
             );
             let previous_settled = flavor_matrix(
-                "openSUSE:Leap:15.6:Update",
+                "openSUSE:Leap:16.0",
                 "standard",
                 "published",
                 false,
@@ -2752,7 +2752,7 @@ mod tests {
             );
             let candidate_settled = flavor_matrix(
                 "home:alice:branches:foo",
-                "openSUSE_Leap_15.6_Update",
+                "openSUSE_Leap_16.0",
                 "published",
                 false,
                 vec![("foo", "succeeded")],
@@ -2767,7 +2767,7 @@ mod tests {
         // carries no settled evidence, whatever package code
         // it reports.
         let settled = flavor_matrix(
-            "openSUSE:Leap:15.6:Update",
+            "openSUSE:Leap:16.0",
             "standard",
             "published",
             false,
@@ -2776,7 +2776,7 @@ mod tests {
         for repository_code in ["broken", "excluded", "dispatching"] {
             let matrix = flavor_matrix(
                 "home:alice:branches:foo",
-                "openSUSE_Leap_15.6_Update",
+                "openSUSE_Leap_16.0",
                 repository_code,
                 false,
                 vec![("foo", "succeeded")],
@@ -2787,7 +2787,7 @@ mod tests {
                 "candidate repository {repository_code}"
             );
             let previous = flavor_matrix(
-                "openSUSE:Leap:15.6:Update",
+                "openSUSE:Leap:16.0",
                 "standard",
                 repository_code,
                 false,
@@ -2795,7 +2795,7 @@ mod tests {
             );
             let candidate_settled = flavor_matrix(
                 "home:alice:branches:foo",
-                "openSUSE_Leap_15.6_Update",
+                "openSUSE_Leap_16.0",
                 "published",
                 false,
                 vec![("foo", "succeeded")],
@@ -2809,7 +2809,7 @@ mod tests {
         // A dirty cell defers even at identical codes.
         let dirty = flavor_matrix(
             "home:alice:branches:foo",
-            "openSUSE_Leap_15.6_Update",
+            "openSUSE_Leap_16.0",
             "published",
             true,
             vec![("foo", "succeeded")],
@@ -2823,7 +2823,7 @@ mod tests {
         let conflicting = results(vec![
             cell(
                 "home:alice:branches:foo",
-                "openSUSE_Leap_15.6_Update",
+                "openSUSE_Leap_16.0",
                 "x86_64",
                 "published",
                 false,
@@ -2831,7 +2831,7 @@ mod tests {
             ),
             cell(
                 "home:alice:branches:foo",
-                "openSUSE_Leap_15.6_Update",
+                "openSUSE_Leap_16.0",
                 "x86_64",
                 "published",
                 false,
@@ -2846,14 +2846,14 @@ mod tests {
 
     #[test]
     fn maintenance_unsettled_repository_codes_defer_pending() {
-        let repo = Some("openSUSE_Leap_15.6_Update");
+        let repo = Some("openSUSE_Leap_16.0");
         // A stale succeeded in a repository whose state is not
         // known is no evidence: unknown, locked, dispatching,
         // disabled, empty and unrecognized repository codes
         // defer against a published baseline, in either
         // direction, and equality of two such cells defers too.
         let settled = flavor_matrix(
-            "openSUSE:Leap:15.6:Update",
+            "openSUSE:Leap:16.0",
             "standard",
             "published",
             false,
@@ -2869,7 +2869,7 @@ mod tests {
         ] {
             let matrix = flavor_matrix(
                 "home:alice:branches:foo",
-                "openSUSE_Leap_15.6_Update",
+                "openSUSE_Leap_16.0",
                 repository_code,
                 false,
                 vec![("foo", "succeeded")],
@@ -2880,7 +2880,7 @@ mod tests {
                 "candidate repository {repository_code:?}"
             );
             let previous = flavor_matrix(
-                "openSUSE:Leap:15.6:Update",
+                "openSUSE:Leap:16.0",
                 "standard",
                 repository_code,
                 false,
@@ -2888,7 +2888,7 @@ mod tests {
             );
             let candidate_settled = flavor_matrix(
                 "home:alice:branches:foo",
-                "openSUSE_Leap_15.6_Update",
+                "openSUSE_Leap_16.0",
                 "published",
                 false,
                 vec![("foo", "succeeded")],
@@ -2911,7 +2911,7 @@ mod tests {
         for repository_code in ["unpublished", "building", "publishing"] {
             let matrix = flavor_matrix(
                 "home:alice:branches:foo",
-                "openSUSE_Leap_15.6_Update",
+                "openSUSE_Leap_16.0",
                 repository_code,
                 false,
                 vec![("foo", "succeeded")],
@@ -2924,7 +2924,7 @@ mod tests {
         }
         let dirty = flavor_matrix(
             "home:alice:branches:foo",
-            "openSUSE_Leap_15.6_Update",
+            "openSUSE_Leap_16.0",
             "building",
             true,
             vec![("foo", "succeeded")],
@@ -3584,18 +3584,18 @@ mod tests {
             reason.contains("0 cells candidate, 1 cells previous version"),
             "{reason}"
         );
-        // OBS arm, production shape: the maintenance branch
-        // candidate carries openSUSE_Leap_15.6_Update, the
-        // update project builds in `standard`.
+        // Production shape: the candidate carries
+        // openSUSE_Leap_16.0, the release project builds in
+        // `standard`.
         let candidate = flavor_matrix(
-            "home:alice:branches:OBS_Maintained:foo",
-            "openSUSE_Leap_15.6_Update",
+            "home:alice:branches:openSUSE:Leap:16.0:foo",
+            "openSUSE_Leap_16.0",
             "published",
             false,
-            vec![("foo.openSUSE_Leap_15.6_Update", "succeeded")],
+            vec![("foo.openSUSE_Leap_16.0", "succeeded")],
         );
         let previous = flavor_matrix(
-            "openSUSE:Leap:15.6:Update",
+            "openSUSE:Leap:16.0",
             "standard",
             "published",
             false,
@@ -3605,13 +3605,13 @@ mod tests {
             judge_maintenance(
                 &candidate,
                 Some(&previous),
-                "foo.openSUSE_Leap_15.6_Update",
+                "foo.openSUSE_Leap_16.0",
                 "foo",
-                Some("openSUSE_Leap_15.6_Update")
+                Some("openSUSE_Leap_16.0")
             )
             .0,
             BuildWaitVerdict::Green,
-            "OBS candidate specified repository against update standard"
+            "candidate specified repository against release standard"
         );
     }
 
@@ -3624,8 +3624,8 @@ mod tests {
         // it earns no maintenance credit on either side, alone
         // or completing the 1:1 set. Canonical alias identity
         // stays the devel parity and classify model.
-        // Candidate alias-only, both arms and the Leap 15.6
-        // update variants: no candidate cell counts.
+        // Candidate alias-only, both arms and the Leap 16
+        // variants: no candidate cell counts.
         for (specified, candidate_repository, release_project) in [
             ("openSUSE_Leap_16.0", "16.0", "openSUSE:Leap:16.0"),
             ("openSUSE_Leap_16.1", "16.1", "openSUSE:Leap:16.1"),
@@ -3635,20 +3635,11 @@ mod tests {
                 "openSUSE:Leap:16.0",
             ),
             (
-                "openSUSE_Leap_15.6_Update",
-                "opensuse_leap_15.6_update",
-                "openSUSE:Leap:15.6:Update",
+                "openSUSE_Leap_16.1",
+                "opensuse_leap_16.1",
+                "openSUSE:Leap:16.1",
             ),
-            (
-                "openSUSE_Leap_15.6_Update",
-                "15.6_Update",
-                "openSUSE:Leap:15.6:Update",
-            ),
-            (
-                "openSUSE_Leap_15.6_Update",
-                "openSUSE_Leap_15.6",
-                "openSUSE:Leap:15.6:Update",
-            ),
+            ("openSUSE_Leap_16.1", "Leap_16.1", "openSUSE:Leap:16.1"),
             (
                 "openSUSE_Tumbleweed",
                 "openSUSE_Factory",
@@ -3698,15 +3689,11 @@ mod tests {
                 "openSUSE:Leap:16.0",
                 "openSUSE_Leap_16.0",
             ),
+            ("openSUSE_Leap_16.1", "openSUSE:Leap:16.1", "Standard"),
             (
-                "openSUSE_Leap_15.6_Update",
-                "openSUSE:Leap:15.6:Update",
-                "Standard",
-            ),
-            (
-                "openSUSE_Leap_15.6_Update",
-                "openSUSE:Leap:15.6:Update",
-                "openSUSE_Leap_15.6_Update",
+                "openSUSE_Leap_16.1",
+                "openSUSE:Leap:16.1",
+                "openSUSE_Leap_16.1",
             ),
             ("openSUSE_Tumbleweed", "openSUSE:Factory", "standard"),
             (
@@ -3911,13 +3898,13 @@ mod tests {
         // is the baseline evidence) and not in a project whose
         // name folds to the specified spelling.
         let previous = flavor_matrix(
-            "openSUSE:Leap:15.6:Update",
+            "openSUSE:Leap:16.0",
             "standard",
             "published",
             false,
             vec![("foo", "succeeded")],
         );
-        for candidate_project in ["openSUSE:Leap:15.6:Update", "openSUSE_Leap_15.6_Update"] {
+        for candidate_project in ["openSUSE:Leap:16.0", "openSUSE_Leap_16.0"] {
             let candidate = flavor_matrix(
                 candidate_project,
                 "standard",
@@ -3930,7 +3917,7 @@ mod tests {
                 Some(&previous),
                 "foo",
                 "foo",
-                Some("openSUSE_Leap_15.6_Update"),
+                Some("openSUSE_Leap_16.0"),
             );
             assert_eq!(
                 verdict,

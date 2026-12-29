@@ -1815,7 +1815,7 @@ pub struct DaemonGateEvidence<'a> {
     /// over it instead of passing silently.
     pub url_downloader: Option<&'a (dyn UrlDownloader + Send + Sync)>,
     /// What the listing's `_service:*` entries are: stored
-    /// service output on the OBS arms, committed files in
+    /// service output on the submit arm, committed files in
     /// the Gitea arm's git tree.
     pub listing_kind: ListingKind,
     /// Filing source packages beyond the branch package this
@@ -5119,7 +5119,7 @@ mod tests {
             EvidenceProvenance::Attested
         );
         let (listing, local) = clean_listing_and_snapshot();
-        let siblings = vec!["bar.openSUSE_Leap_15.6_Update".to_string()];
+        let siblings = vec!["bar.openSUSE_Leap_16.0".to_string()];
         let mut evidence = daemon_evidence(
             &listing,
             Some(&local),
@@ -5163,7 +5163,7 @@ mod tests {
         // — never a proven GREEN over an unjudged sibling tree.
         // A proven red on the branch package stays RED.
         let (listing, local) = clean_listing_and_snapshot();
-        let siblings = vec!["bar.openSUSE_Leap_15.6_Update".to_string()];
+        let siblings = vec!["bar.openSUSE_Leap_16.0".to_string()];
         let mut evidence = daemon_evidence(
             &listing,
             Some(&local),
@@ -5198,7 +5198,7 @@ mod tests {
             ) {
                 match &result.outcome {
                     CheckOutcome::Unknown { reason } => assert!(
-                        reason.contains("bar.openSUSE_Leap_15.6_Update"),
+                        reason.contains("bar.openSUSE_Leap_16.0"),
                         "{:?} names the sibling: {reason}",
                         result.check
                     ),
@@ -5277,7 +5277,7 @@ mod tests {
         // Note (with the sibling caveat), while a Pass claim
         // over unjudged siblings still reads Unknown.
         let (listing, local) = clean_listing_and_snapshot();
-        let siblings = vec!["bar.openSUSE_Leap_15.6_Update".to_string()];
+        let siblings = vec!["bar.openSUSE_Leap_16.0".to_string()];
         let mut evidence = daemon_evidence(
             &listing,
             Some(&local),
@@ -5298,7 +5298,7 @@ mod tests {
         match &abi.outcome {
             CheckOutcome::Note { detail } => {
                 assert!(detail.contains("foo_bar"), "{detail}");
-                assert!(detail.contains("bar.openSUSE_Leap_15.6_Update"), "{detail}");
+                assert!(detail.contains("bar.openSUSE_Leap_16.0"), "{detail}");
             }
             other => panic!("proven Note must stand, got {other:?}"),
         }
@@ -5339,7 +5339,7 @@ mod tests {
         match &abi.outcome {
             CheckOutcome::Unknown { reason } => {
                 assert!(reason.contains("symbol comparison unjudgeable"), "{reason}");
-                assert!(reason.contains("bar.openSUSE_Leap_15.6_Update"), "{reason}");
+                assert!(reason.contains("bar.openSUSE_Leap_16.0"), "{reason}");
             }
             other => panic!("Unknown must stand, got {other:?}"),
         }
@@ -5748,7 +5748,7 @@ mod tests {
                 "out of scope repository",
                 cell(
                     "home:u:branches:foo-2.0",
-                    "openSUSE_Leap_15.6_Update",
+                    "standard",
                     "published",
                     "foo",
                     "succeeded",
@@ -5779,48 +5779,48 @@ mod tests {
             );
         }
         // The maintenance arm credits only the specified
-        // repository: the same Leap 15.6 Update success that
-        // is out of devel scope passes there, a Factory-only
-        // success earns no maintenance credit, and no named
-        // specified repository credits nothing.
+        // repository: a Leap 16.0 specified-repository success
+        // passes there, a Factory-only success earns no
+        // maintenance credit, and no named specified
+        // repository credits nothing.
         let specified = cell(
-            "home:u:branches:OBS_Maintained:foo",
-            "openSUSE_Leap_15.6_Update",
+            "home:u:branches:openSUSE:Leap:16.0:foo",
+            "openSUSE_Leap_16.0",
             "published",
-            "foo.openSUSE_Leap_15.6_Update",
+            "foo.openSUSE_Leap_16.0",
             "succeeded",
         );
         assert_eq!(
             build_gate_outcome(
-                &BuildMatrix::new("home:u:branches:OBS_Maintained:foo", specified.clone()),
-                "foo.openSUSE_Leap_15.6_Update",
+                &BuildMatrix::new("home:u:branches:openSUSE:Leap:16.0:foo", specified.clone()),
+                "foo.openSUSE_Leap_16.0",
                 ValidationContext::Maintenance,
-                Some("openSUSE_Leap_15.6_Update"),
+                Some("openSUSE_Leap_16.0"),
             ),
             CheckOutcome::Pass
         );
         assert!(matches!(
             build_gate_outcome(
-                &BuildMatrix::new("home:u:branches:OBS_Maintained:foo", specified),
-                "foo.openSUSE_Leap_15.6_Update",
+                &BuildMatrix::new("home:u:branches:openSUSE:Leap:16.0:foo", specified),
+                "foo.openSUSE_Leap_16.0",
                 ValidationContext::Maintenance,
                 None,
             ),
             CheckOutcome::Unknown { .. }
         ));
         let factory_only = cell(
-            "home:u:branches:OBS_Maintained:foo",
+            "home:u:branches:openSUSE:Leap:16.0:foo",
             "openSUSE_Factory",
             "published",
-            "foo.openSUSE_Leap_15.6_Update",
+            "foo.openSUSE_Leap_16.0",
             "succeeded",
         );
         assert!(matches!(
             build_gate_outcome(
-                &BuildMatrix::new("home:u:branches:OBS_Maintained:foo", factory_only),
-                "foo.openSUSE_Leap_15.6_Update",
+                &BuildMatrix::new("home:u:branches:openSUSE:Leap:16.0:foo", factory_only),
+                "foo.openSUSE_Leap_16.0",
                 ValidationContext::Maintenance,
-                Some("openSUSE_Leap_15.6_Update"),
+                Some("openSUSE_Leap_16.0"),
             ),
             CheckOutcome::Unknown { .. }
         ));

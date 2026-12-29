@@ -3176,12 +3176,6 @@ impl UpdateExecutor for LiveExecutor {
             .target
             .maintenance_route()
         {
-            crate::target::MaintenanceRoute::Obs { update_project } => (
-                crate::worker_broker::BrokerArm::LeapObs,
-                None,
-                None,
-                Some(update_project),
-            ),
             crate::target::MaintenanceRoute::Gitea => (
                 crate::worker_broker::BrokerArm::LeapGitea,
                 None,
@@ -3208,9 +3202,8 @@ impl UpdateExecutor for LiveExecutor {
         // Stamp the gate stamp identity coordinates too: the
         // container worker captures the identity through the
         // broker, naming only the tree it stamped, so the
-        // branch package (devel name on Factory, the
-        // maintained instance's target package on Leap OBS)
-        // and the Gitea fork (pool repo + login + conventional
+        // branch package (devel name on Factory, the entry
+        // package on Leap) and the Gitea fork (pool repo + login + conventional
         // fix branch) resolve here, daemon-side, exactly as
         // the collect step resolves them. A resolution failure
         // fails the spawn closed instead of spawning a worker
@@ -3222,35 +3215,6 @@ impl UpdateExecutor for LiveExecutor {
                     .unwrap_or_else(|| plan.package.clone()),
                 None,
             ),
-            crate::worker_broker::BrokerArm::LeapObs => {
-                let update_project = release_project.clone().ok_or_else(|| {
-                    format!(
-                        "cannot spawn worker for {}: Leap OBS arm with no update project to stamp",
-                        plan.package
-                    )
-                })?;
-                let instances = gateway
-                    .maintained_instances(
-                        &plan.package,
-                        &geectl::obs::MaintenanceBranchOptions::new(),
-                    )
-                    .map_err(|e| {
-                        format!(
-                            "cannot spawn worker for {}: maintained-instances lookup failed: {e}",
-                            plan.package
-                        )
-                    })?;
-                let instance = instances
-                    .iter()
-                    .find(|i| i.source_project == update_project)
-                    .ok_or_else(|| {
-                        format!(
-                            "cannot spawn worker for {}: no maintained instance on {update_project} to stamp",
-                            plan.package
-                        )
-                    })?;
-                (instance.target_package.clone(), None)
-            }
             crate::worker_broker::BrokerArm::LeapGitea => {
                 let pool = gateway
                     .maintenance_pool(&plan.package, &plan.target.to_string())
@@ -5028,20 +4992,19 @@ mod tests {
     }
 
     #[test]
-    fn leap_spawn_pins_maintained_package() {
+    fn leap_spawn_pins_candidate_package() {
         let dir = crate::test_support::ShortWorkdir::new("exec");
         let (spawner, _) = FakeSpawner::new("deadbeef-container-id");
         let executor = test_executor(Some(opencode_agent(dir.path())), Box::new(spawner));
         let mut plan = factory_plan();
         plan.target = Target::Leap {
-            version: "15.6".into(),
+            version: "16.0".into(),
         };
         plan.devel_project = None;
         plan.devel_package = None;
-        // The spawn stamps the branch package from the
-        // maintained instance, like collect resolves it.
-        let mut gateway = FakeObsGateway::new();
-        gateway.maintained_instances = Ok(vec![crate::test_support::leap_15_6_instance()]);
+        // The spawn stamps the candidate branch package for
+        // the Gitea arm, like collect resolves it.
+        let gateway = crate::test_support::gateway_for_leap_16_foo();
         let execution = executor
             .execute(
                 &plan,

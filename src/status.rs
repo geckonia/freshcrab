@@ -1513,9 +1513,7 @@ fn run_status_on_to(
 /// devel project under the branch package name (the devel name
 /// for a renamed package — see `filing_for_submit`, and the
 /// submitter's open-SR pre-check, which names the same recorded
-/// package); a maintenance incident targets the maintenance
-/// project with no package, so its live row carries no target
-/// package and a packages filter drops it; a Gitea maintenance PR
+/// package); a Gitea maintenance PR
 /// targets `owner/repo`, so the live filter reads the repo name.
 /// None when the filing names no target package: the row drops
 /// under a packages filter, like its live row would.
@@ -2111,7 +2109,6 @@ pub fn run_status_in_flight(
 fn held_target_package(filing: &PendingFiling) -> Option<&str> {
     match filing.kind.as_str() {
         "submit" => filing.source_packages.first().map(String::as_str),
-        "maintenance-obs" => None,
         "maintenance-gitea" => filing.gitea_repo.as_deref(),
         _ => None,
     }
@@ -8610,11 +8607,10 @@ mod tests {
     }
 
     #[test]
-    fn held_filings_section_drops_maintenance_incident_under_packages_filter() {
-        // A maintenance incident targets the maintenance project
-        // with no package, so its live row carries no target
-        // package and a packages filter drops it; the held row
-        // matches.
+    fn held_filings_section_drops_legacy_kind_under_packages_filter() {
+        // A legacy maintenance-obs filing carries no target
+        // package the filter can match, so a packages filter
+        // drops it; the held row matches.
         let path = missing_queue_path();
         let mut queue = Queue::open(&path).unwrap();
         let entry = stamped_entry();

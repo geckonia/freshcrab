@@ -87,9 +87,9 @@ const CSAF_LEAP_VERSIONS: &[&str] = &["15.6", "16.0", "16.1"];
 /// The Leap releases CSAF discovery judges: admission is
 /// scoped to the maintained set on every bound, and only
 /// the git-maintained releases (16.0/16.1) have a proven
-/// maintained set. Leap 15.6 corroborates above, but
-/// discovery does not judge or admit it until a
-/// maintained set is proven for it.
+/// maintained set. Leap 15.6 keeps its corroboration
+/// mapping above, but it is end-of-life and refused as a
+/// target, so discovery does not judge or admit it.
 const CSAF_DISCOVERY_LEAP_VERSIONS: &[&str] = &["16.0", "16.1"];
 
 /// The CSAF product status of one exact product/package id.

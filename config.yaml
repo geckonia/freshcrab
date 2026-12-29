@@ -12,7 +12,8 @@
 # testing mode only, with a `leap_cves` entry per CVE to check;
 # an explicit `packages` list narrows the Leap sweep, and with
 # no list the maintained Leap set bounds it (Leap 16.0/16.1;
-# 15.6 still needs the list) — see docs/leap-and-cve.md.
+# end-of-life releases such as 15.6 refuse) — see
+# docs/leap-and-cve.md.
 targets:
   - factory
 
