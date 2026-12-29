@@ -1115,7 +1115,7 @@ pub trait ReleaserForge {
 /// format characters, so an error carrying newlines or
 /// bidi overrides still records as one auditable detail
 /// instead of refusing the record as invalid data.
-fn clean_forge_error(error: &str) -> String {
+pub(crate) fn clean_forge_error(error: &str) -> String {
     let categories =
         icu_properties::CodePointMapData::<icu_properties::props::GeneralCategory>::new();
     let cleaned: String = error
@@ -1185,7 +1185,7 @@ pub fn judge_gates(
     match decision {
         ReleaserDecision::Accept { request } => {
             let state = state_gate("request-state", request, &["new", "review"]);
-            let state_failed = state.verdict == GateVerdictKind::Fail;
+            let state_failed = state.verdict != GateVerdictKind::Pass;
             let mut gates = vec![state];
             // A settled request needs no merged-repo
             // evidence read; an unknown stated gate name
@@ -1227,7 +1227,7 @@ pub fn judge_gates(
                         gate,
                         GateVerdictKind::NotProven,
                         if state_failed {
-                            "merged-repo evidence not read: request-state failed".to_string()
+                            "merged-repo evidence not read: request-state did not pass".to_string()
                         } else if forge.is_none() {
                             "merged-repo evidence not read: no forge contact".to_string()
                         } else {

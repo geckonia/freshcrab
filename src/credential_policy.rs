@@ -742,21 +742,10 @@ fn accept_verdict(gate: &str, outcome: crate::gates::CheckOutcome) -> crate::rel
         CheckOutcome::Note { detail } => (GateVerdictKind::NotProven, detail),
         CheckOutcome::Skipped { reason } => (GateVerdictKind::NotProven, reason),
     };
-    // Bounded, control-stripped detail: a raw forge
-    // reason must still record as one auditable line.
-    let detail: String = detail
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(512)
-        .collect();
     crate::releaser::GateVerdict {
         gate: gate.to_string(),
         verdict,
-        detail: if detail.trim().is_empty() {
-            "no readable detail".to_string()
-        } else {
-            detail
-        },
+        detail: crate::releaser::clean_forge_error(&detail),
     }
 }
 
@@ -769,11 +758,7 @@ fn accept_verdict_detail(
     if verdict.verdict == crate::releaser::GateVerdictKind::Pass
         && let Some(detail) = pass_detail
     {
-        verdict.detail = detail
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(512)
-            .collect();
+        verdict.detail = crate::releaser::clean_forge_error(&detail);
     }
     verdict
 }
@@ -789,7 +774,7 @@ fn accept_not_proven(detail: String) -> Vec<crate::releaser::GateVerdict> {
     .map(|gate| crate::releaser::GateVerdict {
         gate: gate.to_string(),
         verdict: crate::releaser::GateVerdictKind::NotProven,
-        detail: detail.clone(),
+        detail: crate::releaser::clean_forge_error(&detail),
     })
     .collect()
 }
@@ -816,16 +801,42 @@ fn accept_action(
             source_rev,
             target_project: Some(target_project),
             target_package,
+            sourceupdate,
+            updatelink,
+            makeoriginolder,
             ..
-        } => Ok((
-            source_project.clone(),
-            source_package.clone(),
-            source_rev.clone(),
-            target_project.clone(),
-            target_package
-                .clone()
-                .unwrap_or_else(|| source_package.clone()),
-        )),
+        } => {
+            // Accept-effect options are judged, never
+            // silently inherited: a devel-link rewrite or
+            // make-origin-older is outside the merged-repo
+            // gates, and source cleanup deletes the source
+            // package (and project) — judged only for a
+            // home branch source, the shape cleanup exists
+            // for.
+            if *updatelink || *makeoriginolder {
+                return Err(format!(
+                    "request {} carries updatelink/makeoriginolder; releaser accept does not judge those effects",
+                    request.id
+                ));
+            }
+            if matches!(sourceupdate, Some(geectl::obs::SourceUpdate::Cleanup))
+                && !source_project.starts_with("home:")
+            {
+                return Err(format!(
+                    "request {} cleanup would delete non-home source {source_project}/{source_package}; releaser accept does not judge that effect",
+                    request.id
+                ));
+            }
+            Ok((
+                source_project.clone(),
+                source_package.clone(),
+                source_rev.clone(),
+                target_project.clone(),
+                target_package
+                    .clone()
+                    .unwrap_or_else(|| source_package.clone()),
+            ))
+        }
         geectl::obs::RequestAction::Submit { .. } => Err(format!(
             "request {} submit action names no target project",
             request.id
@@ -888,6 +899,14 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
         // Evidence reads address the current source tree;
         // accept lands the pinned revision. A pin that no
         // longer carries current refuses not-proven.
+        if source_rev
+            .as_deref()
+            .is_none_or(|rev| rev.trim().is_empty())
+        {
+            return accept_not_proven(format!(
+                "request {request} names no pinned source revision; the judged tree cannot be bound to the accepted tree"
+            ));
+        }
         match self.source_revision_carries_current(
             &source_project,
             &source_package,
@@ -1585,6 +1604,23 @@ mod tests {
                 "foo".to_string()
             )
         );
+        // Accept-effect options refuse: updatelink,
+        // makeoriginolder, cleanup of a non-home source.
+        // Cleanup of a home branch judges.
+        let mut optioned = submit(Some("openSUSE:Factory"));
+        if let geectl::obs::RequestAction::Submit { updatelink, .. } = &mut optioned {
+            *updatelink = true;
+        }
+        assert!(accept_action(&request(vec![optioned])).is_err());
+        let mut optioned = submit(Some("openSUSE:Factory"));
+        if let geectl::obs::RequestAction::Submit { sourceupdate, .. } = &mut optioned {
+            *sourceupdate = Some(geectl::obs::SourceUpdate::Cleanup);
+        }
+        assert!(accept_action(&request(vec![optioned.clone()])).is_err());
+        if let geectl::obs::RequestAction::Submit { source_project, .. } = &mut optioned {
+            *source_project = "home:alice:branches:devel:foo".to_string();
+        }
+        assert!(accept_action(&request(vec![optioned])).is_ok());
         for actions in [
             Vec::new(),
             vec![
