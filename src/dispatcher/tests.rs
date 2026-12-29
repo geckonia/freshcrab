@@ -10647,6 +10647,71 @@ fn dispatch_live_ready_to_file_spends_cap_and_leaves_unmarked() {
 }
 
 #[test]
+fn route_ready_to_file_reports_slot_only_when_taken() {
+    // `slot_reserved` is the caller's cleanup signal: it reads
+    // true only when a slot was actually taken, so cleanup
+    // releases exactly that slot and no other. A capped run
+    // with an SR-bound filing takes one; an unlimited cap
+    // reserves nothing for an SR-bound filing, and a capped
+    // run reserves nothing for a Gitea filing. Either negative
+    // leg alone reporting a reservation would make cleanup
+    // release a slot this handoff never took, and the positive
+    // leg staying silent would leak the slot it did take.
+    for (cap, kind, taken) in [
+        (Some(1), "submit", true),
+        (None, "submit", false),
+        (Some(1), "maintenance-gitea", false),
+    ] {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        let foo = entry("foo", UpdateKind::Routine);
+        queue.add(foo.clone(), DedupChecks::none(), &live).unwrap();
+        queue.save(&live).unwrap();
+        let worker = ReadyWorker {
+            verdict: crate::test_support::go_verdict("tree"),
+        };
+        let WorkerOutcome::ReadyToFile {
+            plan,
+            mut filing,
+            ocr_verdict,
+        } = worker.run(&foo, &mut queue)
+        else {
+            panic!("ready worker must hand back a filing");
+        };
+        filing.kind = kind.to_string();
+        let cfg = config(4, cap);
+        let mut report = empty_report();
+        let mut slot_reserved = !taken;
+        let mut restore_dispatch_intent = true;
+        let route = route_ready_to_file(
+            &mut queue,
+            &cfg,
+            &live,
+            false,
+            false,
+            &foo,
+            plan,
+            *filing,
+            *ocr_verdict,
+            &mut report,
+            &mut slot_reserved,
+            &mut restore_dispatch_intent,
+        )
+        .unwrap();
+        assert!(matches!(route, ReadyToFileRoute::Filed));
+        assert_eq!(
+            slot_reserved, taken,
+            "cap {cap:?} filing {kind} cleanup signal"
+        );
+        assert_eq!(queue.reserved_sr_slots(), usize::from(taken));
+        assert!(!restore_dispatch_intent);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+}
+
+#[test]
 fn dispatch_live_marked_entry_keeps_cap_for_its_held_filing() {
     let path = tmp_path();
     let mut queue = Queue::open(&path).unwrap();
