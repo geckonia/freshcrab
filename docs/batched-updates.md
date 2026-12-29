@@ -380,6 +380,27 @@ instance, never from its id in status alone. Route
 mechanics are NOT-PROVEN until that harness run completes against the local stack; the
 live batch and live grader remain NOT-PROVEN until run live.
 
+The home route is tests/home-obs-batch/ in this repo: the same
+proof against live OBS, bounded hard to the acting login's home
+project. The lab config names `factory_project` as a strict
+subproject of `home_project` (for example
+`home:<login>:batch-proof-factory`, with the devel project its
+sibling subproject); config validation refuses any wider bound,
+non-testing mode, qualified package lists, `watch_all_packages`,
+non-OBS forges, review stages and the releaser in the lab, a
+reload cannot widen the bound, the worker refuses a devel
+project outside home, and the submitter refuses a filing whose
+source or target leaves home. The harness seeds marker-owned
+home subprojects, drives the batch with the mechanics-only stub
+worker and a mechanics-only stub grader container (no model),
+files the one multi-action SR from the home branch subproject
+to the home devel subproject, reads it back, then revokes it
+and deletes the marker-owned projects in the same run. No SR,
+accept/decline, insert, upload or commit lands outside the home
+project. This proves batch mechanics against live OBS inside
+home; the live grader and a real/full-size Factory batch remain
+NOT-PROVEN under their own issues.
+
 The lab run needs, on the daemon host itself: OBS credentials the
 daemon can act with (status reads degraded with no scannable
 instance without them, and no batch leg runs), a finite observer

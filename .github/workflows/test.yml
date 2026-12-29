@@ -90,6 +90,8 @@ jobs:
       # refusal and evidence judging tests run here, no containers.
       - name: Run the local-OBS batch harness tests
         run: python3 -m unittest discover -s tests/local-obs-batch -p "test_*.py"
+      - name: Run the home-OBS batch harness tests
+        run: python3 -m unittest discover -s tests/home-obs-batch -p "test_*.py"
       - name: Run the image path parity check tests
         run: python3 scripts/check-image-paths-test.py
       # The release-source guard is Python, not Rust: its
