@@ -7032,3 +7032,108 @@ fn batch_in_progress_reads_lock_or_unfinished_spawn() {
     let batches = vec![predicate_batch(), spawning, finished, locked];
     assert_eq!(in_progress_batches(&batches).len(), 2);
 }
+
+#[test]
+fn batch_nits_waived_needs_go_with_findings() {
+    // A clean GO has no nits to waive: no waiver judgement.
+    let mut batch = predicate_batch();
+    batch.ocr_verdict =
+        Some(OcrVerdict::go("tree".into(), "grader".into(), None, "100".into()).unwrap());
+    assert_eq!(batch_nits_waived(&batch, "tree"), None);
+    // A NO-GO carrying findings is not a nits waiver either.
+    batch.ocr_verdict = Some(
+        OcrVerdict::no_go(
+            "tree".into(),
+            "grader".into(),
+            None,
+            "100".into(),
+            vec![OcrFinding {
+                file: "foo.spec".into(),
+                line: 3,
+                evidence: "bad".into(),
+                grade: OcrGrade::Low,
+            }],
+        )
+        .unwrap(),
+    );
+    assert_eq!(batch_nits_waived(&batch, "tree"), None);
+}
+
+#[test]
+fn held_batch_gate_verdict_stale_when_verdict_tree_differs() {
+    // The batch stamp binds the filing tree, but the combined
+    // verdict judged another tree: STALE, never GREEN/NO-GO
+    // from a verdict that did not judge this filing.
+    let mut batch = predicate_batch();
+    batch.batch_stamp = Some("tree".into());
+    batch.ocr_verdict =
+        Some(OcrVerdict::go("other-tree".into(), "grader".into(), None, "100".into()).unwrap());
+    let filing = submit_filing("tree".into());
+    assert_eq!(held_batch_gate_verdict(&batch, &filing), "STALE");
+}
+
+#[test]
+fn held_batch_row_names_approval_state() {
+    let filing = submit_filing("tree".into());
+    let mut batch = predicate_batch();
+    batch.testing_approved_stamp = Some("tree".into());
+    assert!(
+        held_batch_row(&batch, &filing).ends_with(" approved"),
+        "row was: {}",
+        held_batch_row(&batch, &filing)
+    );
+    batch.testing_approved_stamp = Some("other-tree".into());
+    assert!(
+        held_batch_row(&batch, &filing).ends_with(" awaiting review"),
+        "row was: {}",
+        held_batch_row(&batch, &filing)
+    );
+    batch.testing_approved_stamp = None;
+    assert!(held_batch_row(&batch, &filing).ends_with(" awaiting review"));
+}
+
+#[test]
+fn budget_section_pacing_and_reservation_single_legs() {
+    let base = crate::observer::BudgetSnapshot {
+        month: "2026-12".into(),
+        spent_month: (0, 0),
+        month_caps: (None, None),
+        spent_today: (0, 0),
+        daily_allowances: (None, None),
+        reserved: (0, 0),
+        pacing: (None, None, 0),
+        attribution_today: Vec::new(),
+        attribution_month: Vec::new(),
+    };
+    // Pacing with only the token leg capped still renders,
+    // one day singular.
+    let mut snapshot = base.clone();
+    snapshot.pacing = (Some(500), None, 1);
+    let rendered = render_budget_section(&snapshot, "budget.json");
+    assert!(
+        rendered.contains("pacing 500 tokens (unlimited) over 1 day remaining"),
+        "rendered was: {rendered}"
+    );
+    // Pacing with only the money leg capped renders too,
+    // plural days.
+    snapshot.pacing = (None, Some(2_000_000), 2);
+    let rendered = render_budget_section(&snapshot, "budget.json");
+    assert!(
+        rendered.contains("pacing unlimited tokens ($2.00) over 2 days remaining"),
+        "rendered was: {rendered}"
+    );
+    // A reservation on either leg alone is not "none".
+    snapshot.pacing = (None, None, 0);
+    snapshot.reserved = (7, 0);
+    let rendered = render_budget_section(&snapshot, "budget.json");
+    assert!(
+        rendered.contains("live reservations: 7 tokens ($0.00)"),
+        "rendered was: {rendered}"
+    );
+    snapshot.reserved = (0, 3_000_000);
+    let rendered = render_budget_section(&snapshot, "budget.json");
+    assert!(
+        rendered.contains("live reservations: 0 tokens ($3.00)"),
+        "rendered was: {rendered}"
+    );
+}
