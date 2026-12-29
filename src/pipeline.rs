@@ -16530,6 +16530,47 @@ mod discovery_tests {
         assert!(filing_obs_client_from_scan(&fake, &scan, geectl::obs::OBS_API_BASE).is_none());
     }
 
+    #[test]
+    fn maintenance_gitea_selection_refuses_a_duplicate_buildable_alias() {
+        // Two buildable Gitea instances carrying the named
+        // alias, in different cases on different URLs, are
+        // ambiguous: selection refuses instead of filing to
+        // whichever enumerates first. One buildable match
+        // still selects.
+        let fake = FakeHttpClient::new();
+        let scan = InstanceScan {
+            instances: vec![
+                alias_instance("pool", "https://gitea.example.com", Some("token-a")),
+                alias_instance("POOL", "https://gitea.example.org", Some("token-b")),
+            ],
+            unscannable: Vec::new(),
+        };
+        let selection = select_maintenance_gitea_client(&scan, &fake, Some("Pool"));
+        assert!(selection.client.is_none());
+        assert!(
+            selection
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("refusing to pick one")),
+            "{:?}",
+            selection.error
+        );
+        let scan = InstanceScan {
+            instances: vec![alias_instance(
+                "pool",
+                "https://gitea.example.com",
+                Some("token-a"),
+            )],
+            unscannable: Vec::new(),
+        };
+        let selection = select_maintenance_gitea_client(&scan, &fake, Some("POOL"));
+        assert_eq!(
+            selection.client.map(|(alias, _)| alias).as_deref(),
+            Some("pool")
+        );
+        assert!(selection.error.is_none());
+    }
+
     pub(super) fn recovery_http(auth: bool) -> FakeHttpClient {
         let mut fake = FakeHttpClient::new();
         for pkg in ["aaa", "bbb", "ccc", "current", "foo"] {

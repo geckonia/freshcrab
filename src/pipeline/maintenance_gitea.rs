@@ -33,6 +33,8 @@ pub struct MaintenanceGiteaSelection<'a> {
 /// first would silently file to whichever instance happens to sort
 /// first, and the pool host is the selection that matters — name
 /// it in `maintenance_gitea_host` instead of guessing. A named
+/// pool host matching two buildable Gitea instances is None
+/// the same way: the alias does not name one instance. A named
 /// pool host whose client does not build is None the same way,
 /// with the name in the log. Returns the instance alias with the
 /// client: the down-skip matches Gitea-routed entries against it.
@@ -92,10 +94,38 @@ pub fn select_maintenance_gitea_client<'a>(
         }
     }
     if let Some(name) = pool_host.filter(|name| !name.is_empty()) {
-        if let Some((instance, gitea)) = buildable
+        // Two buildable Gitea instances carrying the named
+        // alias (or case variants of it) on different URLs are
+        // ambiguous: refusing to guess, like the unnamed
+        // multi-buildable arm below, instead of filing to
+        // whichever instance enumerates first.
+        let named: Vec<_> = buildable
             .into_iter()
-            .find(|(instance, _)| instance.alias.eq_ignore_ascii_case(name))
-        {
+            .filter(|(instance, _)| instance.alias.eq_ignore_ascii_case(name))
+            .collect();
+        if named.len() > 1 {
+            let urls = named
+                .iter()
+                .map(|(instance, _)| {
+                    format!(
+                        "{} ({})",
+                        strip_newlines(&instance.alias),
+                        strip_newlines(&instance.url)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            eprintln!(
+                "maintenance Gitea client: pool host {} matches {} buildable Gitea instances ({urls}); refusing to pick one, so the maintenance Gitea arm is unavailable",
+                strip_newlines(name),
+                named.len()
+            );
+            return none(Some(format!(
+                "pool host {name} matches {} buildable Gitea instances; refusing to pick one",
+                named.len()
+            )));
+        }
+        if let Some((instance, gitea)) = named.into_iter().next() {
             eprintln!(
                 "maintenance Gitea client: using pool host {} ({})",
                 strip_newlines(&instance.alias),
