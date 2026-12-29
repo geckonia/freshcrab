@@ -31251,6 +31251,100 @@ mod tests {
         assert_eq!(source.group_members_calls(), 1);
     }
 
+    #[test]
+    fn review_is_ours_requires_state_reviewer_head_and_body() {
+        // Every conjunct binds: a review is ours only in
+        // ChangesRequested state, naming the acting reviewer,
+        // on the pinned head while the request is open, and
+        // carrying the posted body when the caller knows it.
+        // Any one failing is not ours, however the rest read.
+        let ours = |state: OpinionState,
+                    reviewer: &str,
+                    expected_head: Option<&str>,
+                    fresh_head: Option<&str>,
+                    open: bool,
+                    body: Option<&str>| {
+            let mut opinion = review_opinion(
+                "user freshcrab, group reviewers",
+                OpinionState::ChangesRequested,
+            );
+            opinion.state = state;
+            opinion.comment = "please fix".to_string();
+            review_is_ours(&opinion, reviewer, expected_head, fresh_head, open, body)
+        };
+        let reviewer = "user freshcrab";
+        assert!(ours(
+            OpinionState::ChangesRequested,
+            reviewer,
+            Some("head1"),
+            Some("head1"),
+            true,
+            Some("please fix"),
+        ));
+        // Wrong state, however exact the rest.
+        assert!(!ours(
+            OpinionState::Approved,
+            reviewer,
+            Some("head1"),
+            Some("head1"),
+            true,
+            Some("please fix"),
+        ));
+        // A reviewer the multi-target string does not name.
+        assert!(!ours(
+            OpinionState::ChangesRequested,
+            "user someone-else",
+            Some("head1"),
+            Some("head1"),
+            true,
+            Some("please fix"),
+        ));
+        // Open on a moved head: the verdict is not this head's.
+        assert!(!ours(
+            OpinionState::ChangesRequested,
+            reviewer,
+            Some("head1"),
+            Some("head2"),
+            true,
+            Some("please fix"),
+        ));
+        assert!(!ours(
+            OpinionState::ChangesRequested,
+            reviewer,
+            Some("head1"),
+            None,
+            true,
+            Some("please fix"),
+        ));
+        // A different body is a different review.
+        assert!(!ours(
+            OpinionState::ChangesRequested,
+            reviewer,
+            Some("head1"),
+            Some("head1"),
+            true,
+            Some("looks fine"),
+        ));
+        // The head binds only while open, and only when pinned;
+        // the body binds only when the caller knows it.
+        assert!(ours(
+            OpinionState::ChangesRequested,
+            reviewer,
+            Some("head1"),
+            Some("head2"),
+            false,
+            Some("please fix"),
+        ));
+        assert!(ours(
+            OpinionState::ChangesRequested,
+            reviewer,
+            None,
+            Some("head2"),
+            true,
+            None,
+        ));
+    }
+
     /// The same opinion with a server timestamp: the approval the
     /// follow-up gate binds to the current head.
     fn review_opinion_at(reviewer: &str, state: OpinionState, when: &str) -> ReviewOpinion {
