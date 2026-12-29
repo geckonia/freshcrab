@@ -47,7 +47,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::str::FromStr;
 
-/// Error raised when discovery cannot evaluate. A leg that fails is
 mod delta;
 
 pub use delta::{
@@ -71,7 +70,7 @@ pub use legs::{
     ReviewerDiscovery, ReviewerRoleRead, STATUS_DETAIL_DEADLINE_SECS,
 };
 pub use legs::{
-    STATUS_ROW_LIMIT_DEFAULT, SourceHead, SourceListing, SourceProbe, SourceRead,
+    STATUS_ROW_LIMIT_DEFAULT, SourceHead, SourceListing, SourceProbe, SourceRead, SourceState,
     SourceStateUpdate, StaleState, StatusOpts,
 };
 pub use legs::{

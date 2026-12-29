@@ -77,7 +77,6 @@ use geectl::gitea::GiteaClient;
 use geectl::http::UreqClient;
 use serde::{Deserialize, Serialize};
 
-/// How long a tripped auth breaker waits before a single probe
 mod cycle;
 mod verify;
 

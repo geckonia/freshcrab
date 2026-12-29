@@ -1,5 +1,10 @@
 use super::*;
 
+/// Render a value that may carry remote or request-derived bytes
+/// safe against log-line forging: every Cc control character
+/// (newline, carriage return, NUL, ...) becomes U+FFFD and the
+/// result is capped, so a crafted value cannot forge a log line
+/// or flood the log. Cf format characters (including bidi
 /// overrides) pass through unchanged: they cannot start a new
 /// log line, so they are outside this helper's scope. All
 /// request-fed log sites go through this — never interpolate

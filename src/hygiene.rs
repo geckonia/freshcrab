@@ -57,7 +57,6 @@ use geectl::person::PersonBackend;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// Days a package must fail everywhere that counts before it is
 mod core;
 
 #[allow(unused_imports, ambiguous_import_visibilities)]

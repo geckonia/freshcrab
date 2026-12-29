@@ -143,11 +143,6 @@ pub const PAGE_SIZE: usize = 100;
 
 const MAX_LOG_VALUE_CHARS: usize = 500;
 
-/// Render a value that may carry remote or request-derived bytes
-/// safe against log-line forging: every Cc control character
-/// (newline, carriage return, NUL, ...) becomes U+FFFD and the
-/// result is capped, so a crafted value cannot forge a log line
-/// or flood the log. Cf format characters (including bidi
 pub mod cohorts;
 mod dto;
 mod routes;

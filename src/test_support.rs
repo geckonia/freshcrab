@@ -7319,10 +7319,10 @@ mod tests {
                 // system-temp line in `test_tmp_fallback_base()` (and
                 // the pinning test's), the helper's own construction,
                 // the production checkout scratch dir in
-                // `follow_up_write_obs`, the production
+                // `follow_up_write_obs` (review_queue/request_changes.rs), the production
                 // spec-cleaner/rpmcrab scratch dirs in
                 // `gates.rs`, and the production built-RPM
-                // download scratch dir in `worker.rs` (runtime
+                // download scratch dir in `worker/executor_grader.rs` (runtime
                 // dirs, auto-deleted on drop).
                 let sanctioned = (file.ends_with("test_support.rs")
                     && trimmed.starts_with("let fallback = ")

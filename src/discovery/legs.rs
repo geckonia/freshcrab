@@ -1,5 +1,6 @@
 use super::*;
 
+/// Error raised when discovery cannot evaluate. A leg that fails is
 /// usually NOT this error: it reads UNKNOWN in the report, so the
 /// report never masquerades a partial read as complete. This error
 /// is for wrong input (no packages to discover) and for a hard
