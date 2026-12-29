@@ -11,7 +11,13 @@
 //! so a locked bucket costs no argon2 work. A global
 //! lockout therefore refuses even correct sign-ins from
 //! every peer until it expires; live sessions are not
-//! password verifies and keep working.
+//! password verifies and keep working. A session is bound
+//! to the network prefix of its minting peer (IPv4 /24,
+//! IPv6 /64), so an address change inside the prefix
+//! keeps it live and a session presented from another
+//! network is refused; the attested loopback caller is
+//! the one explicit exception, for logout and its
+//! chrome form only.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -755,6 +761,23 @@ impl Bucket {
     }
 }
 
+/// Whether two peers share a network prefix: IPv4 /24,
+/// IPv6 /64. That tolerates a DHCP host change and IPv6
+/// privacy-address rotation inside one network, and
+/// refuses a session presented from another network. An
+/// unknown peer binds only to an unknown minting peer;
+/// a known/unknown pair never matches. Behind a
+/// same-host proxy every client shares the proxy peer,
+/// so binding changes nothing there.
+fn same_network_prefix(minted: Option<IpAddr>, presented: Option<IpAddr>) -> bool {
+    match (minted, presented) {
+        (Some(IpAddr::V4(a)), Some(IpAddr::V4(b))) => a.octets()[..3] == b.octets()[..3],
+        (Some(IpAddr::V6(a)), Some(IpAddr::V6(b))) => a.segments()[..4] == b.segments()[..4],
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// The bucket key for a peer: an IPv4-mapped IPv6 address
 /// (`::ffff:192.0.2.1`, the form a dual-stack bind reports
 /// for an IPv4 peer) canonicalizes to the IPv4 address, so
@@ -996,15 +1019,48 @@ impl AuthState {
         Ok((id, csrf_token))
     }
 
-    /// The CSRF token of a live session, or `None` for an
-    /// unknown, malformed, or expired session id. Expired
-    /// sessions are removed on sight.
-    pub fn session_csrf(&mut self, session_id: &str, now: Instant) -> Option<String> {
+    /// The CSRF token of a live session presented by
+    /// `peer`, or `None` for an unknown, malformed, or
+    /// expired session id, or one minted outside `peer`'s
+    /// network prefix. Expired sessions are removed on
+    /// sight; a prefix mismatch leaves the session live
+    /// for its own network.
+    pub fn session_csrf(
+        &mut self,
+        session_id: &str,
+        peer: Option<SocketAddr>,
+        now: Instant,
+    ) -> Option<String> {
+        let peer = canonical_peer_ip(peer);
+        self.session_csrf_if(session_id, now, |minted| same_network_prefix(minted, peer))
+    }
+
+    /// The CSRF token of a live session for the attested
+    /// loopback caller, with no prefix check: the explicit
+    /// exception that lets loopback page chrome show the
+    /// logout form and loopback logout end a session
+    /// minted remotely, on CSRF proof, so it cannot be
+    /// replayed until expiry. Callers must have attested
+    /// the loopback caller first; this is never an
+    /// authentication path.
+    pub fn session_csrf_for_loopback(&mut self, session_id: &str, now: Instant) -> Option<String> {
+        self.session_csrf_if(session_id, now, |_| true)
+    }
+
+    fn session_csrf_if(
+        &mut self,
+        session_id: &str,
+        now: Instant,
+        allowed: impl FnOnce(Option<IpAddr>) -> bool,
+    ) -> Option<String> {
         if !token_shape(session_id) {
             return None;
         }
         match self.sessions.get(session_id) {
-            Some(session) if session.expires > now => Some(session.csrf_token.clone()),
+            Some(session) if session.expires > now && allowed(session.peer) => {
+                Some(session.csrf_token.clone())
+            }
+            Some(session) if session.expires > now => None,
             Some(_) => {
                 self.sessions.remove(session_id);
                 None
@@ -1353,16 +1409,78 @@ mod tests {
         let mut state = AuthState::new(test_auth());
         let now = Instant::now();
         let (id, csrf) = state.create_session(peer("192.0.2.1"), now).unwrap();
-        assert_eq!(state.session_csrf(&id, now).as_deref(), Some(csrf.as_str()));
-        assert!(state.session_csrf("forged", now).is_none());
+        assert_eq!(
+            state.session_csrf(&id, peer("192.0.2.1"), now).as_deref(),
+            Some(csrf.as_str())
+        );
         assert!(
             state
-                .session_csrf(&id, now + SESSION_TTL + Duration::from_secs(1))
+                .session_csrf("forged", peer("192.0.2.1"), now)
+                .is_none()
+        );
+        assert!(
+            state
+                .session_csrf(
+                    &id,
+                    peer("192.0.2.1"),
+                    now + SESSION_TTL + Duration::from_secs(1)
+                )
                 .is_none()
         );
         let (id, _) = state.create_session(peer("192.0.2.1"), now).unwrap();
         state.invalidate_session(&id);
-        assert!(state.session_csrf(&id, now).is_none());
+        assert!(state.session_csrf(&id, peer("192.0.2.1"), now).is_none());
+    }
+
+    #[test]
+    fn sessions_bind_to_the_minting_network_prefix() {
+        let mut state = AuthState::new(test_auth());
+        let now = Instant::now();
+        let v6 =
+            |ip: &str| -> Option<SocketAddr> { Some(format!("[{ip}]:12345").parse().unwrap()) };
+        // IPv4 /24: a host change inside the prefix keeps
+        // the session, another prefix refuses it without
+        // killing it for its own network.
+        let (id, csrf) = state.create_session(peer("192.0.2.1"), now).unwrap();
+        assert_eq!(
+            state.session_csrf(&id, peer("192.0.2.99"), now).as_deref(),
+            Some(csrf.as_str())
+        );
+        assert!(state.session_csrf(&id, peer("192.0.3.1"), now).is_none());
+        assert!(state.session_csrf(&id, peer("192.0.2.1"), now).is_some());
+        // IPv6 /64: privacy rotation inside the prefix
+        // keeps the session, another /64 refuses it, and
+        // the families never match each other.
+        let (id6, _) = state.create_session(v6("2001:db8:1:2::1"), now).unwrap();
+        assert!(
+            state
+                .session_csrf(&id6, v6("2001:db8:1:2:ffff::9"), now)
+                .is_some()
+        );
+        assert!(
+            state
+                .session_csrf(&id6, v6("2001:db8:1:3::1"), now)
+                .is_none()
+        );
+        assert!(state.session_csrf(&id6, peer("192.0.2.1"), now).is_none());
+        assert!(
+            state
+                .session_csrf(&id, v6("2001:db8:1:2::1"), now)
+                .is_none()
+        );
+        // An unknown minting peer binds only to an unknown
+        // presented peer.
+        let (unknown, _) = state.create_session(None, now).unwrap();
+        assert!(state.session_csrf(&unknown, None, now).is_some());
+        assert!(
+            state
+                .session_csrf(&unknown, peer("192.0.2.1"), now)
+                .is_none()
+        );
+        assert!(state.session_csrf(&id, None, now).is_none());
+        // The loopback exception reads a live session with
+        // no prefix check, for logout/chrome only.
+        assert!(state.session_csrf_for_loopback(&id, now).is_some());
     }
 
     #[test]
@@ -1448,7 +1566,11 @@ mod tests {
                 .unwrap();
         }
         assert!(state.create_session(peer("198.51.100.1"), now).is_err());
-        assert!(state.session_csrf(&operator, now).is_some());
+        assert!(
+            state
+                .session_csrf(&operator, peer("192.0.2.1"), now)
+                .is_some()
+        );
         // Per-peer cap: only the peer's own oldest evicts.
         let mut state = AuthState::new(test_auth());
         let (other, _) = state.create_session(peer("192.0.2.99"), now).unwrap();
@@ -1456,13 +1578,21 @@ mod tests {
         for _ in 0..=MAX_SESSIONS_PER_PEER {
             ids.push(state.create_session(peer("192.0.2.1"), now).unwrap().0);
         }
-        assert!(state.session_csrf(&ids[0], now).is_none());
         assert!(
             state
-                .session_csrf(&ids[MAX_SESSIONS_PER_PEER], now)
+                .session_csrf(&ids[0], peer("192.0.2.1"), now)
+                .is_none()
+        );
+        assert!(
+            state
+                .session_csrf(&ids[MAX_SESSIONS_PER_PEER], peer("192.0.2.1"), now)
                 .is_some()
         );
-        assert!(state.session_csrf(&other, now).is_some());
+        assert!(
+            state
+                .session_csrf(&other, peer("192.0.2.99"), now)
+                .is_some()
+        );
     }
 
     #[test]
@@ -1518,10 +1648,10 @@ mod tests {
             let from = if index % 2 == 0 { mapped } else { plain };
             ids.push(state.create_session(from, now).unwrap().0);
         }
-        assert!(state.session_csrf(&ids[0], now).is_none());
+        assert!(state.session_csrf(&ids[0], mapped, now).is_none());
         assert!(
             state
-                .session_csrf(&ids[MAX_SESSIONS_PER_PEER], now)
+                .session_csrf(&ids[MAX_SESSIONS_PER_PEER], mapped, now)
                 .is_some()
         );
     }

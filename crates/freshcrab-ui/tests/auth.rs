@@ -369,6 +369,49 @@ fn loopback_logout_invalidates_presented_session() {
 }
 
 #[test]
+fn session_binds_to_the_minting_network_prefix() {
+    let mut server = auth_server();
+    let (session, csrf) = login(&mut server, remote());
+    let page = |server: &mut UiServer, peer: Option<SocketAddr>| {
+        let mut req = request("GET", "/");
+        req.cookie = Some(session.clone());
+        server.handle(&req, peer).status
+    };
+    // Same /24, different host: authenticate passes.
+    assert_eq!(page(&mut server, peer("192.168.1.99")), 503);
+    // Another /24: refused at authenticate, session kept
+    // live for its own network.
+    assert_eq!(page(&mut server, peer("192.168.2.50")), 303);
+    assert_eq!(page(&mut server, remote()), 503);
+    // Login: the foreign-prefix session does not bounce
+    // /login to the dashboard; the same-prefix one does.
+    let mut req = request("GET", "/login");
+    req.cookie = Some(session.clone());
+    assert_eq!(server.handle(&req, peer("192.168.2.50")).status, 200);
+    let mut req = request("GET", "/login");
+    req.cookie = Some(session.clone());
+    assert_eq!(server.handle(&req, peer("192.168.1.99")).status, 303);
+    // Logout from another prefix, even with the session
+    // CSRF token, ends nothing.
+    let mut logout = request("POST", "/logout");
+    logout.cookie = Some(session.clone());
+    logout.content_type = Some("application/x-www-form-urlencoded".to_string());
+    logout.body = format!("csrf_token={csrf}").into_bytes();
+    let response = server.handle(&logout, peer("192.168.2.50"));
+    assert_eq!(header(&response, "location"), Some("/login"));
+    assert!(set_cookies(&response).is_empty());
+    assert_eq!(page(&mut server, remote()), 503);
+    // Logout from the same prefix, different host, ends it.
+    let mut logout = request("POST", "/logout");
+    logout.cookie = Some(session.clone());
+    logout.content_type = Some("application/x-www-form-urlencoded".to_string());
+    logout.body = format!("csrf_token={csrf}").into_bytes();
+    let response = server.handle(&logout, peer("192.168.1.99"));
+    assert_eq!(header(&response, "location"), Some("/login"));
+    assert_eq!(page(&mut server, remote()), 303);
+}
+
+#[test]
 fn duplicate_session_cookie_invalidates_both_values() {
     let mut server = auth_server();
     let live = |server: &mut UiServer, session: &str| {
@@ -607,9 +650,10 @@ fn session_mutations_require_csrf_and_loopback_only_stays_loopback() {
             .status,
         503
     );
-    // The loopback-only mutations take the same session CSRF
-    // rule from loopback: missing and forged tokens refuse
-    // there too, scope included.
+    // A raw loopback peer presenting the remotely minted
+    // session is outside its network prefix, so it does
+    // not authenticate at all (401), scope included; only
+    // the attested loopback caller is exempt, for logout.
     for path in [
         "/api/update-check",
         "/api/scope/preview",
@@ -619,20 +663,21 @@ fn session_mutations_require_csrf_and_loopback_only_stays_loopback() {
     ] {
         assert_eq!(
             server.handle(&mutation(path, None), loopback()).status,
-            403,
+            401,
             "{path} loopback without CSRF"
         );
         assert_eq!(
             server
                 .handle(&mutation(path, Some("forged")), loopback())
                 .status,
-            403,
+            401,
             "{path} loopback with forged CSRF"
         );
     }
     // Loopback-only mutations stay loopback-caller-only even
-    // authenticated with CSRF: a session arriving on a raw
-    // loopback peer (same-host proxy shape) is refused too.
+    // authenticated with CSRF from remote (403); the same
+    // session on a raw loopback peer is a prefix refusal
+    // (401), not an authenticated loopback-only refusal.
     for path in [
         "/api/update-check",
         "/api/scope/preview",
@@ -649,7 +694,7 @@ fn session_mutations_require_csrf_and_loopback_only_stays_loopback() {
             server
                 .handle(&mutation(path, Some(&csrf)), loopback())
                 .status,
-            403,
+            401,
             "{path} session on loopback peer"
         );
     }
@@ -657,7 +702,7 @@ fn session_mutations_require_csrf_and_loopback_only_stays_loopback() {
     let mut scope = request("GET", "/api/scope");
     scope.cookie = Some(session.clone());
     assert_eq!(server.handle(&scope, remote()).status, 403);
-    assert_eq!(server.handle(&scope, loopback()).status, 403);
+    assert_eq!(server.handle(&scope, loopback()).status, 401);
 }
 
 #[test]
@@ -1150,7 +1195,7 @@ fn session_global_cap_refuses_instead_of_evicting_others() {
     // The operator session survives.
     let mut page = request("GET", "/");
     page.cookie = Some(operator.clone());
-    assert_eq!(server.handle(&page, remote()).status, 503);
+    assert_eq!(server.handle(&page, peer("192.0.2.1")).status, 503);
     // Re-login carrying the old session rotates in place
     // even at the cap: the old session is invalidated first.
     let mut req = request("POST", "/login/basic");
@@ -1160,7 +1205,7 @@ fn session_global_cap_refuses_instead_of_evicting_others() {
     assert_eq!(response.status, 303, "{}", body(&response));
     let mut page = request("GET", "/");
     page.cookie = Some(operator);
-    assert_eq!(server.handle(&page, remote()).status, 303);
+    assert_eq!(server.handle(&page, peer("192.0.2.1")).status, 303);
 }
 
 #[test]
@@ -1175,11 +1220,11 @@ fn session_per_peer_cap_evicts_only_own_oldest() {
     // evicted; another peer's session is untouched.
     let mut page = request("GET", "/");
     page.cookie = Some(sessions[0].clone());
-    assert_eq!(server.handle(&page, remote()).status, 303);
+    assert_eq!(server.handle(&page, peer("192.0.2.1")).status, 303);
     page.cookie = Some(sessions[16].clone());
-    assert_eq!(server.handle(&page, remote()).status, 503);
+    assert_eq!(server.handle(&page, peer("192.0.2.1")).status, 503);
     page.cookie = Some(other);
-    assert_eq!(server.handle(&page, remote()).status, 503);
+    assert_eq!(server.handle(&page, peer("192.0.2.99")).status, 503);
 }
 
 #[test]
