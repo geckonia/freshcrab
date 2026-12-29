@@ -702,7 +702,18 @@ def verify_filed_sr(client, batch, packages, home):
     if status != 200:
         return local._leg(
             False, f"SR {sr_id} read failed: HTTP {status} {err[:160]}")
-    request = doc.get("request") or doc
+    # geectl request show emits the request flat: id,
+    # creator, state{name}, actions with source_project/
+    # source_package/target_project/target_package.
+    request = doc
+    if str(request.get("id")) != str(sr_id):
+        return local._leg(
+            False, f"SR readback id {request.get("id")!r} "
+                   f"is not {sr_id}")
+    creator = request.get("creator")
+    if creator != home.split(":", 1)[1]:
+        return local._leg(
+            False, f"SR creator {creator!r} is not the home login")
     state = request.get("state")
     if isinstance(state, dict):
         state = state.get("name")
@@ -711,17 +722,18 @@ def verify_filed_sr(client, batch, packages, home):
             False, f"SR {sr_id} state {state!r} is not standing")
     seen = []
     for action in request.get("actions") or []:
-        source = action.get("source") or {}
-        target = action.get("target") or {}
+        # target_package is optional in the geectl shape;
+        # absent beside the exact branch/devel/source bound
+        # is the same-name submit, a different name refuses.
         if (action.get("type") != "submit"
-                or source.get("project") != branch
-                or target.get("project") != devel
-                or (target.get("package") or source.get("package"))
-                != source.get("package")):
+                or action.get("source_project") != branch
+                or action.get("target_project") != devel
+                or action.get("target_package") not in (
+                    None, action.get("source_package"))):
             return local._leg(
                 False, f"SR {sr_id} action {action!r} is not a "
                        f"{branch} -> {devel} submit")
-        seen.append(source.get("package"))
+        seen.append(action.get("source_package"))
     if sorted(seen) != sorted(packages):
         return local._leg(
             False, f"SR {sr_id} actions {sorted(seen)} are not "
@@ -743,16 +755,17 @@ def cleanup(client, home, projects, sr_id, stage, packages=()):
         # and refuse unless every action is a submit inside
         # home for a proof package.
         status, doc, err = client.request_show(sr_id)
-        request = (doc.get("request") or doc) if status == 200 else {}
+        request = doc if status == 200 else {}
         actions = request.get("actions") or []
         owned = bool(actions) and all(
             a.get("type") == "submit"
             and project_in_home(
-                home, (a.get("source") or {}).get("project") or "")
+                home, a.get("source_project") or "")
             and project_in_home(
-                home, (a.get("target") or {}).get("project") or "")
-            and (a.get("source") or {}).get("package")
-            in packages
+                home, a.get("target_project") or "")
+            and a.get("source_package") in packages
+            and a.get("target_package") in (
+                None, a.get("source_package"))
             for a in actions)
         if not owned:
             record["sr_revoked"] = {
@@ -767,8 +780,8 @@ def cleanup(client, home, projects, sr_id, stage, packages=()):
         record["sr_revoked"] = {"sr_id": str(sr_id), "rc": rc,
                                 "detail": detail[:200]}
         stage("cleanup-sr", f"revoke SR {sr_id}: rc={rc}")
-    for project in projects:
-        if not project or not project_in_home(home, project) \
+    for project in [x for x in projects if x]:
+        if not project_in_home(home, project) \
                 or project == home:
             record["projects"][project] = "refused: outside bound"
             continue
@@ -882,12 +895,34 @@ def run(argv=None):
     # Verify the exact home project live before any mutation.
     # list-packages, not project-meta: the meta read on a large
     # home project can outlive the client timeout.
-    status, doc, err = client.json_call(
-        ["remote", "list-packages", home], [home])
-    if status != 200:
-        raise ValueError(
-            f"home project {home} read failed: HTTP {status} "
-            f"{err[:160]}; refusing to seed")
+    try:
+        status, doc, err = client.json_call(
+            ["remote", "list-packages", home], [home])
+        if status != 200:
+            raise ValueError(
+                f"home project {home} read failed: HTTP "
+                f"{status} {err[:160]}; refusing to seed")
+    except Exception as exc:
+        # Nothing created yet; record and refuse, with the
+        # evidence file the run would otherwise lack.
+        stage("home", f"verify failed, refusing to seed: {exc}")
+        evidence = {
+            "bound": f"live OBS writes only inside {home}",
+            "home_project": home,
+            "factory_project": factory_project,
+            "devel_project": devel_project,
+            "packages": packages,
+            "created": client.created,
+            "cleanup": None,
+            "run_error": f"{type(exc).__name__}: {exc}",
+            "stages": stages,
+            "legs": {},
+        }
+        out = os.path.join(args.workdir, "evidence.json")
+        with open(out, "w", encoding="utf-8") as fh:
+            json.dump(evidence, fh, indent=2)
+        stage("evidence", f"wrote {out}")
+        return 1
     stage("home", f"{home} verified live "
                   f"({len(doc.get('packages') or [])} packages); "
                   "bound: no write outside this project")
@@ -1062,6 +1097,11 @@ def run(argv=None):
         if watcher is not None:
             watcher.stop()
             watcher.join(timeout=5)
+            if getattr(watcher, "auth_stop", None):
+                auth_stopped = True
+                run_error = run_error or (
+                    "auth stop in stub watcher, no retry: "
+                    + watcher.auth_stop)
         if auth_stopped:
             cleanup_record = {
                 "auth_stop": run_error, "projects": {},
@@ -1092,25 +1132,53 @@ def run(argv=None):
                 if not claimed:
                     break
                 time.sleep(5)
-            projects = [branch_project, factory_project,
-                        devel_project]
+            # A stub drive that outlived the join may have
+            # hit the auth stop during the claimed-wait:
+            # re-read the latch before any cleanup OBS call.
+            if watcher is not None and getattr(
+                    watcher, "auth_stop", None):
+                cleanup_record = {
+                    "auth_stop": watcher.auth_stop,
+                    "projects": {},
+                    "detail": "cleanup skipped: auth stop in "
+                              "stub watcher during "
+                              "claimed-wait; marker projects "
+                              "may stand"}
+                stage("cleanup", cleanup_record["detail"])
+                projects = []
+            else:
+                projects = [branch_project, factory_project,
+                            devel_project]
+            if projects:
+                try:
+                    cleanup_record = cleanup(
+                        client, home, projects, sr_id, stage,
+                        packages)
+                except AuthStop as exc:
+                    # Auth stop during cleanup: no further
+                    # OBS attempt, marker projects may stand;
+                    # record it, evidence still writes below.
+                    cleanup_record = {"auth_stop": str(exc),
+                                      "projects": {}}
+                    stage("cleanup",
+                          f"auth stop, no retry: {exc}")
+                except Exception as exc:
+                    cleanup_record = {
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "projects": {}}
+                    run_error = run_error or (
+                        f"cleanup: {type(exc).__name__}: {exc}")
+                    stage("cleanup", f"failed: {exc}")
             try:
-                cleanup_record = cleanup(
-                    client, home, projects, sr_id, stage,
-                    packages)
-            except AuthStop as exc:
-                # Auth stop during cleanup: no further OBS
-                # attempt, marker projects may stand; record
-                # it and still write the evidence file.
-                cleanup_record = {"auth_stop": str(exc),
-                                  "projects": {}}
-                stage("cleanup", f"auth stop, no retry: {exc}")
-            proc = subprocess.run(
-                ["podman", "rmi", "-f", STUB_GRADER_IMAGE],
-                capture_output=True, text=True, timeout=300,
-                env=child_env)
-            stage("cleanup-image",
-                  f"podman rmi rc={proc.returncode}")
+                proc = subprocess.run(
+                    ["podman", "rmi", "-f", STUB_GRADER_IMAGE],
+                    capture_output=True, text=True, timeout=300,
+                    env=child_env)
+                stage("cleanup-image",
+                      f"podman rmi rc={proc.returncode}")
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                stage("cleanup-image", f"podman rmi failed: {exc}")
+                run_error = run_error or f"cleanup-image: {exc}"
 
     evidence = {
         "bound": f"live OBS writes only inside {home}; no SR, "
@@ -1132,8 +1200,7 @@ def run(argv=None):
         "run_error": run_error,
         "live_delta": "NOT-PROVEN: real/full-size Factory batch "
                       "(#1184), live grader (#1150), dependency-"
-                      "graph ordering (reads openSUSE:Factory, "
-                      "unknown in the lab)",
+                      "graph ordering in the lab",
         "stages": stages,
         "legs": legs,
     }
@@ -1145,8 +1212,7 @@ def run(argv=None):
         print(f"  {leg}: {result['state']} ({result['detail']})")
     if run_error:
         return 1
-    if args.approve_testing and any(
-            r["state"] != "proven" for r in legs.values()):
+    if any(r["state"] != "proven" for r in legs.values()):
         return 1
     # Proven legs with failed/skipped cleanup is not success:
     # docs claim revoked, deleted and verified gone.

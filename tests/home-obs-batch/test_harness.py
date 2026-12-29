@@ -59,16 +59,17 @@ def _batch():
 
 def test_verify_filed_sr_requires_exact_home_actions():
     packages = ["a", "b", "c"]
-    doc = {"state": "new", "actions": [
+    doc = {"id": 42, "creator": "alice",
+           "state": {"name": "new"}, "actions": [
         {"type": "submit",
-         "source": {"project": "home:alice:branches:x",
-                    "package": p},
-         "target": {"project": "home:alice:batch-proof-devel",
-                    "package": p}} for p in packages]}
+         "source_project": "home:alice:branches:x",
+         "source_package": p,
+         "target_project": "home:alice:batch-proof-devel",
+         "target_package": p} for p in packages]}
     leg = harness.verify_filed_sr(
         _FakeClient(doc), _batch(), packages, "home:alice")
     assert leg["state"] == "proven", leg
-    doc["actions"][0]["target"]["project"] = "devel:tools"
+    doc["actions"][0]["target_project"] = "devel:tools"
     leg = harness.verify_filed_sr(
         _FakeClient(doc), _batch(), packages, "home:alice")
     assert leg["state"] == "NOT-PROVEN", leg
@@ -160,8 +161,10 @@ def test_cleanup_refuses_foreign_branch_and_sr():
     branch = "home:alice:branches:devel-tools-9.9"
     client = _CleanupClient(["other-pkg"], {"actions": [{
         "type": "submit",
-        "source": {"project": "devel:tools", "package": "a"},
-        "target": {"project": "home:alice:x", "package": "a"}}]})
+        "source_project": "devel:tools",
+        "source_package": "a",
+        "target_project": "home:alice:x",
+        "target_package": "a"}]})
     record = harness.cleanup(
         client, "home:alice", [branch], 42,
         lambda n, d: None, ["a", "b", "c"])
