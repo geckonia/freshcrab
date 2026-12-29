@@ -684,8 +684,9 @@ home_project: ""
 # self-cycle). Empty/absent pre-approves nothing. Malformed
 # or dead entries (duplicate member or entry, an entry
 # contained in another) fail config load. The leg judges the
-# target's standard/x86_64 cell only; other repositories and
-# architectures are not judged.
+# target's standard cell on one arch (x86_64 where a
+# non-empty x86_64 graph is readable, else aarch64); other
+# repositories and architectures are not judged.
 #build_cycle_allowlist:
 #  - gcc, glibc
 ```

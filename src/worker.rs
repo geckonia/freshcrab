@@ -1917,8 +1917,8 @@ fn maintenance_release_project(target: &Target) -> Option<String> {
 
 /// The candidate graph evidence the `build-cycle` and `rdeps`
 /// gate legs judge, read once for both: the target projects'
-/// solver-resolved build dependency graphs (`standard`/`x86_64`,
-/// the judged cell) and the candidate entry's resolved
+/// solver-resolved build dependency graphs (`standard` on the
+/// judged arch) and the candidate entry's resolved
 /// dependencies and subpackages. The candidate entry is read
 /// from the branch project under the repository the filing
 /// builds against: the specified repository for a maintenance
@@ -1933,9 +1933,18 @@ fn maintenance_release_project(target: &Target) -> Option<String> {
 /// cannot prove Fail at Unknown, never Pass. An
 /// auth failure on either read propagates: it aborts the run,
 /// it does not escalate one package. No branch project names
-/// no candidate evidence: Unknown. The judged graph cell is
-/// deliberately `standard`/`x86_64` only — other repositories
-/// and architectures are not graph-judged and no claim is made
+/// no candidate evidence: Unknown. The judged arch is
+/// `x86_64` where a non-empty `standard`/`x86_64` target
+/// graph is readable — that graph stands even beside an
+/// unread sibling graph, and even when the `x86_64` candidate
+/// entry cannot be read or lists the build package twice, so
+/// those failures stay Unknown. Only when no non-empty
+/// `x86_64` graph is readable is the same evidence read on
+/// `aarch64` instead, target graph and candidate entry on one
+/// arch, never pooled; a partial `aarch64` read (a readable
+/// non-empty graph beside an unread one) judges under the
+/// same partial discipline. Other repositories and
+/// architectures are not graph-judged and no claim is made
 /// over them (see `crate::build_cycle` for the bound and why);
 /// the `rdeps` leg's `whatdependson` reads then cover every
 /// repository cell on a judged arch of the target projects.
@@ -1954,11 +1963,19 @@ struct CandidateGraphEvidence {
 
 /// The candidate graph evidence read: the evidence both legs
 /// judge, or the Unknown outcome both legs record when the
-/// read named no evidence. An auth failure is neither: it
-/// propagates as the outer error and aborts the run.
+/// read named no evidence. `readable_graph` on the Unknown
+/// arm records whether a non-empty target graph was read on
+/// that arch: the arch fallback is eligible only when none
+/// was, so a candidate-entry failure beside a readable graph
+/// is never masked by the other arch. An auth failure is
+/// neither: it propagates as the outer error and aborts the
+/// run.
 enum CandidateGraphEvidenceOutcome {
     Read(CandidateGraphEvidence),
-    Unknown(CheckOutcome),
+    Unknown {
+        outcome: CheckOutcome,
+        readable_graph: bool,
+    },
 }
 
 fn candidate_graph_evidence(
@@ -1967,15 +1984,68 @@ fn candidate_graph_evidence(
     maintenance_target: Option<&MaintenanceTarget>,
     branch_package: &str,
 ) -> Result<CandidateGraphEvidenceOutcome, GeectlError> {
+    // The judged graph cell is standard/x86_64 where the
+    // instance carries it. An instance with no x86_64 cell
+    // (an aarch64-only local OBS) can never answer that read,
+    // so the same evidence is then read on aarch64: target
+    // graph and candidate entry on one arch, never pooled.
+    // The primary outcome is kept when aarch64 answers no
+    // better, so the primary cell Unknown reason is the one
+    // reported.
+    let primary =
+        candidate_graph_evidence_arch(gateway, plan, maintenance_target, branch_package, "x86_64")?;
+    // A readable non-empty primary graph stands even beside
+    // an unread one, and even when the candidate entry read
+    // failed or named the build package twice: partial
+    // evidence and candidate failures judge as before, never
+    // swapped for another arch. Only a primary with no
+    // readable non-empty graph at all falls back.
+    let primary_readable = match &primary {
+        CandidateGraphEvidenceOutcome::Read(evidence) => {
+            evidence.graphs.iter().any(|graph| !graph.is_empty())
+        }
+        CandidateGraphEvidenceOutcome::Unknown { readable_graph, .. } => *readable_graph,
+    };
+    if primary_readable {
+        return Ok(primary);
+    }
+    let fallback = candidate_graph_evidence_arch(
+        gateway,
+        plan,
+        maintenance_target,
+        branch_package,
+        "aarch64",
+    )?;
+    // The fallback answers better on the same test as the
+    // primary: any readable non-empty graph, unread sibling
+    // graphs riding along under the partial discipline — a
+    // proven Fail dominates them, anything else reads
+    // Unknown naming them, never Pass.
+    let fallback_readable = matches!(
+        &fallback,
+        CandidateGraphEvidenceOutcome::Read(evidence)
+            if evidence.graphs.iter().any(|graph| !graph.is_empty())
+    );
+    Ok(if fallback_readable { fallback } else { primary })
+}
+
+fn candidate_graph_evidence_arch(
+    gateway: &dyn ObsGateway,
+    plan: &UpdatePlan,
+    maintenance_target: Option<&MaintenanceTarget>,
+    branch_package: &str,
+    arch: &str,
+) -> Result<CandidateGraphEvidenceOutcome, GeectlError> {
     let Some(branch_project) = plan.branch_project.as_deref() else {
-        return Ok(CandidateGraphEvidenceOutcome::Unknown(
-            CheckOutcome::Unknown {
+        return Ok(CandidateGraphEvidenceOutcome::Unknown {
+            outcome: CheckOutcome::Unknown {
                 reason: format!(
                     "no candidate project names graph evidence for {}",
                     plan.package
                 ),
             },
-        ));
+            readable_graph: false,
+        });
     };
     // The judged graphs: the target project, plus — for an OBS
     // maintenance filing, whose release project is the `:Update`
@@ -1987,14 +2057,15 @@ fn candidate_graph_evidence(
         match maintenance_target {
             Some(_) => {
                 let Some(release_project) = maintenance_release_project(&plan.target) else {
-                    return Ok(CandidateGraphEvidenceOutcome::Unknown(
-                        CheckOutcome::Unknown {
+                    return Ok(CandidateGraphEvidenceOutcome::Unknown {
+                        outcome: CheckOutcome::Unknown {
                             reason: format!(
                                 "no release project names the target graph for {}",
                                 plan.package
                             ),
                         },
-                    ));
+                        readable_graph: false,
+                    });
                 };
                 let specified = specified_repository(&release_project);
                 let mut projects = vec![release_project.clone()];
@@ -2016,7 +2087,7 @@ fn candidate_graph_evidence(
     let mut graphs = Vec::new();
     let mut unread_graphs = Vec::new();
     for target_project in &target_projects {
-        match gateway.build_dependencies(target_project, "standard", "x86_64", None) {
+        match gateway.build_dependencies(target_project, "standard", arch, None) {
             Ok(graph) => {
                 read_projects.push(target_project.clone());
                 graphs.push(graph);
@@ -2037,8 +2108,7 @@ fn candidate_graph_evidence(
     };
     let mut last_error = None;
     for repository in &candidate_repositories {
-        match gateway.build_dependencies(branch_project, repository, "x86_64", Some(&build_package))
-        {
+        match gateway.build_dependencies(branch_project, repository, arch, Some(&build_package)) {
             Ok(entries) => {
                 let matching: Vec<_> = entries
                     .into_iter()
@@ -2059,16 +2129,18 @@ fn candidate_graph_evidence(
                 };
                 let duplicates = matching.count();
                 if duplicates > 0 {
+                    let readable_graph = graphs.iter().any(|graph| !graph.is_empty());
                     let mut reasons = unread_graphs;
                     reasons.push(format!(
                         "candidate build dependencies in {branch_project}/{repository} list {build_package} {} times",
                         duplicates + 1
                     ));
-                    return Ok(CandidateGraphEvidenceOutcome::Unknown(
-                        CheckOutcome::Unknown {
+                    return Ok(CandidateGraphEvidenceOutcome::Unknown {
+                        outcome: CheckOutcome::Unknown {
                             reason: reasons.join("; "),
                         },
-                    ));
+                        readable_graph,
+                    });
                 }
                 return Ok(CandidateGraphEvidenceOutcome::Read(
                     CandidateGraphEvidence {
@@ -2084,17 +2156,19 @@ fn candidate_graph_evidence(
             Err(e) => last_error = Some(e),
         }
     }
+    let readable_graph = graphs.iter().any(|graph| !graph.is_empty());
     let mut reasons = unread_graphs;
     reasons.push(format!(
         "daemon candidate build-dependency read failed for {}: {}",
         plan.package,
         last_error.map(|e| e.to_string()).unwrap_or_default()
     ));
-    Ok(CandidateGraphEvidenceOutcome::Unknown(
-        CheckOutcome::Unknown {
+    Ok(CandidateGraphEvidenceOutcome::Unknown {
+        outcome: CheckOutcome::Unknown {
             reason: reasons.join("; "),
         },
-    ))
+        readable_graph,
+    })
 }
 
 /// One graph leg's outcome beside unread target graphs: a
@@ -6541,7 +6615,9 @@ impl<'a> Worker<'a> {
                     build_cycle_gate_verdict(&evidence, &plan.package, &self.build_cycle_allowlist),
                     rdeps_gate_outcome(gateway, &plan.package, &evidence)?,
                 ),
-                CandidateGraphEvidenceOutcome::Unknown(unknown) => (unknown.clone(), unknown),
+                CandidateGraphEvidenceOutcome::Unknown { outcome, .. } => {
+                    (outcome.clone(), outcome)
+                }
             };
         let source_binaries_allow: &[String] = self
             .package_overrides
@@ -23791,7 +23867,7 @@ mod tests {
                 &plan.package,
                 allowlist,
             )),
-            CandidateGraphEvidenceOutcome::Unknown(unknown) => Ok(unknown),
+            CandidateGraphEvidenceOutcome::Unknown { outcome, .. } => Ok(outcome),
         }
     }
 
@@ -23892,6 +23968,220 @@ mod tests {
             build_cycle_gate_outcome(&gateway, &factory_plan_with_instance(""), None, "foo", &[])
                 .unwrap();
         assert_eq!(outcome, CheckOutcome::Pass);
+    }
+
+    #[test]
+    fn build_cycle_gate_falls_back_to_aarch64_graph() {
+        // An aarch64-only instance carries no standard/x86_64
+        // graph cell: the target graph and candidate entry are
+        // read on aarch64 instead, on one arch, never pooled.
+        let mut gateway = FakeObsGateway::new();
+        gateway.build_dependencies_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "standard".to_string(),
+                "x86_64".to_string(),
+                None,
+            ),
+            Err(GeectlError::new(
+                ErrorKind::NotFound,
+                "no standard repository".to_string(),
+            )),
+        );
+        gateway.build_dependencies_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "standard".to_string(),
+                "aarch64".to_string(),
+                None,
+            ),
+            Ok(vec![cycle_pkg("foo", &[]), cycle_pkg("bar", &["foo"])]),
+        );
+        gateway.build_dependencies_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "openSUSE_Factory".to_string(),
+                "aarch64".to_string(),
+                Some("foo".to_string()),
+            ),
+            Ok(Vec::new()),
+        );
+        gateway.build_dependencies_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "openSUSE_Tumbleweed".to_string(),
+                "aarch64".to_string(),
+                Some("foo".to_string()),
+            ),
+            Ok(vec![cycle_pkg("foo", &["bar"])]),
+        );
+        let outcome =
+            build_cycle_gate_outcome(&gateway, &factory_plan_with_instance(""), None, "foo", &[])
+                .unwrap();
+        assert!(
+            matches!(outcome, CheckOutcome::Fail { .. }),
+            "aarch64 graph must judge the closing cycle: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn build_cycle_gate_readable_x86_64_graph_never_falls_back() {
+        // A readable non-empty x86_64 target graph stands even
+        // when the x86_64 candidate entry cannot be read or
+        // lists the build package twice: a clean aarch64 read
+        // must not mask that Unknown.
+        let gateway_with_clean_aarch64 = || {
+            let mut gateway = FakeObsGateway::new();
+            for arch in ["x86_64", "aarch64"] {
+                gateway.build_dependencies_by_key.insert(
+                    (
+                        "openSUSE:Factory".to_string(),
+                        "standard".to_string(),
+                        arch.to_string(),
+                        None,
+                    ),
+                    Ok(vec![cycle_pkg("foo", &[]), cycle_pkg("bar", &["foo"])]),
+                );
+            }
+            gateway.build_dependencies_by_key.insert(
+                (
+                    "home:scarabeus_iv".to_string(),
+                    "openSUSE_Factory".to_string(),
+                    "aarch64".to_string(),
+                    Some("foo".to_string()),
+                ),
+                Ok(vec![cycle_pkg("foo", &[])]),
+            );
+            gateway
+        };
+        // No x86_64 candidate entry in any repository.
+        let mut gateway = gateway_with_clean_aarch64();
+        for repository in ["openSUSE_Factory", "openSUSE_Tumbleweed", "standard"] {
+            gateway.build_dependencies_by_key.insert(
+                (
+                    "home:scarabeus_iv".to_string(),
+                    repository.to_string(),
+                    "x86_64".to_string(),
+                    Some("foo".to_string()),
+                ),
+                Ok(Vec::new()),
+            );
+        }
+        let outcome =
+            build_cycle_gate_outcome(&gateway, &factory_plan_with_instance(""), None, "foo", &[])
+                .unwrap();
+        let CheckOutcome::Unknown { reason } = &outcome else {
+            panic!("unread x86_64 candidate entry must stay Unknown: {outcome:?}");
+        };
+        assert!(reason.contains("name no foo"), "{reason}");
+        // Duplicate x86_64 candidate entry.
+        let mut gateway = gateway_with_clean_aarch64();
+        gateway.build_dependencies_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "openSUSE_Factory".to_string(),
+                "x86_64".to_string(),
+                Some("foo".to_string()),
+            ),
+            Ok(vec![cycle_pkg("foo", &[]), cycle_pkg("foo", &[])]),
+        );
+        let outcome =
+            build_cycle_gate_outcome(&gateway, &factory_plan_with_instance(""), None, "foo", &[])
+                .unwrap();
+        let CheckOutcome::Unknown { reason } = &outcome else {
+            panic!("duplicate x86_64 candidate entry must stay Unknown: {outcome:?}");
+        };
+        assert!(reason.contains("list foo 2 times"), "{reason}");
+    }
+
+    #[test]
+    fn build_cycle_gate_partial_aarch64_fallback_still_judges() {
+        // Maintenance filing on an aarch64-only instance: one
+        // target graph has no aarch64 cell, the other reads.
+        // The readable graph's closing cycle fails beside the
+        // unread sibling graph, and an acyclic readable graph
+        // reads Unknown naming the unread one, never Pass.
+        let mut plan = factory_plan_with_instance("");
+        plan.target = Target::Leap {
+            version: "15.6".to_string(),
+        };
+        let target = MaintenanceTarget::Gitea {
+            owner: "pool".to_string(),
+            repo: "foo".to_string(),
+            options: PrCreateOptions::new("me:foo-leap", "slfo-1.2", "foo").unwrap(),
+        };
+        let gateway_with = |candidate_deps: &[&str]| {
+            let mut gateway = FakeObsGateway::new();
+            for project in ["openSUSE:Leap:15.6:Update", "openSUSE:Leap:15.6"] {
+                gateway.build_dependencies_by_key.insert(
+                    (
+                        project.to_string(),
+                        "standard".to_string(),
+                        "x86_64".to_string(),
+                        None,
+                    ),
+                    Err(GeectlError::new(
+                        ErrorKind::NotFound,
+                        "no standard/x86_64 cell".to_string(),
+                    )),
+                );
+            }
+            gateway.build_dependencies_by_key.insert(
+                (
+                    "home:scarabeus_iv".to_string(),
+                    "openSUSE_Leap_15.6_Update".to_string(),
+                    "x86_64".to_string(),
+                    Some("foo".to_string()),
+                ),
+                Err(GeectlError::new(
+                    ErrorKind::NotFound,
+                    "no x86_64 candidate cell".to_string(),
+                )),
+            );
+            gateway.build_dependencies_by_key.insert(
+                (
+                    "openSUSE:Leap:15.6:Update".to_string(),
+                    "standard".to_string(),
+                    "aarch64".to_string(),
+                    None,
+                ),
+                Err(GeectlError::new(
+                    ErrorKind::NotFound,
+                    "no aarch64 cell".to_string(),
+                )),
+            );
+            gateway.build_dependencies_by_key.insert(
+                (
+                    "openSUSE:Leap:15.6".to_string(),
+                    "standard".to_string(),
+                    "aarch64".to_string(),
+                    None,
+                ),
+                Ok(vec![cycle_pkg("foo", &[]), cycle_pkg("bar", &["foo"])]),
+            );
+            gateway.build_dependencies_by_key.insert(
+                (
+                    "home:scarabeus_iv".to_string(),
+                    "openSUSE_Leap_15.6_Update".to_string(),
+                    "aarch64".to_string(),
+                    Some("foo".to_string()),
+                ),
+                Ok(vec![cycle_pkg("foo", candidate_deps)]),
+            );
+            gateway
+        };
+        let gateway = gateway_with(&["bar"]);
+        let outcome = build_cycle_gate_outcome(&gateway, &plan, Some(&target), "foo", &[]).unwrap();
+        assert!(
+            matches!(outcome, CheckOutcome::Fail { .. }),
+            "readable aarch64 graph must judge beside the unread one: {outcome:?}"
+        );
+        let gateway = gateway_with(&[]);
+        let outcome = build_cycle_gate_outcome(&gateway, &plan, Some(&target), "foo", &[]).unwrap();
+        let CheckOutcome::Unknown { reason } = &outcome else {
+            panic!("acyclic readable graph beside unread one: {outcome:?}");
+        };
+        assert!(reason.contains("openSUSE:Leap:15.6:Update"), "{reason}");
     }
 
     #[test]
@@ -24265,21 +24555,23 @@ mod tests {
         // evidence read itself is Unknown for both legs.
         let mut gateway = FakeObsGateway::new();
         for repository in ["openSUSE_Factory", "openSUSE_Tumbleweed", "standard"] {
-            gateway.build_dependencies_by_key.insert(
-                (
-                    "home:scarabeus_iv".to_string(),
-                    repository.to_string(),
-                    "x86_64".to_string(),
-                    Some("foo".to_string()),
-                ),
-                Ok(Vec::new()),
-            );
+            for arch in ["x86_64", "aarch64"] {
+                gateway.build_dependencies_by_key.insert(
+                    (
+                        "home:scarabeus_iv".to_string(),
+                        repository.to_string(),
+                        arch.to_string(),
+                        Some("foo".to_string()),
+                    ),
+                    Ok(Vec::new()),
+                );
+            }
         }
         let unknown =
             match candidate_graph_evidence(&gateway, &factory_plan_with_instance(""), None, "foo")
                 .unwrap()
             {
-                CandidateGraphEvidenceOutcome::Unknown(unknown) => unknown,
+                CandidateGraphEvidenceOutcome::Unknown { outcome, .. } => outcome,
                 CandidateGraphEvidenceOutcome::Read(_) => panic!("expected Unknown evidence"),
             };
         assert!(
@@ -24295,15 +24587,17 @@ mod tests {
         // both legs sharing the evidence read Unknown and no
         // whatdependson query runs over an unproven drop set.
         let mut gateway = FakeObsGateway::new();
-        gateway.build_dependencies_by_key.insert(
-            (
-                "openSUSE:Factory".to_string(),
-                "standard".to_string(),
-                "x86_64".to_string(),
-                None,
-            ),
-            Ok(Vec::new()),
-        );
+        for arch in ["x86_64", "aarch64"] {
+            gateway.build_dependencies_by_key.insert(
+                (
+                    "openSUSE:Factory".to_string(),
+                    "standard".to_string(),
+                    arch.to_string(),
+                    None,
+                ),
+                Ok(Vec::new()),
+            );
+        }
         gateway.build_dependencies_by_key.insert(
             (
                 "home:scarabeus_iv".to_string(),

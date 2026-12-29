@@ -44,11 +44,16 @@
 //! wiring). Other repositories and architectures are not
 //! judged by this leg, and no claim is made over them: an
 //! arch-conditional cycle that exists only on, say, aarch64
-//! passes this leg. That bound is conscious — widening needs
-//! per-arch candidate evidence plus absent-arch semantics (a
-//! target with no aarch64 cell must not read Unknown forever),
-//! which this leg does not have; the one judged cell is the
-//! cell every target carries.
+//! passes this leg when a non-empty x86_64 graph is readable.
+//! When no non-empty x86_64 graph is readable at all — an
+//! aarch64-only instance carries no such cell — the same
+//! repository on aarch64 is judged instead, target graph and
+//! candidate entry from one arch, never pooled, a partial
+//! aarch64 read judging under the same partial discipline. A
+//! readable non-empty x86_64 graph stands even beside an
+//! unread one and even when its candidate entry cannot be
+//! read: that failure stays Unknown, never swapped for the
+//! other arch.
 
 use crate::gates::CheckOutcome;
 use geectl::obs::PackageDeps;

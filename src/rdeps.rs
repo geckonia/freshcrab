@@ -41,18 +41,20 @@
 //! are not daemon evidence here and no claim is made over
 //! them. The gate leg's derivation is deliberately narrower
 //! than its judging: dropped names derive only from the
-//! `standard`/`x86_64` target graphs and the candidate entry
-//! read on `x86_64` (the worker's candidate graph evidence,
-//! shared with `crate::build_cycle`). A name the target
-//! provides only outside that cell — an aarch64-only or
-//! non-`standard`-repository subpackage — derives no drop,
-//! and a target entry absent from a populated graph reads
-//! as a package new to the target, so neither is judged
-//! even when dependents exist in judged cells; an empty
-//! target graph is missing evidence and reads Unknown,
-//! never a new package. Widening needs
-//! per-arch candidate evidence plus absent-arch semantics,
-//! which this leg does not have.
+//! `standard` target graphs and the candidate entry on the
+//! judged arch — `x86_64` where a non-empty `x86_64` graph
+//! is readable, else `aarch64` (the worker's candidate graph
+//! evidence, shared with `crate::build_cycle`; one arch,
+//! never pooled). A name the target provides only outside
+//! that cell — a subpackage only on the other arch or in a
+//! non-`standard` repository — derives no drop, and a target
+//! entry absent from a populated graph reads as a package
+//! new to the target, so neither is judged even when
+//! dependents exist in judged cells; an empty target graph
+//! is missing evidence and reads Unknown, never a new
+//! package. Judging every arch at once would need per-arch
+//! candidate evidence plus absent-arch semantics, which
+//! this leg does not have.
 //!
 //! Fail-closed: an unread meta, no repository cell on a judged
 //! arch in the meta, or an unread cell reads Unknown, never
