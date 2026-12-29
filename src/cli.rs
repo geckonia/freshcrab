@@ -257,6 +257,50 @@ pub enum Commands {
         package: String,
     },
 
+    /// run one releaser decision (accept, decline, supersede, or rebuild) through its gates and record the outcome in the audit trail beside the queue store; the config releaser_mode governs (disabled refuses, dry-run would-does, live executes gate-passing decline, supersede, and rebuild; accept refuses until the merged-repo gates are wired), and the global dry-run default caps live at dry-run with the shadow audit trail — pass --live before releaser for live execution (--live is a top-level flag, not a releaser flag)
+    #[command(args_override_self = true)]
+    Releaser {
+        /// path to config.yaml (default: config.yaml, or the top-level --config when given before releaser)
+        #[arg(long, value_name = "path")]
+        config: Option<String>,
+
+        /// the geectl instance alias to judge and execute against (default: the default instance)
+        #[arg(long, value_name = "instance")]
+        instance: Option<String>,
+
+        /// the decision: accept, decline, supersede, or rebuild
+        #[arg(value_name = "decision")]
+        decision: String,
+
+        /// the submit request id (accept, decline, supersede)
+        #[arg(long, value_name = "id")]
+        request: Option<String>,
+
+        /// why the request is declined (decline, required)
+        #[arg(long, value_name = "reason")]
+        reason: Option<String>,
+
+        /// the newer request that replaces it (supersede, required)
+        #[arg(long = "by", value_name = "id")]
+        superseded_by: Option<String>,
+
+        /// the project holding the package (rebuild)
+        #[arg(long, value_name = "project")]
+        project: Option<String>,
+
+        /// the package to rebuild (rebuild)
+        #[arg(long, value_name = "package")]
+        package: Option<String>,
+
+        /// the repository of the cell to rebuild (rebuild)
+        #[arg(long, value_name = "repository")]
+        repository: Option<String>,
+
+        /// the architecture of the cell to rebuild (rebuild)
+        #[arg(long, value_name = "arch")]
+        arch: Option<String>,
+    },
+
     /// record a human decision on an escalated update-queue item and unpark it: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step; dry-run by default records in the shadow preview, pass --live before decide to write live (--live is a top-level flag, not a decide flag)
     Decide {
         /// the package whose escalated entry the decision answers
@@ -1532,6 +1576,37 @@ mod tests {
             }
             _ => panic!("expected the clear-backoff subcommand"),
         }
+    }
+
+    #[test]
+    fn releaser_subcommand_args_parse() {
+        let cli = Cli::try_parse_from([
+            "freshcrab",
+            "--live",
+            "releaser",
+            "decline",
+            "--request",
+            "123",
+            "--reason",
+            "does not build",
+        ])
+        .unwrap();
+        assert!(cli.live);
+        match cli.command {
+            Some(Commands::Releaser {
+                decision,
+                request,
+                reason,
+                ..
+            }) => {
+                assert_eq!(decision, "decline");
+                assert_eq!(request.as_deref(), Some("123"));
+                assert_eq!(reason.as_deref(), Some("does not build"));
+            }
+            _ => panic!("expected the releaser subcommand"),
+        }
+        let help = Cli::try_parse_from(["freshcrab", "releaser", "--help"]).unwrap_err();
+        assert!(help.to_string().contains("before releaser"), "{help}");
     }
 
     #[test]

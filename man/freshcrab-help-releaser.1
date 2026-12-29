@@ -1,0 +1,9 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH freshcrab-help-releaser 1  "freshcrab-help-releaser 0.2.2" 
+.SH NAME
+freshcrab\-help\-releaser \- run one releaser decision (accept, decline, supersede, or rebuild) through its gates and record the outcome in the audit trail beside the queue store; the config releaser_mode governs (disabled refuses, dry\-run would\-does, live executes gate\-passing decline, supersede, and rebuild; accept refuses until the merged\-repo gates are wired), and the global dry\-run default caps live at dry\-run with the shadow audit trail — pass \-\-live before releaser for live execution (\-\-live is a top\-level flag, not a releaser flag)
+.SH SYNOPSIS
+\fBfreshcrab help releaser\fR 
+.SH DESCRIPTION
+run one releaser decision (accept, decline, supersede, or rebuild) through its gates and record the outcome in the audit trail beside the queue store; the config releaser_mode governs (disabled refuses, dry\-run would\-does, live executes gate\-passing decline, supersede, and rebuild; accept refuses until the merged\-repo gates are wired), and the global dry\-run default caps live at dry\-run with the shadow audit trail — pass \-\-live before releaser for live execution (\-\-live is a top\-level flag, not a releaser flag)

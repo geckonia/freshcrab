@@ -52,6 +52,9 @@ _freshcrab() {
             freshcrab,record-verdict)
                 cmd="freshcrab__subcmd__record__subcmd__verdict"
                 ;;
+            freshcrab,releaser)
+                cmd="freshcrab__subcmd__releaser"
+                ;;
             freshcrab,status)
                 cmd="freshcrab__subcmd__status"
                 ;;
@@ -96,6 +99,9 @@ _freshcrab() {
                 ;;
             freshcrab__subcmd__help,record-verdict)
                 cmd="freshcrab__subcmd__help__subcmd__record__subcmd__verdict"
+                ;;
+            freshcrab__subcmd__help,releaser)
+                cmd="freshcrab__subcmd__help__subcmd__releaser"
                 ;;
             freshcrab__subcmd__help,status)
                 cmd="freshcrab__subcmd__help__subcmd__status"
@@ -245,7 +251,7 @@ _freshcrab() {
 
     case "${cmd}" in
         freshcrab)
-            opts="-h -V --config --packages --packages-file --maintainer --queue --review-ruleset --review-decide --dry-run --live --testing --no-testing --help --version hygiene daemon status clear-backoff decide record-verdict heartbeat event claim forward-check gate-stamp-identity record-tokens worker-obs worker-egress-proxy help"
+            opts="-h -V --config --packages --packages-file --maintainer --queue --review-ruleset --review-decide --dry-run --live --testing --no-testing --help --version hygiene daemon status clear-backoff releaser decide record-verdict heartbeat event claim forward-check gate-stamp-identity record-tokens worker-obs worker-egress-proxy help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -635,7 +641,7 @@ _freshcrab() {
             return 0
             ;;
         freshcrab__subcmd__help)
-            opts="hygiene daemon status clear-backoff decide record-verdict heartbeat event claim forward-check gate-stamp-identity record-tokens worker-obs worker-egress-proxy help"
+            opts="hygiene daemon status clear-backoff releaser decide record-verdict heartbeat event claim forward-check gate-stamp-identity record-tokens worker-obs worker-egress-proxy help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -803,6 +809,20 @@ _freshcrab() {
             return 0
             ;;
         freshcrab__subcmd__help__subcmd__record__subcmd__verdict)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        freshcrab__subcmd__help__subcmd__releaser)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -1162,6 +1182,68 @@ _freshcrab() {
                     return 0
                     ;;
                 --stamp-key)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --packages)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --packages-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --maintainer)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        freshcrab__subcmd__releaser)
+            opts="-h --config --instance --request --reason --by --project --package --repository --arch --packages --packages-file --maintainer --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --config)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --request)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --reason)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --by)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --project)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --package)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --repository)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --arch)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

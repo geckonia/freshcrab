@@ -1,0 +1,52 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH freshcrab-releaser 1  "freshcrab-releaser 0.2.2" 
+.SH NAME
+freshcrab\-releaser \- run one releaser decision (accept, decline, supersede, or rebuild) through its gates and record the outcome in the audit trail beside the queue store; the config releaser_mode governs (disabled refuses, dry\-run would\-does, live executes gate\-passing decline, supersede, and rebuild; accept refuses until the merged\-repo gates are wired), and the global dry\-run default caps live at dry\-run with the shadow audit trail — pass \-\-live before releaser for live execution (\-\-live is a top\-level flag, not a releaser flag)
+.SH SYNOPSIS
+\fBfreshcrab releaser\fR [\fB\-\-config\fR] [\fB\-\-instance\fR] [\fB\-\-packages\fR] [\fB\-\-packages\-file\fR] [\fB\-\-request\fR] [\fB\-\-maintainer\fR] [\fB\-\-reason\fR] [\fB\-\-by\fR] [\fB\-\-project\fR] [\fB\-\-package\fR] [\fB\-\-repository\fR] [\fB\-\-arch\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIdecision\fR> 
+.SH DESCRIPTION
+run one releaser decision (accept, decline, supersede, or rebuild) through its gates and record the outcome in the audit trail beside the queue store; the config releaser_mode governs (disabled refuses, dry\-run would\-does, live executes gate\-passing decline, supersede, and rebuild; accept refuses until the merged\-repo gates are wired), and the global dry\-run default caps live at dry\-run with the shadow audit trail — pass \-\-live before releaser for live execution (\-\-live is a top\-level flag, not a releaser flag)
+.SH OPTIONS
+.TP
+\fB\-\-config\fR \fI<path>\fR
+path to config.yaml (default: config.yaml, or the top\-level \-\-config when given before releaser)
+.TP
+\fB\-\-instance\fR \fI<instance>\fR
+the geectl instance alias to judge and execute against (default: the default instance)
+.TP
+\fB\-\-packages\fR \fI<pkg>\fR
+check only these packages (overrides the config list). Repeatable; each use takes one package. Global: available after a subcommand too (`status \-\-packages foo`)
+.TP
+\fB\-\-packages\-file\fR \fI<path>\fR
+check only the packages listed in the file (one per line, `#` comments, blank lines skipped). Combines with \-\-packages; conflicts with \-\-maintainer. Global: available after a subcommand too
+.TP
+\fB\-\-request\fR \fI<id>\fR
+the submit request id (accept, decline, supersede)
+.TP
+\fB\-\-maintainer\fR \fI<login>\fR
+check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with \-\-packages and \-\-packages\-file. Global: available after a subcommand too
+.TP
+\fB\-\-reason\fR \fI<reason>\fR
+why the request is declined (decline, required)
+.TP
+\fB\-\-by\fR \fI<id>\fR
+the newer request that replaces it (supersede, required)
+.TP
+\fB\-\-project\fR \fI<project>\fR
+the project holding the package (rebuild)
+.TP
+\fB\-\-package\fR \fI<package>\fR
+the package to rebuild (rebuild)
+.TP
+\fB\-\-repository\fR \fI<repository>\fR
+the repository of the cell to rebuild (rebuild)
+.TP
+\fB\-\-arch\fR \fI<arch>\fR
+the architecture of the cell to rebuild (rebuild)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIdecision\fR>
+the decision: accept, decline, supersede, or rebuild

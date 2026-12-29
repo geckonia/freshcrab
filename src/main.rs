@@ -53,6 +53,24 @@ use std::process::ExitCode;
 /// — to the decide arm below, after the config load and dry-run
 /// resolve. The instance keeps omitted distinct from the explicit
 /// empty string (the default instance).
+/// The `releaser` subcommand's args (config, instance,
+/// decision kind, request, reason, superseded-by, project,
+/// package, repository, arch), carried from detection to
+/// the releaser arm after the config load and dry-run
+/// resolve.
+type ReleaserArgs = (
+    Option<String>,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 type DecideArgs = (
     String,
     String,
@@ -954,6 +972,50 @@ fn main() -> ExitCode {
         }
         clear_backoff_package = Some(package.clone());
     }
+    // The releaser subcommand is detected before the hygiene
+    // branch (which moves `cli.command`): it runs one typed
+    // release decision through its gates and records the
+    // outcome in the audit trail beside the queue store.
+    // `--queue` names that store and `--live` / `--dry-run`
+    // set the global boundary like the one-shot path; scope,
+    // ruleset, review-decide, and testing flags do not apply.
+    let mut releaser_args: Option<ReleaserArgs> = None;
+    if let Some(freshcrab::cli::Commands::Releaser {
+        config,
+        instance,
+        decision,
+        request,
+        reason,
+        superseded_by,
+        project,
+        package,
+        repository,
+        arch,
+    }) = &cli.command
+    {
+        if let Some(code) = refuse_operator_unused(
+            &matches,
+            "releaser",
+            "the decision answers one request or package",
+            "the decision reads no ruleset",
+            "the decision records in the releaser audit trail",
+            "the decision files nothing",
+        ) {
+            return code;
+        }
+        releaser_args = Some((
+            config.clone(),
+            instance.clone(),
+            decision.clone(),
+            request.clone(),
+            reason.clone(),
+            superseded_by.clone(),
+            project.clone(),
+            package.clone(),
+            repository.clone(),
+            arch.clone(),
+        ));
+    }
     // The record-verdict subcommand is detected before the hygiene
     // branch (which moves `cli.command`): it stages a verdict grade
     // on a review record, like --review-decide records a decision,
@@ -1441,6 +1503,7 @@ fn main() -> ExitCode {
     let config_path = daemon_config
         .as_ref()
         .and_then(|c| c.clone())
+        .or_else(|| releaser_args.as_ref().and_then(|args| args.0.clone()))
         .unwrap_or(cli.config);
     let mut packages = cli.packages;
     let packages_file = cli.packages_file;
@@ -1643,6 +1706,17 @@ fn main() -> ExitCode {
     if let Err(e) = config.validate_targets(testing.enabled()) {
         eprintln!("{e}");
         return ExitCode::from(1);
+    }
+
+    // One releaser decision (`releaser`): an operator action,
+    // not a pipeline stage, so it runs before the kill switch
+    // like --review-decide. The config mode governs, capped by
+    // the global dry-run boundary; the audit trail sits beside
+    // the queue store, in the shadow fork under a global dry
+    // run. A refused decision exits 1 with the refusal
+    // recorded; a usage error records nothing and exits 2.
+    if let Some(args) = &releaser_args {
+        return run_releaser_cli(args, &config, &queue_path, dry_run.enabled());
     }
 
     // Clear the unreadable waits for one package (clear-backoff):
@@ -3074,6 +3148,93 @@ fn forward_check_downgrade_overrides(
             .map_err(|e| e.to_string())
     } else {
         Ok(Vec::new())
+    }
+}
+
+/// Run one releaser decision: build the typed decision
+/// (usage errors exit 2, recording nothing), resolve the
+/// effective mode, judge and act through the OBS forge
+/// unless disabled, and print the audit record as JSON.
+/// Executed and would-do exit 0; a recorded refusal and
+/// every error exit 1.
+fn run_releaser_cli(
+    args: &ReleaserArgs,
+    config: &freshcrab::config::Config,
+    queue_path: &str,
+    global_dry_run: bool,
+) -> ExitCode {
+    let (
+        _config,
+        instance,
+        kind,
+        request,
+        reason,
+        superseded_by,
+        project,
+        package,
+        repository,
+        arch,
+    ) = args;
+    let decision = match freshcrab::releaser::operator_decision(
+        kind,
+        request.as_deref(),
+        reason.as_deref(),
+        superseded_by.as_deref(),
+        project.as_deref(),
+        package.as_deref(),
+        repository.as_deref(),
+        arch.as_deref(),
+    ) {
+        Ok(decision) => decision,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(2);
+        }
+    };
+    let mode = config.releaser_mode.effective(global_dry_run);
+    let audit_path = freshcrab::releaser::audit_path_for_mode(queue_path, global_dry_run);
+    let recorded_at = now_unix();
+    let record = if mode == freshcrab::releaser::ReleaserMode::Disabled {
+        freshcrab::releaser::run_decision(&audit_path, recorded_at, mode, decision, None)
+    } else {
+        let geectl_http = match build_geectl_http() {
+            Ok(client) => client,
+            Err(e) => {
+                eprintln!("cannot build the OBS HTTP client: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let scan = match enumerate_instances() {
+            Ok(scan) => scan,
+            Err(e) => {
+                eprintln!("cannot enumerate geectl instances: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let (_label, obs) = match resolve_instance_obs_client(&geectl_http, &scan, instance) {
+            Ok(resolved) => resolved,
+            Err((code, message)) => {
+                eprintln!("{message}");
+                return ExitCode::from(code);
+            }
+        };
+        freshcrab::releaser::run_decision(&audit_path, recorded_at, mode, decision, Some(&obs))
+    };
+    match record {
+        Ok(record) => {
+            println!(
+                "{}",
+                serde_json::to_string(&record).unwrap_or_else(|_| "{}".to_string())
+            );
+            match record.outcome {
+                freshcrab::releaser::DecisionOutcome::Refused { .. } => ExitCode::from(1),
+                _ => ExitCode::from(0),
+            }
+        }
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::from(1)
+        }
     }
 }
 
