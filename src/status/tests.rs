@@ -2220,6 +2220,27 @@ fn lock_staleness_label_names_stale_and_reclaimable_with_ages() {
 }
 
 #[test]
+fn lock_staleness_suffix_renders_label_as_row_suffix() {
+    // A live lock adds nothing to its in-progress row; a stale
+    // or reclaimable lock appends the label after an em dash,
+    // so the row itself carries the staleness signal.
+    let now = 1_000_000;
+    let mut lock = ItemLock::new("worker", now - 60);
+    assert_eq!(lock_staleness_suffix(&lock, now), "");
+    lock.last_progress_at = (now - 45 * 60).to_string();
+    assert_eq!(
+        lock_staleness_suffix(&lock, now),
+        " — stale lock (no progress for 45m)"
+    );
+    lock.locked_at = (now - 3 * 3600).to_string();
+    lock.last_progress_at = (now - 2 * 3600).to_string();
+    assert_eq!(
+        lock_staleness_suffix(&lock, now),
+        " — reclaimable lock (held 3h, no progress for 2h)"
+    );
+}
+
+#[test]
 fn in_progress_section_lists_locked_items_with_step_and_refs() {
     // The section pins against a canned store: a locked entry
     // and a locked record render with the holder, the step
