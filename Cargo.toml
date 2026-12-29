@@ -152,14 +152,6 @@ rpm = { version = "0.30.2", default-features = false, features = [
     "zstd-compression",
     "bzip2-compression",
 ] }
-# Payload-claim guard for the same leg: legacy cpio
-# entry claims are scanned through the decompressor
-# before the streaming reader allocates from a claimed
-# entry name size. Same crates/features the rpm crate
-# already pulls, no new transitive crate.
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-bzip2 = "0.6"
-liblzma = "0.4"
 # ELF dynamic-symbol parsing for the same leg: the object
 # crate's unified read API over the extracted libraries,
 # ELF only. Its one transitive dependency (memchr) is
