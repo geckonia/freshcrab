@@ -639,7 +639,7 @@ pub fn render_dashboard(
 /// The releaser tab: the configured mode and what execution
 /// does under it, from the same status wording the CLI
 /// serves, plus the audit decision list as published.
-/// Decisions are typed; none executes, and the tab offers
+/// Decisions are typed and gate-bound; the tab offers
 /// no action the daemon would refuse. An audit trail the
 /// daemon did not serve, could not read, or has not
 /// recorded into each read as what they are — never as
@@ -649,13 +649,15 @@ fn render_releaser_section(config: &Config, audit: Option<&ReleaserAuditDto>) ->
     let execution = match mode {
         freshcrab::releaser::ReleaserMode::Disabled => "refused (role disabled)",
         freshcrab::releaser::ReleaserMode::DryRun => "dry-run only (would-do, no writes)",
-        freshcrab::releaser::ReleaserMode::Live => "refused (live execution not proven)",
+        freshcrab::releaser::ReleaserMode::Live => {
+            "live (gate-passing decline, supersede, rebuild execute; accept refuses until the merged-repo gates are wired)"
+        }
     };
     let mut out = format!(
         "<h2>Releaser</h2>\n<dl><dt>Role</dt><dd>releaser</dd>\
          <dt>Mode</dt><dd>{}</dd><dt>Execution</dt><dd>{execution}</dd>\
          <dt>Decisions</dt><dd>accept, decline, supersede, rebuild \
-         (typed, not executed)</dd></dl>\n<h3>Audit</h3>\n",
+         (typed, gate-bound, audited)</dd></dl>\n<h3>Audit</h3>\n",
         mode.label(),
     );
     let Some(audit) = audit else {
@@ -2542,7 +2544,7 @@ mod releaser_tab_tests {
             "{section}"
         );
         assert!(section.contains("refused (role disabled)"), "{section}");
-        assert!(section.contains("not executed"), "{section}");
+        assert!(section.contains("gate-bound, audited"), "{section}");
         assert!(section.contains("<h3>Audit</h3>"), "{section}");
         // Not served is its own state, never an empty trail.
         assert!(
