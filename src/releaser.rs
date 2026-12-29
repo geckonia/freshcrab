@@ -1,27 +1,24 @@
 //! The releaser role: staging accept, decline, supersede, and
-//! rebuild decisions as typed data.
+//! rebuild decisions as typed data, judged by named gates and
+//! recorded in an audit trail.
 //!
-//! Scaffold only. The role exists beside the updater and the
-//! maintainer so config, status, and decision types have one
-//! home, but no decision executes: the mode is disabled by
-//! default, dry-run records a would-do line only when every
-//! gate verdict passed, and live mode refuses at config load
-//! and again in [`execute`]. There is no OBS client in this
-//! module, so a decision cannot reach a forge from here.
-//! [`judge_and_record`] is the one caller seam a decision
-//! path records through: it judges under the gate verdicts
-//! and appends the audit record; invalid data and an
-//! unreadable trail refuse before anything is written, and
-//! a write or fsync failure after that may leave the record
-//! written, whole or torn, with its durability unconfirmed,
-//! reported as an error, never a clean no-record. No daemon
-//! decision source calls it yet, and the gate checks
-//! themselves are unproven seams, tracked from the releaser
-//! issue; nothing here claims them.
+//! The initial version: an operator decision producer
+//! ([`run_decision`], driven by the `releaser` subcommand)
+//! judges the gates it can read from the forge, records every
+//! outcome through [`judge_and_record`], and executes through
+//! the [`ReleaserForge`] seam only in live mode with every
+//! required gate passing. Accept additionally requires the
+//! merged-repo gates (installcheck, build cycles, duplicated
+//! binaries, downgrade guard); their evidence is not wired to
+//! a request yet, so an accept judges not-proven and refuses
+//! in every mode until that wiring lands. Decline, supersede,
+//! and rebuild judge from forge state reads and execute live
+//! when their gates pass. Disabled refuses without forge
+//! contact; dry-run records a would-do line and writes
+//! nothing to the forge.
 //! Deserializing a mode or a decision authorizes nothing:
-//! config load still refuses live, and [`execute`] still
-//! refuses live and invalid data, however the values were
-//! constructed.
+//! [`execute`] and [`run_decision`] still judge mode, gates,
+//! and decision shape however the values were constructed.
 
 use std::fmt;
 use std::io::{Read as _, Write as _};
@@ -55,13 +52,12 @@ impl Role {
 
 /// How far the releaser role may go. Disabled is the
 /// default and refuses every decision. Dry-run turns a
-/// decision every gate passed into a would-do line — a
-/// failed or unproven gate refuses — and writes nothing
-/// itself; recording that outcome is [`judge_and_record`]'s
-/// audit append. Live is named so the refusal is typed,
-/// not a missing variant:
-/// config load refuses it and [`execute`] refuses it, until
-/// execution is proven and the refusal is lifted in code.
+/// decision every required gate passed into a would-do
+/// line — a failed, unproven, or missing gate refuses —
+/// and writes nothing to the forge. Live executes through
+/// [`run_decision`] only when every required gate passed;
+/// [`execute`] alone never touches a forge. Recording the
+/// outcome is [`judge_and_record`]'s audit append.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
 )]
@@ -99,17 +95,12 @@ impl ReleaserMode {
         }
     }
 
-    /// Refuse a mode config may not carry. Live execution
-    /// is not proven, so a config asking for it fails at
-    /// load instead of starting a daemon that claims a
-    /// release authority it cannot exercise.
+    /// Refuse a mode config may not carry. Every mode is
+    /// carriable: live is an explicit operator opt-in, and
+    /// execution still refuses unless every required gate
+    /// for the decision passed.
     pub fn validate_config(self) -> Result<(), String> {
-        match self {
-            ReleaserMode::Disabled | ReleaserMode::DryRun => Ok(()),
-            ReleaserMode::Live => {
-                Err("live releaser execution is not proven; use disabled or dry-run".to_string())
-            }
-        }
+        Ok(())
     }
 
     /// Permissiveness rank for the config reload boundary:
@@ -160,12 +151,19 @@ pub enum ReleaserDecision {
         /// The request that replaces it.
         superseded_by: String,
     },
-    /// Trigger a rebuild of one package in one project.
+    /// Trigger a rebuild of one package in one project
+    /// cell. The repository and arch name the cell the
+    /// forge rebuilds; a rebuild without them names no
+    /// build to trigger.
     Rebuild {
         /// The project holding the package.
         project: String,
         /// The package to rebuild.
         package: String,
+        /// The repository of the cell to rebuild.
+        repository: String,
+        /// The architecture of the cell to rebuild.
+        arch: String,
     },
 }
 
@@ -255,9 +253,16 @@ impl ReleaserDecision {
                 }
                 Ok(())
             }
-            ReleaserDecision::Rebuild { project, package } => {
+            ReleaserDecision::Rebuild {
+                project,
+                package,
+                repository,
+                arch,
+            } => {
                 id("project", project)?;
-                id("package", package)
+                id("package", package)?;
+                id("repository", repository)?;
+                id("arch", arch)
             }
         }
     }
@@ -283,21 +288,87 @@ impl ReleaserDecision {
                 request,
                 superseded_by,
             } => format!("releaser would supersede request {request} with {superseded_by}"),
-            ReleaserDecision::Rebuild { project, package } => {
-                format!("releaser would rebuild {package} in {project}")
+            ReleaserDecision::Rebuild {
+                project,
+                package,
+                repository,
+                arch,
+            } => {
+                format!(
+                    "releaser would rebuild {package} in {project} ({repository}/{arch})"
+                )
             }
         }
     }
 }
 
-/// Why a decision did not execute. Every variant is a
-/// refusal: there is no executed outcome to construct.
+impl ReleaserDecision {
+    /// The executed line the audit trail records after the
+    /// forge accepted the decision. Crate-private like
+    /// [`ReleaserDecision::plan_line`]: only the execution
+    /// path and the audit consistency check derive it.
+    pub(crate) fn executed_line(&self) -> String {
+        match self {
+            ReleaserDecision::Accept { request } => {
+                format!("releaser accepted request {request}")
+            }
+            ReleaserDecision::Decline { request, reason } => {
+                format!(
+                    "releaser declined request {request}: {}",
+                    reason.trim()
+                )
+            }
+            ReleaserDecision::Supersede {
+                request,
+                superseded_by,
+            } => format!("releaser superseded request {request} with {superseded_by}"),
+            ReleaserDecision::Rebuild {
+                project,
+                package,
+                repository,
+                arch,
+            } => {
+                format!(
+                    "releaser rebuilt {package} in {project} ({repository}/{arch})"
+                )
+            }
+        }
+    }
+
+    /// The gates a decision must carry, all passing, before
+    /// it may would-do or execute. Accept carries the
+    /// merged-repo inventory; the other decisions judge
+    /// from forge state. A missing required gate refuses
+    /// as not proven, never as judged.
+    pub fn required_gates(&self) -> &'static [&'static str] {
+        match self {
+            ReleaserDecision::Accept { .. } => &[
+                "request-state",
+                "installcheck",
+                "build-cycles",
+                "duplicated-binaries",
+                "downgrade-guard",
+            ],
+            ReleaserDecision::Decline { .. } => &["request-state"],
+            ReleaserDecision::Supersede { .. } => {
+                &["request-state", "superseding-request-state"]
+            }
+            ReleaserDecision::Rebuild { .. } => &["rebuild-target"],
+        }
+    }
+}
+
+/// Why a decision did not execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReleaserRefusal {
     /// The role is disabled, the default.
     Disabled,
-    /// Live execution is not proven.
-    NotProven,
+    /// Execution through the forge failed; the detail is
+    /// the forge error. The decision may or may not have
+    /// landed — the forge error is the only evidence, so
+    /// the outcome records as a refusal naming it, never
+    /// as executed.
+    ForgeFailed(String),
     /// A gate judged the decision and it failed; the
     /// detail names the gate and its verdict detail.
     GateFailed(String),
@@ -313,8 +384,8 @@ impl fmt::Display for ReleaserRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ReleaserRefusal::Disabled => write!(f, "releaser role is disabled"),
-            ReleaserRefusal::NotProven => {
-                write!(f, "releaser live execution is not proven; refusing")
+            ReleaserRefusal::ForgeFailed(detail) => {
+                write!(f, "releaser forge execution failed: {detail}")
             }
             ReleaserRefusal::GateFailed(detail) => {
                 write!(f, "releaser gate failed: {detail}")
@@ -344,14 +415,16 @@ pub struct ReleaserWouldDo {
 /// `gates`. Pure: no client, no file, no state. Invalid
 /// decision or gate data refuses under every mode, and a
 /// decision judged by no gate refuses as invalid data:
-/// unjudged never reads as judged. Disabled refuses and
-/// live refuses as not proven whatever the gates said.
-/// Dry-run would-does only when every gate passed: a
-/// failed gate refuses as failed and an unproven gate
-/// refuses as not proven, fail first when both stand, so
-/// no would-do line exists for a decision a gate did not
-/// pass. A caller that records the outcome does so
-/// through [`judge_and_record`].
+/// unjudged never reads as judged. Disabled refuses
+/// whatever the gates said. Dry-run and live both require
+/// every required gate present and passing: a missing
+/// required gate refuses as not proven, a failed gate
+/// refuses as failed, and an unproven gate refuses as not
+/// proven, fail first when several stand. The returned
+/// would-do line is the dry-run outcome; in live mode it
+/// is the permission [`run_decision`] executes under, and
+/// nothing here touches a forge. A caller that records
+/// the outcome does so through [`judge_and_record`].
 pub fn execute(
     mode: ReleaserMode,
     decision: &ReleaserDecision,
@@ -361,16 +434,33 @@ pub fn execute(
     validate_gates(gates)?;
     match mode {
         ReleaserMode::Disabled => Err(ReleaserRefusal::Disabled),
-        ReleaserMode::Live => Err(ReleaserRefusal::NotProven),
-        ReleaserMode::DryRun => {
-            for wanted in [GateVerdictKind::Fail, GateVerdictKind::NotProven] {
-                if let Some(gate) = gates.iter().find(|gate| gate.verdict == wanted) {
-                    let detail = format!("{}: {}", gate.gate, gate.detail.trim());
-                    return Err(match wanted {
-                        GateVerdictKind::Fail => ReleaserRefusal::GateFailed(detail),
-                        _ => ReleaserRefusal::GateNotProven(detail),
-                    });
+        ReleaserMode::DryRun | ReleaserMode::Live => {
+            if let Some(gate) = gates
+                .iter()
+                .find(|gate| gate.verdict == GateVerdictKind::Fail)
+            {
+                return Err(ReleaserRefusal::GateFailed(format!(
+                    "{}: {}",
+                    gate.gate,
+                    gate.detail.trim()
+                )));
+            }
+            for required in decision.required_gates() {
+                if !gates.iter().any(|gate| gate.gate == *required) {
+                    return Err(ReleaserRefusal::GateNotProven(format!(
+                        "{required}: required gate verdict missing"
+                    )));
                 }
+            }
+            if let Some(gate) = gates
+                .iter()
+                .find(|gate| gate.verdict == GateVerdictKind::NotProven)
+            {
+                return Err(ReleaserRefusal::GateNotProven(format!(
+                    "{}: {}",
+                    gate.gate,
+                    gate.detail.trim()
+                )));
             }
             Ok(ReleaserWouldDo {
                 line: decision.plan_line(),
@@ -411,11 +501,10 @@ fn validate_gates(gates: &[GateVerdict]) -> Result<(), ReleaserRefusal> {
 }
 
 /// One gate's verdict on a decision, as recorded in the
-/// audit trail. The gates themselves (installcheck, build
-/// cycles, and the rest of the release-tools inventory) are
-/// the execution leaf's work; this type is the shape their
-/// verdicts land in, so a dry-run decision judged today
-/// reads the same after execution exists.
+/// audit trail. [`judge_gates`] produces the verdicts for
+/// the gates it can read; the merged-repo accept gates
+/// judge not-proven there until their evidence is wired
+/// to a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GateVerdictKind {
@@ -490,13 +579,18 @@ impl GateVerdict {
     }
 }
 
-/// What a recorded decision did. There is no executed
-/// variant: until live execution is proven, a decision
-/// would-does in dry-run or refuses, and the audit trail
-/// says exactly that.
+/// What a recorded decision did: executed on the forge
+/// in live mode, a would-do line in dry-run, or a refusal
+/// with its reason. The audit trail says exactly which.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case", tag = "kind", deny_unknown_fields)]
 pub enum DecisionOutcome {
+    /// Live: the forge accepted the decision; the line
+    /// names what executed.
+    Executed {
+        /// The executed line.
+        line: String,
+    },
     /// Dry-run: the would-do line, nothing written to a forge.
     WouldDo {
         /// The would-do line the dry run recorded.
@@ -531,23 +625,38 @@ pub struct AuditRecord {
 
 impl AuditRecord {
     fn validate(&self) -> Result<(), ReleaserRefusal> {
-        // The outcome must be the one `execute` derives for
-        // this mode, decision, and gate verdicts: a record
-        // claiming a would-do while disabled or under a
-        // failed or unproven gate, or a refusal dry-run
-        // would not make, is forged history and refuses.
-        // Invalid decision or gate data refuses here too,
-        // through the same derivation.
-        let expected = match execute(self.mode, &self.decision, &self.gates) {
-            Ok(would) => DecisionOutcome::WouldDo { line: would.line },
-            Err(ReleaserRefusal::Invalid(detail)) => {
-                return Err(ReleaserRefusal::Invalid(detail));
+        // The outcome must be one the mode, decision, and
+        // gate verdicts allow: a would-do only in dry-run
+        // with every required gate passing, an executed
+        // line only in live with every required gate
+        // passing and the line the decision derives, and a
+        // refusal only where judging refuses — or, in live
+        // with gates passing, a forge failure, which only
+        // the forge could have reported. Anything else is
+        // forged history and refuses. Invalid decision or
+        // gate data refuses here too.
+        let judged = execute(self.mode, &self.decision, &self.gates);
+        let allowed = match (&judged, &self.outcome) {
+            (Ok(would), DecisionOutcome::WouldDo { line }) => {
+                self.mode == ReleaserMode::DryRun && *line == would.line
             }
-            Err(refusal) => DecisionOutcome::Refused {
-                reason: refusal.to_string(),
-            },
+            (Ok(_), DecisionOutcome::Executed { line }) => {
+                self.mode == ReleaserMode::Live && *line == self.decision.executed_line()
+            }
+            (Ok(_), DecisionOutcome::Refused { reason }) => {
+                self.mode == ReleaserMode::Live
+                    && reason.starts_with("releaser forge execution failed: ")
+                    && reason.len() > "releaser forge execution failed: ".len()
+            }
+            (Err(ReleaserRefusal::Invalid(detail)), _) => {
+                return Err(ReleaserRefusal::Invalid(detail.clone()));
+            }
+            (Err(refusal), DecisionOutcome::Refused { reason }) => {
+                *reason == refusal.to_string()
+            }
+            _ => false,
         };
-        if self.outcome != expected {
+        if !allowed {
             return Err(ReleaserRefusal::Invalid(
                 "audit outcome does not match the mode and decision".to_string(),
             ));
@@ -557,11 +666,14 @@ impl AuditRecord {
 }
 
 /// Judge `decision` under `mode` with its `gates` verdicts
-/// and return the audit record. Pure: persisting is
-/// [`append_audit_record`]'s step, so a caller records
-/// exactly what it judged. At least one gate verdict is
-/// required; invalid decision or gate data refuses and
-/// records nothing.
+/// and return the audit record for a non-executing
+/// outcome: a dry-run would-do or a refusal. Pure:
+/// persisting is [`append_audit_record`]'s step. A live
+/// decision whose gates pass has no outcome here — it
+/// executes through [`run_decision`], which records the
+/// executed or forge-failed outcome — so that shape
+/// refuses as invalid caller data and records nothing.
+/// Invalid decision or gate data refuses likewise.
 pub fn record_decision(
     recorded_at: u64,
     mode: ReleaserMode,
@@ -569,7 +681,16 @@ pub fn record_decision(
     gates: Vec<GateVerdict>,
 ) -> Result<AuditRecord, ReleaserRefusal> {
     let outcome = match execute(mode, &decision, &gates) {
-        Ok(would) => DecisionOutcome::WouldDo { line: would.line },
+        Ok(would) if mode == ReleaserMode::DryRun => {
+            DecisionOutcome::WouldDo { line: would.line }
+        }
+        Ok(_) => {
+            return Err(ReleaserRefusal::Invalid(
+                "a live decision with passing gates executes through run_decision, \
+                 it does not record a would-do"
+                    .to_string(),
+            ));
+        }
         Err(ReleaserRefusal::Invalid(detail)) => {
             return Err(ReleaserRefusal::Invalid(detail));
         }
@@ -842,6 +963,263 @@ pub fn judge_and_record(
     Ok(record)
 }
 
+
+/// The forge surface a releaser decision judges and
+/// executes through: state reads for the gates, and the
+/// four decision writes. The OBS implementation is
+/// `SshObsClient` in `crate::credential_policy`, over the
+/// geectl typed leaves; tests drive a fake. Errors are
+/// plain strings naming the failure — a read error judges
+/// its gate not-proven, a write error records as a forge
+/// failure, and neither is ever a pass.
+pub trait ReleaserForge {
+    /// The state name of request `request` (`new`,
+    /// `review`, `accepted`, `declined`, `revoked`,
+    /// `superseded`, `deleted`), or why it could not be
+    /// read.
+    fn request_state(&self, request: &str) -> Result<String, String>;
+    /// Whether the rebuild cell exists, or why that could
+    /// not be read.
+    fn rebuild_target(
+        &self,
+        project: &str,
+        package: &str,
+        repository: &str,
+        arch: &str,
+    ) -> Result<bool, String>;
+    /// Execute a gate-passing decision on the forge.
+    fn execute_decision(&self, decision: &ReleaserDecision) -> Result<(), String>;
+}
+
+/// Forge error text bounded and stripped of control and
+/// format characters, so an error carrying newlines or
+/// bidi overrides still records as one auditable detail
+/// instead of refusing the record as invalid data.
+fn clean_forge_error(error: &str) -> String {
+    let categories =
+        icu_properties::CodePointMapData::<icu_properties::props::GeneralCategory>::new();
+    let cleaned: String = error
+        .chars()
+        .filter(|c| {
+            !c.is_control() && categories.get(*c) != icu_properties::props::GeneralCategory::Format
+        })
+        .take(512)
+        .collect();
+    let cleaned = cleaned.trim().to_string();
+    if cleaned.is_empty() {
+        "forge error with no readable detail".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn verdict(gate: &str, kind: GateVerdictKind, detail: String) -> GateVerdict {
+    GateVerdict {
+        gate: gate.to_string(),
+        verdict: kind,
+        detail,
+    }
+}
+
+/// Judge the required gates for `decision` from forge
+/// reads. Request-state gates pass only from a state the
+/// decision may act on; an unreadable request judges
+/// not-proven and a settled one fails. The merged-repo
+/// accept gates judge not-proven: their evidence
+/// (installcheck, build cycles, duplicated binaries,
+/// downgrade guard over the merged repo) is not wired to
+/// a request yet, so an accept refuses fail-closed until
+/// it is. A `None` forge judges every gate not-proven
+/// without contact, for the disabled mode.
+pub fn judge_gates(
+    forge: Option<&dyn ReleaserForge>,
+    decision: &ReleaserDecision,
+) -> Vec<GateVerdict> {
+    let state_gate = |gate: &str, request: &str, allowed: &[&str]| -> GateVerdict {
+        let Some(forge) = forge else {
+            return verdict(
+                gate,
+                GateVerdictKind::NotProven,
+                format!("request {request} state not read: no forge contact"),
+            );
+        };
+        match forge.request_state(request) {
+            Ok(state) if allowed.contains(&state.as_str()) => verdict(
+                gate,
+                GateVerdictKind::Pass,
+                format!("request {request} is {state}"),
+            ),
+            Ok(state) => verdict(
+                gate,
+                GateVerdictKind::Fail,
+                format!("request {request} is {state}, not {}", allowed.join("/")),
+            ),
+            Err(error) => verdict(
+                gate,
+                GateVerdictKind::NotProven,
+                format!(
+                    "request {request} state unreadable: {}",
+                    clean_forge_error(&error)
+                ),
+            ),
+        }
+    };
+    match decision {
+        ReleaserDecision::Accept { request } => {
+            let mut gates = vec![state_gate("request-state", request, &["new", "review"])];
+            for gate in [
+                "installcheck",
+                "build-cycles",
+                "duplicated-binaries",
+                "downgrade-guard",
+            ] {
+                gates.push(verdict(
+                    gate,
+                    GateVerdictKind::NotProven,
+                    "merged-repo evidence is not wired to a request yet".to_string(),
+                ));
+            }
+            gates
+        }
+        ReleaserDecision::Decline { request, .. } => {
+            vec![state_gate("request-state", request, &["new", "review"])]
+        }
+        ReleaserDecision::Supersede {
+            request,
+            superseded_by,
+        } => vec![
+            state_gate(
+                "request-state",
+                request,
+                &["new", "review", "declined"],
+            ),
+            state_gate(
+                "superseding-request-state",
+                superseded_by,
+                &["new", "review", "accepted"],
+            ),
+        ],
+        ReleaserDecision::Rebuild {
+            project,
+            package,
+            repository,
+            arch,
+        } => {
+            let gate = match forge {
+                None => verdict(
+                    "rebuild-target",
+                    GateVerdictKind::NotProven,
+                    format!("{project}/{package} cell not read: no forge contact"),
+                ),
+                Some(forge) => match forge.rebuild_target(project, package, repository, arch) {
+                    Ok(true) => verdict(
+                        "rebuild-target",
+                        GateVerdictKind::Pass,
+                        format!("{project}/{package} builds in {repository}/{arch}"),
+                    ),
+                    Ok(false) => verdict(
+                        "rebuild-target",
+                        GateVerdictKind::Fail,
+                        format!("{project}/{package} has no {repository}/{arch} cell"),
+                    ),
+                    Err(error) => verdict(
+                        "rebuild-target",
+                        GateVerdictKind::NotProven,
+                        format!(
+                            "{project}/{package} cell unreadable: {}",
+                            clean_forge_error(&error)
+                        ),
+                    ),
+                },
+            };
+            vec![gate]
+        }
+    }
+}
+
+/// Run one operator decision end to end: judge its gates,
+/// act under `mode`, and append the audit record at
+/// `path`, returning the record persisted. Disabled
+/// records the refusal without forge contact (`forge` may
+/// be `None` only then; a dry-run or live decision with
+/// no forge judges every gate not-proven and refuses).
+/// Dry-run records the would-do line. Live executes only
+/// with every required gate passing, then records the
+/// executed line; a forge error records as a refusal
+/// naming it. The audit append runs after execution, so
+/// an append failure after a live execution is reported
+/// as an error naming that the decision executed — the
+/// caller reads the trail back before retrying, never
+/// retries blind. Invalid decision data records nothing.
+pub fn run_decision(
+    path: &Path,
+    recorded_at: u64,
+    mode: ReleaserMode,
+    decision: ReleaserDecision,
+    forge: Option<&dyn ReleaserForge>,
+) -> Result<AuditRecord, String> {
+    decision
+        .validate()
+        .map_err(|refusal| refusal.to_string())?;
+    let gates = judge_gates(
+        if mode == ReleaserMode::Disabled {
+            None
+        } else {
+            forge
+        },
+        &decision,
+    );
+    let judged = execute(mode, &decision, &gates);
+    let outcome = match judged {
+        Ok(would) if mode == ReleaserMode::DryRun => {
+            DecisionOutcome::WouldDo { line: would.line }
+        }
+        Ok(_) => {
+            // Live with every required gate passing: the
+            // forge is present, because gates judged
+            // without one are not-proven and refuse above.
+            // Passing gates were read from a forge, so one
+            // is present; refuse rather than panic if a
+            // future gate source breaks that invariant.
+            let Some(forge) = forge else {
+                return Err(
+                    "releaser gates passed without a forge; refusing to execute".to_string()
+                );
+            };
+            match forge.execute_decision(&decision) {
+                Ok(()) => DecisionOutcome::Executed {
+                    line: decision.executed_line(),
+                },
+                Err(error) => DecisionOutcome::Refused {
+                    reason: ReleaserRefusal::ForgeFailed(clean_forge_error(&error)).to_string(),
+                },
+            }
+        }
+        Err(refusal) => DecisionOutcome::Refused {
+            reason: refusal.to_string(),
+        },
+    };
+    let executed = matches!(outcome, DecisionOutcome::Executed { .. });
+    let record = AuditRecord {
+        recorded_at,
+        mode,
+        decision,
+        gates,
+        outcome,
+    };
+    record
+        .validate()
+        .map_err(|refusal| refusal.to_string())?;
+    append_audit_record(path, &record).map_err(|error| {
+        if executed {
+            format!("decision executed on the forge but its audit record failed: {error}")
+        } else {
+            error
+        }
+    })?;
+    Ok(record)
+}
+
 /// The audit store path beside the queue store: a sibling
 /// `releaser-audit.jsonl`, in the `.dry-run` shadow fork
 /// when `shadow` selects that namespace, like the queue
@@ -877,6 +1255,7 @@ pub fn audit_status_line(trail: &Result<Vec<AuditRecord>, String>) -> String {
         Ok(records) => {
             let last = records.last().expect("non-empty trail checked above");
             let outcome = crate::notify::strip_newlines(&match &last.outcome {
+                DecisionOutcome::Executed { line } => line.clone(),
                 DecisionOutcome::WouldDo { line } => line.clone(),
                 DecisionOutcome::Refused { reason } => format!("refused: {reason}"),
             });
@@ -898,10 +1277,13 @@ pub fn status_section(mode: ReleaserMode) -> String {
     let execution = match mode {
         ReleaserMode::Disabled => "refused (role disabled)",
         ReleaserMode::DryRun => "dry-run only (would-do, no writes)",
-        ReleaserMode::Live => "refused (live execution not proven)",
+        ReleaserMode::Live => {
+            "live (gate-passing decline, supersede, rebuild execute; accept refuses \
+             until the merged-repo gates are wired)"
+        }
     };
     format!(
-        "== releaser ==\nrole: {}\nmode: {}\nexecution: {execution}\ndecisions: accept, decline, supersede, rebuild (typed, not executed)\n",
+        "== releaser ==\nrole: {}\nmode: {}\nexecution: {execution}\ndecisions: accept, decline, supersede, rebuild (typed, gate-bound, audited)\n",
         Role::Releaser.label(),
         mode.label(),
     )
@@ -927,16 +1309,26 @@ mod tests {
             ReleaserDecision::Rebuild {
                 project: "openSUSE:Factory".to_string(),
                 package: "foo".to_string(),
+                repository: "standard".to_string(),
+                arch: "x86_64".to_string(),
             },
         ]
     }
 
     fn passing_gates() -> Vec<GateVerdict> {
-        vec![GateVerdict {
-            gate: "installcheck".to_string(),
-            verdict: GateVerdictKind::Pass,
-            detail: "merged repo installs clean".to_string(),
-        }]
+        passing_gates_for(&sample_decisions().remove(0))
+    }
+
+    fn passing_gates_for(decision: &ReleaserDecision) -> Vec<GateVerdict> {
+        decision
+            .required_gates()
+            .iter()
+            .map(|gate| GateVerdict {
+                gate: gate.to_string(),
+                verdict: GateVerdictKind::Pass,
+                detail: "judged clean".to_string(),
+            })
+            .collect()
     }
 
     #[test]
@@ -959,17 +1351,38 @@ mod tests {
     }
 
     #[test]
-    fn live_mode_refuses_every_decision_as_not_proven() {
+    fn live_mode_is_gate_bound_and_config_carries_it() {
         for decision in sample_decisions() {
-            assert_eq!(
-                execute(ReleaserMode::Live, &decision, &passing_gates()),
-                Err(ReleaserRefusal::NotProven),
-                "{} must refuse live",
+            // Every required gate passing permits execution;
+            // execute itself touches no forge.
+            assert!(
+                execute(ReleaserMode::Live, &decision, &passing_gates_for(&decision)).is_ok(),
+                "{} with passing gates must permit live",
                 decision.kind()
             );
+            // A missing required gate refuses not-proven.
+            assert!(
+                matches!(
+                    execute(ReleaserMode::Live, &decision, &[]),
+                    Err(ReleaserRefusal::Invalid(_))
+                ),
+                "unjudged {} must refuse",
+                decision.kind()
+            );
+            let mut gates = passing_gates_for(&decision);
+            gates.pop();
+            if !gates.is_empty() {
+                assert!(
+                    matches!(
+                        execute(ReleaserMode::Live, &decision, &gates),
+                        Err(ReleaserRefusal::GateNotProven(_))
+                    ),
+                    "{} missing a required gate must refuse",
+                    decision.kind()
+                );
+            }
         }
-        // Config refuses live before a daemon starts.
-        assert!(ReleaserMode::Live.validate_config().is_err());
+        assert!(ReleaserMode::Live.validate_config().is_ok());
         assert!(ReleaserMode::Disabled.validate_config().is_ok());
         assert!(ReleaserMode::DryRun.validate_config().is_ok());
     }
@@ -995,7 +1408,8 @@ mod tests {
         let before = entries(dir.path());
         let dry = crate::dry_run::DryRun::new(true);
         for decision in sample_decisions() {
-            let would = execute(ReleaserMode::DryRun, &decision, &passing_gates()).unwrap();
+            let would =
+                execute(ReleaserMode::DryRun, &decision, &passing_gates_for(&decision)).unwrap();
             assert_eq!(would.line, decision.plan_line());
             assert!(would.line.starts_with("releaser would "), "{}", would.line);
             dry.note(&would.line);
@@ -1029,6 +1443,8 @@ mod tests {
             ReleaserDecision::Rebuild {
                 project: "openSUSE:Factory".to_string(),
                 package: String::new(),
+                repository: "standard".to_string(),
+                arch: "x86_64".to_string(),
             },
         ];
         for decision in invalid {
@@ -1061,14 +1477,13 @@ mod tests {
     }
 
     #[test]
-    fn config_defaults_disabled_and_live_refuses_at_load() {
+    fn config_defaults_disabled_and_live_loads_as_opt_in() {
         let config = crate::config::load_config_text("").unwrap();
         assert_eq!(config.releaser_mode, ReleaserMode::Disabled);
         let config = crate::config::load_config_text("releaser_mode: dry-run\n").unwrap();
         assert_eq!(config.releaser_mode, ReleaserMode::DryRun);
-        let err = crate::config::load_config_text("releaser_mode: live\n").unwrap_err();
-        assert!(err.0.contains("releaser_mode"), "{}", err.0);
-        assert!(err.0.contains("not proven"), "{}", err.0);
+        let config = crate::config::load_config_text("releaser_mode: live\n").unwrap();
+        assert_eq!(config.releaser_mode, ReleaserMode::Live);
         let err = crate::config::load_config_text("releaser_mode: enabled\n").unwrap_err();
         assert!(err.0.contains("releaser_mode"), "{}", err.0);
         let err = crate::config::load_config_text("releaser_mode: \"\"\n").unwrap_err();
@@ -1130,6 +1545,8 @@ mod tests {
             ReleaserDecision::Rebuild {
                 project: "openSUSE:Factory".to_string(),
                 package: "foo\u{feff}bar".to_string(),
+                repository: "standard".to_string(),
+                arch: "x86_64".to_string(),
             },
         ];
         for decision in spoofed {
@@ -1173,7 +1590,9 @@ mod tests {
             request: "1".repeat(256),
             reason: "x".repeat(4096),
         };
-        assert!(execute(ReleaserMode::DryRun, &at_bound, &passing_gates()).is_ok());
+        assert!(
+            execute(ReleaserMode::DryRun, &at_bound, &passing_gates_for(&at_bound)).is_ok()
+        );
     }
 
     #[test]
@@ -1195,13 +1614,18 @@ mod tests {
             }
         );
         // Deserializing a mode authorizes nothing: live
-        // still refuses at config validation and in execute.
+        // still needs every required gate, and a live
+        // would-do record refuses — execution records
+        // through run_decision only.
         let mode: ReleaserMode = serde_json::from_str(r#""live""#).unwrap();
         assert_eq!(mode, ReleaserMode::Live);
-        assert!(mode.validate_config().is_err());
-        assert_eq!(
-            execute(mode, &decision, &passing_gates()),
-            Err(ReleaserRefusal::NotProven)
+        assert!(matches!(
+            execute(mode, &decision, &passing_gates()[..1]),
+            Err(ReleaserRefusal::GateNotProven(_))
+        ));
+        assert!(
+            record_decision(1, mode, decision.clone(), passing_gates()).is_err(),
+            "live passing gates must not record a would-do"
         );
         assert!(serde_json::from_str::<ReleaserMode>(r#""enabled""#).is_err());
         assert!(serde_json::from_str::<Role>(r#""admin""#).is_err());
@@ -1670,10 +2094,203 @@ mod tests {
             "{section}"
         );
         let section = status_section(ReleaserMode::Live);
+        assert!(section.contains("mode: live\n"), "{section}");
         assert!(
-            section.contains("execution: refused (live execution not proven)\n"),
+            section.contains("accept refuses"),
             "{section}"
         );
-        assert!(section.contains("not executed"), "{section}");
+        assert!(section.contains("gate-bound, audited"), "{section}");
+    }
+
+    #[derive(Default)]
+    struct FakeForge {
+        states: std::collections::HashMap<String, Result<String, String>>,
+        target: Option<Result<bool, String>>,
+        executed: std::cell::RefCell<Vec<String>>,
+        execute_error: Option<String>,
+        reads: std::cell::Cell<usize>,
+    }
+
+    impl ReleaserForge for FakeForge {
+        fn request_state(&self, request: &str) -> Result<String, String> {
+            self.reads.set(self.reads.get() + 1);
+            self.states
+                .get(request)
+                .cloned()
+                .unwrap_or_else(|| Err("no such request".to_string()))
+        }
+        fn rebuild_target(
+            &self,
+            _project: &str,
+            _package: &str,
+            _repository: &str,
+            _arch: &str,
+        ) -> Result<bool, String> {
+            self.reads.set(self.reads.get() + 1);
+            self.target.clone().unwrap_or(Ok(false))
+        }
+        fn execute_decision(&self, decision: &ReleaserDecision) -> Result<(), String> {
+            if let Some(error) = &self.execute_error {
+                return Err(error.clone());
+            }
+            self.executed.borrow_mut().push(decision.kind().to_string());
+            Ok(())
+        }
+    }
+
+    fn forge_with(states: &[(&str, &str)]) -> FakeForge {
+        FakeForge {
+            states: states
+                .iter()
+                .map(|(id, state)| (id.to_string(), Ok(state.to_string())))
+                .collect(),
+            target: Some(Ok(true)),
+            ..FakeForge::default()
+        }
+    }
+
+    #[test]
+    fn run_decision_executes_gate_passing_live_and_audits_it() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("releaser-audit.jsonl");
+        let forge = forge_with(&[("123", "review"), ("124", "new")]);
+        // Decline, supersede, and rebuild execute live.
+        for (at, decision) in [
+            (100, sample_decisions().remove(1)),
+            (160, sample_decisions().remove(2)),
+            (220, sample_decisions().remove(3)),
+        ] {
+            let record = run_decision(
+                &path,
+                at,
+                ReleaserMode::Live,
+                decision,
+                Some(&forge),
+            )
+            .unwrap();
+            assert!(
+                matches!(record.outcome, DecisionOutcome::Executed { .. }),
+                "{:?}",
+                record.outcome
+            );
+        }
+        assert_eq!(
+            *forge.executed.borrow(),
+            vec!["decline", "supersede", "rebuild"]
+        );
+        assert_eq!(load_audit_records(&path).unwrap().len(), 3);
+        // Accept refuses: the merged-repo gates judge
+        // not-proven, and nothing executes.
+        let record = run_decision(
+            &path,
+            280,
+            ReleaserMode::Live,
+            sample_decisions().remove(0),
+            Some(&forge),
+        )
+        .unwrap();
+        assert!(
+            matches!(&record.outcome, DecisionOutcome::Refused { reason }
+                if reason.contains("installcheck")),
+            "{:?}",
+            record.outcome
+        );
+        assert_eq!(forge.executed.borrow().len(), 3);
+    }
+
+    #[test]
+    fn run_decision_refuses_settled_unreadable_and_forge_failure() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("releaser-audit.jsonl");
+        // Settled request: gate fails, no execution.
+        let forge = forge_with(&[("123", "accepted")]);
+        let record = run_decision(
+            &path,
+            100,
+            ReleaserMode::Live,
+            sample_decisions().remove(1),
+            Some(&forge),
+        )
+        .unwrap();
+        assert!(matches!(record.outcome, DecisionOutcome::Refused { .. }));
+        assert!(forge.executed.borrow().is_empty());
+        // Unreadable request: not-proven, no execution.
+        let forge = forge_with(&[]);
+        let record = run_decision(
+            &path,
+            160,
+            ReleaserMode::DryRun,
+            sample_decisions().remove(1),
+            Some(&forge),
+        )
+        .unwrap();
+        assert!(matches!(record.outcome, DecisionOutcome::Refused { .. }));
+        // Forge write failure records as a refusal naming
+        // it, and the trail still reads back.
+        let mut forge = forge_with(&[("123", "new")]);
+        forge.execute_error = Some("403 forbidden".to_string());
+        let record = run_decision(
+            &path,
+            220,
+            ReleaserMode::Live,
+            sample_decisions().remove(1),
+            Some(&forge),
+        )
+        .unwrap();
+        assert!(
+            matches!(&record.outcome, DecisionOutcome::Refused { reason }
+                if reason == "releaser forge execution failed: 403 forbidden"),
+            "{:?}",
+            record.outcome
+        );
+        assert_eq!(load_audit_records(&path).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn run_decision_disabled_and_dry_run_never_execute() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("releaser-audit.jsonl");
+        let forge = forge_with(&[("123", "new")]);
+        // Disabled: refusal recorded, forge never read.
+        let record = run_decision(
+            &path,
+            100,
+            ReleaserMode::Disabled,
+            sample_decisions().remove(1),
+            Some(&forge),
+        )
+        .unwrap();
+        assert!(matches!(record.outcome, DecisionOutcome::Refused { .. }));
+        assert_eq!(forge.reads.get(), 0);
+        // Dry-run: gates read, would-do recorded, no write.
+        let record = run_decision(
+            &path,
+            160,
+            ReleaserMode::DryRun,
+            sample_decisions().remove(1),
+            Some(&forge),
+        )
+        .unwrap();
+        assert!(matches!(record.outcome, DecisionOutcome::WouldDo { .. }));
+        assert!(forge.executed.borrow().is_empty());
+        // No forge in live: gates not-proven, refusal.
+        let record = run_decision(
+            &path,
+            220,
+            ReleaserMode::Live,
+            sample_decisions().remove(1),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(record.outcome, DecisionOutcome::Refused { .. }));
+        // A forged executed record under dry-run refuses.
+        let forged = AuditRecord {
+            mode: ReleaserMode::DryRun,
+            outcome: DecisionOutcome::Executed {
+                line: "releaser declined request 123: does not build".to_string(),
+            },
+            ..record
+        };
+        assert!(append_audit_record(&path, &forged).is_err());
     }
 }
