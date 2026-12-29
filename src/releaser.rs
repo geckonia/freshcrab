@@ -11,7 +11,7 @@
 //! merged-repo gates (installcheck, build cycles, duplicated
 //! binaries, downgrade guard), judged by the forge from the
 //! request's single submit action; a request shape or read
-//! the gates cannot judge refuses unjudged. Decline, supersede,
+//! the gates cannot judge refuses UNJUDGED. Decline, supersede,
 //! and rebuild judge from forge state reads and execute live
 //! when their gates pass. Disabled refuses without forge
 //! contact; dry-run records a would-do line and writes
@@ -597,7 +597,7 @@ pub(crate) const ACCEPT_GATES: &[&str] = ACCEPT_REQUIRED_GATES.split_at(1).1;
 /// One gate's verdict on a decision, as recorded in the
 /// audit trail. [`judge_gates`] produces the verdicts for
 /// the gates it can read; the merged-repo accept gates
-/// judge unjudged there until their evidence is wired
+/// judge UNJUDGED there until their evidence is wired
 /// to a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -1115,7 +1115,7 @@ pub trait ReleaserForge {
     /// `duplicated-binaries`, `downgrade-guard`) for
     /// request `request`, judged from forge evidence.
     /// [`judge_gates`] normalizes the set: a missing,
-    /// duplicated, or unknown gate judges unjudged,
+    /// duplicated, or unknown gate judges UNJUDGED,
     /// never a pass the forge did not state.
     fn accept_gates(&self, request: &str) -> Vec<GateVerdict>;
     /// Execute a gate-passing decision on the forge.
@@ -1548,7 +1548,7 @@ mod tests {
                 "{} with passing gates must permit live",
                 decision.kind()
             );
-            // A missing required gate refuses unjudged.
+            // A missing required gate refuses UNJUDGED.
             assert!(
                 matches!(
                     execute(ReleaserMode::Live, &decision, &[]),

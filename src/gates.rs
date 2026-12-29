@@ -2338,7 +2338,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                 // An unread spec stands empty in the proven
                 // view: its missing-Name/Version shape
                 // findings are artifacts of the empty bytes,
-                // unjudged problems.
+                // never proven problems.
                 .filter(|finding| {
                     !unread.iter().any(|name| {
                         is_spec_file(name) && finding.message.starts_with(&format!("{name}:"))

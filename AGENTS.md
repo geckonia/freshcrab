@@ -19,7 +19,7 @@ freshcrab is the automatic updater and validator for openSUSE Tumbleweed and Fac
 ## Rules that bind this repo
 
 - Skill-script takeovers are reimplemented in Rust, never carried over as bash scripts.
-- A PR that depends on an unfixed geectl bug is red by design; a green CI on such a PR is a defect, not a pass.
+- A PR that depends on an unfixed geectl bug is red by design; the geectl fix merging and releasing is what greens it, and a green CI before that is a defect, not a pass.
 - `docs/architecture.md` describes the target state (one queue, daemon planner, token budget as LLM spend). Gaps live in issues, not in the doc.
 
 ## Follow-ups

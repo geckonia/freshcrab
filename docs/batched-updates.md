@@ -247,7 +247,7 @@ decision, never an automatic fallback. By failure class:
 - Transient failure (build infrastructure, network, a member build that
   fails for reasons outside its diff): the batch retries as one item.
   Members already GREEN keep their stamps; the retry redoes only what
-  is unjudged. Batch `attempts` and the handoff re-spawn budget bound
+  is unproven. Batch `attempts` and the handoff re-spawn budget bound
   the loop, then the batch escalates with the blocking member named.
 - One member deterministically broken (its bump does not build, its
   validator refuses): the batch holds and escalates with that member

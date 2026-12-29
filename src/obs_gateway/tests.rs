@@ -3645,7 +3645,7 @@ fn dry_run_filing_lines_reach_freshcrab_plan() {
 fn file_delete_request_refuses_dependent_and_unjudged_targets() {
     // A dependent on aarch64 alone refuses the package
     // delete; a whole-project delete names no package the
-    // judge can clear and refuses unjudged.
+    // judge can clear and refuses UNJUDGED.
     let http = FakeHttpClient::new()
         .with(
             "https://api.opensuse.org/source/openSUSE:Factory/_meta",

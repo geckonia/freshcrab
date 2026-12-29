@@ -12014,7 +12014,7 @@ fn external_completion_accepts_metered_tokens_and_model() {
 }
 
 #[test]
-fn muse_completion_missing_verdict_sidecar_is_unjudged() {
+fn muse_completion_missing_verdict_sidecar_is_unproven() {
     assert!(!muse_completion_proven(&muse_completion(), None));
 }
 
@@ -12027,7 +12027,7 @@ fn muse_completion_matching_sidecar_is_proven() {
 }
 
 #[test]
-fn muse_completion_tree_mismatch_is_unjudged() {
+fn muse_completion_tree_mismatch_is_unproven() {
     let sidecar = OcrVerdict::go(
         "different-tree".to_string(),
         "ocr-run-1".to_string(),
@@ -12039,14 +12039,14 @@ fn muse_completion_tree_mismatch_is_unjudged() {
 }
 
 #[test]
-fn muse_completion_worker_verdict_is_unjudged() {
+fn muse_completion_worker_verdict_is_unproven() {
     let mut completion = muse_completion();
     completion.verdict = Some(test_verdict());
     assert!(!muse_completion_proven(&completion, Some(&test_verdict())));
 }
 
 #[test]
-fn muse_completion_unattested_step_is_unjudged() {
+fn muse_completion_unattested_step_is_unproven() {
     let mut completion = muse_completion();
     completion.steps.rpmcrab = false;
     assert!(!muse_completion_proven(&completion, Some(&test_verdict())));

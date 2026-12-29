@@ -1163,7 +1163,7 @@ pub(crate) fn cap_skill_finding_evidence(item: &str) -> String {
 /// the schema test below pins the contract.
 pub type MuseCompletion = CompletionFile;
 
-/// Why a Muse completion is unjudged: the
+/// Why a Muse completion is unproven: the
 /// one proof-failure taxonomy `muse_completion_proven` and
 /// `merge_muse_verdict` both read — the four gate conditions,
 /// kind judgment excluded. A NO-GO sidecar on the matching tree
