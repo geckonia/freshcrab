@@ -146,7 +146,7 @@ given package:
 
 ## Why Leap is different: backports, not version bumps
 
-Factory is rolling: when upstream releases 2.0, Factory moves to
+Factory is rolling: an upstream 2.0 release moves Factory to
 2.0, and "is this fixed?" is answered by comparing versions. Leap
 is stable: its packages stay on the version they shipped with, and
 security fixes arrive as **backported patches** — the fix is applied
