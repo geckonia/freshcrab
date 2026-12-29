@@ -187,6 +187,51 @@ fn hygiene_enforce_help_lists_the_flag() {
 }
 
 #[test]
+fn hygiene_acting_starters_refuse_home_lab_without_testing() {
+    // The hygiene branch returns before the main target gate,
+    // so the acting starters judge the home-lab bound
+    // themselves: a lab config with testing off refuses
+    // before any OBS client or credential read, exactly as
+    // the daemon path refuses it. Both acting surfaces
+    // (--enforce, --rebuild-trigger) carry the refusal.
+    let config_path = freshcrab::test_support::test_tmp_root().join(format!(
+        "freshcrab-test-cli-hygiene-lab-{}.yaml",
+        std::process::id()
+    ));
+    std::fs::write(
+        &config_path,
+        "home_project: home:alice\nfactory_project: home:alice:batch-proof-factory\npackages:\n  - proof-a\nforges:\n  - obs\n",
+    )
+    .unwrap();
+    let config = config_path.to_str().unwrap();
+    for args in [
+        vec!["hygiene", "--config", config, "--enforce"],
+        vec![
+            "hygiene",
+            "--config",
+            config,
+            "--rebuild-trigger",
+            "--rebuild-state",
+            "rebuild-state.json",
+        ],
+    ] {
+        let out = freshcrab()
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("the home lab runs in testing mode only"),
+            "{args:?} stderr was: {stderr}"
+        );
+    }
+    let _ = std::fs::remove_file(&config_path);
+}
+
+#[test]
 fn hygiene_live_without_enforce_exits_two() {
     // `--live` is refused without `--enforce`: the sweeps are
     // report-only then, so live enforcement is not on the table.

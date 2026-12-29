@@ -3557,6 +3557,15 @@ fn run_hygiene_enforce_cli(
         }
     };
     let testing = testing.enabled();
+    // The hygiene branch returns before the main target
+    // gate, so the acting starters judge the home-lab
+    // bound themselves: a lab config with testing off
+    // refuses here, before any OBS client or credential
+    // read, exactly as the daemon path refuses it.
+    if let Err(e) = config.validate_home_lab_bound(testing) {
+        eprintln!("{e}");
+        return ExitCode::from(1);
+    }
     // The token is the enforcement authority: report-only and
     // testing both keep enforcement dry despite `--live`.
     let may_act = freshcrab::live_gate::MayAct::resolve(&config, &dry_run, testing);
@@ -3825,6 +3834,13 @@ fn run_hygiene_rebuild_trigger_cli(
         }
     };
     let testing = testing.enabled();
+    // The home-lab bound, judged here for the same reason
+    // as in the enforcement starter: this branch returns
+    // before the main target gate.
+    if let Err(e) = config.validate_home_lab_bound(testing) {
+        eprintln!("{e}");
+        return ExitCode::from(1);
+    }
     // The token is the triggering authority: report-only and
     // testing both keep triggering dry despite `--live`.
     let may_act = freshcrab::live_gate::MayAct::resolve(&config, &dry_run, testing);

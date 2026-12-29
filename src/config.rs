@@ -1370,6 +1370,32 @@ impl Config {
         self.targets.first().cloned().unwrap_or_default()
     }
 
+    /// The home-lab bound against the effective testing
+    /// flag: testing held, Factory target only, home
+    /// project named. The bound is structural, not a mode
+    /// the run can flip out of, so every surface that can
+    /// act live judges it — the main target gate and the
+    /// hygiene acting starters, which return before that
+    /// gate. A non-lab config always passes.
+    pub fn validate_home_lab_bound(&self, testing: bool) -> Result<(), String> {
+        if !self.home_lab() {
+            return Ok(());
+        }
+        if !testing {
+            return Err(
+                "factory_project: the home lab runs in testing mode only: pass --testing (or testing: true) so filings hold for review"
+                    .to_string(),
+            );
+        }
+        if self.targets != [Target::Factory] {
+            return Err("factory_project: the home lab runs the factory target only".to_string());
+        }
+        if self.home_project.is_empty() {
+            return Err("factory_project: the home lab needs home_project named".to_string());
+        }
+        Ok(())
+    }
+
     /// Validate the configured targets for a pipeline run and
     /// return them. `testing` is the effective testing mode
     /// (CLI > env > config, resolved by the caller): a Leap
@@ -1391,27 +1417,7 @@ impl Config {
     /// needs the explicit list. `leap_cves` without a Leap
     /// target is refused: nothing would read the list.
     pub fn validate_targets(&self, testing: bool) -> Result<Vec<Target>, String> {
-        if self.home_lab() {
-            // The lab bound is structural, not a mode the run
-            // can flip out of: testing held, Factory target
-            // only, home project named. The effective testing
-            // flag is judged here so a `--no-testing` startup
-            // override cannot smuggle the lab live.
-            if !testing {
-                return Err(
-                    "factory_project: the home lab runs in testing mode only: pass --testing (or testing: true) so filings hold for review"
-                        .to_string(),
-                );
-            }
-            if self.targets != [Target::Factory] {
-                return Err(
-                    "factory_project: the home lab runs the factory target only".to_string()
-                );
-            }
-            if self.home_project.is_empty() {
-                return Err("factory_project: the home lab needs home_project named".to_string());
-            }
-        }
+        self.validate_home_lab_bound(testing)?;
         if self.targets.is_empty() {
             return Err("targets: must list at least one target".to_string());
         }
@@ -8692,6 +8698,13 @@ mod tests {
         assert!(cfg.validate_targets(true).is_ok());
         // Testing is structural: a no-testing startup refuses.
         assert!(cfg.validate_targets(false).is_err());
+        // The bound alone, for surfaces that return before
+        // the target gate: lab refuses without testing, a
+        // non-lab config passes either way.
+        assert!(cfg.validate_home_lab_bound(true).is_ok());
+        assert!(cfg.validate_home_lab_bound(false).is_err());
+        let plain = load_config_text("").unwrap();
+        assert!(plain.validate_home_lab_bound(false).is_ok());
         // Outside home, home itself, and no home named refuse.
         for bad in [
             "home_project: home:alice\nfactory_project: devel:tools\npackages:\n  - a\nforges:\n  - obs\n",
