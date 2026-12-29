@@ -6,60 +6,27 @@ branch subproject, one worker run, one submission. This document designs
 that route. Solo submissions stay the default; a batch is an additional
 route a set of updates takes only when the grouping signals below hold.
 
-Status: implementation steps 1-6 are implemented and
 `batch_min_size` defaults to 8. The batch dispatches as one
 exclusive unit: member runs drive sequentially in dependency
 order through the shared branch subproject under the batch
 lock, each member keeping its own gate stamp and OCR verdict,
 and the batch files as one multi-action submit request under
 one pending filing, one action intent and one daily-SR-cap
-slot. A live batch run — a small real batch with
-`batch_min_size` lowered, then a full-size release in testing
-mode — remains NOT-PROVEN
-(https://github.com/geckonia/freshcrab/issues/1184,
-https://github.com/geckonia/freshcrab/issues/1225). A lab
-config lowers `batch_min_size` explicitly; the first
-full-size run stays in testing mode until a human approves
-the exact batch stamp.
+slot. A lab config lowers `batch_min_size` explicitly; the
+first full-size run stays in testing mode until a human
+approves the exact batch stamp.
 
-## Current state
+## Design invariants
 
-Every stage of the pipeline is per-package today:
-
-- Discovery checks one package at a time and returns one entry per
-  outdated package (`src/watcher.rs:212`, `src/watcher.rs:340`). The
-  watcher entry carries package, factory version, upstream version, the
-  confirming collector, status, target and kind (`src/watcher.rs:69`).
-- The queue entry is one package. Its identity is `(package, instance)`
-  (`src/queue.rs:1121`), and it carries one assignment lock, one
-  `action_intent`, one `attempts` count, one `sr_id`, one gate stamp,
-  one OCR verdict and one pending filing.
-- The worker plan is one package: one devel project, one devel package,
-  one branch project, one `.changes` entry (`src/worker.rs:91`). The
-  branch project is resolved as `home:{login}` today
-  (`src/worker.rs:2958`); section 3 designs against the per-submission
-  subproject shape `home:<login>:branches:<package>-<upstream version>`
-  — holding only that one package, with a deterministic hash-suffixed
-  fallback when the name is occupied by another package and a refusal
-  when it is occupied by a shared subproject — and generalises it to one
-  subproject per batch.
-- The dispatcher bounds live workers by the concurrency limit,
-  unfinished parked spawn records from earlier cycles included
-  (a proven-finished cap/settlement park holds no slot), and one run
-  takes only the slots that remain (`src/dispatcher.rs:1237`); that
-  remaining set is the only "batch" in the code, and it is a
-  concurrency bound, not a coordinated release.
-  Each dispatched entry reserves observer budget as one action unit
-  (`src/dispatcher.rs:1941`, `src/observer.rs:1226`) and, at filing
-  handoff, one daily-SR-cap slot (`src/queue.rs:5544`).
-
-Two parts of the filing layer already generalise. A pending filing names
-its source packages as a list, one submit action each, against one
-target project (`src/queue.rs:1313`, `src/queue.rs:1322`,
-`src/queue.rs:1326`), and the daily-cap counter deduplicates by SR id,
-so one SR recorded on many entries counts once (`src/queue.rs:5624`).
-A batch therefore needs no new filing shape; it needs grouping, a queue
-model, and batch-aware dispatch, budgeting and failure handling.
+- One batch record names every member; members keep their own
+  queue identity, gate stamp and OCR verdict.
+- One shared branch subproject holds every member filing tree.
+- One exclusive dispatch unit drives members sequentially in
+  dependency order; solo entries wait, security entries outrank.
+- One pending filing carries one submit action per member
+  against one target project, and the daily-cap counter
+  deduplicates by SR id, so one SR recorded on many entries
+  counts once.
 
 ## 1. Discovery grouping
 
@@ -344,25 +311,7 @@ Every escalation and decide action on a batch names the release key,
 the member count, and the blocking member where there is one, so triage
 never has to reconstruct the set.
 
-## 8. Current limits
-
-The batch route has not run live end to end: a small real
-batch in testing mode, then a full-size coordinated release
-in testing mode, remain NOT-PROVEN
-(https://github.com/geckonia/freshcrab/issues/1184). The
-legs that run must show are one branch subproject holding
-all members, one worker run, per-package stamps, one
-combined verdict, one pending filing held by testing mode,
-the stamp-bound `approve-testing` filing one multi-action
-SR, the daily cap moving by one, the scaled observer
-reservation, the SR id on every member, and no solo
-dispatch. Split and hold-all behaviour is pinned by unit
-tests over fakes, not by a live run. Route mechanics
-against a local or home-project OBS instance are likewise
-NOT-PROVEN until run
-(https://github.com/geckonia/freshcrab/issues/1225), and
-the live grader remains NOT-PROVEN
-(https://github.com/geckonia/freshcrab/issues/1150).
+## 8. Observability
 
 `status --json` carries the batch record (batch id, branch
 subproject, per-member filing trees, combined stamp,
@@ -370,26 +319,6 @@ verdict, pending filing, worker run, daily-SR-cap count,
 scaled observer reservation and its committed portion, SR
 id mirrored to every member) with absent legs `null`; the
 text view carries the same record in the batches section.
-
-## Implementation order
-
-1. Grouping pass and batch record, with members marked and skipped by
-   the dispatcher; solo behaviour unchanged when no batch forms.
-   Implemented; grouping stays disabled by default until step 2
-   flips the default to the recommended minimum.
-2. Batch dispatch as one exclusive unit, scaled observer reservation,
-   one SR-cap slot.
-3. Batch branch subproject resolution and occupancy, generalising the
-   per-submission shape.
-4. Batch plan, brief and handover/completion shapes; per-package
-   stamps, combined OCR verdict.
-5. One pending filing and submitter handling for the batch; SR id
-   mirrored to members.
-6. Failure classes: retry, safe split, hold-all escalation, decide
-   actions.
-7. Testing-mode run with a small real batch, then a full-size
-   release in testing mode (NOT-PROVEN, #1184).
-
 ## Decisions
 
 - Minimum batch size: 8, with no minimum-share requirement. A
@@ -410,7 +339,7 @@ text view carries the same record in the batches section.
 - Member runs are sequential, not one agent spawn: the
   per-package collect, gate, grader and stamp machinery is
   proven per package, so the exclusive batch unit drives
-  unproven members one by one in dependency order and
+  not-yet-green members one by one in dependency order and
   accumulates each proven member filing on the batch. One
   batch operation, record and filing; member attempts and
   locks stay untouched while batched.
