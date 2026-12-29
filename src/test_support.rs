@@ -7331,13 +7331,13 @@ mod tests {
                         && trimmed.starts_with("let system_temp = "))
                     || (file.ends_with("test_support.rs")
                         && trimmed.contains("new_in(test_tmp_root())"))
-                    || (file.ends_with("review_queue.rs")
+                    || (file.ends_with("request_changes.rs")
                         && trimmed.starts_with("let dir = ")
                         && trimmed.contains(".map_err(|e| {"))
                     || (file.ends_with("gates.rs")
                         && trimmed.starts_with("let dir = ")
                         && trimmed.contains(".map_err(|e|"))
-                    || (file.ends_with("worker.rs")
+                    || (file.ends_with("executor_grader.rs")
                         && trimmed.starts_with("let dir = ")
                         && trimmed.contains(".map_err(|e|"));
                 if sanctioned {

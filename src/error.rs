@@ -151,27 +151,84 @@ pub fn take_auth_rejection() -> Option<String> {
     NOTED_AUTH_REJECTION.with(|slot| slot.borrow_mut().take())
 }
 
+/// The typed kind of an auth rejection, classified once at this
+/// shared layer. Callers that still hold a typed error note the
+/// rejection directly (`note_auth_rejection`,
+/// `note_geectl_auth_rejection`); this kind is for the boundary
+/// where a stage already swallowed its error into a message, so
+/// the classification decision — which phrases count, and what
+/// they mean — lives here and nowhere else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthRejectionKind {
+    /// Our own run-level marker (`auth_rejected_error`).
+    RunLevel,
+    /// The dispatch gate's auth error.
+    Gate,
+    /// A generic authentication-failed phrase from a forge.
+    AuthenticationFailed,
+    /// An HTTP 401 status rendered into a message.
+    Http401,
+    /// A token/credential rejection phrase.
+    TokenRejected,
+    /// SSH publickey refusal.
+    SshPublickey,
+    /// The Bugzilla keyed-read rejection.
+    BugzillaKey,
+}
+
+impl AuthRejectionKind {
+    /// The marker phrase this kind is recognised by. Single-sourced
+    /// here so producers and the classifier cannot drift apart.
+    pub fn marker(self) -> &'static str {
+        match self {
+            Self::RunLevel => AUTH_REJECTED_MARKER,
+            Self::Gate => GATE_AUTH_MARKER,
+            Self::AuthenticationFailed => "authentication failed",
+            Self::Http401 => "http status: 401",
+            Self::TokenRejected => "token rejected",
+            Self::SshPublickey => "Permission denied (publickey",
+            Self::BugzillaKey => BUGZILLA_AUTH_MARKER,
+        }
+    }
+}
+
 /// Classify a stage error message as an auth rejection, for
 /// stages that swallow errors into logs/reports (their error
 /// kinds are lost by then). The markers are the phrases our own
 /// layers and geectl's `AuthFailed` display produce; a match
-/// trips the daemon's auth circuit breaker.
-pub fn auth_rejection_reason(message: &str) -> Option<String> {
-    const MARKERS: [&str; 9] = [
-        AUTH_REJECTED_MARKER,
-        GATE_AUTH_MARKER,
-        "authentication failed",
-        "http status: 401",
-        "auth rejected",
-        "token rejected",
-        "rejected the credentials",
-        "Permission denied (publickey",
-        BUGZILLA_AUTH_MARKER,
+/// trips the daemon's auth circuit breaker. Returns the typed
+/// kind; `auth_rejection_reason` is the message-carrying form.
+pub fn classify_auth_rejection(message: &str) -> Option<AuthRejectionKind> {
+    // Specific markers precede the generic phrases: a message
+    // carrying both is the specific kind.
+    const KINDS: [AuthRejectionKind; 7] = [
+        AuthRejectionKind::RunLevel,
+        AuthRejectionKind::Gate,
+        AuthRejectionKind::BugzillaKey,
+        AuthRejectionKind::SshPublickey,
+        AuthRejectionKind::Http401,
+        AuthRejectionKind::AuthenticationFailed,
+        AuthRejectionKind::TokenRejected,
     ];
-    MARKERS
+    if let Some(kind) = KINDS
+        .iter()
+        .copied()
+        .find(|kind| message.contains(kind.marker()))
+    {
+        return Some(kind);
+    }
+    // Legacy generic phrases with no kind of their own read as a
+    // token rejection: the credential was presented and refused.
+    ["auth rejected", "rejected the credentials"]
         .iter()
         .any(|marker| message.contains(marker))
-        .then(|| message.to_string())
+        .then_some(AuthRejectionKind::TokenRejected)
+}
+
+/// The message-carrying form of `classify_auth_rejection`: the
+/// reason the breaker records is the stage message itself.
+pub fn auth_rejection_reason(message: &str) -> Option<String> {
+    classify_auth_rejection(message).map(|_| message.to_string())
 }
 
 use crate::http::HttpError;
@@ -429,6 +486,32 @@ mod tests {
         }
         assert_eq!(auth_rejection_reason("connection timed out"), None);
         assert_eq!(auth_rejection_reason(""), None);
+    }
+
+    #[test]
+    fn classify_auth_rejection_kinds_are_typed() {
+        for (message, kind) in [
+            ("authentication rejected: x", AuthRejectionKind::RunLevel),
+            ("dispatch gate auth error: x", AuthRejectionKind::Gate),
+            (
+                "authentication failed",
+                AuthRejectionKind::AuthenticationFailed,
+            ),
+            ("http status: 401", AuthRejectionKind::Http401),
+            ("token rejected", AuthRejectionKind::TokenRejected),
+            ("auth rejected", AuthRejectionKind::TokenRejected),
+            (
+                "Permission denied (publickey).",
+                AuthRejectionKind::SshPublickey,
+            ),
+            (
+                "bugzilla rejected the API key",
+                AuthRejectionKind::BugzillaKey,
+            ),
+        ] {
+            assert_eq!(classify_auth_rejection(message), Some(kind), "{message}");
+        }
+        assert_eq!(classify_auth_rejection("connection timed out"), None);
     }
 
     #[test]
