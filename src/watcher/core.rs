@@ -1490,11 +1490,9 @@ impl<'a> Watcher<'a> {
         // public and no embargoed id reaches the tree — and
         // only under the built-in Leap policy. The verdict
         // never queues or suppresses: the operator listing
-        // and the changelog decide, corroborated or not, and
-        // a Leap release with no proven CSAF product mapping
-        // fetches nothing. Leap 15.6 corroborates (its CSAF
-        // product mapping is proven); discovery admission
-        // stays 16.x inside the maintained set.
+        // and the changelog decide, corroborated or not.
+        // Discovery admission stays inside the maintained
+        // set of a swept release.
         let csaf_corroborations: Vec<CsafCorroboration> = if self.policy.is_none() {
             match (&leap_policy, target.leap_version()) {
                 (Some(leap_policy), Some(version)) => leap_policy

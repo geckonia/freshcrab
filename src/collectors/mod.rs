@@ -14,7 +14,7 @@
 //!
 //! Beside the version collectors, `suse_cve` corroborates an
 //! operator-listed public Leap CVE against the SUSE CSAF/VEX
-//! tree (CVE-keyed, exact Leap 15.6/16.x product/package)
+//! tree (CVE-keyed, exact Leap product/package)
 //! and discovers Leap 16.x known_affected hits from its
 //! changes index: it discovers no versions.
 //!
