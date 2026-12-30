@@ -12334,6 +12334,51 @@ fn served_batch_scrubs_escalation_and_handoff_text_like_an_entry() {
 }
 
 #[test]
+fn served_unknown_item_scrubs_every_reason_copy() {
+    // The notify fields are verbatim copies of `reason`, so
+    // an excerpt-bearing item scrubs on all three fields
+    // before it crosses `/api/state`; ordinary text crosses
+    // verbatim, like an entry's.
+    let item = crate::queue::UnknownItemRecord {
+        key: "default:obs:99".to_string(),
+        alias: "default".to_string(),
+        target: "devel:foo/bar".to_string(),
+        reason: "OCR NO-GO SECRET-REASON".to_string(),
+        first_seen: "2026-12-30T00:00:00Z".to_string(),
+        last_seen: "2026-12-30T01:00:00Z".to_string(),
+        notified_reason: Some("OCR NO-GO SECRET-NOTIFIED".to_string()),
+        pending_reason: Some("OCR NO-GO SECRET-PENDING".to_string()),
+    };
+    let served = served_unknown_item(&item);
+    let body = Response::pretty_json(&served);
+    for marker in ["SECRET-REASON", "SECRET-NOTIFIED", "SECRET-PENDING"] {
+        assert!(!body.contains(marker), "{marker} crossed the wire: {body}");
+    }
+    assert_eq!(served.reason, "OCR NO-GO (see OCR findings)");
+    assert_eq!(
+        served.notified_reason.as_deref(),
+        Some("OCR NO-GO (see OCR findings)")
+    );
+    assert_eq!(
+        served.pending_reason.as_deref(),
+        Some("OCR NO-GO (see OCR findings)")
+    );
+    let ordinary = crate::queue::UnknownItemRecord {
+        reason: "unjudgeable submission shape".to_string(),
+        notified_reason: Some("unjudgeable submission shape".to_string()),
+        pending_reason: None,
+        ..item
+    };
+    let served = served_unknown_item(&ordinary);
+    assert_eq!(served.reason, "unjudgeable submission shape");
+    assert_eq!(
+        served.notified_reason.as_deref(),
+        Some("unjudgeable submission shape")
+    );
+    assert_eq!(served.pending_reason, None);
+}
+
+#[test]
 fn served_reviews_scrub_escalation_text_like_an_entry() {
     // Entry/batch parity: `safe_record` and `served_batch`
     // collapse any worker text carrying an OCR NO-GO excerpt

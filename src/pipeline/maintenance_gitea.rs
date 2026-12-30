@@ -145,11 +145,12 @@ pub fn select_maintenance_gitea_client<'a>(
                 // An unscannable instance is still configured: a
                 // pool host naming one carries its diagnostic
                 // instead of reading as an unknown host.
-                if let Some((alias, reason)) = scan
+                if let Some(entry) = scan
                     .unscannable
                     .iter()
-                    .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
+                    .find(|entry| entry.alias.eq_ignore_ascii_case(name))
                 {
+                    let (alias, reason) = (&entry.alias, &entry.reason);
                     let reason = format!(
                         "instance {} unscannable: {}",
                         strip_newlines(alias),
@@ -210,11 +211,11 @@ pub fn select_maintenance_gitea_client<'a>(
             // The reasons are sanitized before they are logged or
             // carried, like the status view does for the same data.
             let mut reasons = unusable_tokens;
-            reasons.extend(scan.unscannable.iter().map(|(alias, reason)| {
+            reasons.extend(scan.unscannable.iter().map(|entry| {
                 format!(
                     "instance {} unscannable: {}",
-                    strip_newlines(alias),
-                    strip_newlines(reason)
+                    strip_newlines(&entry.alias),
+                    strip_newlines(&entry.reason)
                 )
             }));
             if failed > 0 || !reasons.is_empty() {
@@ -608,9 +609,11 @@ mod tests {
         let http = FakeHttpClient::new();
         let scan = InstanceScan {
             instances: vec![obs_only_instance("default", "https://api.opensuse.org")],
-            unscannable: vec![(
-                "gitea-only".to_string(),
-                "Gitea token unusable: token file unreadable".to_string(),
+            unscannable: vec![crate::review_queue::UnscannableInstance::new(
+                "gitea-only",
+                "",
+                None,
+                "Gitea token unusable: token file unreadable",
             )],
         };
         let selection = select_maintenance_gitea_client(&scan, &http, None);
@@ -654,7 +657,7 @@ mod tests {
         assert!(
             scan.unscannable
                 .iter()
-                .any(|(_, reason)| reason.contains("Gitea token unusable")),
+                .any(|entry| entry.reason.contains("Gitea token unusable")),
             "scan: {scan:?}"
         );
         let selection = select_maintenance_gitea_client(&scan, &http, None);
@@ -677,9 +680,11 @@ mod tests {
         let http = FakeHttpClient::new();
         let scan = InstanceScan {
             instances: vec![gitea_instance("other", "https://gitea.example.com")],
-            unscannable: vec![(
-                "pool".to_string(),
-                "Gitea token unusable: token file unreadable".to_string(),
+            unscannable: vec![crate::review_queue::UnscannableInstance::new(
+                "pool",
+                "",
+                None,
+                "Gitea token unusable: token file unreadable",
             )],
         };
         let selection = select_maintenance_gitea_client(&scan, &http, Some("pool"));
@@ -702,9 +707,11 @@ mod tests {
         let http = FakeHttpClient::new();
         let scan = InstanceScan {
             instances: vec![],
-            unscannable: vec![(
-                "only".to_string(),
-                "no OBS credentials and no Gitea token configured for this instance".to_string(),
+            unscannable: vec![crate::review_queue::UnscannableInstance::new(
+                "only",
+                "",
+                None,
+                "no OBS credentials and no Gitea token configured for this instance",
             )],
         };
         let selection = select_maintenance_gitea_client(&scan, &http, None);
@@ -725,9 +732,11 @@ mod tests {
         let http = FakeHttpClient::new();
         let scan = InstanceScan {
             instances: vec![],
-            unscannable: vec![(
-                "gitea-only\nINJECTED".to_string(),
-                "Gitea token unusable: bad\nINJECTED".to_string(),
+            unscannable: vec![crate::review_queue::UnscannableInstance::new(
+                "gitea-only\nINJECTED",
+                "",
+                None,
+                "Gitea token unusable: bad\nINJECTED",
             )],
         };
         let selection = select_maintenance_gitea_client(&scan, &http, None);

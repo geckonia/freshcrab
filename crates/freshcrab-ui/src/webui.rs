@@ -128,8 +128,10 @@ pub fn dashboard_from_state(state: &StateDto) -> DashboardSnapshot {
 }
 
 /// The one operator-health banner every page carries: kill
-/// switch, config error (with its detail), partial discovery
-/// coverage, failed review classification, latest poll
+/// switch, config error (with its detail), discovery
+/// coverage that is partial or watching nothing, configured
+/// forge legs that cannot poll (and a config with no forge
+/// legs at all), failed review classification, latest poll
 /// failure/skip, budget degradation,
 /// instance-scan failure or staleness, and cycle/snapshot age. Each warning
 /// is its own line — none hides behind another — and every
@@ -221,12 +223,17 @@ pub fn operator_banner(
         }
     }
     for health in watch_health {
-        lines.push(format!(
-            "Forge {} ({}) cannot poll: {}.",
-            escape_html(&health.forge),
-            escape_html(&health.instance),
-            escape_html(&health.reason)
-        ));
+        if health.forge.is_empty() {
+            // The no-forge-legs entry: no leg exists to name.
+            lines.push(format!("{}.", escape_html(&health.reason)));
+        } else {
+            lines.push(format!(
+                "Forge {} ({}) cannot poll: {}.",
+                escape_html(&health.forge),
+                escape_html(&health.instance),
+                escape_html(&health.reason)
+            ));
+        }
     }
     if let Some(health) = review_classification.filter(|health| health.degraded()) {
         // The failure age rides the line: classification

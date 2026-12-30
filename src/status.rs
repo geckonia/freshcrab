@@ -468,6 +468,13 @@ impl StatusData {
                 detail: format!("review classification dead: {error}"),
             });
         }
+        if self.config_error.is_none() && crate::sources::registry::no_forge_legs(&self.config) {
+            reasons.push(DegradedReason {
+                source: "forge".to_string(),
+                path: None,
+                detail: "no forges configured; no forge leg is polled".to_string(),
+            });
+        }
         if self.config_error.is_none() {
             for health in crate::sources::registry::configured_watch_health(
                 &self.config,
@@ -991,26 +998,26 @@ fn run_status_on_to(
         .write_all(store.as_bytes())
         .and_then(|()| writer.flush())
         .map_err(|e| e.to_string())?;
-    for (alias, reason) in &scan.unscannable {
+    for entry in &scan.unscannable {
         eprintln!(
             "status: instance {} unscannable: {}",
-            strip_newlines(alias),
-            strip_newlines(reason)
+            strip_newlines(&entry.alias),
+            strip_newlines(&entry.reason)
         );
     }
     let mut out = String::new();
     // Unscannable instances warn in the view itself, like search
     // failures: stderr alone vanishes when stdout is piped.
-    for (alias, reason) in &scan.unscannable {
+    for entry in &scan.unscannable {
         out.push_str(&format!(
             "warning: instance {} unscannable: {}\n",
-            strip_newlines(alias),
-            strip_newlines(reason)
+            strip_newlines(&entry.alias),
+            strip_newlines(&entry.reason)
         ));
         reasons.push(DegradedReason {
             source: "instance".to_string(),
             path: None,
-            detail: format!("instance {alias} unscannable: {reason}"),
+            detail: format!("instance {} unscannable: {}", entry.alias, entry.reason),
         });
     }
     if data.config_error.is_none() {
@@ -3177,16 +3184,29 @@ fn budget_section(data: &StatusData) -> String {
 /// GitHub entry with no repos or token, and every sibling
 /// shape, reads here by name instead of polling nothing
 /// silently. OBS/Gitea legs read through the instance scan.
+/// A config naming no forge at all, and one naming only
+/// OBS/Gitea legs, name that shape instead of reading the
+/// empty direct-leg list as healthy.
 fn forge_health_section(data: &StatusData) -> String {
     let mut out = String::from("== forge health ==\n");
     if data.config_error.is_some() {
         out.push_str("health: unknown (config unreadable)\n");
         return out;
     }
+    if crate::sources::registry::no_forge_legs(&data.config) {
+        out.push_str("health: no forges configured; no forge leg is polled\n");
+        return out;
+    }
     let health =
         crate::sources::registry::configured_watch_health(&data.config, &crate::sources::env_token);
     if health.is_empty() {
-        out.push_str("health: every configured direct forge leg can poll\n");
+        if crate::sources::registry::forge_instance_labels(&data.config).is_empty() {
+            out.push_str(
+                "health: no direct forge legs configured; OBS/Gitea legs read through the instance scan\n",
+            );
+        } else {
+            out.push_str("health: every configured direct forge leg can poll\n");
+        }
     } else {
         for leg in &health {
             out.push_str(&format!(
@@ -3436,8 +3456,11 @@ fn held_row(entry: &QueueEntry, filing: &PendingFiling) -> String {
 /// the escalation reason, one line: a content-silence escalation
 /// carries the frozen step and refs in its reason, so the frozen
 /// step shows here. The section renders whenever the store reads,
-/// with its count, so an empty store reads as "none escalated"
-/// instead of a missing section. `--packages` scopes the entry
+/// with its count, so an empty store reads as "none needing
+/// human review" instead of a missing section. The record
+/// set is the manual-handling set (escalated and
+/// inconclusive), so the header counts human review, never
+/// inconclusive records as escalated. `--packages` scopes the entry
 /// rows to those packages, like the live rows; review records
 /// carry no package, so they render unfiltered. The row cap does
 /// not apply here — escalated entries are the triage surface, and
@@ -3516,7 +3539,7 @@ fn escalated_section(data: &StatusData, packages: Option<&[String]>) -> String {
     let escalated_records: Vec<&ReviewRecord> = escalated_records(queue.reviews());
     // A batch escalation stands on the batch record alone
     // (member state untouched): without the batch rows the
-    // section reads "none escalated" over a batch waiting on
+    // section reads "none needing human review" over a batch waiting on
     // a human. The packages filter reaches a batch through
     // any member, like the batches section.
     let escalated_batches: Vec<&BatchRecord> = escalated_batches(queue.batches())
@@ -3525,13 +3548,16 @@ fn escalated_section(data: &StatusData, packages: Option<&[String]>) -> String {
         .collect();
     if escalated.is_empty() && escalated_records.is_empty() && escalated_batches.is_empty() {
         out.push_str(&format!(
-            "== escalated (store-read from {}): none escalated\n",
+            "== escalated (store-read from {}): none needing human review\n",
             strip_newlines(&data.queue_path)
         ));
         return out;
     }
+    // The count names human review, not escalation: the
+    // record set carries inconclusive records beside the
+    // escalated ones.
     out.push_str(&format!(
-        "== escalated (store-read from {}): {} escalated\n",
+        "== escalated (store-read from {}): {} needing human review\n",
         strip_newlines(&data.queue_path),
         escalated.len() + escalated_records.len() + escalated_batches.len()
     ));
@@ -3946,8 +3972,8 @@ pub fn present_instance_names(
         .iter()
         .map(|instance| instance.alias.clone())
         .collect();
-    for (alias, _) in &scan.unscannable {
-        present.insert(alias.clone());
+    for entry in &scan.unscannable {
+        present.insert(entry.alias.clone());
     }
     present.extend(crate::sources::registry::forge_instance_labels(config));
     present

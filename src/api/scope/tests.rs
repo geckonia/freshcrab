@@ -2473,6 +2473,22 @@ fn confirmation_id_matches_legacy_value_form_with_nonempty_persisted_impact() {
     assert_eq!(
         confirmation_id(
             &preview,
+            identities.clone(),
+            [3u8; 32],
+            (rows.clone(), persisted_identities.clone(), [9u8; 32])
+        ),
+        expected
+    );
+    // A sweep landing between preview and apply changes only
+    // the resolved scope size: the confirmation binds the
+    // same id with the size present, changed, or absent, so
+    // the apply is not staled by display-only evidence.
+    let mut swept = preview.clone();
+    swept.before.resolved_scope_packages = Some(7);
+    swept.after.resolved_scope_packages = Some(9);
+    assert_eq!(
+        confirmation_id(
+            &swept,
             identities,
             [3u8; 32],
             (rows, persisted_identities, [9u8; 32])

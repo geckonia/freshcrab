@@ -269,9 +269,11 @@ pub struct PackageCheck {
 /// listing's state went unread on that return, which records
 /// failed like a check error (see `unread_embargo`). The verdict folds `failed` into
 /// `undetermined` (a failed package was determined by no source)
-/// and reads Complete when nothing was checked and nothing failed:
-/// an empty sweep — or one where every package was simply not
-/// probed — has nothing to report (see `check_packages`).
+/// and reads Complete when nothing was checked and nothing failed.
+/// Complete is the verdict only: a sweep that checked nothing
+/// still banners as watching nothing through the coverage
+/// health (`checked` is zero), so an empty sweep never reads
+/// as a healthy watch (see `check_packages`).
 #[derive(Debug, Clone)]
 pub struct WatchCoverage {
     pub checked: usize,

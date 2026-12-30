@@ -9431,7 +9431,7 @@ fn enumerate_refuses_non_signature_obs_credentials() {
         assert!(
             scan.unscannable
                 .iter()
-                .any(|(_, reason)| reason.contains("SSH")),
+                .any(|entry| entry.reason.contains("SSH")),
             "refusal names the SSH-only policy: {:?}",
             scan.unscannable
         );
@@ -9681,7 +9681,11 @@ fn enumerate_marks_instances_without_credentials_unscannable() {
     );
     assert!(scan.instances.is_empty());
     assert_eq!(scan.unscannable.len(), 3);
-    assert!(scan.unscannable.iter().any(|(alias, _)| alias == "staging"));
+    assert!(
+        scan.unscannable
+            .iter()
+            .any(|entry| entry.alias == "staging")
+    );
 }
 
 #[test]
@@ -9719,7 +9723,7 @@ fn enumerate_qualifies_synthesized_default_unscannable_reasons_by_forge() {
     let reasons: Vec<&str> = scan
         .unscannable
         .iter()
-        .map(|(_, reason)| reason.as_str())
+        .map(|entry| entry.reason.as_str())
         .collect();
     assert_eq!(
         reasons,
@@ -9731,13 +9735,20 @@ fn enumerate_qualifies_synthesized_default_unscannable_reasons_by_forge() {
         ]
     );
     // The identity alias is unchanged for both synthesized
-    // defaults and the configured `default`.
+    // defaults and the configured `default`; the forge
+    // identity rides beside it, configured aliases carrying
+    // none.
     let aliases: Vec<&str> = scan
         .unscannable
         .iter()
-        .map(|(alias, _)| alias.as_str())
+        .map(|entry| entry.alias.as_str())
         .collect();
     assert_eq!(aliases, vec!["staging", "default", "default", "default"]);
+    let forges: Vec<Option<ForgeKind>> = scan.unscannable.iter().map(|entry| entry.forge).collect();
+    assert_eq!(
+        forges,
+        vec![None, None, Some(ForgeKind::Obs), Some(ForgeKind::Gitea)]
+    );
 }
 
 #[test]
@@ -9769,7 +9780,7 @@ fn enumerate_qualifies_a_misconfigured_synthesized_default_by_forge() {
     let reasons: Vec<&str> = scan
         .unscannable
         .iter()
-        .map(|(_, reason)| reason.as_str())
+        .map(|entry| entry.reason.as_str())
         .collect();
     assert_eq!(reasons.len(), 2);
     assert!(
@@ -9826,9 +9837,9 @@ fn enumerate_marks_separator_alias_unscannable() {
     let entry = scan
         .unscannable
         .iter()
-        .find(|(alias, _)| alias == "foo::bar")
+        .find(|entry| entry.alias == "foo::bar")
         .unwrap();
-    assert!(entry.1.contains("'::'"));
+    assert!(entry.reason.contains("'::'"));
 }
 
 #[test]
@@ -9881,13 +9892,14 @@ fn enumerate_rejects_an_alias_naming_two_obs_urls() {
     assert_eq!(gitea.url, "https://src.opensuse.org");
     assert!(gitea.obs_credentials.is_none());
     assert!(scan.instances.iter().all(|i| i.obs_credentials.is_none()));
-    let collisions: Vec<&(String, String)> = scan
+    let collisions: Vec<&UnscannableInstance> = scan
         .unscannable
         .iter()
-        .filter(|(alias, _)| alias == "default")
+        .filter(|entry| entry.alias == "default")
         .collect();
     assert_eq!(collisions.len(), 2);
-    for (_, reason) in &collisions {
+    for entry in &collisions {
+        let reason = &entry.reason;
         assert!(reason.contains("names two different OBS URLs"), "{reason}");
         assert!(reason.contains("https://api.other.example.org"), "{reason}");
         assert!(reason.contains("https://api.opensuse.org"), "{reason}");
@@ -9896,16 +9908,16 @@ fn enumerate_rejects_an_alias_naming_two_obs_urls() {
     // synthesized OBS default is qualified by forge, so the
     // two entries do not read identically.
     assert!(
-        collisions[0].1.starts_with("instance alias"),
+        collisions[0].reason.starts_with("instance alias"),
         "{}",
-        collisions[0].1
+        collisions[0].reason
     );
     assert!(
         collisions[1]
-            .1
+            .reason
             .starts_with("OBS default (https://api.opensuse.org): instance alias"),
         "{}",
-        collisions[1].1
+        collisions[1].reason
     );
 }
 
@@ -9930,9 +9942,9 @@ fn enumerate_records_a_misconfigured_credential_set() {
     let obs = scan
         .unscannable
         .iter()
-        .find(|(alias, _)| alias == "default")
+        .find(|entry| entry.alias == "default")
         .unwrap();
-    assert!(obs.1.contains("half-configured"));
+    assert!(obs.reason.contains("half-configured"));
 }
 
 #[test]
@@ -10078,11 +10090,12 @@ fn enumerate_unscannable_reason_hides_the_never_forwarded_refusal() {
     );
     assert_eq!(scan.instances.len(), 1);
     assert_eq!(scan.unscannable.len(), 1);
-    let (alias, reason) = &scan.unscannable[0];
-    assert_eq!(alias, "default");
-    assert!(!reason.contains("never forwarded"));
+    let entry = &scan.unscannable[0];
+    assert_eq!(entry.alias, "default");
+    assert_eq!(entry.forge, Some(ForgeKind::Gitea));
+    assert!(!entry.reason.contains("never forwarded"));
     assert_eq!(
-        reason,
+        entry.reason,
         "Gitea default (https://src.opensuse.org): no OBS credentials and no Gitea token configured for this instance"
     );
 }
@@ -28291,9 +28304,11 @@ fn canary_pending_ignores_a_credential_less_arm() {
     // the kind.
     let unscannable_scan = InstanceScan {
         instances: vec![],
-        unscannable: vec![(
-            "default".to_string(),
-            "no OBS credentials and no Gitea token configured for this instance".to_string(),
+        unscannable: vec![UnscannableInstance::new(
+            "default",
+            "https://api.opensuse.org",
+            Some(ForgeKind::Obs),
+            "no OBS credentials and no Gitea token configured for this instance",
         )],
     };
     budget.set_live_arms(&unscannable_scan, &queue);

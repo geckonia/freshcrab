@@ -912,8 +912,10 @@ pub(crate) fn credential_fingerprint(config: &Config, salt: &[u8; 16]) -> String
                     ));
                 }
             }
-            for (alias, reason) in &scan.unscannable {
-                files.push(Some(format!("unscannable:{alias}:{reason}").into_bytes()));
+            for entry in &scan.unscannable {
+                files.push(Some(
+                    format!("unscannable:{}:{}", entry.alias, entry.reason).into_bytes(),
+                ));
             }
         }
         Err(e) => files.push(Some(format!("enumerate:{e}").into_bytes())),
@@ -2130,11 +2132,11 @@ pub(crate) fn poll_and_ingest_with_tokens(
 ) -> Result<PollSummary, PollError> {
     let scan = enumerate_instances()
         .map_err(|e| PollError::Other(format!("cannot enumerate geectl instances: {e}")))?;
-    for (alias, reason) in &scan.unscannable {
+    for entry in &scan.unscannable {
         eprintln!(
             "instance {} is unscannable ({}): its forges are not polled",
-            crate::notify::strip_newlines(alias),
-            crate::notify::strip_newlines(reason)
+            crate::notify::strip_newlines(&entry.alias),
+            crate::notify::strip_newlines(&entry.reason)
         );
     }
     let mut obs_backends: Vec<SshObsClient> = Vec::new();

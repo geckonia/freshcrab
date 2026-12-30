@@ -232,6 +232,40 @@ pub struct Instance {
     pub gitea_error: Option<String>,
 }
 
+/// One instance that could not be scanned, with the identity
+/// a consumer ties it to a configured leg by: the alias, the
+/// URL, and — for a synthesized default — the forge it is the
+/// default for. A configured alias carries no forge: it is
+/// unscannable on both arms. Identity travels as fields, never
+/// parsed back out of the reason text: the two synthesized
+/// defaults share the alias `default`, and a configured alias
+/// (`prod` at `https://api.example`) is not the host label a
+/// leg names (`obs:api.example`), so alias-only or reason-text
+/// matching both misses one shape and cross-explains another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnscannableInstance {
+    pub alias: String,
+    pub url: String,
+    pub forge: Option<ForgeKind>,
+    pub reason: String,
+}
+
+impl UnscannableInstance {
+    pub fn new(
+        alias: impl Into<String>,
+        url: impl Into<String>,
+        forge: Option<ForgeKind>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            alias: alias.into(),
+            url: url.into(),
+            forge,
+            reason: reason.into(),
+        }
+    }
+}
+
 /// The outcome of enumerating instances: the scannable ones plus
 /// the ones that could not be scanned, each with its reason. An
 /// unscannable instance is skipped, never silently dropped: it is
@@ -239,16 +273,17 @@ pub struct Instance {
 #[derive(Debug, Default, Clone)]
 pub struct InstanceScan {
     pub instances: Vec<Instance>,
-    /// (alias, reason) for each instance with no usable credentials
-    /// on either backend, or a misconfigured credential set. The
-    /// synthesized OBS and Gitea defaults share the alias
-    /// `default`, so their reasons are qualified by forge and URL
-    /// (`OBS default (<url>): ...` / `Gitea default (<url>): ...`):
+    /// Each instance with no usable credentials on either
+    /// backend, or a misconfigured credential set, with its
+    /// identity (see `UnscannableInstance`). The synthesized
+    /// OBS and Gitea defaults share the alias `default`, so
+    /// their reasons are qualified by forge and URL (`OBS
+    /// default (<url>): ...` / `Gitea default (<url>): ...`):
     /// a warning or status line naming the reason says which
-    /// forge is unscannable. The alias itself stays `default` —
-    /// records and lookups key on it. A configured alias is
+    /// forge is unscannable. The alias itself stays `default`
+    /// — records and lookups key on it. A configured alias is
     /// already unambiguous and its reason stays unqualified.
-    pub unscannable: Vec<(String, String)>,
+    pub unscannable: Vec<UnscannableInstance>,
 }
 
 /// The labels one instance answers to for `forge`: the URL
@@ -398,13 +433,14 @@ pub type PairedResolver<'a> =
 /// A configured instance (`synthesized_forge` is `None`) keeps
 /// its reason unqualified: its alias already names it.
 fn qualify_unscannable_reason(
-    synthesized_forge: Option<&str>,
+    synthesized_forge: Option<ForgeKind>,
     url: &str,
     reason: String,
 ) -> String {
     match synthesized_forge {
-        Some(forge) => format!("{forge} default ({url}): {reason}"),
-        None => reason,
+        Some(ForgeKind::Obs) => format!("OBS default ({url}): {reason}"),
+        Some(ForgeKind::Gitea) => format!("Gitea default ({url}): {reason}"),
+        _ => reason,
     }
 }
 
@@ -431,10 +467,11 @@ pub fn enumerate_instances_with(
     // the alias is literally configured in `[instances]`: a
     // configured `default` reads its `..._DEFAULT` variables in
     // geectl, while the synthesized defaults never do. The forge
-    // names which default a synthesized candidate is (`OBS` or
-    // `Gitea`), so an unscannable reason can be qualified by it;
+    // names which default a synthesized candidate is, so an
+    // unscannable reason can be qualified by it and the entry
+    // carries the forge identity;
     // a configured candidate carries none.
-    let mut candidates: Vec<(String, String, bool, Option<&str>)> = file_config
+    let mut candidates: Vec<(String, String, bool, Option<ForgeKind>)> = file_config
         .instances
         .iter()
         .map(|(alias, url)| (alias.clone(), url.clone(), true, None))
@@ -443,18 +480,18 @@ pub fn enumerate_instances_with(
         "default".to_string(),
         obs_default.to_string(),
         false,
-        Some("OBS"),
+        Some(ForgeKind::Obs),
     ));
     candidates.push((
         "default".to_string(),
         gitea_default.to_string(),
         false,
-        Some("Gitea"),
+        Some(ForgeKind::Gitea),
     ));
     // Dedup by URL: one URL is one instance, whatever alias names
     // it. A URL that cannot be compared is kept as its own entry;
     // the client construction fails closed on it later.
-    let mut unique: Vec<(String, String, bool, Option<&str>)> = Vec::new();
+    let mut unique: Vec<(String, String, bool, Option<ForgeKind>)> = Vec::new();
     for (alias, url, alias_configured, synthesized_forge) in candidates {
         let duplicate = unique
             .iter()
@@ -472,8 +509,10 @@ pub fn enumerate_instances_with(
         // instance. The instance is unscannable, never silently
         // miskeyed.
         if alias.contains("::") {
-            scan.unscannable.push((
+            scan.unscannable.push(UnscannableInstance::new(
                 alias,
+                url.clone(),
+                synthesized_forge,
                 qualify_unscannable_reason(
                     synthesized_forge,
                     &url,
@@ -564,8 +603,10 @@ pub fn enumerate_instances_with(
                         .to_string(),
                 );
             }
-            scan.unscannable.push((
+            scan.unscannable.push(UnscannableInstance::new(
                 alias,
+                url.clone(),
+                synthesized_forge,
                 qualify_unscannable_reason(synthesized_forge, &url, reasons.join("; ")),
             ));
         } else {
@@ -611,14 +652,16 @@ pub fn enumerate_instances_with(
                     let synthesized_forge = if instance.alias_configured {
                         None
                     } else if same_api_url(&instance.url, obs_default).unwrap_or(false) {
-                        Some("OBS")
+                        Some(ForgeKind::Obs)
                     } else if same_api_url(&instance.url, gitea_default).unwrap_or(false) {
-                        Some("Gitea")
+                        Some(ForgeKind::Gitea)
                     } else {
                         None
                     };
-                    scan.unscannable.push((
+                    scan.unscannable.push(UnscannableInstance::new(
                         instance.alias.clone(),
+                        instance.url.clone(),
+                        synthesized_forge,
                         qualify_unscannable_reason(
                             synthesized_forge,
                             &instance.url,
