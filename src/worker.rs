@@ -178,7 +178,9 @@ mod tests;
 pub(crate) use branch::{MAX_BYTE_EVIDENCE_FILES, format_changes_date, gitea_blob_sha_bytes};
 
 #[cfg(test)]
-pub(crate) use executor::{duplicated_binaries_search_outcome, map_failure_to_outcome};
+pub(crate) use executor::{
+    duplicated_binaries_search_outcome, effective_manifest, map_failure_to_outcome,
+};
 
 #[cfg(test)]
 pub(crate) use plan::{

@@ -484,6 +484,85 @@ fn installcheck_mappings_derive_landing_repositories_per_cell() {
 }
 
 #[test]
+fn installcheck_mappings_settled_staging_and_flavor_rules() {
+    // Mixed matrix: only the settled staging `standard`
+    // success maps (by arch to Factory); a dirty success, an
+    // unsettled-repository success, and an empty-flavor
+    // `foo:` success are stale/other-package evidence and
+    // map nothing, never an unmapped-cell error.
+    let staging = "openSUSE:Factory:Staging:A";
+    let mut cells = matrix_cells(
+        staging,
+        &[
+            ("standard", "x86_64", &[("foo", "succeeded")]),
+            ("openSUSE_Factory_ARM", "x86_64", &[("foo", "succeeded")]),
+            ("openSUSE_Tumbleweed", "x86_64", &[("foo", "succeeded")]),
+            ("openSUSE_Factory", "x86_64", &[("foo:", "succeeded")]),
+        ],
+    );
+    cells.results[1].dirty = true;
+    cells.results[2].code = "locked".to_string();
+    let matrix = BuildMatrix::new(staging, cells);
+    assert_eq!(
+        installcheck_mappings(&Target::Factory, None, None, Some(&matrix), "foo")
+            .expect("staging mappings"),
+        vec![crate::installcheck::RepoCellMapping {
+            candidate_repository: "standard".to_string(),
+            arch: "x86_64".to_string(),
+            target_project: "openSUSE:Factory".to_string(),
+            target_repository: "standard".to_string(),
+        }]
+    );
+}
+
+#[test]
+fn effective_manifest_carries_inherited_patch_and_rpmlintrc() {
+    // Linked branch: plain listing is `_link` plus an
+    // override; the expansion inherits the patch and
+    // rpmlintrc. Notice/grader consumers judge the
+    // effective manifest, so neither reads deleted/missing.
+    let plain = BTreeMap::from([
+        ("_link".to_string(), "l".repeat(32)),
+        ("foo.spec".to_string(), "a".repeat(32)),
+    ]);
+    let expanded = BTreeMap::from([
+        ("foo.spec".to_string(), "a".repeat(32)),
+        ("fix.patch".to_string(), "p".repeat(32)),
+        ("foo-rpmlintrc".to_string(), "r".repeat(32)),
+        (
+            "_service:download_files:foo.tar.gz".to_string(),
+            "d".repeat(32),
+        ),
+    ]);
+    let manifest = effective_manifest(&plain, Some(&expanded));
+    assert!(manifest.contains_key("fix.patch"), "{manifest:?}");
+    assert!(manifest.contains_key("foo-rpmlintrc"), "{manifest:?}");
+    assert!(!manifest.contains_key("_link"), "{manifest:?}");
+    assert_eq!(manifest.len(), 3, "{manifest:?}");
+    assert_eq!(effective_manifest(&plain, None).len(), 1);
+}
+
+#[test]
+fn completed_steps_legacy_spec_cleaner_discarded() {
+    // A worker launched under the previous brief writes
+    // `steps.spec_cleaner`: accepted, discarded, never
+    // serialized back. Unrelated unknown keys still fail.
+    let steps: CompletedSteps = serde_json::from_str(
+        r#"{"branch":true,"bump":true,"spec_cleaner":true,"obs_build":true,"rpmcrab":true,"adversarial_audit":true}"#,
+    )
+    .expect("legacy completion parses");
+    assert_eq!(steps.spec_cleaner, Some(true));
+    let written = serde_json::to_string(&steps).expect("serialize");
+    assert!(!written.contains("spec_cleaner"), "{written}");
+    assert!(
+        serde_json::from_str::<CompletedSteps>(
+            r#"{"branch":true,"bump":true,"bogus":true,"obs_build":true,"rpmcrab":true,"adversarial_audit":true}"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn listing_text_files_carries_baselibs_and_service_bytes() {
     // The snapshot reads every byte the source-policy
     // judge judges: plain spec/changes, the _service
