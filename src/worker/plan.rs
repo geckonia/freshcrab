@@ -2208,16 +2208,35 @@ pub(crate) fn rdeps_gate_outcome(
 }
 
 /// The shipped previous projects the soname-abi leg judges
-/// against: Factory for a devel filing; for maintenance the
-/// release project and, on the SLE incident arm, the SLE GA
-/// project it updates — absence from the update project alone
-/// proves nothing, the shipped package lives in the GA
-/// project until an update supersedes it. Empty when the
-/// target has no maintenance route: no previous evidence
-/// exists to judge.
-pub(crate) fn soname_previous_projects(plan: &UpdatePlan, maintenance: bool) -> Vec<String> {
+/// against: Factory for a devel filing, plus
+/// `openSUSE:Factory:ARM` when the candidate matrix carries
+/// a credited settled aarch64 cell — Factory's own
+/// `standard` surface is x86_64/i586, so a credited
+/// `Factory_ARM` aarch64 surface judged against it alone
+/// shares no architecture with the previous build and
+/// dead-legs beside a judged x86_64 repository; the ARM
+/// project's `standard` is the shipped aarch64 surface.
+/// For maintenance the release project and, on the SLE
+/// incident arm, the SLE GA project it updates — absence
+/// from the update project alone proves nothing, the
+/// shipped package lives in the GA project until an update
+/// supersedes it. Empty when the target has no maintenance
+/// route: no previous evidence exists to judge.
+pub(crate) fn soname_previous_projects(
+    plan: &UpdatePlan,
+    maintenance: bool,
+    candidate_matrix: Option<&BuildMatrix>,
+    build_package: &str,
+) -> Vec<String> {
     if !maintenance {
-        return vec![plan.target.obs_project()];
+        let mut projects = vec![plan.target.obs_project()];
+        if plan.target == Target::Factory
+            && candidate_matrix
+                .is_some_and(|matrix| credited_settled_aarch64(matrix, build_package))
+        {
+            projects.push("openSUSE:Factory:ARM".to_string());
+        }
+        return projects;
     }
     match judged_sle_incident(plan) {
         Ok(Some(sle)) => vec![sle.update_project.clone(), sle.sle_project.clone()],
@@ -2227,6 +2246,24 @@ pub(crate) fn soname_previous_projects(plan: &UpdatePlan, maintenance: bool) -> 
         },
         Err(_) => Vec::new(),
     }
+}
+
+/// Whether the candidate matrix carries a credited settled
+/// aarch64 cell for `build_package`: a judged main-package
+/// cell (the shared devel derivation) on a Factory-arm
+/// repository of the candidate project, settled succeeded.
+/// An unsettled, vanished or Leap-arm aarch64 cell earns no
+/// previous ARM surface — the leg dead-legs or vanishes it
+/// on its own discipline, and no shipped surface is read
+/// for evidence that cannot judge.
+fn credited_settled_aarch64(matrix: &BuildMatrix, build_package: &str) -> bool {
+    judged_main_cells(ValidationContext::Devel, matrix, build_package, None)
+        .iter()
+        .any(|cell| {
+            cell.arch == "aarch64"
+                && cell.disposition == JudgedCellDisposition::SettledSucceeded
+                && repository_arm(&matrix.project, &cell.repository) == Some(RepositoryArm::Factory)
+        })
 }
 
 /// The soname-abi and abi-symbols gate legs, daemon-computed
@@ -2291,8 +2328,18 @@ pub(crate) fn soname_previous_projects(plan: &UpdatePlan, maintenance: bool) -> 
 /// Unknown evidence here. The
 /// previous surface is the union over `previous_projects`,
 /// every one read: absent from every one is a new package,
-/// any unread one is Unread. An auth failure on any read
-/// propagates, a later project's included: it
+/// any unread one is Unread. A credited repository whose
+/// candidate arches share no architecture with that
+/// previous surface carries no comparison of its own: its
+/// no-common-arch outcome is dropped when at least one
+/// credited repository does share an arch and judges, and
+/// stands Unknown only when none share — a candidate-only
+/// arch beside a judged common arch dead-legs nothing, on
+/// the symbol leg the same. Every other Unknown (unsettled
+/// cells, a partial surface, an unread side, a bound)
+/// stands beside a judged repository as before. An auth
+/// failure on any read propagates, a later project's
+/// included: it
 /// aborts the run, it does not escalate one package. A
 /// proven Fail in any credited repository dominates
 /// Unknown in another. The abi-symbols warning leg rides
@@ -2704,8 +2751,33 @@ pub(crate) fn soname_and_symbol_legs(
             }
         }
     };
+    // A credited repository sharing no architecture with
+    // the previous surface has no comparison of its own:
+    // its no-common-arch outcome is dropped when another
+    // credited repository shares an arch and judges, and
+    // stands Unknown only when none share. A new package
+    // and an unread or empty previous surface share
+    // nothing by construction, so their outcomes stand.
+    let previous_arches: BTreeSet<&str> = match &previous {
+        PreviousAbi::Surface(surface) => {
+            surface.iter().map(|binary| binary.arch.as_str()).collect()
+        }
+        _ => BTreeSet::new(),
+    };
+    let any_shared_arch = judgeable.iter().any(|(_, surface)| {
+        surface
+            .iter()
+            .any(|binary| previous_arches.contains(binary.arch.as_str()))
+    });
     for ((repository, surface), overlap) in judgeable.iter().zip(&overlaps) {
-        outcomes.push(soname_abi_outcome(&previous, Some(surface), removal_allow));
+        let no_common_arch = any_shared_arch
+            && matches!(&previous, PreviousAbi::Surface(surface) if !surface.is_empty())
+            && !surface
+                .iter()
+                .any(|binary| previous_arches.contains(binary.arch.as_str()));
+        if !no_common_arch {
+            outcomes.push(soname_abi_outcome(&previous, Some(surface), removal_allow));
+        }
         let symbol_outcome = if plan_bound_exceeded
             && matches!(previous_symbols, PreviousSymbols::Surface(_))
         {
@@ -2770,7 +2842,16 @@ pub(crate) fn soname_and_symbol_legs(
                 }
             }
         };
-        symbol_outcomes.push(symbol_outcome);
+        // The symbol leg drops the same repository's
+        // no-common-arch outcome on the same terms; a
+        // bound or unread-previous Unknown is no
+        // no-common-arch outcome and stands.
+        if !(no_common_arch
+            && !plan_bound_exceeded
+            && matches!(previous_symbols, PreviousSymbols::Surface(_)))
+        {
+            symbol_outcomes.push(symbol_outcome);
+        }
     }
     let soname_outcome = if let Some(fail) = outcomes
         .iter()
