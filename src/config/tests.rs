@@ -4714,3 +4714,113 @@ fn subset_list_item_colon_fails_fast_for_colon_free_lists() {
     .unwrap();
     assert!(cfg.observer.model_prices.contains_key("test-model"));
 }
+
+#[test]
+fn set_releaser_mode_persists_and_refuses_invalid_untouched() {
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    std::fs::write(
+        &path,
+        "dry_run: true\nreleaser_mode: disabled # keep me\npackages:\n  - vim\n",
+    )
+    .unwrap();
+    assert_eq!(
+        set_releaser_mode(&path, ReleaserMode::DryRun).unwrap(),
+        ReleaserMode::DryRun
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("releaser_mode: dry-run # keep me"), "{text}");
+    assert!(text.contains("packages:\n  - vim\n"), "{text}");
+    assert_eq!(
+        load_config(path.to_str().unwrap()).unwrap().releaser_mode,
+        ReleaserMode::DryRun
+    );
+    // Absent key appends; other lines stand.
+    std::fs::write(&path, "dry_run: true\n").unwrap();
+    set_releaser_mode(&path, ReleaserMode::Live).unwrap();
+    assert_eq!(
+        load_config(path.to_str().unwrap()).unwrap().releaser_mode,
+        ReleaserMode::Live
+    );
+    // An invalid existing config refuses without touching the file.
+    std::fs::write(&path, "releaser_mode: bogus\n").unwrap();
+    assert!(set_releaser_mode(&path, ReleaserMode::Disabled).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "releaser_mode: bogus\n"
+    );
+}
+
+#[test]
+fn operator_switch_is_the_only_boundary_lift_and_needs_live_confirm() {
+    let boundary = SharedModeBoundary::new(&Config::default(), None, None);
+    assert_eq!(boundary.releaser_mode(), ReleaserMode::Disabled);
+    // A file-edit reload still cannot lift the mode.
+    let mut reloaded = Config {
+        releaser_mode: ReleaserMode::Live,
+        ..Config::default()
+    };
+    assert_eq!(boundary.clamp_reload(&mut reloaded), ["releaser_mode"]);
+    assert_eq!(reloaded.releaser_mode, ReleaserMode::Disabled);
+    // Stale expected mode refuses before persisting.
+    let persisted = std::cell::Cell::new(false);
+    let stale = boundary.operator_switch_releaser_mode(
+        ReleaserMode::Live,
+        ReleaserMode::DryRun,
+        false,
+        || {
+            persisted.set(true);
+            Ok(())
+        },
+    );
+    assert!(matches!(
+        stale,
+        Err(ReleaserModeSwitchError::Stale {
+            current: ReleaserMode::Disabled
+        })
+    ));
+    assert!(!persisted.get());
+    // Toward live without the exact confirm refuses; boundary stands.
+    let unconfirmed = boundary.operator_switch_releaser_mode(
+        ReleaserMode::Disabled,
+        ReleaserMode::Live,
+        false,
+        || Ok(()),
+    );
+    assert!(matches!(
+        unconfirmed,
+        Err(ReleaserModeSwitchError::ConfirmRequired { .. })
+    ));
+    assert_eq!(boundary.releaser_mode(), ReleaserMode::Disabled);
+    // Dry-run needs no confirm; live with confirm switches.
+    assert_eq!(
+        boundary
+            .operator_switch_releaser_mode(
+                ReleaserMode::Disabled,
+                ReleaserMode::DryRun,
+                false,
+                || Ok(()),
+            )
+            .unwrap(),
+        ReleaserMode::Disabled
+    );
+    assert_eq!(boundary.releaser_mode(), ReleaserMode::DryRun);
+    boundary
+        .operator_switch_releaser_mode(ReleaserMode::DryRun, ReleaserMode::Live, true, || Ok(()))
+        .unwrap();
+    assert_eq!(boundary.releaser_mode(), ReleaserMode::Live);
+    // Toward safer always allowed, no confirm.
+    boundary
+        .operator_switch_releaser_mode(ReleaserMode::Live, ReleaserMode::Disabled, false, || Ok(()))
+        .unwrap();
+    assert_eq!(boundary.releaser_mode(), ReleaserMode::Disabled);
+    // A persist failure leaves the boundary where it was.
+    let failed = boundary.operator_switch_releaser_mode(
+        ReleaserMode::Disabled,
+        ReleaserMode::DryRun,
+        false,
+        || Err("disk full".to_string()),
+    );
+    assert!(matches!(failed, Err(ReleaserModeSwitchError::Persist(_))));
+    assert_eq!(boundary.releaser_mode(), ReleaserMode::Disabled);
+}

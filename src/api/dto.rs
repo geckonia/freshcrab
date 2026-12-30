@@ -433,6 +433,10 @@ pub fn state_dto(
                 effective_testing(testing_override, config.testing),
             ),
             releaser_mode: config.releaser_mode,
+            review_comment_stage: config.review_comment_stage,
+            review_request_changes_stage: config.review_request_changes_stage,
+            review_accept_stage: config.review_accept_stage,
+            review_follow_up_stage: config.review_follow_up_stage,
         },
         instances,
         tool_metrics: dashboard.tool_metrics.clone(),
@@ -498,6 +502,9 @@ pub fn route_api(
             remote,
             mutation_token,
         );
+    }
+    if request.path == role_switch::PATH {
+        return role_switch::handle(request, config_path, mode_boundary, remote, mutation_token);
     }
     if !matches!(
         route_class(&request.path),

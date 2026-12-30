@@ -797,7 +797,8 @@ pub struct Config {
     /// decline, supersede, and rebuild decisions (see
     /// `crate::releaser` and `docs/releaser.md`). A config
     /// reload may move only toward disabled; enabling a
-    /// less-safe mode takes a restart (see `ModeBoundary`).
+    /// less-safe mode takes a restart or the audited
+    /// loopback operator switch (see `ModeBoundary`).
     pub releaser_mode: ReleaserMode,
     /// The OBS projects the hygiene sweeps skip: an
     /// explicit exclusion list for exceptions. The swept projects

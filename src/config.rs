@@ -88,8 +88,9 @@ pub use types::{
 };
 pub use types::{PreparedWatchScope, Priority, PriorityOverride, Track};
 pub use validate::{
-    ForgeEntry, MAX_JIRA_BUILT_JQL_BYTES, ModeBoundary, SharedModeBoundary, load_config,
-    load_config_text, set_priority_override, upsert_priority_override,
+    ForgeEntry, MAX_JIRA_BUILT_JQL_BYTES, ModeBoundary, ReleaserModeSwitchError,
+    SharedModeBoundary, load_config, load_config_text, set_priority_override, set_releaser_mode,
+    upsert_priority_override, upsert_releaser_mode,
 };
 pub(crate) use validate::{
     build_jira_jql, read_editable_config, replace_config, require_agent, require_observer,

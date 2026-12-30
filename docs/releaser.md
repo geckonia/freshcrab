@@ -28,9 +28,11 @@ is no autonomous daemon decision source yet.
 An absent `releaser_mode` key is `disabled`; a present
 empty or unknown value refuses at load like any config typo.
 
-A config reload may move the mode only toward `disabled`.
-Enabling a less-safe mode takes a restart, like enabling a
-review stage.
+A config reload may move the mode only toward `disabled`:
+a config file edit alone never lifts it. Enabling a
+less-safe mode takes a restart, like enabling a review
+stage — or the audited operator switch on the dashboard's
+Roles tab (below).
 
 The global dry-run boundary caps the role: a dry-run
 invocation (the default) caps `live` at `dry-run` and
@@ -141,9 +143,22 @@ the published state carries the audit trail as of the last
 publish: the total count and the latest records — at most
 50, within a 256 KiB serialized window, the latest record
 always whole — or a fixed unreadable marker. The
-dashboard's Releaser tab renders the same mode and
-execution wording plus that decision list, newest first.
-These are config and store reads; the tab offers no action.
+dashboard's Roles tab (tab id `releaser`) renders all
+three roles with their current state — updater from the
+operating gate, maintainer from the review stages,
+releaser from its mode — plus the same execution wording
+and that decision list, newest first; a header strip on
+every tab carries the three states. The Roles tab also
+offers the releaser mode switch to the loopback caller
+only: `POST /api/roles/releaser-mode` persists
+`releaser_mode` to the config file (validated, atomic;
+an invalid result refuses without touching the file) and
+moves the running boundary in the same step, audit-logged.
+Switching toward safer always works; switching to live
+requires typing the exact confirm word `live`, and the
+switch binds the mode the operator saw, so a stale page
+refuses. A signed-in remote caller sees the state but no
+switch form.
 
 ## Not wired yet
 

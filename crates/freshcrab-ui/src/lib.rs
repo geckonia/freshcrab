@@ -59,8 +59,8 @@
 //! token validation; it is never sent to the browser, and a
 //! browser-presented bearer token is refused on guarded
 //! routes (ignored only beside a live session or the loopback caller, which already authorize the request), and never forwarded.
-//! Update-check, worker-control and scope stay
-//! loopback-caller-only: the UI forwards them only for its
+//! Update-check, worker-control, scope and the releaser
+//! mode switch stay loopback-caller-only: the UI forwards them only for its
 //! validated loopback caller (CSRF on mutations), attesting
 //! that caller to the daemon with the server-side token
 //! plus the route protocol header; the token is sent whenever configured; under a public-Host reverse proxy their
@@ -1859,7 +1859,8 @@ impl UiServer {
                 ));
                 return RawResponse::from_response(&Response::forbidden(true));
             }
-            // Update-check, worker-control and scope stay
+            // Update-check, worker-control, scope and the
+            // releaser mode switch stay
             // loopback-caller-only at this edge even when
             // authenticated. Priority/decide/review-decide
             // take an authenticated caller from any peer, or

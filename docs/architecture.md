@@ -2377,9 +2377,10 @@ deployment, the daemon bearer token server-side (see Auth).
   never forwarded. The
   daemon validates it in constant time; a presented
   token must validate even over the loopback hop.
-  `POST /api/update-check`, worker-control cancel/retry
-  and scope are loopback-only: a loopback peer with no
-  credential, or the UI attesting a loopback caller it
+  `POST /api/update-check`, worker-control cancel/retry,
+  scope, and the releaser role switch
+  (`POST /api/roles/releaser-mode`) are loopback-only:
+  a loopback peer with no credential, or the UI attesting a loopback caller it
   already validated (CSRF on mutations) with the
   server-side token plus the route protocol header, so
   the bridge deployment works without host networking.
@@ -2390,7 +2391,7 @@ deployment, the daemon bearer token server-side (see Auth).
   by the daemon and the UI server-side, never reaches a
   browser, and already authorizes decide/priority
   mutations — treat disclosure as full dashboard control
-  including scope. A
+  including scope and the releaser role switch. A
   signed-in remote peer never reaches them; the scope
   page names the topology rule instead of rendering a
   shell whose data fetch would refuse.
@@ -2417,9 +2418,10 @@ deployment, the daemon bearer token server-side (see Auth).
   (the TLS reverse-proxy shape, scheme pinned as above),
   because the session/Basic
   credential is bound to the dashboard host and a rebound
-  site carries none. Scope, update-check and worker control
-  keep the local-Host rules either way, so through a
-  public-Host reverse proxy (loopback peer, public `Host`)
+  site carries none. Scope, update-check, worker control
+  and the role switch keep the local-Host rules either
+  way, so through a public-Host reverse proxy (loopback
+  peer, public `Host`)
   the browser same-origin shape cannot use them, signed in
   or not; they are loopback-dashboard controls. A deep
   link followed from another site through that proxy is
@@ -2436,7 +2438,8 @@ deployment, the daemon bearer token server-side (see Auth).
   still faces the auth rule.
   After validating the caller, the UI adds
   `Freshcrab-Update-Check: v1` for update checks and the
-  worker-control protocol header for cancel/retry. The daemon
+  worker-control protocol header for cancel/retry and the
+  role switch. The daemon
   requires exactly one such header on loopback-only mutations,
   including from direct clients, so older proxies cannot skip
   the UI checks; wrong-method and scope-read shapes answer first.
@@ -2447,8 +2450,10 @@ deployment, the daemon bearer token server-side (see Auth).
 - What the UI never does: no verdict recording, no heartbeat, no
   kill-switch toggle (the kill switch is shown read-only as a
   banner when on), no config editing beyond the priority
-  override, no forge writes of any kind. Reads never write. The
-  UI never shows secrets: `credential_ref` names the source,
+  override, updater scope, and the loopback-only releaser
+  mode switch, no forge writes of any kind. Reads never
+  write. The UI never shows secrets: `credential_ref`
+  names the source,
   never the value; tokens never appear in responses or logs.
 
 ## Layout

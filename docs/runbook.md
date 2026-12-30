@@ -272,7 +272,8 @@ that does not advertise token validation)
 fails mutations closed at the UI edge. Without a token that
 deployment's mutations answer 403 unless the daemon sees
 the UI as a loopback peer. `POST /api/update-check`,
-worker-control cancel/retry and scope stay loopback-
+worker-control cancel/retry, scope, and the releaser role
+switch (`POST /api/roles/releaser-mode`) stay loopback-
 caller-only, signed in or not: the UI attests its validated
 loopback caller to the daemon with the server-side token
 plus the route protocol header. Daemon down, the UI
@@ -287,13 +288,14 @@ the API is enabled.
 
 The dashboard is a read-first view of the queue
 (docs/architecture.md); the writes it offers are the priority
-override, [updater scope](#change-updater-scope) and human decisions (`POST /api/decide` and `POST
+override, [updater scope](#change-updater-scope), the releaser
+mode switch on the Roles tab, and human decisions (`POST /api/decide` and `POST
 /api/review-decide`, the same decisions as the `freshcrab decide`
 CLI), authorized by a loopback caller without a password, or
 by dashboard sign-in from any other peer when a password
 is configured (the daemon token itself stays server-side);
-updater scope stays loopback-only, attested to the daemon
-by the UI on bridge deployments. The
+updater scope and the role switch stay loopback-only,
+attested to the daemon by the UI on bridge deployments. The
 item page carries the priority form for updater entries and
 review records alike, posting to `POST /api/priority` with
 the session or loopback CSRF header (Basic needs none) like the decision forms. In dry-run
@@ -1978,7 +1980,8 @@ proxy's forwarded headers void the attestation, so signed-in remote
 peers are refused 403 with that explanation in the response. The UI
 attests its validated loopback caller to the daemon server-side, so the
 bridge deployment needs no host networking. The same loopback-only rule
-and message cover update-check and worker cancel/retry.
+and message cover update-check, worker cancel/retry, and the
+releaser role switch.
 **Apply Change writes the config file even in dry-run mode.** Use **Preview
 Change** to inspect the impact without writing. For example, choose
 **Add Exclusion**, enter `vim`, and select **Preview Change**. Check the

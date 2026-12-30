@@ -2724,6 +2724,7 @@ pub const LOOPBACK_ONLY_MUTATION_ROUTES: &[&str] = &[
     "/api/scope/preview",
     "/api/scope/apply",
     "/api/update-check",
+    role_switch::PATH,
 ];
 
 /// Every loopback-only route that carries a protocol
@@ -2744,6 +2745,13 @@ pub const PROTOCOL_ROUTES: &[(&str, &str, &str)] = &[
     ),
     (
         run_controls::RETRY,
+        crate::api_dto::WORKER_CONTROL_HEADER,
+        crate::api_dto::WORKER_CONTROL_PROTOCOL,
+    ),
+    // The role switch attests with the worker-control
+    // protocol: same loopback-caller proof, same header.
+    (
+        role_switch::PATH,
         crate::api_dto::WORKER_CONTROL_HEADER,
         crate::api_dto::WORKER_CONTROL_PROTOCOL,
     ),
@@ -3087,7 +3095,10 @@ pub(crate) fn parse_head(
     // `mutation_authorized`.
     let mut scope_protocol = None;
     let path = target.split('?').next().unwrap_or_default();
-    let worker_control = is_worker_control(path);
+    // The role switch attests with the worker-control
+    // protocol header, so it shares the capture and the
+    // local-Host origin branch below.
+    let worker_control = is_worker_control(path) || path == role_switch::PATH;
     let mutation = method == "POST" && is_mutation_path(path);
     let read = matches!(method, "GET" | "HEAD");
     // Every loopback-only route, any method: scope reads
