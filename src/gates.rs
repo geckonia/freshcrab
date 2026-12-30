@@ -1881,6 +1881,19 @@ pub struct DaemonGateEvidence<'a> {
     pub installcheck: CheckOutcome,
 }
 
+impl<'a> DaemonGateEvidence<'a> {
+    /// The listing every listing-judged leg judges: the
+    /// proven expanded tree when present (what a linked
+    /// or serviced branch submits), else the plain
+    /// listing. Judging the plain `_link` plus overrides
+    /// beside a proven expansion would let expanded-only
+    /// files escape source-policy, registry, download,
+    /// and unread-text legs while the SR submits them.
+    pub fn effective_listing(&self) -> &'a BTreeMap<String, String> {
+        self.expanded_listing.unwrap_or(self.listing)
+    }
+}
+
 /// Whether a name is a spec file. The one predicate every
 /// consumer uses — snapshot reads, the gate legs, the cleaner,
 /// the diff classifier — matched case-insensitively like
@@ -2251,7 +2264,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     let policy = match judge_source_policy_guarded(
         evidence.filing_package,
         evidence.listing_kind,
-        &evidence.listing.keys().cloned().collect(),
+        &evidence.effective_listing().keys().cloned().collect(),
         &local.files,
     ) {
         Ok(policy) => policy,
@@ -2294,7 +2307,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     // listing still carrying a `_link`. A git tree listing
     // names every committed file, `_link` included, and
     // judges as listed.
-    let signing_listing = evidence.expanded_listing.unwrap_or(evidence.listing);
+    let signing_listing = evidence.effective_listing();
     let candidate_linked = evidence.listing_kind == ListingKind::Obs
         && signing_listing
             .keys()
@@ -2332,7 +2345,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         // generated spec the listing names); a rule the view
         // cannot judge reports skipped and reads Unknown
         // beside the no-spec reason, never a pass.
-        let byte_view = listing_package(evidence.listing, local, evidence.byte_files);
+        let byte_view = listing_package(evidence.effective_listing(), local, evidence.byte_files);
         let ctx = ValidationCtx {
             target_package: evidence.filing_package,
             ..ValidationCtx::default()
@@ -2391,7 +2404,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             reason: reasons.join("; "),
         };
     }
-    let unread = unread_text_files(evidence.listing, local);
+    let unread = unread_text_files(evidence.effective_listing(), local);
     if !unread.is_empty() {
         // A proven finding on the exact names and bytes
         // read stays Fail beside the unread file, as on
@@ -2446,7 +2459,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         // while a spec is unread.
         {
             let mut proven: BTreeMap<String, String> = BTreeMap::new();
-            for name in evidence.listing.keys() {
+            for name in evidence.effective_listing().keys() {
                 if matches!(
                     listing_metadata(name),
                     Some(ListingMetadata::Link | ListingMetadata::Aggregate)
@@ -2462,7 +2475,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                 proven.entry(plain.to_string()).or_insert(content);
             }
             let new_files = EffectivePackage::new(proven.into_iter().collect());
-            let bytes = listing_bytes(evidence.listing, local, evidence.byte_files);
+            let bytes = listing_bytes(evidence.effective_listing(), local, evidence.byte_files);
             let new_files = if bytes.is_empty() {
                 new_files
             } else {
@@ -2472,7 +2485,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                 .target
                 .map(|target| EffectivePackage::new(snapshot_pairs(target)));
             let committed = ListingCommitted {
-                listing: evidence.listing,
+                listing: evidence.effective_listing(),
             };
             let ctx = ValidationCtx {
                 target_kind: evidence.target_project.map(target_kind_for),
@@ -2561,13 +2574,13 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             reason: reasons.join("; "),
         };
     }
-    let new_files = listing_package(evidence.listing, local, evidence.byte_files);
+    let new_files = listing_package(evidence.effective_listing(), local, evidence.byte_files);
     let base_files = evidence
         .target
         .map(|target| EffectivePackage::new(snapshot_pairs(target)));
     let target_kind = evidence.target_project.map(target_kind_for);
     let committed = ListingCommitted {
-        listing: evidence.listing,
+        listing: evidence.effective_listing(),
     };
     let ctx = ValidationCtx {
         target_kind,
@@ -2775,7 +2788,7 @@ fn download_files_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             reason: "no verified branch snapshot to judge download output".to_string(),
         };
     };
-    let unread = unread_text_files(evidence.listing, local);
+    let unread = unread_text_files(evidence.effective_listing(), local);
     if !unread.is_empty() {
         return CheckOutcome::Unknown {
             reason: format!(
@@ -2798,10 +2811,10 @@ fn download_files_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                 .map(|(_service, file)| file)
         })
         .collect();
-    if generated.is_empty() && !evidence.listing.contains_key("_service") {
+    if generated.is_empty() && !evidence.effective_listing().contains_key("_service") {
         return CheckOutcome::Pass;
     }
-    let new_files = listing_package(evidence.listing, local, None);
+    let new_files = listing_package(evidence.effective_listing(), local, None);
     let findings = SourceFilesValidator.validate(&new_files, None, ValidationCtx::default());
     let unreferenced: Vec<&str> = generated
         .iter()
@@ -3895,6 +3908,7 @@ pub fn daemon_gate_outcomes(
             )
         }
     };
+    let effective_listing = evidence.effective_listing();
     let source_validator = source_validator_outcome(&evidence);
     let download_files = download_files_outcome(&evidence);
     // A listing spec/changes the snapshot did not read leaves
@@ -3904,7 +3918,7 @@ pub fn daemon_gate_outcomes(
     // proven red whatever the unread file holds.
     let unread = evidence
         .local
-        .map(|local| unread_text_files(evidence.listing, local))
+        .map(|local| unread_text_files(evidence.effective_listing(), local))
         .unwrap_or_default();
     let guard_partial = |outcome: CheckOutcome| {
         if unread.is_empty() || matches!(outcome, CheckOutcome::Fail { .. }) {
@@ -3999,7 +4013,7 @@ pub fn daemon_gate_outcomes(
                 .to_string(),
         },
     );
-    let branch_attestation = if evidence.listing.is_empty() {
+    let branch_attestation = if effective_listing.is_empty() {
         GateOutcome::unknown(
             GateCheck::BranchAttestation,
             CheckOutcome::Unknown {
@@ -4080,7 +4094,7 @@ pub fn daemon_gate_outcomes(
         GateOutcome::proven(
             GateCheck::SourceBinaries,
             guard_siblings(source_binaries_outcome(
-                evidence.expanded_listing.unwrap_or(evidence.listing),
+                effective_listing,
                 evidence.source_binaries_allow,
             )),
         ),

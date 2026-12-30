@@ -1001,15 +1001,18 @@ pub(crate) fn aggregate_cell_verdicts(verdicts: Vec<(&RepoCell, CellVerdict)>) -
 /// submission it judges: every cell matches one of the
 /// requested mappings per cell — candidate repository,
 /// arch, target project and target repository — and
-/// names the queried source package, and at least one
-/// judged cell carries candidate binaries. A cell
+/// names the queried source package, and every mapping
+/// returns a judged cell carrying candidate binaries. A cell
 /// landing in a target project/repository no mapping
 /// named, or built in a candidate repository/arch no
 /// mapping named, binds nothing: the snapshot judged a
-/// repository the caller did not ask for. A mapping
-/// with no returned cell is not a binding failure: no
-/// succeeded candidate cell stood there, and the build
-/// leg owns that state. Source identity is the cell's
+/// repository the caller did not ask for. Every mapping
+/// must return a judged cell carrying candidate
+/// binaries: callers derive mappings only from succeeded
+/// cells, so a mapping with no returned cell is a cell
+/// that went unjudged (status moved, binaries
+/// unpublished), and a subset Pass would file it
+/// unproven. Source identity is the cell's
 /// `source_package`, never a binary name: a dotted
 /// maintenance source or a source producing only
 /// differently named subpackages binds exactly as a
@@ -1029,9 +1032,16 @@ pub fn snapshot_bound(
                         && mapping.target_repository == cell.target_repository
                 })
         })
-        && cells
-            .iter()
-            .any(|cell| cell.judged && !cell.candidate.is_empty())
+        && mappings.iter().all(|mapping| {
+            cells.iter().any(|cell| {
+                cell.judged
+                    && !cell.candidate.is_empty()
+                    && mapping.candidate_repository == cell.repository
+                    && mapping.arch == cell.arch
+                    && mapping.target_project == cell.project
+                    && mapping.target_repository == cell.target_repository
+            })
+        })
 }
 
 /// What a replay case is expected to judge, from evidence

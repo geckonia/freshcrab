@@ -2643,7 +2643,7 @@ impl<'a> Worker<'a> {
                             branch_package,
                             local_stem,
                             changelog_target,
-                            &files,
+                            expanded_listing.as_ref().unwrap_or(&files),
                         )?;
                     comparison = baseline.map(|pin| (pin, target_snapshot.clone()));
                     // Byte evidence over the expanded names
