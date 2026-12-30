@@ -465,3 +465,227 @@ pub fn audit_autonomous_act(
         ),
     );
 }
+
+/// The evidence lines one prepared act carries: rule,
+/// signals, OCR state, binding/head, authority, and the
+/// caps/budget the act judged under. Never submission
+/// text or embargoed detail.
+#[allow(clippy::too_many_arguments)]
+pub fn prepared_evidence(
+    record: &ReviewRecord,
+    snapshot: &SignalSnapshot,
+    verdict: &Classification,
+    ocr: &str,
+    authority: &str,
+    budget_line: &str,
+) -> Vec<String> {
+    vec![
+        format!(
+            "rule: {} tier: {} action: {}",
+            verdict.rule.as_deref().unwrap_or("none"),
+            verdict.tier,
+            verdict.action
+        ),
+        format!("reason: {}", verdict.reason),
+        format!(
+            "signals: validator={} rules={} build={} review={} read_errors={}",
+            snapshot.validator.status,
+            snapshot.validator.rules.join(","),
+            snapshot.build.status,
+            snapshot.review.state,
+            snapshot.read_errors.len()
+        ),
+        format!(
+            "ocr: {ocr} verdict: {}",
+            record.verdict.as_deref().unwrap_or("none")
+        ),
+        format!(
+            "head: {} binding: {}@{} -> {}@{}",
+            if record.head.is_empty() {
+                "none"
+            } else {
+                &record.head
+            },
+            record
+                .binding
+                .as_ref()
+                .map(|b| b.source_repository.as_str())
+                .unwrap_or("none"),
+            record
+                .binding
+                .as_ref()
+                .and_then(|b| b.source_commit.as_deref())
+                .unwrap_or("none"),
+            record
+                .binding
+                .as_ref()
+                .map(|b| b.target_repository.as_str())
+                .unwrap_or("none"),
+            record
+                .binding
+                .as_ref()
+                .and_then(|b| b.target_commit.as_deref())
+                .unwrap_or("none"),
+        ),
+        format!("authority: {authority}"),
+        format!("caps/budget: {budget_line}"),
+    ]
+}
+
+/// The standing approved preparation for this act, if a
+/// human clicked it and it still binds the current
+/// fingerprint. An approved preparation whose fingerprint
+/// moved is stale: it clears and escalates, never posts.
+/// `Err(())` means skip this record this run.
+pub fn approved_prepared(
+    queue: &mut ReviewQueue,
+    instance: &str,
+    record: &ReviewRecord,
+    kind: &str,
+    fingerprint: &str,
+    dry_run: &DryRun,
+) -> Result<Option<super::PreparedReviewAction>, ()> {
+    let Some(prepared) = queue
+        .find(instance, &record.reference)
+        .and_then(|current| current.prepared_action.clone())
+    else {
+        return Ok(None);
+    };
+    if prepared.kind != kind || !prepared.is_approved() {
+        return Ok(None);
+    }
+    if prepared.fingerprint == fingerprint {
+        return Ok(Some(prepared));
+    }
+    queue.clear_prepared(
+        instance,
+        &record.reference,
+        kind,
+        &prepared.fingerprint,
+        "prepared action refused: fingerprint moved since approval (stale)",
+    );
+    escalate_autonomous(
+        queue,
+        instance,
+        record,
+        kind,
+        record.matched_rule.as_deref(),
+        "stale",
+        "approved prepared action is stale: the snapshot moved since approval",
+        "The prepared act no longer binds the current snapshot; what does a human decide?",
+        fingerprint,
+        dry_run,
+    );
+    Err(())
+}
+
+/// What the trust checkpoint decided at the transport
+/// point of one arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustCheckpoint {
+    /// Execute through the arm transport now.
+    Act,
+    /// Prepared for the human; no forge mutation.
+    Prepared,
+    /// Escalated for the human; no forge mutation.
+    Escalated,
+}
+
+/// The trust checkpoint every autonomous transport site
+/// passes immediately before acting, after the gate,
+/// rechecks, authority, and budget: agent acts, audit
+/// prepares the exact body with its evidence (an approved
+/// preparation acts), human escalates. No arm reaches its
+/// transport without this returning `Act`.
+#[allow(clippy::too_many_arguments)]
+pub fn trust_checkpoint(
+    queue: &mut ReviewQueue,
+    instance: &str,
+    record: &ReviewRecord,
+    kind: &str,
+    body: &str,
+    fingerprint: &str,
+    evidence: Vec<String>,
+    grace: Option<(&str, u64)>,
+    approved: bool,
+    trust: crate::config::TrustMode,
+    dry_run: &DryRun,
+) -> TrustCheckpoint {
+    use crate::config::TrustMode;
+    match trust {
+        TrustMode::Agent => TrustCheckpoint::Act,
+        TrustMode::Audit if approved => TrustCheckpoint::Act,
+        TrustMode::Audit => {
+            queue.prepare_action(
+                instance,
+                &record.reference,
+                super::PreparedReviewAction {
+                    kind: kind.to_string(),
+                    body: body.to_string(),
+                    fingerprint: fingerprint.to_string(),
+                    revision: String::new(),
+                    state: "pending".to_string(),
+                    evidence,
+                    created_at: String::new(),
+                    grace_tier: grace.map(|(tier, _)| tier.to_string()),
+                    grace_days: grace.map(|(_, days)| days),
+                    edited: false,
+                    approved_at: None,
+                },
+            );
+            TrustCheckpoint::Prepared
+        }
+        TrustMode::Human => {
+            escalate_autonomous(
+                queue,
+                instance,
+                record,
+                kind,
+                record.matched_rule.as_deref(),
+                "human",
+                &format!("trust.review is human: {kind} needs a human"),
+                &format!("A human must judge this {kind}; what is the decision?"),
+                fingerprint,
+                dry_run,
+            );
+            TrustCheckpoint::Escalated
+        }
+    }
+}
+
+/// After an approved preparation executes (or is adopted
+/// as already landed): clear it and audit the
+/// human-approved act beside the arm's own audit line.
+pub fn finish_approved_prepared(
+    queue: &mut ReviewQueue,
+    instance: &str,
+    record: &ReviewRecord,
+    kind: &str,
+    fingerprint: &str,
+) {
+    queue.clear_prepared(
+        instance,
+        &record.reference,
+        kind,
+        fingerprint,
+        &format!("human-approved prepared {kind} executed (audit trust)"),
+    );
+}
+
+/// The caps/budget evidence line for one prepared act.
+pub fn budget_evidence(
+    budget: &super::ActionBudget,
+    kind: super::ReviewActionKind,
+    config: &crate::config::Config,
+    queue: &ReviewQueue,
+) -> String {
+    format!(
+        "kind={} run spent={} run cap={} today={} day cap={} canary pending={}",
+        kind.name(),
+        budget.used_this_run(kind),
+        super::format_cap(kind.run_cap(config)),
+        super::today_action_usage(&queue.records).count(kind),
+        super::format_cap(kind.day_cap(config)),
+        budget.canary_pending(kind, queue),
+    )
+}

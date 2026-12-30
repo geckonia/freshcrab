@@ -211,6 +211,66 @@ pub enum GradedVerdictOutcome {
 /// authorization.
 pub const COOLDOWN_SECS: u64 = 24 * 60 * 60;
 
+/// One act prepared for a human under `trust.review:
+/// audit`: the exact body the autonomous arm would have
+/// posted, the evidence it judged on, and the binding it
+/// was prepared against. Nothing reaches the forge until
+/// a human approves this exact revision; the next stage
+/// run then revalidates head, binding, authority, and
+/// fingerprint through the same arm before executing.
+/// `kind` is `comment`, `request-changes`,
+/// `accept-trivial` (the grace comment), `follow-up`
+/// (the commit message), or `escalation` (a recommendation
+/// with no executable transport: accept, decline, and
+/// merge stay human-only through the decision flow).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparedReviewAction {
+    pub kind: String,
+    /// The exact prepared body; empty for an escalation
+    /// recommendation, whose text is the escalation reason.
+    #[serde(default)]
+    pub body: String,
+    /// The snapshot fingerprint the act was prepared on.
+    #[serde(default)]
+    pub fingerprint: String,
+    /// Opaque per-preparation revision, minted like the
+    /// escalation revision: approval, edit, and dismiss
+    /// bind to it, so a stale page refuses.
+    pub revision: String,
+    /// `pending` (awaiting the human) or `approved`
+    /// (clicked; the next stage run executes).
+    #[serde(default)]
+    pub state: String,
+    /// Audit evidence lines: rule, signals, OCR state,
+    /// binding/head, authority, caps and budget. Never
+    /// submission text or embargoed detail.
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    #[serde(default)]
+    pub created_at: String,
+    /// The grace tier and length an approved
+    /// `accept-trivial` seeds at execution time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grace_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grace_days: Option<u64>,
+    /// True when a human edited the prepared body.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_at: Option<String>,
+}
+
+impl PreparedReviewAction {
+    pub fn is_approved(&self) -> bool {
+        self.state == "approved"
+    }
+
+    pub fn is_executable(&self) -> bool {
+        self.kind != "escalation"
+    }
+}
+
 /// One triaged submission.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReviewRecord {
@@ -767,6 +827,18 @@ pub struct ReviewRecord {
     /// none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hotfix_arrival_pending: Option<String>,
+    /// The act prepared for a human under audit trust, if
+    /// any. A binding change clears it with the
+    /// classification; a human decision clears it with the
+    /// record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_action: Option<PreparedReviewAction>,
+    /// `kind:fingerprint` markers of prepared actions a
+    /// human dismissed: the same act on the same snapshot
+    /// is not prepared again. A changed fingerprint may
+    /// prepare anew.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prepared_dismissed: Vec<String>,
     #[serde(default)]
     pub action_history: Vec<ReviewAction>,
     pub created_at: String,
@@ -972,6 +1044,8 @@ impl ReviewRecord {
             hotfix_arrivals: 0,
             hotfix_arrival_notified: false,
             hotfix_arrival_pending: None,
+            prepared_action: None,
+            prepared_dismissed: Vec::new(),
             action_history: Vec::new(),
             created_at: now.clone(),
             updated_at: now,

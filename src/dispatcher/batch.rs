@@ -46,7 +46,8 @@ pub(crate) fn route_batch_failure(
     );
     match class {
         crate::batch::BatchFailureClass::Transient
-            if batch.attempts <= config.handoff_max_respawns =>
+            if config.trust.unknown == crate::config::TrustMode::Agent
+                && batch.attempts <= config.handoff_max_respawns =>
         {
             // Retry next cycle as one item; the handoff
             // stands on the batch for the re-drive context.
@@ -71,7 +72,8 @@ pub(crate) fn route_batch_failure(
             Ok(())
         }
         crate::batch::BatchFailureClass::OcrNoGo
-            if batch.attempts <= config.handoff_max_respawns =>
+            if config.trust.unknown == crate::config::TrustMode::Agent
+                && batch.attempts <= config.handoff_max_respawns =>
         {
             // Scoped fix round: only the named member's
             // proof clears; siblings keep theirs.

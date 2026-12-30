@@ -611,7 +611,10 @@ pub(crate) fn route_handoff(
     report: &mut DispatchReport,
     restore_dispatch_intent: &mut bool,
 ) -> Result<(), QueueError> {
-    let respawn = handoff.can_respawn(config.handoff_max_respawns);
+    // Unknown trust audit/human: no autonomous re-spawn;
+    // the unknown escalates now with its handoff record.
+    let respawn = config.trust.unknown == crate::config::TrustMode::Agent
+        && handoff.can_respawn(config.handoff_max_respawns);
     if respawn {
         queue.record_stuck_handoff_for_target(target, package, instance, handoff, dry_run)?;
         report.stuck += 1;

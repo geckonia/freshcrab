@@ -41960,7 +41960,7 @@ fn direct_github_checks_failed_requests_changes_once() {
     assert_eq!(record.matched_rule.as_deref(), Some("checks-failed"));
     let ruleset = shipped_ruleset();
     let budget = ActionBudget::for_tests();
-    let (acted, planned, _skipped, failed) = direct_stage(
+    let (acted, planned, _prepared, _skipped, failed) = direct_stage(
         &test_config(),
         std::slice::from_ref(&source),
         &[],
@@ -41984,7 +41984,7 @@ fn direct_github_checks_failed_requests_changes_once() {
             .any(|e| e.contains("autonomous act mode=live forge=github"))
     );
     // Rerun dedups: no second post.
-    let (acted, _, _, _) = direct_stage(
+    let (acted, _, _, _, _) = direct_stage(
         &test_config(),
         std::slice::from_ref(&source),
         &[],
@@ -42061,7 +42061,7 @@ fn direct_gitlab_pipeline_failed_requests_changes() {
     )
     .unwrap();
     let mut queue = ReviewQueue::new(&mut store);
-    let (acted, _, _, failed) = direct_stage(
+    let (acted, _, _, _, failed) = direct_stage(
         &test_config(),
         &[],
         std::slice::from_ref(&source),
@@ -42397,7 +42397,7 @@ fn direct_stage_skips_escalated_records() {
     queue.records[i].escalation_reason = Some("human owns it".to_string());
     queue.records[i].escalation_revision = Some("rev-1".to_string());
     for _ in 0..2 {
-        let (acted, _, _, failed) = direct_stage(
+        let (acted, _, _, _, failed) = direct_stage(
             &test_config(),
             std::slice::from_ref(&source),
             &[],
@@ -42450,7 +42450,7 @@ fn direct_stage_self_authored_escalates_once_with_audit() {
     let mut queue = ReviewQueue::new(&mut store);
     let mut revision = None;
     for run in 0..2 {
-        let (acted, _, _, _) = direct_stage(
+        let (acted, _, _, _, _) = direct_stage(
             &test_config(),
             std::slice::from_ref(&source),
             &[],
@@ -42540,7 +42540,7 @@ fn direct_stage_joined_canary_verifies_gitlab_before_github_acts() {
         });
     }
     queue.upsert(gitlab_record);
-    let (acted, _, _, failed) = direct_stage(
+    let (acted, _, _, _, failed) = direct_stage(
         &test_config(),
         std::slice::from_ref(&github),
         std::slice::from_ref(&gitlab),
@@ -42585,7 +42585,7 @@ fn direct_canary_auth_rejection_is_noted_and_not_represented() {
         .iter()
         .filter(|url| url.as_str() == "https://api.github.com/user")
         .count();
-    let (acted, _, _, _) = direct_stage(
+    let (acted, _, _, _, _) = direct_stage(
         &test_config(),
         std::slice::from_ref(&source),
         &[],

@@ -1378,6 +1378,12 @@ pub struct Notifier {
     /// store. `None` means no UI line. The sink itself never reads
     /// config; the daemon sets this from the reloaded config.
     ui_base_url: Arc<Mutex<Option<String>>>,
+    /// The notify trust mode (`trust.notify`), shared
+    /// across clones like `ui_base_url`: human records and
+    /// sends nothing (the UI is the surface; hygiene
+    /// enforcement then never reads as told), audit sends
+    /// with the audit marker, agent sends as before.
+    trust_mode: Arc<Mutex<crate::config::TrustMode>>,
 }
 
 /// A webhook URL as stored: trimmed, empty (or whitespace-only)
@@ -1472,6 +1478,7 @@ impl Notifier {
             pending: Arc::new(Mutex::new(Vec::new())),
             retries: Arc::new(Mutex::new(Vec::new())),
             ui_base_url: Arc::new(Mutex::new(None)),
+            trust_mode: Arc::new(Mutex::new(crate::config::TrustMode::Agent)),
         }
     }
 
@@ -1487,6 +1494,13 @@ impl Notifier {
         notifier
     }
 
+    /// The sink with the config's UI base and notify trust.
+    pub fn from_env_with_config(config: &crate::config::Config) -> Self {
+        let notifier = Self::from_env_with_ui_base(config.ui_base_url.clone());
+        notifier.set_trust_mode(config.trust.notify);
+        notifier
+    }
+
     /// A sink that notifies nothing: no webhook URLs. The store
     /// carries this until the run attaches the real sink.
     pub fn disabled() -> Self {
@@ -1499,6 +1513,7 @@ impl Notifier {
             pending: Arc::new(Mutex::new(Vec::new())),
             retries: Arc::new(Mutex::new(Vec::new())),
             ui_base_url: Arc::new(Mutex::new(None)),
+            trust_mode: Arc::new(Mutex::new(crate::config::TrustMode::Agent)),
         }
     }
 
@@ -1518,6 +1533,7 @@ impl Notifier {
             pending: Arc::new(Mutex::new(Vec::new())),
             retries: Arc::new(Mutex::new(Vec::new())),
             ui_base_url: Arc::new(Mutex::new(None)),
+            trust_mode: Arc::new(Mutex::new(crate::config::TrustMode::Agent)),
         }
     }
 
@@ -1532,6 +1548,14 @@ impl Notifier {
     /// config. `None` drops the UI line.
     pub fn set_ui_base_url(&self, base: Option<String>) {
         *lock_or_recover(&self.ui_base_url) = base;
+    }
+
+    pub fn set_trust_mode(&self, mode: crate::config::TrustMode) {
+        *lock_or_recover(&self.trust_mode) = mode;
+    }
+
+    pub fn trust_mode(&self) -> crate::config::TrustMode {
+        *lock_or_recover(&self.trust_mode)
     }
 
     #[cfg(test)]
@@ -1570,7 +1594,7 @@ impl Notifier {
     /// so it never makes `notify` report a later live send as a
     /// duplicate.
     pub fn notify(&self, event: &NotifyEvent) -> bool {
-        if !self.enabled() {
+        if !self.enabled() || self.trust_mode() == crate::config::TrustMode::Human {
             return false;
         }
         let key = event.dedup_key();
@@ -1703,9 +1727,14 @@ impl Notifier {
     }
 
     fn flush_inner(&self, dry_run: &DryRun, now: Instant, drain_retries: bool) {
-        if !self.enabled() {
+        if !self.enabled() || self.trust_mode() == crate::config::TrustMode::Human {
             return;
         }
+        let audit_prefix = if self.trust_mode() == crate::config::TrustMode::Audit {
+            "[audit] "
+        } else {
+            ""
+        };
         // One send attempt: a due retry carries its failure
         // history, a newly recorded event starts at zero.
         struct Attempt {
@@ -1782,7 +1811,7 @@ impl Notifier {
                 attempts: prior_attempts,
                 first_failed,
             } = attempt;
-            let message = format_message(&event);
+            let message = format!("{audit_prefix}{}", format_message(&event));
             if dry_run.enabled() {
                 // Preview per configured channel, in that
                 // channel's rendering: a Slack-only deployment
@@ -1804,7 +1833,7 @@ impl Notifier {
                 }
                 if self.slack_url.is_some() {
                     dry_run.note(&format!(
-                        "would notify (slack): {}",
+                        "would notify (slack): {audit_prefix}{}",
                         format_message_slack(&event)
                     ));
                 }
@@ -1835,7 +1864,7 @@ impl Notifier {
                 }
             }
             if let Some(url) = &self.slack_url {
-                let body = serde_json::json!({"text": format_message_slack(&event)}).to_string();
+                let body = serde_json::json!({"text": format!("{audit_prefix}{}", format_message_slack(&event))}).to_string();
                 if let Err(e) = self.client.post_json(url, &body) {
                     eprintln!(
                         "warning: slack notification failed: {}",

@@ -7,9 +7,11 @@ use super::{
     ActionBudget, AuthorSignal, BuildSignal, CanaryAction, CheckEntry, DiffSignal, GateHit,
     LockFlow, LockOutcome, PackageSignal, PreparedReviewActionScope, ReviewActionKind,
     ReviewBinding, ReviewEntry, ReviewQueue, ReviewRecord, ReviewSignal, Ruleset, ServerSignal,
-    SignalSnapshot, ValidatorSignal, apply_autonomous_gate, audit_autonomous_act, check_body_size,
-    check_comment_body, classification_fingerprint, classify, escalate_autonomous,
-    reference_target_number, triage_comment_body, with_record_lock,
+    SignalSnapshot, TrustCheckpoint, ValidatorSignal, apply_autonomous_gate, approved_prepared,
+    audit_autonomous_act, budget_evidence, check_body_size, check_comment_body,
+    classification_fingerprint, classify, escalate_autonomous, finish_approved_prepared,
+    prepared_evidence, reference_target_number, triage_comment_body, trust_checkpoint,
+    with_record_lock,
 };
 use crate::config::Config;
 use crate::dry_run::DryRun;
@@ -633,7 +635,8 @@ pub fn verify_direct_canaries(
 /// The shared direct stage driver: comment or request-changes
 /// on GitHub/GitLab records through the same gate, caps,
 /// dedup, canary, authority, escalation, and audit as the
-/// OBS/Gitea arms. Returns (acted, planned, skipped, failed).
+/// OBS/Gitea arms. Returns (acted, planned, prepared,
+/// skipped, failed).
 #[allow(clippy::too_many_arguments)]
 pub fn direct_stage(
     config: &Config,
@@ -646,7 +649,7 @@ pub fn direct_stage(
     freshness: Option<&str>,
     now: u64,
     request_changes: bool,
-) -> (usize, usize, usize, usize) {
+) -> (usize, usize, usize, usize, usize) {
     let action = if request_changes {
         "request-changes"
     } else {
@@ -662,8 +665,10 @@ pub fn direct_stage(
     // any direct arm acts (see `verify_direct_canaries`).
     verify_direct_canaries(github, gitlab, queue, budget, kind);
     let scope = PreparedReviewActionScope::new(config, queue.store.entries());
+    queue.store.set_trust(config.trust);
     let mut acted = 0usize;
     let mut planned = 0usize;
+    let mut prepared = 0usize;
     let mut skipped = 0usize;
     let mut failed = 0usize;
     for arm in direct_arms(github, gitlab) {
@@ -759,7 +764,24 @@ pub fn direct_stage(
                 skipped += 1;
                 continue;
             };
-            let body = triage_comment_body(&snapshot, &verdict);
+            let approved = match approved_prepared(
+                queue,
+                &record.instance,
+                record,
+                action,
+                &fingerprint,
+                dry_run,
+            ) {
+                Ok(approved) => approved,
+                Err(()) => {
+                    skipped += 1;
+                    continue;
+                }
+            };
+            let body = approved
+                .as_ref()
+                .map(|prepared| prepared.body.clone())
+                .unwrap_or_else(|| triage_comment_body(&snapshot, &verdict));
             if check_comment_body(&body)
                 .and_then(|()| check_body_size(&body))
                 .is_err()
@@ -884,6 +906,15 @@ pub fn direct_stage(
                             ocr,
                             dry_run,
                         );
+                        if approved.is_some() {
+                            finish_approved_prepared(
+                                queue,
+                                &record.instance,
+                                record,
+                                action,
+                                &fingerprint,
+                            );
+                        }
                         skipped += 1;
                         continue;
                     }
@@ -921,6 +952,36 @@ pub fn direct_stage(
                         skipped += 1;
                         return LockFlow::Next;
                     }
+                    match trust_checkpoint(
+                        queue,
+                        &record.instance,
+                        record,
+                        action,
+                        &body,
+                        &fingerprint,
+                        prepared_evidence(
+                            record,
+                            &snapshot,
+                            &verdict,
+                            ocr,
+                            &format!("acting identity {acting}; head {}", record.head),
+                            &budget_evidence(budget, kind, config, queue),
+                        ),
+                        None,
+                        approved.is_some(),
+                        config.trust.review,
+                        dry_run,
+                    ) {
+                        TrustCheckpoint::Act => {}
+                        TrustCheckpoint::Prepared => {
+                            prepared += 1;
+                            return LockFlow::Next;
+                        }
+                        TrustCheckpoint::Escalated => {
+                            skipped += 1;
+                            return LockFlow::Next;
+                        }
+                    }
                     if !dry_run.allow(&format!("{action} on {}", record.reference)) {
                         budget.spend(kind);
                         planned += 1;
@@ -942,6 +1003,15 @@ pub fn direct_stage(
                             ocr,
                             dry_run,
                         );
+                        if approved.is_some() {
+                            finish_approved_prepared(
+                                queue,
+                                &record.instance,
+                                record,
+                                action,
+                                &fingerprint,
+                            );
+                        }
                         return LockFlow::Next;
                     }
                     budget.pace();
@@ -964,6 +1034,23 @@ pub fn direct_stage(
                                 ocr,
                                 dry_run,
                             );
+                            if approved.is_some() {
+                                finish_approved_prepared(
+                                    queue,
+                                    &record.instance,
+                                    record,
+                                    action,
+                                    &fingerprint,
+                                );
+                            } else if config.trust.review == crate::config::TrustMode::Agent {
+                                queue.clear_prepared(
+                                    &record.instance,
+                                    &record.reference,
+                                    action,
+                                    &fingerprint,
+                                    "prepared action superseded by autonomous act (agent trust)",
+                                );
+                            }
                             budget.spend(kind);
                             acted += 1;
                             LockFlow::Next
@@ -989,5 +1076,5 @@ pub fn direct_stage(
             }
         }
     }
-    (acted, planned, skipped, failed)
+    (acted, planned, prepared, skipped, failed)
 }

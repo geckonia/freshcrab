@@ -992,6 +992,7 @@ pub(crate) fn finish_cycle_without_obs_client(
     queue_clean: bool,
     dry_run: &DryRun,
     ui_base_url: Option<String>,
+    trust_notify: crate::config::TrustMode,
     cycle_started: u64,
     auth_breaker: &AuthBreaker,
     breaker_path: &std::path::Path,
@@ -1007,6 +1008,7 @@ pub(crate) fn finish_cycle_without_obs_client(
         // The notification link line follows the reloaded
         // config, like a cycle that runs.
         queue.notifier().set_ui_base_url(ui_base_url);
+        queue.notifier().set_trust_mode(trust_notify);
         queue.on_progress = None;
         drop(observer);
     }
@@ -1318,7 +1320,7 @@ pub fn run_daemon(
     // config (see below), so this set only covers the reclaim
     // before the loop starts. Same shape as the one-shot runs
     // in main.rs.
-    let notifier = Notifier::from_env_with_ui_base(config.ui_base_url.clone());
+    let notifier = Notifier::from_env_with_config(&config);
     queue.set_notifier(notifier);
     let observer = match Observer::initialize_for_writer(&config.observer, queue_path, dry_run) {
         Ok(observer) => observer,
@@ -1618,6 +1620,7 @@ pub fn run_daemon(
                     queue_clean,
                     dry_run,
                     current.ui_base_url.clone(),
+                    current.trust.notify,
                     cycle_started,
                     &auth_breaker,
                     &breaker_path,
@@ -1646,6 +1649,7 @@ pub fn run_daemon(
             queue
                 .notifier()
                 .set_ui_base_url(current.ui_base_url.clone());
+            queue.notifier().set_trust_mode(current.trust.notify);
             let factory = FactoryClient::new(&obs);
             // The maintained Leap set reads through the
             // maintenance Gitea instance (geectl's

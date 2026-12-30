@@ -1738,7 +1738,7 @@ fn main() -> ExitCode {
         let outcome = match run_queue_action(
             &queue_path,
             &dry_run,
-            Notifier::from_env_with_ui_base(config.ui_base_url.clone()),
+            Notifier::from_env_with_config(&config),
             |store| {
                 let outcome = store.clear_unreadable_waits(package, &dry_run);
                 let changed = !outcome.cleared.is_empty();
@@ -1896,7 +1896,7 @@ fn main() -> ExitCode {
             match run_queue_action(
                 &queue_path,
                 &dry_run,
-                Notifier::from_env_with_ui_base(config.ui_base_url.clone()),
+                Notifier::from_env_with_config(&config),
                 |queue| {
                     queue
                         .record_batch_decision(&package, &decision, &decided_by, &dry_run)
@@ -1921,7 +1921,7 @@ fn main() -> ExitCode {
             let graduated = match run_queue_action(
                 &queue_path,
                 &dry_run,
-                Notifier::from_env_with_ui_base(config.ui_base_url.clone()),
+                Notifier::from_env_with_config(&config),
                 |queue| {
                     queue
                         .record_graduation_decision_for(
@@ -1956,7 +1956,7 @@ fn main() -> ExitCode {
         let outcome = match run_queue_action(
             &queue_path,
             &dry_run,
-            Notifier::from_env_with_ui_base(config.ui_base_url.clone()),
+            Notifier::from_env_with_config(&config),
             |queue| {
                 let outcome = queue.record_handoff_decision_outcome_for(
                     &package,
@@ -2034,7 +2034,7 @@ fn main() -> ExitCode {
         match run_queue_action(
             &queue_path,
             &dry_run,
-            Notifier::from_env_with_ui_base(config.ui_base_url.clone()),
+            Notifier::from_env_with_config(&config),
             |queue| {
                 let line = queue.record_external_event(&package, &instance, &event, &dry_run)?;
                 Ok((line, true))
@@ -2074,7 +2074,7 @@ fn main() -> ExitCode {
         match run_queue_action(
             &queue_path,
             &dry_run,
-            Notifier::from_env_with_ui_base(config.ui_base_url.clone()),
+            Notifier::from_env_with_config(&config),
             |queue| {
                 queue.claim_entry_for(&package, &instance, &worker, run.as_deref(), &dry_run)?;
                 Ok(((), true))
@@ -2681,7 +2681,7 @@ fn main() -> ExitCode {
     // dispatcher notify it when an item needs human attention. The
     // webhooks come from the environment; without them the sink is a
     // no-op and the run behaves exactly as before.
-    let notifier = Notifier::from_env_with_ui_base(config.ui_base_url.clone());
+    let notifier = Notifier::from_env_with_config(&config);
     queue.set_notifier(notifier);
     let metrics = Metrics::new();
     match freshcrab::pipeline::run_pipeline_once(
@@ -3870,7 +3870,7 @@ fn run_hygiene_enforce_cli(
     // environment, like the one-shot path: without a channel the
     // run notifies nothing, records no first-seen, and enforces
     // nothing — the daemon path's fail-closed shape.
-    let notifier = Notifier::from_env_with_ui_base(config.ui_base_url.clone());
+    let notifier = Notifier::from_env_with_config(&config);
     queue.set_notifier(notifier);
     let run = freshcrab::daemon::run_cleanup_manual(
         &obs, &mut queue, now_unix, may_act, &dry_run, &projects,

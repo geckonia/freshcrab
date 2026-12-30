@@ -246,6 +246,7 @@ pub(crate) fn run_submitter_with_state(
     membership: Option<&std::collections::BTreeSet<String>>,
     broker_state: Option<&std::sync::Arc<crate::worker_broker::BrokerState>>,
 ) -> Result<SubmitterReport, GeectlError> {
+    queue.set_trust(config.trust);
     let mut report = SubmitterReport::default();
     // The one filing gate, carried in as a token by the
     // caller and tightened by the shared broker gate: kill
@@ -956,7 +957,8 @@ pub(crate) fn file_batch_filing(
     // flips live and even for graduated members: the stamp
     // is on the member, the approval binds the batch stamp.
     let member_testing = member_entries.iter().any(|e| e.testing);
-    let graduated = !member_testing
+    let graduated = config.trust.updater != crate::config::TrustMode::Audit
+        && !member_testing
         && member_entries
             .iter()
             .all(|e| e.testing_graduated && !e.testing_review_declined());
@@ -2075,7 +2077,12 @@ pub(crate) fn run_direct_filings(
         // package (a declined tree that files
         // anyway was never reviewed). The stamp re-check is not a
         // substitute: a clean-GO declined tree passes it.
-        if dry_run.live() && entry.testing_hold_applies(effective_testing) {
+        if dry_run.live()
+            && entry.testing_hold_applies_with(
+                effective_testing,
+                config.trust.updater == crate::config::TrustMode::Audit,
+            )
+        {
             queue
                 .mark_testing_for_target(&target, &package, &instance, dry_run)
                 .map_err(|err| {
