@@ -49,7 +49,7 @@
 # spec-cleaner venv uses --system-site-packages so pip uses the
 # distro python-rpm-spec/rpm bindings matching the image rpm.
 # rpmcrab builds against distro rpm-devel, runs on distro librpm.
-ARG GEECTL_VERSION=0.5.6
+ARG GEECTL_VERSION=0.5.11
 ARG RPMCRAB_VERSION=0.4.8
 ARG SPEC_CLEANER_VERSION=1.3.3
 ARG OPEN_CODE_REVIEW_VERSION=1.15.4
