@@ -53,6 +53,11 @@
         }
     }
     let timer, pending, previous;
+    // Warnings are a page-load snapshot: the server-rendered
+    // empty state naming them survives row refreshes while
+    // the queue stays empty.
+    const emptyEl = byId("queue-empty");
+    const emptyWarnings = emptyEl?.querySelector("ul") ? emptyEl.innerHTML : "";
 
     function utc(seconds) {
         const date = new Date(Number(seconds) * 1000);
@@ -163,9 +168,16 @@
         stamp.textContent = displayTime(stamp.dateTime);
         const count = byId("queue-count");
         count.textContent = `${shown} of ${total} shown (page ${page})`;
-        byId("queue-empty").textContent = shown ? "" : total
-            ? `Page ${page} is past the end of the list — ${total} items in total.`
-            : "No items match these filters.";
+        if (shown) {
+            emptyEl.textContent = "";
+        } else if (total) {
+            emptyEl.textContent =
+                `Page ${page} is past the end of the list — ${total} items in total.`;
+        } else if (emptyWarnings) {
+            emptyEl.innerHTML = emptyWarnings;
+        } else {
+            emptyEl.textContent = "No items match these filters.";
+        }
         if (current.length !== next.length || next.some((tr, i) => tr !== current[i])) {
             body.replaceChildren(...next);
         }

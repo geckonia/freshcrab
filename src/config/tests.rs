@@ -1298,6 +1298,78 @@ fn incoming_poll_defaults_on_and_github_queue_scope_validates() {
     // fail at load instead of polling nothing.
     assert!(load_config_text("github_queue_orgs:\n  - geckonia/freshcrab\n").is_err());
     assert!(load_config_text("github_queue_repos:\n  - spec-cleaner\n").is_err());
+    // An explicit null is not an empty list: it errors like
+    // every other list key instead of silently watching no
+    // queue.
+    for text in [
+        "github_queue_orgs: null\n",
+        "github_queue_orgs: ~\n",
+        "github_queue_repos: null\n",
+        "github_queue_repos: ~\n",
+        "leap_cves: null\n",
+        "build_cycle_allowlist: null\n",
+    ] {
+        let err = load_config_text(text).unwrap_err();
+        assert!(err.0.contains("explicit null"), "{text}: {err}");
+    }
+}
+
+#[test]
+fn watch_scope_warning_names_exclusion_when_qualified_entries_all_excluded() {
+    // The entry is qualified; the exclusion is the cause.
+    // The warning must not claim a bare-only list or advise
+    // qualifying an already-qualified entry.
+    let cfg = load_config_text("packages:\n  - devel:foo/foo\nexclusions:\n  - foo\n").unwrap();
+    let warning = cfg.watch_scope_warning().expect("all-excluded list warns");
+    assert!(warning.contains("watches nothing"), "{warning}");
+    assert!(warning.contains("excluded"), "{warning}");
+    assert!(warning.contains("devel:foo/foo"), "{warning}");
+    assert!(!warning.contains("only bare"), "{warning}");
+}
+
+#[test]
+fn github_queue_scope_is_per_host() {
+    // Queue owners/repos scope per host like github_repos:
+    // the base lists serve the default host only, a second
+    // host reads only its suffixed keys, and nothing leaks
+    // across hosts.
+    let cfg = load_config_text(
+        "forges:\n  - github\n  - github:ghe.example.com\ngithub_queue_orgs:\n  - geckonia\ngithub_queue_repos:\n  - owner/spec-cleaner\ngithub_queue_orgs_GHE_EXAMPLE_COM:\n  - ghe-org\ngithub_queue_repos_GHE_EXAMPLE_COM:\n  - ghe-org/widgets\n",
+    )
+    .unwrap();
+    assert_eq!(cfg.github_queue_orgs_for_host("github.com"), ["geckonia"]);
+    assert_eq!(
+        cfg.github_queue_repos_for_host("https://GitHub.COM/"),
+        ["owner/spec-cleaner"]
+    );
+    assert_eq!(
+        cfg.github_queue_orgs_for_host("ghe.example.com"),
+        ["ghe-org"]
+    );
+    assert_eq!(
+        cfg.github_queue_repos_for_host("ghe.example.com"),
+        ["ghe-org/widgets"]
+    );
+    // No suffixed key: the second host searches no
+    // configured queue, even with base lists set.
+    let cfg = load_config_text(
+        "forges:\n  - github\n  - github:ghe.example.com\ngithub_queue_orgs:\n  - geckonia\n",
+    )
+    .unwrap();
+    assert!(cfg.github_queue_orgs_for_host("ghe.example.com").is_empty());
+    // A suffixed key for an unconfigured host, for the
+    // default host, or with a bad entry fails at load; an
+    // explicit null errors like the base keys.
+    for text in [
+        "forges:\n  - github\ngithub_queue_orgs_GHE_EXAMPLE_COM:\n  - ghe-org\n",
+        "forges:\n  - github\ngithub_queue_orgs_GITHUB_COM:\n  - geckonia\n",
+        "forges:\n  - github:ghe.example.com\ngithub_queue_orgs_GHE_EXAMPLE_COM:\n  - ghe-org/widgets\n",
+        "forges:\n  - github:ghe.example.com\ngithub_queue_repos_GHE_EXAMPLE_COM:\n  - widgets\n",
+        "forges:\n  - github:ghe.example.com\ngithub_queue_orgs_GHE_EXAMPLE_COM: null\n",
+        "forges:\n  - github:ghe.example.com\ngithub_repos_GHE_EXAMPLE_COM: null\n",
+    ] {
+        assert!(load_config_text(text).is_err(), "{text}");
+    }
 }
 
 #[test]
