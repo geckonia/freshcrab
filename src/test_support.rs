@@ -2565,11 +2565,13 @@ pub struct FakeObsGateway {
     /// (`merged_repo_clean_default` via
     /// `complete_gate_listings`) or pins `Some(..)` here.
     pub merged_repo_cells: Option<Result<Vec<crate::installcheck::RepoCell>, GeectlError>>,
-    /// Opt-in clean merged-repo cell for an unpinned
-    /// `merged_repo_cells`: one clean judged cell carrying
-    /// the queried package as candidate over its previous
-    /// target binary. Default false; set only through
-    /// `complete_gate_listings`.
+    /// Opt-in clean merged-repo cells for an unpinned
+    /// `merged_repo_cells`: one clean judged cell per
+    /// requested mapping, carrying the queried package
+    /// as candidate over its previous target binary, in
+    /// the mapping's candidate repository/arch landing
+    /// in its target project/repository. Default false;
+    /// set only through `complete_gate_listings`.
     pub merged_repo_clean_default: bool,
     /// The canned candidate-only cells, when pinned. Unpinned,
     /// the candidate read derives from the merged answer with
@@ -2577,6 +2579,14 @@ pub struct FakeObsGateway {
     pub candidate_repo_cells: Option<Result<Vec<crate::installcheck::RepoCell>, GeectlError>>,
     pub candidate_repo_cells_calls: std::cell::Cell<usize>,
     pub merged_repo_cells_calls: std::cell::Cell<usize>,
+    /// The mappings each `candidate_repo_cells` call was
+    /// asked for, in call order.
+    pub candidate_repo_cells_mappings:
+        std::cell::RefCell<Vec<Vec<crate::installcheck::RepoCellMapping>>>,
+    /// The mappings each `merged_repo_cells` call was
+    /// asked for, in call order.
+    pub merged_repo_cells_mappings:
+        std::cell::RefCell<Vec<Vec<crate::installcheck::RepoCellMapping>>>,
     /// Repositories by project for `list_repositories` /
     /// `add_repository`: the maintenance candidate-repository
     /// route reads and mutates this map, so a test pins the
@@ -2988,6 +2998,8 @@ impl FakeObsGateway {
             candidate_repo_cells: None,
             candidate_repo_cells_calls: Default::default(),
             merged_repo_cells_calls: Default::default(),
+            candidate_repo_cells_mappings: Default::default(),
+            merged_repo_cells_mappings: Default::default(),
             repositories_by_project: Default::default(),
             add_repository_calls: Default::default(),
             devel_version: Ok(None),
@@ -3101,6 +3113,63 @@ impl FakeObsGateway {
 }
 
 impl FakeObsGateway {
+    /// The merged-repo answer both installcheck reads
+    /// share: the pinned cells when a test pinned them,
+    /// else one clean judged cell per requested mapping
+    /// when the clean default is opted into, else no
+    /// judged cell. The candidate-only read derives from
+    /// this with the target stripped, without counting
+    /// as a merged read.
+    fn merged_cells_answer(
+        &self,
+        package: &str,
+        mappings: &[crate::installcheck::RepoCellMapping],
+    ) -> Result<Vec<crate::installcheck::RepoCell>, GeectlError> {
+        if let Some(pinned) = &self.merged_repo_cells {
+            return pinned.clone();
+        }
+        if !self.merged_repo_clean_default {
+            // No judged cell pinned: the leg reads Unknown.
+            return Ok(Vec::new());
+        }
+        Ok(mappings
+            .iter()
+            .map(|mapping| {
+                let binary = |evr: &str| crate::installcheck::BinaryPackage {
+                    name: package.to_string(),
+                    arch: mapping.arch.clone(),
+                    evr: evr.to_string(),
+                    source: None,
+                    provides: vec![],
+                    requires: vec![],
+                    conflicts: vec![],
+                    obsoletes: vec![],
+                    files: vec![crate::installcheck::PackageFile {
+                        path: format!("/usr/bin/{package}"),
+                        is_dir: false,
+                        ghost: false,
+                        digest: Some(format!("digest-{evr}")),
+                        link_target: None,
+                        mode: Some("0100755".to_string()),
+                        owner: Some("root:root".to_string()),
+                    }],
+                };
+                crate::installcheck::RepoCell {
+                    project: mapping.target_project.clone(),
+                    source_package: package.to_string(),
+                    repository: mapping.candidate_repository.clone(),
+                    target_repository: mapping.target_repository.clone(),
+                    arch: mapping.arch.clone(),
+                    complete: true,
+                    judged: true,
+                    target_identity: None,
+                    candidate: vec![binary("2.0-1")],
+                    target: vec![binary("1.0-1")],
+                }
+            })
+            .collect())
+    }
+
     /// The canned answer for one SR filing entry point: the filed
     /// id and superseded ids, or the canned error. Shared by
     /// `file_submit` and `file_forward` so the two entry points
@@ -3665,80 +3734,35 @@ impl ObsGateway for FakeObsGateway {
         &self,
         _candidate_project: &str,
         package: &str,
-        target_project: &str,
+        mappings: &[crate::installcheck::RepoCellMapping],
     ) -> Result<Vec<crate::installcheck::RepoCell>, GeectlError> {
         self.merged_repo_cells_calls
             .set(self.merged_repo_cells_calls.get() + 1);
-        if let Some(pinned) = &self.merged_repo_cells {
-            return pinned.clone();
-        }
-        if !self.merged_repo_clean_default {
-            // No judged cell pinned: the leg reads Unknown.
-            return Ok(Vec::new());
-        }
-        let binary = |evr: &str| crate::installcheck::BinaryPackage {
-            name: package.to_string(),
-            arch: "x86_64".to_string(),
-            evr: evr.to_string(),
-            source: None,
-            provides: vec![],
-            requires: vec![],
-            conflicts: vec![],
-            obsoletes: vec![],
-            files: vec![crate::installcheck::PackageFile {
-                path: format!("/usr/bin/{package}"),
-                is_dir: false,
-                ghost: false,
-                digest: Some(format!("digest-{evr}")),
-                link_target: None,
-                mode: Some("0100755".to_string()),
-                owner: Some("root:root".to_string()),
-            }],
-        };
-        // The clean cell names the requested target, with
-        // a judged repository spelling for it: `standard`
-        // for Factory and the Leap release project, the
-        // Leap version repository for a Leap update
-        // project.
-        let repository =
-            if crate::scope::Scope::default().judged(target_project, "standard", "x86_64") {
-                "standard".to_string()
-            } else if let Some(rest) = target_project.strip_prefix("openSUSE:Leap:") {
-                rest.split(':').next().unwrap_or("16.0").to_string()
-            } else {
-                "openSUSE_Factory".to_string()
-            };
-        Ok(vec![crate::installcheck::RepoCell {
-            project: target_project.to_string(),
-            source_package: package.to_string(),
-            repository,
-            arch: "x86_64".to_string(),
-            complete: true,
-            judged: true,
-            target_identity: None,
-            candidate: vec![binary("2.0-1")],
-            target: vec![binary("1.0-1")],
-        }])
+        self.merged_repo_cells_mappings
+            .borrow_mut()
+            .push(mappings.to_vec());
+        self.merged_cells_answer(package, mappings)
     }
 
     fn candidate_repo_cells(
         &self,
-        candidate_project: &str,
+        _candidate_project: &str,
         package: &str,
-        target_project: &str,
+        mappings: &[crate::installcheck::RepoCellMapping],
     ) -> Result<Vec<crate::installcheck::RepoCell>, GeectlError> {
         self.candidate_repo_cells_calls
             .set(self.candidate_repo_cells_calls.get() + 1);
+        self.candidate_repo_cells_mappings
+            .borrow_mut()
+            .push(mappings.to_vec());
         if let Some(pinned) = &self.candidate_repo_cells {
             return pinned.clone();
         }
         // Derive from the merged answer with the target
         // stripped, without counting a merged read: the
         // production candidate leaf reads no target repodata.
-        let merged_calls = self.merged_repo_cells_calls.get();
-        let cells = self.merged_repo_cells(candidate_project, package, target_project);
-        self.merged_repo_cells_calls.set(merged_calls);
-        Ok(cells?
+        Ok(self
+            .merged_cells_answer(package, mappings)?
             .into_iter()
             .map(|mut cell| {
                 cell.target = Vec::new();

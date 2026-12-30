@@ -804,7 +804,7 @@ impl SnapshotIdentity {
     /// was not read whole.
     pub(crate) fn binds(&self, cell: &RepoCell) -> bool {
         self.project == cell.project
-            && self.repository == cell.repository
+            && self.repository == cell.target_repository
             && self.arch == cell.arch
             && !self.sources.is_empty()
             && self.sources.iter().all(|source| {
@@ -818,6 +818,24 @@ impl SnapshotIdentity {
                     && source.filelists_checksum.well_formed()
             })
     }
+}
+
+/// One candidate build cell mapped to the target
+/// repository it lands in: the candidate repository and
+/// arch the submission built in, and the target project
+/// and repository whose published binaries it is judged
+/// among. Candidate and target repository names differ
+/// in the branch shape (`openSUSE_Tumbleweed` x86_64
+/// lands in `openSUSE:Factory`/`standard`,
+/// `openSUSE_Factory_ARM` aarch64 in
+/// `openSUSE:Factory:ARM`/`standard`), so the mapping is
+/// stated per cell, never derived from a shared name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RepoCellMapping {
+    pub candidate_repository: String,
+    pub arch: String,
+    pub target_project: String,
+    pub target_repository: String,
 }
 
 /// One judged cell's merged-repo snapshot: the candidate
@@ -835,7 +853,14 @@ pub struct RepoCell {
     /// source, or a source producing only differently named
     /// subpackages, need not emit a binary of its own name.
     pub source_package: String,
+    /// The candidate repository the cell was built in
+    /// (the branch repository name, e.g.
+    /// `openSUSE_Tumbleweed`).
     pub repository: String,
+    /// The target repository in `project` the candidate
+    /// lands in (e.g. `standard`); the target snapshot
+    /// identity binds this name, not the candidate one.
+    pub target_repository: String,
     pub arch: String,
     /// The snapshot is the whole repository for the cell,
     /// read completely. Anything less is Unknown: a
@@ -973,17 +998,37 @@ pub(crate) fn aggregate_cell_verdicts(verdicts: Vec<(&RepoCell, CellVerdict)>) -
 }
 
 /// Whether a merged-repo snapshot is bound to the
-/// submission it judges: every cell names the target
-/// project and the queried source package, and at least
-/// one judged cell carries candidate binaries. Source
-/// identity is the cell's `source_package`, never a
-/// binary name: a dotted maintenance source or a source
-/// producing only differently named subpackages binds
-/// exactly as a source emitting its own name does.
-pub fn snapshot_bound(cells: &[RepoCell], target_project: &str, source_package: &str) -> bool {
-    cells
-        .iter()
-        .all(|cell| cell.project == target_project && cell.source_package == source_package)
+/// submission it judges: every cell matches one of the
+/// requested mappings per cell — candidate repository,
+/// arch, target project and target repository — and
+/// names the queried source package, and at least one
+/// judged cell carries candidate binaries. A cell
+/// landing in a target project/repository no mapping
+/// named, or built in a candidate repository/arch no
+/// mapping named, binds nothing: the snapshot judged a
+/// repository the caller did not ask for. A mapping
+/// with no returned cell is not a binding failure: no
+/// succeeded candidate cell stood there, and the build
+/// leg owns that state. Source identity is the cell's
+/// `source_package`, never a binary name: a dotted
+/// maintenance source or a source producing only
+/// differently named subpackages binds exactly as a
+/// source emitting its own name does.
+pub fn snapshot_bound(
+    cells: &[RepoCell],
+    mappings: &[RepoCellMapping],
+    source_package: &str,
+) -> bool {
+    !mappings.is_empty()
+        && cells.iter().all(|cell| {
+            cell.source_package == source_package
+                && mappings.iter().any(|mapping| {
+                    mapping.candidate_repository == cell.repository
+                        && mapping.arch == cell.arch
+                        && mapping.target_project == cell.project
+                        && mapping.target_repository == cell.target_repository
+                })
+        })
         && cells
             .iter()
             .any(|cell| cell.judged && !cell.candidate.is_empty())
@@ -1273,6 +1318,7 @@ pub fn replay_candidate_set(
             project: project.to_string(),
             source_package: case.source_package.clone(),
             repository: repository.to_string(),
+            target_repository: repository.to_string(),
             arch: arch.to_string(),
             complete: true,
             judged: true,

@@ -883,31 +883,38 @@ pub trait ObsGateway {
         binary: &str,
     ) -> Result<(Vec<PublishedBinaryRow>, bool), GeectlError>;
     /// The merged-repo installcheck snapshot for one
-    /// submission: per judged cell, the candidate binaries
-    /// built in `candidate_project` and the target
-    /// repository binaries in `target_project` they land
-    /// among, with provides/requires/conflicts/obsoletes
-    /// and owned files ([`crate::installcheck::RepoCell`]),
-    /// read through geectl's merged-repo leaf: candidate
-    /// succeeded cells only, the target side the whole
-    /// published repository, checksum-verified. A cell that
-    /// cannot be fully read is an error, never a partial
-    /// cell; no succeeded candidate cell is an empty list,
-    /// which the judge reads Unknown. A failed read is an
-    /// error; the caller fails closed the same way.
+    /// submission: per mapped cell
+    /// ([`crate::installcheck::RepoCellMapping`]: the
+    /// candidate repository/arch built in
+    /// `candidate_project`, and the target project and
+    /// repository it lands in — branch repository names
+    /// differ from target names, so each cell states
+    /// both), the candidate binaries and the target
+    /// repository binaries they land among, with
+    /// provides/requires/conflicts/obsoletes and owned
+    /// files ([`crate::installcheck::RepoCell`]), read
+    /// through geectl's mapped merged-repo leaf:
+    /// candidate succeeded cells only, the target side
+    /// the whole published repository, checksum-verified.
+    /// A cell that cannot be fully read is an error,
+    /// never a partial cell; no succeeded candidate cell
+    /// is an empty list, which the judge reads Unknown.
+    /// A failed read is an error; the caller fails
+    /// closed the same way.
     fn merged_repo_cells(
         &self,
         candidate_project: &str,
         package: &str,
-        target_project: &str,
+        mappings: &[crate::installcheck::RepoCellMapping],
     ) -> Result<Vec<crate::installcheck::RepoCell>, GeectlError>;
     /// The candidate-only installcheck snapshot for one
-    /// submission: per judged cell, the candidate binaries
-    /// and the target snapshot identity, read through
-    /// geectl's candidate-only leaf without reading target
-    /// repodata. The returned cells carry an empty target:
-    /// they judge only against a cached snapshot index
-    /// naming that identity
+    /// submission: per mapped cell, the candidate
+    /// binaries and the target snapshot identity, read
+    /// through geectl's mapped candidate-only leaf
+    /// without reading target repodata. The returned
+    /// cells carry an empty target: they judge only
+    /// against a cached snapshot index naming that
+    /// identity
     /// ([`crate::installcheck::installcheck_outcome_if_cached`]),
     /// and a cache miss falls back to `merged_repo_cells`,
     /// which reads the target whole. No succeeded candidate
@@ -916,7 +923,7 @@ pub trait ObsGateway {
         &self,
         candidate_project: &str,
         package: &str,
-        target_project: &str,
+        mappings: &[crate::installcheck::RepoCellMapping],
     ) -> Result<Vec<crate::installcheck::RepoCell>, GeectlError>;
     fn devel_version(&self, package: &str) -> Result<Option<String>, GeectlError>;
     fn has_open_sr(&self, package: &str) -> Result<bool, GeectlError>;

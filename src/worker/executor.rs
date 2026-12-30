@@ -2977,25 +2977,37 @@ impl<'a> Worker<'a> {
         // reads Unknown and the run stays UNJUDGED —
         // never a defaulted Pass.
         // An auth failure propagates, like the build read.
-        // The repository the candidate lands in, derived
-        // from the plan target itself - the maintenance
-        // release project on a maintenance arm, the
-        // target's OBS project otherwise - never the
-        // changelog target and never a silent default.
-        let installcheck_target = match maintenance_target {
-            Some(_) => {
-                maintenance_release_project(plan).unwrap_or_else(|| plan.target.obs_project())
-            }
-            None => plan.target.obs_project(),
-        };
+        // The landing repositories are derived per cell
+        // from the plan target and the daemon-read build
+        // matrix under the shared scope
+        // (`installcheck_mappings`): branch repository
+        // names map to the target project/repository they
+        // land in, never the changelog target and never a
+        // silent default. A succeeded judged cell with no
+        // known landing mapping reads Unknown naming it.
         let installcheck = match plan.branch_project.as_deref() {
-            Some(candidate_project) => installcheck_leg(
-                gateway,
-                candidate_project,
-                build_package,
-                installcheck_target.as_str(),
-                &plan.package,
-            )?,
+            Some(candidate_project) => {
+                let release = maintenance_target
+                    .is_some()
+                    .then(|| maintenance_release_project(plan))
+                    .flatten();
+                match installcheck_mappings(
+                    &plan.target,
+                    release.as_deref(),
+                    specified_repo.as_deref(),
+                    candidate_matrix.as_ref(),
+                    build_package,
+                ) {
+                    Ok(mappings) => installcheck_leg(
+                        gateway,
+                        candidate_project,
+                        build_package,
+                        &mappings,
+                        &plan.package,
+                    )?,
+                    Err(reason) => CheckOutcome::Unknown { reason },
+                }
+            }
             // No candidate project names build evidence:
             // the leg is unjudged.
             None => crate::installcheck::installcheck_outcome(None),

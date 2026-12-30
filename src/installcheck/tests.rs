@@ -45,6 +45,7 @@ fn cell(candidate: Vec<BinaryPackage>, target: Vec<BinaryPackage>) -> RepoCell {
         project: "openSUSE:Factory".to_string(),
         source_package: "foo".to_string(),
         repository: "standard".to_string(),
+        target_repository: "standard".to_string(),
         arch: "x86_64".to_string(),
         complete: true,
         judged: true,
@@ -147,37 +148,75 @@ fn malformed_capability_evr_reads_unknown_never_decides() {
 fn snapshot_binds_source_identity_not_binary_names() {
     // A dotted maintenance source producing only a
     // differently named subpackage binds; a snapshot
-    // for another source, another project, or with no
-    // judged candidate cell does not.
+    // for another source, another target project or
+    // repository, another candidate repository or arch,
+    // or with no judged candidate cell does not. The
+    // branch shape binds per cell: Tumbleweed x86_64
+    // into Factory/standard beside Factory_ARM aarch64
+    // into Factory:ARM/standard.
+    let mapping = |candidate: &str, arch: &str, project: &str| RepoCellMapping {
+        candidate_repository: candidate.to_string(),
+        arch: arch.to_string(),
+        target_project: project.to_string(),
+        target_repository: "standard".to_string(),
+    };
+    let mappings = vec![
+        mapping("openSUSE_Tumbleweed", "x86_64", "openSUSE:Factory"),
+        mapping("openSUSE_Factory_ARM", "aarch64", "openSUSE:Factory:ARM"),
+    ];
     let mut judged = cell(vec![pkg("libfoo1", "2.0-1")], vec![pkg("libfoo1", "1.0-1")]);
     judged.source_package = "foo.openSUSE_Leap_16.0_Update".to_string();
+    judged.repository = "openSUSE_Tumbleweed".to_string();
+    let mut arm = judged.clone();
+    arm.project = "openSUSE:Factory:ARM".to_string();
+    arm.repository = "openSUSE_Factory_ARM".to_string();
+    arm.arch = "aarch64".to_string();
     assert!(snapshot_bound(
-        std::slice::from_ref(&judged),
-        "openSUSE:Factory",
+        &[judged.clone(), arm],
+        &mappings,
         "foo.openSUSE_Leap_16.0_Update"
     ));
     assert!(!snapshot_bound(
         std::slice::from_ref(&judged),
-        "openSUSE:Factory",
+        &mappings,
         "foo"
     ));
+    // No mapping requested binds nothing.
     assert!(!snapshot_bound(
         std::slice::from_ref(&judged),
-        "devel:foo",
+        &[],
         "foo.openSUSE_Leap_16.0_Update"
     ));
+    // A cell landing in a target project no mapping
+    // named, or in a target repository no mapping
+    // named, or built in a candidate repository/arch
+    // no mapping named, is unbound however clean.
+    for mutate in [
+        |cell: &mut RepoCell| cell.project = "devel:foo".to_string(),
+        |cell: &mut RepoCell| cell.target_repository = "openSUSE_Tumbleweed".to_string(),
+        |cell: &mut RepoCell| cell.repository = "openSUSE_Factory".to_string(),
+        |cell: &mut RepoCell| cell.arch = "aarch64".to_string(),
+    ] {
+        let mut foreign = judged.clone();
+        mutate(&mut foreign);
+        assert!(!snapshot_bound(
+            &[foreign],
+            &mappings,
+            "foo.openSUSE_Leap_16.0_Update"
+        ));
+    }
     let mut empty = judged.clone();
     empty.candidate.clear();
     assert!(!snapshot_bound(
         &[empty],
-        "openSUSE:Factory",
+        &mappings,
         "foo.openSUSE_Leap_16.0_Update"
     ));
     let mut unjudged = judged;
     unjudged.judged = false;
     assert!(!snapshot_bound(
         &[unjudged],
-        "openSUSE:Factory",
+        &mappings,
         "foo.openSUSE_Leap_16.0_Update"
     ));
 }

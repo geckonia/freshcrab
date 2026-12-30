@@ -261,16 +261,19 @@ fn candidate_rpms_downloads_the_judged_cells_verified() {
 }
 
 /// The production installcheck adapter through fake
-/// HTTP: geectl's merged-repo read (candidate results,
-/// listing, fileinfo, RPM header download, target
-/// repodata) converted by the gateway must keep the
-/// source binding and completeness the judge keys on —
-/// a source producing only a differently named binary
-/// still binds, the clean snapshot passes, and a cell
-/// that lost completeness or judged scope reads
-/// Unknown, never Pass. The byte bodies (RPM header,
-/// zstd primary) ride a wrapper over the fake: the
-/// canned-body fake serves text only.
+/// HTTP: geectl's mapped merged-repo read (candidate
+/// results, listing, fileinfo, RPM header download,
+/// target repodata) converted by the gateway must keep
+/// the source binding and completeness the judge keys
+/// on — a source producing only a differently named
+/// binary still binds, the clean snapshot passes, and a
+/// cell that lost completeness or judged scope reads
+/// Unknown, never Pass. The candidate cell is the
+/// branch shape: built in `openSUSE_Tumbleweed`, mapped
+/// into `openSUSE:Factory`/`standard`, and the converted
+/// cell names both repositories. The byte bodies (RPM
+/// header, zstd primary) ride a wrapper over the fake:
+/// the canned-body fake serves text only.
 #[test]
 fn merged_repo_cells_adapter_binds_source_and_passes_clean() {
     use super::{BTreeMap, CheckOutcome, ErrorKind, GeectlError, GeectlObsGateway, ObsGateway};
@@ -618,23 +621,23 @@ fn merged_repo_cells_adapter_binds_source_and_passes_clean() {
         inner: FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/build/home:alice/_result?package=foo&multibuild=1&locallink=1",
-                "<resultlist state=\"abc\"><result project=\"home:alice\" repository=\"standard\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"foo\" code=\"succeeded\"/></result></resultlist>",
+                "<resultlist state=\"abc\"><result project=\"home:alice\" repository=\"openSUSE_Tumbleweed\" arch=\"x86_64\" code=\"published\" state=\"published\"><status package=\"foo\" code=\"succeeded\"/></result></resultlist>",
             )
             .with(
-                "https://api.opensuse.org/build/home:alice/standard/x86_64/foo",
+                "https://api.opensuse.org/build/home:alice/openSUSE_Tumbleweed/x86_64/foo",
                 "<binarylist><binary filename=\"libfoo1-1.0-1.x86_64.rpm\" size=\"1000\" mtime=\"1\"/><binary filename=\"foo-1.0-1.src.rpm\" size=\"100\" mtime=\"1\"/></binarylist>",
             )
             .with(
-                "https://api.opensuse.org/build/home:alice/standard/x86_64/foo/libfoo1-1.0-1.x86_64.rpm?view=fileinfo&withfilelist=1",
+                "https://api.opensuse.org/build/home:alice/openSUSE_Tumbleweed/x86_64/foo/libfoo1-1.0-1.x86_64.rpm?view=fileinfo&withfilelist=1",
                 "<fileinfo filename=\"libfoo1-1.0-1.x86_64.rpm\"><name>libfoo1</name><version>1.0</version><release>1</release><arch>x86_64</arch><provides>libfoo1 = 1.0-1</provides><provides>libfoo.so.1()(64bit)</provides><requires>libc.so.6()(64bit)</requires><filelist>/usr/lib64/libfoo.so.1</filelist><filelist>/usr/lib64/libfoo</filelist></fileinfo>",
             )
             .with(
-                "https://api.opensuse.org/source/openSUSE:Tumbleweed/_meta",
-                "<project name=\"openSUSE:Tumbleweed\"><repository name=\"standard\"><path project=\"openSUSE:Tumbleweed\" repository=\"dod\"/><arch>x86_64</arch></repository><repository name=\"dod\"><download arch=\"x86_64\" url=\"https://download.example.com/tumbleweed/repo/oss\" repotype=\"rpmmd\"/><arch>x86_64</arch></repository></project>",
+                "https://api.opensuse.org/source/openSUSE:Factory/_meta",
+                "<project name=\"openSUSE:Factory\"><repository name=\"standard\"><path project=\"openSUSE:Factory\" repository=\"dod\"/><arch>x86_64</arch></repository><repository name=\"dod\"><download arch=\"x86_64\" url=\"https://download.example.com/tumbleweed/repo/oss\" repotype=\"rpmmd\"/><arch>x86_64</arch></repository></project>",
             ),
         bytes: BTreeMap::from([
             (
-                "https://api.opensuse.org/build/home:alice/standard/x86_64/foo/libfoo1-1.0-1.x86_64.rpm"
+                "https://api.opensuse.org/build/home:alice/openSUSE_Tumbleweed/x86_64/foo/libfoo1-1.0-1.x86_64.rpm"
                     .to_string(),
                 libfoo_rpm("1.0", &["libfoo.so.1", "libfoo"]),
             ),
@@ -652,16 +655,23 @@ fn merged_repo_cells_adapter_binds_source_and_passes_clean() {
     };
     let obs = crate::test_support::test_obs_client(&http);
     let gateway = GeectlObsGateway::new(&obs);
+    let mappings = vec![crate::installcheck::RepoCellMapping {
+        candidate_repository: "openSUSE_Tumbleweed".to_string(),
+        arch: "x86_64".to_string(),
+        target_project: "openSUSE:Factory".to_string(),
+        target_repository: "standard".to_string(),
+    }];
     let cells = gateway
-        .merged_repo_cells("home:alice", "foo", "openSUSE:Tumbleweed")
+        .merged_repo_cells("home:alice", "foo", &mappings)
         .unwrap();
     assert_eq!(cells.len(), 1, "{cells:?}");
     let cell = &cells[0];
     // Source binding is the queried source, not a binary
     // name: foo produces only libfoo1 here.
-    assert_eq!(cell.project, "openSUSE:Tumbleweed");
+    assert_eq!(cell.project, "openSUSE:Factory");
     assert_eq!(cell.source_package, "foo");
-    assert_eq!(cell.repository, "standard");
+    assert_eq!(cell.repository, "openSUSE_Tumbleweed");
+    assert_eq!(cell.target_repository, "standard");
     assert_eq!(cell.arch, "x86_64");
     assert!(cell.complete, "completeness carried whole: {cell:?}");
     assert!(cell.judged, "judged scope carried whole: {cell:?}");
@@ -690,7 +700,7 @@ fn merged_repo_cells_adapter_binds_source_and_passes_clean() {
     assert_eq!(target.files[0].mode.as_deref(), Some("100644"));
     assert_eq!(target.files[0].owner.as_deref(), Some("root"));
     let identity = cell.target_identity.as_ref().expect("identity carried");
-    assert_eq!(identity.project, "openSUSE:Tumbleweed");
+    assert_eq!(identity.project, "openSUSE:Factory");
     assert_eq!(identity.repository, "standard");
     assert_eq!(identity.arch, "x86_64");
     assert_eq!(identity.sources.len(), 1, "{identity:?}");
@@ -706,9 +716,7 @@ fn merged_repo_cells_adapter_binds_source_and_passes_clean() {
     assert_eq!(identity.sources[0].filelists_checksum.algorithm, "sha512");
     assert!(!identity.sources[0].primary_checksum.value.is_empty());
     assert!(crate::installcheck::snapshot_bound(
-        &cells,
-        "openSUSE:Tumbleweed",
-        "foo"
+        &cells, &mappings, "foo"
     ));
     assert_eq!(
         crate::installcheck::installcheck_outcome(Some(&cells)),
@@ -726,9 +734,7 @@ fn merged_repo_cells_adapter_binds_source_and_passes_clean() {
     let mut unjudged = cells.clone();
     unjudged[0].judged = false;
     assert!(!crate::installcheck::snapshot_bound(
-        &unjudged,
-        "openSUSE:Tumbleweed",
-        "foo"
+        &unjudged, &mappings, "foo"
     ));
     assert!(matches!(
         crate::installcheck::installcheck_outcome(Some(&unjudged)),

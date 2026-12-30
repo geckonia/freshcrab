@@ -723,6 +723,23 @@ pub(crate) fn candidate_cells(
     (cells, complete)
 }
 
+/// The freshcrab cell mappings as geectl's mapped-leaf
+/// mappings, field for field: candidate repository and
+/// arch, target project and repository, per cell.
+fn geectl_mappings(
+    mappings: &[crate::installcheck::RepoCellMapping],
+) -> Vec<geectl::obs::RepoCellMapping> {
+    mappings
+        .iter()
+        .map(|mapping| geectl::obs::RepoCellMapping {
+            candidate_repository: mapping.candidate_repository.clone(),
+            arch: mapping.arch.clone(),
+            target_project: mapping.target_project.clone(),
+            target_repository: mapping.target_repository.clone(),
+        })
+        .collect()
+}
+
 /// One geectl merged-repo cell as the installcheck judge's
 /// snapshot cell: the source identity is the package the
 /// candidate cells were read for, bound independently of
@@ -736,6 +753,7 @@ pub(crate) fn repo_cell(
         project: cell.target_project,
         source_package: source_package.to_string(),
         repository: cell.repository,
+        target_repository: cell.target_repository,
         arch: cell.arch,
         complete: cell.complete,
         judged: cell.judged,
@@ -761,6 +779,7 @@ pub(crate) fn candidate_repo_cell(
         project: cell.target_project,
         source_package: source_package.to_string(),
         repository: cell.repository,
+        target_repository: cell.target_repository,
         arch: cell.arch,
         complete: true,
         judged: cell.judged,
@@ -1624,12 +1643,13 @@ impl ObsGateway for GeectlObsGateway<'_> {
         &self,
         candidate_project: &str,
         package: &str,
-        target_project: &str,
+        mappings: &[crate::installcheck::RepoCellMapping],
     ) -> Result<Vec<crate::installcheck::RepoCell>, GeectlError> {
+        let mappings = geectl_mappings(mappings);
         crate::error::guarded_geectl(|| {
             Ok(self
                 .obs
-                .merged_repo_cells(candidate_project, package, target_project)?
+                .merged_repo_cells_mapped(candidate_project, package, &mappings)?
                 .into_iter()
                 .map(|cell| repo_cell(cell, package))
                 .collect())
@@ -1640,12 +1660,13 @@ impl ObsGateway for GeectlObsGateway<'_> {
         &self,
         candidate_project: &str,
         package: &str,
-        target_project: &str,
+        mappings: &[crate::installcheck::RepoCellMapping],
     ) -> Result<Vec<crate::installcheck::RepoCell>, GeectlError> {
+        let mappings = geectl_mappings(mappings);
         crate::error::guarded_geectl(|| {
             Ok(self
                 .obs
-                .candidate_repo_cells(candidate_project, package, target_project)?
+                .candidate_repo_cells_mapped(candidate_project, package, &mappings)?
                 .into_iter()
                 .map(|cell| candidate_repo_cell(cell, package))
                 .collect())
