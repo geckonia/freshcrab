@@ -1796,6 +1796,12 @@ impl ListQuery {
 /// JSON, which never carries it.
 #[derive(Debug, Clone)]
 pub struct QueueRow {
+    /// Stable per-row identity for refresh reconciliation:
+    /// entries and records by instance plus handle,
+    /// incoming findings by their escalation dedupe key —
+    /// several findings share one reference (`obs:<id>`),
+    /// so the handle alone cannot name a row.
+    pub row_id: String,
     /// The handle: a package name for an updater entry, a review
     /// ref for a review record.
     pub handle: String,
@@ -1990,6 +1996,7 @@ pub(crate) fn entry_row(
     let (priority, overridden) =
         overrides.effective_with_override(&entry.package, entry.kind.default_priority());
     QueueRow {
+        row_id: format!("updater:{}:{}", entry.instance, entry.package),
         handle: entry.package.clone(),
         entry_index: None,
         obs_build: None,
@@ -2037,6 +2044,7 @@ pub fn record_row(
     };
     let (priority, overridden) = overrides.effective_with_override(&record.reference, default);
     QueueRow {
+        row_id: format!("review:{}:{}", record.instance, record.reference),
         handle: record.reference.clone(),
         entry_index: None,
         obs_build: None,
@@ -2093,6 +2101,7 @@ pub fn incoming_row(
     let (priority, overridden) =
         overrides.effective_with_override(&escalation.reference, Priority::Routine);
     QueueRow {
+        row_id: format!("incoming:{}", escalation.key),
         handle: escalation.reference.clone(),
         entry_index: None,
         obs_build: None,
@@ -2240,6 +2249,7 @@ pub fn apply_status_and_sort(rows: &mut Vec<QueueRow>, query: &ListQuery) {
             row.priority.rank(),
             updated_at_secs(&row.updated_at),
             row.handle.clone(),
+            row.row_id.clone(),
         )
     });
 }
@@ -2537,6 +2547,7 @@ pub fn budget_response(panel: &BudgetPanel, query: &[(String, String)]) -> Budge
 impl From<QueueRow> for QueueRowDto {
     fn from(row: QueueRow) -> Self {
         let QueueRow {
+            row_id,
             handle,
             entry_index: _,
             title,
@@ -2561,6 +2572,7 @@ impl From<QueueRow> for QueueRowDto {
             external_url,
         } = row;
         QueueRowDto {
+            row_id,
             handle,
             title,
             author,

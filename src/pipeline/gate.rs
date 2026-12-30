@@ -1424,21 +1424,12 @@ pub fn run_pipeline_once_with_state(
         let incoming_timer = metrics.timer(STAGE_INCOMING_POLL);
         match poll_incoming(geectl_http, &mut *queue, dry_run, config, &github) {
             Ok(report) => {
-                for (alias, reason) in &report.arms_skipped {
-                    eprintln!(
-                        "incoming poll: instance {} skipped: {}",
-                        strip_newlines(alias),
-                        strip_newlines(reason)
-                    );
-                }
-                for (alias, error) in &report.errors {
+                // Skipped arms and read errors already ride
+                // in the warnings; log each failure once,
+                // keeping only the auth classification here.
+                for (_alias, error) in &report.errors {
                     auth_rejected =
                         auth_rejected.or_else(|| crate::error::auth_rejection_reason(error));
-                    eprintln!(
-                        "incoming poll: {} read failed: {}",
-                        strip_newlines(alias),
-                        strip_newlines(error)
-                    );
                 }
                 for warning in &report.warnings {
                     eprintln!("incoming poll: warning: {}", strip_newlines(warning));

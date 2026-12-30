@@ -1556,6 +1556,10 @@ pub struct ObsBuildSummaryDto {
 /// silently stay off the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueRowDto {
+    /// Stable per-row identity; defaulted for an older
+    /// daemon, whose rows reconcile by handle as before.
+    #[serde(default)]
+    pub row_id: String,
     pub handle: String,
     pub title: String,
     pub author: String,
