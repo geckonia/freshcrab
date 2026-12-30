@@ -278,6 +278,11 @@ pub struct QueueSnapshot {
     pub incoming_total: usize,
     pub incoming_warnings: Vec<String>,
     pub incoming_last_poll_unix: u64,
+    /// The arms (OBS instances plus GitHub hosts) the
+    /// latest incoming poll scanned, beside its stamp: the
+    /// UI renders both, so never-polled, stale, and
+    /// polled-empty are distinguishable.
+    pub incoming_arms_scanned: usize,
 }
 
 /// The most incoming escalations one snapshot serves: the
@@ -357,6 +362,7 @@ impl QueueSnapshot {
             incoming_total: queue.incoming_poll_state().escalations.len(),
             incoming_warnings: queue.incoming_poll_state().warnings.clone(),
             incoming_last_poll_unix: queue.incoming_poll_state().last_poll_unix,
+            incoming_arms_scanned: queue.incoming_poll_state().arms_scanned,
         }
     }
 }

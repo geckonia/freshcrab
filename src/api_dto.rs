@@ -530,6 +530,9 @@ pub struct SnapshotDto {
     /// when it never has.
     #[serde(default)]
     pub incoming_last_poll_unix: u64,
+    /// The arms the latest incoming poll scanned.
+    #[serde(default)]
+    pub incoming_arms_scanned: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

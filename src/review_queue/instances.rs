@@ -264,6 +264,15 @@ impl UnscannableInstance {
             reason: reason.into(),
         }
     }
+
+    /// True for a synthesized OBS/Gitea default rather than
+    /// a configured alias: only the synthesized defaults
+    /// carry a forge. A surface that banners unwatched
+    /// configured instances skips these, so a single-forge
+    /// install never banners the forge nobody configured.
+    pub fn is_synthesized_default(&self) -> bool {
+        self.forge.is_some()
+    }
 }
 
 /// The outcome of enumerating instances: the scannable ones plus

@@ -321,6 +321,7 @@ fn canned_snapshot() -> QueueSnapshot {
         incoming_total: 0,
         incoming_warnings: Vec::new(),
         incoming_last_poll_unix: 0,
+        incoming_arms_scanned: 0,
         check_instance: None,
         update_checks: vec![],
         outcomes: Default::default(),
@@ -802,6 +803,7 @@ fn canned_activity_snapshot(now: u64) -> QueueSnapshot {
         incoming_total: 0,
         incoming_warnings: Vec::new(),
         incoming_last_poll_unix: 0,
+        incoming_arms_scanned: 0,
         check_instance: None,
         update_checks: vec![],
         outcomes: Default::default(),
@@ -1354,6 +1356,7 @@ fn dashboard_rows_with_the_same_updated_at_render_the_same_age() {
         incoming_total: 0,
         incoming_warnings: Vec::new(),
         incoming_last_poll_unix: 0,
+        incoming_arms_scanned: 0,
         check_instance: None,
         update_checks: vec![],
         outcomes: Default::default(),
@@ -1839,6 +1842,7 @@ fn dashboard_shows_incoming_escalations_and_watching_nothing_warnings() {
         summary: "reviewer commented on SR 1407906: please rebase".to_string(),
         proposed_action: "Reply on SR 1407906.".to_string(),
         first_seen_unix: 1_700_000_000,
+        external_url: None,
         notified: false,
     }];
     snapshot.incoming_total = 1;
@@ -1902,6 +1906,107 @@ fn dashboard_shows_incoming_escalations_and_watching_nothing_warnings() {
     assert!(
         banner.contains("GitHub queue is not watched"),
         "got: {banner}"
+    );
+}
+
+#[test]
+fn dashboard_incoming_partial_window_last_poll_and_no_link_row() {
+    // The queue tab discloses the serving window and when
+    // the incoming poll last ran, and an incoming row with
+    // no forge link renders no link instead of a wrong
+    // updater item page.
+    let mut snapshot = canned_snapshot();
+    snapshot.incoming = vec![freshcrab::review_queue::IncomingEscalation {
+        key: "k".to_string(),
+        instance: "default".to_string(),
+        instance_url: "https://api.opensuse.org".to_string(),
+        kind: "notification".to_string(),
+        request_id: None,
+        reference: "obs-notification:99".to_string(),
+        title: "something happened".to_string(),
+        author: "reviewer".to_string(),
+        summary: "something happened".to_string(),
+        proposed_action: "Open the notification on OBS.".to_string(),
+        first_seen_unix: 1_700_000_000,
+        external_url: None,
+        notified: false,
+    }];
+    snapshot.incoming_total = 5;
+    snapshot.incoming_last_poll_unix = snapshot.snapshot_at.saturating_sub(3600);
+    snapshot.incoming_arms_scanned = 3;
+    let config = canned_config();
+    let html = freshcrab_ui::webui::render_dashboard(
+        &snapshot,
+        &canned_panel(&snapshot, &config),
+        &config,
+        &ListQuery::default(),
+        None,
+        &CycleStatus::default(),
+        None,
+        &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        true,
+        "",
+        None,
+    );
+    assert!(html.contains("obs-notification:99"), "got: {html}");
+    assert!(
+        !html.contains("kind=updater&package=obs-notification"),
+        "got: {html}"
+    );
+    assert!(
+        html.contains("newest 1 of 5 incoming escalations"),
+        "got: {html}"
+    );
+    assert!(html.contains("last polled"), "got: {html}");
+    assert!(html.contains("across 3 arm(s)"), "got: {html}");
+}
+
+#[test]
+fn incoming_never_polled_and_stale_poll_banner() {
+    // Never-polled and stale are banner facts: neither
+    // reads as a polled-empty queue.
+    let mut snapshot = canned_snapshot();
+    snapshot.snapshot_at = now_unix();
+    let config = canned_config();
+    let state = state_dto(
+        &dashboard_for(&snapshot, &canned_budget()),
+        &config,
+        None,
+        &mut ScanCache::default(),
+        None,
+        None,
+        false,
+    );
+    let response = freshcrab_ui::webui::route_html(&get("/"), &state, None, None, true);
+    assert!(
+        response.body.contains("incoming queue has never polled"),
+        "{}",
+        response.body
+    );
+    snapshot.incoming_last_poll_unix = now_unix() - 100_000;
+    snapshot.incoming_arms_scanned = 2;
+    let state = state_dto(
+        &dashboard_for(&snapshot, &canned_budget()),
+        &config,
+        None,
+        &mut ScanCache::default(),
+        None,
+        None,
+        false,
+    );
+    let response = freshcrab_ui::webui::route_html(&get("/"), &state, None, None, true);
+    assert!(
+        response
+            .body
+            .contains("incoming queue poll is stale: last polled"),
+        "{}",
+        response.body
+    );
+    assert!(
+        response.body.contains("across 2 arm(s)"),
+        "{}",
+        response.body
     );
 }
 
@@ -4350,6 +4455,8 @@ fn operator_banner_shows_every_health_line_on_every_page() {
     // polled, and the empty leg list never reads healthy.
     let mut fresh = snapshot.clone();
     fresh.snapshot_at = now_unix();
+    fresh.incoming_last_poll_unix = now_unix();
+    fresh.incoming_arms_scanned = 1;
     let no_forges = state_dto(
         &dashboard_for(&fresh, &canned_budget()),
         &canned_config(),

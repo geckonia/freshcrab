@@ -1941,6 +1941,24 @@ pub(crate) fn list_day_matches_entry(entry: &QueueEntry, query: &ListQuery) -> b
 /// an activity filter keeps only records carrying that activity
 /// (on `day` when one is set, any day otherwise); a day filter
 /// alone keeps records last updated on that UTC day.
+/// Whether an incoming escalation passes the list
+/// day/activity filters: it carries no review activity,
+/// so an activity filter excludes it like an entry; a day
+/// filter keeps it only when it was first seen that UTC
+/// day.
+pub(crate) fn list_day_matches_incoming(
+    escalation: &crate::review_queue::IncomingEscalation,
+    query: &ListQuery,
+) -> bool {
+    if query.activity.is_some() {
+        return false;
+    }
+    match query.day {
+        Some(day) => day_start(escalation.first_seen_unix) == day,
+        None => true,
+    }
+}
+
 pub(crate) fn list_day_matches_record(record: &ReviewRecord, query: &ListQuery) -> bool {
     match (&query.day, &query.activity) {
         (Some(day), Some(activity)) => record_has_activity_on_day(record, activity, *day),
@@ -2103,10 +2121,11 @@ pub fn incoming_row(
         lock_step: None,
         cooldown_remaining_secs: None,
         grace_remaining_secs: None,
-        external_url: crate::notify::submission_url(
+        external_url: crate::notify::incoming_external_url(
             &escalation.reference,
             &escalation.instance,
             &escalation.instance_url,
+            escalation.external_url.as_deref(),
         ),
     }
 }
@@ -2179,6 +2198,7 @@ pub fn dashboard_rows(
             snapshot
                 .incoming
                 .iter()
+                .filter(|escalation| list_day_matches_incoming(escalation, query))
                 .map(|escalation| incoming_row(escalation, &overrides)),
         )
         .collect();
