@@ -674,11 +674,13 @@ pub fn notify_unknown_items(
     let notifier = queue.notifier().clone();
     let mut marked: Vec<String> = Vec::new();
     for item in queue.unknown_items_mut() {
-        if item.notified_reason.as_deref() == Some(item.reason.as_str())
-            || item.pending_reason.as_deref() == Some(item.reason.as_str())
-        {
+        if item.notified_reason.as_deref() == Some(item.reason.as_str()) {
             continue;
         }
+        // A pending marker does not skip: like the sibling
+        // sweeps, re-recording is deduped by the notifier while
+        // the event is queued, and re-records it when a dry-run
+        // note or a dropped retry drained it undelivered.
         let event = NotifyEvent::unknown_item(item);
         if notifier.notify(&event) {
             item.pending_reason = Some(item.reason.clone());

@@ -8121,6 +8121,37 @@ fn notify_unknown_items_dry_run_on_live_store_persists_nothing() {
 }
 
 #[test]
+fn notify_unknown_items_non_default_alias_links_nothing_and_dry_then_live_sends() {
+    let path = tmp_path("unknown-sweep-alias");
+    let mut store = Queue::open(&path).unwrap();
+    let (notifier, client) = test_notifier();
+    store.set_notifier(notifier);
+    let fresh = [crate::discovery::UnknownItem {
+        handle: "obs:59129".to_string(),
+        target: "devel:foo/bar".to_string(),
+        reason: "target repository is not project/package".to_string(),
+    }];
+    store.merge_unknown_items(
+        "work",
+        &fresh,
+        &std::collections::BTreeSet::new(),
+        false,
+        "2026-12-30T00:00:00Z",
+        &live(),
+    );
+    store.save(&live()).unwrap();
+    // Dry sweep notes the would-send; a live sweep on the same
+    // store still sends (pending does not suppress it).
+    assert_eq!(notify_unknown_items(&mut store, &dry()).unwrap(), 1);
+    assert!(client.posted().is_empty());
+    assert_eq!(notify_unknown_items(&mut store, &live()).unwrap(), 1);
+    assert_eq!(client.posted().len(), 2);
+    assert!(!client.posted()[0].1.contains("build.opensuse.org"));
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
 fn notify_expired_cooldowns_sweeps_once_and_saves() {
     let path = tmp_path("cooldown-sweep");
     let mut store = Queue::open(&path).unwrap();

@@ -1,7 +1,7 @@
 //! Notification hooks (Discord and Slack webhooks) for items needing
 //! human attention.
 //!
-//! The four events:
+//! The events:
 //!
 //! - an item lands in the human review queue (classification
 //!   lands it in the `mid`/`human` tier)
@@ -794,7 +794,13 @@ impl NotifyEvent {
         };
         NotifyEvent::UnknownItem {
             item: NotifyItem {
-                url: submission_url(handle, &instance, ""),
+                // The record stores no instance URL, so only
+                // the default instance's host is provable from
+                // the alias; a non-default alias links nothing
+                // rather than fabricating a host from the alias.
+                url: (instance == "default")
+                    .then(|| submission_url(handle, &instance, ""))
+                    .flatten(),
                 instance,
                 instance_url: String::new(),
                 reference: handle.to_string(),

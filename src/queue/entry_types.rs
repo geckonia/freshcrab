@@ -838,6 +838,18 @@ pub struct UnknownItemRecord {
 pub(crate) const UNKNOWN_ITEM_KEY_ENCODE_SET: &AsciiSet = &AsciiSet::EMPTY.add(b'%').add(b':');
 
 impl UnknownItemRecord {
+    /// The forge handle this record lists: the key minus its
+    /// alias prefix. A record with no stored owner carries a
+    /// legacy key whose handle cannot be split off, so the
+    /// whole key is the handle.
+    pub fn handle(&self) -> &str {
+        if self.alias.is_empty() {
+            return &self.key;
+        }
+        let prefix = Self::key_for(&self.alias, "");
+        self.key.strip_prefix(&prefix).unwrap_or(&self.key)
+    }
+
     /// The display key for one instance's unknown item: the
     /// alias plus the forge handle, with `:` (and `%`) in the
     /// alias percent-encoded. The key is injective in (alias,
@@ -853,18 +865,6 @@ impl UnknownItemRecord {
     /// `Queue::merge_unknown_items`): it lingers under its
     /// unescaped key until a refresh spells that key and pins
     /// it to its instance.
-    /// The forge handle this record lists: the key minus its
-    /// alias prefix. A record with no stored owner carries a
-    /// legacy key whose handle cannot be split off, so the
-    /// whole key is the handle.
-    pub fn handle(&self) -> &str {
-        if self.alias.is_empty() {
-            return &self.key;
-        }
-        let prefix = Self::key_for(&self.alias, "");
-        self.key.strip_prefix(&prefix).unwrap_or(&self.key)
-    }
-
     pub fn key_for(alias: &str, handle: &str) -> String {
         format!(
             "{}:{}",
