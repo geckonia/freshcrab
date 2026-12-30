@@ -14200,3 +14200,85 @@ fn crash_outcome_names_the_run_only_for_its_own_workdir() {
     };
     assert_eq!(handoff.crash_log_run_id, None);
 }
+
+#[test]
+fn reviewer_discovery_carry_forward_skips_production_and_terminal_only() {
+    // A previous instance removed from the config carries
+    // forward as UNKNOWN only while a non-terminal record
+    // names it — and never for the production or synthetic
+    // filing alias, whose fresh leg already covers them.
+    use crate::http::FakeHttpClient;
+    use crate::queue::{ReviewerDiscoveryInstance, ReviewerDiscoveryRecord};
+    let run = |tag: &str, previous_alias: &str, reviews: Vec<ReviewRecord>| -> Vec<String> {
+        let dir = test_dir(tag);
+        let mut queue = tmp_queue(&dir);
+        let dry = crate::test_support::live();
+        queue.record_reviewer_discovery(
+            ReviewerDiscoveryRecord {
+                recorded_at: "2026-12-30T00:00:00Z".to_string(),
+                instances: vec![ReviewerDiscoveryInstance {
+                    alias: previous_alias.to_string(),
+                    ..Default::default()
+                }],
+                unresolved_devel_packages: Vec::new(),
+            },
+            &dry,
+        );
+        queue.reviews_mut().extend(reviews);
+        queue.save(&dry).unwrap();
+        let fake = FakeHttpClient::new();
+        let run = run_reviewer_discovery_with(
+            &fake,
+            &[],
+            &[],
+            &mut queue,
+            &dry,
+            crate::review_queue::InstanceScan::default(),
+            "https://obs.example.com",
+            &[],
+        );
+        let aliases = run
+            .fresh
+            .expect("fresh record")
+            .instances
+            .iter()
+            .map(|instance| instance.alias.clone())
+            .collect();
+        let _ = std::fs::remove_dir_all(dir);
+        aliases
+    };
+    let record = |reference: &str, instance: &str, status: &str| {
+        let mut record = ReviewRecord::new(reference, instance, "obs", "bump", "someone", None);
+        record.status = status.to_string();
+        record
+    };
+    // Production never carries, even with live records and a
+    // non-production filing URL (synthetic alias `default`).
+    assert_eq!(
+        run(
+            "carry-production",
+            "production",
+            vec![record("obs:1", "production", "open")],
+        ),
+        vec!["default".to_string()],
+    );
+    // A removed instance whose only record is terminal does
+    // not carry, even beside another instance's live record.
+    assert_eq!(
+        run(
+            "carry-terminal",
+            "old",
+            vec![
+                record("obs:2", "old", "terminal"),
+                record("obs:3", "other", "open"),
+            ],
+        ),
+        vec!["default".to_string()],
+    );
+    // A removed instance with a live record carries as
+    // UNKNOWN beside the synthetic filing leg.
+    assert_eq!(
+        run("carry-live", "old", vec![record("obs:4", "old", "open")],),
+        vec!["old".to_string(), "default".to_string()],
+    );
+}
