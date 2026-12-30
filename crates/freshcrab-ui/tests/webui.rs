@@ -1097,6 +1097,7 @@ fn cycle_tab_renders_tool_metrics() {
         true,
         "",
         None,
+        &[],
     );
     assert!(html.contains("<div id=\"tool-metrics\"><h2>Tool metrics</h2>"));
     assert!(html.contains("<div id=\"efficiency-metrics\"><h2>Efficiency metrics</h2>"));
@@ -1139,6 +1140,7 @@ fn cycle_tab_renders_tool_metrics() {
         true,
         "",
         None,
+        &[],
     );
     assert!(html.contains("rpmcrab</th><td>no metrics reported yet</td>"));
 }
@@ -1220,6 +1222,7 @@ fn dashboard_sections_carry_batches_beside_entries() {
             true,
             "",
             None,
+            &[],
         );
         assert!(html.contains(text), "tab {tab} missing {text}: {html}");
     }
@@ -1245,6 +1248,7 @@ fn expired_cooldown_renders_expired_not_a_dash() {
         true,
         "",
         None,
+        &[],
     );
     assert!(
         html.contains("<dt>Cooldown</dt><dd>expired</dd>"),
@@ -1286,6 +1290,7 @@ fn dashboard_tabs_are_shareable_and_only_render_the_selected_section() {
             true,
             "",
             None,
+            &[],
         );
         assert!(html.contains(text), "missing {text}");
         assert!(html.contains("Store-read snapshot:"));
@@ -1385,6 +1390,7 @@ fn dashboard_rows_with_the_same_updated_at_render_the_same_age() {
         true,
         "",
         None,
+        &[],
     );
     let age_of = |handle: &str| -> String {
         let row = html
@@ -1663,6 +1669,7 @@ fn dashboard_suppresses_orphaned_section_on_unreadable_config() {
         true,
         "",
         None,
+        &[],
     );
     assert!(
         html.contains("instance scan unavailable, orphaned state unknown"),
@@ -1688,6 +1695,7 @@ fn dashboard_suppresses_orphaned_section_on_unreadable_config() {
         true,
         "",
         None,
+        &[],
     );
     assert!(
         html.contains("orphaned instance gone: 2 record(s)"),
@@ -1796,6 +1804,7 @@ fn dashboard_shows_last_good_config_banner_on_unreadable_config() {
         true,
         &banner,
         None,
+        &[],
     );
     // The banner names the last good config and the live
     // pause, not an unknown kill-switch state on defaults.
@@ -1819,6 +1828,7 @@ fn dashboard_shows_last_good_config_banner_on_unreadable_config() {
         true,
         "",
         None,
+        &[],
     );
     assert!(!html.contains("Kill switch"), "got: {html}");
 }
@@ -1864,6 +1874,7 @@ fn dashboard_shows_incoming_escalations_and_watching_nothing_warnings() {
             true,
             banner,
             None,
+            &[],
         )
     };
     let html = render(&ListQuery::default(), "");
@@ -1948,6 +1959,7 @@ fn dashboard_incoming_partial_window_last_poll_and_no_link_row() {
         true,
         "",
         None,
+        &[],
     );
     assert!(html.contains("obs-notification:99"), "got: {html}");
     assert!(
@@ -2011,6 +2023,60 @@ fn incoming_never_polled_and_stale_poll_banner() {
 }
 
 #[test]
+fn queue_empty_state_names_why_nothing_is_watched() {
+    // The empty state carries the full warning set, not
+    // only the persisted incoming warnings: never-polled
+    // and poll-off name themselves where the empty queue
+    // reads, instead of a bare "no items" under the banner.
+    let mut snapshot = canned_snapshot();
+    snapshot.snapshot_at = now_unix();
+    let config = canned_config();
+    let state = state_dto(
+        &dashboard_for(&snapshot, &canned_budget()),
+        &config,
+        None,
+        &mut ScanCache::default(),
+        None,
+        None,
+        false,
+    );
+    let response =
+        freshcrab_ui::webui::route_html(&get("/?queue=incoming"), &state, None, None, true);
+    let empty = response
+        .body
+        .split("id=\"queue-empty\"")
+        .nth(1)
+        .expect("empty state renders");
+    assert!(
+        empty.contains("incoming queue has never polled"),
+        "empty state: {empty}"
+    );
+    // Poll off: same, from the config view.
+    let mut config = canned_config();
+    config.incoming_poll = false;
+    let state = state_dto(
+        &dashboard_for(&snapshot, &canned_budget()),
+        &config,
+        None,
+        &mut ScanCache::default(),
+        None,
+        None,
+        false,
+    );
+    let response =
+        freshcrab_ui::webui::route_html(&get("/?queue=incoming"), &state, None, None, true);
+    let empty = response
+        .body
+        .split("id=\"queue-empty\"")
+        .nth(1)
+        .expect("empty state renders");
+    assert!(
+        empty.contains("incoming queue poll is off"),
+        "empty state: {empty}"
+    );
+}
+
+#[test]
 fn dashboard_shows_kill_switch_banner() {
     let snapshot = canned_snapshot();
     let mut config = canned_config();
@@ -2048,6 +2114,7 @@ fn dashboard_shows_kill_switch_banner() {
         true,
         &banner,
         None,
+        &[],
     );
     assert!(html.contains("Kill switch is ON"), "got: {html}");
     assert!(
@@ -2116,6 +2183,7 @@ fn dashboard_escapes_store_values() {
         true,
         "",
         None,
+        &[],
     );
     assert!(html.contains("&lt;b&gt;evil&lt;/b&gt;"), "got: {html}");
     assert!(!html.contains("<b>evil</b>"), "got: {html}");
@@ -2234,6 +2302,7 @@ fn dashboard_browser() {
         true,
         "",
         None,
+        &[],
     );
     std::fs::write(dir.path().join("index.html"), html).unwrap();
     let mut paged = canned_snapshot();
@@ -2298,6 +2367,7 @@ fn dashboard_browser() {
         true,
         "",
         None,
+        &[],
     );
     std::fs::write(dir.path().join("cycle.html"), cycle_html).unwrap();
     let capture = |name| {
@@ -2532,6 +2602,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         true,
         "",
         None,
+        &[],
     );
     // The client refresh matches the server fallback for a
     // failed/skipped poll without a reason.
@@ -2572,6 +2643,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         true,
         "",
         None,
+        &[],
     );
     let html = html.split("<script>").next().unwrap();
     assert!(html.contains("Cycle in progress"), "got: {html}");
@@ -2597,6 +2669,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         true,
         "",
         None,
+        &[],
     );
     let html = html.split("<script>").next().unwrap();
     assert!(html.contains("Cycle in progress since"), "got: {html}");
@@ -2618,6 +2691,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         true,
         "",
         None,
+        &[],
     );
     let html = html.split("<script>").next().unwrap();
     assert!(html.contains("No cycle completed yet."), "got: {html}");
@@ -2664,6 +2738,7 @@ fn dashboard_shows_cycle_and_poll_status() {
             true,
             "",
             None,
+            &[],
         );
         let html = html.split("<script>").next().unwrap();
         assert!(html.contains(label), "outcome label: {html}");
@@ -2708,6 +2783,7 @@ fn dashboard_shows_cycle_and_poll_status() {
             true,
             "",
             None,
+            &[],
         );
         let html = html.split("<script>").next().unwrap();
         assert!(html.contains(label), "outcome label: {html}");
@@ -2964,6 +3040,7 @@ fn huge_page_number_does_not_panic_and_renders_empty() {
         true,
         "",
         None,
+        &[],
     );
     assert!(
         html.contains("Page 99 is past the end of the list"),
@@ -4248,6 +4325,7 @@ fn remote_dashboard_disables_loopback_only_controls() {
             loopback_caller,
             "",
             None,
+            &[],
         )
     };
     let remote = render(false);

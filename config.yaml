@@ -169,10 +169,18 @@ bugzilla_search: product:openSUSE Tumbleweed
 # whoever filed each item; naming a repo adds that repo's
 # whole open queue, for a repo owned outside a named
 # owner. The update watch list never filters the queue.
+# The lists below serve the default host (github.com); a
+# second host reads only its suffixed keys
+# (github_queue_orgs_<HOST> / github_queue_repos_<HOST>,
+# the host spelled as in the per-host token variables),
+# and an owner named for one host is never searched on
+# another.
 # github_queue_orgs:
 #   - geckonia
 # github_queue_repos:
 #   - owner/spec-cleaner
+# github_queue_orgs_GHE_EXAMPLE_COM:
+#   - ghe-org
 
 # The review-queue stages (steps 5-7). Each stage is
 # off by default and starts only on an explicit go-ahead, in order:

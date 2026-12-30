@@ -137,14 +137,15 @@ pub fn dashboard_from_state(state: &StateDto) -> DashboardSnapshot {
 /// switch, config error (with its detail), discovery
 /// coverage that is partial or watching nothing, configured
 /// forge legs that cannot poll (and a config with no forge
-/// legs at all), failed review classification, latest poll
-/// failure/skip, budget degradation,
-/// instance-scan failure or staleness, and cycle/snapshot age. Each warning
-/// is its own line — none hides behind another — and every
-/// interpolated value is escaped. Empty when healthy. The
-/// dashboard cycle tab renders its own cycle/poll section, so
-/// it passes `include_cycle_poll` false and the banner omits
-/// those two lines there instead of stating each fact twice.
+/// legs at all), incoming-queue warnings, failed review
+/// classification, latest poll failure/skip, budget
+/// degradation, instance-scan failure or staleness, and
+/// cycle/snapshot age. Each warning is its own line — none
+/// hides behind another — and every interpolated value is
+/// escaped. Empty when healthy. The dashboard cycle tab
+/// renders its own cycle/poll section, so it passes
+/// `include_cycle_poll` false and the banner omits those
+/// two lines there instead of stating each fact twice.
 #[allow(clippy::too_many_arguments)]
 pub fn operator_banner(
     kill_switch: bool,
@@ -465,6 +466,7 @@ pub fn route_html(
                     loopback_caller,
                     &banner,
                     dashboard.releaser_audit.as_ref(),
+                    &queue_warnings,
                 ),
             )
         }
@@ -645,6 +647,7 @@ pub fn render_dashboard(
     loopback_caller: bool,
     banner: &str,
     releaser_audit: Option<&ReleaserAuditDto>,
+    queue_warnings: &[String],
 ) -> String {
     let tab = query.tab.unwrap_or("queue");
     let mut out = page_start(tab);
@@ -719,7 +722,14 @@ pub fn render_dashboard(
             };
             out.push_str(&render_orphaned_section(snapshot, present));
         }
-        _ => render_queue(&mut out, snapshot, config, query, loopback_caller),
+        _ => render_queue(
+            &mut out,
+            snapshot,
+            config,
+            query,
+            loopback_caller,
+            queue_warnings,
+        ),
     }
     out.push_str("</section>");
     out.push_str(include_str!("dashboard.html"));
@@ -1269,6 +1279,7 @@ fn render_queue(
     config: &Config,
     query: &ListQuery,
     loopback_caller: bool,
+    queue_warnings: &[String],
 ) {
     // One captured instant for the row builders and the age
     // formatting below: ages are derived per visible row after
@@ -1413,11 +1424,13 @@ fn render_queue(
             out.push_str(&format!(
                 "<p>Page {page} is past the end of the list &mdash; {total} items in total.</p>\n"
             ));
-        } else if !snapshot.incoming_warnings.is_empty() {
+        } else if !queue_warnings.is_empty() {
             // An empty queue while part of it is unwatched
-            // must not read as "nothing to do".
+            // must not read as "nothing to do": the full
+            // warning set names itself here, as in the
+            // banner.
             out.push_str("<p>No items match these filters, and part of the queue is not being watched:</p>\n<ul>\n");
-            for warning in &snapshot.incoming_warnings {
+            for warning in queue_warnings {
                 out.push_str(&format!("<li>{}</li>\n", escape_html(warning)));
             }
             out.push_str("</ul>\n");

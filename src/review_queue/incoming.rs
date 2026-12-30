@@ -1,53 +1,19 @@
 //! The incoming poll: escalate-only triage of everything
 //! the acting login owns, on OBS and on GitHub.
 //!
-//! Review discovery is watch-scope search: it finds submissions
-//! against watched packages, and nothing else. A reviewer
-//! comment on an own submit request, a request targeting a
-//! maintained project outside the watch scope, and a review
-//! asked of the acting login all sit outside that search, so
-//! they waited for a human to open the OBS task list. This
-//! poll reads the queue the task list reads — geectl's typed
-//! `incoming_requests` (own declined, new requests targeting
-//! maintained projects/packages, review-requested), the
-//! login's unread comment/request/review notifications, and
-//! the comments on newly seen bucket requests. The GitHub
-//! leg reads the acting login's whole open queue the same
-//! way (authored, changes-requested, review-requested,
-//! assigned, plus each configured org/repo queue). Queue
-//! scope is ownership, never the update watch list: a
-//! finding outside the watch scope escalates exactly like
-//! one inside it. Every new finding escalates to the human
-//! in the UI queue and escalated surface, with a summary
-//! and a proposed action; the notification is the copy.
-//!
-//! Escalate-only is the whole contract: the poll accepts,
-//! declines, comments on, marks read, merges, and reviews
-//! nothing, on either forge. The reads
-//! run through the guarded `SshObsClient` wrappers, so a
-//! rejected credential is presented once and the poll stops
-//! (the cycle's auth latch refuses every later presentation);
-//! a failed read escalates nothing and advances no watermark,
-//! so the next poll retries the same ground. Findings dedupe
-//! on a persisted watermark in the queue store
-//! (`IncomingPollState`): a repeat poll over unchanged server
-//! state records and notifies nothing. Escalations surface
-//! through the run report and the blocked/escalated
-//! notification, like every other escalation; the persisted
-//! record is the triage state, so a missed log line loses
-//! nothing.
-//!
-//! Bounds: notifications read unread only, so a comment the
-//! human already read on the web UI does not escalate from
-//! the notification leg — the comment leg covers comments on
-//! a bucket request when the request first appears, whatever
-//! the notification's read state. Per-poll caps bound a first
-//! poll over a long-standing queue: excess findings stay
-//! unseen — or, for a comment list already read, pending —
-//! and escalate on later polls instead of flooding one run.
-//! Deferred work is never dropped and never marked seen: a
-//! finding the budget cannot record remains re-readable by
-//! the next poll, and the deferral banners in the UI.
+//! Queue scope is ownership, never the update watch list:
+//! OBS incoming-request buckets, bucket comments, and
+//! unread notifications per credentialled instance, plus
+//! the GitHub identity queue and configured org/repo
+//! queues per host. Every new finding escalates to the
+//! human in the UI with a summary and proposed action;
+//! the poll accepts, declines, comments, marks read,
+//! merges, and reviews nothing. A rejected credential is
+//! presented once and stops the poll. Findings dedupe on
+//! a persisted watermark; per-poll caps defer excess
+//! findings unseen (or pending) for later polls —
+//! deferred work is never dropped or marked seen, and
+//! watching nothing banners instead of reading empty.
 
 use super::*;
 use crate::sources::github::GitHubSource;
@@ -304,6 +270,7 @@ pub trait GitHubQueueSource {
         &self,
         orgs: &[String],
         repos: &[String],
+        seen: &dyn Fn(&crate::sources::github::GitHubQueueItem) -> bool,
     ) -> Result<crate::sources::github::GitHubQueueRead, crate::sources::SourceError>;
 }
 
@@ -312,17 +279,21 @@ impl GitHubQueueSource for GitHubSource<'_> {
         &self,
         orgs: &[String],
         repos: &[String],
+        seen: &dyn Fn(&crate::sources::github::GitHubQueueItem) -> bool,
     ) -> Result<crate::sources::github::GitHubQueueRead, crate::sources::SourceError> {
-        GitHubSource::queue_items(self, orgs, repos)
+        GitHubSource::queue_items(self, orgs, repos, seen)
     }
 }
 
-/// One GitHub arm the poll reads: the host identity and
-/// the read seam. `has_token` false is a watching-nothing
-/// arm: the poll warns instead of reading.
+/// One GitHub arm the poll reads: the host, its own
+/// configured queue owners/repos (never another host's),
+/// and the read seam. `has_token` false warns instead of
+/// reading.
 pub struct GitHubIncomingArm<'a> {
     pub host: String,
     pub has_token: bool,
+    pub orgs: Vec<String>,
+    pub repos: Vec<String>,
     pub source: &'a dyn GitHubQueueSource,
 }
 
@@ -339,11 +310,20 @@ pub struct IncomingPollReport {
     /// Findings left unseen because the per-poll escalation
     /// cap filled: they escalate on a later poll.
     pub deferred: usize,
+    deferred_identities: std::collections::HashSet<String>,
     pub auth_failed: bool,
     /// The watching-nothing and partial-coverage lines
     /// the poll persisted for the UI banner, in the order
     /// they arose.
     pub warnings: Vec<String>,
+}
+
+impl IncomingPollReport {
+    fn note_deferred(&mut self, identity: String) {
+        if self.deferred_identities.insert(identity) {
+            self.deferred = self.deferred_identities.len();
+        }
+    }
 }
 
 /// Poll every configured OBS instance's incoming queue and
@@ -493,18 +473,12 @@ fn poll_incoming_scanned(
         .map(|source| GitHubIncomingArm {
             host: source.host().to_string(),
             has_token: source.has_token(),
+            orgs: config.github_queue_orgs_for_host(source.host()).to_vec(),
+            repos: config.github_queue_repos_for_host(source.host()).to_vec(),
             source,
         })
         .collect();
-    let mut polled = poll_incoming_on(
-        queue,
-        dry_run,
-        &arms,
-        &github_arms,
-        &config.github_queue_orgs,
-        &config.github_queue_repos,
-        now_unix,
-    )?;
+    let mut polled = poll_incoming_on(queue, dry_run, &arms, &github_arms, now_unix)?;
     // Skipped OBS arms are watching-nothing lines too:
     // they lead the persisted warnings, in scan order.
     let mut warnings: Vec<String> = report
@@ -512,6 +486,18 @@ fn poll_incoming_scanned(
         .iter()
         .map(|(alias, reason)| format!("OBS incoming queue ({alias}) is not watched: {reason}"))
         .collect();
+    // Base queue scope serves the default host only: with
+    // no default-host arm it watches nothing, loudly.
+    if (!config.github_queue_orgs.is_empty() || !config.github_queue_repos.is_empty())
+        && !github_arms
+            .iter()
+            .any(|arm| arm.host == crate::sources::github::DEFAULT_HOST)
+    {
+        warnings.push(
+            "GitHub queue scope (github_queue_orgs/github_queue_repos) names the default host (github.com), which is not configured: that queue is not watched; use github_queue_orgs_<HOST> for another host"
+                .to_string(),
+        );
+    }
     warnings.extend(polled.warnings.iter().cloned());
     polled.warnings = warnings;
     polled.arms_skipped.splice(0..0, report.arms_skipped);
@@ -544,10 +530,10 @@ pub fn poll_incoming_on(
     dry_run: &DryRun,
     arms: &[IncomingArm],
     github_arms: &[GitHubIncomingArm],
-    github_orgs: &[String],
-    github_repos: &[String],
     now_unix: u64,
 ) -> Result<IncomingPollReport, ReviewQueueError> {
+    let prior_state = queue.incoming_poll_state().clone();
+    canonicalize_stored_state(queue.incoming_poll_state_mut());
     let mut report = IncomingPollReport::default();
     // Watching nothing is loud, per forge: no OBS arm
     // means no OBS identity is configured, and no GitHub
@@ -579,7 +565,6 @@ pub fn poll_incoming_on(
         stamp_poll_health(queue, dry_run, &report, now_unix)?;
         return Ok(report);
     }
-    let prior_state = queue.incoming_poll_state().clone();
     let mut budget = MAX_NEW_ESCALATIONS_PER_POLL;
     for arm in arms {
         if report.auth_failed {
@@ -608,15 +593,7 @@ pub fn poll_incoming_on(
             continue;
         }
         report.arms_scanned += 1;
-        if poll_github_arm(
-            queue,
-            arm,
-            github_orgs,
-            github_repos,
-            now_unix,
-            &mut budget,
-            &mut report,
-        ) {
+        if poll_github_arm(queue, arm, now_unix, &mut budget, &mut report) {
             stopped_github_hosts.push(arm.host.as_str());
         }
     }
@@ -712,7 +689,7 @@ fn record_escalation(
         return;
     }
     if *budget == 0 {
-        report.deferred += 1;
+        report.note_deferred(escalation.key.clone());
         return;
     }
     *budget -= 1;
@@ -720,29 +697,94 @@ fn record_escalation(
     state.record(escalation);
 }
 
-/// One GitHub arm's poll: the identity queue read, then
-/// one escalation per new item. An auth rejection latches
-/// the cycle and stops the poll — the token is presented
-/// once. A rate limit or refusal is not a credential
-/// rejection: it pauses this host for the rest of the
-/// poll (the return value), names the actual bound in the
-/// warning, and leaves other hosts polling. The OBS
-/// findings already recorded stand either way.
-#[allow(clippy::too_many_arguments)]
+/// The dedupe key one GitHub queue item escalates under:
+/// identity-scoped kinds key on activity (new activity
+/// re-escalates), org-queue items on identity alone.
+fn github_item_key(host: &str, item: &crate::sources::github::GitHubQueueItem) -> String {
+    use crate::sources::github::GitHubQueueKind;
+    match item.kind {
+        GitHubQueueKind::OrgQueue => format!(
+            "{host}|github:{}:{}#{}",
+            item.kind.as_str(),
+            item.repo,
+            item.number
+        ),
+        _ => format!(
+            "{host}|github:{}:{}#{}:{}",
+            item.kind.as_str(),
+            item.repo,
+            item.number,
+            item.updated_at
+        ),
+    }
+}
+
+/// True when the watermark already holds this item: its
+/// exact key, or — for an org-queue row — any kind's key
+/// for the same item, so an own item already escalated
+/// under its identity kind does not escalate again as an
+/// org row once it pages past as seen.
+fn github_item_seen(
+    seen_keys: &std::collections::HashSet<String>,
+    host: &str,
+    item: &crate::sources::github::GitHubQueueItem,
+) -> bool {
+    use crate::sources::github::GitHubQueueKind;
+    if seen_keys.contains(&github_item_key(host, item)) {
+        return true;
+    }
+    if item.kind != GitHubQueueKind::OrgQueue {
+        return false;
+    }
+    let prefix = format!("{host}|github:");
+    seen_keys.iter().any(|key| {
+        let Some(rest) = key.strip_prefix(&prefix) else {
+            return false;
+        };
+        let Some((_, tail)) = rest.split_once(':') else {
+            return false;
+        };
+        let Some((repo, number)) = tail.rsplit_once('#') else {
+            return false;
+        };
+        repo == item.repo
+            && number
+                .split(':')
+                .next()
+                .and_then(|number| number.parse::<u64>().ok())
+                == Some(item.number)
+    })
+}
+
+/// One GitHub arm's poll. A failed query keeps the items
+/// other queries read and names itself in the warnings;
+/// an auth rejection latches and stops the poll, a rate
+/// limit or refusal pauses this host (the return value).
+/// Already-seen items page past inside the read, so the
+/// queue tail drains over later polls.
 fn poll_github_arm(
     queue: &mut Queue,
     arm: &GitHubIncomingArm,
-    orgs: &[String],
-    repos: &[String],
     now_unix: u64,
     budget: &mut usize,
     report: &mut IncomingPollReport,
 ) -> bool {
     use crate::sources::SourceError;
     use crate::sources::github::GitHubQueueKind;
-    let read = match arm.source.queue_items(orgs, repos) {
+    let seen_keys: std::collections::HashSet<String> = queue
+        .incoming_poll_state()
+        .seen_keys
+        .iter()
+        .cloned()
+        .collect();
+    let host = arm.host.clone();
+    let seen =
+        |item: &crate::sources::github::GitHubQueueItem| github_item_seen(&seen_keys, &host, item);
+    let read = match arm.source.queue_items(&arm.orgs, &arm.repos, &seen) {
         Ok(read) => read,
         Err(error) => {
+            // The identity read itself failed: nothing was
+            // read to keep.
             let mut stop_host = false;
             match &error {
                 SourceError::AuthRejected(_) => {
@@ -750,9 +792,6 @@ fn poll_github_arm(
                     report.auth_failed = true;
                 }
                 SourceError::RateLimited(_) => {
-                    // The quota is the bound, not the
-                    // credential: presenting again this
-                    // poll only spends against it.
                     stop_host = true;
                     report.warnings.push(format!(
                         "GitHub queue ({}) paused this poll: rate limit reached; other hosts still poll and the next poll retries",
@@ -774,34 +813,41 @@ fn poll_github_arm(
             return stop_host;
         }
     };
+    let mut stop_host = false;
+    for (query, error) in &read.failures {
+        match error {
+            SourceError::AuthRejected(_) => {
+                crate::error::note_auth_rejection(error.to_string());
+                report.auth_failed = true;
+            }
+            SourceError::RateLimited(_) => {
+                stop_host = true;
+                report.warnings.push(format!(
+                    "GitHub queue ({}) paused this poll: rate limit reached; other hosts still poll and the next poll retries",
+                    arm.host
+                ));
+            }
+            SourceError::Forbidden(_) => {
+                stop_host = true;
+                report.warnings.push(format!(
+                    "GitHub queue ({}) paused this poll: the forge forbade the read (token scope); other hosts still poll and the next poll retries",
+                    arm.host
+                ));
+            }
+            _ => {}
+        }
+        report.errors.push((
+            format!("github:{}", arm.host),
+            format!("queue search {query}: {error}"),
+        ));
+    }
     for query in &read.truncated {
         report.warnings.push(format!(
-            "GitHub queue search truncated ({query}): more items wait than one poll reads"
+            "GitHub queue search truncated ({query}): unseen items wait past this poll's read and escalate on later polls"
         ));
     }
     for item in &read.items {
-        // Identity-scoped kinds key on activity: a new
-        // comment or review on an own item re-escalates.
-        // Org-queue items key on identity alone, so an
-        // org's whole queue does not re-escalate on every
-        // comment by anyone.
-        let key = match item.kind {
-            GitHubQueueKind::OrgQueue => format!(
-                "{}|github:{}:{}#{}",
-                arm.host,
-                item.kind.as_str(),
-                item.repo,
-                item.number
-            ),
-            _ => format!(
-                "{}|github:{}:{}#{}:{}",
-                arm.host,
-                item.kind.as_str(),
-                item.repo,
-                item.number,
-                item.updated_at
-            ),
-        };
+        let key = github_item_key(&arm.host, item);
         let noun = if item.is_pull_request {
             "pull request"
         } else {
@@ -848,7 +894,7 @@ fn poll_github_arm(
             report,
         );
     }
-    false
+    stop_host
 }
 
 /// Record the notification for every escalation not yet
@@ -962,6 +1008,116 @@ fn note_read_error(
         .push((arm.alias.clone(), format!("{read}: {error}")));
 }
 
+/// The canonical identity of an OBS instance URL: the
+/// `same_api_url` equivalence (scheme, host, effective
+/// port; path ignored) spelled one way, so a config
+/// respelling — case, default port, trailing slash —
+/// keys the same findings. An unparsable URL keeps its
+/// raw spelling and matches only itself.
+fn canonical_instance_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return url.to_string();
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return url.to_string();
+    }
+    let (host, port) = if let Some(close) = authority.strip_prefix('[').and_then(|a| a.find(']')) {
+        let host = &authority[..close + 2];
+        match authority[close + 2..].strip_prefix(':') {
+            Some(port) => (host, Some(port)),
+            None if authority.len() == close + 2 => (host, None),
+            None => return url.to_string(),
+        }
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.contains(':') {
+            return url.to_string();
+        }
+        (host, Some(port))
+    } else {
+        (authority, None)
+    };
+    if host.is_empty() {
+        return url.to_string();
+    }
+    let host = host.to_ascii_lowercase();
+    let port = match port {
+        None => None,
+        Some(port) => match port.parse::<u16>() {
+            Ok(443) if scheme == "https" => None,
+            Ok(80) if scheme == "http" => None,
+            Ok(port) => Some(port),
+            Err(_) => return url.to_string(),
+        },
+    };
+    match port {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    }
+}
+
+/// One stored dedupe key under the canonical instance
+/// identity; GitHub keys (host prefix, no scheme) pass
+/// through unchanged.
+fn canonical_key(key: &str) -> String {
+    match key.split_once('|') {
+        Some((instance, rest)) if instance.contains("://") => {
+            format!("{}|{rest}", canonical_instance_url(instance))
+        }
+        Some((host, rest)) if rest.starts_with("github:") => {
+            format!("{}|{rest}", host.to_ascii_lowercase())
+        }
+        _ => key.to_string(),
+    }
+}
+
+/// Migrate stored state to canonical instance identity,
+/// so a watermark recorded under a respelled URL dedupes
+/// against the canonical spelling instead of
+/// re-escalating the whole queue.
+fn canonicalize_stored_state(state: &mut IncomingPollState) {
+    let mut seen: Vec<String> = Vec::with_capacity(state.seen_keys.len());
+    for key in state.seen_keys.drain(..) {
+        let key = canonical_key(&key);
+        if !seen.contains(&key) {
+            seen.push(key);
+        }
+    }
+    state.seen_keys = seen;
+    for escalation in &mut state.escalations {
+        escalation.key = canonical_key(&escalation.key);
+        escalation.instance_url = canonical_instance_url(&escalation.instance_url);
+    }
+    let mut checks: Vec<PendingCommentCheck> = Vec::new();
+    for mut check in state.pending_comment_checks.drain(..) {
+        check.instance_url = canonical_instance_url(&check.instance_url);
+        if !checks.contains(&check) {
+            checks.push(check);
+        }
+    }
+    state.pending_comment_checks = checks;
+}
+
+/// The deferred-counting identity of one comment's words,
+/// shared by the comment leg and its notification copy.
+fn comment_finding_id(instance_url: &str, request_id: u64, who: &str, body: &str) -> String {
+    format!(
+        "comment-words|{}|{request_id}|{who}|{}",
+        canonical_instance_url(instance_url),
+        excerpt(body)
+    )
+}
+
 /// Escalate one bucket request when its key is unseen. The
 /// key carries the request state and its change time, so a
 /// state change re-escalates and an unchanged repeat does
@@ -976,9 +1132,9 @@ fn escalate_bucket_request(
     budget: &mut usize,
     report: &mut IncomingPollReport,
 ) {
+    let instance_url = canonical_instance_url(&arm.url);
     let key = format!(
-        "{}|bucket:{kind}:{}:{}:{}",
-        arm.url,
+        "{instance_url}|bucket:{kind}:{}:{}:{}",
         request.id,
         request.state.name.as_str(),
         request.state.when
@@ -994,11 +1150,11 @@ fn escalate_bucket_request(
     // comments, or draining an older live check for room.
     let check = PendingCommentCheck {
         instance: arm.alias.clone(),
-        instance_url: arm.url.clone(),
+        instance_url: instance_url.clone(),
         request_id: request.id,
     };
     if *budget == 0 || !state.comment_check_fits(&check) {
-        report.deferred += 1;
+        report.note_deferred(key);
         return;
     }
     *budget -= 1;
@@ -1049,7 +1205,7 @@ fn escalate_bucket_request(
     let escalation = IncomingEscalation {
         key,
         instance: arm.alias.clone(),
-        instance_url: arm.url.clone(),
+        instance_url,
         kind: kind.to_string(),
         request_id: Some(request.id),
         reference: format!("obs:{}", request.id),
@@ -1149,8 +1305,9 @@ fn comment_already_escalated(
 ) -> bool {
     let comment_summary = format!("{who} commented on SR {request_id}: {}", excerpt(body));
     let notification_tail = format!(": {}", excerpt(body));
+    let instance_url = canonical_instance_url(&arm.url);
     state.escalations.iter().any(|escalation| {
-        escalation.instance_url == arm.url
+        canonical_instance_url(&escalation.instance_url) == instance_url
             && escalation.request_id == Some(request_id)
             && escalation.author == who
             && ((escalation.kind == "comment" && escalation.summary == comment_summary)
@@ -1175,7 +1332,8 @@ fn escalate_comment(
     budget: &mut usize,
     report: &mut IncomingPollReport,
 ) -> bool {
-    let key = format!("{}|comment:{request_id}:{}", arm.url, comment.id);
+    let instance_url = canonical_instance_url(&arm.url);
+    let key = format!("{instance_url}|comment:{request_id}:{}", comment.id);
     let state = queue.incoming_poll_state_mut();
     if state.seen(&key) {
         return true;
@@ -1187,14 +1345,19 @@ fn escalate_comment(
         return true;
     }
     if *budget == 0 {
-        report.deferred += 1;
+        report.note_deferred(comment_finding_id(
+            &instance_url,
+            request_id,
+            &comment.who,
+            &comment.body,
+        ));
         return false;
     }
     *budget -= 1;
     let escalation = IncomingEscalation {
         key,
         instance: arm.alias.clone(),
-        instance_url: arm.url.clone(),
+        instance_url,
         kind: "comment".to_string(),
         request_id: Some(request_id),
         reference: format!("obs:{request_id}"),
@@ -1234,7 +1397,8 @@ fn escalate_notification(
     budget: &mut usize,
     report: &mut IncomingPollReport,
 ) {
-    let key = format!("{}|notification:{}", arm.url, notification.id);
+    let instance_url = canonical_instance_url(&arm.url);
+    let key = format!("{instance_url}|notification:{}", notification.id);
     let state = queue.incoming_poll_state_mut();
     if state.seen(&key) {
         return;
@@ -1271,7 +1435,18 @@ fn escalate_notification(
         return;
     }
     if *budget == 0 {
-        report.deferred += 1;
+        let identity = match (
+            notification.event_type.as_str(),
+            notification.request_number,
+            notification.who.as_deref(),
+            notification.comment.as_deref(),
+        ) {
+            ("comment_for_request", Some(request_id), Some(who), Some(text)) => {
+                comment_finding_id(&instance_url, request_id, who, text)
+            }
+            _ => key,
+        };
+        report.note_deferred(identity);
         return;
     }
     *budget -= 1;
@@ -1300,7 +1475,7 @@ fn escalate_notification(
     let escalation = IncomingEscalation {
         key,
         instance: arm.alias.clone(),
-        instance_url: arm.url.clone(),
+        instance_url,
         kind: "notification".to_string(),
         request_id: notification.request_number,
         reference,
@@ -1508,7 +1683,7 @@ mod tests {
         arms: &[IncomingArm],
         now_unix: u64,
     ) -> Result<IncomingPollReport, ReviewQueueError> {
-        poll_incoming_on(queue, &live(), arms, &[], &[], &[], now_unix)
+        poll_incoming_on(queue, &live(), arms, &[], now_unix)
     }
 
     fn arm<'a>(source: &'a FakeSource) -> IncomingArm<'a> {
@@ -1747,6 +1922,7 @@ mod tests {
             &self,
             _orgs: &[String],
             _repos: &[String],
+            _seen: &dyn Fn(&crate::sources::github::GitHubQueueItem) -> bool,
         ) -> Result<crate::sources::github::GitHubQueueRead, crate::sources::SourceError> {
             *self.calls.borrow_mut() += 1;
             if self.auth_fails {
@@ -1805,6 +1981,7 @@ mod tests {
                     issue,
                 ],
                 truncated: Vec::new(),
+                failures: Vec::new(),
             },
             auth_fails: false,
             rate_limited: false,
@@ -1819,6 +1996,8 @@ mod tests {
         let github_arm = GitHubIncomingArm {
             host: "github.com".to_string(),
             has_token: true,
+            orgs: Vec::new(),
+            repos: Vec::new(),
             source: &github,
         };
         let report = poll_incoming_on(
@@ -1826,8 +2005,6 @@ mod tests {
             &live(),
             &[arm(&obs)],
             &[github_arm],
-            &["geckonia".to_string()],
-            &[],
             1_700_000_000,
         )
         .expect("poll runs");
@@ -1888,6 +2065,8 @@ mod tests {
         let github_arm = GitHubIncomingArm {
             host: "github.com".to_string(),
             has_token: true,
+            orgs: Vec::new(),
+            repos: Vec::new(),
             source: &github,
         };
         let report = poll_incoming_on(
@@ -1895,8 +2074,6 @@ mod tests {
             &live(),
             &[arm(&obs)],
             &[github_arm],
-            &["geckonia".to_string()],
-            &[],
             1_700_000_600,
         )
         .expect("second poll runs");
@@ -1914,6 +2091,7 @@ mod tests {
                 login: "alice".to_string(),
                 items: Vec::new(),
                 truncated: Vec::new(),
+                failures: Vec::new(),
             },
             auth_fails: true,
             rate_limited: false,
@@ -1923,20 +2101,14 @@ mod tests {
         let github_arm = GitHubIncomingArm {
             host: "github.com".to_string(),
             has_token: true,
+            orgs: Vec::new(),
+            repos: Vec::new(),
             source: &github,
         };
         // No OBS arm either: both watching-nothing lines
         // persist for the banner.
-        let report = poll_incoming_on(
-            &mut queue,
-            &live(),
-            &[],
-            &[github_arm],
-            &[],
-            &[],
-            1_700_000_000,
-        )
-        .expect("poll reports the rejection");
+        let report = poll_incoming_on(&mut queue, &live(), &[], &[github_arm], 1_700_000_000)
+            .expect("poll reports the rejection");
         assert!(report.auth_failed, "{report:?}");
         assert_eq!(*github.calls.borrow(), 1);
         let warnings = &queue.incoming_poll_state().warnings;
@@ -1957,8 +2129,8 @@ mod tests {
     fn unwatched_forges_warn_instead_of_empty_queue() {
         let _ = crate::error::take_auth_rejection();
         let (_path, mut queue, _http) = open_queue();
-        let report = poll_incoming_on(&mut queue, &live(), &[], &[], &[], &[], 1_700_000_000)
-            .expect("poll runs");
+        let report =
+            poll_incoming_on(&mut queue, &live(), &[], &[], 1_700_000_000).expect("poll runs");
         assert_eq!(report.arms_scanned, 0);
         assert_eq!(report.warnings.len(), 2, "{report:?}");
         assert_eq!(queue.incoming_poll_state().warnings, report.warnings);
@@ -2108,6 +2280,207 @@ mod tests {
     }
 
     #[test]
+    fn obs_instance_url_respelling_does_not_re_escalate() {
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, _http) = open_queue();
+        let mut source = FakeSource::new(buckets(
+            Vec::new(),
+            vec![request(31, "bob", "new", "bob")],
+            Vec::new(),
+        ));
+        source.comments = vec![(31, vec![comment(5, "carol", "please rebase")])];
+        let mut note = notification(99, "comment_for_request", "carol", Some(31));
+        note.comment = Some("please rebase".to_string());
+        source.notifications = vec![note];
+        let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_000).expect("poll runs");
+        assert_eq!(report.new_escalations.len(), 2, "{report:?}");
+        // The same instance spelled with case, the default
+        // port, and a trailing slash is the same instance:
+        // nothing re-escalates.
+        let respelled = IncomingArm {
+            alias: "default".to_string(),
+            url: "https://API.OpenSUSE.org:443/".to_string(),
+            login: "alice".to_string(),
+            source: &source,
+        };
+        let report =
+            poll_obs(&mut queue, &[respelled], 1_700_000_600).expect("respelled poll runs");
+        assert!(report.new_escalations.is_empty(), "{report:?}");
+        assert_eq!(queue.incoming_poll_state().escalations.len(), 2);
+        // A watermark stored under a respelled URL migrates:
+        // the bucket it already recorded does not escalate
+        // again under the canonical spelling.
+        let (_path, mut queue, _http) = open_queue();
+        queue.incoming_poll_state_mut().seen_keys = vec![
+            "https://api.opensuse.org:443/|bucket:incoming:31:new:2026-12-30T09:00:00".to_string(),
+        ];
+        let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_000).expect("poll runs");
+        assert!(
+            report
+                .new_escalations
+                .iter()
+                .all(|escalation| escalation.kind != "incoming"),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn deferred_count_dedupes_one_finding_across_kinds_and_legs() {
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, _http) = open_queue();
+        // The budget fills with bucket findings. One comment
+        // defers from the comment list and again as its
+        // notification under every notification kind; one
+        // other notification defers under every kind. Two
+        // findings wait, not nine.
+        let requests: Vec<Request> = (1..=200)
+            .map(|id| request(id, "bob", "new", "bob"))
+            .collect();
+        let mut source = FakeSource::new(buckets(Vec::new(), requests, Vec::new()));
+        source.comments = vec![(1, vec![comment(9001, "carol", "please rebase")])];
+        let mut note = notification(99, "comment_for_request", "carol", Some(1));
+        note.comment = Some("please rebase".to_string());
+        source.notifications = vec![
+            note,
+            notification(100, "request_statechange", "bob", Some(2)),
+        ];
+        let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_000).expect("poll runs");
+        assert_eq!(report.new_escalations.len(), 200, "{report:?}");
+        assert_eq!(report.deferred, 2, "{report:?}");
+        assert!(
+            queue
+                .incoming_poll_state()
+                .warnings
+                .iter()
+                .any(|w| w.contains("deferred 2 finding")),
+            "{:?}",
+            queue.incoming_poll_state().warnings
+        );
+    }
+
+    #[test]
+    fn github_partial_query_failure_escalates_read_items_and_names_query() {
+        use crate::sources::SourceError;
+        use crate::sources::github::{GitHubQueueKind, GitHubQueueRead};
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, _http) = open_queue();
+        // One configured org 422s; the identity item the
+        // other queries read still escalates and the
+        // persisted warning names the failing query.
+        let github = FakeGitHub {
+            read: GitHubQueueRead {
+                login: "alice".to_string(),
+                items: vec![github_item(GitHubQueueKind::Authored, "alice/widgets", 3)],
+                truncated: Vec::new(),
+                failures: vec![(
+                    "is:open org:gone-org".to_string(),
+                    SourceError::Down("github queue search failed".to_string()),
+                )],
+            },
+            auth_fails: false,
+            rate_limited: false,
+            forbidden: false,
+            calls: RefCell::new(0),
+        };
+        let github_arm = GitHubIncomingArm {
+            host: "github.com".to_string(),
+            has_token: true,
+            orgs: vec!["gone-org".to_string()],
+            repos: Vec::new(),
+            source: &github,
+        };
+        let report = poll_incoming_on(&mut queue, &live(), &[], &[github_arm], 1_700_000_000)
+            .expect("poll runs");
+        assert_eq!(report.new_escalations.len(), 1, "{report:?}");
+        assert!(!report.auth_failed, "{report:?}");
+        let warnings = &queue.incoming_poll_state().warnings;
+        assert!(
+            warnings.iter().any(|w| w.contains("is:open org:gone-org")),
+            "{warnings:?}"
+        );
+        // An auth rejection mid-list latches the poll, but
+        // the items already read still escalate.
+        let (_path, mut queue, _http) = open_queue();
+        let github = FakeGitHub {
+            read: GitHubQueueRead {
+                login: "alice".to_string(),
+                items: vec![github_item(GitHubQueueKind::Authored, "alice/widgets", 3)],
+                truncated: Vec::new(),
+                failures: vec![(
+                    "is:pr is:open review-requested:alice".to_string(),
+                    SourceError::AuthRejected("github token rejected".to_string()),
+                )],
+            },
+            auth_fails: false,
+            rate_limited: false,
+            forbidden: false,
+            calls: RefCell::new(0),
+        };
+        let github_arm = GitHubIncomingArm {
+            host: "github.com".to_string(),
+            has_token: true,
+            orgs: Vec::new(),
+            repos: Vec::new(),
+            source: &github,
+        };
+        let report = poll_incoming_on(&mut queue, &live(), &[], &[github_arm], 1_700_000_000)
+            .expect("poll runs");
+        assert!(report.auth_failed, "{report:?}");
+        assert_eq!(report.new_escalations.len(), 1, "{report:?}");
+        let _ = crate::error::take_auth_rejection();
+    }
+
+    #[test]
+    fn github_org_row_seen_under_identity_kind_does_not_re_escalate() {
+        use crate::sources::github::GitHubQueueKind;
+        let seen_keys: std::collections::HashSet<String> = [
+            "github.com|github:github-authored:alice/widgets#3:2026-12-30T10:00:00Z".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let org_row = github_item(GitHubQueueKind::OrgQueue, "alice/widgets", 3);
+        assert!(github_item_seen(&seen_keys, "github.com", &org_row));
+        let other = github_item(GitHubQueueKind::OrgQueue, "alice/widgets", 4);
+        assert!(!github_item_seen(&seen_keys, "github.com", &other));
+        // A new activity stamp on the identity kind is a
+        // new finding, not seen.
+        let mut authored = github_item(GitHubQueueKind::Authored, "alice/widgets", 3);
+        authored.updated_at = "2026-12-30T11:00:00Z".to_string();
+        assert!(!github_item_seen(&seen_keys, "github.com", &authored));
+    }
+
+    #[test]
+    fn base_github_queue_scope_without_default_host_banners() {
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, http) = open_queue();
+        let config = Config {
+            github_queue_orgs: vec!["geckonia".to_string()],
+            ..Config::default()
+        };
+        let scan = InstanceScan {
+            instances: Vec::new(),
+            unscannable: Vec::new(),
+        };
+        poll_incoming_scanned(
+            &*http,
+            &mut queue,
+            &live(),
+            &config,
+            &[],
+            Ok(scan),
+            1_700_000_000,
+        )
+        .expect("poll runs");
+        let warnings = &queue.incoming_poll_state().warnings;
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("names the default host")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
     fn github_rate_limit_pauses_that_host_only_and_names_the_bound() {
         use crate::sources::github::{GitHubQueueKind, GitHubQueueRead};
         let _ = crate::error::take_auth_rejection();
@@ -2117,6 +2490,7 @@ mod tests {
                 login: "alice".to_string(),
                 items: Vec::new(),
                 truncated: Vec::new(),
+                failures: Vec::new(),
             },
             auth_fails: false,
             rate_limited: true,
@@ -2128,6 +2502,7 @@ mod tests {
                 login: "alice".to_string(),
                 items: vec![github_item(GitHubQueueKind::Authored, "alice/widgets", 3)],
                 truncated: Vec::new(),
+                failures: Vec::new(),
             },
             auth_fails: false,
             rate_limited: false,
@@ -2139,6 +2514,7 @@ mod tests {
                 login: "alice".to_string(),
                 items: vec![github_item(GitHubQueueKind::Authored, "alice/gadgets", 4)],
                 truncated: Vec::new(),
+                failures: Vec::new(),
             },
             auth_fails: false,
             rate_limited: false,
@@ -2149,21 +2525,27 @@ mod tests {
             GitHubIncomingArm {
                 host: "github.com".to_string(),
                 has_token: true,
+                orgs: Vec::new(),
+                repos: Vec::new(),
                 source: &limited,
             },
             GitHubIncomingArm {
                 host: "github.com".to_string(),
                 has_token: true,
+                orgs: Vec::new(),
+                repos: Vec::new(),
                 source: &same_host,
             },
             GitHubIncomingArm {
                 host: "ghe.example.com".to_string(),
                 has_token: true,
+                orgs: Vec::new(),
+                repos: Vec::new(),
                 source: &other_host,
             },
         ];
-        let report = poll_incoming_on(&mut queue, &live(), &[], &arms, &[], &[], 1_700_000_000)
-            .expect("poll runs");
+        let report =
+            poll_incoming_on(&mut queue, &live(), &[], &arms, 1_700_000_000).expect("poll runs");
         assert!(!report.auth_failed, "{report:?}");
         // The other host still polls and escalates; the same
         // host is not presented against the exhausted quota.
@@ -2193,6 +2575,7 @@ mod tests {
                 login: "alice".to_string(),
                 items: Vec::new(),
                 truncated: Vec::new(),
+                failures: Vec::new(),
             },
             auth_fails: false,
             rate_limited: false,
@@ -2204,6 +2587,7 @@ mod tests {
                 login: "alice".to_string(),
                 items: vec![github_item(GitHubQueueKind::Authored, "alice/gadgets", 4)],
                 truncated: Vec::new(),
+                failures: Vec::new(),
             },
             auth_fails: false,
             rate_limited: false,
@@ -2214,16 +2598,20 @@ mod tests {
             GitHubIncomingArm {
                 host: "github.com".to_string(),
                 has_token: true,
+                orgs: Vec::new(),
+                repos: Vec::new(),
                 source: &forbidden,
             },
             GitHubIncomingArm {
                 host: "ghe.example.com".to_string(),
                 has_token: true,
+                orgs: Vec::new(),
+                repos: Vec::new(),
                 source: &other_host,
             },
         ];
-        let report = poll_incoming_on(&mut queue, &live(), &[], &arms, &[], &[], 1_700_000_000)
-            .expect("poll runs");
+        let report =
+            poll_incoming_on(&mut queue, &live(), &[], &arms, 1_700_000_000).expect("poll runs");
         assert!(!report.auth_failed, "{report:?}");
         assert_eq!(report.new_escalations.len(), 1, "{report:?}");
         let warnings = &queue.incoming_poll_state().warnings;
