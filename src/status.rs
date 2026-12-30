@@ -3583,15 +3583,15 @@ fn escalated_row(entry: &QueueEntry) -> String {
     format!("{} escalated{}", strip_newlines(&entry.package), reason)
 }
 
-/// One escalated review record, one line: instance and
-/// reference and the escalation reason. Store-controlled
-/// fields render stripped, like the entry rows: a newline in
-/// a reason would forge rows in the operator view. A record
-/// without a reason renders `<instance> <reference> escalated`
-/// (a store file from before escalation_reason existed carries
-/// none, so this is defensive).
+/// One parked review record, one line: instance, reference,
+/// its manual-handling state, and why it needs a human (the
+/// shared `manual_handling_reason`, so an inconclusive record
+/// names the reconciliation failure here like the dashboard
+/// does, not a bare status word). Store-controlled fields
+/// render stripped, like the entry rows: a newline in a
+/// reason would forge rows in the operator view.
 fn escalated_record_row(record: &ReviewRecord) -> String {
-    let reason = escalation_reason_suffix(record.escalation_reason.as_deref());
+    let reason = escalation_reason_suffix(record.manual_handling_reason().as_deref());
     format!(
         "{} {} {}{}",
         strip_newlines(&record.instance),

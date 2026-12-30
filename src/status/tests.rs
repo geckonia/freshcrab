@@ -2329,6 +2329,18 @@ fn escalated_section_lists_a_review_content_silence_escalation() {
 }
 
 #[test]
+fn escalated_record_row_names_why_an_inconclusive_record_needs_a_human() {
+    let mut record = ReviewRecord::new("obs:124", "default", "obs", "bump foo", "someone", None);
+    record.status = "inconclusive".to_string();
+    let row = escalated_record_row(&record);
+    assert!(
+        row.starts_with("default obs:124 inconclusive"),
+        "row was: {row}"
+    );
+    assert!(row.contains("manual handling required"), "row was: {row}");
+}
+
+#[test]
 fn escalated_section_packages_filter_narrows_entries_only() {
     // `--packages` scopes the entry rows: an escalated entry
     // for another package drops out, while an escalated review
