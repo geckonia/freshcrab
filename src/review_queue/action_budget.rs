@@ -867,14 +867,15 @@ impl ActionBudget {
         self.per_day_limit
     }
 
-    /// Record a spent action of `kind` (a posted comment,
-    /// request-changes review, or follow-up write): the per-run
-    /// total and the kind's per-run count grow, and the failure
-    /// streak resets.
+    /// Actions of `kind` spent this run so far.
     pub(crate) fn used_this_run(&self, kind: ReviewActionKind) -> usize {
         self.used_this_run_by_kind[kind.index()].get()
     }
 
+    /// Record a spent action of `kind` (a posted comment,
+    /// request-changes review, or follow-up write): the per-run
+    /// total and the kind's per-run count grow, and the failure
+    /// streak resets.
     pub fn spend(&self, kind: ReviewActionKind) {
         self.used_this_run.set(self.used_this_run.get() + 1);
         let used_kind = &self.used_this_run_by_kind[kind.index()];

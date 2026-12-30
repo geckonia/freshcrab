@@ -960,6 +960,12 @@ pub fn upsert_releaser_mode(text: &str, mode: ReleaserMode) -> String {
     // disagreeing (which the load refuses).
     let mut in_trust = false;
     for line in &mut lines {
+        // A blank or comment-only line carries no key: the
+        // loader still reads the indented keys after it as
+        // nested, so it must not reset the section.
+        if strip_comment(line).trim().is_empty() {
+            continue;
+        }
         if !line.starts_with(' ') && !line.starts_with('\t') {
             in_trust = match strip_comment(line).split_once(':') {
                 Some((key, value)) => key.trim() == "trust" && value.trim().is_empty(),

@@ -2411,6 +2411,36 @@ fn dashboard_browser() {
         &[],
     );
     std::fs::write(dir.path().join("cycle.html"), cycle_html).unwrap();
+    // Prepared-action item page for the body round-trip
+    // browser check: untouched omits the scrubbed preview,
+    // cleared/edited sends the change.
+    let mut prepared_snapshot = canned_snapshot();
+    prepared_snapshot.reviews[0].prepared_action =
+        Some(freshcrab::review_queue::PreparedReviewAction {
+            kind: "comment".to_string(),
+            body: "prepared exact body".to_string(),
+            fingerprint: "fp".to_string(),
+            revision: "rev-1".to_string(),
+            state: "pending".to_string(),
+            evidence: vec!["rule: checks-failed".to_string()],
+            created_at: String::new(),
+            grace_tier: None,
+            grace_days: None,
+            edited: false,
+            approved_at: None,
+        });
+    let prepared_item = item_from_query(&prepared_snapshot, &parse_query("kind=review&ref=obs:1"))
+        .unwrap()
+        .unwrap();
+    let prepared_html = freshcrab_ui::webui::render_item(
+        &prepared_snapshot,
+        &config,
+        prepared_item,
+        None,
+        None,
+        true,
+    );
+    std::fs::write(dir.path().join("prepared.html"), prepared_html).unwrap();
     let capture = |name| {
         let response =
             route_decide_published_test(&request, &state, &config, None, Some(loopback_addr()));
@@ -4855,5 +4885,62 @@ fn prepared_action_renders_in_escalated_and_item_pages() {
     assert!(
         html.contains("Dismissing a prepared action needs the loopback dashboard"),
         "the dismiss form carries the mutation-auth explanation: {html}"
+    );
+    // The body round-trip: untouched preview omitted, a
+    // changed (even cleared) body sent for validation.
+    assert!(
+        html.contains("bodyField.defaultValue.replace"),
+        "prepared body sends only when changed: {html}"
+    );
+    assert!(
+        html.contains("approving untouched posts the original prepared body exactly"),
+        "what posts is stated: {html}"
+    );
+    // An escalated record with a prepared action lists once
+    // in the escalated section, not once per loop; an
+    // approved action reads as awaiting execution.
+    let mut snapshot = canned_snapshot();
+    snapshot.reviews[1].prepared_action = Some(freshcrab::review_queue::PreparedReviewAction {
+        kind: "comment".to_string(),
+        body: "prepared exact body".to_string(),
+        fingerprint: "fp".to_string(),
+        revision: "rev-2".to_string(),
+        state: "approved".to_string(),
+        evidence: Vec::new(),
+        created_at: String::new(),
+        grace_tier: None,
+        grace_days: None,
+        edited: false,
+        approved_at: Some("1000".to_string()),
+    });
+    let html = route_test(&get("/?tab=escalated"), &snapshot, &config);
+    assert_eq!(
+        html.body.matches("obs:2").count(),
+        1,
+        "escalated+prepared lists once: {}",
+        html.body
+    );
+    // A prepared-only approved record labels execution, not
+    // approval.
+    let mut snapshot = canned_snapshot();
+    snapshot.reviews[0].prepared_action = Some(freshcrab::review_queue::PreparedReviewAction {
+        kind: "comment".to_string(),
+        body: "prepared exact body".to_string(),
+        fingerprint: "fp".to_string(),
+        revision: "rev-3".to_string(),
+        state: "approved".to_string(),
+        evidence: Vec::new(),
+        created_at: String::new(),
+        grace_tier: None,
+        grace_days: None,
+        edited: false,
+        approved_at: Some("1000".to_string()),
+    });
+    let html = route_test(&get("/?tab=escalated"), &snapshot, &config);
+    assert!(
+        html.body
+            .contains("prepared comment (approved) approved, awaiting execution next cycle"),
+        "approved label: {}",
+        html.body
     );
 }

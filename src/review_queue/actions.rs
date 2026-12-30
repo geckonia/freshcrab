@@ -3019,6 +3019,9 @@ pub struct AcceptReport {
     /// Items escalated for a human: an ungraded validator run
     /// the freshness guard refuses to accept on.
     pub escalated: usize,
+    /// Items whose dismissed preparation suppressed the act:
+    /// nothing prepared, nothing escalated.
+    pub suppressed: usize,
 }
 
 /// The outcome of the accept stage on one instance on one backend.
@@ -3050,6 +3053,9 @@ pub struct AcceptInstanceReport {
     /// apart from `skipped_other` and `cap_stopped`.
     pub canary_stopped: usize,
     pub escalated: usize,
+    /// Items whose dismissed preparation suppressed the act:
+    /// nothing prepared, nothing escalated.
+    pub suppressed: usize,
     /// The accept run itself failed (no records acted on this arm).
     pub error: Option<String>,
     /// The arm was skipped before any accept ran (a misconfigured
@@ -3071,6 +3077,7 @@ review_stage_reports!(
     cap_stopped,
     canary_stopped,
     escalated,
+    suppressed,
 );
 
 /// The outcome of a follow-up run across all instances.
@@ -3116,6 +3123,9 @@ pub struct FollowUpReport {
     /// may have landed). A failed commit counts in both `failed`
     /// and `escalated`: it failed and a human owns it now.
     pub escalated: usize,
+    /// Items whose dismissed preparation suppressed the act:
+    /// nothing prepared, nothing escalated.
+    pub suppressed: usize,
 }
 
 /// The outcome of the follow-up stage on one instance on one backend.
@@ -3145,6 +3155,9 @@ pub struct FollowUpInstanceReport {
     /// apart from `skipped_other` and `cap_stopped`.
     pub canary_stopped: usize,
     pub escalated: usize,
+    /// Items whose dismissed preparation suppressed the act:
+    /// nothing prepared, nothing escalated.
+    pub suppressed: usize,
     /// The follow-up run itself failed (no records acted on this arm).
     pub error: Option<String>,
     /// The arm was skipped before any follow-up ran (a misconfigured
@@ -3165,6 +3178,7 @@ review_stage_reports!(
     cap_stopped,
     canary_stopped,
     escalated,
+    suppressed,
 );
 
 /// The executor id the review stages lock records under: the
@@ -3510,6 +3524,7 @@ pub fn comment_on(
             record,
             "comment",
             &fingerprint,
+            ocr,
             dry_run,
         ) {
             Some(approved) => approved,
@@ -3610,9 +3625,15 @@ pub fn comment_on(
                 ocr,
                 dry_run,
             );
-            if approved.is_some() {
-                finish_approved_prepared(queue, instance_alias, record, "comment", &fingerprint);
-            }
+            finish_prepared_after_act(
+                queue,
+                instance_alias,
+                record,
+                "comment",
+                &fingerprint,
+                approved.is_some(),
+                config.trust.review,
+            );
             report.skipped_adopted += 1;
             continue;
         }
@@ -3675,6 +3696,7 @@ pub fn comment_on(
                     None,
                     approved.is_some(),
                     config.trust.review,
+                    ocr,
                     dry_run,
                 ) {
                     TrustCheckpoint::Act => {}
@@ -3711,15 +3733,15 @@ pub fn comment_on(
                         ocr,
                         dry_run,
                     );
-                    if approved.is_some() {
-                        finish_approved_prepared(
-                            queue,
-                            instance_alias,
-                            record,
-                            "comment",
-                            &fingerprint,
-                        );
-                    }
+                    finish_prepared_after_act(
+                        queue,
+                        instance_alias,
+                        record,
+                        "comment",
+                        &fingerprint,
+                        approved.is_some(),
+                        config.trust.review,
+                    );
                     return LockFlow::Next;
                 }
                 budget.pace();
@@ -3743,23 +3765,15 @@ pub fn comment_on(
                             ocr,
                             dry_run,
                         );
-                        if approved.is_some() {
-                            finish_approved_prepared(
-                                queue,
-                                instance_alias,
-                                record,
-                                "comment",
-                                &fingerprint,
-                            );
-                        } else if config.trust.review == crate::config::TrustMode::Agent {
-                            queue.clear_prepared(
-                                instance_alias,
-                                &record.reference,
-                                "comment",
-                                &fingerprint,
-                                "prepared comment superseded by autonomous act (agent trust)",
-                            );
-                        }
+                        finish_prepared_after_act(
+                            queue,
+                            instance_alias,
+                            record,
+                            "comment",
+                            &fingerprint,
+                            approved.is_some(),
+                            config.trust.review,
+                        );
                         budget.spend(ReviewActionKind::Comment);
                         report.posted += 1;
                     }

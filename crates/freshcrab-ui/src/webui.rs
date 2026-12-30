@@ -1707,7 +1707,7 @@ fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
             escape_html(reason),
         ));
     }
-    for record in records {
+    for record in &records {
         let reason = record
             .manual_handling_reason()
             .map(|reason| freshcrab::worker::public_escalation_reason(&reason).to_string())
@@ -1737,14 +1737,26 @@ fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
             escape_html(reason),
         ));
     }
-    for record in &prepared {
+    // Only preparations not already listed as escalations
+    // render here, matching the header count: an audit
+    // escalation with a prepared action appears once.
+    for record in prepared.iter().filter(|record| {
+        !records
+            .iter()
+            .any(|r| r.instance == record.instance && r.reference == record.reference)
+    }) {
         let action = record.prepared_action.as_ref().expect("prepared");
         out.push_str(&format!(
-            "<li><a href=\"{}\">{}</a> prepared {} ({}) awaiting human approval (audit trust)</li>\n",
+            "<li><a href=\"{}\">{}</a> prepared {} ({}) {} (audit trust)</li>\n",
             escape_html(&item_href_reviewer(record)),
             escape_html(&record.location()),
             escape_html(&action.kind),
             escape_html(&action.state),
+            if action.is_approved() {
+                "approved, awaiting execution next cycle"
+            } else {
+                "awaiting human approval"
+            },
         ));
     }
     for escalation in incoming {
@@ -2496,7 +2508,18 @@ var mutationSection = document.currentScript && document.currentScript.closest("
     }
     var fields = new FormData(form);
     var body = {};
-    fields.forEach(function (value, key) { if (value || key === "instance") body[key] = value; });
+    var bodyField = form.querySelector("textarea[name=body]");
+    fields.forEach(function (value, key) {
+      if (prepared && key === "body") {
+        // The textarea previews the prepared body scrubbed
+        // where private content stands. Untouched, omit it:
+        // approval posts the original exactly. Changed --
+        // including cleared to empty -- send the edit so
+        // validation judges it instead of approving the
+        // original by omission.
+        if (bodyField && value.replace(/\r\n/g, "\n") !== bodyField.defaultValue.replace(/\r\n/g, "\n")) body[key] = value;
+      } else if (value || key === "instance") body[key] = value;
+    });
     var headers = { "Content-Type": "application/json" };
     var csrf = document.querySelector('meta[name="csrf-token"]');
     if (csrf) headers["X-CSRF-Token"] = csrf.content;
@@ -2656,7 +2679,7 @@ fn prepared_action_html(record: &freshcrab::review_queue::ReviewRecord) -> Strin
         escape_html(&prepared.state),
         if prepared.edited { ", edited" } else { "" },
         if prepared.is_executable() {
-            "Approving records your click; the next cycle executes the exact body below after revalidating head, binding, authority, and budget."
+            "Approving records your click; the next cycle executes after revalidating head, binding, authority, and budget. The preview below is scrubbed where private content stands: approving untouched posts the original prepared body exactly; editing posts your edited text exactly, redactions included unless you replace them."
         } else {
             "Recommendation evidence for the human decision below; accept, decline, and merge stay human-only."
         },

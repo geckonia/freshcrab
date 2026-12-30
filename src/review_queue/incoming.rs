@@ -755,10 +755,6 @@ fn stamp_poll_health(
     Ok(())
 }
 
-/// Record one new escalation under the dedupe watermark
-/// and the per-poll budget: seen keys record nothing, an
-/// exhausted budget defers the finding unseen for a later
-/// poll.
 /// Attach the audit evidence (`trust.incoming: audit`) to
 /// one escalation: every constructor — bucket, comment,
 /// notification, and the GitHub record path — goes through
@@ -779,6 +775,10 @@ fn attach_audit_evidence(audit: bool, escalation: &mut IncomingEscalation) {
     }
 }
 
+/// Record one new escalation under the dedupe watermark
+/// and the per-poll budget: seen keys record nothing, an
+/// exhausted budget defers the finding unseen for a later
+/// poll.
 fn record_escalation(
     queue: &mut Queue,
     mut escalation: IncomingEscalation,
