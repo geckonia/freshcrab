@@ -18893,3 +18893,53 @@ fn exact_open_batch_request_cap_boundary() {
         }
     }
 }
+
+#[test]
+fn forward_evaluation_instance_auth_failure_stops_the_run() {
+    // Instance resolution itself can fail: an auth
+    // rejection stops the forward leg (the credential is
+    // rejected, nothing evaluates under it), while any
+    // other resolution failure escalates that candidate
+    // and the run completes.
+    let dry = live();
+    for auth in [true, false] {
+        let _ = crate::error::take_auth_rejection();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_gateway();
+        gateway.for_instance_err = Some(if auth {
+            GeectlError::new(ErrorKind::AuthFailed, "unauthorized")
+        } else {
+            GeectlError::new(ErrorKind::InternalError, "boom")
+        });
+        let mut report = SubmitterReport::default();
+        let result = run_forward_evaluations(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            &dry,
+            crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
+            None,
+            None,
+            &mut report,
+            &mut ExitDecisions::default(),
+        );
+        if auth {
+            let err = result.expect_err("auth stops the forward leg");
+            assert!(err.to_string().contains("authentication"), "{err}");
+            assert_eq!(report.forwards_evaluated, 0);
+            assert_eq!(report.escalated, 0);
+            assert!(
+                crate::error::auth_rejection_noted(),
+                "the rejection is noted for the pipeline/daemon"
+            );
+        } else {
+            result.expect("a non-auth resolution failure escalates");
+            assert_eq!(report.forwards_evaluated, 1);
+            assert_eq!(report.escalated, 1);
+            assert!(!crate::error::auth_rejection_noted());
+        }
+        let _ = crate::error::take_auth_rejection();
+    }
+}
