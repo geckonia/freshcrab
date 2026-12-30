@@ -4666,17 +4666,78 @@ fn subset_duplicate_and_spaced_keys_fail_with_line() {
     // A repeated per-host key: host_suffix uppercases the
     // host, so the key is not snake_case either. The
     // diagnostic identifies the per-host setting and both
-    // lines, keeping the suffix redacted.
-    let err = load_config_text(
-        "github_repos_GHE_EXAMPLE_COM:\n  - owner/repo\ngithub_repos_GHE_EXAMPLE_COM:\n  - owner/other\n",
-    )
-    .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("line 3: duplicate key github_repos_<redacted> (first defined on line 1)"),
-        "got: {err}"
-    );
-    assert!(!err.to_string().contains("GHE_EXAMPLE_COM"), "got: {err}");
+    // lines, keeping the suffix redacted — for every
+    // per-host family, and for a lowercase suffix too,
+    // which must not echo verbatim as a snake_case key.
+    for prefix in ["github_repos_", "github_queue_orgs_", "github_queue_repos_"] {
+        for suffix in ["GHE_EXAMPLE_COM", "secretmarker"] {
+            let err = load_config_text(&format!(
+                "{prefix}{suffix}:\n  - owner/repo\n{prefix}{suffix}:\n  - owner/other\n"
+            ))
+            .unwrap_err();
+            assert!(
+                err.to_string().contains(&format!(
+                    "line 3: duplicate key {prefix}<redacted> (first defined on line 1)"
+                )),
+                "got: {err}"
+            );
+            assert!(!err.to_string().contains(suffix), "got: {err}");
+            // An explicit null names the family the same way.
+            let err = load_config_text(&format!("{prefix}{suffix}: null\n")).unwrap_err();
+            assert!(
+                err.to_string().contains(&format!(
+                    "line 1: {prefix}<redacted>: explicit null is not allowed here"
+                )),
+                "got: {err}"
+            );
+            assert!(!err.to_string().contains(suffix), "got: {err}");
+            // A no-space-after-colon line and a list item
+            // in key position name the family the same way.
+            let err = load_config_text(&format!("{prefix}{suffix}:value\n")).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("{prefix}<redacted>:<redacted>")),
+                "got: {err}"
+            );
+            assert!(!err.to_string().contains(suffix), "got: {err}");
+            let err =
+                load_config_text(&format!("packages:\n  - {prefix}{suffix}:value\n")).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("{prefix}<redacted>:<redacted>")),
+                "got: {err}"
+            );
+            assert!(!err.to_string().contains(suffix), "got: {err}");
+            // A trailing-colon scalar in list-item and
+            // value position names the family the same way.
+            for text in [
+                format!("packages:\n  - {prefix}{suffix}:\n"),
+                format!("ui_bind: {prefix}{suffix}:\n"),
+            ] {
+                let err = load_config_text(&text).unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains(&format!("{prefix}<redacted>:<redacted>")),
+                    "got: {err}"
+                );
+                assert!(!err.to_string().contains(suffix), "got: {err}");
+            }
+            // Label-position diagnostics redact the suffix
+            // too: a bare entry and a colon entry in
+            // priority_overrides.
+            for text in [
+                format!("priority_overrides:\n  - {prefix}{suffix}\n"),
+                format!("priority_overrides:\n  - {prefix}{suffix}:badword\n"),
+            ] {
+                let err = load_config_text(&text).unwrap_err();
+                assert!(
+                    err.to_string().contains(&format!("{prefix}<redacted>")),
+                    "got: {err}"
+                );
+                assert!(!err.to_string().contains(suffix), "got: {err}");
+            }
+        }
+    }
     // Every duplicate diagnostic in the pre-pass locates
     // the pair: section, override-field and track-field
     // duplicates carry the first definition line too.
