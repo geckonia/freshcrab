@@ -1287,6 +1287,7 @@ fn log_discovery_coverage_never_rederives_auth_from_warning_text() {
     let _ = crate::error::take_auth_rejection();
     let coverage = crate::watcher::WatchCoverage {
         checked: 1,
+        scope_packages: 1,
         packages: vec![],
         notes: vec![],
         warnings: vec![
@@ -1334,6 +1335,7 @@ fn live_report_only_persists_late_decision_before_returning_feed() {
             Vec::new(),
             &crate::watcher::WatchCoverage {
                 checked: 0,
+                scope_packages: 0,
                 packages: vec![],
                 notes: vec![],
                 warnings: vec![],

@@ -321,6 +321,7 @@ fn canned_snapshot() -> QueueSnapshot {
 
     QueueSnapshot {
         batches: Vec::new(),
+        unknown_items: Vec::new(),
         shadow: false,
         entries: vec![alpha, beta, gamma, delta, epsilon, zeta, nine],
         reviews: vec![one, two, three, four, five, six, seven, eight],
@@ -2355,6 +2356,7 @@ fn row_ages_come_from_the_passed_now() {
         .collect();
     let snapshot = QueueSnapshot {
         batches: Vec::new(),
+        unknown_items: Vec::new(),
         shadow: false,
         entries,
         reviews: vec![],
@@ -11085,6 +11087,7 @@ fn canned_activity_snapshot(now: u64) -> QueueSnapshot {
 
     QueueSnapshot {
         batches: Vec::new(),
+        unknown_items: Vec::new(),
         shadow: false,
         entries: vec![e1, e2],
         reviews: vec![a, b, c, old],
@@ -11130,6 +11133,7 @@ fn activity_ignores_a_corrupt_action_timestamp() {
     ));
     let snapshot = QueueSnapshot {
         batches: Vec::new(),
+        unknown_items: Vec::new(),
         shadow: false,
         entries: vec![],
         reviews: vec![record],
@@ -11458,6 +11462,7 @@ fn activity_stats_cooldown_expired_requires_self_filed_and_not_hotfix() {
     filed.cooldown_until = Some((day0 + 50).to_string());
     let snapshot = QueueSnapshot {
         batches: Vec::new(),
+        unknown_items: Vec::new(),
         shadow: false,
         entries: vec![],
         reviews: vec![never_filed, hotfix, filed],
@@ -11508,6 +11513,7 @@ fn activity_reviewed_requires_a_decision_not_just_a_timestamp() {
     // the stats over the same day exactly.
     let snapshot = QueueSnapshot {
         batches: Vec::new(),
+        unknown_items: Vec::new(),
         shadow: false,
         entries: vec![],
         reviews: vec![bare, decided],
@@ -11607,6 +11613,7 @@ fn activity_stats_srs_filed_requires_sr_id_and_counts_forwards_once() {
     forward_only.self_filed_at = Some((day0 + 7200).to_string());
     let snapshot = QueueSnapshot {
         batches: Vec::new(),
+        unknown_items: Vec::new(),
         shadow: false,
         entries: vec![with_id, no_id, gitea],
         reviews: vec![forward, forward_only],
@@ -11636,6 +11643,7 @@ fn activity_stats_counts_entry_escalations_too() {
     record.escalation_reason = Some("needs a human".to_string());
     let snapshot = QueueSnapshot {
         batches: Vec::new(),
+        unknown_items: Vec::new(),
         shadow: false,
         entries: vec![entry],
         reviews: vec![record],
@@ -11721,6 +11729,7 @@ fn bump_day_drops_timestamps_outside_the_table() {
 fn activity_stats_empty_range_is_zero() {
     let snapshot = QueueSnapshot {
         batches: Vec::new(),
+        unknown_items: Vec::new(),
         shadow: false,
         entries: vec![],
         reviews: vec![],

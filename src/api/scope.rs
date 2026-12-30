@@ -38,7 +38,16 @@ fn confirmation_id(
     graduations: [u8; 32],
     persisted: Impact,
 ) -> String {
-    let preview_value = serde_json::to_value(preview).expect("scope preview serializes");
+    let mut preview_value = serde_json::to_value(preview).expect("scope preview serializes");
+    // The resolved scope size is display-only sweep evidence,
+    // not part of the confirmed edit: it never binds the
+    // confirmation, so a sweep landing between preview and
+    // apply cannot stale the confirmation.
+    for side in ["before", "after"] {
+        if let Some(view) = preview_value.get_mut(side).and_then(Value::as_object_mut) {
+            view.remove("resolved_scope_packages");
+        }
+    }
     let (persisted_rows, persisted_identities, persisted_graduations) = persisted;
     let persisted_rows =
         serde_json::to_value(&persisted_rows).expect("persisted impact serializes");
@@ -96,7 +105,7 @@ fn override_reasons(rule: &crate::config::PackageOverride) -> ScopeOverrideReaso
     }
 }
 
-fn view(config: &Config, text: &str) -> ScopeViewDto {
+fn view(config: &Config, text: &str, resolved_scope_packages: Option<usize>) -> ScopeViewDto {
     ScopeViewDto {
         revision: fingerprint(text.as_bytes()),
         mode: mode(config).to_string(),
@@ -108,6 +117,7 @@ fn view(config: &Config, text: &str) -> ScopeViewDto {
             .iter()
             .map(override_reasons)
             .collect(),
+        resolved_scope_packages,
     }
 }
 
@@ -805,8 +815,18 @@ fn change(
     let (rows, identities, graduations) =
         impact(&merged, &old, &new, &shared).map_err(unknown_status_refusal)?;
     let mut preview = ScopePreviewDto {
-        before: view(&before, &text),
-        after: view(&after, &updated),
+        before: view(
+            &before,
+            &text,
+            published
+                .load()
+                .coverage
+                .as_ref()
+                .and_then(|coverage| coverage.scope_packages),
+        ),
+        // The edited scope resolves on the next sweep: unknown
+        // until then, never the previous scope size.
+        after: view(&after, &updated, None),
         edit,
         expands,
         impact: rows,
@@ -953,7 +973,15 @@ fn handle_inner(
         }
         return match read(path) {
             Ok(text) => match load_config_text(&text) {
-                Ok(config) => Response::json(&view(&config, &text)),
+                Ok(config) => Response::json(&view(
+                    &config,
+                    &text,
+                    published
+                        .load()
+                        .coverage
+                        .as_ref()
+                        .and_then(|coverage| coverage.scope_packages),
+                )),
                 Err(_) => unavailable(),
             },
             Err(error) => error,

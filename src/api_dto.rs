@@ -217,6 +217,23 @@ pub struct StateDto {
     /// daemon omits it): not served, never an empty trail.
     #[serde(default)]
     pub releaser_audit: Option<ReleaserAuditDto>,
+    /// Configured forge legs that cannot poll (missing token,
+    /// repo list, search, or identity): each banners on every
+    /// page naming the missing piece, so watching-nothing is
+    /// never silent. Defaulted for mixed peers.
+    #[serde(default)]
+    pub watch_health: Vec<WatchHealthDto>,
+}
+
+/// One configured forge leg that cannot poll, as the operator
+/// banner reads it: the forge, its instance label, and the
+/// missing piece. Credential values never cross the wire;
+/// only variable names do.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchHealthDto {
+    pub forge: String,
+    pub instance: String,
+    pub reason: String,
 }
 
 /// One discovery sweep's coverage as the operator banner reads
@@ -229,6 +246,12 @@ pub struct CoverageHealthDto {
     pub verdict: String,
     /// Packages actually probed.
     pub checked: usize,
+    /// Packages in the resolved sweep scope, when the sweep
+    /// recorded it: `Some(0)` is an empty resolved scope,
+    /// distinct from a scope not yet resolved (`None`, also
+    /// an older daemon). Defaulted for mixed peers.
+    #[serde(default)]
+    pub scope_packages: Option<usize>,
     /// Sources lost for at least one package (partial only).
     pub lost: Vec<String>,
     /// Packages no source determined (partial only).
@@ -245,9 +268,20 @@ pub struct CoverageHealthDto {
 
 impl CoverageHealthDto {
     /// True when the sweep needs the operator's eye: a partial
-    /// verdict, failed packages, or any warning.
+    /// verdict, failed packages, any warning, or a sweep that
+    /// checked nothing.
     pub fn degraded(&self) -> bool {
-        self.verdict == "partial" || !self.failed.is_empty() || !self.warnings.is_empty()
+        self.verdict == "partial"
+            || !self.failed.is_empty()
+            || !self.warnings.is_empty()
+            || self.checked == 0
+    }
+
+    /// True when the sweep watched nothing: it checked no
+    /// package, or its resolved scope was empty. A complete
+    /// verdict over zero packages is not idle-healthy.
+    pub fn watching_nothing(&self) -> bool {
+        self.checked == 0 || self.scope_packages == Some(0)
     }
 
     /// Bound every evidence list in count and length: the one
@@ -278,6 +312,7 @@ impl CoverageHealthDto {
         CoverageHealthDto {
             verdict: "partial".to_string(),
             checked: 0,
+            scope_packages: None,
             lost: Vec::new(),
             undetermined: Vec::new(),
             failed: Vec::new(),
@@ -531,6 +566,13 @@ pub struct SnapshotDto {
     /// predates the field decodes with no batches.
     #[serde(default)]
     pub batches: Vec<crate::batch::BatchRecord>,
+    /// Items needing human review that no queue row carries
+    /// (the unknown-items list): the dashboard renders them
+    /// beside the queue and counts them in Needs Human, the
+    /// same view `status` renders. Defaulted so a state from
+    /// a daemon that predates the field decodes with none.
+    #[serde(default)]
+    pub unknown_items: Vec<crate::queue::UnknownItemRecord>,
     pub last_cycle_dispatch: Option<LastCycleDispatch>,
     /// SRs filed on the budget day, which may precede a decision
     /// refresh.
@@ -1344,6 +1386,12 @@ pub struct ScopeViewDto {
     pub exclusions: Vec<String>,
     pub watch_all_packages: bool,
     pub override_reasons: Vec<ScopeOverrideReasonDto>,
+    /// Packages in the last resolved sweep scope: `Some(0)`
+    /// is an empty resolved scope (watching nothing), `None`
+    /// is not yet resolved — never rendered as empty or
+    /// healthy. Defaulted for mixed peers.
+    #[serde(default)]
+    pub resolved_scope_packages: Option<usize>,
 }
 
 /// Whether a Factory-forward impact row's destination is a
@@ -1797,6 +1845,7 @@ mod coverage_tests {
         let dto = CoverageHealthDto {
             verdict: "partial".to_string(),
             checked: 3,
+            scope_packages: Some(3),
             lost: vec!["x".repeat(500); 30],
             undetermined: vec!["y".repeat(500); 60],
             failed: vec!["z".repeat(500); 60],

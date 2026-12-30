@@ -99,6 +99,7 @@ pub fn dashboard_from_state(state: &StateDto) -> DashboardSnapshot {
     DashboardSnapshot {
         snapshot: Arc::new(QueueSnapshot {
             batches: state.snapshot.batches.clone(),
+            unknown_items: state.snapshot.unknown_items.clone(),
             shadow: state.config_view.dry_run,
             check_instance: state.snapshot.check_instance.clone(),
             update_checks: state.snapshot.update_checks.clone(),
@@ -142,6 +143,7 @@ pub fn operator_banner(
     config_error: Option<&str>,
     degraded: Option<&str>,
     coverage: Option<&freshcrab_api::CoverageHealthDto>,
+    watch_health: &[freshcrab_api::WatchHealthDto],
     review_classification: Option<&freshcrab_api::ReviewClassificationHealthDto>,
     poll: Option<&PollState>,
     cycle: &CycleStatus,
@@ -182,6 +184,12 @@ pub fn operator_banner(
             escape_html(&coverage.verdict),
             coverage.checked
         );
+        if coverage.watching_nothing() {
+            line.push_str("; watching nothing");
+            if coverage.scope_packages == Some(0) {
+                line.push_str(" (resolved scope is empty)");
+            }
+        }
         if !coverage.lost.is_empty() {
             line.push_str(&format!(
                 "; lost source(s): {}",
@@ -211,6 +219,14 @@ pub fn operator_banner(
         for warning in &coverage.warnings {
             lines.push(escape_html(warning));
         }
+    }
+    for health in watch_health {
+        lines.push(format!(
+            "Forge {} ({}) cannot poll: {}.",
+            escape_html(&health.forge),
+            escape_html(&health.instance),
+            escape_html(&health.reason)
+        ));
     }
     if let Some(health) = review_classification.filter(|health| health.degraded()) {
         // The failure age rides the line: classification
@@ -338,6 +354,7 @@ pub fn route_html(
         state.config_view.config_error.as_deref(),
         panel.degraded.as_deref(),
         dashboard.coverage.as_ref(),
+        &state.watch_health,
         dashboard.review_classification.as_ref(),
         dashboard.poll.as_ref(),
         &dashboard.cycle,
@@ -485,7 +502,12 @@ const PAGE_END: &str = "</main><footer><a href=\"#top\">Back to Top ↑</a></foo
 const STORE_READ_NOTE: &str = "values reflect the last poll, not a fresh forge read";
 
 /// Presets replace status filters but keep the rest of the search.
-fn status_summary(rows: &[QueueRow], query: &ListQuery, loopback_caller: bool) -> String {
+fn status_summary(
+    rows: &[QueueRow],
+    unknown_items: usize,
+    query: &ListQuery,
+    loopback_caller: bool,
+) -> String {
     let mut out = String::from("<nav id=\"summary\" aria-label=\"Filter by status\"><ol>");
     for (tone, label, state, icon) in [
         (
@@ -528,7 +550,8 @@ fn status_summary(rows: &[QueueRow], query: &ListQuery, loopback_caller: bool) -
         let count = rows
             .iter()
             .filter(|row| matches_status(row, &preset))
-            .count();
+            .count()
+            + if tone == "human" { unknown_items } else { 0 };
         let current = if preset == *query {
             " aria-current=\"true\""
         } else {
@@ -1125,6 +1148,67 @@ fn render_tool_metrics(tool_metrics: &ToolMetricsDto) -> String {
     out
 }
 
+/// Whether an unknown item renders under the dashboard
+/// filters: the count predicate plus state/in-progress,
+/// which name row states an unknown item does not carry.
+fn unknown_matches(item: &freshcrab::queue::UnknownItemRecord, query: &ListQuery) -> bool {
+    if query.state.is_some() || query.in_progress {
+        return false;
+    }
+    unknown_count_matches(item, query)
+}
+
+/// Whether an unknown item counts in Needs Human under the
+/// filters the preset retains (it replaces state and
+/// in-progress): text over key/target/reason and the
+/// instance alias. Queue/kind/day/activity filters name row
+/// properties an unknown item does not carry, so they
+/// exclude it.
+fn unknown_count_matches(item: &freshcrab::queue::UnknownItemRecord, query: &ListQuery) -> bool {
+    if query.queue.is_some()
+        || query.kind.is_some()
+        || query.day.is_some()
+        || query.activity.is_some()
+    {
+        return false;
+    }
+    if let Some(instance) = &query.instance
+        && &item.alias != instance
+    {
+        return false;
+    }
+    if let Some(text) = &query.text {
+        let needle = text.to_lowercase();
+        let haystack = format!("{} {} {}", item.key, item.target, item.reason).to_lowercase();
+        if !haystack.contains(&needle) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Unknown items needing human review: the same section
+/// `status` renders, beside the queue rows and counted in
+/// Needs Human. No decision action is invented for them.
+fn render_unknown_items(out: &mut String, unknown: &[&freshcrab::queue::UnknownItemRecord]) {
+    if unknown.is_empty() {
+        return;
+    }
+    out.push_str(&format!(
+        "<section id=\"unknown-items\" aria-labelledby=\"unknown-items-title\"><h2 id=\"unknown-items-title\">Unknown Items Needing Human Review ({})</h2>\n<ul>\n",
+        unknown.len()
+    ));
+    for item in unknown {
+        out.push_str(&format!(
+            "<li><code translate=\"no\">{}</code> ({}): {}</li>\n",
+            escape_html(&item.key),
+            escape_html(&item.target),
+            escape_html(freshcrab::worker::public_escalation_reason(&item.reason)),
+        ));
+    }
+    out.push_str("</ul></section>\n");
+}
+
 fn render_queue(
     out: &mut String,
     snapshot: &QueueSnapshot,
@@ -1140,7 +1224,23 @@ fn render_queue(
     let mut rows = dashboard_rows(snapshot, config, query, now);
     out.push_str("<h2>Update Queue</h2>");
     update_check::render(out, snapshot, loopback_caller);
-    out.push_str(&status_summary(&rows, query, loopback_caller));
+    let unknown: Vec<&freshcrab::queue::UnknownItemRecord> = snapshot
+        .unknown_items
+        .iter()
+        .filter(|item| unknown_matches(item, query))
+        .collect();
+    let unknown_count = snapshot
+        .unknown_items
+        .iter()
+        .filter(|item| unknown_count_matches(item, query))
+        .count();
+    out.push_str(&status_summary(
+        &rows,
+        unknown_count,
+        query,
+        loopback_caller,
+    ));
+    render_unknown_items(out, &unknown);
     apply_status_and_sort(&mut rows, query);
     let total = rows.len();
     let (page_rows, page) = paginate(rows, query.page);
@@ -1437,20 +1537,21 @@ fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
     }
     for record in records {
         let reason = record
-            .escalation_reason
-            .as_deref()
-            .unwrap_or("no reason recorded");
+            .manual_handling_reason()
+            .map(|reason| freshcrab::worker::public_escalation_reason(&reason).to_string())
+            .unwrap_or_else(|| "no reason recorded".to_string());
         let at = record
             .escalated_at
             .as_deref()
             .map(|at| format!(" at {}", format_cycle_time(at)))
             .unwrap_or_default();
         out.push_str(&format!(
-            "<li><a href=\"{}\">{}</a> escalated{} &mdash; {}</li>\n",
+            "<li><a href=\"{}\">{}</a> {}{} &mdash; {}</li>\n",
             escape_html(&item_href_reviewer(record)),
             escape_html(&record.location()),
+            escape_html(&record.status),
             escape_html(&at),
-            escape_html(reason),
+            escape_html(&reason),
         ));
     }
     for batch in batches {

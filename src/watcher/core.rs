@@ -275,6 +275,10 @@ pub struct PackageCheck {
 #[derive(Debug, Clone)]
 pub struct WatchCoverage {
     pub checked: usize,
+    /// Packages in the resolved sweep scope handed to the
+    /// sweep, before probing: zero is an empty resolved
+    /// scope, distinct from packages skipped while probing.
+    pub scope_packages: usize,
     pub packages: Vec<PackageCoverage>,
     pub warnings: Vec<String>,
     /// Packages whose check errored before probing: skipped, not
@@ -478,6 +482,7 @@ impl WatchCoverage {
         crate::api_dto::CoverageHealthDto {
             verdict: verdict.to_string(),
             checked: self.checked,
+            scope_packages: Some(self.scope_packages),
             lost,
             undetermined,
             failed: self.failed.clone(),
@@ -2815,6 +2820,7 @@ impl<'a> Watcher<'a> {
             entries,
             WatchCoverage {
                 checked,
+                scope_packages: packages.len(),
                 packages: covered,
                 warnings,
                 failed,

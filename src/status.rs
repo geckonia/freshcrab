@@ -468,6 +468,23 @@ impl StatusData {
                 detail: format!("review classification dead: {error}"),
             });
         }
+        if self.config_error.is_none() {
+            for health in crate::sources::registry::configured_watch_health(
+                &self.config,
+                &crate::sources::env_token,
+            ) {
+                reasons.push(DegradedReason {
+                    source: "forge".to_string(),
+                    path: None,
+                    detail: format!(
+                        "{} {} cannot poll: {}",
+                        health.forge.as_str(),
+                        health.instance,
+                        health.reason
+                    ),
+                });
+            }
+        }
         if let Err(error) = &self.releaser_audit {
             reasons.push(DegradedReason {
                 source: "releaser-audit".to_string(),
@@ -965,6 +982,7 @@ fn run_status_on_to(
     store.push_str(&review_action_caps_section(&data));
     store.push_str(&last_cycle_dispatch_section(&data));
     store.push_str(&budget_section(&data));
+    store.push_str(&forge_health_section(&data));
     store.push_str(&jira_source_section(&data));
     store.push_str(&redmine_source_section(&data));
     store.push_str(&releaser_section(&data));
@@ -994,6 +1012,31 @@ fn run_status_on_to(
             path: None,
             detail: format!("instance {alias} unscannable: {reason}"),
         });
+    }
+    if data.config_error.is_none() {
+        for leg in crate::sources::registry::geectl_watch_health(&data.config, scan) {
+            // An unscannable instance already names the
+            // failure: health ties the leg to that entry.
+            if leg.explained_by_unscannable {
+                continue;
+            }
+            out.push_str(&format!(
+                "warning: {} {} cannot poll: {}\n",
+                leg.forge.as_str(),
+                strip_newlines(&leg.instance),
+                strip_newlines(&leg.reason)
+            ));
+            reasons.push(DegradedReason {
+                source: "forge".to_string(),
+                path: None,
+                detail: format!(
+                    "{} {} cannot poll: {}",
+                    leg.forge.as_str(),
+                    leg.instance,
+                    leg.reason
+                ),
+            });
+        }
     }
     if scan.instances.is_empty() {
         reasons.push(DegradedReason {
@@ -1903,6 +1946,10 @@ pub fn run_status_json(
         "in_progress": open.iter().filter(|entry| entry.status == "in_progress").count(),
         "blocked": open.iter().filter(|entry| entry.status == "blocked").count(),
         "escalated": open.iter().filter(|entry| entry.status == "escalated").count(),
+        "unknown_items": data.queue.as_ref().map_or(0, |queue| queue.unknown_items().len()),
+        "inconclusive": data.queue.as_ref().map_or(0, |queue| {
+            queue.reviews().iter().filter(|record| record.status == "inconclusive").count()
+        }),
     });
     let budget = data.observer.as_ref().map(|observer| {
         let mut snapshot = observer.snapshot();
@@ -2204,7 +2251,7 @@ pub fn escalated_entries(entries: &[QueueEntry]) -> Vec<&QueueEntry> {
 pub fn escalated_records(reviews: &[ReviewRecord]) -> Vec<&ReviewRecord> {
     reviews
         .iter()
-        .filter(|record| record.status == "escalated")
+        .filter(|record| record.needs_manual_handling())
         .collect()
 }
 
@@ -3125,6 +3172,34 @@ fn budget_section(data: &StatusData) -> String {
     out
 }
 
+/// The configured direct-forge legs that cannot poll, from
+/// the shared derivation the verdict and banner read: a
+/// GitHub entry with no repos or token, and every sibling
+/// shape, reads here by name instead of polling nothing
+/// silently. OBS/Gitea legs read through the instance scan.
+fn forge_health_section(data: &StatusData) -> String {
+    let mut out = String::from("== forge health ==\n");
+    if data.config_error.is_some() {
+        out.push_str("health: unknown (config unreadable)\n");
+        return out;
+    }
+    let health =
+        crate::sources::registry::configured_watch_health(&data.config, &crate::sources::env_token);
+    if health.is_empty() {
+        out.push_str("health: every configured direct forge leg can poll\n");
+    } else {
+        for leg in &health {
+            out.push_str(&format!(
+                "health: {} {} cannot poll ({})\n",
+                leg.forge.as_str(),
+                strip_newlines(&leg.instance),
+                strip_newlines(&leg.reason)
+            ));
+        }
+    }
+    out
+}
+
 /// The Jira source section: the Jira source health and the
 /// configured projects, from the loaded config and the
 /// `JIRA_USER` + `JIRA_TOKEN` credential — a config read, never
@@ -3518,9 +3593,10 @@ fn escalated_row(entry: &QueueEntry) -> String {
 fn escalated_record_row(record: &ReviewRecord) -> String {
     let reason = escalation_reason_suffix(record.escalation_reason.as_deref());
     format!(
-        "{} {} escalated{}",
+        "{} {} {}{}",
         strip_newlines(&record.instance),
         strip_newlines(&record.reference),
+        strip_newlines(&record.status),
         reason
     )
 }

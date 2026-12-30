@@ -53,6 +53,9 @@ pub struct FeedCoverage {
     /// Packages actually probed. A package whose check errored
     /// before probing is not counted here; it is named in `failed`.
     pub checked: usize,
+    /// Packages in the resolved sweep scope; `None` when no
+    /// sweep ran (paused), so unknown never reads as empty.
+    pub scope_packages: Option<usize>,
     /// Packages whose check errored before probing: skipped, not
     /// covered. A failed package was determined by no source, so
     /// it also appears in `undetermined`.
@@ -127,6 +130,7 @@ impl FeedReport {
             coverage: FeedCoverage {
                 verdict: FeedCoverageVerdict::Partial,
                 checked: 0,
+                scope_packages: None,
                 failed: Vec::new(),
                 lost_sources: Vec::new(),
                 undetermined: Vec::new(),
@@ -163,6 +167,7 @@ impl FeedCoverage {
         FeedCoverage {
             verdict,
             checked: coverage.checked,
+            scope_packages: Some(coverage.scope_packages),
             failed: coverage.failed.clone(),
             lost_sources,
             undetermined,
@@ -336,6 +341,7 @@ mod tests {
     fn coverage(verdict: CoverageVerdict) -> WatchCoverage {
         WatchCoverage {
             checked: 2,
+            scope_packages: 2,
             packages: vec![PackageCoverage {
                 target: crate::target::Target::Factory,
                 package: "foo".to_string(),
@@ -392,6 +398,7 @@ mod tests {
             Vec::new(),
             &WatchCoverage {
                 checked: 0,
+                scope_packages: 0,
                 packages: Vec::new(),
                 warnings: Vec::new(),
                 failed: Vec::new(),

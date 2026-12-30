@@ -390,6 +390,14 @@ pub fn state_dto(
                 .collect(),
             reviews: snapshot.reviews.iter().map(served_review).collect(),
             batches: snapshot.batches.iter().map(served_batch).collect(),
+            unknown_items: snapshot
+                .unknown_items
+                .iter()
+                .map(|item| crate::queue::UnknownItemRecord {
+                    reason: crate::worker::public_escalation_reason(&item.reason).to_string(),
+                    ..item.clone()
+                })
+                .collect(),
             last_cycle_dispatch: snapshot.last_cycle_dispatch.clone(),
             srs_filed_today: snapshot.srs_filed_today,
             reserved_sr_slots: snapshot.reserved_sr_slots,
@@ -445,7 +453,49 @@ pub fn state_dto(
         coverage: dashboard.coverage.clone(),
         review_classification: dashboard.review_classification.clone(),
         releaser_audit: dashboard.releaser_audit.clone(),
+        watch_health: watch_health(config, config_error, scan_cache),
     }
+}
+
+/// The configured forge legs that cannot poll, for the
+/// operator banner: direct forges from config plus credential
+/// presence, OBS/Gitea legs judged against the instance
+/// scan (`geectl_watch_health`). An unreadable config
+/// derives nothing —
+/// the config-error banner already names that failure, and
+/// defaults must not invent forge legs.
+fn watch_health(
+    config: &Config,
+    config_error: Option<&str>,
+    scan_cache: &mut ScanCache,
+) -> Vec<crate::api_dto::WatchHealthDto> {
+    let mut out: Vec<crate::api_dto::WatchHealthDto> = if config_error.is_some() {
+        Vec::<crate::sources::registry::WatchHealth>::new()
+    } else {
+        crate::sources::registry::configured_watch_health(config, &crate::sources::env_token)
+    }
+    .into_iter()
+    .map(|health| crate::api_dto::WatchHealthDto {
+        forge: health.forge.as_str().to_string(),
+        instance: health.instance,
+        reason: health.reason,
+    })
+    .collect();
+    // OBS/Gitea legs judged against the scan: a configured
+    // leg with no client on its arm banners by name. Geectl
+    // instances the config never names are not a leg.
+    if config_error.is_none()
+        && let Some(scan) = scan_cache.current()
+    {
+        for health in crate::sources::registry::geectl_watch_health(config, &scan) {
+            out.push(crate::api_dto::WatchHealthDto {
+                forge: health.forge.as_str().to_string(),
+                instance: health.instance,
+                reason: health.reason,
+            });
+        }
+    }
+    out
 }
 
 /// Route one daemon API request: JSON and mutations only. An

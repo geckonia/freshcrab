@@ -912,13 +912,14 @@ pub(crate) fn decision_binding_matches(presented: &str, entry: &QueueEntry) -> b
 /// record's displayed question: the random token `escalate`
 /// minted (see `ReviewRecord::escalation_revision`), never
 /// a digest of the reason, question or fingerprint. `None`
-/// when the record is not escalated or carries no revision
+/// when the record does not need manual handling (escalated
+/// or inconclusive) or carries no revision
 /// — no decision actions bind. A stale page whose record
 /// re-escalated (a fresh revision) or moved out of
 /// escalated resolves to no binding and refuses as a stale
 /// question instead of terminalizing the new state.
 pub fn review_decision_revision(record: &ReviewRecord) -> Option<String> {
-    if record.status != "escalated" {
+    if !record.needs_manual_handling() {
         return None;
     }
     record
@@ -2018,7 +2019,9 @@ pub fn record_row(
         // entries, and a review record is not one.
         phase: String::new(),
         stale: false,
-        ask: None,
+        ask: record
+            .manual_handling_reason()
+            .map(|reason| crate::worker::public_escalation_reason(&reason).to_string()),
         kind: if record.hotfix {
             "hotfix".to_string()
         } else {
@@ -2050,9 +2053,10 @@ pub fn record_row(
 /// first (the handle breaks an exact tie, so the order is
 /// total). The text search is a case-insensitive substring over
 /// the package/reference, the title, and the author. The
-/// needs-a-human preset keeps blocked and escalated items and
-/// records whose cooldown expired (parked is the escalated
-/// records, so it is subsumed by the escalated state).
+/// needs-a-human preset keeps blocked, escalated, and
+/// inconclusive items and records whose cooldown expired
+/// (parked is the escalated/inconclusive records, so it is
+/// subsumed by those states).
 pub fn filtered_sorted_rows(
     snapshot: &QueueSnapshot,
     config: &Config,
@@ -2080,7 +2084,7 @@ pub fn matches_status(row: &QueueRow, query: &ListQuery) -> bool {
     query.state.as_ref().is_none_or(|state| row.state == *state)
         && (!query.in_progress || row.lock_holder.is_some())
         && (!query.needs_human
-            || matches!(row.state.as_str(), "blocked" | "escalated")
+            || matches!(row.state.as_str(), "blocked" | "escalated" | "inconclusive")
             || row.cooldown_expired)
 }
 
