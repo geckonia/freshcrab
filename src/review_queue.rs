@@ -50,8 +50,9 @@
 //! that fails to load refuses the run (classify returns the error;
 //! the run classifies nothing). `decline` is normalized to
 //! `comment` at evaluation: OBS decline is human-only, so the
-//! queue comments in the ruleset cases instead of declining,
-//! and a decline match escalates for the human decision.
+//! queue comments in the ruleset cases instead of declining:
+//! a decline match is an auto-tier comment, not a human
+//! escalation.
 //! Classification records the tier and action; the stages
 //! below post, request changes, and run the trivial-fix grace.
 //!

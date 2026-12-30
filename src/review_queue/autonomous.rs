@@ -18,10 +18,14 @@ use crate::dry_run::DryRun;
 /// instead of looping — lows and nits never loop.
 pub const AUTONOMOUS_ACT_CAP: usize = 3;
 
-/// Rules whose verdict is mechanical server state (validator
-/// outcome, check outcome, approval state): no OCR verdict is
-/// needed to act on them. Every other auto rule needs an
-/// exact-binding OCR GO (or a low/nit-only FIXABLE).
+/// Rules whose verdict is mechanical, so no OCR verdict is
+/// needed to act on them: the first three are computed from
+/// diff text (`diff.text_checks`), the rest from server state
+/// (validator outcome, check outcome, approval state) — bar
+/// `clean-bump`, which also reads the diff's bump/changelog
+/// signals. Every
+/// other auto rule needs an exact-binding OCR GO (or a
+/// low/nit-only FIXABLE).
 const OCR_EXEMPT_RULES: &[&str] = &[
     "check-weakened",
     "patch-not-in-changes",
