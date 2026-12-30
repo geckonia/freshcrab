@@ -1,5 +1,5 @@
 //! The update worker: drive one queued package through the update
-//! pipeline (branch, bump, clean, build, validate, audit, file).
+//! pipeline (branch, bump, build, validate, audit, file).
 //!
 //! The worker follows `worker/brief.md`. For one queue entry it:
 //!
@@ -45,8 +45,11 @@
 //! path — the open-pull-request dedup lives in geectl's filing
 //! path.
 //!
-//! The update steps themselves (branch, bump, spec-cleaner, OBS build,
-//! rpmcrab, adversarial audit) are performed by the executor. Only the
+//! The update steps themselves (branch, bump, OBS build, rpmcrab,
+//! adversarial audit) are performed by the executor; spec cleaning
+//! is not an executor step — the daemon runs it at collect in the
+//! configured container image and judges it as a gate leg, so no
+//! executor performs or attests it. Only the
 //! [`DryRunExecutor`] is shipped: in dry-run it logs the would-do steps
 //! and returns `Planned`; in live mode it refuses, so an SR is filed
 //! only on a plan that was actually executed. The live executor (the
