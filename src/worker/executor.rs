@@ -2499,6 +2499,10 @@ impl<'a> Worker<'a> {
         // the branch snapshot (see `changelog_outcome`): the
         // executor generates the real entry from upstream, so no
         // plan-entry match is asked for.
+        // The proven expanded listing, OBS arm only: the
+        // Gitea tree names every committed file, so it
+        // carries none.
+        let mut expanded_listing = None;
         let (files, changelog, local_snapshot, target_snapshot, pin, byte_files, target_signing) =
             match maintenance_target {
                 Some(MaintenanceTarget::Gitea {
@@ -2626,6 +2630,7 @@ impl<'a> Worker<'a> {
                             )
                         })?,
                 );
+                    expanded_listing = source_tree.expanded_files;
                     let files = source_tree.files;
                     let baseline = maintenance_target.is_none().then(|| {
                         crate::filing_diff::pin(gateway, plan, changelog_target, branch_package)
@@ -2641,9 +2646,16 @@ impl<'a> Worker<'a> {
                             &files,
                         )?;
                     comparison = baseline.map(|pin| (pin, target_snapshot.clone()));
+                    // Byte evidence over the expanded names
+                    // when the expansion is proven: a linked
+                    // branch's keyring, signature, and signed
+                    // payload stand in the expanded tree, not
+                    // the plain listing, and the signing
+                    // delta judges their bytes. The plain
+                    // listing is the whole tree otherwise.
                     let byte_files = read_byte_evidence(
                         gateway,
-                        &files,
+                        expanded_listing.as_ref().unwrap_or(&files),
                         ByteEvidenceArm::Obs {
                             project: branch_project,
                             package: branch_package,
@@ -2994,6 +3006,7 @@ impl<'a> Worker<'a> {
         let mut outcomes = daemon_gate_outcomes(
             DaemonGateEvidence {
                 listing: &files,
+                expanded_listing: expanded_listing.as_ref(),
                 local: local_snapshot.as_ref(),
                 target: target_snapshot.as_ref(),
                 target_project: gate_target_project.as_deref(),

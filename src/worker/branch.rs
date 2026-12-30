@@ -800,14 +800,16 @@ pub(crate) enum SigningArm<'a> {
 /// bytes, verified against the listing hash so the compared
 /// material is the listed material. A missing target is a
 /// proven-empty state (a first submission: signing added
-/// against it is accepted). A linked OBS target is unread:
-/// its plain listing carries `_link` plus local overrides
-/// only, and the expanded tree's keyring and signature
-/// names are absent from it, so the plain names are a
-/// partial state a dropped or swapped signing hides behind.
-/// The Gitea arm's tree names every committed file, `_link`
-/// included, so its state is complete as listed. Any other
-/// failed, hashless, or mismatched read is `Ok(None)`: the
+/// against it is accepted). A linked OBS target judges its
+/// proven expanded listing, read bracket-validated through
+/// the gateway and tied to the plain listing in hand: the
+/// plain names alone are a partial state a dropped or
+/// swapped signing hides behind, so an unproven expansion
+/// (or a plain listing that moved under the read) is
+/// unread. The Gitea arm's tree names every committed
+/// file, `_link` included, so its state is complete as
+/// listed. Any other failed, hashless, or mismatched read
+/// is `Ok(None)`: the
 /// delta comparison did not run and the source leg reads
 /// Unknown, never a proven Pass over an unread previous
 /// state. An authentication rejection propagates as `Err`,
@@ -864,13 +866,37 @@ pub(crate) fn signing_state_from_target_listing(
         TargetListingRead::Present(listing) => listing,
         TargetListingRead::Missing => return Ok(Some(SigningState::empty())),
     };
-    if matches!(&arm, SigningArm::Obs { .. })
+    // A linked OBS target: judge the proven expanded
+    // listing instead of the partial plain names. The
+    // expanded read must name the same plain listing the
+    // caller handed in, so the signing state is the shared
+    // target snapshot's expansion, never a moved target's;
+    // an unproven expansion, an expanded listing still
+    // carrying a `_link`, or a failed read is no state
+    // (Unknown), an auth rejection propagates.
+    let listing = if let SigningArm::Obs { project, package } = &arm
         && listing.keys().any(|name| {
             crate::validate::listing_metadata(name) == Some(crate::validate::ListingMetadata::Link)
-        })
-    {
-        return Ok(None);
-    }
+        }) {
+        match gateway.source_tree(project, package) {
+            Ok(tree) if tree.files == listing => match tree.expanded_files {
+                Some(expanded)
+                    if !expanded.keys().any(|name| {
+                        crate::validate::listing_metadata(name)
+                            == Some(crate::validate::ListingMetadata::Link)
+                    }) =>
+                {
+                    expanded
+                }
+                _ => return Ok(None),
+            },
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+            Err(_) => return Ok(None),
+        }
+    } else {
+        listing
+    };
     // Pre-count the wanted keyring entries, generated
     // duplicates included: past the file bound the state
     // is unknown before a single byte read, however tiny

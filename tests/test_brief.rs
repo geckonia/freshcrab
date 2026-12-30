@@ -12,3 +12,35 @@ fn worker_brief_stays_under_the_playbook_cap() {
         brief.len()
     );
 }
+
+#[test]
+fn ssh_brief_requires_the_dockerfile_spec_cleaner_pin() {
+    // The SSH worker runs spec-cleaner natively, outside the
+    // pinned image: the brief must require the host tool to
+    // report the Dockerfile pin exactly, or the worker
+    // attests a clean the daemon's pinned cleaner refuses.
+    let brief = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/worker/brief.md"));
+    let dockerfile = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Dockerfile"));
+    let pin = dockerfile
+        .lines()
+        .find_map(|line| line.strip_prefix("ARG SPEC_CLEANER_VERSION="))
+        .expect("Dockerfile spec-cleaner pin")
+        .trim();
+    assert!(!pin.is_empty());
+    let ssh = brief
+        .split("### Tools via SSH")
+        .nth(1)
+        .expect("SSH tools section")
+        .split("### Step 7")
+        .next()
+        .expect("SSH tools section end");
+    assert!(
+        ssh.contains("spec-cleaner --version"),
+        "SSH brief names the version check"
+    );
+    assert!(ssh.contains(pin), "SSH brief names the pinned {pin}");
+    assert!(
+        ssh.contains("escalate"),
+        "SSH brief escalates a mismatch or absent tool"
+    );
+}

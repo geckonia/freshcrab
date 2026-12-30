@@ -654,13 +654,12 @@ fn read_target_signing_state_reads_keyring_and_names() {
 
 #[test]
 fn read_target_signing_state_linked_target_is_unread() {
-    // A linked target's plain listing carries `_link` plus
-    // local overrides only: the expanded tree's keyring
-    // and signature names are absent, so the plain names
-    // are a partial previous state, never a proven one.
-    // The read is no state at all (the delta reads
-    // Unknown), whether the local overrides name no
-    // signing or only part of it.
+    // A linked target whose expansion is unproven: the
+    // plain listing carries `_link` plus local overrides
+    // only, so the plain names are a partial previous
+    // state, never a proven one. The read is no state at
+    // all (the delta reads Unknown), whether the local
+    // overrides name no signing or only part of it.
     for listing in [
         BTreeMap::from([
             ("_link".to_string(), "l".repeat(32)),
@@ -688,6 +687,95 @@ fn read_target_signing_state_linked_target_is_unread() {
             .is_none()
         );
     }
+}
+
+#[test]
+fn read_target_signing_state_linked_target_judges_expanded() {
+    // A linked target with a proven expanded listing
+    // judges the expanded names: an unsigned expanded
+    // tree is a proven-empty previous state, and a signed
+    // one carries its keyring bytes (read by expanded
+    // name, verified against the expanded hash) and
+    // signature names. A plain listing that moved under
+    // the expanded read, and an auth rejection on it,
+    // stay unknown and error respectively.
+    let plain = BTreeMap::from([
+        ("_link".to_string(), "l".repeat(32)),
+        ("foo.changes".to_string(), "b".repeat(32)),
+    ]);
+    let keyring = b"keyring material".to_vec();
+    let signed_expanded = BTreeMap::from([
+        ("foo.spec".to_string(), "a".repeat(32)),
+        (
+            "foo.keyring".to_string(),
+            format!("{:x}", md5::compute(&keyring)),
+        ),
+        ("foo-1.0.tar.gz.asc".to_string(), "s".repeat(32)),
+    ]);
+    let arm = || SigningArm::Obs {
+        project: "openSUSE:Factory",
+        package: "foo",
+    };
+    let gateway_with = |expanded: BTreeMap<String, String>| {
+        let mut gateway = FakeObsGateway::default();
+        gateway.source_files_by_key.insert(
+            ("openSUSE:Factory".to_string(), "foo".to_string()),
+            plain.clone(),
+        );
+        gateway.source_expansion_floats = true;
+        gateway.source_expanded_files_by_key.insert(
+            ("openSUSE:Factory".to_string(), "foo".to_string()),
+            Some(expanded),
+        );
+        gateway.source_file_bytes_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.keyring".to_string(),
+            ),
+            keyring.clone(),
+        );
+        gateway
+    };
+    let unsigned = BTreeMap::from([("foo.spec".to_string(), "a".repeat(32))]);
+    assert_eq!(
+        read_target_signing_state(&gateway_with(unsigned), arm()).expect("no auth failure"),
+        Some(SigningState::empty()),
+        "unsigned expanded target is proven-empty"
+    );
+    let state = read_target_signing_state(&gateway_with(signed_expanded.clone()), arm())
+        .expect("no auth failure")
+        .expect("signed expanded target state");
+    assert_eq!(state.keyring_bytes.get("foo.keyring"), Some(&keyring));
+    assert!(state.signatures.contains("foo-1.0.tar.gz.asc"));
+    // The handed plain listing is not the one the expanded
+    // read names: the target moved, no state.
+    let mut moved_plain = plain.clone();
+    moved_plain.insert("_link".to_string(), "m".repeat(32));
+    assert_eq!(
+        signing_state_from_target_listing(
+            &gateway_with(signed_expanded),
+            arm(),
+            TargetListingRead::Present(moved_plain),
+        )
+        .expect("no auth failure"),
+        None,
+        "moved plain listing is unknown"
+    );
+    // An auth rejection on the expanded read propagates:
+    // the first plain read falls through, the expanded
+    // read's plain re-read auth-fails.
+    let gateway = gateway_with(BTreeMap::new());
+    gateway
+        .source_files_err_sequence
+        .borrow_mut()
+        .extend([None, Some(GeectlError::new(ErrorKind::AuthFailed, "boom"))]);
+    assert_eq!(
+        read_target_signing_state(&gateway, arm())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AuthFailed
+    );
 }
 
 #[test]

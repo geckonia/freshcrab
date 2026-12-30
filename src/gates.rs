@@ -1718,6 +1718,19 @@ fn local_spec_version(local: &PackageSnapshot, spec_name: &str) -> Option<String
 pub struct DaemonGateEvidence<'a> {
     /// The exact branch listing: file name to content hash.
     pub listing: &'a BTreeMap<String, String>,
+    /// The branch package's expanded listing, `Some` only
+    /// when the expanded read was binding-validated and
+    /// the pin over it proved: the tree a linked or
+    /// serviced branch actually submits, where the plain
+    /// listing names `_link`/`_service` plus local
+    /// overrides only. The signing delta and the
+    /// source-binaries scan judge these names when present;
+    /// `None` beside a linked plain listing leaves both
+    /// unjudged (Unknown), never judged partial. `None`
+    /// for a package that does not float, whose plain
+    /// listing is already the whole tree, and on the Gitea
+    /// arm, whose git tree names every committed file.
+    pub expanded_listing: Option<&'a BTreeMap<String, String>>,
     /// The local snapshot (spec + changes) verified against the
     /// listing, or `None` when it could not be read or the branch
     /// moved between reads: every snapshot leg then reads Unknown.
@@ -2273,14 +2286,17 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     // and refuses beside the policy findings on every path
     // below; an unread previous state or unread keyring
     // bytes read Unknown, never a silent Pass. A linked OBS
-    // candidate listing is unread on the candidate side: the
-    // plain listing names `_link` plus local overrides only,
-    // so its signing names are partial and prove neither a
-    // drop nor a clean delta. A git tree listing names every
-    // committed file, `_link` included, and judges as listed.
+    // candidate judges its proven expanded listing, whose
+    // names are the submitted tree's; without one the plain
+    // listing names `_link` plus local overrides only, so
+    // its signing names are partial and prove neither a
+    // drop nor a clean delta — unread, like an expanded
+    // listing still carrying a `_link`. A git tree listing
+    // names every committed file, `_link` included, and
+    // judges as listed.
+    let signing_listing = evidence.expanded_listing.unwrap_or(evidence.listing);
     let candidate_linked = evidence.listing_kind == ListingKind::Obs
-        && evidence
-            .listing
+        && signing_listing
             .keys()
             .any(|name| listing_metadata(name) == Some(ListingMetadata::Link));
     // Constructed lazily: a linked candidate's state is
@@ -2288,8 +2304,7 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     // cloned just to be thrown away.
     let current_signing = (!candidate_linked).then(|| {
         SigningState::from_names(
-            evidence
-                .listing
+            signing_listing
                 .keys()
                 .filter(|name| {
                     !matches!(
@@ -3179,12 +3194,64 @@ fn run_spec_cleaner(program: &std::path::Path, spec_name: &str, spec_text: &str)
     }
     match std::fs::read_to_string(&path) {
         Ok(cleaned) if cleaned == spec_text => CheckOutcome::Pass,
-        Ok(_) => CheckOutcome::Fail {
-            reason: "daemon-run spec-cleaner full mode would rewrite the branch spec".to_string(),
+        Ok(cleaned) => CheckOutcome::Fail {
+            reason: format!(
+                "daemon-run spec-cleaner full mode would rewrite the branch spec ({})",
+                spec_cleaner_first_difference(spec_text, &cleaned)
+            ),
         },
         Err(err) => CheckOutcome::Unknown {
             reason: format!("cannot read spec-cleaner output: {err}"),
         },
+    }
+}
+
+/// The first line the pinned spec-cleaner would add, drop,
+/// or change, for the Fail reason: a refusal naming only
+/// "would rewrite" leaves the worker unable to see the
+/// lines its own tool version never inserted. Each side is
+/// bounded, so one long line cannot mint a reason as large
+/// as the spec; control characters ride escaped, never raw
+/// into the reason.
+fn spec_cleaner_first_difference(original: &str, cleaned: &str) -> String {
+    fn bounded(line: &str) -> String {
+        const MAX_LINE_CHARS: usize = 120;
+        if line.chars().count() <= MAX_LINE_CHARS {
+            return format!("{line:?}");
+        }
+        let head: String = line.chars().take(MAX_LINE_CHARS).collect();
+        format!("{head:?}... (truncated)")
+    }
+    let mut original_lines = original.lines();
+    let mut cleaned_lines = cleaned.lines();
+    let mut line_number = 1usize;
+    loop {
+        match (original_lines.next(), cleaned_lines.next()) {
+            (Some(before), Some(after)) if before == after => line_number += 1,
+            (Some(before), Some(after)) => {
+                return format!(
+                    "first difference at line {line_number}: - {} + {}",
+                    bounded(before),
+                    bounded(after)
+                );
+            }
+            (None, Some(after)) => {
+                return format!(
+                    "first difference at line {line_number}: + {}",
+                    bounded(after)
+                );
+            }
+            (Some(before), None) => {
+                return format!(
+                    "first difference at line {line_number}: - {}",
+                    bounded(before)
+                );
+            }
+            (None, None) => {
+                return "no line-content difference: trailing newline or line endings only"
+                    .to_string();
+            }
+        }
     }
 }
 
@@ -3702,17 +3769,23 @@ fn soname_abi_outcome_arch(
 }
 
 /// The `source-binaries` outcome, computed by the daemon over
-/// the exact branch listing: every entry under its expanded
-/// plain name (a service-generated artifact is still a prebuilt
+/// the judged branch listing — the proven expanded listing
+/// when the evidence carries one, else the plain listing —
+/// every entry under its plain name (a service-generated
+/// artifact is still a prebuilt
 /// binary in the sources), `_link`/`_aggregate`/`_service`
 /// metadata excluded by plain name like the other listing
 /// legs (see [`listing_metadata`]). A prebuilt
 /// artifact is Fail naming it, except an exact plain name in
 /// `allow` (the package's `source_binaries_allow:` override: a
 /// legitimately shipped firmware/blob file, still a judged
-/// name, exempt by exact spelling only). A `_link` leaves the
-/// linked files unjudged, so a clean plain scan beside one
-/// reads Unknown naming them; `_aggregate` and the `_service`
+/// name, exempt by exact spelling only). A `_link` in the
+/// judged listing leaves the linked files unjudged — an
+/// unproven expansion judged by its plain listing, or an
+/// expanded listing still carrying a link — so a clean scan
+/// beside one reads Unknown naming them; a proven expanded
+/// listing without a `_link` judges whole, Pass or Fail on
+/// its own names. `_aggregate` and the `_service`
 /// definition are metadata in the package itself and block
 /// nothing by themselves. An empty listing, and a listing
 /// carrying only aggregate/service metadata, prove nothing
@@ -4007,7 +4080,7 @@ pub fn daemon_gate_outcomes(
         GateOutcome::proven(
             GateCheck::SourceBinaries,
             guard_siblings(source_binaries_outcome(
-                evidence.listing,
+                evidence.expanded_listing.unwrap_or(evidence.listing),
                 evidence.source_binaries_allow,
             )),
         ),

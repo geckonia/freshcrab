@@ -25,9 +25,10 @@
 //! listing names the link and its local overrides only,
 //! and the expanded tree's keyring and signature names
 //! are absent from it. Callers pass such a side as `None`
-//! and the comparison reads unknown. A git tree listing
-//! names every committed file, `_link` included, so its
-//! state is complete as listed.
+//! and the comparison reads unknown; a proven expanded
+//! listing judges whole, like the tree it names. A git
+//! tree listing names every committed file, `_link`
+//! included, so its state is complete as listed.
 //!
 //! The bound is deliberately shallow, matching the
 //! verification surface: signatures are counted, not
