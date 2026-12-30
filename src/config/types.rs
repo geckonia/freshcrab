@@ -55,6 +55,7 @@ pub(crate) const KNOWN_KEYS: &[&str] = &[
     "review_follow_up_stage",
     "incoming_poll",
     "releaser_mode",
+    "trust",
     "hygiene_projects",
     "build_cycle_allowlist",
     "observer",
@@ -141,6 +142,122 @@ impl Priority {
             Priority::Security => "security",
             Priority::Hotfix => "hotfix",
             Priority::Routine => "routine",
+        }
+    }
+}
+
+/// How far one surface may go without a human: `agent`
+/// acts autonomously, `audit` prepares the exact act with
+/// its evidence and waits for a human click, `human`
+/// escalates and acts on nothing. The `trust:` section
+/// sets one per surface; defaults preserve the behaviour
+/// before the section existed. A reload may move a
+/// surface only toward `human` (see `ModeBoundary`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrustMode {
+    Agent,
+    Audit,
+    Human,
+}
+
+impl TrustMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            TrustMode::Agent => "agent",
+            TrustMode::Audit => "audit",
+            TrustMode::Human => "human",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "agent" => Ok(TrustMode::Agent),
+            "audit" => Ok(TrustMode::Audit),
+            "human" => Ok(TrustMode::Human),
+            other => Err(format!("expected agent, audit, or human, got {other:?}")),
+        }
+    }
+
+    /// Permissiveness rank for the reload boundary.
+    pub(crate) fn rank(self) -> u8 {
+        match self {
+            TrustMode::Human => 0,
+            TrustMode::Audit => 1,
+            TrustMode::Agent => 2,
+        }
+    }
+
+    pub(crate) fn safer(self, other: Self) -> Self {
+        if self.rank() <= other.rank() {
+            self
+        } else {
+            other
+        }
+    }
+
+    /// The releaser surface is the existing releaser mode
+    /// under trust names: disabled is human, dry-run is
+    /// audit, live is agent.
+    pub fn from_releaser(mode: ReleaserMode) -> Self {
+        match mode {
+            ReleaserMode::Disabled => TrustMode::Human,
+            ReleaserMode::DryRun => TrustMode::Audit,
+            ReleaserMode::Live => TrustMode::Agent,
+        }
+    }
+
+    pub fn releaser_mode(self) -> ReleaserMode {
+        match self {
+            TrustMode::Human => ReleaserMode::Disabled,
+            TrustMode::Audit => ReleaserMode::DryRun,
+            TrustMode::Agent => ReleaserMode::Live,
+        }
+    }
+}
+
+/// The `trust:` section: one [`TrustMode`] per surface.
+/// `incoming` and `decide` refuse `agent` at load: the
+/// incoming poll is escalate-only and decisions are
+/// human-only, so no transport exists to enable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustSettings {
+    pub updater: TrustMode,
+    pub review: TrustMode,
+    pub releaser: TrustMode,
+    pub notify: TrustMode,
+    pub incoming: TrustMode,
+    pub decide: TrustMode,
+    pub unknown: TrustMode,
+    pub mutations: TrustMode,
+}
+
+impl Default for TrustSettings {
+    fn default() -> Self {
+        TrustSettings {
+            updater: TrustMode::Agent,
+            review: TrustMode::Agent,
+            releaser: TrustMode::Human,
+            notify: TrustMode::Agent,
+            incoming: TrustMode::Human,
+            decide: TrustMode::Human,
+            unknown: TrustMode::Agent,
+            mutations: TrustMode::Agent,
+        }
+    }
+}
+
+impl TrustSettings {
+    pub(crate) fn safer(self, other: Self) -> Self {
+        TrustSettings {
+            updater: self.updater.safer(other.updater),
+            review: self.review.safer(other.review),
+            releaser: self.releaser.safer(other.releaser),
+            notify: self.notify.safer(other.notify),
+            incoming: self.incoming.safer(other.incoming),
+            decide: self.decide.safer(other.decide),
+            unknown: self.unknown.safer(other.unknown),
+            mutations: self.mutations.safer(other.mutations),
         }
     }
 }
@@ -864,6 +981,11 @@ pub struct Config {
     /// less-safe mode takes a restart or the audited
     /// loopback operator switch (see `ModeBoundary`).
     pub releaser_mode: ReleaserMode,
+    /// The `trust:` section: per-surface agent/audit/human
+    /// (see `docs/review-queue.md`). `trust.releaser`
+    /// always mirrors `releaser_mode`; setting both in
+    /// disagreement fails the load.
+    pub trust: TrustSettings,
     /// The OBS projects the hygiene sweeps skip: an
     /// explicit exclusion list for exceptions. The swept projects
     /// come from the authenticated user's project-level
@@ -1111,6 +1233,7 @@ impl Default for Config {
             review_follow_up_stage: false,
             incoming_poll: true,
             releaser_mode: ReleaserMode::Disabled,
+            trust: TrustSettings::default(),
             hygiene_projects: Vec::new(),
             build_cycle_allowlist: Vec::new(),
             observer: ObserverSettings::default(),
@@ -2378,7 +2501,7 @@ pub(crate) fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
             in_track = false;
             in_allow_list = false;
             if value.is_empty() {
-                if key == "observer" || key == "planner" || key == "agent" {
+                if key == "observer" || key == "planner" || key == "agent" || key == "trust" {
                     section_open = true;
                     seen_section.clear();
                 } else if key == "package_overrides" {
@@ -2422,7 +2545,7 @@ pub(crate) fn is_null_scalar(value: &str) -> bool {
 }
 
 /// Whether `key` takes a list or a section value: the top-level
-/// list keys and the four sections, plus the indented list keys
+/// list keys and the five sections, plus the indented list keys
 /// `prices:` (inside `observer:`) and the
 /// `source_binaries_allow:` / `soname_removal_allow:` lists
 /// (inside a `package_overrides:` entry); `indented` says the
@@ -2453,6 +2576,7 @@ pub(crate) fn is_list_or_section_key(key: &str, indented: bool) -> bool {
                 | "observer"
                 | "planner"
                 | "agent"
+                | "trust"
         ) || GITHUB_PER_HOST_KEY_PREFIXES
             .iter()
             .any(|prefix| key.starts_with(prefix))
@@ -2990,6 +3114,18 @@ pub(crate) fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError>
     let packages = validate_packages(require_list(map, "packages")?)?;
     let exclusions = validate_exclusions(require_list(map, "exclusions")?)?;
     let package_overrides = validate_package_overrides(map, &packages, &exclusions)?;
+    let (mut trust, trust_releaser) = require_trust(map)?;
+    let releaser_mode = require_releaser_mode(map)?;
+    let releaser_mode = match (map.get("releaser_mode").is_some(), trust_releaser) {
+        (true, Some(named)) if named.releaser_mode() != releaser_mode => {
+            return Err(ConfigError(
+                "trust releaser: disagrees with releaser_mode; set one".to_string(),
+            ));
+        }
+        (false, Some(named)) => named.releaser_mode(),
+        _ => releaser_mode,
+    };
+    trust.releaser = TrustMode::from_releaser(releaser_mode);
     let deprecated_ui_keys = ["ui_bind", "ui_port"]
         .into_iter()
         .filter(|key| map.contains_key(key))
@@ -3068,7 +3204,8 @@ pub(crate) fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError>
         review_accept_stage: require_bool(map, "review_accept_stage", false)?,
         review_follow_up_stage: require_bool(map, "review_follow_up_stage", false)?,
         incoming_poll: require_bool(map, "incoming_poll", true)?,
-        releaser_mode: require_releaser_mode(map)?,
+        releaser_mode,
+        trust,
         hygiene_projects: validate_hygiene_projects(require_list(map, "hygiene_projects")?)?,
         build_cycle_allowlist: validate_build_cycle_allowlist(require_list(
             map,
