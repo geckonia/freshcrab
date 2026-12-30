@@ -32,8 +32,26 @@
 //! config load, never silently exempts nothing.
 //!
 //! Fail-closed bounds, stated: an empty graph, a duplicate or
-//! empty package name, and a dependency token claimed as a
-//! subpackage by two graph packages are Unknown, never Pass.
+//! empty package name, and an empty dependency token are
+//! Unknown, never Pass. A dependency token claimed as a
+//! subpackage by two graph packages — the flavour packages
+//! of one source each claiming its `-debugsource` is the
+//! real shape — resolves to every claimant: an
+//! over-approximation whose extra edges can only add a
+//! cycle, never hide one, so a no-cycle Pass and an
+//! allowlisted-cycle Pass stand, and a Fail stands when no
+//! ambiguous edge is internal to the after-cycle. An
+//! ambiguous edge internal to that cycle downgrades the
+//! Fail to Unknown — the true edge may leave the component
+//! — and one internal to the before-cycle downgrades a
+//! pre-existing-subset Pass to Unknown, since the apparent
+//! pre-existing cycle may be the over-approximation masking
+//! a cycle the submission closes. A candidate subpackage
+//! or alias claiming a token another package owns is
+//! Unknown, except a claimant that is a flavour of the
+//! submitted package (its name's base before `:` is the
+//! submitted name, or its source is) counts as the
+//! submission's own.
 //! A dependency token naming no graph package and no
 //! subpackage is an external leaf — it has no outgoing edges
 //! in the judged project graph, so no cycle returns through
@@ -80,8 +98,11 @@ pub fn build_cycle_outcome(
     if graph.is_empty() {
         return unknown("target build dependency graph is empty: unread, not acyclic");
     }
-    // Node index, plus subpackage token to owning node. A token
-    // claimed by two owners cannot resolve: Unknown.
+    // Node index, plus subpackage token to its owning nodes.
+    // A token claimed by two owners resolves to both (see
+    // the module bound): the edges are over-approximated and
+    // only an ambiguous edge internal to the deciding
+    // component downgrades the verdict to Unknown.
     let mut nodes: BTreeMap<&str, &PackageDeps> = BTreeMap::new();
     for package in graph {
         if package.name.is_empty() {
@@ -94,7 +115,7 @@ pub fn build_cycle_outcome(
             ));
         }
     }
-    let mut subpackage_owner: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut subpackage_owner: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for package in graph {
         for subpackage in &package.subpackages {
             if subpackage.is_empty() {
@@ -103,16 +124,26 @@ pub fn build_cycle_outcome(
                     package.name
                 ));
             }
-            if let Some(owner) = subpackage_owner.insert(subpackage.as_str(), package.name.as_str())
-                && owner != package.name
-            {
-                return unknown(&format!(
-                    "subpackage {subpackage} is claimed by both {owner} and {} in the target graph",
-                    package.name
-                ));
-            }
+            subpackage_owner
+                .entry(subpackage.as_str())
+                .or_default()
+                .insert(package.name.as_str());
         }
     }
+    // A claimant that is a flavour of the submitted package
+    // counts as the submission's own claim: the flavour
+    // packages of the submitted source claim its subpackages
+    // in the target graph (`foo:gtk2`/`foo:gtk3` claiming
+    // `foo-debugsource`), and the candidate claiming the
+    // same token is no ambiguity. Any other claimant is.
+    let own_claimant = |owner: &str| {
+        owner == submitted
+            || owner.split(':').next() == Some(submitted)
+            || nodes
+                .get(owner)
+                .and_then(|package| package.source.as_deref())
+                == Some(submitted)
+    };
     // Malformed tokens are Unknown, never external leaves, and a
     // candidate subpackage claiming a token another graph
     // package owns (or another package's name) is ambiguous:
@@ -129,8 +160,9 @@ pub fn build_cycle_outcome(
         if subpackage.is_empty() {
             return unknown("candidate entry lists an empty subpackage");
         }
-        if let Some(owner) = subpackage_owner.get(subpackage.as_str())
-            && *owner != submitted
+        if let Some(owner) = subpackage_owner
+            .get(subpackage.as_str())
+            .and_then(|owners| owners.iter().find(|owner| !own_claimant(owner)))
         {
             return unknown(&format!(
                 "candidate subpackage {subpackage} is already claimed by {owner} in the target graph"
@@ -153,8 +185,9 @@ pub fn build_cycle_outcome(
                 "candidate alias {alias} names another package in the target graph"
             ));
         }
-        if let Some(owner) = subpackage_owner.get(alias.as_str())
-            && *owner != submitted
+        if let Some(owner) = subpackage_owner
+            .get(alias.as_str())
+            .and_then(|owners| owners.iter().find(|owner| !own_claimant(owner)))
         {
             return unknown(&format!(
                 "candidate alias {alias} is already claimed by {owner} in the target graph"
@@ -165,16 +198,18 @@ pub fn build_cycle_outcome(
     // names; candidate subpackages and aliases resolve only in
     // the after graph, so a newly claimed subpackage cannot
     // rewrite the before graph into the same cycle and mask it.
-    let resolve_before = |token: &str| -> Option<&str> {
+    // A token claimed by several owners resolves to every
+    // owner; the caller records those edges as ambiguous.
+    let resolve_before = |token: &str| -> BTreeSet<&str> {
         if token == submitted {
-            Some(submitted)
+            BTreeSet::from([submitted])
         } else if let Some((name, _)) = nodes.get_key_value(token) {
-            Some(name)
+            BTreeSet::from([*name])
         } else {
-            subpackage_owner.get(token).copied()
+            subpackage_owner.get(token).cloned().unwrap_or_default()
         }
     };
-    let resolve = |token: &str| -> Option<&str> {
+    let resolve = |token: &str| -> BTreeSet<&str> {
         if token == submitted
             || submitted_subpackages.iter().any(|sub| sub == token)
             || submitted_aliases.iter().any(|alias| alias == token)
@@ -182,60 +217,97 @@ pub fn build_cycle_outcome(
             // The submitted package itself, present in the graph
             // or new to it: a dependency naming it is an edge
             // back to the submission, never an external leaf.
-            Some(submitted)
+            BTreeSet::from([submitted])
         } else if let Some((name, _)) = nodes.get_key_value(token) {
-            Some(name)
+            BTreeSet::from([*name])
         } else {
             // Stale target subpackages of the submitted package
             // do not resolve after substitution: only candidate
-            // subpackages (checked above) name it.
+            // subpackages (checked above) name it. The other
+            // claimants of a multiply-claimed token still do,
+            // and a lone remaining claimant is a definite edge.
             subpackage_owner
                 .get(token)
-                .copied()
-                .filter(|owner| *owner != submitted)
+                .map(|owners| {
+                    owners
+                        .iter()
+                        .copied()
+                        .filter(|owner| *owner != submitted)
+                        .collect()
+                })
+                .unwrap_or_default()
         }
     };
-    let edges = |submitted_edges: Option<&[String]>| -> BTreeMap<String, BTreeSet<String>> {
+    // Adjacency plus the ambiguous edges: edges from a token
+    // resolving to more than one owner, where the true edge
+    // goes to one claimant only.
+    let edges = |submitted_edges: Option<&[String]>| {
         let mut adjacency: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut ambiguous: BTreeSet<(String, String)> = BTreeSet::new();
+        let add = |adjacency: &mut BTreeMap<String, BTreeSet<String>>,
+                   ambiguous: &mut BTreeSet<(String, String)>,
+                   from: &str,
+                   tokens: &[String],
+                   after: bool| {
+            let targets = adjacency.entry(from.to_string()).or_default();
+            for token in tokens {
+                let owners = if after {
+                    resolve(token)
+                } else {
+                    resolve_before(token)
+                };
+                for owner in &owners {
+                    targets.insert(owner.to_string());
+                    if owners.len() > 1 {
+                        ambiguous.insert((from.to_string(), owner.to_string()));
+                    }
+                }
+            }
+        };
         for package in graph {
             if package.name == submitted && submitted_edges.is_some() {
                 continue;
             }
-            adjacency.insert(
-                package.name.clone(),
-                package
-                    .dependencies
-                    .iter()
-                    .filter_map(|token| {
-                        if submitted_edges.is_some() {
-                            resolve(token)
-                        } else {
-                            resolve_before(token)
-                        }
-                        .map(str::to_string)
-                    })
-                    .collect(),
+            add(
+                &mut adjacency,
+                &mut ambiguous,
+                &package.name,
+                &package.dependencies,
+                submitted_edges.is_some(),
             );
         }
         if let Some(deps) = submitted_edges {
-            adjacency.insert(
-                submitted.to_string(),
-                deps.iter()
-                    .filter_map(|token| resolve(token).map(str::to_string))
-                    .collect(),
-            );
+            add(&mut adjacency, &mut ambiguous, submitted, deps, true);
         }
-        adjacency
+        (adjacency, ambiguous)
     };
-    let before = cycle_containing(&edges(None), submitted);
-    let after = cycle_containing(&edges(Some(submitted_deps)), submitted);
+    let ambiguous_internal = |ambiguous: &BTreeSet<(String, String)>,
+                              component: &BTreeSet<String>| {
+        ambiguous
+            .iter()
+            .any(|(from, to)| component.contains(from) && component.contains(to))
+    };
+    let (before_adjacency, before_ambiguous) = edges(None);
+    let (after_adjacency, after_ambiguous) = edges(Some(submitted_deps));
+    let before = cycle_containing(&before_adjacency, submitted);
+    let after = cycle_containing(&after_adjacency, submitted);
     let Some(cycle) = after else {
         return CheckOutcome::Pass;
     };
-    if before
-        .as_ref()
-        .is_some_and(|before| cycle.is_subset(before))
+    if let Some(before) = &before
+        && cycle.is_subset(before)
     {
+        if ambiguous_internal(&before_ambiguous, before) {
+            // The apparent pre-existing cycle rests on an
+            // ambiguous edge: it may be the
+            // over-approximation masking a cycle the
+            // submission closes, so the subset Pass is
+            // unproven.
+            return unknown(&format!(
+                "pre-existing build cycle in the target rests on an ambiguous subpackage claim: {}",
+                before.iter().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
         // The component already cycles in the target and the
         // submission keeps or shrinks it: it neither closes nor
         // enlarges a cycle.
@@ -246,6 +318,16 @@ pub fn build_cycle_outcome(
         .any(|entry| cycle.iter().all(|member| entry.contains(member)))
     {
         return CheckOutcome::Pass;
+    }
+    if ambiguous_internal(&after_ambiguous, &cycle) {
+        // The potential cycle rests on an ambiguous edge:
+        // the true edge may leave the component, so the
+        // cycle is unproven — Unknown, never Fail, and
+        // never Pass over the claim either.
+        return unknown(&format!(
+            "submission may close a build cycle in the target through an ambiguous subpackage claim: {}",
+            cycle.iter().cloned().collect::<Vec<_>>().join(", ")
+        ));
     }
     CheckOutcome::Fail {
         reason: format!(
@@ -458,14 +540,143 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_subpackage_is_unknown() {
+    fn ambiguous_subpackage_without_return_path_passes() {
+        // The token resolves to both claimants, but neither
+        // leads back to the submission: the
+        // over-approximation adds edges and still no cycle,
+        // so the Pass stands.
         let mut b = pkg("b", &[]);
+        b.subpackages = vec!["libx".to_string()];
+        let mut c = pkg("c", &[]);
+        c.subpackages = vec!["libx".to_string()];
+        let graph = vec![pkg("a", &[]), b, c];
+        assert_eq!(
+            build_cycle_outcome(&graph, "a", &deps(&["libx"]), &[], &[], &[]),
+            CheckOutcome::Pass
+        );
+        // The Factory shape: the flavour packages of one
+        // source both claim its `-debugsource`, and an
+        // unrelated submission is not refused over the
+        // duplicate claim.
+        let mut gtk2 = pkg("libayatana-appindicator:gtk2", &[]);
+        gtk2.subpackages = vec!["libayatana-appindicator-debugsource".to_string()];
+        let mut gtk3 = pkg("libayatana-appindicator:gtk3", &[]);
+        gtk3.subpackages = vec!["libayatana-appindicator-debugsource".to_string()];
+        let graph = vec![pkg("acpica", &[]), pkg("iasl", &[]), gtk2, gtk3];
+        assert_eq!(
+            build_cycle_outcome(&graph, "acpica", &deps(&["iasl"]), &[], &[], &[]),
+            CheckOutcome::Pass
+        );
+    }
+
+    #[test]
+    fn ambiguous_subpackage_on_a_potential_cycle_is_unknown() {
+        // One claimant leads back to the submission, the
+        // other does not: the true edge may leave the
+        // component, so the potential cycle is unproven.
+        let mut b = pkg("b", &["a"]);
         b.subpackages = vec!["libx".to_string()];
         let mut c = pkg("c", &[]);
         c.subpackages = vec!["libx".to_string()];
         let graph = vec![pkg("a", &[]), b, c];
         assert!(matches!(
             build_cycle_outcome(&graph, "a", &deps(&["libx"]), &[], &[], &[]),
+            CheckOutcome::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn ambiguous_pre_existing_cycle_cannot_mask_a_closed_cycle() {
+        // Before, `b` reaches the submission only through
+        // one claimant of the ambiguous `libx` claim (the
+        // other claimant leads nowhere), so the apparent
+        // pre-existing cycle may not exist. After, the
+        // candidate claims `libx` itself — the flavour
+        // claimants count as
+        // its own — and `b`'s edge back is definite: the
+        // subset Pass over the apparent before-cycle would
+        // mask the cycle the submission closes.
+        let mut gtk = pkg("a:gtk", &["a"]);
+        gtk.subpackages = vec!["libx".to_string()];
+        let mut qt = pkg("a:qt", &[]);
+        qt.subpackages = vec!["libx".to_string()];
+        let graph = vec![pkg("a", &["b"]), pkg("b", &["libx"]), gtk, qt];
+        assert!(matches!(
+            build_cycle_outcome(&graph, "a", &deps(&["b"]), &deps(&["libx"]), &[], &[]),
+            CheckOutcome::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn real_cycle_beside_an_unused_duplicate_claim_fails() {
+        // A definite cycle fails even beside a duplicate
+        // claim no judged edge uses: the ambiguity is not
+        // internal to the cycle.
+        let mut gtk2 = pkg("libayatana-appindicator:gtk2", &[]);
+        gtk2.subpackages = vec!["libayatana-appindicator-debugsource".to_string()];
+        let mut gtk3 = pkg("libayatana-appindicator:gtk3", &[]);
+        gtk3.subpackages = vec!["libayatana-appindicator-debugsource".to_string()];
+        let graph = vec![pkg("a", &[]), pkg("b", &["a"]), gtk2, gtk3];
+        assert!(matches!(
+            build_cycle_outcome(&graph, "a", &deps(&["b"]), &[], &[], &[]),
+            CheckOutcome::Fail { .. }
+        ));
+    }
+
+    #[test]
+    fn candidate_claimed_by_submitted_flavours_is_not_unknown() {
+        // The submitted source's flavour packages claim the
+        // candidate's subpackage in the target graph, by
+        // name base and by source: the candidate claiming
+        // it is its own claim, not an ambiguity. An alias
+        // claimed the same way likewise.
+        let mut gtk2 = pkg("foo:gtk2", &[]);
+        gtk2.subpackages = vec!["foo-debugsource".to_string()];
+        let mut gtk3 = pkg("foo:gtk3", &[]);
+        gtk3.subpackages = vec!["foo-debugsource".to_string()];
+        let mut flavour = pkg("foo-flavour", &[]);
+        flavour.source = Some("foo".to_string());
+        flavour.subpackages = vec!["libfoo".to_string()];
+        let graph = vec![pkg("foo", &[]), gtk2, gtk3, flavour];
+        assert_eq!(
+            build_cycle_outcome(
+                &graph,
+                "foo",
+                &deps(&[]),
+                &deps(&["foo-debugsource", "libfoo"]),
+                &[],
+                &[]
+            ),
+            CheckOutcome::Pass
+        );
+        assert_eq!(
+            build_cycle_outcome(
+                &graph,
+                "foo",
+                &deps(&[]),
+                &[],
+                &deps(&["foo-debugsource"]),
+                &[]
+            ),
+            CheckOutcome::Pass
+        );
+        // A claimant that is no flavour of the submission
+        // still makes the candidate claim Unknown, even
+        // beside flavour claimants.
+        let mut other = pkg("other", &[]);
+        other.subpackages = vec!["foo-debugsource".to_string()];
+        let mut gtk2 = pkg("foo:gtk2", &[]);
+        gtk2.subpackages = vec!["foo-debugsource".to_string()];
+        let graph = vec![pkg("foo", &[]), gtk2, other];
+        assert!(matches!(
+            build_cycle_outcome(
+                &graph,
+                "foo",
+                &deps(&[]),
+                &deps(&["foo-debugsource"]),
+                &[],
+                &[]
+            ),
             CheckOutcome::Unknown { .. }
         ));
     }
