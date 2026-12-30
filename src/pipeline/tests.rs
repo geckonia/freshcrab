@@ -6288,6 +6288,256 @@ fn cancellation_escalates_accepted_term_to_force_kill_when_overdue() {
 }
 
 #[test]
+fn cancellation_inspect_refuses_each_guard_leg_alone() {
+    use crate::queue::CancelPhase;
+    let (dir, mut queue, dry, _workdir) = crashed_setup("cancel-guard-legs");
+    request_cancel(&mut queue, &dry);
+    let inspector = FakeInspector::new();
+    inspector.state("c1", ContainerState::Running);
+    let entry = queue.find("foo").unwrap().clone();
+    let spawn = entry.spawn_record.clone().unwrap();
+
+    // Dry-run alone refuses: no kill is sent.
+    let phase = cancellation::inspect(
+        &mut queue,
+        &entry,
+        &spawn,
+        &inspector,
+        &DryRun::new(true),
+        false,
+        None,
+    )
+    .unwrap();
+    assert_eq!(phase, CancelPhase::Uncertain);
+    assert!(inspector.killed.borrow().is_empty());
+
+    // No live cancel request alone refuses.
+    let mut no_request = entry.clone();
+    no_request.lock = None;
+    let phase = cancellation::inspect(
+        &mut queue,
+        &no_request,
+        &spawn,
+        &inspector,
+        &dry,
+        false,
+        None,
+    )
+    .unwrap();
+    assert_eq!(phase, CancelPhase::Uncertain);
+    assert!(inspector.killed.borrow().is_empty());
+
+    // A spawn run id the cancellation does not name refuses.
+    let mut other_spawn = spawn.clone();
+    other_spawn.run_id = "run-2".to_string();
+    let phase = cancellation::inspect(
+        &mut queue,
+        &entry,
+        &other_spawn,
+        &inspector,
+        &dry,
+        false,
+        None,
+    )
+    .unwrap();
+    assert_eq!(phase, CancelPhase::Uncertain);
+    assert!(inspector.killed.borrow().is_empty());
+
+    // A generation the cancellation does not name refuses.
+    let mut other_generation = entry.clone();
+    other_generation.run_generation += 1;
+    let phase = cancellation::inspect(
+        &mut queue,
+        &other_generation,
+        &spawn,
+        &inspector,
+        &dry,
+        false,
+        None,
+    )
+    .unwrap();
+    assert_eq!(phase, CancelPhase::Uncertain);
+    assert!(inspector.killed.borrow().is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cancellation_force_attempt_is_checkpointed_before_the_signal() {
+    use crate::queue::{CancelPhase, KillProgress};
+    let (dir, mut queue, dry, _workdir) = crashed_setup("cancel-force-checkpoint");
+    request_cancel(&mut queue, &dry);
+    let inspector = FakeInspector::new();
+    inspector.state("c1", ContainerState::Running);
+    let entry = queue.find("foo").unwrap().clone();
+    cancellation::inspect(
+        &mut queue,
+        &entry,
+        entry.spawn_record.as_ref().unwrap(),
+        &inspector,
+        &dry,
+        false,
+        None,
+    )
+    .unwrap();
+    // Overdue, and the force signal itself fails: the attempt
+    // checkpoint stands, so a restart does not re-decide from
+    // the accepted TERM alone.
+    inspector.fail_kill("force refused");
+    let entry = queue.find("foo").unwrap().clone();
+    let phase = cancellation::inspect(
+        &mut queue,
+        &entry,
+        entry.spawn_record.as_ref().unwrap(),
+        &inspector,
+        &dry,
+        true,
+        None,
+    )
+    .unwrap();
+    assert_eq!(phase, CancelPhase::Uncertain);
+    assert_eq!(inspector.forced.borrow().len(), 1);
+    assert_eq!(
+        queue
+            .find("foo")
+            .unwrap()
+            .cancellation
+            .as_ref()
+            .unwrap()
+            .kill,
+        KillProgress::ForceAttempting
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cancellation_invalid_completion_is_not_completed() {
+    use crate::queue::{CancelPhase, KillProgress};
+    let (dir, mut queue, dry, workdir) = crashed_setup("cancel-invalid-completion");
+    request_cancel(&mut queue, &dry);
+    let entry = queue.find("foo").unwrap().clone();
+    queue
+        .save_kill_progress(&entry, KillProgress::Accepted, &dry)
+        .unwrap();
+    // A parseable completion naming another run does not
+    // attest this run, however cleanly the container died.
+    let completion = CompletionFile {
+        run_id: "run-2".to_string(),
+        package: "foo".into(),
+        steps: CompletedSteps::all(),
+        gate_stamp_tree: "a".repeat(64),
+        identity: Default::default(),
+        branch_project: "home:me:branches:foo".into(),
+        pending_filing: None,
+        tokens_input: None,
+        tokens_cache_read: None,
+        tokens_cache_write: None,
+        tokens_out: None,
+        started_at: 1000,
+        finished_at: 2000,
+        model: None,
+        rpmcrab_metrics: None,
+        rpmcrab_tool: None,
+        log_tail: vec![],
+        verdict: None,
+    };
+    write_completion(&workdir, &completion);
+    let inspector = FakeInspector::new();
+    inspector.state("c1", ContainerState::Exited { exit_code: 137 });
+    let entry = queue.find("foo").unwrap().clone();
+    let phase = cancellation::inspect(
+        &mut queue,
+        &entry,
+        entry.spawn_record.as_ref().unwrap(),
+        &inspector,
+        &dry,
+        false,
+        None,
+    )
+    .unwrap();
+    assert_eq!(phase, CancelPhase::Uncertain);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cancellation_handover_match_and_receipt_retire_need_every_identity_leg() {
+    let dir = test_dir("cancel-receipt-legs");
+    let handover_dir = dir.join("handover");
+    std::fs::create_dir_all(&handover_dir).unwrap();
+    let path = write_muse_handover(&handover_dir, "run-1");
+    let handover = read_muse_handover(&path);
+
+    // The entry instance must be the alias (or empty): a
+    // different instance never matches, and the alias itself
+    // does.
+    let mut entry = leap_entry();
+    entry.instance = "default".to_string();
+    let spawn = SpawnRecord::new_muse("run-1", &path.to_string_lossy(), "/tmp/run-1");
+    let mut matching = handover.clone();
+    matching.heartbeat.instance = "default".to_string();
+    assert!(cancellation::matches_handover(
+        &entry, &spawn, "default", &matching
+    ));
+    entry.instance = "other".to_string();
+    matching.heartbeat.instance = "other".to_string();
+    assert!(!cancellation::matches_handover(
+        &entry, &spawn, "default", &matching
+    ));
+
+    // Receipt retirement needs every identity leg: each
+    // single-field mismatch leaves the receipt standing.
+    let receipt_path = handover_dir.join("run-1.cancelled");
+    let write_receipt = |file: &HandoverFile| {
+        std::fs::write(&receipt_path, serde_json::to_string(file).unwrap()).unwrap();
+    };
+    let base = crate::queue::PendingReceipt {
+        path: path.to_string_lossy().into_owned(),
+        run_id: "run-1".to_string(),
+        backend: AgentBackend::Muse,
+        package: "foo".to_string(),
+        instance: String::new(),
+        alias: "default".to_string(),
+    };
+    let mismatches: Vec<crate::queue::PendingReceipt> = vec![
+        crate::queue::PendingReceipt {
+            backend: AgentBackend::Opencode,
+            ..base.clone()
+        },
+        crate::queue::PendingReceipt {
+            package: "bar".to_string(),
+            ..base.clone()
+        },
+        crate::queue::PendingReceipt {
+            alias: "other".to_string(),
+            ..base.clone()
+        },
+        crate::queue::PendingReceipt {
+            instance: "other".to_string(),
+            ..base.clone()
+        },
+    ];
+    for receipt in &mismatches {
+        write_receipt(&handover);
+        assert!(
+            !cancellation::retire_receipt(receipt),
+            "mismatched receipt retired: {receipt:?}"
+        );
+        assert!(receipt_path.exists());
+    }
+    // The heartbeat legs: a receipt whose package or instance
+    // the heartbeat does not echo stands.
+    let mut heartbeat_off = handover.clone();
+    heartbeat_off.heartbeat.package = "bar".to_string();
+    write_receipt(&heartbeat_off);
+    assert!(!cancellation::retire_receipt(&base));
+    assert!(receipt_path.exists());
+    // Every leg matching retires it.
+    write_receipt(&handover);
+    assert!(cancellation::retire_receipt(&base));
+    assert!(!receipt_path.exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn cancellation_restart_distinguishes_kill_attempt_from_acknowledgement() {
     use crate::queue::CancelPhase;
     for acknowledged in [false, true] {
