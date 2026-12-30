@@ -10,9 +10,11 @@
 # per-pin workflow or script.
 #
 # The branch push and PR use secrets.SKILL_TAG_BUMP_PAT, the repo
-# automation PAT (contents:write and pull-requests:write): a
-# PR opened with GITHUB_TOKEN starts no workflows, so CI would
-# never run on it. Bump PRs are not auto-merged; they go
+# automation PAT (contents:write, pull-requests:write and
+# workflows:write; workflows:write lets the bump push rewritten
+# workflow files): a PR opened with GITHUB_TOKEN starts no
+# workflows, so CI would never run on it. Bump PRs are not
+# auto-merged; they go
 # through the same CI + review gate as a Dependabot PR. A
 # re-run reuses the branch and PR a previous run left behind.
 name: Bump pins
@@ -142,6 +144,13 @@ jobs:
                   pins = [(m.group(1), m.group(2)) for m in USES_ANY.finditer(text)]
                   pins += [(value, comment) for _, value, comment, _ in checkout_pins(text.splitlines())]
                   for value, comment in pins:
+                      if not (
+                          re.fullmatch(r"[0-9a-f]{7,40}", value)
+                          or VERSION.fullmatch(value)
+                      ):
+                          sys.exit(
+                              f"{path}: unsupported shared-ci pin value: {value}"
+                          )
                       if comment and VERSION.fullmatch(comment):
                           if VERSION.fullmatch(value) and value != comment:
                               sys.exit(

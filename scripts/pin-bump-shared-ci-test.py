@@ -312,6 +312,22 @@ check(
     result.stdout + result.stderr,
 )
 
+# A branch pin carrying a valid version comment must not let
+# current report that version and exit as up to date: both
+# forms fail closed before the comment is trusted.
+files = {
+    "a.yml": uses(NEW_SHA, "v3.7.0")
+    + checkout("          ref: main # v3.7.0\n")
+}
+result, _ = run(CURRENT, files)
+check("current rejects branch checkout ref with version comment", result.returncode != 0)
+files = {
+    "a.yml": uses(NEW_SHA, "v3.7.0")
+    + "      - uses: geckonia/shared-ci-actions/lint@main # v3.7.0\n"
+}
+result, _ = run(CURRENT, files)
+check("current rejects branch uses pin with version comment", result.returncode != 0)
+
 # CRLF line endings survive a rewrite.
 files = {"a.yml": uses().replace("\n", "\r\n")}
 result, after = run(UPDATE, files, ENV)
