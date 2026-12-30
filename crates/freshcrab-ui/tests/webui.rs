@@ -3631,7 +3631,7 @@ fn assert_decision_form(html: &str, endpoint: &str) {
     );
     assert!(
         html.contains(
-            "a signed-in remote connection opens it. Scope, update-check and worker controls stay loopback-only."
+            "a signed-in remote connection opens it. Scope, update-check, worker controls and the releaser mode switch stay loopback-only."
         ),
         "{html}"
     );
@@ -3694,7 +3694,7 @@ fn assert_decision_form(html: &str, endpoint: &str) {
     assert!(html.contains("no decision binding"), "{html}");
     let guard = html.find("no decision binding").expect("binding guard");
     let fetch = html
-        .find("fetch(priority || form.dataset.decide")
+        .find("fetch(priority || roleMode || form.dataset.decide")
         .expect("fetch");
     assert!(guard < fetch, "binding guard after fetch: {html}");
     // A stale question is distinguished from other refusals,

@@ -65,7 +65,7 @@ fn loopback_control_state(loopback_caller: bool) -> (&'static str, &'static str)
 /// value, because the UI holds no config file.
 pub fn config_from_view(view: &ConfigViewDto) -> Config {
     let mut config = Config {
-        kill_switch: view.kill_switch,
+        kill_switch: view.kill_switch || view.mode == freshcrab_api::OperatingMode::KillSwitch,
         daily_sr_cap: view.daily_sr_cap,
         max_review_actions_per_day: view.max_review_actions_per_day,
         max_comment_actions_per_day: view.max_comment_actions_per_day,
@@ -74,9 +74,18 @@ pub fn config_from_view(view: &ConfigViewDto) -> Config {
         max_accept_actions_per_day: view.max_accept_actions_per_day,
         testing_graduate_after: view.testing_graduate_after,
         priority_overrides: view.priority_overrides.clone(),
-        dry_run: view.dry_run,
-        report_only: view.report_only,
-        testing: view.testing,
+        // The gate flags follow the daemon-resolved
+        // operating mode, not only the namespace label
+        // `view.dry_run` carries: a dry-on reload over a
+        // live store serves mode dry-run beside a live
+        // snapshot, and the Roles state must read dry-run.
+        dry_run: view.dry_run || view.mode == freshcrab_api::OperatingMode::DryRun,
+        report_only: view.report_only || view.mode == freshcrab_api::OperatingMode::ReportOnly,
+        testing: view.testing || view.mode == freshcrab_api::OperatingMode::Testing,
+        review_comment_stage: view.review_comment_stage,
+        review_request_changes_stage: view.review_request_changes_stage,
+        review_accept_stage: view.review_accept_stage,
+        review_follow_up_stage: view.review_follow_up_stage,
         releaser_mode: view.releaser_mode,
         ..Config::default()
     };
@@ -598,6 +607,7 @@ pub fn render_dashboard(
     }
     out.push_str("</p>");
     out.push_str(banner);
+    out.push_str(&roles_strip(config));
     if tab == "queue" {
         out.push_str(&format!(
             "<section id=\"queue\" aria-label=\"Queue\" data-page-size=\"{PAGE_SIZE}\">"
@@ -618,7 +628,11 @@ pub fn render_dashboard(
         "escalated" => out.push_str(&render_escalated_section(snapshot)),
         "in-progress" => out.push_str(&render_in_progress_at(snapshot, now_unix())),
         "parked" => out.push_str(&render_parked_section(snapshot)),
-        "releaser" => out.push_str(&render_releaser_section(config, releaser_audit)),
+        "releaser" => out.push_str(&render_roles_section(
+            config,
+            releaser_audit,
+            loopback_caller,
+        )),
         "orphaned" => {
             // An unreadable config makes the present set incomplete.
             let present = if panel.config_warning.is_some() {
@@ -636,30 +650,121 @@ pub fn render_dashboard(
     out
 }
 
-/// The releaser tab: the configured mode and what execution
-/// does under it, from the same status wording the CLI
-/// serves, plus the audit decision list as published.
-/// Decisions are typed and gate-bound; the tab offers
-/// no action the daemon would refuse. An audit trail the
-/// daemon did not serve, could not read, or has not
-/// recorded into each read as what they are — never as
-/// one another.
-fn render_releaser_section(config: &Config, audit: Option<&ReleaserAuditDto>) -> String {
-    let mode = config.releaser_mode;
-    let execution = match mode {
-        freshcrab::releaser::ReleaserMode::Disabled => "refused (role disabled)",
-        freshcrab::releaser::ReleaserMode::DryRun => "dry-run only (would-do, no writes)",
-        freshcrab::releaser::ReleaserMode::Live => {
-            "live (gate-passing accept, decline, supersede, rebuild execute)"
+/// The updater role state from the operating gate the
+/// config view resolved daemon-side: the most restrictive
+/// mode holding, in the gate's own precedence.
+fn updater_state(config: &Config) -> &'static str {
+    if config.kill_switch {
+        "paused (kill switch)"
+    } else if config.dry_run {
+        "dry-run (would-do, no live writes)"
+    } else if config.report_only {
+        "report-only (watcher runs, dispatcher does not)"
+    } else if config.testing {
+        "testing (filings held for human review)"
+    } else {
+        "live (files updates)"
+    }
+}
+
+/// The maintainer role state from the review stages as
+/// effectively loaded. No stage on is off, named as such;
+/// the kill switch pauses every stage. A later stage on
+/// while an earlier one is off is misordered — the stage
+/// refuses, never acts — and report-only suppresses every
+/// reviewer write, so neither reads as a plain stage-on.
+fn maintainer_state(config: &Config) -> String {
+    if config.kill_switch {
+        return "paused (kill switch)".to_string();
+    }
+    let stages = [
+        (config.review_comment_stage, "comment"),
+        (config.review_request_changes_stage, "request-changes"),
+        (config.review_accept_stage, "accept"),
+        (config.review_follow_up_stage, "follow-up"),
+    ];
+    let enabled: Vec<String> = stages
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, name)| format!("{name} stage on"))
+        .collect();
+    if enabled.is_empty() {
+        return "off (no review stage enabled)".to_string();
+    }
+    // The first enabled stage whose earlier stage is off,
+    // naming that earlier stage like the stage gate does.
+    let misordered = stages.iter().enumerate().find_map(|(index, (on, name))| {
+        if !on {
+            return None;
         }
-    };
+        stages[..index]
+            .iter()
+            .find(|(earlier_on, _)| !earlier_on)
+            .map(|(_, earlier)| (*name, *earlier))
+    });
+    match (misordered, config.report_only) {
+        (Some((stage, earlier)), true) => format!(
+            "misordered stages ({stage} stage on but {earlier} stage off; \
+             stages start in order comment, request-changes, accept, \
+             follow-up); report-only also suppresses reviewer writes"
+        ),
+        (Some((stage, earlier)), false) => format!(
+            "misordered stages ({stage} stage on but {earlier} stage off; \
+             stages start in order comment, request-changes, accept, follow-up)"
+        ),
+        (None, true) => format!(
+            "report-only ({}; reviewer writes suppressed)",
+            enabled.join(", ")
+        ),
+        (None, false) => enabled.join(", "),
+    }
+}
+
+/// The dashboard header strip: all three roles and their
+/// current state on every tab, so the operating posture
+/// never hides behind the Roles tab.
+fn roles_strip(config: &Config) -> String {
+    format!(
+        "<p>Roles: updater <strong>{}</strong> · maintainer <strong>{}</strong> · \
+         releaser <strong>{}</strong> (<a href=\"/?tab=releaser\">Roles</a>)</p>\n",
+        updater_state(config),
+        maintainer_state(config),
+        config.releaser_mode.label(),
+    )
+}
+
+/// The Roles tab (tab id `releaser`, kept for existing
+/// links): updater, maintainer, and releaser each with
+/// their current state, the releaser audit decision list
+/// as published, and — loopback caller only — the
+/// releaser mode switch form. Decisions are typed and
+/// gate-bound; the tab offers no decision action, only
+/// the mode switch the daemon's loopback-only endpoint
+/// audits. An audit trail the daemon did not serve, could
+/// not read, or has not recorded into each read as what
+/// they are — never as one another.
+fn render_roles_section(
+    config: &Config,
+    audit: Option<&ReleaserAuditDto>,
+    loopback_caller: bool,
+) -> String {
+    let mode = config.releaser_mode;
+    let execution = freshcrab::releaser::execution_wording(mode);
     let mut out = format!(
-        "<h2>Releaser</h2>\n<dl><dt>Role</dt><dd>releaser</dd>\
+        "<h2>Roles</h2>\n<dl><dt>updater</dt><dd>{}</dd>\
+         <dt>maintainer</dt><dd>{}</dd>\
+         <dt>releaser</dt><dd>{} — {execution}</dd></dl>\n\
+         <dl><dt>Role</dt><dd>releaser</dd>\
          <dt>Mode</dt><dd>{}</dd><dt>Execution</dt><dd>{execution}</dd>\
          <dt>Decisions</dt><dd>accept, decline, supersede, rebuild \
-         (typed, gate-bound, audited)</dd></dl>\n<h3>Audit</h3>\n",
+         (typed, gate-bound, audited)</dd></dl>\n",
+        updater_state(config),
+        maintainer_state(config),
+        mode.label(),
         mode.label(),
     );
+    out.push_str(&releaser_mode_switch_html(mode, loopback_caller));
+    out.push_str("<h3>Audit</h3>\n");
     let Some(audit) = audit else {
         out.push_str("<p>Audit trail not served by this daemon.</p>\n");
         return out;
@@ -749,6 +854,69 @@ fn render_releaser_section(config: &Config, audit: Option<&ReleaserAuditDto>) ->
         ));
     }
     out.push_str("</ol>\n");
+    out
+}
+
+/// The releaser mode switch form, loopback caller only:
+/// the current mode checked and bound as `expected_mode`
+/// (a stale page refuses at the daemon), posting
+/// `{mode, expected_mode, confirm}` to the loopback-only
+/// endpoint. Switching toward safer always works;
+/// switching to live additionally requires typing the
+/// exact confirm word. A remote caller gets the state
+/// and the reason, never a form whose submit would 403.
+fn releaser_mode_switch_html(
+    mode: freshcrab::releaser::ReleaserMode,
+    loopback_caller: bool,
+) -> String {
+    let mut out = String::from(
+        "<section aria-labelledby=\"releaser-mode-switch\"><h3 id=\"releaser-mode-switch\">Switch releaser mode</h3>\n",
+    );
+    if !loopback_caller {
+        out.push_str(
+            "<p>Loopback dashboard only — mode switching is disabled on this connection.</p>\n</section>\n",
+        );
+        return out;
+    }
+    out.push_str(&format!(
+        "<p>Current releaser mode: <strong>{}</strong>. Switching persists \
+         <code translate=\"no\">releaser_mode</code> to the config file and takes \
+         effect immediately; a config file edit alone cannot lift the mode. \
+         Switching toward safer always works; switching to live requires the \
+         exact confirm word.</p>\n",
+        mode.label()
+    ));
+    out.push_str("<form method=\"post\" data-role-mode=\"/api/roles/releaser-mode\">\n");
+    out.push_str(&format!(
+        "<input type=\"hidden\" name=\"expected_mode\" value=\"{}\">\n",
+        mode.label()
+    ));
+    out.push_str("<fieldset><legend>Releaser mode</legend>\n");
+    for candidate in [
+        freshcrab::releaser::ReleaserMode::Disabled,
+        freshcrab::releaser::ReleaserMode::DryRun,
+        freshcrab::releaser::ReleaserMode::Live,
+    ] {
+        out.push_str(&format!(
+            "<label><input type=\"radio\" name=\"mode\" value=\"{0}\" required{1}> {0} — {2}</label>\n",
+            candidate.label(),
+            if candidate == mode { " checked" } else { "" },
+            freshcrab::releaser::execution_wording(candidate),
+        ));
+    }
+    out.push_str("</fieldset>\n");
+    out.push_str(
+        "<label>Confirm live switch: type <code translate=\"no\">live</code> \
+         <input type=\"text\" name=\"confirm\" autocomplete=\"off\"></label>\n",
+    );
+    out.push_str(
+        "<p>Loopback dashboard only. The daemon token stays on the server and is never entered here.</p>\n",
+    );
+    out.push_str(
+        "<button type=\"submit\" disabled>Switch mode</button> <span data-result role=\"status\"></span>\n</form>\n",
+    );
+    out.push_str(MUTATION_SCRIPT);
+    out.push_str("</section>\n");
     out
 }
 
@@ -1902,7 +2070,7 @@ pub fn render_item(
 /// passwordless whether or not a password is configured.
 fn mutation_auth_html(action: &str) -> String {
     format!(
-        "<p>{action} needs the loopback dashboard, or dashboard sign-in when a password is configured; a signed-in remote connection opens it. Scope, update-check and worker controls stay loopback-only. The daemon token stays on the server and is never entered here.</p>\n"
+        "<p>{action} needs the loopback dashboard, or dashboard sign-in when a password is configured; a signed-in remote connection opens it. Scope, update-check, worker controls and the releaser mode switch stay loopback-only. The daemon token stays on the server and is never entered here.</p>\n"
     )
 }
 
@@ -1946,7 +2114,8 @@ fn priority_html(handle: &str, current: Priority, overridden: bool) -> String {
 }
 
 /// The submit script shared by the mutation forms (the
-/// decision forms and the priority form): POST the form
+/// decision forms, the priority form, and the releaser
+/// mode switch form): POST the form
 /// fields as JSON to the form's endpoint, with the session
 /// CSRF token header when the page carries one. The form
 /// posts (never GETs), and the submit button starts disabled
@@ -1959,7 +2128,10 @@ fn priority_html(handle: &str, current: Priority, overridden: bool) -> String {
 /// namespace-mismatch 409 names the restart), a priority
 /// change only when the read-back
 /// `effective` priority is the one submitted and no warning
-/// rides along. A decision form whose revision is missing
+/// rides along. A network error is unknown, never a
+/// refusal: the daemon may have acted before the answer
+/// was lost, so the wording says to reload and check
+/// before retrying. A decision form whose revision is missing
 /// or empty never submits: empty fields drop out of the
 /// serialized body, so posting would record the decision
 /// without its binding. Each section binds only its own
@@ -1967,7 +2139,7 @@ fn priority_html(handle: &str, current: Priority, overridden: bool) -> String {
 /// page cannot attach duplicate submit handlers.
 const MUTATION_SCRIPT: &str = r#"<script>
 var mutationSection = document.currentScript && document.currentScript.closest("section");
-(mutationSection ? mutationSection.querySelectorAll("form[data-decide], form[data-priority]") : []).forEach(function (form) {
+(mutationSection ? mutationSection.querySelectorAll("form[data-decide], form[data-priority], form[data-role-mode]") : []).forEach(function (form) {
   if (form.dataset.mutationBound) return;
   form.dataset.mutationBound = "true";
   form.addEventListener("submit", function (event) {
@@ -1975,7 +2147,8 @@ var mutationSection = document.currentScript && document.currentScript.closest("
     var result = form.querySelector("[data-result]");
     var button = form.querySelector("button[type=submit]");
     var priority = form.dataset.priority;
-    if (!priority) {
+    var roleMode = form.dataset.roleMode;
+    if (!priority && !roleMode) {
       var revisionInput = form.querySelector("[name=decision_revision]");
       if (!revisionInput || !revisionInput.value.trim()) {
         result.textContent = "This form carries no decision binding; the decision was not recorded. Reload the page to see the current question.";
@@ -1988,15 +2161,24 @@ var mutationSection = document.currentScript && document.currentScript.closest("
     var headers = { "Content-Type": "application/json" };
     var csrf = document.querySelector('meta[name="csrf-token"]');
     if (csrf) headers["X-CSRF-Token"] = csrf.content;
-    result.textContent = priority ? "Saving…" : "Recording…";
+    result.textContent = priority || roleMode ? "Saving…" : "Recording…";
     button.disabled = true;
     button.setAttribute("aria-busy", "true");
-    fetch(priority || form.dataset.decide, {
+    fetch(priority || roleMode || form.dataset.decide, {
       method: "POST",
       headers: headers,
       body: JSON.stringify(body)
     }).then(function (response) {
       return response.json().catch(function () { return null; }).then(function (data) {
+        if (roleMode) {
+          if (response.ok && data && data.mode === body.mode) { window.location.reload(); return; }
+          button.removeAttribute("aria-busy");
+          button.disabled = false;
+          result.textContent = response.ok
+            ? "The daemon answered without confirming the mode switch; reload the page to check."
+            : "Refused (" + response.status + "): the releaser mode was not changed. Reload the page and try again.";
+          return;
+        }
         if (priority) {
           if (response.ok && data && data.effective === body.priority && !data.warning) { window.location.reload(); return; }
           button.removeAttribute("aria-busy");
@@ -2040,9 +2222,11 @@ var mutationSection = document.currentScript && document.currentScript.closest("
     }).catch(function () {
       button.removeAttribute("aria-busy");
       button.disabled = false;
-      result.textContent = priority
-        ? "The daemon could not be reached; the priority was not changed."
-        : "The daemon could not be reached; the decision was not recorded.";
+      result.textContent = roleMode
+        ? "The daemon could not be reached; whether the releaser mode changed is unknown. Reload the page to check before retrying."
+        : priority
+          ? "The daemon could not be reached; whether the priority changed is unknown. Reload the page to check before retrying."
+          : "The daemon could not be reached; whether the decision was recorded is unknown. Reload the page to check before retrying.";
     });
   });
   form.querySelector("button[type=submit]").disabled = false;
@@ -2537,8 +2721,8 @@ mod releaser_tab_tests {
 
     #[test]
     fn releaser_tab_states_mode_and_execution() {
-        let section = render_releaser_section(&Config::default(), None);
-        assert!(section.contains("<h2>Releaser</h2>"), "{section}");
+        let section = render_roles_section(&Config::default(), None, false);
+        assert!(section.contains("<h2>Roles</h2>"), "{section}");
         assert!(
             section.contains("<dt>Mode</dt><dd>disabled</dd>"),
             "{section}"
@@ -2556,7 +2740,7 @@ mod releaser_tab_tests {
             ..Config::default()
         };
         let empty = ReleaserAuditDto::from_trail(Ok(Vec::new()));
-        let section = render_releaser_section(&config, Some(&empty));
+        let section = render_roles_section(&config, Some(&empty), false);
         assert!(
             section.contains("<dt>Mode</dt><dd>dry-run</dd>"),
             "{section}"
@@ -2570,7 +2754,7 @@ mod releaser_tab_tests {
             releaser_mode: freshcrab::releaser::ReleaserMode::Live,
             ..Config::default()
         };
-        let section = render_releaser_section(&config, Some(&empty));
+        let section = render_roles_section(&config, Some(&empty), false);
         assert!(
             section.contains("gate-passing accept, decline, supersede, rebuild execute"),
             "{section}"
@@ -2578,9 +2762,131 @@ mod releaser_tab_tests {
     }
 
     #[test]
+    fn roles_section_states_three_roles_and_switch_form_only_loopback() {
+        let config = Config {
+            dry_run: false,
+            report_only: false,
+            review_comment_stage: true,
+            releaser_mode: freshcrab::releaser::ReleaserMode::DryRun,
+            ..Config::default()
+        };
+        let section = render_roles_section(&config, None, true);
+        for needle in [
+            "<h2>Roles</h2>",
+            "updater",
+            "live (files updates)",
+            "maintainer",
+            "comment stage on",
+            "releaser",
+            "<dt>Mode</dt><dd>dry-run</dd>",
+            "dry-run only (would-do, no writes)",
+            "data-role-mode=\"/api/roles/releaser-mode\"",
+            "name=\"expected_mode\" value=\"dry-run\"",
+            "name=\"confirm\"",
+        ] {
+            assert!(section.contains(needle), "missing {needle} in {section}");
+        }
+        let remote = render_roles_section(&config, None, false);
+        assert!(!remote.contains("data-role-mode"), "{remote}");
+        assert!(remote.contains("Loopback dashboard only"), "{remote}");
+        // No stage on and kill switch read honestly.
+        let idle = render_roles_section(&Config::default(), None, false);
+        assert!(idle.contains("no review stage enabled"), "{idle}");
+        let killed = Config {
+            kill_switch: true,
+            ..Config::default()
+        };
+        let section = render_roles_section(&killed, None, false);
+        assert!(section.contains("paused (kill switch)"), "{section}");
+    }
+
+    #[test]
+    fn maintainer_state_names_report_only_and_misordered_stages() {
+        let base = Config {
+            dry_run: false,
+            report_only: false,
+            review_comment_stage: true,
+            ..Config::default()
+        };
+        assert_eq!(maintainer_state(&base), "comment stage on");
+        let report_only = Config {
+            report_only: true,
+            ..base.clone()
+        };
+        let state = maintainer_state(&report_only);
+        assert!(state.contains("report-only"), "{state}");
+        assert!(state.contains("comment stage on"), "{state}");
+        assert!(state.contains("reviewer writes suppressed"), "{state}");
+        // Accept on with comment/request-changes off is
+        // misordered, never a plain "accept stage on".
+        let misordered = Config {
+            review_comment_stage: false,
+            review_accept_stage: true,
+            ..base.clone()
+        };
+        let state = maintainer_state(&misordered);
+        assert!(state.contains("misordered"), "{state}");
+        assert!(
+            state.contains("accept stage on but comment stage off"),
+            "{state}"
+        );
+        // Request-changes on, comment off, report-only too:
+        // both facts stand.
+        let both = Config {
+            report_only: true,
+            review_comment_stage: false,
+            review_request_changes_stage: true,
+            ..base
+        };
+        let state = maintainer_state(&both);
+        assert!(state.contains("misordered"), "{state}");
+        assert!(
+            state.contains("request-changes stage on but comment stage off"),
+            "{state}"
+        );
+        assert!(state.contains("report-only"), "{state}");
+    }
+
+    #[test]
+    fn releaser_live_wording_names_caps_and_network_error_is_unknown() {
+        let config = Config {
+            releaser_mode: freshcrab::releaser::ReleaserMode::Live,
+            ..Config::default()
+        };
+        let section = render_roles_section(&config, None, true);
+        for cap in [
+            "kill switch",
+            "global dry-run",
+            "missing `--live`",
+            "report-only",
+            "testing",
+        ] {
+            assert!(section.contains(cap), "missing cap {cap} in {section}");
+        }
+        // A network error can land after the daemon acted:
+        // the outcome is unknown, never "was not changed".
+        assert!(
+            section.contains("whether the releaser mode changed is unknown"),
+            "{section}"
+        );
+        assert!(
+            !section.contains("could not be reached; the releaser mode was not changed"),
+            "{section}"
+        );
+        assert!(
+            section.contains("whether the priority changed is unknown"),
+            "{section}"
+        );
+        assert!(
+            section.contains("whether the decision was recorded is unknown"),
+            "{section}"
+        );
+    }
+
+    #[test]
     fn releaser_tab_lists_decisions_escaped_and_names_unreadable() {
         let audit = ReleaserAuditDto::from_trail(Ok(vec![audit_record()]));
-        let section = render_releaser_section(&Config::default(), Some(&audit));
+        let section = render_roles_section(&Config::default(), Some(&audit), false);
         assert!(
             section.contains("1 recorded decision(s), newest first."),
             "{section}"
@@ -2606,14 +2912,14 @@ mod releaser_tab_tests {
             records: vec![audit_record()],
             error: None,
         };
-        let section = render_releaser_section(&Config::default(), Some(&audit));
+        let section = render_roles_section(&Config::default(), Some(&audit), false);
         assert!(
             section.contains("Showing the latest 1 of 51 recorded decision(s), newest first."),
             "{section}"
         );
         // Unreadable never reads as empty.
         let audit = ReleaserAuditDto::from_trail(Err("torn".to_string()));
-        let section = render_releaser_section(&Config::default(), Some(&audit));
+        let section = render_roles_section(&Config::default(), Some(&audit), false);
         assert!(
             section.contains("Audit trail unreadable: releaser audit trail unreadable."),
             "{section}"
@@ -2681,7 +2987,7 @@ mod releaser_tab_tests {
                 "<mark>bad</mark>",
             ),
         ]));
-        let section = render_releaser_section(&Config::default(), Some(&audit));
+        let section = render_roles_section(&Config::default(), Some(&audit), false);
         let missing: Vec<&str> = [
             "accept request &lt;b&gt;accept&lt;/b&gt;",
             "supersede request &lt;i&gt;old&lt;/i&gt; with &lt;u&gt;new&lt;/u&gt;",

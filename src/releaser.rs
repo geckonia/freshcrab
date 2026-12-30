@@ -1460,16 +1460,29 @@ pub fn audit_status_line(trail: &Result<Vec<AuditRecord>, String>) -> String {
     }
 }
 
+/// What execution does under a mode, stated plainly and
+/// shared by the CLI status section and the dashboard
+/// Roles tab. Live names its caps: the mode alone never
+/// executes while a cap holds, so the wording must not
+/// read as unconditional execution.
+pub fn execution_wording(mode: ReleaserMode) -> &'static str {
+    match mode {
+        ReleaserMode::Disabled => "refused (role disabled)",
+        ReleaserMode::DryRun => "dry-run only (would-do, no writes)",
+        ReleaserMode::Live => {
+            "live (gate-passing accept, decline, supersede, rebuild execute \
+             unless capped: kill switch refuses; global dry-run or missing \
+             `--live`, report-only, and testing cap at dry-run)"
+        }
+    }
+}
+
 /// The status section for the role: the configured mode
 /// and what execution does under it, stated plainly. The
 /// section renders under every mode, disabled included,
 /// so a missing releaser never reads as a missing section.
 pub fn status_section(mode: ReleaserMode) -> String {
-    let execution = match mode {
-        ReleaserMode::Disabled => "refused (role disabled)",
-        ReleaserMode::DryRun => "dry-run only (would-do, no writes)",
-        ReleaserMode::Live => "live (gate-passing accept, decline, supersede, rebuild execute)",
-    };
+    let execution = execution_wording(mode);
     format!(
         "== releaser ==\nrole: {}\nmode: {}\nexecution: {execution}\ndecisions: accept, decline, supersede, rebuild (typed, gate-bound, audited)\n",
         Role::Releaser.label(),
@@ -2305,6 +2318,15 @@ mod tests {
         let section = status_section(ReleaserMode::Live);
         assert!(section.contains("mode: live\n"), "{section}");
         assert!(section.contains("gate-passing accept"), "{section}");
+        for cap in [
+            "kill switch",
+            "global dry-run",
+            "missing `--live`",
+            "report-only",
+            "testing",
+        ] {
+            assert!(section.contains(cap), "missing cap {cap} in {section}");
+        }
         assert!(section.contains("gate-bound, audited"), "{section}");
     }
 

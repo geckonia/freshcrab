@@ -1638,7 +1638,7 @@ pub const DASHBOARD_TABS: &[(&str, &str)] = &[
     ("in-progress", "In progress"),
     ("parked", "Parked"),
     ("orphaned", "Orphaned"),
-    ("releaser", "Releaser"),
+    ("releaser", "Roles"),
 ];
 pub const QUEUE_FILTER_VALUES: &[&str] = &["updater", "reviewer", "submitter", "hotfix", "cleanup"];
 /// The kind values the dashboard filter offers.

@@ -16,9 +16,10 @@
 //! `/api/activity` JSON handlers, `GET /api/scope`, and the mutations
 //! (`POST /api/priority`, `/api/decide`, `/api/review-decide`,
 //! `/api/update-check`, `/api/item/cancel`, `/api/item/retry`,
-//! `/api/scope/preview`, `/api/scope/apply`)
+//! `/api/scope/preview`, `/api/scope/apply`,
+//! `/api/roles/releaser-mode`)
 //! with their peer rules (loopback-or-bearer-token for
-//! priority/decide/review-decide, loopback-caller-only for update-check, worker-control and scope, attested by token plus protocol header across a bridge), `application/json`
+//! priority/decide/review-decide, loopback-caller-only for update-check, worker-control, scope and the releaser role switch, attested by token plus protocol header across a bridge), `application/json`
 //! requirement, audit lines, and coordinated disk writes
 //! while a cycle holds the queue lock: a mutation lands
 //! through the same guarded-save path the CLI operator
@@ -88,6 +89,7 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
+mod role_switch;
 mod run_controls;
 
 use arc_swap::ArcSwap;

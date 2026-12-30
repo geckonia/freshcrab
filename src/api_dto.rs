@@ -30,7 +30,8 @@
 //! bearer token (`FRESHCRAB_API_TOKEN[_FILE]`, unset means
 //! loopback-only; an unknown peer is non-loopback) for
 //! priority/decide/review-decide; update-check, worker-control
-//! cancel/retry and scope read/preview/apply are loopback-only:
+//! cancel/retry, scope read/preview/apply and the releaser
+//! mode switch are loopback-only:
 //! a loopback peer with no credential, or the UI attesting a
 //! validated loopback caller with the server-side token plus
 //! the route protocol header. The UI enforces the edge half
@@ -52,20 +53,23 @@
 //! every mutation (`POST /api/priority`, `/api/decide`,
 //! `/api/review-decide`, `/api/update-check`,
 //! `/api/item/cancel`, `/api/item/retry`, `/api/scope/preview`,
-//! `/api/scope/apply`), both hops also reject a supplied
+//! `/api/scope/apply`, `/api/roles/releaser-mode`), both hops
+//! also reject a supplied
 //! `Sec-Fetch-Site` other than `same-origin` and a browser
 //! `Origin` that is not the UI's own (loopback UI for a
 //! loopback peer without dashboard auth; same-origin
 //! `Origin`/`Host` under any `Host` with it, the public-Host
-//! reverse-proxy shape); scope, update-check and worker
-//! control keep the local-`Host` rules either way, so the
+//! reverse-proxy shape); scope, update-check, worker
+//! control and the role switch keep the local-`Host` rules
+//! either way, so the
 //! browser shape cannot use them through that proxy. A
 //! client with no `Origin` passes that gate. Browser reads
 //! from a loopback peer face the same origin rule, so a
 //! cross-site deep link through the proxy refuses there. The
 //! UI adds `Freshcrab-Update-Check: v1` after validating an
 //! update-check caller and the worker-control protocol header
-//! after validating a cancel/retry caller; the daemon
+//! after validating a cancel/retry or role-switch caller;
+//! the daemon
 //! requires exactly one such header on each of those routes,
 //! so a proxy that omits either fails closed.
 //!
@@ -822,6 +826,18 @@ pub struct ConfigViewDto {
     /// as disabled, the refuse-by-default mode.
     #[serde(default)]
     pub releaser_mode: crate::releaser::ReleaserMode,
+    /// The maintainer review stages as effectively loaded
+    /// (a reload may turn a stage off, never on): the Roles
+    /// tab states which stages run. Omitted (an older
+    /// daemon) decodes as off, the refuse-by-default stage.
+    #[serde(default)]
+    pub review_comment_stage: bool,
+    #[serde(default)]
+    pub review_request_changes_stage: bool,
+    #[serde(default)]
+    pub review_accept_stage: bool,
+    #[serde(default)]
+    pub review_follow_up_stage: bool,
 }
 
 /// The instance-scan result, resolved daemon-side where the
@@ -1079,6 +1095,37 @@ pub struct PriorityResponse {
     /// override is stored and warns, never refuses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+}
+
+/// `POST /api/roles/releaser-mode` request: switch the
+/// releaser role mode from the loopback dashboard. `mode`
+/// and `expected_mode` are the mode labels the handler
+/// parses (`ReleaserMode::parse`) — an unknown word is a
+/// 400, never a guess. `expected_mode` binds the switch to
+/// the mode the operator saw; a boundary that moved since
+/// refuses stale. `confirm` must be exactly `live` when
+/// switching toward live; toward safer it is not read.
+/// Unknown and duplicate fields refuse, and a
+/// present-but-null confirm is malformed, never absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaserModeRequest {
+    pub mode: String,
+    pub expected_mode: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub confirm: Option<String>,
+}
+
+/// `POST /api/roles/releaser-mode` response, after the
+/// config persist and boundary switch both landed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaserModeResponse {
+    pub mode: crate::releaser::ReleaserMode,
+    pub previous_mode: crate::releaser::ReleaserMode,
 }
 
 /// `POST /api/decide` request: record a human decision on an
@@ -1919,6 +1966,8 @@ mod coverage_tests {
         }))
         .unwrap();
         assert_eq!(view.releaser_mode, crate::releaser::ReleaserMode::Disabled);
+        // Omitted review stages decode off the same way.
+        assert!(!view.review_comment_stage && !view.review_accept_stage);
         let mut value = serde_json::to_value(&view).unwrap();
         value["releaser_mode"] = serde_json::json!("dry-run");
         let view: ConfigViewDto = serde_json::from_value(value).unwrap();

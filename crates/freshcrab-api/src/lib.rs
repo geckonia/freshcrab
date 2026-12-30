@@ -193,6 +193,10 @@ mod tests {
                 testing: false,
                 mode: OperatingMode::DryRun,
                 releaser_mode: freshcrab::releaser::ReleaserMode::Disabled,
+                review_comment_stage: true,
+                review_request_changes_stage: false,
+                review_accept_stage: false,
+                review_follow_up_stage: false,
             },
             instances: InstancesDto {
                 present: Some(BTreeSet::from([

@@ -924,6 +924,70 @@ pub fn set_priority_override(
     Ok(priority)
 }
 
+/// Upsert the top-level `releaser_mode:` line in config file
+/// text, preserving every other line and a trailing comment
+/// on the replaced line; append the key when absent. Text
+/// only: the caller validates the result with
+/// `load_config_text`, exactly like
+/// [`upsert_priority_override`]. An indented occurrence (a
+/// subkey of another section) never matches.
+pub fn upsert_releaser_mode(text: &str, mode: ReleaserMode) -> String {
+    let entry = format!("releaser_mode: {}", mode.label());
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let found = lines.iter().position(|line| {
+        !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && match strip_comment(line).split_once(':') {
+                Some((key, _)) => key.trim() == "releaser_mode",
+                None => false,
+            }
+    });
+    match found {
+        Some(i) => {
+            let stripped_len = strip_comment(&lines[i]).len();
+            let comment = lines[i][stripped_len..].to_string();
+            lines[i] = format!("{entry}{comment}");
+        }
+        None => {
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines.push(entry);
+        }
+    }
+    join_config_lines(&lines)
+}
+
+/// Store the releaser mode in the config file at `path`:
+/// read, upsert, validate, read back, atomic write — the
+/// [`set_priority_override`] sequence, so the role-switch
+/// endpoint persists exactly what a hand edit would, and a
+/// config that does not validate (before or after the
+/// upsert) refuses without touching the file. Returns the
+/// stored mode.
+pub fn set_releaser_mode(
+    path: &std::path::Path,
+    mode: ReleaserMode,
+) -> Result<ReleaserMode, ConfigError> {
+    read_editable_config(path)
+        .map_err(|e| ConfigError(format!("cannot read config file {path:?}: {e}")))?;
+    let _guard = crate::atomic::guard_lock(path).map_err(ConfigError)?;
+    let text = read_editable_config(path)
+        .map_err(|e| ConfigError(format!("cannot read config file {path:?}: {e}")))?;
+    load_config_text(&text)?;
+    let updated = upsert_releaser_mode(&text, mode);
+    let config = load_config_text(&updated)
+        .map_err(|e| ConfigError(format!("role switch would leave the config invalid: {e}")))?;
+    if config.releaser_mode != mode {
+        return Err(ConfigError(
+            "role switch would leave the releaser at another mode: refusing to write".to_string(),
+        ));
+    }
+    replace_config(path, &text, &updated)
+        .map_err(|e| ConfigError(format!("cannot write config file {path:?}: {e}")))?;
+    Ok(mode)
+}
+
 pub(crate) fn open_config_file(
     path: &std::path::Path,
     write: bool,
@@ -2513,7 +2577,14 @@ pub(crate) fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, Co
 /// review stage — takes a restart, where the startup config
 /// and the explicit flag/env overrides are the operator's
 /// deliberate choice; a config file edit alone never flips a
-/// running daemon live. The target list is held the same way:
+/// running daemon live. The one exception is the releaser
+/// mode: the audited loopback operator switch
+/// (`SharedModeBoundary::operator_switch_releaser_mode`)
+/// persists the new mode to the config file and moves this
+/// boundary in the same locked step, so the file and the
+/// boundary can never disagree about which choice the
+/// operator made. The reload ratchet itself is unchanged:
+/// a file edit alone still cannot lift the mode. The target list is held the same way:
 /// switching the filing targets mid-run would strand queue
 /// entries keyed by target, so a reload naming other targets
 /// is refused and the startup targets stand. The Leap scope is
@@ -2838,6 +2909,66 @@ impl SharedModeBoundary {
             eprintln!("{line}");
         }
         refused
+    }
+}
+
+/// Why an operator releaser-mode switch refused. `Stale`
+/// and `ConfirmRequired` refuse before anything persists;
+/// `Persist` means the config write failed and the boundary
+/// did not move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaserModeSwitchError {
+    /// The boundary no longer holds the mode the operator
+    /// saw when deciding; re-read and decide again.
+    Stale { current: ReleaserMode },
+    /// Switching toward live needs the explicit confirm;
+    /// toward safer never does.
+    ConfirmRequired { current: ReleaserMode },
+    /// The config persist failed; detail for the audit log,
+    /// never the wire.
+    Persist(String),
+}
+
+impl SharedModeBoundary {
+    /// The boundary's current releaser mode: the authority
+    /// a switch binds its expected mode to, whatever a
+    /// cached config still says.
+    pub fn releaser_mode(&self) -> ReleaserMode {
+        self.lock().releaser_mode
+    }
+
+    /// The audited operator releaser-mode switch: the only
+    /// path that moves the boundary toward a less-safe
+    /// releaser mode without a restart. The expected mode
+    /// must still hold (a stale page refuses whole),
+    /// switching toward live requires `confirm_live`,
+    /// switching toward safer (or staying) never does, and
+    /// `persist` — the config-file write — runs under the
+    /// boundary lock before the boundary moves, so a reload
+    /// cannot interleave a ratchet between the file landing
+    /// and the boundary following it, and a failed persist
+    /// leaves the boundary exactly where it was. Returns
+    /// the previous mode for the audit line. A config file
+    /// edit alone still cannot do any of this: the reload
+    /// ratchet in `enforce`/`clamp_reload` is unchanged.
+    pub fn operator_switch_releaser_mode(
+        &self,
+        expected: ReleaserMode,
+        target: ReleaserMode,
+        confirm_live: bool,
+        persist: impl FnOnce() -> Result<(), String>,
+    ) -> Result<ReleaserMode, ReleaserModeSwitchError> {
+        let mut boundary = self.lock();
+        let current = boundary.releaser_mode;
+        if current != expected {
+            return Err(ReleaserModeSwitchError::Stale { current });
+        }
+        if target == ReleaserMode::Live && target.rank() > current.rank() && !confirm_live {
+            return Err(ReleaserModeSwitchError::ConfirmRequired { current });
+        }
+        persist().map_err(ReleaserModeSwitchError::Persist)?;
+        boundary.releaser_mode = target;
+        Ok(current)
     }
 }
 
