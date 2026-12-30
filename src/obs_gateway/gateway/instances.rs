@@ -514,6 +514,20 @@ impl PublicDisplayFile {
 pub struct SourceTree {
     pub files: BTreeMap<String, String>,
     pub srcmd5: Option<String>,
+    /// The expanded listing's files by name with their
+    /// source md5s, `Some` only when an expanded read was
+    /// binding-validated and the pin over it proved (the
+    /// bracketed capture in `list_source_tree`): the tree
+    /// the filing actually submits for a linked or serviced
+    /// package, whose plain listing names `_link`/`_service`
+    /// plus local overrides only. `None` when no expanded
+    /// identity is proved — an unproven expansion, or a
+    /// package that does not float, whose plain listing is
+    /// already the whole tree — so a consumer judging the
+    /// expanded names falls back to the plain listing and a
+    /// linked plain listing beside `None` stays unjudged,
+    /// never judged partial.
+    pub expanded_files: Option<BTreeMap<String, String>>,
     /// True when the package is linked or serviced: its
     /// expanded identity floats with the link target or the
     /// service result, so only a binding naming the expanded
@@ -523,6 +537,11 @@ pub struct SourceTree {
     /// whenever it is read.
     pub expansion_floats: bool,
 }
+
+/// One proven expanded identity: the expanded source md5
+/// and, for a floating package, the binding-validated
+/// expanded listing's entries.
+type ExpandedIdentity = (String, Option<BTreeMap<String, String>>);
 
 /// One Gitea branch listing with its head identity: the files
 /// by path with their blob SHAs, read at `head_sha`.
@@ -2102,8 +2121,8 @@ impl<'a> GeectlObsGateway<'a> {
     ) -> Result<SourceTree, GeectlError> {
         let mut listing = self.obs.list_files(project, package, rev, false)?;
         let expansion_floats = listing_expansion_floats(&listing);
-        let mut srcmd5 = self.expanded_srcmd5(project, package, &listing)?;
-        if expansion_floats && srcmd5.is_some() {
+        let mut identity = self.expanded_identity(project, package, &listing)?;
+        if expansion_floats && identity.is_some() {
             // Bracket the capture: the expanded identity floats
             // with the link target or the service result while
             // the plain listing stands still, so one expanded
@@ -2119,20 +2138,37 @@ impl<'a> GeectlObsGateway<'a> {
             // moved identity.
             let reread = self.obs.list_files(project, package, rev, false)?;
             let again = if reread == listing {
-                self.expanded_srcmd5(project, package, &reread)?
+                self.expanded_identity(project, package, &reread)?
             } else {
                 None
             };
-            if !matches!(
-                (&srcmd5, &again),
-                (Some(first), Some(second)) if first.eq_ignore_ascii_case(second)
-            ) {
-                srcmd5 = None;
-            }
+            identity = match (identity, again) {
+                (Some((first, first_files)), Some((second, second_files)))
+                    if first.eq_ignore_ascii_case(&second) =>
+                {
+                    // The expanded entries ride the pin only
+                    // when both bracket reads name the same
+                    // expanded tree: entries that move under
+                    // one identity are no proven listing,
+                    // whatever the pin says.
+                    let expanded_files = if first_files == second_files {
+                        first_files
+                    } else {
+                        None
+                    };
+                    Some((first, expanded_files))
+                }
+                _ => None,
+            };
             listing = reread;
         }
+        let (srcmd5, expanded_files) = match identity {
+            Some((srcmd5, expanded_files)) => (Some(srcmd5), expanded_files),
+            None => (None, None),
+        };
         Ok(SourceTree {
             srcmd5,
+            expanded_files,
             expansion_floats,
             files: listing
                 .entries
@@ -2142,8 +2178,12 @@ impl<'a> GeectlObsGateway<'a> {
         })
     }
 
-    /// The expanded source md5 of a plain listing, or `None`
-    /// when it cannot be proved. The plain listing's `srcmd5`
+    /// The expanded identity of a plain listing — its
+    /// expanded source md5 and, for a floating package, the
+    /// binding-validated expanded listing's entries — or
+    /// `None` when it cannot be proved. A package that does
+    /// not float carries no expanded entries: its plain
+    /// listing is the whole tree. The plain listing's `srcmd5`
     /// is the unexpanded revision: for a package with no link
     /// and no service that is also the expanded identity. A
     /// linked or serviced package reads its expanded identity
@@ -2153,12 +2193,12 @@ impl<'a> GeectlObsGateway<'a> {
     /// stamped moves the expanded md5 even though the plain
     /// listing (and the gate tree key over it) stands still.
     /// A broken link or an unsettled service proves nothing.
-    pub(crate) fn expanded_srcmd5(
+    pub(crate) fn expanded_identity(
         &self,
         project: &str,
         package: &str,
         listing: &geectl::obs::DirectoryListing,
-    ) -> Result<Option<String>, GeectlError> {
+    ) -> Result<Option<ExpandedIdentity>, GeectlError> {
         let Some(plain) = listing
             .srcmd5
             .as_deref()
@@ -2193,7 +2233,7 @@ impl<'a> GeectlObsGateway<'a> {
             return Ok(None);
         }
         if !listing_expansion_floats(listing) {
-            return Ok(Some(plain.to_string()));
+            return Ok(Some((plain.to_string(), None)));
         }
         // The plain listing itself must name the expanded
         // identity it is captured against: a `_link` with no
@@ -2264,7 +2304,13 @@ impl<'a> GeectlObsGateway<'a> {
         if !bound {
             return Ok(None);
         }
-        let expanded_srcmd5 = expanded.srcmd5.filter(|srcmd5| is_srcmd5_digest(srcmd5));
+        let Some(expanded_srcmd5) = expanded
+            .srcmd5
+            .as_deref()
+            .filter(|srcmd5| is_srcmd5_digest(srcmd5))
+        else {
+            return Ok(None);
+        };
         // Every expanded identity either listing carries —
         // the link's and the service's, plain and expanded —
         // must agree with the expanded identity: listings
@@ -2286,13 +2332,23 @@ impl<'a> GeectlObsGateway<'a> {
                 .and_then(|service| service.xsrcmd5.as_deref()),
             service.and_then(|service| service.xsrcmd5.as_deref()),
         ];
-        if expanded_identities.into_iter().flatten().any(|xsrcmd5| {
-            expanded_srcmd5
-                .as_deref()
-                .is_some_and(|srcmd5| !srcmd5.eq_ignore_ascii_case(xsrcmd5))
-        }) {
+        if expanded_identities
+            .into_iter()
+            .flatten()
+            .any(|xsrcmd5| !expanded_srcmd5.eq_ignore_ascii_case(xsrcmd5))
+        {
             return Ok(None);
         }
-        Ok(expanded_srcmd5)
+        let expanded_files = expanded
+            .entries
+            .iter()
+            .map(|file| {
+                (
+                    file.name.clone(),
+                    file.md5.clone().unwrap_or_else(|| "-".to_string()),
+                )
+            })
+            .collect();
+        Ok(Some((expanded_srcmd5.to_string(), Some(expanded_files))))
     }
 }

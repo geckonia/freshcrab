@@ -1079,6 +1079,18 @@ fn source_tree_pin_is_the_expanded_srcmd5_not_the_plain_listing() {
             "{label}: files stay the plain listing's: {:?}",
             tree.files
         );
+        // The binding-validated expanded entries ride the
+        // proven pin: the submitted tree's names, never the
+        // plain `_link` override view.
+        let expanded_files = tree
+            .expanded_files
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label}: proven expansion carries its entries"));
+        assert!(!expanded_files.contains_key("_link"), "{label}");
+        assert!(
+            expanded_files.contains_key("foo.spec") || expanded_files.contains_key("_service"),
+            "{label}: expanded entries: {expanded_files:?}"
+        );
     }
 }
 
@@ -1286,6 +1298,7 @@ fn source_tree_pin_is_none_when_expanded_binding_contradicts() {
         let gateway = GeectlObsGateway::new(&obs);
         let tree = gateway.source_tree("home:alice", "foo").unwrap();
         assert_eq!(tree.srcmd5, None, "{label}");
+        assert_eq!(tree.expanded_files, None, "{label}: no proven entries");
     }
 }
 
@@ -1373,6 +1386,7 @@ fn source_tree_pin_is_none_when_expansion_moves_during_capture() {
     let gateway = GeectlObsGateway::new(&obs);
     let tree = gateway.source_tree("home:alice", "foo").unwrap();
     assert_eq!(tree.srcmd5, None, "moved expansion carries no pin");
+    assert_eq!(tree.expanded_files, None, "moved expansion: no entries");
     assert!(tree.files.contains_key("_link"));
     // Expansion moves before the first expanded read: the
     // plain listing's linkinfo names the checked identity,
@@ -1423,6 +1437,12 @@ fn source_tree_pin_is_none_when_expansion_moves_during_capture() {
     let gateway = GeectlObsGateway::new(&obs);
     let tree = gateway.source_tree("home:alice", "foo").unwrap();
     assert_eq!(tree.srcmd5.as_deref(), Some(checked));
+    assert!(
+        tree.expanded_files
+            .as_ref()
+            .is_some_and(|files| files.contains_key("foo.spec")),
+        "stable expansion carries its entries"
+    );
     // Plain listing moves during capture: no pin, even
     // when the expansion stands still.
     let moved_plain = format!(
@@ -1539,6 +1559,7 @@ fn source_tree_binding_mismatch_carries_no_pin_but_transient_errors() {
         let gateway = GeectlObsGateway::new(&obs);
         let tree = gateway.source_tree("home:alice", "foo").unwrap();
         assert_eq!(tree.srcmd5, None, "{label}");
+        assert_eq!(tree.expanded_files, None, "{label}: mismatch, no entries");
     }
     let http = FakeHttpClient::new()
         .with(
@@ -1591,6 +1612,7 @@ fn source_tree_plain_package_pins_its_own_srcmd5() {
     let tree = gateway.source_tree("home:alice", "foo").unwrap();
     assert_eq!(tree.srcmd5.as_deref(), Some(plain));
     assert!(!tree.expansion_floats);
+    assert_eq!(tree.expanded_files, None, "plain tree needs no expansion");
     assert_eq!(tree.files.len(), 2);
 }
 

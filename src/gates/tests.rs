@@ -27,6 +27,7 @@ fn daemon_evidence<'a>(
 ) -> DaemonGateEvidence<'a> {
     DaemonGateEvidence {
         listing,
+        expanded_listing: None,
         local,
         // The base snapshot is the local snapshot itself:
         // same version, same holders, so the downgrade and
@@ -953,6 +954,74 @@ fn source_validator_linked_candidate_signing_reads_unknown() {
         matches!(&outcome, CheckOutcome::Unknown { reason }
             if reason.contains("candidate package's signing state")),
         "{outcome:?}"
+    );
+}
+
+#[test]
+fn source_validator_linked_candidate_judges_expanded_signing() {
+    // A linked candidate with a proven expanded listing
+    // judges the expanded names: both sides unsigned is a
+    // proven Pass, and signing the target carried but the
+    // expanded tree dropped refuses — the plain `_link`
+    // listing alone proved neither.
+    let (mut listing, local) = clean_listing_and_snapshot();
+    listing.insert("_link".to_string(), "l".repeat(32));
+    let expanded = clean_listing_and_snapshot().0;
+    let mut evidence = daemon_evidence(
+        &listing,
+        Some(&local),
+        CheckOutcome::Pass,
+        CheckOutcome::Pass,
+    );
+    evidence.expanded_listing = Some(&expanded);
+    assert_eq!(source_validator_outcome(&evidence), CheckOutcome::Pass);
+    let previous = SigningState::from_names(["foo.keyring", "foo-1.0.tar.gz.asc"], |_| {
+        Some(SIGNING_KEYRING.to_vec())
+    });
+    evidence.target_signing = Some(&previous);
+    let outcome = source_validator_outcome(&evidence);
+    assert!(
+        matches!(&outcome, CheckOutcome::Fail { reason }
+            if reason.contains("signing-keyring-dropped")
+                && reason.contains("signing-signature-dropped")),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn daemon_gate_source_binaries_judges_expanded_listing() {
+    // Linked plain listing, proven expanded listing: the
+    // scan judges the expanded names — clean passes, an
+    // expanded artifact fails named, and no proven
+    // expansion stays Unknown over the plain `_link`.
+    let (mut listing, local) = clean_listing_and_snapshot();
+    listing.insert("_link".to_string(), "l".repeat(32));
+    let clean_expanded = clean_listing_and_snapshot().0;
+    let mut artifact_expanded = clean_expanded.clone();
+    artifact_expanded.insert("libfoo.so".to_string(), "d".repeat(32));
+    let outcome = |expanded: Option<&BTreeMap<String, String>>| {
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.expanded_listing = expanded;
+        daemon_gate_outcomes(evidence, &daemon_go_leg(), &spec_notices_leg())
+            .into_iter()
+            .find(|result| result.check == GateCheck::SourceBinaries)
+            .expect("source-binaries leg")
+            .outcome
+    };
+    assert_eq!(outcome(Some(&clean_expanded)), CheckOutcome::Pass);
+    assert!(
+        matches!(outcome(Some(&artifact_expanded)),
+            CheckOutcome::Fail { reason } if reason.contains("libfoo.so")),
+        "expanded artifact fails"
+    );
+    assert!(
+        matches!(outcome(None), CheckOutcome::Unknown { .. }),
+        "unproven expansion stays Unknown"
     );
 }
 
@@ -2216,6 +2285,38 @@ fn spec_cleaner_exec_runs_in_the_staging_dir() {
     assert!(
         matches!(outcome, CheckOutcome::Fail { .. }),
         "cwd is the staging dir, so the tool saw foo.spec: {outcome:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn spec_cleaner_fail_reason_names_first_difference_bounded() {
+    // The refusal is actionable: the reason names the first
+    // line the pinned cleaner would add or change (the
+    // FIXME macro-Source lines a worker on another version
+    // never sees), bounded so a long line cannot mint a
+    // reason as large as the spec.
+    let (_dir, program) = scripted_spec_cleaner(
+        "printf '# FIXME: use macro %%s\\n' \"$(printf 'x%.0s' $(seq 1 300))\" >> \"$4\"\nexit 0",
+    );
+    let outcome = run_spec_cleaner(&program, "foo.spec", "Name: foo\nSource0: foo.tar.gz\n");
+    match &outcome {
+        CheckOutcome::Fail { reason } => {
+            assert!(reason.contains("first difference at line 3"), "{reason}");
+            assert!(reason.contains("# FIXME: use macro"), "{reason}");
+            assert!(reason.len() < 400, "bounded reason: {} chars", reason.len());
+            assert!(!reason.contains(&"x".repeat(200)), "{reason}");
+        }
+        other => panic!("expected Fail, got {other:?}"),
+    }
+    let (_dir, program) = scripted_spec_cleaner("printf 'Name: bar\\n' > \"$4\"\nexit 0");
+    let outcome = run_spec_cleaner(&program, "foo.spec", "Name: foo\n");
+    assert!(
+        matches!(&outcome, CheckOutcome::Fail { reason }
+            if reason.contains("first difference at line 1")
+                && reason.contains("- \"Name: foo\"")
+                && reason.contains("+ \"Name: bar\"")),
+        "{outcome:?}"
     );
 }
 

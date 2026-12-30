@@ -2757,6 +2757,19 @@ pub struct FakeObsGateway {
     /// or `_service` entry, so the plain files can still
     /// agree) pin the pinned leg here.
     pub source_expansion_floats_by_rev: BTreeMap<(String, String, String), bool>,
+    /// The expanded listing `source_tree` reports, by
+    /// (project, package): `Some` entries model a
+    /// binding-validated expanded read with a proven pin,
+    /// so the fake reports them only beside a proven
+    /// `source_srcmd5` and `source_expansion_floats`, like
+    /// production. Absent keys and `None` model an
+    /// unproven expansion.
+    pub source_expanded_files_by_key: BTreeMap<(String, String), Option<BTreeMap<String, String>>>,
+    /// The expanded listing `source_tree_at_rev` reports
+    /// per (project, package, rev); absent keys fall back
+    /// to `source_expanded_files_by_key`.
+    pub source_expanded_files_by_rev:
+        BTreeMap<(String, String, String), Option<BTreeMap<String, String>>>,
     /// The head commit `gitea_branch_tree` reports.
     pub gitea_head_sha: String,
     /// Payloads `file_submit` was called with, in call order.
@@ -3033,6 +3046,8 @@ impl FakeObsGateway {
             source_srcmd5_by_rev: BTreeMap::new(),
             source_expansion_floats: false,
             source_expansion_floats_by_rev: BTreeMap::new(),
+            source_expanded_files_by_key: BTreeMap::new(),
+            source_expanded_files_by_rev: BTreeMap::new(),
             gitea_head_sha: TEST_GITEA_HEAD_SHA.to_string(),
             file_submit_payloads: std::cell::RefCell::new(Vec::new()),
             source_files_at_rev_err_by_key: BTreeMap::new(),
@@ -4005,9 +4020,18 @@ impl ObsGateway for FakeObsGateway {
             .borrow_mut()
             .pop_front()
             .unwrap_or_else(|| self.source_srcmd5.clone());
+        let expanded_files = if srcmd5.is_some() && self.source_expansion_floats {
+            self.source_expanded_files_by_key
+                .get(&(project.to_string(), package.to_string()))
+                .cloned()
+                .flatten()
+        } else {
+            None
+        };
         Ok(crate::obs_gateway::SourceTree {
             files: self.source_files(project, package)?,
             srcmd5,
+            expanded_files,
             expansion_floats: self.source_expansion_floats,
         })
     }
@@ -4023,14 +4047,29 @@ impl ObsGateway for FakeObsGateway {
             .get(&(project.to_string(), package.to_string(), rev.to_string()))
             .cloned()
             .unwrap_or_else(|| self.source_srcmd5.clone());
+        let expansion_floats = self
+            .source_expansion_floats_by_rev
+            .get(&(project.to_string(), package.to_string(), rev.to_string()))
+            .copied()
+            .unwrap_or(self.source_expansion_floats);
+        let expanded_files = if srcmd5.is_some() && expansion_floats {
+            self.source_expanded_files_by_rev
+                .get(&(project.to_string(), package.to_string(), rev.to_string()))
+                .cloned()
+                .unwrap_or_else(|| {
+                    self.source_expanded_files_by_key
+                        .get(&(project.to_string(), package.to_string()))
+                        .cloned()
+                        .flatten()
+                })
+        } else {
+            None
+        };
         Ok(crate::obs_gateway::SourceTree {
             files: self.source_files_at_rev(project, package, rev)?,
             srcmd5,
-            expansion_floats: self
-                .source_expansion_floats_by_rev
-                .get(&(project.to_string(), package.to_string(), rev.to_string()))
-                .copied()
-                .unwrap_or(self.source_expansion_floats),
+            expanded_files,
+            expansion_floats,
         })
     }
 
