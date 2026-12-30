@@ -1,3 +1,6 @@
+use super::changes::{
+    forward_ownership, set_submitter_retry, strip_proven_dead_package_maintainers,
+};
 use super::*;
 use crate::obs_gateway::FakeObsGateway;
 use crate::queue::{DedupChecks, HandoffDecision, HandoffKind, HandoffProgress, HandoffRecord};
@@ -5836,6 +5839,160 @@ fn forward_builder_dead_package_maintainer_opens_project_leg() {
     });
     let gate = build(&gateway, vec![both]);
     assert!(gate.package_has_any_maintainer, "gate was: {gate:?}");
+}
+
+#[test]
+fn submitter_forward_ownership_guard_and_git_maintainers() {
+    let owner = |login: &str| geectl::obs::Owner {
+        root_project: "openSUSE:Factory".to_string(),
+        project: "devel:languages:python".to_string(),
+        package: Some("foo".to_string()),
+        persons: vec![geectl::obs::NamedRole {
+            name: login.to_string(),
+            role: "maintainer".to_string(),
+            email: None,
+            realname: None,
+        }],
+        groups: Vec::new(),
+    };
+    // No devel package, or already in Factory: ownership
+    // passes without reading any holder.
+    for (devel_exists, in_factory) in [(false, false), (true, true)] {
+        let gateway = FakeObsGateway::new();
+        let outcome = forward_ownership(
+            &gateway,
+            &[owner("ghost")],
+            "foo",
+            "alice",
+            devel_exists,
+            in_factory,
+            &[],
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, ForwardOwnership::Pass),
+            "devel_exists={devel_exists} in_factory={in_factory}: {outcome:?}"
+        );
+        assert_eq!(gateway.person_calls.get(), 0);
+    }
+    // Git-file maintainers count as package maintainers: the
+    // acting login named there passes ownership.
+    let gateway = FakeObsGateway::new();
+    let mut bugowner = owner("alice");
+    bugowner.persons[0].role = "bugowner".to_string();
+    let outcome = forward_ownership(
+        &gateway,
+        &[bugowner],
+        "foo",
+        "alice",
+        true,
+        false,
+        &["alice".to_string()],
+    )
+    .unwrap();
+    assert!(matches!(outcome, ForwardOwnership::Pass), "{outcome:?}");
+}
+
+#[test]
+fn submitter_strip_dead_maintainers_ignores_bugowners() {
+    // A live bugowner (person or group) is not a maintainer
+    // holder: beside a proven-dead maintainer, the strip
+    // still removes the maintainer and keeps the bugowners.
+    let mut gateway = FakeObsGateway::new();
+    gateway.persons.insert(
+        "bob".to_string(),
+        Ok(geectl::obs::Person {
+            login: "bob".to_string(),
+            email: None,
+            realname: None,
+            state: "confirmed".to_string(),
+        }),
+    );
+    gateway.group_members = Ok(vec!["bob".to_string()]);
+    let role = |name: &str, role: &str| geectl::obs::NamedRole {
+        name: name.to_string(),
+        role: role.to_string(),
+        email: None,
+        realname: None,
+    };
+    let mut owners = vec![geectl::obs::Owner {
+        root_project: "openSUSE:Factory".to_string(),
+        project: "devel:languages:python".to_string(),
+        package: Some("foo".to_string()),
+        persons: vec![role("ghost", "maintainer"), role("bob", "bugowner")],
+        groups: vec![role("team", "bugowner")],
+    }];
+    let mut git = Vec::new();
+    strip_proven_dead_package_maintainers(&gateway, "foo", "alice", &mut owners, &mut git).unwrap();
+    assert_eq!(
+        owners[0]
+            .persons
+            .iter()
+            .map(|r| (r.name.as_str(), r.role.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("bob", "bugowner")]
+    );
+    assert_eq!(owners[0].groups.len(), 1);
+    assert_eq!(owners[0].groups[0].role, "bugowner");
+}
+
+#[test]
+fn submitter_expand_auth_failure_propagates() {
+    // An auth failure reading a group is never an unread
+    // holder: both expansion legs propagate it.
+    let mut gateway = FakeObsGateway::new();
+    gateway.group_members = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
+    let owners = vec![geectl::obs::Owner {
+        root_project: "openSUSE:Factory".to_string(),
+        project: "devel:languages:python".to_string(),
+        package: Some("foo".to_string()),
+        persons: Vec::new(),
+        groups: vec![geectl::obs::NamedRole {
+            name: "team".to_string(),
+            role: "maintainer".to_string(),
+            email: None,
+            realname: None,
+        }],
+    }];
+    let err = expand_owners(&gateway, owners).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::AuthFailed);
+    let err = expand_maintainers(&gateway, &["@team".to_string()]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::AuthFailed);
+}
+
+#[test]
+fn submitter_retry_backoff_is_one_delay_from_now() {
+    let dry = live();
+    let mut queue = test_queue();
+    queue.reviews_mut().push(forward_record());
+    let candidate = ForwardCandidate {
+        instance: "default".to_string(),
+        reference: "obs:1001".to_string(),
+        package: "foo".to_string(),
+        factory_package: "foo".to_string(),
+        mapping: MappingCheck::Unconfirmed,
+        devel_project: String::new(),
+        binding_head: None,
+        fingerprint: String::new(),
+        hold: false,
+        approver: None,
+        review_id: None,
+        snapshot: None,
+        head: None,
+    };
+    let before = now_unix();
+    set_submitter_retry(&mut queue, &candidate, "deferred", &dry).unwrap();
+    let after = now_unix();
+    let until: u64 = queue.reviews()[0]
+        .submitter_retry_after
+        .as_deref()
+        .expect("retry recorded")
+        .parse()
+        .unwrap();
+    assert!(
+        (before + RETRY_DELAY_SECS..=after + RETRY_DELAY_SECS).contains(&until),
+        "until {until} not one delay from {before}..={after}"
+    );
 }
 
 #[test]
