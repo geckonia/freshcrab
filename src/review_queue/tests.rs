@@ -15778,6 +15778,30 @@ fn parse_diff_text_checks_no_false_positives() {
         vec!["check-weakened"],
         "{readded_masked:?}"
     );
+    // A moved %check re-added in one hunk stays re-added when a
+    // later unrelated hunk follows.
+    let moved_check = parse_diff(
+        "diff --git a/foo.spec b/foo.spec\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,6 +1,6 @@\n Name: foo\n-%check\n-pytest\n+%check\n+pytest\n %files\n@@ -10,3 +10,3 @@\n %changelog\n-* old\n+* new\n",
+    );
+    assert!(moved_check.text_checks.is_empty(), "{moved_check:?}");
+    // A changelog URL ending in .patch is not a local patch claim.
+    let url_claim = parse_diff(
+        "diff --git a/foo.changes b/foo.changes\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,3 +1,5 @@\n+- Update https://example.org/fix.patch\n+\n -------------------------------------------------------------------\n",
+    );
+    assert!(url_claim.text_checks.is_empty(), "{url_claim:?}");
+    // Past the file cap the manifest is partial: copy-from
+    // headers beyond it mark the parse truncated, so absence
+    // checks stay silent instead of judging partial data.
+    let mut capped = String::new();
+    for i in 0..=10_000 {
+        capped.push_str(&format!("copy from f{i}.txt\n"));
+    }
+    capped.push_str(
+        "diff --git a/fix.patch b/fix.patch\nnew file mode 100644\n--- /dev/null\n+++ b/fix.patch\n@@ -0,0 +1 @@\n+--- a/x.c\n",
+    );
+    let capped = parse_diff(&capped);
+    assert_eq!(capped.files.len(), 10_000, "{capped:?}");
+    assert!(capped.text_checks.is_empty(), "{capped:?}");
 }
 
 #[test]
