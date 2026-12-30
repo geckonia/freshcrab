@@ -8865,17 +8865,119 @@ fn submitter_clears_intent_when_post_fails_transiently() {
     let mut gateway = FakeObsGateway::new();
     gateway.source_files = Ok(gate_files());
     gateway.file_submit = Err(GeectlError::new(ErrorKind::RateLimited, "rate limited"));
+    let before = crate::queue::now_unix();
     let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
         .expect("submitter run");
+    let after = crate::queue::now_unix();
     assert_eq!(report.direct_filed, 0);
     assert_eq!(report.direct_skipped, 1);
     let entry = queue.find("foo").unwrap();
     assert_eq!(entry.status, "pending");
     assert!(entry.lock.is_none());
     let filing = entry.pending_filing.as_ref().expect("filing kept");
-    assert!(filing.retry_after.is_some());
+    let until: u64 = filing
+        .retry_after
+        .as_deref()
+        .expect("retry backoff recorded")
+        .parse()
+        .expect("retry_after is a unix timestamp");
+    assert!(
+        (before + RETRY_DELAY_SECS..=after + RETRY_DELAY_SECS).contains(&until),
+        "retry_after {until} outside [{}, {}]",
+        before + RETRY_DELAY_SECS,
+        after + RETRY_DELAY_SECS
+    );
     drop(queue);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn direct_filings_skip_non_pending_cancelling_and_batch_entries() {
+    // A pending filing on an escalated, cancelling or
+    // batch entry is never filed directly: each leg of the
+    // filter excludes on its own, past human triage, a
+    // cancellation in flight and the batch submitter.
+    let dry = live();
+    let mut queue = test_queue();
+    for package in ["foo", "bar", "baz"] {
+        let mut entry = stamped_entry_for(package);
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        entry.pending_filing = Some(submit_filing_for(package, tree));
+        match package {
+            "foo" => entry.status = "escalated".to_string(),
+            "bar" => entry.batch_id = Some("batch-1".to_string()),
+            _ => {
+                entry.cancellation = Some(crate::queue::Cancellation {
+                    run_id: "run-1".to_string(),
+                    generation: 1,
+                    phase: crate::queue::CancelPhase::Requested,
+                    requested_at: 0,
+                    reconciled_at: None,
+                    updated_at: 0,
+                    kill: Default::default(),
+                })
+            }
+        }
+        queue.add(entry, DedupChecks::none(), &dry).unwrap();
+    }
+    let mut gateway = FakeObsGateway::new();
+    gateway.source_files = Ok(gate_files());
+    gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+    let cfg = config(Some(10));
+    let mut report = SubmitterReport::default();
+    run_direct_filings(
+        &mut queue,
+        &gateway,
+        &cfg,
+        Some("default"),
+        &dry,
+        crate::live_gate::MayAct::resolve(&cfg, &dry, false),
+        None,
+        None,
+        &mut report,
+        &mut ExitDecisions::default(),
+    )
+    .unwrap();
+    assert_eq!(report.direct_filed, 0);
+    assert!(
+        report.outcomes.is_empty(),
+        "no direct outcome for a filtered entry: {:?}",
+        report.outcomes
+    );
+    assert!(gateway.file_submit_payloads.borrow().is_empty());
+    for package in ["foo", "bar", "baz"] {
+        assert!(
+            queue.find(package).unwrap().pending_filing.is_some(),
+            "{package} filing retained"
+        );
+    }
+}
+
+#[test]
+fn embargoed_direct_filing_counts_as_held() {
+    // The embargo hold through the direct submitter counts
+    // in `direct_held` and records a held outcome, redacted.
+    let dry = live();
+    let mut queue = test_queue();
+    let mut entry = stamped_entry();
+    entry.embargoed = true;
+    let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+    entry.pending_filing = Some(submit_filing(tree));
+    queue.add(entry, DedupChecks::none(), &dry).unwrap();
+    let gateway = FakeObsGateway::new();
+    let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+        .expect("submitter run");
+    assert_eq!(report.direct_held, 1, "{:?}", report.outcomes);
+    assert_eq!(report.direct_filed, 0);
+    assert!(
+        report
+            .outcomes
+            .iter()
+            .any(|o| o.outcome == "held" && o.package == "foo"),
+        "{:?}",
+        report.outcomes
+    );
+    assert!(gateway.file_submit_payloads.borrow().is_empty());
 }
 
 #[test]
