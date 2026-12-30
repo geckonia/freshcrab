@@ -144,7 +144,7 @@ fn installcheck_leg_skips_merged_read_on_snapshot_cache_hit() {
     assert_eq!(gateway.merged_repo_cells_calls.get(), 0);
     assert_eq!(
         gateway.candidate_repo_cells_mappings.borrow().as_slice(),
-        [mappings.clone()],
+        std::slice::from_ref(&mappings),
         "the candidate read was asked for the branch-shape mapping"
     );
     assert!(gateway.merged_repo_cells_mappings.borrow().is_empty());
@@ -11804,8 +11804,8 @@ fn collect_round_trips_a_completed_factory_run() {
 /// and `openSUSE_Factory_ARM` (aarch64) under those branch
 /// repository names, and whose subpackage name is also
 /// claimed elsewhere (a foreign published row on a
-/// non-colliding arch, and another graph entry claiming
-/// the subpackage) is collected, held for review, approved
+/// non-colliding arch, and unrelated graph entries claiming
+/// one debugsource subpackage) is collected, held for review, approved
 /// through the decide queue API, and filed by the
 /// submitter fake, with the SR id recorded on the entry.
 /// Only external surfaces are faked (the OBS gateway, the
@@ -11828,12 +11828,19 @@ fn collect_decide_file_acpica_shaped_factory_update() {
         &changelog_branch_changes_from_plan(),
     );
     listing.insert("_link".to_string(), obs_content_md5(link));
-    gateway.source_files = Ok(listing);
+    gateway.source_files = Ok(listing.clone());
     gateway.source_file_by_key.insert(
         (branch.to_string(), "foo".to_string(), "_link".to_string()),
         link.to_string(),
     );
     gateway.source_expansion_floats = true;
+    // The proven expanded listing: the effective tree
+    // without `_link`, judged for signing/source-binaries.
+    let mut expanded = listing.clone();
+    expanded.remove("_link");
+    gateway
+        .source_expanded_files_by_key
+        .insert((branch.to_string(), "foo".to_string()), Some(expanded));
     // Branch build matrix under branch repository names:
     // Tumbleweed on x86_64, Factory_ARM on aarch64, both
     // settled succeeded. No `openSUSE_Factory` repository
@@ -11889,8 +11896,8 @@ fn collect_decide_file_acpica_shaped_factory_update() {
         true,
     ));
     // Build graph: the target graph carries `foo` with its
-    // subpackages, a consumer of `libfoo1`, and another
-    // entry also claiming `libfoo1` as its subpackage; the
+    // subpackages, a consumer of `libfoo1`, and two unrelated
+    // entries also claiming one debugsource; the
     // candidate entry is read from the branch repositories
     // that exist, never an `openSUSE_Factory` repository
     // the branch does not carry.
@@ -11904,7 +11911,8 @@ fn collect_decide_file_acpica_shaped_factory_update() {
         vec![
             deps("foo", &["libbar"], &["foo", "libfoo1", "foo-tools"]),
             deps("bar", &["libfoo1"], &["bar"]),
-            deps("other-foo", &[], &["other-foo", "libfoo1"]),
+            deps("other-foo", &[], &["other-foo", "libother-debugsource"]),
+            deps("other-bar", &[], &["other-bar", "libother-debugsource"]),
             deps("libbar", &[], &["libbar"]),
         ]
     };
@@ -12047,7 +12055,8 @@ fn collect_decide_file_acpica_shaped_factory_update() {
 
     let dry = DryRun::new(false);
     let executor = CompletedExecutor;
-    let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+    let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry)
+        .with_daemon_grader(&crate::test_support::CLEAN_GRADER);
     let entry = entry("foo");
     let mut queue = test_queue();
     queue
@@ -12113,6 +12122,18 @@ fn collect_decide_file_acpica_shaped_factory_update() {
     );
     // Held filing: the collected filing records on the
     // entry under the testing hold, nothing filed yet.
+    // Routing records the daemon grader verdict bound
+    // to the gate stamp; live filing requires it.
+    let stamped = queue.find("foo").expect("stamped entry").clone();
+    queue
+        .record_daemon_ocr_verdict(
+            "foo",
+            "",
+            crate::test_support::daemon_go_verdict(&stamped),
+            &collected.tree,
+            &dry,
+        )
+        .expect("record daemon verdict");
     queue
         .record_pending_filing("foo", collected.clone(), &dry)
         .expect("record held filing");
