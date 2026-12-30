@@ -17725,6 +17725,89 @@ fn batch_gateway() -> FakeObsGateway {
 }
 
 #[test]
+fn batch_filing_auth_guards_stop_the_run() {
+    // Every read on the batch filing path judges its error
+    // the same way: an auth failure stops the run, any
+    // other failure defers or skips the batch and the run
+    // completes. Each leg is driven to its own read with
+    // both error shapes.
+    let dry = live();
+    for site in [
+        "intent-reconcile",
+        "sle-routing",
+        "stamp-tree",
+        "stranded",
+        "parity",
+        "pin-bracket",
+        "branch-occupancy",
+        "open-sr",
+        "exact-open",
+        "duplicate-lookup",
+    ] {
+        for auth in [false, true] {
+            let _ = crate::error::take_auth_rejection();
+            let (mut queue, batch_id) = batch_submit_queue(false);
+            let mut gateway = batch_gateway();
+            let err = if auth {
+                GeectlError::new(ErrorKind::AuthFailed, "unauthorized")
+            } else {
+                GeectlError::new(ErrorKind::InternalError, "boom")
+            };
+            match site {
+                "intent-reconcile" => {
+                    queue.set_batch_action_intent(&batch_id, "file coordinated release", &dry);
+                    gateway.open_requests_for_package = Err(err);
+                }
+                "sle-routing" => gateway.sle_membership = Err(err),
+                "stamp-tree" => gateway.source_files = Err(err),
+                "stranded" => gateway.devel_version = Err(err),
+                "parity" => {
+                    gateway.build_results_by_key.insert(
+                        (
+                            "home:alice:branches:kde-gear-24.12".to_string(),
+                            "pkg0".to_string(),
+                        ),
+                        Err(err),
+                    );
+                }
+                "pin-bracket" => {
+                    *gateway.source_files_err_sequence.borrow_mut() =
+                        [None, Some(err)].into_iter().collect();
+                }
+                "branch-occupancy" => {
+                    gateway.branch_subproject_packages_by_key.clear();
+                    gateway.branch_subproject_packages = Err(err);
+                }
+                "open-sr" => gateway.has_open_sr = Err(err),
+                "exact-open" => {
+                    gateway.has_open_sr = Ok(true);
+                    gateway.open_requests_for_package = Err(err);
+                }
+                "duplicate-lookup" => {
+                    gateway.file_create_request = Err(GeectlError::new(
+                        ErrorKind::AlreadyExists,
+                        "a submit request already exists",
+                    ));
+                    gateway.open_requests_for_package = Err(err);
+                }
+                _ => unreachable!(),
+            }
+            let mut cfg = config(Some(10));
+            cfg.home_project = "home:alice".to_string();
+            let result = run_submitter(&mut queue, &gateway, &cfg, None, &dry, false);
+            if auth {
+                let err = result.expect_err("auth stops the run");
+                assert!(err.to_string().contains("authentication"), "{site}: {err}");
+            } else {
+                let report = result.expect("non-auth failure defers");
+                assert_eq!(report.direct_filed, 0, "{site} filed nothing");
+            }
+            let _ = crate::error::take_auth_rejection();
+        }
+    }
+}
+
+#[test]
 fn batch_files_one_multi_action_request_and_mirrors_sr() {
     let dry = live();
     let (mut queue, batch_id) = batch_submit_queue(false);
