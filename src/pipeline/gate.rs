@@ -1311,6 +1311,29 @@ pub fn run_pipeline_once_with_state(
         }
     }
 
+    // The unknown-item notifications: once per run, notify
+    // for every durable unknown item not yet notified for its
+    // current reason. A failure is logged loudly and the run
+    // continues, like the other review stages.
+    match notify_unknown_items(&mut *queue, dry_run) {
+        Ok(notified) => {
+            if notified > 0 {
+                if dry_run.enabled() {
+                    eprintln!(
+                        "review queue: would record {notified} unknown-item notification(s) (dry run)"
+                    );
+                } else {
+                    eprintln!("review queue: recorded {notified} unknown-item notification(s)");
+                }
+            }
+        }
+        Err(e) => {
+            auth_rejected =
+                auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
+            eprintln!("review queue unknown-item notification failed: {e}");
+        }
+    }
+
     // The human handoff (step 4): each run lists the human-tier
     // items with ref, tier, signal snapshot, ruleset version, and
     // the exact question for the human. The report is the handoff;

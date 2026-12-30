@@ -2214,6 +2214,8 @@ fn unknown_item_row_scrubs_reason_like_served_surfaces() {
         reason: "OCR NO-GO on tree abc: SECRET finding excerpt".to_string(),
         first_seen: String::new(),
         last_seen: String::new(),
+        notified_reason: None,
+        pending_reason: None,
     };
     assert_eq!(
         unknown_item_row(&item),

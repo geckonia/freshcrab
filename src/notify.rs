@@ -16,6 +16,10 @@
 //!   defers the arrival to the next sweep instead of dropping it)
 //! - an item becomes blocked or escalated (`ReviewQueue::escalate`,
 //!   `Queue::escalate`)
+//! - a stably unclassifiable unknown item needs human review
+//!   (swept once per pipeline run by `notify_unknown_items` —
+//!   one notification per key+reason, re-notified on reason
+//!   change)
 //!
 //! Informational only: the message carries the item handle, its
 //! state, and a link to the submission on the forge (and to the
@@ -71,7 +75,7 @@
 
 use crate::dry_run::DryRun;
 use crate::http::{HttpClient, UreqClient, scrub_webhook_url};
-use crate::queue::QueueEntry;
+use crate::queue::{QueueEntry, UnknownItemRecord};
 use crate::review_queue::ReviewRecord;
 use crate::sources::ForgeKind;
 use crate::url::{canonical_url, is_http_base, strip_api_suffix};
@@ -522,6 +526,11 @@ pub enum NotifyEvent {
         item: NotifyItem,
         fingerprint: String,
     },
+    /// A durable unknown item needs human review. `reason` is
+    /// why it is unclassifiable and discriminates the dedup
+    /// key: one notification per item key+reason, re-notified
+    /// when the reason changes, never per cycle.
+    UnknownItem { item: NotifyItem, reason: String },
 }
 
 /// The durable one-per-decision marker: the escalation
@@ -773,6 +782,31 @@ impl NotifyEvent {
         }
     }
 
+    /// The unknown-item event for a durable unknown record:
+    /// the handle, the target as title, and the forge link
+    /// where one is derivable from the handle.
+    pub fn unknown_item(record: &UnknownItemRecord) -> Self {
+        let handle = record.handle();
+        let instance = if record.alias.is_empty() {
+            "default".to_string()
+        } else {
+            record.alias.clone()
+        };
+        NotifyEvent::UnknownItem {
+            item: NotifyItem {
+                url: submission_url(handle, &instance, ""),
+                instance,
+                instance_url: String::new(),
+                reference: handle.to_string(),
+                title: record.target.clone(),
+                author: String::new(),
+                ui_url: None,
+                ui_path: None,
+            },
+            reason: record.reason.clone(),
+        }
+    }
+
     /// The event kind, as the dedup key spells it.
     fn kind(&self) -> &'static str {
         match self {
@@ -781,6 +815,7 @@ impl NotifyEvent {
             NotifyEvent::HotfixArrived { .. } => "hotfix-arrived",
             NotifyEvent::BlockedEscalated { .. } => "blocked-escalated",
             NotifyEvent::HygieneCandidate { .. } => "hygiene-candidate",
+            NotifyEvent::UnknownItem { .. } => "unknown-item",
         }
     }
 
@@ -790,7 +825,8 @@ impl NotifyEvent {
             NotifyEvent::ReviewQueueItem { item, .. }
             | NotifyEvent::CooldownExpired { item, .. }
             | NotifyEvent::HotfixArrived { item, .. }
-            | NotifyEvent::HygieneCandidate { item, .. } => item,
+            | NotifyEvent::HygieneCandidate { item, .. }
+            | NotifyEvent::UnknownItem { item, .. } => item,
             NotifyEvent::BlockedEscalated { item, .. } => item,
         }
     }
@@ -803,7 +839,8 @@ impl NotifyEvent {
             NotifyEvent::ReviewQueueItem { item, .. }
             | NotifyEvent::CooldownExpired { item, .. }
             | NotifyEvent::HotfixArrived { item, .. }
-            | NotifyEvent::HygieneCandidate { item, .. } => item,
+            | NotifyEvent::HygieneCandidate { item, .. }
+            | NotifyEvent::UnknownItem { item, .. } => item,
             NotifyEvent::BlockedEscalated { item, .. } => item,
         }
     }
@@ -850,6 +887,9 @@ impl NotifyEvent {
                 String::new(),
                 Vec::new(),
             ),
+            NotifyEvent::UnknownItem { reason, .. } => {
+                (reason.clone(), String::new(), String::new(), Vec::new())
+            }
             NotifyEvent::HygieneCandidate { fingerprint, .. } => {
                 // The reason is the notified evidence (the title):
                 // an entry re-notified on changed evidence is a new
@@ -991,6 +1031,12 @@ fn format_message_for(event: &NotifyEvent, slack: bool) -> String {
         }
         NotifyEvent::HygieneCandidate { .. } => {
             format!("freshcrab: hygiene candidate {reference} — qualified for removal")
+        }
+        NotifyEvent::UnknownItem { reason, .. } => {
+            format!(
+                "freshcrab: {reference} needs human review — unknown: {}",
+                esc(reason)
+            )
         }
     };
     if !item.title.is_empty() {

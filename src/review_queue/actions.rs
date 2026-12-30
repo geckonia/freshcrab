@@ -652,6 +652,62 @@ pub fn notify_hotfix_arrivals(
     Ok(notified)
 }
 
+/// Notify once for every durable unknown item not yet notified
+/// for its current reason (see `NotifyEvent::UnknownItem`).
+/// Runs once per pipeline run next to `notify_hotfix_arrivals`:
+/// the unknown list is a persistent state, not a transition, so
+/// the sweep re-checks every run — a disabled sink records
+/// nothing and leaves the marker unset, a dedup hit likewise,
+/// and a reason change re-notifies. The recorded-after-save
+/// contract is the siblings': a failed save drops the recorded
+/// events and clears the pending markers the sweep set, a
+/// successful save sends them and delivery promotes the
+/// pending reason onto the notified marker. Returns the
+/// number of items notified.
+pub fn notify_unknown_items(
+    queue: &mut Queue,
+    dry_run: &DryRun,
+) -> Result<usize, ReviewQueueError> {
+    if !queue.notifier().enabled() {
+        return Ok(0);
+    }
+    let notifier = queue.notifier().clone();
+    let mut marked: Vec<String> = Vec::new();
+    for item in queue.unknown_items_mut() {
+        if item.notified_reason.as_deref() == Some(item.reason.as_str())
+            || item.pending_reason.as_deref() == Some(item.reason.as_str())
+        {
+            continue;
+        }
+        let event = NotifyEvent::unknown_item(item);
+        if notifier.notify(&event) {
+            item.pending_reason = Some(item.reason.clone());
+            marked.push(item.key.clone());
+        }
+    }
+    if marked.is_empty() {
+        queue.notifier().flush(dry_run);
+        if queue.promote_delivered_notifications(dry_run)
+            && let Err(e) = queue.save(dry_run)
+        {
+            eprintln!(
+                "could not persist delivered-notification markers ({e}): the next run may re-send once"
+            );
+        }
+        return Ok(0);
+    }
+    let notified = marked.len();
+    if let Err(e) = queue.save_and_flush(dry_run) {
+        for item in queue.unknown_items_mut() {
+            if marked.contains(&item.key) {
+                item.pending_reason = None;
+            }
+        }
+        return Err(ReviewQueueError::from(e));
+    }
+    Ok(notified)
+}
+
 /// The daemon reviewer stage's per-run counts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VerdictStageReport {

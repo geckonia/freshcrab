@@ -80,8 +80,8 @@ use crate::review_queue::{
     acting_login, classify_records, direct_live_arms, direct_stage, discover,
     dispatch_review_handovers, effective_obs_url_and_instances, enumerate_instances,
     filing_obs_instance, format_cap, freshness_token, human_handoff_report, instance_clients,
-    is_maintenance_target, notify_expired_cooldowns, notify_hotfix_arrivals, own_filings,
-    post_comments, reconcile_parked, record_pending_verdicts, refresh_direct_signals,
+    is_maintenance_target, notify_expired_cooldowns, notify_hotfix_arrivals, notify_unknown_items,
+    own_filings, post_comments, reconcile_parked, record_pending_verdicts, refresh_direct_signals,
     refresh_signals, request_changes, review_stage_ready, route_hotfix_fix_work,
     verify_direct_canaries,
 };
