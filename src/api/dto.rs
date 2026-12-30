@@ -225,6 +225,30 @@ pub(crate) fn served_batch(batch: &crate::batch::BatchRecord) -> crate::batch::B
     served
 }
 
+/// The served copy of one unknown item: every reason-shaped
+/// field scrubbed through the same helper the status and UI
+/// rows read. `notified_reason` and `pending_reason` are
+/// verbatim copies of `reason` (recorded at notify time,
+/// promoted on delivery), so scrubbing `reason` alone would
+/// carry an OCR NO-GO excerpt across `/api/state` in the
+/// notify fields beside the withheld reason. Ordinary
+/// reasons cross verbatim, like an entry's.
+pub(crate) fn served_unknown_item(
+    item: &crate::queue::UnknownItemRecord,
+) -> crate::queue::UnknownItemRecord {
+    let mut served = item.clone();
+    served.reason = crate::worker::public_escalation_reason(&served.reason).to_string();
+    served.notified_reason = served
+        .notified_reason
+        .as_deref()
+        .map(|reason| crate::worker::public_escalation_reason(reason).to_string());
+    served.pending_reason = served
+        .pending_reason
+        .as_deref()
+        .map(|reason| crate::worker::public_escalation_reason(reason).to_string());
+    served
+}
+
 /// The OCR view as its DTO: the classification strings owned.
 /// The destructure is exhaustive: a new `ocr::View` field
 /// breaks this conversion until the DTO carries it.
@@ -393,10 +417,7 @@ pub fn state_dto(
             unknown_items: snapshot
                 .unknown_items
                 .iter()
-                .map(|item| crate::queue::UnknownItemRecord {
-                    reason: crate::worker::public_escalation_reason(&item.reason).to_string(),
-                    ..item.clone()
-                })
+                .map(served_unknown_item)
                 .collect(),
             last_cycle_dispatch: snapshot.last_cycle_dispatch.clone(),
             srs_filed_today: snapshot.srs_filed_today,
@@ -460,8 +481,10 @@ pub fn state_dto(
 /// The configured forge legs that cannot poll, for the
 /// operator banner: direct forges from config plus credential
 /// presence, OBS/Gitea legs judged against the instance
-/// scan (`geectl_watch_health`). An unreadable config
-/// derives nothing —
+/// scan (`geectl_watch_health`). A config naming no forge at
+/// all carries one empty-forge entry: nothing is polled, and
+/// the banner names that instead of reading the empty leg
+/// list as healthy. An unreadable config derives nothing —
 /// the config-error banner already names that failure, and
 /// defaults must not invent forge legs.
 fn watch_health(
@@ -481,6 +504,13 @@ fn watch_health(
         reason: health.reason,
     })
     .collect();
+    if config_error.is_none() && crate::sources::registry::no_forge_legs(config) {
+        out.push(crate::api_dto::WatchHealthDto {
+            forge: String::new(),
+            instance: String::new(),
+            reason: "no forges configured; no forge leg is polled".to_string(),
+        });
+    }
     // OBS/Gitea legs judged against the scan: a configured
     // leg with no client on its arm banners by name. Geectl
     // instances the config never names are not a leg.

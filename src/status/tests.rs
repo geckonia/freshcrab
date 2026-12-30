@@ -2235,6 +2235,30 @@ fn unknown_item_row_scrubs_reason_like_served_surfaces() {
 }
 
 #[test]
+fn forge_health_names_a_config_with_no_forges() {
+    // An empty forges list polls nothing: the section names
+    // it instead of reading every leg healthy, and the
+    // verdict degrades with the same reason.
+    let config_path = missing_config_path();
+    std::fs::write(&config_path, "").unwrap();
+    let data = StatusData::load(&missing_queue_path(), &config_path, &shipped_ruleset_path());
+    let section = forge_health_section(&data);
+    assert!(
+        section.contains("health: no forges configured; no forge leg is polled"),
+        "section was: {section}"
+    );
+    assert!(
+        data.degraded_reasons().iter().any(|reason| {
+            reason.source == "forge"
+                && reason.detail == "no forges configured; no forge leg is polled"
+        }),
+        "reasons were: {:?}",
+        data.degraded_reasons()
+    );
+    let _ = std::fs::remove_file(&config_path);
+}
+
+#[test]
 fn escalated_section_renders_none_when_empty() {
     let path = missing_queue_path();
     let view = run_status_on(
@@ -2252,7 +2276,7 @@ fn escalated_section_renders_none_when_empty() {
         "escalated section missing; view was: {view}"
     );
     assert!(
-        view.contains("none escalated"),
+        view.contains("none needing human review"),
         "empty escalated section missing; view was: {view}"
     );
 }
@@ -2941,9 +2965,11 @@ fn orphaned_section_ignores_terminal_and_unscannable_instances() {
             devel_gitea_credentials: None,
             gitea_error: None,
         }],
-        unscannable: vec![(
-            "broken".to_string(),
-            "no OBS credentials and no Gitea token configured for this instance".to_string(),
+        unscannable: vec![crate::review_queue::UnscannableInstance::new(
+            "broken",
+            "",
+            None,
+            "no OBS credentials and no Gitea token configured for this instance",
         )],
     };
     // A real (empty) config: the orphan call needs the
@@ -3767,7 +3793,8 @@ fn batch_lock_shows_in_the_in_progress_section() {
 fn escalated_batch_shows_in_the_escalated_section_with_its_reason() {
     // escalate_batch leaves member state untouched: the
     // escalated section and the batches row must both carry
-    // the batch and its reason, never "none escalated".
+    // the batch and its reason, never "none needing human
+    // review".
     let path = missing_queue_path();
     let id = store_with_batch(&path);
     let mut queue = Queue::open(&path).unwrap();
@@ -3777,7 +3804,7 @@ fn escalated_batch_shows_in_the_escalated_section_with_its_reason() {
     let view = batch_view(&path, None);
     assert!(
         view.contains(&format!(
-            "== escalated (store-read from {path}): 1 escalated"
+            "== escalated (store-read from {path}): 1 needing human review"
         )),
         "view was: {view}"
     );
@@ -3793,12 +3820,15 @@ fn escalated_batch_shows_in_the_escalated_section_with_its_reason() {
         view.matches("blocked by bar: member build failed").count() >= 2,
         "view was: {view}"
     );
-    assert!(!view.contains("none escalated"), "view was: {view}");
+    assert!(
+        !view.contains("none needing human review"),
+        "view was: {view}"
+    );
     // The packages filter reaches the batch through a member.
     let member = vec!["foo".to_string()];
-    assert!(batch_view(&path, Some(&member)).contains("1 escalated"));
+    assert!(batch_view(&path, Some(&member)).contains("1 needing human review"));
     let other = vec!["unrelated".to_string()];
-    assert!(batch_view(&path, Some(&other)).contains("none escalated"));
+    assert!(batch_view(&path, Some(&other)).contains("none needing human review"));
     let (text, _verdict) =
         run_status_json(None, &path, &missing_config_path(), &shipped_ruleset_path()).unwrap();
     let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -6685,7 +6715,11 @@ fn status_json_present_empty_store_is_ok() {
     // verdict ok with no reasons.
     let (queue_path, config_path) = budget_paths();
     std::fs::write(&queue_path, "{\"entries\":[]}").unwrap();
-    std::fs::write(&config_path, "").unwrap();
+    std::fs::write(
+        &config_path,
+        "forges:\n  - bugwarden\nbugzilla_search: product:openSUSE Tumbleweed\nbugzilla_assignees:\n  - alice@example.com\n",
+    )
+    .unwrap();
     crate::observer::Observer::initialize(
         &crate::config::Config::default().observer,
         &queue_path,
@@ -6712,7 +6746,11 @@ fn status_json_missing_ruleset_is_degraded_but_not_in_flight() {
     // names no namespace and blocks no restart).
     let (queue_path, config_path) = budget_paths();
     std::fs::write(&queue_path, "{\"entries\":[]}").unwrap();
-    std::fs::write(&config_path, "").unwrap();
+    std::fs::write(
+        &config_path,
+        "forges:\n  - bugwarden\nbugzilla_search: product:openSUSE Tumbleweed\nbugzilla_assignees:\n  - alice@example.com\n",
+    )
+    .unwrap();
     crate::observer::Observer::initialize(
         &crate::config::Config::default().observer,
         &queue_path,

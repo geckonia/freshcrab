@@ -3726,7 +3726,8 @@ pub(crate) fn run_reviewer_discovery_with(
         }
         instances.push(record);
     }
-    for (alias, reason) in &scan.unscannable {
+    for entry in &scan.unscannable {
+        let (alias, reason) = (&entry.alias, &entry.reason);
         crate::error::note_possible_auth_rejection(reason);
         eprintln!(
             "reviewer discovery: instance {} unscannable: {}",

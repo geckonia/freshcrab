@@ -242,7 +242,7 @@ pub(crate) use server::{parse_request, parse_request_ui};
 mod tests;
 
 #[cfg(test)]
-pub(crate) use dto::{entry_view, served_batch, served_entry, served_review};
+pub(crate) use dto::{entry_view, served_batch, served_entry, served_review, served_unknown_item};
 
 #[cfg(test)]
 pub(crate) use routes::{

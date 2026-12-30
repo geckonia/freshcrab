@@ -4243,12 +4243,39 @@ fn operator_banner_shows_every_health_line_on_every_page() {
         "{}",
         response.body
     );
-    // Healthy state: no banner at all.
+    // A config naming no forge at all banners: nothing is
+    // polled, and the empty leg list never reads healthy.
     let mut fresh = snapshot.clone();
     fresh.snapshot_at = now_unix();
-    let healthy = state_dto(
+    let no_forges = state_dto(
         &dashboard_for(&fresh, &canned_budget()),
         &canned_config(),
+        None,
+        &mut ScanCache::default(),
+        None,
+        None,
+        false,
+    );
+    let response = freshcrab_ui::webui::route_html(&get("/"), &no_forges, None, None, true);
+    assert!(
+        response
+            .body
+            .contains("no forges configured; no forge leg is polled."),
+        "{}",
+        response.body
+    );
+    // Healthy state: a configured leg and no warnings, so no
+    // banner at all.
+    let mut healthy_config = canned_config();
+    healthy_config.forges = vec![freshcrab::config::ForgeEntry {
+        forge: "bugwarden".to_string(),
+        instance: String::new(),
+    }];
+    healthy_config.bugzilla_search = "product:openSUSE Tumbleweed".to_string();
+    healthy_config.bugzilla_assignees = vec!["alice@example.com".to_string()];
+    let healthy = state_dto(
+        &dashboard_for(&fresh, &canned_budget()),
+        &healthy_config,
         None,
         &mut ScanCache::default(),
         None,
@@ -4339,6 +4366,104 @@ fn dashboard_shows_unknown_items_and_inconclusive_in_needs_human() {
         html.contains("Needs Human</span> <strong>5</strong>"),
         "{html}"
     );
+    // In-progress is the same render-only exclusion as state:
+    // the section hides, the preset count keeps the item.
+    let filtered = ListQuery {
+        in_progress: true,
+        ..ListQuery::default()
+    };
+    let html = freshcrab_ui::webui::render_dashboard(
+        &snapshot,
+        &canned_panel(&snapshot, &config),
+        &config,
+        &filtered,
+        None,
+        &CycleStatus::default(),
+        None,
+        &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        true,
+        "",
+        None,
+    );
+    assert!(
+        !html.contains("Unknown Items Needing Human Review"),
+        "{html}"
+    );
+    assert!(
+        html.contains("Needs Human</span> <strong>5</strong>"),
+        "{html}"
+    );
+    // Queue/kind/day/activity name row properties an unknown
+    // item does not carry: each excludes it from the section
+    // and from the Needs Human count alike.
+    for filtered in [
+        ListQuery {
+            queue: Some("updater".to_string()),
+            ..ListQuery::default()
+        },
+        ListQuery {
+            kind: Some("routine".to_string()),
+            ..ListQuery::default()
+        },
+        ListQuery {
+            day: Some(0),
+            ..ListQuery::default()
+        },
+        ListQuery {
+            activity: Some("reviewed".to_string()),
+            ..ListQuery::default()
+        },
+    ] {
+        let html = freshcrab_ui::webui::render_dashboard(
+            &snapshot,
+            &canned_panel(&snapshot, &config),
+            &config,
+            &filtered,
+            None,
+            &CycleStatus::default(),
+            None,
+            &freshcrab::api_dto::ToolMetricsDto::default(),
+            &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+            true,
+            "",
+            None,
+        );
+        assert!(
+            !html.contains("Unknown Items Needing Human Review"),
+            "{filtered:?}: {html}"
+        );
+        // The count is the no-unknown baseline's: the filter
+        // excluded the item from the count, not only the
+        // section (the row filters move the baseline too).
+        let mut baseline = snapshot.clone();
+        baseline.unknown_items.clear();
+        let baseline_html = freshcrab_ui::webui::render_dashboard(
+            &baseline,
+            &canned_panel(&baseline, &config),
+            &config,
+            &filtered,
+            None,
+            &CycleStatus::default(),
+            None,
+            &freshcrab::api_dto::ToolMetricsDto::default(),
+            &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+            true,
+            "",
+            None,
+        );
+        let needs_human = |html: &str| {
+            html.split("Needs Human</span> <strong>")
+                .nth(1)
+                .and_then(|rest| rest.split('<').next())
+                .map(str::to_string)
+        };
+        assert_eq!(
+            needs_human(&html),
+            needs_human(&baseline_html),
+            "{filtered:?}"
+        );
+    }
     let row = record_row(
         snapshot.reviews.last().unwrap(),
         &config.prepare_priority_overrides(),

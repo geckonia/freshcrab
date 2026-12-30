@@ -218,9 +218,12 @@ pub struct StateDto {
     #[serde(default)]
     pub releaser_audit: Option<ReleaserAuditDto>,
     /// Configured forge legs that cannot poll (missing token,
-    /// repo list, search, or identity): each banners on every
-    /// page naming the missing piece, so watching-nothing is
-    /// never silent. Defaulted for mixed peers.
+    /// repo list, search, or identity; an OBS/Gitea leg with
+    /// no client, no credentials, or a client construction
+    /// the daemon would refuse): each banners on every page
+    /// naming the missing piece, so watching-nothing is never
+    /// silent. One entry with an empty forge names a config
+    /// with no forge legs at all. Defaulted for mixed peers.
     #[serde(default)]
     pub watch_health: Vec<WatchHealthDto>,
 }

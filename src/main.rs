@@ -3090,9 +3090,9 @@ fn resolve_instance_obs_client<'a>(
                         format!("instance {alias} has no OBS credentials configured"),
                     )),
                 }
-            } else if let Some((_, reason)) =
-                scan.unscannable.iter().find(|(name, _)| name == alias)
+            } else if let Some(entry) = scan.unscannable.iter().find(|entry| entry.alias == *alias)
             {
+                let reason = &entry.reason;
                 Err((1, format!("instance {alias} is unscannable ({reason})")))
             } else {
                 Err((
@@ -3437,7 +3437,7 @@ fn gate_stamp_identity_outcome(
                 && !scan
                     .unscannable
                     .iter()
-                    .any(|(name, _)| name.eq_ignore_ascii_case(alias))
+                    .any(|entry| entry.alias.eq_ignore_ascii_case(alias))
             {
                 return GateStampIdentityOutcome::Usage(format!(
                     "unknown instance {alias:?}: no such geectl instance"

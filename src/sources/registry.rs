@@ -985,6 +985,16 @@ pub fn configured_watch_health(
     out
 }
 
+/// True when the config names no forge leg at all: nothing
+/// is polled, which every health surface names instead of
+/// reading the empty leg list as healthy. One derivation:
+/// the status section and verdict and the operator banner
+/// all read it, so the shape cannot read healthy on one
+/// surface and degraded on another.
+pub fn no_forge_legs(config: &Config) -> bool {
+    config.forges.is_empty()
+}
+
 /// The configured OBS/Gitea legs that cannot poll, judged
 /// against the instance scan: a leg whose label no scanned
 /// instance answers to, whose instance carries no
@@ -1045,34 +1055,28 @@ pub fn geectl_watch_health(
             )
         };
         // Explained when the scan's unscannable report already
-        // names this leg's cause: a matching instance whose
-        // alias is unscannable, or — with no matching instance
-        // — an unscannable entry for this forge whose reason
-        // carries the leg's host or names this forge's
-        // default for a bare leg. Tied to this leg, never to
-        // any unscannable entry at all.
-        let explained_by_unscannable = if matching.is_empty() {
-            scan.unscannable.iter().any(|(alias, reason)| {
-                alias == &label
-                    || reason
-                        .strip_prefix(&format!("{forge_name} default ("))
-                        .and_then(|rest| rest.split_once(')'))
-                        .is_some_and(|(url, _)| {
-                            label == kind.as_str()
-                                || url
-                                    .split("://")
-                                    .nth(1)
-                                    .and_then(|rest| rest.split('/').next())
-                                    == Some(label.as_str())
-                        })
-            })
-        } else {
-            matching.iter().any(|instance| {
-                scan.unscannable
-                    .iter()
-                    .any(|(alias, _)| alias == &instance.alias)
-            })
-        };
+        // names this leg's cause, tied by instance identity —
+        // never by parsing the reason text, and never to any
+        // unscannable entry at all. A synthesized-default entry
+        // explains only its own forge's leg: the shared
+        // `default` alias must not let an unscannable Gitea
+        // default suppress a distinct OBS leg. A configured
+        // alias is unscannable on both arms and explains either
+        // forge's leg for that instance, named by alias or by
+        // the URL host the leg label carries; a bare leg is
+        // explained by this forge's default entry.
+        let explained_by_unscannable = scan.unscannable.iter().any(|entry| {
+            if entry.forge.is_some_and(|forge| forge != kind) {
+                return false;
+            }
+            entry.alias == label
+                || crate::url::url_host(&entry.url) == label
+                || (label == kind.as_str() && entry.alias == "default")
+                || matching.iter().any(|instance| {
+                    entry.alias == instance.alias
+                        && geectl::auth::same_api_url(&entry.url, &instance.url).unwrap_or(false)
+                })
+        });
         out.push(WatchHealth {
             forge: kind,
             instance: label,
@@ -3366,10 +3370,13 @@ mod tests {
         // unrelated unscannable entry explains nothing.
         let config = load_config_text("forges:\n  - gitea:missing.example\n").unwrap();
         let mut scan = scan;
-        scan.unscannable.push((
-            "default".to_string(),
-            "OBS default (https://api.opensuse.org): no credentials".to_string(),
-        ));
+        scan.unscannable
+            .push(crate::review_queue::UnscannableInstance::new(
+                "default",
+                "https://api.opensuse.org",
+                Some(ForgeKind::Obs),
+                "OBS default (https://api.opensuse.org): no credentials",
+            ));
         let health = geectl_watch_health(&config, &scan);
         assert_eq!(health.len(), 1);
         assert_eq!(
@@ -3414,5 +3421,82 @@ mod tests {
             "{}",
             health[0].reason
         );
+    }
+
+    #[test]
+    fn geectl_watch_health_explains_by_instance_identity_not_reason_text() {
+        // A configured alias unscannable with an unqualified
+        // reason explains the host-label leg for its URL, on
+        // either forge: the alias is not the label and the
+        // reason carries no forge prefix to parse.
+        let config =
+            load_config_text("forges:\n  - obs:api.example\n  - gitea:api.example\n").unwrap();
+        let scan = crate::review_queue::InstanceScan {
+            instances: Vec::new(),
+            unscannable: vec![crate::review_queue::UnscannableInstance::new(
+                "prod",
+                "https://api.example",
+                None,
+                "no OBS credentials and no Gitea token configured for this instance",
+            )],
+        };
+        let health = geectl_watch_health(&config, &scan);
+        assert_eq!(health.len(), 2, "{health:?}");
+        assert!(
+            health.iter().all(|leg| leg.explained_by_unscannable),
+            "{health:?}"
+        );
+
+        // The shared `default` alias does not cross forges: an
+        // unscannable Gitea default explains neither the OBS
+        // host-label leg whose matching instance cannot build
+        // nor a bare OBS leg, while the OBS default explains
+        // the bare OBS leg and not the bare Gitea leg.
+        let config = load_config_text("forges:\n  - obs:api.opensuse.org\n").unwrap();
+        let scan = crate::review_queue::InstanceScan {
+            instances: vec![crate::review_queue::Instance {
+                alias: "default".to_string(),
+                alias_configured: false,
+                url: "https://api.opensuse.org".to_string(),
+                obs_credentials: None,
+                gitea_credentials: None,
+                obs_descriptor: None,
+                gitea_descriptor: None,
+                obs_error: None,
+                devel_gitea_credentials: None,
+                gitea_error: None,
+            }],
+            unscannable: vec![crate::review_queue::UnscannableInstance::new(
+                "default",
+                "https://src.opensuse.org",
+                Some(ForgeKind::Gitea),
+                "Gitea default (https://src.opensuse.org): no credentials",
+            )],
+        };
+        let health = geectl_watch_health(&config, &scan);
+        assert_eq!(health.len(), 1, "{health:?}");
+        assert!(!health[0].explained_by_unscannable, "{health:?}");
+
+        let config = load_config_text("forges:\n  - obs\n  - gitea\n").unwrap();
+        let scan = crate::review_queue::InstanceScan {
+            instances: Vec::new(),
+            unscannable: vec![crate::review_queue::UnscannableInstance::new(
+                "default",
+                "https://api.opensuse.org",
+                Some(ForgeKind::Obs),
+                "OBS default (https://api.opensuse.org): no credentials",
+            )],
+        };
+        let health = geectl_watch_health(&config, &scan);
+        assert_eq!(health.len(), 2, "{health:?}");
+        assert!(health[0].explained_by_unscannable, "{health:?}");
+        assert!(!health[1].explained_by_unscannable, "{health:?}");
+    }
+
+    #[test]
+    fn no_forge_legs_names_only_the_empty_forges_list() {
+        assert!(no_forge_legs(&Config::default()));
+        let config = load_config_text("forges:\n  - obs\n").unwrap();
+        assert!(!no_forge_legs(&config));
     }
 }

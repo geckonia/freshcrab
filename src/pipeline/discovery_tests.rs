@@ -2412,9 +2412,11 @@ fn unscannable_scan() -> InstanceScan {
             devel_gitea_credentials: None,
             gitea_error: None,
         }],
-        unscannable: vec![(
-            "other".to_string(),
-            "no OBS credentials and no Gitea token configured for this instance".to_string(),
+        unscannable: vec![crate::review_queue::UnscannableInstance::new(
+            "other",
+            "",
+            None,
+            "no OBS credentials and no Gitea token configured for this instance",
         )],
     }
 }
@@ -2627,9 +2629,11 @@ fn unscannable_reason_is_stripped_in_the_persisted_record() {
     let http = FakeHttpClient::new();
     let scan = InstanceScan {
         instances: Vec::new(),
-        unscannable: vec![(
-            "other\ninjected".to_string(),
-            "no creds\nforged line".to_string(),
+        unscannable: vec![crate::review_queue::UnscannableInstance::new(
+            "other\ninjected",
+            "",
+            None,
+            "no creds\nforged line",
         )],
     };
     let ReviewerDiscoveryRun {

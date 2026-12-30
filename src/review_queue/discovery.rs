@@ -2351,7 +2351,14 @@ where
         unscannable,
     } = scan;
     let mut summary = S::default();
-    summary.set_unscannable(unscannable);
+    // The arm reports carry the naming pair only; the scan's
+    // identity fields stay with the scan's own consumers.
+    summary.set_unscannable(
+        unscannable
+            .into_iter()
+            .map(|entry| (entry.alias, entry.reason))
+            .collect(),
+    );
     for instance in &instances {
         for backend in [PullRequestBackend::Obs, PullRequestBackend::Gitea] {
             if crate::error::auth_rejection_noted() {
