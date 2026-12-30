@@ -3629,4 +3629,39 @@ mod tests {
             "{state:?}"
         );
     }
+
+    #[test]
+    fn trust_incoming_audit_attaches_evidence_human_does_not() {
+        let (_path, mut queue, _http) = open_queue();
+        let escalation = |key: &str| IncomingEscalation {
+            key: key.to_string(),
+            instance: "default".to_string(),
+            instance_url: "https://api.opensuse.org".to_string(),
+            kind: "incoming".to_string(),
+            request_id: Some(7),
+            reference: "obs:7".to_string(),
+            title: "Update foo".to_string(),
+            author: "alice".to_string(),
+            summary: "incoming request".to_string(),
+            proposed_action: "review it".to_string(),
+            first_seen_unix: 1,
+            external_url: None,
+            notified: false,
+            evidence: Vec::new(),
+        };
+        let mut budget = 10;
+        let mut report = IncomingPollReport::default();
+        record_escalation(&mut queue, escalation("human"), &mut budget, &mut report);
+        assert!(report.new_escalations[0].evidence.is_empty());
+        let mut trust = crate::config::TrustSettings::default();
+        trust.incoming = crate::config::TrustMode::Audit;
+        queue.set_trust(trust);
+        record_escalation(&mut queue, escalation("audit"), &mut budget, &mut report);
+        let evidence = &report.new_escalations[1].evidence;
+        assert!(
+            evidence.iter().any(|line| line.contains("escalate-only")),
+            "audit evidence names the authority basis: {evidence:?}"
+        );
+        assert!(evidence.iter().any(|line| line.contains("alice")));
+    }
 }

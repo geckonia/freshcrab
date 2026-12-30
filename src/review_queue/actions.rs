@@ -3681,7 +3681,7 @@ pub fn comment_on(
                         report.prepared += 1;
                         return LockFlow::Next;
                     }
-                    TrustCheckpoint::Escalated => {
+                    TrustCheckpoint::Escalated | TrustCheckpoint::Suppressed => {
                         report.skipped_other += 1;
                         return LockFlow::Next;
                     }

@@ -202,8 +202,9 @@ pub(crate) use dto::{entry_view, served_batch, served_entry, served_review, serv
 #[cfg(test)]
 pub(crate) use routes::{
     accept_log_due, decision_binding_matches, entry_row, handle_connection, list_day_matches_entry,
-    list_day_matches_record, mutation_token_from, pct, priority_default_for, record_has_activity,
-    record_has_activity_in, record_has_activity_on_day, serve,
+    list_day_matches_record, mutation_token_from, parse_prepared_action_body, pct,
+    priority_default_for, record_has_activity, record_has_activity_in, record_has_activity_on_day,
+    serve,
 };
 
 #[cfg(test)]

@@ -3765,7 +3765,12 @@ fn origin_scheme_is_pinned_to_the_forwarded_proto() {
 
 #[test]
 fn all_mutations_and_browser_reads_refuse_rebound_origins() {
-    for path in ["/api/priority", "/api/decide", "/api/review-decide"] {
+    for path in [
+        "/api/priority",
+        "/api/decide",
+        "/api/review-decide",
+        "/api/prepared-action",
+    ] {
         for headers in [
             "Host: evil.example\r\nOrigin: http://evil.example",
             "Host: localhost:8765\r\nOrigin: https://other.example",
@@ -12893,4 +12898,60 @@ fn api_mutations_refuse_non_loopback_peers() {
         &SharedModeBoundary::default(),
     );
     assert_eq!(response.status, 403);
+}
+
+#[test]
+fn prepared_action_body_parse_is_strict() {
+    let ok = parse_prepared_action_body(
+        br#"{"instance":"default","reference":"obs:7","action":"approve","prepared_revision":"rev","body":"edited"}"#,
+    );
+    assert_eq!(
+        ok,
+        Some((
+            "default".to_string(),
+            "obs:7".to_string(),
+            "approve".to_string(),
+            "rev".to_string(),
+            Some("edited".to_string())
+        ))
+    );
+    for body in [
+        &br#"{"instance":"default","reference":"obs:7","action":"merge","prepared_revision":"rev"}"#[..],
+        &br#"{"instance":"default","reference":"obs:7","action":"edit","prepared_revision":"rev"}"#[..],
+        &br#"{"instance":"default","reference":"obs:7","action":"dismiss","prepared_revision":"rev","extra":1}"#[..],
+        &br#"{"instance":"default","reference":"obs:7","action":"dismiss"}"#[..],
+    ] {
+        assert_eq!(parse_prepared_action_body(body), None, "{body:?}");
+    }
+}
+
+#[test]
+fn served_review_scrubs_prepared_body_and_dismissed() {
+    let mut record = crate::review_queue::ReviewRecord::new(
+        "obs:7",
+        "default",
+        "obs",
+        "Update foo",
+        "alice",
+        None,
+    );
+    record.prepared_action = Some(crate::review_queue::PreparedReviewAction {
+        kind: "comment".to_string(),
+        body: "prepared body".to_string(),
+        fingerprint: "fp".to_string(),
+        revision: "rev".to_string(),
+        state: "pending".to_string(),
+        evidence: vec!["rule: checks-failed".to_string()],
+        created_at: String::new(),
+        grace_tier: None,
+        grace_days: None,
+        edited: false,
+        approved_at: None,
+    });
+    record.prepared_dismissed = vec!["comment:old".to_string()];
+    let served = served_review(&record);
+    let prepared = served.prepared_action.expect("prepared crosses");
+    assert_eq!(prepared.revision, "rev", "opaque binding crosses verbatim");
+    assert_eq!(prepared.body, "prepared body");
+    assert!(served.prepared_dismissed.is_empty());
 }

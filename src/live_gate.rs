@@ -354,6 +354,26 @@ mod tests {
     }
 
     #[test]
+    fn trust_mutations_gate_cleanup_and_rebuilds() {
+        let live = DryRun::new(false);
+        for mode in [
+            crate::config::TrustMode::Audit,
+            crate::config::TrustMode::Human,
+        ] {
+            let mut config = config(false, false);
+            config.trust.mutations = mode;
+            let may_act = MayAct::resolve(&config, &live, false);
+            assert_eq!(may_act.gate(), LiveGate::Live);
+            assert!(!may_act.may_enforce_cleanup(), "{mode:?} deletes nothing");
+            assert!(!may_act.may_trigger_rebuilds(), "{mode:?} triggers nothing");
+            assert_eq!(may_act.trust_mutations(), mode);
+        }
+        let may_act = MayAct::resolve(&config(false, false), &live, false);
+        assert!(may_act.may_enforce_cleanup());
+        assert!(may_act.may_trigger_rebuilds());
+    }
+
+    #[test]
     fn resolve_precedence() {
         let live = DryRun::new(false);
         let dry = DryRun::new(true);

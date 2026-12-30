@@ -1976,6 +1976,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn trust_notify_human_sends_nothing_audit_marks() {
+        let live = DryRun::new(false);
+        let (notifier, client) = test_notifier();
+        notifier.set_trust_mode(crate::config::TrustMode::Human);
+        assert!(!notifier.notify(&review_queue_item(test_item())));
+        notifier.flush(&live);
+        assert!(
+            client.posted_json().is_empty(),
+            "human notify sends nothing"
+        );
+        // A retry queued before the flip also stands.
+        notifier.set_trust_mode(crate::config::TrustMode::Agent);
+        assert!(notifier.notify(&review_queue_item(test_item())));
+        notifier.set_trust_mode(crate::config::TrustMode::Human);
+        notifier.flush(&live);
+        assert!(client.posted_json().is_empty());
+        notifier.set_trust_mode(crate::config::TrustMode::Audit);
+        notifier.flush(&live);
+        assert_eq!(client.posted_json().len(), 2, "discord and slack");
+        assert!(
+            client
+                .posted_json()
+                .iter()
+                .all(|(_, body)| body.contains("[audit]")),
+            "audit sends carry the marker: {:?}",
+            client.posted_json()
+        );
+    }
+
+    #[test]
     fn submission_url_canonicalizes_prefix_case() {
         // The prefix is the forge's name, not identity: a
         // legacy or user-spelled capitalised prefix links the
