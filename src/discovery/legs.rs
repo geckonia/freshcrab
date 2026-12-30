@@ -701,67 +701,26 @@ pub fn reviewer_discovery(
 }
 
 /// Run reviewer discovery with a login per leg: the OBS leg drops
-/// the OBS identity's own items, the Gitea leg the Gitea
-/// identity's. A single login for both legs misattributes split
-/// logins (one login on OBS, another on Gitea): the Gitea leg
-/// would drop the OBS login's items and keep the Gitea login's own
-/// items as if they were someone else's. Each leg runs on its own
-/// source (an OBS-only or Gitea-only client); the detail-lookup
-/// budget is shared across both legs — the caller owns the counter
-/// (`lookups`), so the pipeline shares one counter across all four
-/// legs, GitHub and GitLab included.
+/// the OBS identity's own items, the Gitea leg the Gitea identity's,
+/// so split logins are not misattributed. Each leg runs on its own
+/// source; the detail-lookup budget (`lookups`) is shared across
+/// all four legs. A leg with no identity reads UNKNOWN, never
+/// "nothing pending", set explicitly since `LegOutcome` defaults
+/// to `Known`.
 ///
-/// A leg with no identity (`None`) reads UNKNOWN, never "nothing
-/// pending": without an identity its own items cannot be dropped,
-/// so its buckets cannot be trusted. (`LegOutcome` defaults to
-/// `Known`, so the UNKNOWN is set explicitly.)
-///
-/// The OBS and Gitea legs list only the acting user's review
-/// queue: each search carries `reviewer` with the leg's identity,
-/// so the server returns only open requests with a review
-/// addressed to that login — direct user and group reviews on OBS
-/// (the OBS leg also carries the user's groups in the search),
-/// the token owner's review requests on Gitea. The instance-wide open set is
-/// never listed: its rows would eat the row cap and detail budget
-/// before any actionable row is classified. That loses two shapes
-/// an unfiltered poll would find: bucket A (a submission to a
-/// package the user maintains, with no reviewer asked — the
-/// filtered search only returns rows carrying a review addressed
-/// to the user or one of their groups, so bucket A never fires
-/// on a filtered row) and rows
-/// carrying only a by_project/by_package ask (no by_user review to
-/// match the filter). Those submissions are not silently filed
-/// over: the review-queue flow still lists open requests
-/// unfiltered, and it records in-flight ones naming queued
-/// packages — every queued package's Factory target and devel
-/// repository are admitted alongside the configured watch scope
-/// (see `queued_repositories` in review_queue.rs), so a
-/// contributor submission to either is recorded even with a
-/// non-empty packages list — and the gate reads such a record
-/// targeting the devel project as foreign_in_flight, which stops
-/// the filing. A leg with no
-/// identity lists unfiltered and reads UNKNOWN on the missing
-/// identity, never "nothing pending". Group reviews are in the
-/// poll on the OBS leg: the leg resolves the user's groups once
-/// per run and carries them in the search, and the classifier
-/// buckets a `by_group` ask naming one of them. A failed group
-/// resolution reads the OBS leg UNKNOWN, never a user-only filter.
-/// `packages` scopes the legs to queued packages (the Factory name
-/// plus the devel name of each queued package): a row is in scope
-/// when its target package is in the set, decided on the fetched
-/// detail target — the list entry may predate a retarget, so a
-/// summary target outside the set proves nothing, and only fresh
-/// data drops a row. A row whose detail target names no package
-/// is kept — it cannot be proven irrelevant, so dropping it would
-/// be a silent loss. In scoped mode every listed row costs a
-/// detail fetch, so the row cap and detail budget are derived from
-/// the queued set size (see the pipeline's scoped budgets): the
-/// queue bounds which rows are fetched, not just which rows can
-/// bucket. `None` means unscoped: every open request is classified,
-/// and the budgets are the only bound.
-/// The scope filter is the ninth parameter: the legs need the
-/// queued set alongside the budgets, and the codebase carries
-/// this allow for the same shape elsewhere (review_queue.rs).
+/// With an identity, both legs list only that user's review
+/// queue (`reviewer` search; OBS also carries the user's groups,
+/// resolved once per run — failed resolution reads UNKNOWN,
+/// never a user-only filter). Without one the reviewer filter is
+/// empty, so the leg lists unfiltered (instance-wide) and then
+/// returns UNKNOWN without classifying rows. Bucket A
+/// and by_project/by_package-only rows are missed here but recorded
+/// by the unfiltered review-queue flow, whose gate stops filing
+/// over them. `packages` scopes to queued packages, decided on the
+/// fetched detail target (summaries may predate a retarget); a row
+/// naming no package is kept. In scoped mode every listed row costs
+/// a detail fetch, so cap and budget derive from the queued set;
+/// `None` is unscoped, budgets only.
 #[allow(clippy::too_many_arguments)]
 pub fn reviewer_discovery_split(
     obs_source: &dyn PullRequestSource,
@@ -915,51 +874,25 @@ pub(crate) fn in_scope(repository: &str, scope: Option<&QueuedPackageMembership>
     scope.is_none_or(|scope| scope.matches(repository))
 }
 
-/// One discovery-leg driver, parameterized by forge: the legs
-/// share this shape and differ only in the row listing, the
-/// classifier, and the warning strings. The listing is a closure
-/// over the leg's row source: the OBS/Gitea call sites adapt
-/// `PullRequestSource::search` to rows through it, and the
-/// GitHub/GitLab call sites list `ReviewRow`s from the polled
-/// items. The listing runs first: a listing failure reads UNKNOWN
-/// with the poll's own reason, never shadowed behind a missing
-/// identity. A leg with no identity (`None`) reads UNKNOWN, never
-/// "nothing pending": without an identity its own items cannot
-/// be dropped, so its buckets cannot be trusted. (`LegOutcome`
-/// defaults to `Known`, so the outcome is returned and the
-/// caller assigns it to the leg's field.) Own items, duplicate
-/// identities, wrong-arm/malformed rows, and closed rows are
-/// dropped before the row cap, so the cap covers unique foreign
-/// open rows; a duplicate or malformed row truncates the leg,
-/// because the raw list no longer proves complete enumeration.
-/// An auth rejection stopping classification mid-list reads
-/// UNKNOWN: the rows past the break are unseen, so the leg
-/// proves nothing about them. Scoped (`packages` Some): the scope decision is made on
-/// the fetched detail target in the classifier, not on the summary
-/// — the list entry may predate a retarget, so only fresh data can
-/// drop a row. Scope is still a pre-filter hint for the cap: rows
-/// whose summary target is in scope sort first, and the cap exempts
-/// them (see `cap_leg`) — only the out-of-scope tail counts against
-/// it — so a busy instance never drops a legitimately in-scope row
-/// before the classifier sees its fresh detail target. A dropped
-/// tail row still truncates the leg: its summary may predate a
-/// retarget into scope, so dropping it unproven would read Known
-/// over a contributor row. The scope rule is the forge's
-/// (`in_scope`): OBS/Gitea targets are one slash, so the strict
-/// split; GitHub/GitLab targets are nested paths, so the last
-/// segment.
+/// One discovery-leg driver, parameterized by forge; legs differ
+/// only in row listing, classifier and warning strings. Listing
+/// runs first: its failure reads UNKNOWN with the poll's reason,
+/// never shadowed by a missing identity. No identity also reads
+/// UNKNOWN. Own, duplicate, wrong-arm/malformed and closed rows
+/// drop before the row cap, so the cap covers unique foreign open
+/// rows; a duplicate or malformed row truncates the leg
+/// (`LegOutcome::Truncated`). An auth rejection stopping
+/// classification instead reads `LegOutcome::Unknown`: listed
+/// rows past the break are unseen and unclassified.
 ///
-/// `host` names the host the leg polls, when the leg is a per-host
-/// arm (GitHub/GitLab): the truncation warning names it, so a
-/// warning on a multi-host deployment says which leg truncated.
-/// The OBS/Gitea legs pass `None` — they run per alias group, not
-/// per host.
-///
-/// The classifier takes the acting identity as its first argument:
-/// the driver unwraps it, so the closure is never called without
-/// one. `classify_obs` needs the project metadata, `classify_gitea`
-/// does not, and `classify_github` needs the GitHub source for
-/// team-membership re-verification — those differences live in the
+/// Scoped mode decides on the fetched detail target, not the
+/// summary; summary scope only sorts in-scope rows first and
+/// exempts them from the cap, and a dropped tail row still
+/// truncates. The scope rule is the forge's (`in_scope`): strict
+/// split for OBS/Gitea, last segment for GitHub/GitLab. `host`
+/// names a per-host arm in truncation warnings; OBS/Gitea pass
+/// `None`. The classifier receives the unwrapped identity, so it
+/// is never called without one; forge-specific needs live in the
 /// closure, not the driver.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn discover_leg<R: DiscoveryRow>(
@@ -2770,43 +2703,24 @@ pub(crate) fn unchecked_stale_reason(summary: &PullRequestSummary) -> Option<Str
 }
 
 /// Build the unified status view over `summaries`: declines first
-/// (where "bad" also covers STALE rows), then the rest in server
-/// order. A Gitea closed-not-merged row counts as a decline
-/// (`Closed` — Gitea has no declined state, and `Declined` is
-/// OBS-only).
+/// ("bad" also covers STALE), then the rest in server order. A
+/// Gitea closed-not-merged row counts as a decline. Row set and
+/// detail budget are computed together; detail work runs only for
+/// shown rows. Select, then detail, then order:
 ///
-/// One accounting pass, one invariant: the row set and the detail
-/// budget are computed together, and detail work (the STALE check)
-/// runs only for rows the view shows. The pass is select, then
-/// detail, then order:
+/// 1. Select declines and rest in server order under the row limit:
+///    declines take at most half (at least one when any exist),
+///    rest fill, leftover slots backfill from cut declines. No
+///    detail work or budget is spent here.
+/// 2. Detail: STALE check only for selected non-decline OBS rows,
+///    budget at most [`STALE_LOOKUPS_PER_ROW`] per selected row,
+///    capped by the configured maximum.
+/// 3. Order declines, then STALE, then rest, stable within groups;
+///    past budget, rows say so instead of claiming a check.
 ///
-/// 1. Select: partition the summaries into declines and the rest in
-///    server order, then take under the row limit — declines take at
-///    most half the rows so open rows always get a share (at least
-///    one decline when declines exist, so a limit of 1 still shows
-///    one), the rest fill the remaining slots, and leftover slots
-///    backfill from the declines the cap cut. No detail work happens
-///    here: nothing is fetched, no budget is spent, so a row the cap
-///    hides can never burn a lookup.
-/// 2. Detail: the STALE check runs only for the selected rows, and
-///    only for non-decline OBS rows — STALE is meaningless on a
-///    decline (a closed request has no live source to go stale
-///    against). The detail budget follows from the selected set: at
-///    most [`STALE_LOOKUPS_PER_ROW`] lookups per selected row,
-///    capped by the configured maximum, so the budget can never
-///    exceed what the shown rows can spend.
-/// 3. Order: the shown rows sort declines first, then STALE, then
-///    the rest (stable, so server order holds inside each group).
-///    Past the detail budget, rows carry "(not fetched: detail
-///    budget reached)" for the lookups and "; STALE not checked
-///    (detail budget reached)".
-///
-/// One behavior follows from the order: open rows survive the cap
-/// in server order, not stale-first — STALE is only known after
-/// the detail phase, so it cannot decide cap survival without
-/// spending the budget on rows the cap hides. STALE still orders
-/// the shown rows. When nothing is capped the result is identical
-/// to before: every row is shown in the same order.
+/// Open rows survive the cap in server order, not stale-first:
+/// STALE is known only after selection. Uncapped, every row shows
+/// in the same order as before.
 pub fn status_view(
     source: &dyn PullRequestSource,
     heads: &dyn SourceHead,

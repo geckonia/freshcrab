@@ -109,45 +109,21 @@ pub(super) fn verify_canary(
     }
 }
 
-/// None when one canary action verifies against the server, or
-/// the short cause it failed on: the record is not escalated,
-/// the pull request still reads with the recorded binding, and
-/// the server shows the action with the identity the acting arm
-/// recorded. An unresolvable acting identity never verifies a
-/// comment or a review: the id, or the recorded reviewer name
-/// alone, is not proof the action is ours. A failed read fails
-/// closed. A merged request verifies on the
-/// presence legs: the write landed and the item completed, so a
-/// merge never pauses those kinds — even when a post-landing
-/// push moved the binding or the head past what the action
-/// recorded: the lifecycle is over, so the binding and the
-/// pinned head are stale by definition once the request leaves
-/// Open, and the presence checks below still read. The
-/// follow-up leg re-proves landing from the diff instead — the
-/// one proof `follow_up_landed` decides, shared with the
-/// reconcile pass and the arm's pre-write guard — so a merged
-/// request whose diff still carries only the trivial fix stays
-/// paused as follow-up not landed, and a merged request whose
-/// binding moved stays paused as inconclusive: the proof binds
-/// to the recorded binding. A request withdrawn or
-/// superseded verifies too: the write landed and the presence
-/// checks below still read. A request closed without merging
-/// verifies on the presence checks the same way: the write
-/// landed, and the close is the forge's terminal state. A
-/// declined request does not verify: the item was rejected,
-/// which is new review state since the action landed. The
-/// follow-up leg is the exception to the closed rule: a close
-/// without merging proves the fix never reached the target —
-/// Gitea closes, never declines, and OBS declines, never
-/// closes — so a follow-up stays paused on a closed request,
-/// though not by the same path as a decline: a decline fails
-/// at the status gate, while a close reaches the follow-up
-/// leg and pauses as inconclusive from `follow_up_landed`. A deleted request does not verify
-/// either: its id
-/// no longer exists, so the re-read fails. A record that
-/// reached terminal verifies only through the same re-read:
-/// terminal covers a submission gone from the server, whose id
-/// no longer exists, as well as a merged one.
+/// None when one canary action verifies against the server, else
+/// the short failure cause: record not escalated, request still
+/// reads with the recorded binding, server shows the action.
+/// For comment, request-changes and accept the action must
+/// carry the recorded identity: an unresolvable acting identity
+/// never verifies those kinds. A failed read fails closed.
+/// Merged, withdrawn, superseded and closed-without-merging
+/// requests verify on the presence legs, binding staleness
+/// notwithstanding; declined and deleted requests do not. The
+/// follow-up leg verifies landing from the recorded evidence
+/// without consulting `acting`, re-proving it from the diff
+/// (`follow_up_landed`): merged with only
+/// the trivial fix, a moved binding, or a close without merging
+/// stays paused. A terminal record verifies only through the same
+/// re-read.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_canary_action(
     source: &dyn PullRequestSource,

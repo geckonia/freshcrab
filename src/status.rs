@@ -1,65 +1,21 @@
-//! The live unified status view (from `sr-status.py`): the acting
-//! login's own OBS submit requests and Gitea pull requests
-//! across all configured instances, declines first, with
-//! STALE checks on the OBS rows. Store-read sections stream
-//! first, before any forge read; then the live view. First, a
-//! held-filings section lists the testing-mode filings the
-//! submitter held for human review (solo filings and held
-//! batch filings alike), and a batches section lists
-//! the batched coordinated-release records (members, branch
-//! subproject, stamp, combined verdict, pending filing, SR id)
-//! the batch records are read from:
-//! that section reads the queue store, never the forges, and is
-//! labelled store-read so it is never mistaken for live forge
-//! state. Below it, an escalated section lists the entries the
-//! daemon parked for human triage, with the escalation reason —
-//! so a content-silence escalation shows its frozen step there —
-//! alongside escalated review records and escalated batches
-//! (a batch escalation leaves member state untouched, so the
-//! batch record is the only place it stands). `--packages`
-//! narrows the entries and batches (a batch matches through any
-//! member): review records carry no package, so they render
-//! unfiltered. Below it, an in-progress section lists the items
-//! holding a live assignment lock with the lock's step and refs
-//! (a batch run holds its lock on the batch record, member
-//! locks empty, and an unfinished spawn with no lock stands
-//! there too),
-//! and a parked section lists the escalated review records with
-//! their reconciliation state.
-//! Below it, an orphaned section lists the review records whose
-//! instance left the config, grouped under the missing instance
-//! with the orphan count and the credential source each missing
-//! instance's records name. Each live instance names its
-//! credential source under its header, from its records'
-//! credential references.
-//! Below it, a budget section shows the money control from the
-//! budget ledger: month spend against the month caps, today
-//! against the day's allowances, and the live reservations the
-//! observer holds.
+//! The live unified status view: the acting login's own OBS and
+//! Gitea requests across instances, declines first, STALE checks
+//! on OBS rows. Store-read sections stream first, labelled as
+//! such: held filings, batches, escalated entries/records/batches
+//! with reasons, in-progress locks, parked and orphaned records,
+//! then budget. `--packages` narrows entries and batches; review
+//! records render unfiltered.
 //!
-//! The live section is live, never store-read: it searches the forges on
-//! every run, so a stale store cannot present an old request as
-//! open. Each search is creator-scoped to the acting login and
-//! state-scoped per arm (open/declined on OBS, open/closed on
-//! Gitea): an unscoped search reads every creator's history —
-//! the OBS leg timed out and the Gitea leg failed
-//! `search_too_broad`. A leg whose acting login cannot be
-//! resolved fails closed instead of searching unbounded.
-//! The row cap keeps all declines and drops excess
-//! non-decline rows, announcing the cut (`N of M shown`) — the
-//! script's `--limit 40` is the default `--limit`, and the cap is
-//! disclosed, never silent. A failed search leg warns loudly and
-//! the view shows the leg that worked. Two deadlines bound the
-//! view: each search leg carries the search deadline from its
-//! own start (past it a leg fails as `search deadline reached`,
-//! like any other failed leg; legs sharing a credential run
-//! serialized, so a follower is never charged for its
-//! representative's latency), and the detail phase carries the
-//! detail deadline, which gates only the per-item lookups (the
-//! detail budget).
-//! STALE is not checked for multi-action requests or requests
-//! pinning no revision — those rows read "not checked" with the
-//! reason.
+//! The live section searches the forges every run, creator- and
+//! state-scoped per arm; an unresolvable acting login fails
+//! closed instead of searching unbounded. The row cap keeps
+//! declines up to half the limit, at least one when declines
+//! exist (so `--limit 1` still shows one), backfilling leftover
+//! slots, drops the excess, and announces the cut. A
+//! failed leg warns loudly and the working leg shows. Search and
+//! detail deadlines bound each phase; legs sharing a credential
+//! serialize without charging followers. STALE is not checked for
+//! multi-action or unpinned requests; those rows say why.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, mpsc};

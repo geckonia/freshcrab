@@ -1,84 +1,35 @@
-//! The standalone dashboard process: HTML rendering from the
-//! daemon's `GET /api/state`, `/api/*` proxied to the daemon.
-//! The proxy adds `Freshcrab-Update-Check: v1` only after
-//! validating the update-check caller, and the worker-control
-//! protocol header only after validating a cancel/retry
-//! caller. The shared request parser rejects browser origins
-//! that are not the UI's own on every mutation and on browser
-//! reads from a loopback peer; with password auth enabled a
-//! same-origin request under any Host is allowed instead,
-//! because the session/Basic credential is host-bound.
+//! The standalone dashboard process: HTML from the daemon's
+//! `GET /api/state`, `/api/*` proxied to the daemon. Protocol
+//! headers are added only after validating the caller. Foreign
+//! browser origins reject on mutations and loopback browser
+//! reads; with password auth, same-origin under any Host is
+//! allowed instead.
 //!
-//! Browser auth is opt-in on loopback and required off it:
-//! with an operator password configured
-//! (`FRESHCRAB_UI_PASSWORD_HASH[_FILE]`, argon2id PHC) a
-//! host-loopback caller is passwordless — a
-//! loopback peer, or an operator-listed loopback-publish
-//! source peer (`FRESHCRAB_UI_LOOPBACK_PEERS`, the bridge
-//! address a published 127.0.0.1 port presents as), under a
-//! local Host with no forwarded or unknown headers
-//! (attestation fails closed outside the known-safe
-//! browser/protocol set); a forwarded header
-//! is a proxy shape and never attests loopback, so a
-//! same-host reverse proxy that sets forwarded headers (or
-//! a public Host) still requires the password. A headerless
-//! proxy connecting from literal loopback is
-//! indistinguishable from a local client and attests: it
-//! must set forwarded headers, or not connect via
-//! 127.0.0.1/::1.
-//! Every other peer requires a session cookie (login form,
-//! or HTTP Basic exchanged by POST at `/login/basic`) or a
-//! per-request Basic header. The exceptions are the sign-in
-//! routes themselves (`/login`, `/login/basic`, which never
-//! mint a session on GET and bounce a loopback caller to
-//! the dashboard) and `POST /logout`, which answers
-//! unauthenticated as a no-op that clears nothing. Session
-//! and loopback mutations carry a CSRF token header; on
-//! guarded routes a live session takes precedence over any
-//! `Authorization` header riding along (cached Basic is
-//! ambient and may be stale), so the header is neither
-//! verified nor counted while the session lives, and the
-//! session CSRF rules still decide. The sign-in POSTs are
-//! the exception: they verify the credential they present
-//! (form password or Basic exchange) even beside a live
-//! session, rotating it. Login failures are rate-limited
-//! per peer and globally; a global lockout refuses even
-//! correct sign-ins from every peer until it expires, while
-//! live sessions and the loopback caller keep working.
-//! Without a password the dashboard is loopback-only in
-//! effect: a non-loopback bind refuses to start, every
-//! route requires a local Host at this edge (a same-host
-//! reverse proxy must not turn a public headerless client
-//! into a loopback peer), reads keep the loopback rules and mutations require the attested loopback caller, and a presented `Authorization`
-//! header fails closed.
+//! Browser auth is opt-in on loopback, required off it. With a
+//! password configured, an attested host-loopback caller (local
+//! Host, no forwarded or unknown headers), or a configured or
+//! discovered loopback-publish peer attested the same way, is
+//! passwordless; every
+//! other peer needs a session or Basic credential, sign-in routes
+//! and no-op logout excepted. Session and loopback mutations
+//! carry a CSRF token; a live session takes precedence over
+//! ambient `Authorization`, while sign-in POSTs verify the
+//! presented credential and rotate the session. Login failures
+//! rate-limit per peer and globally. Without a password the
+//! dashboard is loopback-only: non-loopback bind refuses to
+//! start, local Host required, presented `Authorization` fails
+//! closed.
 //!
-//! The daemon bearer token is held server-side
-//! (`FRESHCRAB_API_TOKEN[_FILE]`, the names the daemon reads)
-//! and forwarded only on authorized priority/decide/
-//! review-decide mutations and loopback-only attestation, only to a daemon that advertises
-//! token validation; it is never sent to the browser, and a
-//! browser-presented bearer token is refused on guarded
-//! routes (ignored only beside a live session or the loopback caller, which already authorize the request), and never forwarded.
-//! Update-check, worker-control, scope and the releaser
-//! mode switch stay loopback-caller-only: the UI forwards them only for its
-//! validated loopback caller (CSRF on mutations), attesting
-//! that caller to the daemon with the server-side token
-//! plus the route protocol header; the token is sent whenever configured; under a public-Host reverse proxy their
-//! local-Host origin rules also refuse the browser shape,
-//! signed in or not, and a cross-site deep link through
-//! that proxy refuses at the parser. No `X-Forwarded-For`
-//! trust anywhere. `X-Forwarded-Proto` is the one forwarded
-//! header read: its first value pins the scheme a browser
-//! `Origin` may name (absent pins plain http, the direct
-//! listener scheme; a malformed value refuses every non-null Origin) and `https` sets the session cookie `Secure`
-//! flag, so a TLS proxy must overwrite it and a plain-HTTP
-//! page on the dashboard host cannot ride the TLS shape. When the daemon is unreachable, HTML routes
-//! render the last successful state under a stale banner, or
-//! a 503 unreachable page naming the daemon URL when no state
-//! was ever fetched; proxied `/api/*` answers 503 JSON. An
-//! `api_version` mismatch always renders the 503 unreachable
-//! page naming the mismatch — never the stale cache, and
-//! never a shape this build does not understand.
+//! The daemon token is held server-side, forwarded only on
+//! authorized mutations and loopback attestation to a daemon
+//! advertising token validation, never sent to the browser; a
+//! browser-presented token is refused and never forwarded.
+//! Update-check, worker-control, scope and releaser switch stay
+//! loopback-caller-only. No `X-Forwarded-For` trust;
+//! `X-Forwarded-Proto` alone pins the Origin scheme and cookie
+//! `Secure` flag. Daemon unreachable renders stale state under a
+//! banner or a 503 page; proxied `/api/*` answers 503 JSON; an
+//! `api_version` mismatch always renders the 503 page.
 
 pub mod auth;
 pub mod webui;

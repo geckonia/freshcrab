@@ -1,83 +1,26 @@
-//! Reverse-dependency evaluation for package deletes and for
-//! the update-filing gate.
+//! Reverse-dependency evaluation for package deletes and the
+//! update-filing gate: the one judge shared by every delete
+//! surface and the `rdeps` gate leg. The gate judges only dropped
+//! names ([`dropped_names`]); dependents alone never fail a
+//! filing, and no dropped name passes with no query. Dropped
+//! virtual `Provides:` names are outside judged scope.
 //!
-//! Deleting a package other packages still build-require breaks
-//! every dependent's next build, and so does an update that
-//! drops a binary/subpackage name other packages still
-//! build-require. This module is the one judge for that
-//! question, shared by every delete surface freshcrab owns
-//! (the gateway delete-request filing and the hygiene direct
-//! delete) and by the `rdeps` gate leg, instead of a second
-//! judge there. The gate leg judges only the dropped-name
-//! case ([`dropped_names`]): a dependents list alone never
-//! fails a filing, because every library has dependents —
-//! the breakage is a name the target provides that the
-//! candidate no longer does. No dropped name passes with no
-//! `whatdependson` query at all. Virtual `Provides:` names
-//! are not in the graph entries' subpackage lists, so a
-//! dropped virtual provide is outside this leg's judged
-//! scope and no claim is made over it.
-//!
-//! Scope, stated: every repository in the target project's
-//! meta, on every judged arch it carries (x86_64 and aarch64,
-//! the shared default arch set — a judged arch present in the
-//! meta is never sampled away). The repository scope is
-//! deliberately not [`crate::scope::Scope::judged`]: that is
-//! the devel-validation subset (the Factory and Leap 16 arms),
-//! while a dependent in any other repository of the project —
-//! a home or devel project's own `standard`, a Leap 15 or
-//! custom repository — breaks on the delete exactly the same
-//! way, and hygiene qualifies packages on those repositories.
-//! Judging only the validation subset would refuse every
-//! `standard`-only cleanup as unproven and, worse, clear a
-//! delete whose only dependent sits in an unjudged repository
-//! beside a clear judged one. Each cell is read through
-//! geectl's typed `whatdependson` leaf
-//! (`_builddepinfo?view=revpkgnames`), so the dependents named
-//! are the packages whose build requirements resolve to the
-//! delete target in that cell, alternative providers included
-//! as OBS resolves them. Dependents on unjudged archs,
-//! runtime-only requirements and consumers in other projects
-//! are not daemon evidence here and no claim is made over
-//! them. The gate leg's derivation is deliberately narrower
-//! than its judging: dropped names derive only from the
-//! `standard` target graphs and the candidate entry on the
-//! judged arch — `x86_64` where a non-empty `x86_64` graph
-//! is readable, else `aarch64` (the worker's candidate graph
-//! evidence, shared with `crate::build_cycle`; one arch,
-//! never pooled). A name the target provides only outside
-//! that cell — a subpackage only on the other arch or in a
-//! non-`standard` repository — derives no drop, and a target
-//! entry absent from a populated graph reads as a package
-//! new to the target, so neither is judged even when
-//! dependents exist in judged cells; an empty target graph
-//! is missing evidence and reads Unknown, never a new
-//! package. Judging every arch at once would need per-arch
-//! candidate evidence plus absent-arch semantics, which
-//! this leg does not have.
-//!
-//! Fail-closed: an unread meta, no repository cell on a judged
-//! arch in the meta, or an unread cell reads Unknown, never
-//! Clear. A name the submitted source and another source both
-//! provide in the same target graph is not a proven drop — the
-//! other provider remains — so a candidate omitting it reads
-//! Unknown, never a judged drop that could fail the filing
-//! over a name that still exists. A dropped name is judged
-//! only in the project whose graph derived the drop: a
-//! provider (and its dependents) in another target project
-//! is not broken by this filing, so judging the union of the
-//! dropped sets in every project would attribute that
-//! project's still-existing name to the candidate. A project
-//! whose cells cannot be resolved, and an unread cell, are
-//! each reported once for the whole dropped set with a
-//! bounded name summary, not once per name, and the other
-//! projects are still judged for proven dependents. A proven
-//! dependent reads Dependent and dominates an
-//! unread sibling cell — every cell is read either way, so the
-//! reason names the whole dependent set the reads proved. An
-//! auth rejection propagates as an error instead of an
-//! outcome: the caller stops presenting the credential, it
-//! does not record a verdict from a refused read.
+//! Scope is every repository in the target project's meta on
+//! every judged arch it carries (x86_64, aarch64), deliberately
+//! wider than the devel-validation subset: a dependent in any
+//! repository breaks the same way. Cells read through geectl's
+//! `whatdependson` leaf. Dropped names derive narrower: only
+//! `standard` target graphs and the candidate entry on one judged
+//! arch (x86_64 if readable, else aarch64, never pooled); a name
+//! provided only outside that cell derives no drop, a target
+//! absent from a populated graph is new, and an empty graph is
+//! Unknown. Fail-closed: unread meta, no judged cell, or an
+//! unread cell is Unknown, never Clear. A name another source
+//! also provides is not a proven drop. Each dropped name judges
+//! only in its deriving project; unresolvable projects report
+//! once per dropped set, other projects still judge, and a proven
+//! dependent dominates an unread sibling. Auth rejection
+//! propagates as an error.
 
 use crate::credential_policy::SshObsClient;
 use crate::gates::CheckOutcome;
@@ -361,39 +304,17 @@ pub(crate) fn delete_rdeps_outcome(
     resolve_rdeps_cells(obs, project)?.judge(obs, project, package)
 }
 
-/// The binary/subpackage names the target provides that the
-/// candidate drops, one set per target graph in graph order:
-/// each graph's submitted entry (the release project and, for
-/// maintenance, its base) names that graph's target set — the
-/// submitted name plus its subpackages — and the candidate
-/// entry's subpackages name the candidate set, with the
-/// candidate alias (a renamed devel package, a dotted
-/// maintenance source) counting as providing the submitted
-/// name. Each set is judged only in its own graph's project:
-/// a name dropped in one project and provided by another
-/// source in the other is still provided there, so judging
-/// the union everywhere would fail the filing over the other
-/// project's still-existing name and its dependents. A target
-/// entry absent from a graph drops nothing in that graph; a
-/// target entry absent from every graph is a package new to
-/// the target. `Err` is the Unknown reason, never an empty drop
-/// set: no graph at all, an empty target graph (a successful
-/// read that named no packages is missing evidence, distinct
-/// from a populated graph without the submitted package), a
-/// duplicate target entry, an empty subpackage list on either
-/// entry (the graph read named no binaries, so the name set
-/// is unread, not empty), an empty name token, or a dropped
-/// name another source also provides in the same graph (a
-/// shared subpackage, a name matching another source, or the
-/// submitted name itself claimed by another source): that
-/// provider remains, so the drop is unproven and attributing
-/// it to the candidate could fail a filing over a name that
-/// still exists. A name the candidate still provides is no
-/// drop, so its ambiguous target ownership does not block; a
-/// provider in a different target graph provides the name in
-/// that graph's project, where the name derives no drop and
-/// is not judged, so it does not make this graph's drop
-/// ambiguous either.
+/// Names the target provides that the candidate drops, one set
+/// per target graph: submitted name plus subpackages against the
+/// candidate's subpackages, the candidate alias counting as
+/// providing the submitted name. Each set judges only in its own
+/// project. Absent from a graph drops nothing there; absent from
+/// every graph is a new package. `Err` is the Unknown reason,
+/// never an empty set: no graph, empty target graph, duplicate
+/// target entry, empty subpackage list, empty name token, or a
+/// dropped name another source also provides in the same graph.
+/// A name the candidate still provides is no drop, so ambiguous
+/// ownership of it does not block.
 pub(crate) fn dropped_names(
     graphs: &[Vec<PackageDeps>],
     submitted: &str,

@@ -1287,63 +1287,26 @@ pub(crate) fn item_is_open(item: &SourceItem) -> bool {
 }
 
 /// Ingest one poll's items into the review queue: each submission
-/// becomes (or refreshes) a review record keyed by
-/// (instance alias, reference), with `binding: None` until
-/// `discover()` fills it in — the acting stages refuse
-/// binding-less records, so an ingested record is never acted on
-/// before the pipeline has seen the server state. The record's
-/// status follows the item: `open` (`opened` on GitLab) stays open,
-/// anything else (`merged`, …) is terminal — `discover()` re-opens a record
-/// the server still shows open, and the upsert re-opens a
-/// terminal record the same way, so either order converges. A
-/// GitHub, GitLab, Bugwarden, Jira, or Redmine record the
-/// cycle's complete poll
-/// did not list is marked terminal: the polls list open items only,
-/// so a record absent from a complete, untruncated poll left the
-/// server (closed or merged) or the poll-level watch (its repo left
-/// the configured repos, or the poll-level packages narrowed; a bug
-/// record is absent once its status leaves the open set or the
-/// quicksearch no longer matches it). The delivered set holds every polled item the
-/// ingest can key, before the ingest-side filters, so a
-/// listed-but-skipped item still counts as delivered and its
-/// record stays open. A GitLab row with no derivable project
-/// path has no key, so its poll reports truncated and the forge
-/// never enters `complete_polls`: the sweep never runs on a poll
-/// that could not enumerate identities completely. `complete_polls`
-/// names the (forge, instance alias) pairs that polled
-/// completely; a truncated, down, or unconfigured forge is never
-/// in it, so an absent record is never marked terminal on an
-/// incomplete read. The sweep covers GitHub, GitLab, Bugwarden, Jira, and
-/// Redmine:
-/// the OBS/Gitea arms re-check their records through
-/// `discover()`. An
-/// existing record keeps its binding (and with it its
-/// classification): upserting with no binding would reset it.
-/// A bug becomes a review record like any submission
-/// (`bugzilla:<id>` on `bugzilla.opensuse.org`, backend
-/// `bugwarden`): binding-less and triage-only — the acting stages
-/// refuse binding-less records, so a bug record is visible for
-/// overview and triage and never acted on. A bug record is marked
-/// terminal by the sweep when a complete bugwarden poll no longer
-/// lists it — the poll asks only for open statuses, so a resolved
-/// bug is not delivered, and the sweep is the leg that retires it.
-/// Items whose target
-/// repository is outside the watch scope are skipped the same way:
-/// the pipeline's discovery applies the same predicate before
-/// acting (and re-discovers in-scope records on its own search,
-/// own filings included), so dropping one here loses nothing the
-/// pipeline would act on — it only skips the show/refresh an
-/// out-of-scope record would cost. For a bug the scope check is
-/// the exclusions-only predicate (`Config::watched_bug`): the
-/// package list never names a `product/component` target.
-/// The skip is ingest-only: the item still counts as delivered,
-/// so the sweep leaves its record open, like the OBS/Gitea arm
-/// leaves an open-but-out-of-scope ref untouched. The
-/// scope-retirement split -- which leg leaves an excluded record
-/// open and which retires it -- is stated once in
-/// `docs/review-queue.md` (Scope retirement).
-/// The ingest saves the queue, so the records survive a pipeline
-/// that fails before its own save.
+/// becomes or refreshes a record keyed by (instance alias,
+/// reference), `binding: None` until `discover()` fills it in;
+/// acting stages refuse binding-less records. Status follows the
+/// item (`open`/`opened` stays open, else terminal), and either
+/// `discover()` or the upsert re-opens a record the server shows
+/// open, so either order converges. Existing records keep their
+/// binding and classification.
+///
+/// A GitHub/GitLab/Bugwarden/Jira/Redmine record absent from a
+/// complete, untruncated poll is marked terminal; `complete_polls`
+/// names the (forge, alias) pairs that polled completely, and an
+/// absent record is never retired on an incomplete read. The
+/// delivered set holds every keyable polled item before ingest
+/// filters, so a listed-but-skipped item stays open; a GitLab row
+/// with no derivable project path makes its poll truncated. Bugs
+/// become binding-less, triage-only records, retired by the same
+/// sweep. Out-of-scope items are skipped at ingest only and still
+/// count as delivered (bug scope is `Config::watched_bug`); the
+/// scope-retirement split is stated in `docs/review-queue.md`. The
+/// ingest saves the queue.
 // The label maps and the descriptor map push this one past
 // clippy's argument count.
 #[allow(clippy::too_many_arguments)]

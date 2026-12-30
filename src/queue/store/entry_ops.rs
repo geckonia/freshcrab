@@ -1288,7 +1288,8 @@ pub enum GuardedSave {
 /// kept entry has no intent of its own (see `carry_lock_intent`).
 pub(crate) fn compact(entries: Vec<QueueEntry>) -> Vec<QueueEntry> {
     let mut kept: Vec<QueueEntry> = Vec::new();
-    // Legacy rows may have been re-stamped. A new spawn clears cancellation but retains its generation.
+    // Legacy rows may have been re-stamped. A new spawn clears cancellation but retains
+    // its generation.
     let legacy =
         |e: &QueueEntry| e.run_generation == 0 && e.cancellation.is_none() && !e.cancelled();
     let mut slots = std::collections::HashMap::<String, Vec<usize>>::new();
@@ -2152,40 +2153,18 @@ impl HandoffDecisionOutcome {
     }
 }
 
-/// The queue, backed by a JSON state file. Besides the updater
-/// entries and the review records, the store holds the pool-stamp
-/// records (see `PoolStamp`) — one file, one lock, one generation.
-///
-/// Writers are serialized with an exclusive flock on a lock file next
-/// to the queue (`<path>.lock`), held from `open` until the Queue is
-/// dropped. flock is released when the process exits, so a crashed
-/// writer cannot leave a stale lock behind. Without it, two writers
-/// (cron + manual) racing a read-modify-write would silently lose
-/// entries (last rename wins).
-///
-/// The heartbeat CLI is the exception: it cannot take the lock while the
-/// daemon holds it for its whole run, so it loads read-only and saves
-/// optimistically (`save_if_unmodified`): the load-time mtime check plus
-/// reload-and-retry keeps a heartbeat from overwriting a concurrent daemon
-/// save, and a heartbeat that finds the file changed reloads and re-applies
-/// instead of writing over it.
-///
-/// The lock is not queued: a second writer waits only for a short
-/// bounded retry (see `LOCK_RETRY_ATTEMPTS`) and then gets an error
-/// instead of hanging behind the first. The retry absorbs a reopen
-/// racing a just-dropped holder; a lock held by a live writer still
-/// errors out after the bounded wait. A failed open means that run is
-/// skipped, not partial — re-run it (the next scheduled run picks
-/// the packages up). The lock is per file descriptor, so the same
-/// process must drop its `Queue` before opening the same path again;
-/// a second open in one process errors the same way.
-///
-/// The store holds two collections: the updater entries (one per
-/// package) and the review records (one per pull-request ref, keyed
-/// by instance — see `crate::review_queue`). Both live in the one
-/// file so a run never reads updater state and review state from
-/// different generations; the review queue (`ReviewQueue`) is a view
-/// over the records in this store, not a second file.
+/// The queue, backed by a JSON state file: updater entries,
+/// review records and pool-stamp records in one file, one lock,
+/// one generation, so a run never reads state from different
+/// generations. Writers serialize on an exclusive flock beside
+/// the queue, held from `open` to drop; flock releases on process
+/// exit, so no stale lock survives a crash. The heartbeat CLI is
+/// the exception: it loads read-only and saves optimistically
+/// (`save_if_unmodified`), reloading and re-applying when the file
+/// changed. The lock is not queued: a second writer retries
+/// briefly, then errors instead of hanging; a failed open skips
+/// the run. Same process must drop its `Queue` before reopening
+/// the path.
 pub struct Queue {
     /// Progress hook the daemon installs; public only so the
     /// freshcrab-ui integration tests can clear it.

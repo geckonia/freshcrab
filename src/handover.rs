@@ -1067,41 +1067,9 @@ pub fn strip_handover_variant_appendices(brief_md: &str) -> String {
     strip_external_variant_appendix(&strip_muse_variant_appendix(brief_md))
 }
 
-/// Render the Muse brief from the repo brief: the same 7 steps,
-/// with the variant appendix spliced in — the SSH tools section
-/// in place of "Tools in the container", the Muse step 7 in place
-/// of step 7, and the Muse completion section in place of
-/// "Completion file" — plus an assignment block naming the
-/// concrete item. The appendix itself is dropped from the output:
-/// it is the source, not content. A brief that already carries
-/// the Muse sections is left alone, so re-rendering a rendered
-/// brief changes nothing but the assignment block. A brief with
-/// no appendix and no Muse sections fails closed instead of
-/// handing the worker a brief that tells it to file or to run a
-/// grader it cannot run. `resolved_alias` is the gateway
-/// resolution for the entry (see `ObsGateway::resolve_instance`),
-/// never the raw entry label: the brief names the same instance
-/// the handover file carries. `queue_path` is the daemon's
-/// resolved queue path (see `HandoverFile`): the heartbeat
-/// command names it, quoted as one shell argument, never
-/// `<data-dir>/queue.json` — the daemon may run a staged queue
-/// with a non-default basename. Every path has two tokens: the
-/// plain one carries the raw value for literal paths (the clone
-/// destination), the `-quoted` one carries the single-quote
-/// escaping for shell arguments — one token cannot serve both
-/// contexts, an apostrophe in the directory would make them
-/// disagree.
-/// Escape a path value for a single-quoted shell argument: a
-/// `'` ends the quoted span, so it is written as `'\\''`
-/// (close, escaped quote, reopen) and the value stays one shell
-/// argument. The escaped form is ONLY for shell contexts: a
-/// literal path (a clone destination, a field naming a file)
-/// takes the raw value, never this — an apostrophe in the
-/// directory would make the literal disagree with the command.
-/// Every renderer below therefore offers each path twice: the
-/// plain token is the raw value, the `-quoted` / `_quoted`
-/// token is this escaping, and each use site takes the one
-/// matching its context.
+/// Escape a path for a single-quoted shell argument: `'` is
+/// written as `'\\''` so the value stays one argument. Only for
+/// shell contexts; literal paths take the raw value.
 fn escape_shell_single_quotes(value: &str) -> String {
     value.replace('\'', "'\\''")
 }
@@ -1154,6 +1122,19 @@ fn substitute_brief_tokens_once(text: &str, values: &[(&str, &str)]) -> String {
     out
 }
 
+/// Render the Muse brief from the repo brief: same 7 steps, with
+/// the variant appendix spliced in (SSH tools, Muse step 7 and
+/// completion sections) plus an assignment block naming the item.
+/// The appendix is dropped from the output. An already-rendered
+/// brief is left alone apart from the assignment block; a brief
+/// with no appendix and no Muse sections fails closed.
+/// `resolved_alias` is the gateway resolution, never the raw entry
+/// label; `queue_path` is the daemon's resolved queue path, quoted
+/// as one shell argument. Path tokens come plain (raw, for literal
+/// paths) and quoted (single-quote escaping, for shell arguments),
+/// spelled both `-quoted` (`queue-path-quoted`) and `_quoted`
+/// (`queue_path_quoted`) across templates; one token cannot serve
+/// both.
 pub fn render_muse_brief(
     brief_md: &str,
     plan: &UpdatePlan,
@@ -1838,47 +1819,21 @@ pub(crate) fn muse_worktree_path(data_dir: &Path, run_id: &str) -> PathBuf {
 }
 
 /// Remove a finished Muse run's worktree build cache
-/// (`<worktree>/target`), live only: a dry run plans, it never
-/// deletes. Best-effort: a missing `target/` is already gone,
-/// any other failure is logged and the caller carries on — the
-/// cleanup is hygiene, never a reason to fail a collect or a
-/// spawn clear. The sources stay: only the cargo build cache
-/// goes, so a finished run keeps its tree for forensics while
-/// the build artifacts stop piling up one `target/` per run.
-/// The run id is never reused (see `new_run_id`), so a cleared
-/// spawn's worktree is dead — nothing re-enters it to rebuild.
-/// This helper deletes whatever the confined walk finds — the
-/// decision that the run is finished belongs to the caller (see
-/// `run_worktree_cleanup_safe`): only a confirmed-terminal run
-/// reaches this call, a still-running one defers to the reclaim
-/// sweep instead. The deletion runs on the daemon host: it
-/// reaches the worker's actual build dir only when the daemon's
-/// data dir is shared with the worker host at the same path (see
-/// `docs/handover-watcher.md`); without the shared mount the
-/// daemon deletes its own copy and the worker host keeps its
-/// own `target/`.
-/// A run id naming a path is refused: the worktree component
-/// is one literal dirname, and a separator in the id would
-/// escape it — the confined walk below passes the run dirname
-/// to `openat` as one component, so a separator would resolve
-/// as several and follow symlinks in between. The deletion is
-/// anchored to the queue data dir and walks held directory
-/// fds with `O_NOFOLLOW` opens throughout: the
-/// data dir is opened once, then `worktrees`, the run dir and
-/// everything below are opened with `O_NOFOLLOW`, so a symlink
-/// at any depth refuses the cleanup instead of escaping the
-/// data dir, and no path is re-resolved after a check — the fds
-/// name the directories the opens saw, whatever the paths name
-/// afterwards. On a platform without a confined walk the cleanup
-/// is skipped outright and the `target/` stays: canonicalize-
-/// then-remove would validate one tree and delete whatever the
-/// path names afterwards, so there is no non-Unix removal.
-/// Returns true when the target is gone — removed, already
-/// missing, dry-run, refused, or skipped where no confined walk
-/// exists — so the caller drops the retry; false when the
-/// deletion was attempted and failed, so the caller keeps the
-/// retry for the next cycle instead of discarding a cleanup
-/// that never happened.
+/// (`<worktree>/target`), live only; a dry run never deletes.
+/// Best-effort: missing is already gone, other failures log and
+/// the caller carries on. Sources stay for forensics; run ids are
+/// never reused, so a cleared worktree is dead. Only a
+/// confirmed-terminal run reaches this call (see
+/// `run_worktree_cleanup_safe`); a running one defers to reclaim.
+/// Deletion reaches the worker's build dir only when the data dir
+/// is shared at the same path. A run id naming a path is refused.
+/// The walk is anchored to the queue data dir on held fds with
+/// `O_NOFOLLOW` throughout, so a symlink at any depth refuses
+/// instead of escaping, and no path is re-resolved after a check.
+/// Without a confined walk the cleanup is skipped, never
+/// canonicalize-then-remove. Returns true when the target is gone
+/// (removed, missing, dry-run, refused or skipped), false when
+/// deletion was attempted and failed, keeping the retry.
 pub(crate) fn remove_run_worktree_target(data_dir: &Path, run_id: &str, dry_run: &DryRun) -> bool {
     if !dry_run.live() {
         return true;
@@ -2783,64 +2738,8 @@ fn read_live_handover(path: &Path) -> Result<(PathBuf, String), (PathBuf, std::i
     }
 }
 
-/// Write `revoked` into the handover file at `path`: the
-/// reclaim signal to the watcher, which closes the worker on
-/// sight. The write is atomic (the same private atomic write the
-/// writer uses), preserves every other field, and sets the state
-/// to `revoked` alongside the reason. A file still `requested`
-/// at its recorded path was never claimed, so no worker exists
-/// to close: it is removed instead, like the orphan cleanup
-/// before it. A file already gone is already gone.
-/// A file whose run already finished (`completed` or `collected`
-/// state, the watcher-attested terminal states) is left in
-/// place, never revoked: there is no worker left to close, and
-/// collect is a separate step — only the routed tail marks a
-/// finished run collected. A completion file present with any
-/// other state proves nothing on its own: the watcher marks
-/// `completed` only once the verdict sidecar lands too, so a
-/// sidecar on a `revoked` or `requested` file is unattested,
-/// and it may belong to another run entirely — the revoke never
-/// reads it. A file the watcher already terminal-stopped
-/// (`failed`) is left in place too: the failure is collect's
-/// crash path, and revoking it would drop the report. The guard
-/// lives here, not only at the call site: reclaim can reach a
-/// finished run when the run finishes after reclaim's filter ran,
-/// or when reclaim reaches a run that finished long before. A
-/// malformed file errors: it stays for human triage, never
-/// silently deleted.
-///
-/// The protocol, not a compensating rewrite: `revoked` is
-/// published once and never taken back — the watcher closes the
-/// worker on sight of it, and restoring the old bytes cannot
-/// undo that close. So the revoke decides terminality before
-/// publishing, and after publishing it re-reads the handover
-/// and defers to whatever the watcher wrote since: a `completed`
-/// or `failed` state the watcher wrote after the revoke stands,
-/// and the outcome reports it, so reclaim preserves the spawn
-/// for collect. A completion file appearing after the revoke
-/// write changes nothing about the revoke: the sidecar is
-/// unattested until the watcher marks the pair `completed`, so
-/// the outcome reports the revoke with the sidecar named and
-/// reclaim parks the entry with its spawn record — the finished
-/// run is kept for collect, never filed on an untrusted verdict
-/// and never redone. The `revoked` bytes stay as published in
-/// that case — the daemon never rewrites history it already
-/// showed the watcher.
-/// The terminal guard is re-checked on a fresh read immediately
-/// before any mutation, so a claim landing after the first read
-/// is observed — a claimed file is revoked, never removed as
-/// unclaimed — and the revoke write is conditional on the file
-/// still being the one just read, so a change landing between
-/// the fresh read and the write refuses instead of overwriting
-/// it. A completion can still land in the separate sidecar while
-/// the handover bytes and mtime stay unchanged, which the hash
-/// guard cannot see: the post-write re-read sees it too and
-/// still reports the revoke, for the same reason. A completion
-/// landing after that last check is caught by the caller's spawn
-/// clear instead: the clear re-checks terminality at the funnel
-/// (see `run_worktree_cleanup_safe`) and deletes the cache only
-/// for a confirmed-terminal run, deferring the rest — so a late
-/// completion only delays the cleanup, never races it.
+/// Fresh-read re-check attempts before a revoke gives up as
+/// transiently changed.
 const REVOKE_RECHECK_ATTEMPTS: usize = 3;
 
 /// How long a revoked run's unattested completion may wait for the
@@ -3275,6 +3174,24 @@ pub(crate) fn cancel_matching_handover(
     }
 }
 
+/// Write `revoked` into the handover file at `path`: the reclaim
+/// signal the watcher closes the worker on. Atomic, preserving
+/// every other field. A still-`requested` file was never claimed
+/// and is removed instead; a gone file is already gone.
+/// `completed`/`collected` and `failed` files are left in place,
+/// never revoked; a completion sidecar with any other state is
+/// unattested and never read. A malformed file errors and stays
+/// for triage. The guard lives here, not only at the call site.
+///
+/// `revoked` is published once and never taken back, so
+/// terminality is decided before publishing, re-checked on a
+/// fresh read immediately before mutation, and the write is
+/// conditional on the file just read. After publishing, the
+/// handover is re-read and a watcher-written `completed`/`failed`
+/// stands; a sidecar appearing after the revoke is reported with
+/// it, the run kept for collect, never filed on an untrusted
+/// verdict. A completion landing after the last check is caught
+/// by the caller's spawn clear, which only delays cleanup.
 pub fn revoke_handover_file(
     path: &Path,
     expected_run_id: &str,
@@ -3456,48 +3373,21 @@ enum ConfinedCompletion {
     Present(std::fs::Metadata),
 }
 
-/// The metadata of the completion file the handover file
-/// names, confined to this run's work directory —
-/// `work/<expected run id>` below the handover directory
-/// holding the live handover file. The handover directory
-/// alone is not the boundary: it is shared by every run, so a
-/// recorded path naming a sibling run's completion
-/// (`work/<other run id>/completion.json`) would stay inside
-/// it and lend another run's file and mtime to this run's
-/// park/escalate decision. An absolute path outside the run's
-/// work directory, or a relative path escaping it via `..`,
-/// never names a sidecar for this run — an existing file there
-/// is unusable, a missing path is absent — because the
-/// watcher-written path is not trusted to stay inside the run.
-/// The confinement is by resolution, not by spelling:
-/// the anchor is opened once and pinned by its fd, then every
-/// component below it is opened without following symlinks,
-/// so a symlinked parent escapes nothing and the verdict
-/// comes from `fstat` on the opened file, not from the path
-/// that named it. The anchor itself carries no `O_NOFOLLOW`:
-/// an operator-symlinked handover dir is legitimate
-/// configuration, the same as the data-dir anchor in
-/// `remove_run_worktree_target_confined` — the boundary starts
-/// below it. A missing component reads as absent; any other
-/// failure — a symlink at any depth, a non-directory in the
-/// way, a refusal to open — reads as unusable. The final open
-/// is nonblocking, so a FIFO at the completion path reads as
-/// unusable instead of blocking the open forever. An empty
-/// recorded path reads as absent, like before: resolving it
-/// against the run directory yields the directory itself. A
-/// non-UTF-8 or NUL-bearing component reads as unusable. A
-/// walk failure that is not a missing component — a symlink
-/// at any depth, a non-directory in the way — falls back to
-/// the spelled path's existence: nothing there reads as
-/// absent, something there as unusable. The fallback never
-/// returns a present verdict and never lends metadata, so a
-/// symlinked parent still supplies neither existence nor age.
-/// On non-Unix the lookup falls back to `symlink_metadata`
-/// on the normalized confined path, which cannot see a
-/// symlinked parent — the same platform limitation the
-/// confined probe had before it was dropped. The per-run
-/// binding above it is lexical, so it holds on every
-/// platform; only the no-follow walk itself is Unix-only.
+/// Metadata of the completion file the handover names, confined
+/// to this run's work directory (`work/<run id>` below the
+/// handover directory): a sibling run's path, an absolute path
+/// outside it, or a `..` escape never names this run's sidecar.
+/// Confinement is by resolution: the anchor is pinned by fd and
+/// every component below opened without following symlinks, the
+/// verdict from `fstat` on the opened file. The anchor itself may
+/// be operator-symlinked; the boundary starts below it. Missing
+/// component or empty path reads absent; a non-UTF-8/NUL
+/// component or a FIFO (nonblocking final open) reads unusable.
+/// A failed walk, e.g. through a symlink, falls back to the
+/// spelled path only (`confined_walk_fallback`): NotFound reads
+/// Absent, otherwise Unusable, never lending metadata. On
+/// non-Unix, `symlink_metadata` on the normalized confined path;
+/// the per-run binding is lexical on every platform.
 fn confined_completion_metadata(
     live: &Path,
     expected_run_id: &str,
@@ -4406,39 +4296,19 @@ fn archive_collected_handover(
     }
 }
 
-/// Write `collected` into the handover file at `path` and
-/// archive it under `done/`: the daemon's own collect mark,
-/// written once the outcome was routed, so the terminal file
-/// leaves the claimed scan and a later cycle never collects
-/// the run twice. The read goes through the live reader, not
-/// the path probe — a claimed directory or FIFO is
-/// corruption, and the reader surfaces it as an error instead
-/// of routing around it to the recorded path and reporting
-/// the run gone. The read is bounded and symlink-safe — an
-/// unbounded `read_to_string` would let a watcher-written
-/// file of any size (or a symlink out of the handover dir)
-/// into the daemon — and the write is atomic and conditional
-/// (the guarded write, refusing when the file moved since
-/// the read) and preserves every other field. The transition
-/// runs out of `completed` as read: a watcher failed/revoked
-/// transition that landed before the read is left in place,
-/// not clobbered to collected, so the terminal state stands
-/// for the watcher — and a transition landing between the
-/// read and the write refuses the same way, mapping to
-/// `NotCompleted`, instead of clobbering the new terminal
-/// state. A file already `collected` at the live path — a
-/// replay after the mark landed but the archive or its sync
-/// did not — archives on the replay. A live file already
-/// gone confirms the archive when one stands for this run,
-/// and is otherwise already gone. A malformed file errors:
-/// it stays for human triage, never silently deleted. Only
-/// the routed tail calls this: crash-pathed runs keep their
-/// terminal state, and a cap-stopped run stays parked,
-/// unmarked. The mark is bound to `run_id`: a file naming
-/// another run is left in place (`NotCompleted`) instead of
-/// stamping `collected` onto a run collect never routed —
-/// the read here is fresh, so a replacement landing after
-/// collect's own read must not be marked.
+/// Write `collected` into the handover file at `path` and archive
+/// it under `done/`, once the outcome was routed, so a later cycle
+/// never collects the run twice. The read uses the live reader
+/// (bounded, symlink-safe; a claimed directory or FIFO is
+/// corruption surfaced as an error), the write is atomic,
+/// conditional on the file read, and preserves other fields. Only
+/// `completed` transitions: a watcher failed/revoked state before
+/// or during the write is left standing (`NotCompleted`). An
+/// already-`collected` live file archives on replay; a gone live
+/// file confirms an existing archive or is already gone. A
+/// malformed file errors and stays for triage. Only the routed
+/// tail calls this, bound to `run_id`: another run's file is left
+/// in place.
 pub fn mark_handover_collected(path: &Path, run_id: &str) -> Result<MarkCollectedOutcome, String> {
     let (live, text) = match read_live_handover(path) {
         Ok(found) => found,

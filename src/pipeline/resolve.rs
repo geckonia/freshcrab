@@ -355,61 +355,17 @@ impl<'a> MaintenanceIndex<'a> {
     }
 }
 
-/// Diff the review records against the stored submission baseline
-/// and log NEW, state-change and RESOLVE lines.
-///
-/// The legs are the stored record states, not the forge: the
-/// daemon diffs queue-item states in the store on its loop. A
-/// failed refresh skips only that instance's leg, per instance:
-/// the healthy instances' entries still refresh, the failed
-/// instance's old entries carry forward, and no RESOLVE line is
-/// fabricated for what the run could not read. The Gitea leg
-/// skips the same way for an unresolved identity. A first run
-/// establishes the healthy legs and records the unreadable
-/// instances as deferred, instead of refusing entirely: the
-/// first run that can read them adopts their keys silently.
-/// Maintenance items aggregate into one counted log line; the
-/// baseline itself stays per-handle, so a state change in one
-/// maintenance item still resolves it. A resolved maintenance
-/// item still reads its final state, silently — the aggregated
-/// line is the only log line — so a declined maintenance filing
-/// of ours is recorded like any other incoming resolve.
-/// A first run establishes
-/// the baseline without emitting NEW lines for everything it
-/// already holds. Returns true when a baseline save failed: the
-/// baseline is in memory only, so the caller must take the rescue
-/// save instead of the flush shortcut.
-/// Record a declined own devel filing on the queue entry:
-/// the delta watch resolved an incoming OBS SR whose final state
-/// is Declined, with a submit action targeting a non-Factory
-/// project (a devel filing, not a forward). Each such action's
-/// package gets the decline recorded through
-/// `Queue::record_declined_filing`; a forward (Factory target)
-/// or a request with no devel submit action records nothing.
-/// The originating OBS instance rides along: the queue
-/// matches the decline against the filing evidence for that
-/// instance, so equal numeric ids on two instances are two
-/// filings.
-/// Attribution: when the acting login is resolved, the decline
-/// is ours only when the request creator is the acting user —
-/// a foreign decline records nothing. When no login resolves
-/// (none in `review_queue::acting_login`: a refused credential
-/// form never reaches here, so this is an unresolved identity,
-/// not a loginless-but-authenticated state), the creator
-/// check cannot run, but the queue's own filing
-/// evidence is the attribution instead: `record_declined_filing`
-/// matches (instance, request id, filed package) recorded when
-/// we filed, so a tracked filing's decline is recorded without
-/// a login, and a foreign decline (no filed evidence) records
-/// nothing. Never guess from the package alone.
-/// Returns false when the terminal outcome is not resolved and
-/// the caller must retain the baseline handle for a later run:
-/// the decline was observed but could not be recorded (a record
-/// error, or a tracked filing whose entry is busy — in progress —
-/// so no entry could record it right now). Every other case
-/// resolves the handle — a non-decline, a foreign decline, a
-/// non-devel action, or a decline with no filed evidence to
-/// record against.
+/// Record a declined own devel filing on the queue entry: a
+/// Declined OBS SR with a submit action to a non-Factory project,
+/// recorded per package with its instance. Attribution: with a
+/// resolved login, only our own requests count; without one, the
+/// queue's filing evidence (instance, request id, package) is the
+/// attribution. Never guess from the package alone. Returns false
+/// only when recording failed, or the decline could not be
+/// recorded for a tracked filing still in progress, so the caller
+/// retains the baseline handle; a decline with no filed evidence
+/// resolves like a foreign handle (true, nothing recorded), as do
+/// a non-declined request and another creator's.
 pub(crate) fn record_declined_devel_filing(
     queue: &mut Queue,
     request: &geectl::obs::Request,
@@ -479,6 +435,16 @@ pub(crate) fn record_declined_devel_filing(
     !unresolved
 }
 
+/// Diff review records against the stored submission baseline and
+/// log NEW, state-change and RESOLVE lines. Legs are stored record
+/// states, not the forge. A failed refresh skips only that
+/// instance: healthy legs refresh, old entries carry forward, no
+/// RESOLVE is fabricated for unread data. A first run establishes
+/// healthy legs, defers unreadable instances for silent adoption
+/// later, and emits no NEW lines for what it already holds.
+/// Maintenance items aggregate into one counted line; the baseline
+/// stays per-handle. Returns true when a baseline save failed, so
+/// the caller takes the rescue save.
 pub(crate) fn run_delta_watch(
     queue: &mut Queue,
     identities: &InstanceIdentities,
@@ -2000,7 +1966,8 @@ pub(crate) fn discover_updates(
             } else if in_flight_packages.contains(c.package.as_str()) {
                 Outcome::InFlight
             } else if skip_notes.contains(c.package.as_str()) {
-                // Skips have no probe, so Git failures can mark even OBS-confirmed skips undetermined.
+                // Skips have no probe, so Git failures can mark even OBS-confirmed
+                // skips undetermined.
                 Outcome::Overridden
             } else if undetermined_packages.contains(c.package.as_str()) {
                 // A discarded candidate can leave a track note even when the authority failed.

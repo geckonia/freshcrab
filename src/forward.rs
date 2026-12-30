@@ -354,79 +354,26 @@ pub fn autoforward_gate(input: &AutoforwardInput) -> AutoforwardVerdict {
     AutoforwardVerdict::NotYours
 }
 
-/// Build the autoforward gate's input from the package's owners:
-/// the owner entries geectl's `owners` reads for the package
-/// (`GET /search/owner`, one entry per level, each carrying the
-/// project and — when the ownership is package-scoped — the
-/// package), the project's maintainer logins (the OBS project-level
-/// maintainer persons — the project and its ancestors, via the owner
-/// search — plus the git `_maintainership.json` project maintainers),
-/// the package's maintainer logins from the same file (via
-/// `Maintainership::package_maintainers`), and the reviewer role
-/// the caller read. Only package-scoped entries feed the package
-/// legs: the caller holds maintainer on the package only when a
-/// package-scoped entry names them as a person with role
-/// `maintainer`; a bugowner or reviewer login is not a
-/// maintainer,
-/// and a project-level entry never feeds this leg — the flattened
-/// `maintainers` union cannot tell the two apart, so a
-/// project-only caller would read as a package maintainer. The
-/// package has a maintainer when a package-scoped entry names
-/// anyone with role `maintainer` — no package-scoped maintainer
-/// leaves the second eligibility leg open. The wiring strips
-/// proven-dead maintainer holders before this call (the
-/// ownership leg's liveness rule: a `confirmed` person, or a
-/// group with an active member; unread holders still count),
-/// so a named-but-gone maintainer does not block here what
-/// the ownership leg would refuse there. Scope still differs
-/// by question: this gate's package leg is package-scoped
-/// only, because project maintainership is its second leg;
-/// the ownership leg judges effective holders at both scopes.
-/// Identity matches
-/// person entries only: a group id equal to the caller's login
-/// never grants the first leg — groups carry no identity here,
-/// even before any wiring. Groups still count for the
-/// has-any-maintainer check, which needs no identity: a group
-/// maintainer means the package has a maintainer. (The persons
-/// and groups arrive as separate lists on `Owner`; the author
-/// signal in the review queue flattens them and carries that as
-/// a documented limitation. This gate simply never matches
-/// identity against the group half.)
+/// Build the autoforward gate's input from the package's owners,
+/// project and package maintainer logins, and the reviewer role.
+/// Only package-scoped owner entries feed the package legs: the
+/// caller holds package maintainer only when such an entry names
+/// them as a person with role `maintainer` (bugowner/reviewer and
+/// project-level entries never count), and the package has a
+/// maintainer when any package-scoped entry names one. Proven-dead
+/// holders are stripped by the wiring before this call; unread
+/// holders still count. Identity matches person entries only; a
+/// group id never grants leg 1, but a group maintainer counts for
+/// has-any-maintainer. The git `_maintainership.json` package entry
+/// feeds leg 1 like an OBS package-scoped entry; no entry
+/// contributes nothing, a failed read fails the gate. Git lists
+/// arrive group-expanded by the wiring via
+/// `ObsClient::group_members`; this function cannot resolve
+/// memberships itself.
 ///
-/// The git `_maintainership.json` package entry feeds leg 1
-/// alongside the OBS package-scoped owners: a package entry
-/// in that file is package
-/// maintainership of this package, the same as an OBS
-/// package-scoped owner entry, so a caller the file names for
-/// this package holds the first leg, and a package the file
-/// names anyone for has a maintainer. A package with no entry in
-/// the file contributes nothing — the OBS side decides alone;
-/// only a failed read of the file fails the gate (see the
-/// must-fail-closed contract below). Both git lists arrive
-/// group-expanded by the wiring (see below): a `@`-group in the
-/// file contributes its members, never the group id.
-/// This function takes pre-read data and cannot resolve
-/// memberships itself. The surface to expand through is
-/// geectl's `ObsClient::group_members` (geectl 0.3.3): the
-/// wiring step that calls this function must resolve each
-/// group entry's members and expand the resolved member
-/// logins into the `Owner.persons` passed in, carrying the
-/// group's role — no new parameter. An actual member then
-/// grants through the person entry, while the group id
-/// itself still never grants.
-///
-/// The inputs are reads that succeeded, and empty means
-/// proven-absent: an empty `owners` means the owner search ran
-/// and found no owner entries, an empty `project_maintainers`
-/// means the maintainership file was read and names no
-/// maintainer, and `ReviewerRole::None` means the reviewer-role
-/// read ran and found no reviewer role. Never substitute an
-/// empty input for a failed read: an empty owner list opens the
-/// second eligibility leg, and a missing reviewer role unblocks
-/// the gate, so a failed read passed as empty would grant on
-/// nothing read. When any of these reads fails, the caller must
-/// fail closed — escalate, never call this function with a
-/// guessed input.
+/// Inputs are reads that succeeded; empty means proven-absent,
+/// never a failed read substituted. On any read failure the caller
+/// must fail closed and escalate, not call this with a guess.
 #[allow(clippy::too_many_arguments)]
 pub fn gate_input_from_authority(
     project: &str,

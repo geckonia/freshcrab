@@ -1750,74 +1750,20 @@ pub(crate) fn ocr_no_go_evidence(verdict: &OcrVerdict) -> String {
 /// skill-scripts reads the attested branch+bump steps. A plan
 /// alone files nothing.
 pub trait UpdateExecutor {
-    /// Execute the update steps for `plan`. Returns [`Execution::Planned`]
-    /// in dry-run (steps logged, nothing executed) or
-    /// [`Execution::Completed`] with the steps it performed in live mode
-    /// when the update is really done, and the OCR verdict it reported
-    /// for the exact final diff — mandatory in Completed; an
-    /// executor that ran no grader errors instead of completing.
-    /// A reported NO-GO blocks (recorded, `ocr-review`
-    /// handoff, streak reset) before any daemon grading or
-    /// stamping; a reported GO proves nothing. Err when the
-    /// update cannot be performed (with the reason).
-    ///
-    /// `report` is the progress surface: the executor calls it at
-    /// every step boundary it reaches, with the step name (branch,
-    /// bump, build, validate, file) and the artifact refs produced
-    /// so far (the branch project once the branch step resolved
-    /// one; the gate-stamp tree and pending filing stay empty here
-    /// — the gate runs after execution, the submitter owns the
-    /// filing). The caller wires it to the store
-    /// (`Queue::heartbeat_entry`), so a report refreshes the lock's
-    /// progress timestamp and, when the step or refs advance, its
-    /// content. A failed report fails the execution: a worker that
-    /// cannot report progress must not keep mutating — the lock may
-    /// have been reclaimed mid-run, and the next step would run on
-    /// an assignment the daemon no longer believes is held. In
-    /// dry-run the store call records into the shadow preview,
-    /// so the shipped executor's reports show up in the preview.
-    /// The live executor reports through the same surface,
-    /// via the `freshcrab heartbeat` CLI (see `worker/brief.md`).
-    ///
-    /// `handoff` is the re-spawn context: the record the worker
-    /// left when it stopped mid-item (stuck, crash, or escalated
-    /// with a decision), parked on the queue entry. `Some` when
-    /// the entry carries one, `None` on a first run. The executor
-    /// writes it into the context file the agent reads
-    /// (`WorkerContext`, the Muse handover file) — a re-spawned
-    /// agent resumes from the unknown instead of starting cold.
-    /// A spawning executor never drops a `Some` record silently;
-    /// `DryRunExecutor` performs nothing, so the parked record
-    /// stays on the entry for the next live run.
-    /// `handoff_decision` is the human decision answering that
-    /// unknown, if one was recorded. The crash path parks its own
-    /// record (`route_crash_handoff`), so a re-spawn after a crash
-    /// carries it the same way.
-    ///
-    /// Branching is the first step, and it differs by arm: a
-    /// Factory plan branches from its devel project; an SLE
-    /// incident plan branches with the gateway's
-    /// `maintenance_branch` into the maintained instance's
-    /// target project; a community Leap plan branches with the
-    /// gateway's `maintenance_branch_gitea`, which forks the
-    /// pool repo and sets up the OBS package behind it — never
-    /// a plain branch, and never from a devel project, which a
-    /// maintenance plan does not have. Land it in
-    /// `plan.branch_project`: pass the target project in the
-    /// branch options, or verify the result's `target_project`
-    /// equals it. The Gitea arm's branch project is the
-    /// candidate build project the submitter judges, so landing
-    /// the package anywhere else leaves the filing without
-    /// candidate build evidence. The branch step also ensures
-    /// the candidate project carries the specified repository
-    /// for the release ([`ensure_specified_repository`]): the
-    /// Gitea maintenance branch copies no repositories, so
-    /// without this step the candidate builds nowhere and the
-    /// submitter's 1:1 judge has no candidate cells; a branch
-    /// `standard` repository is not that evidence.
-    /// The gateway is passed in so the branch step goes through the
-    /// gateway seam (`ObsGateway`), never through geectl's clients
-    /// directly.
+    /// Execute the update steps for `plan`: [`Execution::Planned`] in
+    /// dry-run, [`Execution::Completed`] live with the OCR verdict for
+    /// the exact final diff, mandatory there. A reported NO-GO blocks
+    /// before daemon grading; a reported GO proves nothing. `report`
+    /// is called at every step boundary with step and artifact refs;
+    /// a failed report fails execution, since the lock may have been
+    /// reclaimed. `handoff` and `handoff_decision` carry re-spawn
+    /// context into the agent's context file; a spawning executor
+    /// never drops a `Some` record silently. Branching differs by
+    /// arm (Factory devel, SLE `maintenance_branch`, Leap
+    /// `maintenance_branch_gitea`) and must land in
+    /// `plan.branch_project`, ensuring the specified repository for
+    /// maintenance. Branching goes through the gateway seam, never
+    /// geectl clients directly.
     fn execute(
         &self,
         plan: &UpdatePlan,
@@ -2293,102 +2239,29 @@ fn credited_settled_aarch64(matrix: &BuildMatrix, build_package: &str) -> bool {
         })
 }
 
-/// The soname-abi and abi-symbols gate legs, daemon-computed
-/// in one traversal of the same evidence: candidate
-/// binaries from every credited repository of the branch
-/// project, each judged against the shipped previous
-/// build. Credited repositories are derived, never spelled
-/// at the call site: for maintenance the specified
-/// repository only; for a devel filing every repository in
-/// the candidate matrix on the Factory arm
-/// ([`repository_arm`]: `openSUSE_Factory`, its suffixed
-/// variants, `openSUSE_Tumbleweed`, case variants, and
-/// `standard` only inside a Factory/Tumbleweed project
-/// itself — a branch project's own `standard` earns no
-/// credit, its definition was never verified). Two
-/// spellings of one canonical identity
-/// (`openSUSE_Factory`/`openSUSE_Tumbleweed`, case variants)
-/// are two physical repositories whose surfaces can differ:
-/// each credited spelling is read for the settled arches of
-/// that physical repository and judged, never vanished
-/// unread because the judged-cell dedupe kept the other
-/// spelling, and never read for an arch only the other
-/// spelling built — the identity's arches are not pooled
-/// across physical repositories. Every credited spelling
-/// with settled evidence has its surface read even when
-/// another already proves Fail; the Fail dominates after
-/// the reads.
-///
-/// Which cells of a credited repository are settled
-/// evidence is the shared judged-cell derivation
-/// ([`judged_main_cells`]), per [`ValidationContext`]: the
-/// devel judged subset (x86_64/aarch64; a skipped
-/// repository or status alone vanishes, a skipped duplicate
-/// beside a retained cell of the same identity conflicts
-/// Unknown) or the maintenance
-/// specified repository over every arch (no skip). The
-/// candidate surface is read for exactly the
-/// settled-succeeded main-package arches and filtered to
-/// them, so a locked, excluded, failed or out-of-scope
-/// arch cell's retained stale binaries never earn credit,
-/// and a credited repository whose cells all vanish
-/// beside settled evidence dead-legs nothing. A judged
-/// but unsettled cell (building, dirty, conflicting
-/// duplicates) dead-legs its repository as Unknown: its
-/// future surface is unknown. Settled-not-succeeded cells
-/// vanish from the surface — the parity or 1:1 build
-/// judge owns their status. No credited repository, no
-/// candidate project or matrix, a flavor package, no
-/// judgeable surface, or an unread candidate surface reads
-/// Unknown, never Pass, and the previous side is not read
-/// at all when no candidate surface can be judged. A
-/// candidate surface carrying installed binaries for only
-/// some settled arches — a requested cell whose listing is
-/// present but empty or source-RPM-only counts absent in
-/// the gateway read, and a surface missing a settled arch
-/// here is partial the same way — reads Unknown for the
-/// missing arch, never Pass on the common arches alone; a
-/// proven Fail on a present arch still dominates.
-/// `removal_allow` is the judged package's
-/// `soname_removal_allow:` exact names: it exempts only a
-/// proven removal of a named soname in the judge, never
-/// Unknown evidence here. The
-/// previous surface is the union over `previous_projects`,
-/// every one read: absent from every one is a new package,
-/// any unread one is Unread. A credited repository whose
-/// candidate arches share no architecture with that
-/// previous surface carries no comparison of its own: its
-/// no-common-arch outcome is dropped when at least one
-/// credited repository does share an arch and judges, and
-/// stands Unknown only when none share — a candidate-only
-/// arch beside a judged common arch dead-legs nothing, on
-/// the symbol leg the same. Every other Unknown (unsettled
-/// cells, a partial surface, an unread side, a bound)
-/// stands beside a judged repository as before. An auth
-/// failure on any read propagates, a later project's
-/// included: it
-/// aborts the run, it does not escalate one package. A
-/// proven Fail in any credited repository dominates
-/// Unknown in another. The abi-symbols warning leg rides
-/// the same credited repositories and previous projects:
-/// only when a candidate surface is judgeable and the
-/// previous package is present are RPMs downloaded for
-/// their exported symbols, and only the binaries providing
-/// a soname retained on a common architecture (metadata
-/// prefilter: a bumped/dropped soname, a soname-free
-/// candidate and unjudged arches download nothing; a new
-/// package passes without a download, an unread previous
-/// reads Unknown). Each credited spelling and shipped
-/// project downloads its own RPMs (identical filenames
-/// across physical repositories/projects can carry
-/// different bytes; only a re-read of the same
-/// project/repository dedupes), the leg's total unique
-/// downloads and downloaded bytes
-/// are bounded (excess is Unknown, never a truncated
-/// comparison), a proven symbol removal in any credited
-/// repository records its Note beside any Unknown, and an
-/// auth failure on a download propagates like every other
-/// read. Returns `(soname-abi, abi-symbols)`.
+/// The soname-abi and abi-symbols gate legs, daemon-computed in
+/// one traversal: candidate binaries from every credited
+/// repository judged against the shipped previous build. Credited
+/// repositories derive from context (maintenance: specified repo
+/// only; devel: Factory-arm repos, a branch project's own
+/// `standard` earning no credit). Each credited spelling reads
+/// for its own settled arches, never pooled across physical
+/// repositories, and every spelling reads even beside a proven
+/// Fail. Settled cells follow [`judged_main_cells`]; the surface
+/// reads exactly the settled-succeeded arches, an unsettled
+/// judged cell dead-legs its repository Unknown, and no credited
+/// repository, matrix, flavor package, judgeable or readable
+/// surface reads Unknown, never Pass. A surface missing a settled
+/// arch is partial Unknown; proven Fail dominates.
+/// `removal_allow` exempts only proven named removals. Once a
+/// judgeable candidate surface exists, the previous surface
+/// unions `previous_projects`, all read (Factory, plus
+/// `openSUSE:Factory:ARM` beside a credited settled aarch64
+/// cell); with no judgeable candidate surface the legs return
+/// before any previous project is read. Auth failure anywhere
+/// propagates. Abi-symbols downloads only binaries providing a
+/// retained soname on a common arch, bounded in count and bytes,
+/// excess Unknown. Returns `(soname-abi, abi-symbols)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn soname_and_symbol_legs(
     gateway: &dyn ObsGateway,

@@ -1597,45 +1597,8 @@ pub(crate) fn git_scope_skipped_project_line(project: &str, reason: &str) -> Str
     )
 }
 
-/// The git-maintained packages for `login`: for each scmsync
-/// devel project in the Factory devel mapping, read the
-/// project's `_maintainership.json` once per pass and add the
-/// packages listing the login — persons, and members of listed
-/// `@`-groups (expanded through the OBS group read, cached per
-/// pass, so a group is read once). The project scope of the
-/// file does not bring packages into scope: like the OBS leg,
-/// this leg is package-direct — a project maintainer is not a
-/// package maintainer here, and the OBS leg reads project-level
-/// roles the same way.
-///
-/// The devel mapping is the Factory devel-packages index, read
-/// once per pass through geectl's memoized lookup: one index
-/// fetch, then an in-memory lookup per Factory package. The
-/// project's git repo resolves from the project meta's
-/// `<scmsync>` URL first, falling back to a representative
-/// package's scmsync URL (the forward gate's wiring); a
-/// project with no resolvable repo is skipped with a stderr
-/// note, not failed — there is no git file to read. A project
-/// with no `_maintainership.json` contributes nothing and is
-/// NOT a failure — the file is absent, not unreadable, like
-/// the forward gate's abstain. Any other failed read (or a
-/// failed group expansion) records the project in `failures`
-/// with its mapped packages: the scope is partial, never
-/// empty. `gitea` None (no Gitea token configured) records
-/// one leg-level failure and returns no packages: the scope
-/// cannot know the git half, and must say so instead of
-/// silently dropping it.
-/// When the caller could not build a client, pass the build
-/// error as `gitea_error`: the leg-level failure carries it
-/// instead of the no-token wording, so a configured token
-/// whose client failed to build is not misreported.
-/// Record one scope failure, once: the same undetermined
-/// set can reach the lookup through two channels -- discovery
-/// records an unreadable devel link as unresolved, and the
-/// matched-names loop records the same failed alias again.
-/// One fact, one warning, one entry; `GitScopeFailure`
-/// compares by (project, packages, error), so only an exact
-/// duplicate is skipped.
+/// Record one scope failure once: exact duplicates by (project,
+/// packages, error) are skipped.
 pub(crate) fn record_git_scope_failure(scope: &mut GitMaintainedScope, failure: GitScopeFailure) {
     if !scope.failures.contains(&failure) {
         eprintln!("{}", git_scope_failure_line(&failure));
@@ -1643,6 +1606,24 @@ pub(crate) fn record_git_scope_failure(scope: &mut GitMaintainedScope, failure: 
     }
 }
 
+/// Git-maintained packages for `login`: for each scmsync devel
+/// project, read each repo group's `_maintainership.json` once
+/// per pass and add packages listing the login, directly or via
+/// listed `@`-groups (expanded through the OBS group read,
+/// cached per pass). Package-direct only: project scope brings
+/// nothing in. The devel mapping is read once per pass through
+/// geectl's memoized lookup. Repos resolve from project meta
+/// `<scmsync>`; without one, per-package URLs are examined and
+/// packages group by the repo each syncs from, so one project
+/// can resolve several repositories. No resolvable repo skips
+/// with a stderr note; a group with no `_maintainership.json`
+/// contributes nothing, not a failure. Any other failed read
+/// or group expansion records only the affected packages
+/// (`group.packages`, the unresolved set, or all mapped
+/// packages for a pre-grouping failure) in `failures`:
+/// partial scope, never empty. `gitea` None records one
+/// leg-level failure and returns no packages; pass `gitea_error`
+/// when the client build failed so it is not misreported.
 pub fn lookup_git_maintained_packages(
     obs: &SshObsClient,
     gitea: Option<&GiteaClient>,

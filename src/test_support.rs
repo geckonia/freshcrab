@@ -2886,7 +2886,8 @@ pub struct FakeObsGateway {
     pub maintenance_branch_calls: std::cell::RefCell<Vec<String>>,
     /// (package, release) pairs `maintenance_branch_gitea` was called
     /// for, in call order (test pin: the executor Gitea branch step
-    /// must request the branch for the plan package on the plan release — a wrong-codestream bug must fail the test).
+    /// must request the branch for the plan package on the plan release — a
+    /// wrong-codestream bug must fail the test).
     pub maintenance_branch_gitea_calls: std::cell::RefCell<Vec<(String, String, Option<String>)>>,
     /// (package, release) pairs `maintenance_pool` was called for, in
     /// call order (test pin: the pool resolution must be requested

@@ -1,37 +1,18 @@
-//! Distrowatch collector (secondary signal only).
+//! Distrowatch collector (secondary signal only; a Distrowatch-only
+//! candidate never confirms on its own). The HTML table is parsed
+//! with `html5ever` directly, not string scanning; rows and cells are
+//! read off the token stream, so no DOM is built. `scraper` is not
+//! used (MPL-2.0 transitive crates outside the license allowlist) nor
+//! `markup5ever_rcdom` (unlicensed test helper).
 //!
-//! Distrowatch lists package versions per distribution in an HTML table.
-//! It is a secondary signal: a Distrowatch-only candidate never confirms
-//! on its own (see `crate::collectors`). The page is parsed with a real
-//! HTML parser (`html5ever` directly), not string scanning: tag
-//! case, nested tags, entities, `<script>` blocks and comments are all
-//! handled by the parser, by construction. The hand-rolled scanner kept
-//! producing a new edge case every review round — a `<tr` inside a
-//! footer script, a missing `</tr>` merging two rows — so the
-//! extraction is the parser's now. Rows and cells are read off the
-//! same token stream (a second `TokenSink`), so no DOM is built at
-//! all: `html5ever` ships no selector engine, `scraper` (the usual
-//! selector layer) is not used — it pulls MPL-2.0 transitive crates
-//! outside the repo's license allowlist — and `markup5ever_rcdom`
-//! is not used either — an unlicensed, unsupported test helper.
-//!
-//! Two completeness invariants cannot be read off a parsed tree:
-//! the HTML tree builder recovers a missing `</tr>` or `</table>`
-//! silently (implied end tags, per the spec), so a truncated page
-//! would read as a clean miss. They are checked first, on the token
-//! stream from `html5ever`'s tokenizer (`check_table_shape`),
-//! with shape tracked per table: tables nest — the live page wraps
-//! its package table in layout tables — so a row opening inside a
-//! nested table is a new row, not a missing `</tr>`; a row that
-//! never closes before its own table closes, and a table that never
-//! closes, are truncation, read Lost. The tokenizer — not string
-//! scanning — decides what is a tag: a `<tr` inside a comment is
-//! character data, never a row, and `<track>` is a different
-//! element, never a row start. A `<tr` inside a `<script>` or
-//! `<style>` block is NOT character data — the bare tokenizer
-//! never switches to script/style-data state without a tree
-//! builder driving it — so the sink tracks the opening
-//! script/style tag and ignores every token inside one.
+//! Completeness is checked first on the token stream
+//! (`check_table_shape`), tracked per table since tables nest: a row
+//! unclosed before its table closes, or a table never closing, is
+//! truncation and reads Lost, because the tree builder would recover
+//! implied end tags silently. The tokenizer decides what is a tag
+//! (`<tr` in a comment is character data, `<track>` is not a row);
+//! script/style contents are tracked and ignored, since the bare
+//! tokenizer never enters script/style-data state on its own.
 
 use crate::collectors::{Candidate, Collector, VersionOutcome};
 use crate::http::{HttpClient, HttpError};

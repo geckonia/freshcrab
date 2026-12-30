@@ -2201,56 +2201,22 @@ impl<'a> ReviewQueue<'a> {
         record.updated_at = now.to_string();
     }
 
-    /// Record a review verdict on the record for (`instance`,
-    /// `reference`): the role, the verdict, the grader that graded
-    /// it (the OCR run or the review identity), and the stamp key
-    /// re-derived from the reviewed content (see `obs_stamp_key` /
-    /// `gitea_stamp_key` — the caller derives it from fresh forge
-    /// reads). The two shapes are not collapsed: an own-change
-    /// verdict is binary PASS/BLOCK, so FIXABLE is refused there;
-    /// a contributor verdict is ternary PASS/FIXABLE/BLOCK. A
-    /// FIXABLE verdict sets the hold (see `fixable_holds`) and the
-    /// hotfix membership; any other verdict clears both. A FIXABLE
-    /// verdict is refused when the grader is the submission's
-    /// author: the grade comes from the independent OCR or review,
-    /// never self-graded by the fixing agent. The refusal records
-    /// nothing — no verdict, no hold, no hotfix membership — and
-    /// leaves any earlier verdict in place.
-    /// Becoming a hotfix marks the arrival un-notified (see
-    /// `hotfix_arrival_notified`); the `notify_hotfix_arrivals`
-    /// sweep is what emits it, once per arrival (see
-    /// `NotifyEvent::hotfix_arrived`): a repeat FIXABLE verdict
-    /// is not a new arrival, but a re-arrival after a PASS is —
-    /// even in the same second as the previous arrival. A
-    /// terminal record never notifies on becoming a hotfix:
-    /// the ref is gone from the server, so there is no
-    /// submission left to prioritize — the verdict and the flag
-    /// are still recorded, and no arrival is counted for it.
-    /// Leaving hotfix membership past the cooldown deadline
-    /// consumes the expiry marker without notifying: the period
-    /// was never waited out, so there is no waiting-out to
-    /// report. Leaving membership does not clear the arrival
-    /// marker: an arrival that happened stays pending for the
-    /// sweep even when the membership was transient.
+    /// Record a review verdict for (`instance`, `reference`): role,
+    /// verdict, grader, and stamp key re-derived from reviewed
+    /// content. Own-change verdicts are PASS/BLOCK (FIXABLE refused);
+    /// contributor verdicts are PASS/FIXABLE/BLOCK. FIXABLE sets hold
+    /// and hotfix membership, other verdicts clear both; a FIXABLE
+    /// graded by the submission's author is refused and records
+    /// nothing. Becoming a hotfix marks arrival un-notified for the
+    /// sweep, once per arrival; terminal records never notify.
+    /// Leaving membership past cooldown consumes the expiry marker
+    /// silently and keeps any pending arrival marker. The caller
+    /// saves after recording.
     ///
-    /// The caller saves after recording (the membership and the
-    /// arrival count are queue state); the sweep notifies.
-    ///
-    /// A key that moved refuses the verdict: when the record
-    /// already carries a stamp key and the re-derived key differs,
-    /// the old stamp is dropped and an error is returned — a moved
-    /// key never re-binds silently (incoming-review.sh: KEY MOVED,
-    /// exit 3, earlier stamp deleted). Recording again under the
-    /// same key replaces the verdict. A live verdict with no stamp
-    /// key refuses a new grade the same way: the grade cannot be
-    /// checked against what the verdict was recorded for, so the
-    /// verdict is dropped and the grade is refused — a first key
-    /// is never stamped silently onto reviewed content. A record
-    /// with no live verdict records its first grade under the
-    /// grade's key — after the key is checked against the
-    /// record's held OBS inputs (see
-    /// `refuse_stale_grade_stamp`): a first grade for content
-    /// that moved is refused, never stamped silently. Returns
+    /// A moved key refuses the verdict: the old stamp drops, an error
+    /// returns, never a silent re-bind. Same key replaces. A live
+    /// verdict with no key refuses a new grade likewise. A first
+    /// grade checks its key against held OBS inputs before stamping.
     /// Ok(false) when no such record exists.
     pub fn record_verdict(
         &mut self,
@@ -2450,7 +2416,8 @@ impl<'a> ReviewQueue<'a> {
     /// verdict — unless the record is terminal (nothing to grade),
     /// the role is own-change (refused like the direct shape),
     /// or the key moved or no key is stored over a live verdict
-    /// (the verdict is dropped and the grade refused). The grade that lands is the one a human or the
+    /// (the verdict is dropped and the grade refused). The grade that lands is the one
+    /// a human or the
     /// independent OCR gave, never the fixing agent's own call.
     /// The `escalation_fingerprint` is the classification
     /// fingerprint of the record's current snapshot (see

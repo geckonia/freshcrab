@@ -1,45 +1,19 @@
-//! Bounded waits (from `obs-wait.py` and `build-wait.sh`):
-//! judge a devel-package build into a verdict with a next-check
-//! time, so the dispatcher waits
-//! instead of blocking, and never files on a failed build.
-//!
-//! The verdicts mirror obs-wait's exit codes. The judge reads
-//! the geectl build-results matrix for the package, filtered to
-//! the gate scope (`crate::scope`), and judges every in-scope
-//! cell by parity with the previous version: a cell already
-//! broken there (for example a toolchain Leap cannot satisfy
-//! yet, broken at the previous version too) does not block; a
-//! cell that built in the previous version and is broken in the
-//! candidate is a regression that must be determined before
-//! filing; a broken candidate cell with no settled
-//! previous-version evidence is undetermined and fails closed.
-//! Maintenance incidents judge stricter
-//! ([`judge_maintenance`]): a 100% 1:1 old/new comparison
-//! across every arch, cell and multibuild flavor of the
-//! specified repository, exact same settled build status,
-//! zero regression — the devel subset sampling never applies
-//! there, and equality of unsettled cells is no evidence.
-//! A package with no judged cells — none in scope, or only
-//! skipped cells (disabled-off or broken/excluded-repository
-//! cells and excluded/disabled/locked statuses, which this
-//! devel judge skips alone; on the candidate side a skipped
-//! duplicate beside a retained cell of the same identity
-//! conflicts Unknown under the shared duplicate discipline,
-//! while on the previous side it vanishes so it never
-//! erases a proven baseline) — reads NoAnswer:
-//! nothing judged builds it there, so there is nothing to
-//! wait on. The
-//! maintenance judge skips no repository state: a
-//! broken/excluded/disabled repository cell is unsettled
-//! evidence there and defers Pending.
-//! QUEUED-STUCK needs time evidence the matrix does not carry
-//! (no commit or job timestamps), so it escalates from a previous
-//! Pending wait: a build still only-scheduled after 30 minutes of
-//! waiting reads QUEUED-STUCK and rechecks in an hour, never
-//! sooner. BLOCKED-UPSTREAM reads blocked-only cells with the rest
-//! green; the matrix carries no link-origin data, so the verdict
-//! means "blocked with everything else green", not a proven
-//! origin block — the distinction only changes the recheck delay.
+//! Bounded waits: judge a devel-package build into a verdict
+//! with a next-check time, so the dispatcher waits instead of
+//! blocking and never files on a failed build. Every in-scope
+//! cell judges by parity with the previous version: already
+//! broken there does not block, newly broken is a regression to
+//! determine, broken with no settled previous evidence is
+//! undetermined and fails closed. Maintenance
+//! ([`judge_maintenance`]) compares 100% 1:1 across the specified
+//! repository, exact settled status, no sampling. No judged
+//! cells reads NoAnswer; skipped duplicates follow the shared
+//! discipline, and the maintenance judge skips no repository
+//! state, deferring Pending on unsettled cells. QUEUED-STUCK
+//! escalates from a previous Pending wait after 30 minutes
+//! only-scheduled, rechecking in an hour. BLOCKED-UPSTREAM means
+//! blocked-only cells with the rest green, not a proven origin
+//! block.
 
 use crate::notify::strip_newlines;
 use crate::scope::{

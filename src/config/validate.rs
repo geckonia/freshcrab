@@ -1667,52 +1667,24 @@ pub(crate) const AGENT_KEYS: &[&str] = &[
     "egress_allowlist",
 ];
 
-/// Validate the `agent:` section into `AgentSettings`. Absent
-/// (or an empty section) means the live executor is not
-/// configured: `None`, and live mode keeps refusing. A present
-/// section requires a model, a container image, and a workdir
-/// root — unless `backend` is a handover backend (`muse`,
-/// `external`), for which the daemon spawns no worker
-/// container and prices nothing: model and workdir root are
-/// optional there, and both still require the container
-/// image (the daemon cleans specs in that image's isolated
-/// spec-cleaner container; no worker variant cleans);
-/// `auto` requires them like `opencode` does (it needs the
-/// opencode path available as a fallback). The model must have
-/// a price entry in `observer:` prices, or the spend cannot be
-/// accounted — the same fail-fast rule as the observer's
-/// action-unit model. A model name cannot contain whitespace,
-/// `:`, or `=` — the price entry spells it as
-/// `model=input:output`, so those characters cannot be priced.
-/// `command` defaults to `opencode` (an empty or
-/// whitespace-only value means the default, like `ui_bind`);
-/// `container_image` and `workdir_root` are trimmed before the
-/// required checks, so a whitespace-only value is rejected at
-/// load; `max_run_secs` defaults to 6 hours and must be >= 1;
-/// `muse_claim_window_secs` and `external_claim_window_secs`
-/// default to 20 minutes and must be >= 1;
-/// `egress_allowlist` lists the host/port pairs the worker
-/// container may reach through the daemon egress proxy
-/// (a `*.suffix` entry matches exactly one label, and
-/// redirect targets need their own entries) and is
-/// required non-empty for `opencode`/`auto`, and for a
-/// handover backend whose valid model, container image, and
-/// workdir root configure the opencode fallback — without a
-/// list that fallback would silently vanish and a watcher
-/// outage would select the dry-run executor instead, so
-/// load refuses and names the choice (list the hosts, or
-/// drop the fallback fields for a handover-only section).
-/// `backend` defaults to `opencode`
-/// (`opencode | muse | external | auto`). `external` requires
-/// a `grader_prefix`: the review-agent identity the daemon
-/// renders into the handover file as `{prefix}:{run_id}` — a
-/// blank prefix, or one containing whitespace or `:`, fails
-/// at load, so a misconfigured watcher can never collect.
-/// A container backend (`opencode`/`auto`) also requires the
-/// command itself to be opencode (a path ending in
-/// `opencode` included): the daemon grader drives the
-/// opencode CLI on it, so a wrapper command fails at load
-/// instead of selecting the unavailable grader per grade.
+/// Validate the `agent:` section into `AgentSettings`. Absent or
+/// empty means no live executor (`None`). A present section requires
+/// a container image (the daemon cleans specs in that image's
+/// isolated spec-cleaner container; no worker variant cleans), plus
+/// model and workdir root except for handover backends (`muse`,
+/// `external`), where those two are optional; `auto` requires them
+/// for its opencode fallback. The model needs a price entry in
+/// `observer:` prices and cannot contain whitespace, `:` or `=`.
+/// `command` defaults to `opencode`; image/workdir are trimmed
+/// before required checks; `max_run_secs` defaults to 6 hours,
+/// claim windows to 20 minutes, all >= 1. `egress_allowlist`
+/// (`*.suffix` matches one label; redirect targets need own
+/// entries) is required non-empty for `opencode`/`auto` and for a
+/// handover backend whose model, image and workdir configure the
+/// opencode fallback, so the fallback cannot silently vanish.
+/// `backend` defaults to `opencode`; `external` requires a
+/// `grader_prefix` without whitespace or `:`. A container backend's
+/// command must be opencode (path ending in `opencode` included).
 pub(crate) fn require_agent(
     map: &serde_yaml::Mapping,
     observer: &ObserverSettings,
@@ -2569,56 +2541,22 @@ pub(crate) fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, Co
     Ok(entries)
 }
 
-/// The mode boundary: the most restrictive operating mode the
-/// process has effectively run in, as a ratchet. A config
-/// reload may move only toward safe, never away from it:
-/// `dry_run`, `report_only`, `kill_switch`, and `testing` may
-/// turn on but not off; the review stages may turn off but
-/// not on; the releaser mode may move only toward
-/// disabled. The boundary is seeded from the startup config
-/// with the startup dry-run/testing overrides substituted
-/// (so an explicit `--live` / `--no-testing` startup is the
-/// boundary, not the config field it overrode, and a
-/// `--testing` startup holds testing even when the config
-/// says otherwise), and every clamped reload ratchets it
-/// toward safe for the process lifetime: once a reload has
-/// moved toward safe, a later reload cannot move back.
-/// Leaving a safe mode — going live, leaving report-only,
-/// lifting the kill switch, ending testing, enabling a
-/// review stage — takes a restart, where the startup config
-/// and the explicit flag/env overrides are the operator's
-/// deliberate choice; a config file edit alone never flips a
-/// running daemon live. The one exception is the releaser
-/// mode: the audited loopback operator switch
-/// (`SharedModeBoundary::operator_switch_releaser_mode`)
-/// persists the new mode to the config file and moves this
-/// boundary in the same locked step, so the file and the
-/// boundary can never disagree about which choice the
-/// operator made. The reload ratchet itself is unchanged:
-/// a file edit alone still cannot lift the mode. A config
-/// snapshot read before a successful switch is discarded
-/// for the releaser mode by generation check at clamp
-/// time, so a pending reload cannot undo the switch it
-/// predates. The target list is held the same way:
-/// switching the filing targets mid-run would strand queue
-/// entries keyed by target, so a reload naming other targets
-/// is refused and the startup targets stand. The Leap scope is
-/// held with it: the listed `leap_cves` always, and the
-/// `packages` list (explicit, or empty for the
-/// maintained-only Leap scope) when a startup target is
-/// Leap — changing either on reload would defeat the
-/// startup gate (`Config::validate_targets`) and re-bound
-/// the Leap sweep mid-run. An
-/// exclusion naming a listed Leap package is refused the same
-/// way: the startup gate rejects that combination, so a reload
-/// must not smuggle it in and silently drop the package from
-/// the sweep. Changing the Leap scope takes a restart. Every
-/// other field reloads as written.
-/// The boundary moves the operating gate only: the state
-/// namespace (live or `.dry-run` shadow fork) is fixed at
-/// startup, so a dry-on reload over a live daemon stops
-/// filing and live writes at once while the shadow preview
-/// persists only after a restart into that namespace.
+/// The mode boundary: the most restrictive mode the process has run
+/// in, as a ratchet. Reloads move only toward safe: `dry_run`,
+/// `report_only`, `kill_switch` and `testing` may turn on, not off;
+/// review stages may turn off, not on; releaser mode only toward
+/// disabled. Seeded from startup config with startup overrides
+/// substituted; every clamped reload ratchets for the process
+/// lifetime. Leaving a safe mode takes a restart; a config edit
+/// alone never flips a running daemon live. Exception: the audited
+/// loopback releaser switch persists the mode and moves the
+/// boundary in one locked step, and a pre-switch snapshot is
+/// discarded by generation check so a pending reload cannot undo
+/// it. Target list and Leap scope (`leap_cves`, and `packages` when
+/// a startup target is Leap) are held likewise: a reload changing
+/// them, or excluding a listed Leap package, is refused. The state
+/// namespace is fixed at startup, so a dry-on reload stops filing
+/// at once while the shadow preview persists only after restart.
 #[derive(Debug, Clone)]
 pub struct ModeBoundary {
     pub(crate) dry_run_override: Option<bool>,

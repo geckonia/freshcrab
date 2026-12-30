@@ -1576,41 +1576,17 @@ fn scripted_head_drains_the_request_body() {
 
 #[test]
 fn stalled_body_after_headers_is_a_timeout() {
-    // A server that sends headers promising a body and then
-    // stalls: the body never arrives, so the client's read
-    // must time out — and the timeout must keep its Timeout
-    // classification, not become Other. The client carries
-    // a 2 s global timeout so the pin stays fast; the elapsed
-    // time proves the timeout fired (around 2 s), not a hang.
-    // The server holds the sockets 3 s after the headers, past
-    // the client's timeout, then closes.
-    // The two phases are proven separately, client-side, on
-    // two connections: the first request calls the agent
-    // directly, so Ok there — with status 200 and the
-    // promised length — is what establishes the client
-    // obtained the response; the second request goes through
-    // the public `UreqClient::get`, so dropping its
-    // body-error mapper fails this test instead of passing
-    // over a direct agent call — and that request is timed
-    // on its own, so the elapsed time pins the body timeout
-    // on the public GET itself, not the two requests
-    // combined. A server that never sends the first
-    // headers fails the first assertion, not the body one;
-    // the second request's headers have their own 600 ms
-    // deadline, shorter than the 2 s global budget, so
-    // withholding them fails the elapsed floor instead of
-    // passing as a body timeout. The first request's client
-    // carries no such deadline — and its headers arrive
-    // deliberately late, 1 s in, past the 600 ms bound —
-    // so Ok there, after waiting out the delay, shows a
-    // client without the bound waits for late headers: a
-    // client carrying the 600 ms bound would fail here
-    // instead of establishing the response. The server thread
-    // is scoped: an early assertion failure still joins it
-    // instead of leaving it stalled behind — and the
-    // shutdown guard drops on unwind, so the server stops
-    // waiting for the second request at once instead of
-    // running out its accept deadline.
+    // Headers promise a body that stalls: the read must time out and
+    // keep its Timeout classification. The 2 s global timeout and
+    // elapsed time prove the timeout fired, not a hang; the server
+    // holds sockets 3 s, past it. Two phases, two connections: a
+    // direct agent call establishes the response (200, promised
+    // length, headers deliberately 1 s late, past the 600 ms bound a
+    // bounded client would fail), then public `UreqClient::get`,
+    // timed alone, pins the body timeout and its error mapper. The
+    // second request's headers have a 600 ms deadline, so withholding
+    // them fails the elapsed floor. The scoped server thread joins
+    // even on early assertion failure.
     use std::io::Write;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();

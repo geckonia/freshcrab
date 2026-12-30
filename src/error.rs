@@ -329,7 +329,8 @@ impl From<QueueError> for ReviewQueueError {
 /// kind, never `NetworkError`, with the status recorded on the
 /// error (`with_status(429)`) so the distinction survives the
 /// hop as structured data instead of text: a caller that needs
-/// it reads [`is_rate_limited_geectl`], never the message. A timeout is geectl's `Timeout` kind, so the timeout
+/// it reads [`is_rate_limited_geectl`], never the message. A timeout is geectl's
+/// `Timeout` kind, so the timeout
 /// distinction survives the hop the same way. Any other failure is
 /// a network error, with the original message kept. The mapping
 /// keys on the variant, never on the error text.

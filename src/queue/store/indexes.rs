@@ -953,52 +953,21 @@ impl Queue {
             .retain(|key| live_record_locks.contains(key));
     }
 
-    /// Merge what a lock-bypassing writer (the heartbeat CLI) landed
-    /// on disk since this store was loaded, into the in-memory store,
-    /// so the next save does not silently discard it. The daemon
-    /// reloads once at cycle start and its saves are blind renames,
-    /// so without this a CLI mutation landing mid-cycle returns
-    /// Written and is then overwritten with the daemon's stale copy
-    /// — a silent loss that erases a queued entry, a claim, and its
-    /// journal. The merge covers entries, review records, and the pending
-    /// target cleanups alike: a disk-only entry, record, or cleanup
-    /// is adopted wholesale; a shared one merges field by field,
-    /// with the load-time snapshot as the oracle — a field the
-    /// daemon did not touch since the load adopts the disk value,
-    /// a field the daemon touched keeps the in-memory value. The
-    /// journal always unions (it is append-only, so both actors'
-    /// events survive), and a lock the daemon holds keeps its
-    /// heartbeat fields merged from the disk lock of the same
-    /// identity (see `ItemLock::merge_heartbeat`). Queue-level
-    /// fields stay in-memory with two exceptions. Update checks
-    /// are adopted wholesale from disk: guarded writers append
-    /// requests and the cycle applies outcomes by ID after merging.
-    /// A CLI takeover defers a pending target cleanup
-    /// (see `clear_spawn_for`), so a disk cleanup whose
-    /// run id is in neither memory nor the load-time snapshot
-    /// is adopted by run id, and a shared run keeps the
-    /// in-memory path. A run in the snapshot but not in memory
-    /// was swept by this daemon since the load, so its stale
-    /// disk copy must not resurrect it.
-    /// The entry's `updated_at` keeps the newer of the in-memory and
-    /// disk stamps when anything was adopted — adopting the disk
-    /// stamp unconditionally would rewind an entry the daemon moved
-    /// on after the disk copy was written. A missing file merges
-    /// nothing; a file that cannot be read fails the merge, so the
-    /// save never overwrites bytes it could not see; a file whose
-    /// bytes do not parse carries no CLI mutation (a CLI write is
-    /// always a well-formed store), so the save proceeds and heals
-    /// it, loudly. On a merge the load-time stamps are refreshed to
-    /// the merged-from file. Returns true when anything was adopted.
-    ///
-    /// Two concurrent writes to the same work cannot both win: when
-    /// the daemon and the CLI both claim the same entry, or both
-    /// create the same (package, instance), the daemon's in-memory
-    /// copy wins — the CLI cannot see the daemon's unpersisted
-    /// mutation, and the daemon cannot see the CLI's until it saves.
-    /// Field-wise merging can leave different fields reflecting
-    /// different actors (a daemon-owned status with an adopted CLI
-    /// lock); the journal union preserves both actors' history.
+    /// Merge what a lock-bypassing writer (heartbeat CLI) landed on
+    /// disk since load, so the next save does not discard it. Entries,
+    /// review records and pending target cleanups: disk-only items
+    /// adopt wholesale; shared items merge field by field against the
+    /// load-time snapshot (untouched fields adopt disk, touched keep
+    /// memory). Journals union; held locks merge heartbeat fields.
+    /// Queue-level fields stay in-memory except update checks, adopted
+    /// wholesale, and new disk cleanups, adopted by run id; a cleanup
+    /// swept since load never resurrects. `updated_at` keeps the newer
+    /// stamp. Missing file merges nothing; unreadable file fails the
+    /// merge; unparsable bytes carry no CLI mutation, so the save
+    /// proceeds and heals loudly. Returns true when anything adopted.
+    /// Concurrent writes to the same work cannot both win: the
+    /// daemon's in-memory copy wins, and the journal union preserves
+    /// both actors' history.
     pub fn merge_disk_changes(&mut self) -> Result<bool, QueueError> {
         self.merge_disk_state().map(|(merged, _)| merged)
     }

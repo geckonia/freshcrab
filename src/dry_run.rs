@@ -1,42 +1,21 @@
-//! Dry-run mode: the global shadow-persistence switch.
+//! Dry-run mode: the global shadow-persistence switch. External or
+//! irreversible operations go through `DryRun::allow` (skipped and
+//! recorded as would-do in dry-run); operator-state mutations go
+//! through `DryRun::allow_state` and apply only to the shadow
+//! namespace beside each live state file. Live state files are
+//! never written, removed, quarantined or renamed by a dry run; a
+//! shadow directory that is a planted symlink or non-directory is
+//! refused; shadow state is never adopted into live state.
+//! Explicit operator config edits are the documented exception.
 //!
-//! External or irreversible operations go through `DryRun::allow`:
-//! in dry-run they are skipped and recorded as would-do lines.
-//! Persistent operator-state mutations go through
-//! `DryRun::allow_state` and apply only to the shadow namespace
-//! (see `shadow_path`): a disposable preview fork beside each live
-//! state file. Live queue, budget, auth-breaker, limiter, and cache
-//! files are never written, removed, quarantined, or renamed by a
-//! dry run, a shadow directory (`repology.dry-run`,
-//! `handover.dry-run`) that is a planted symlink or non-directory
-//! is refused instead of followed into live state (see
-//! `ensure_shadow_dir`), and shadow state is never adopted into
-//! live state.
-//! Explicit operator-authored config edits are the documented
-//! exception: they edit config, not operator state.
-//!
-//! The effective mode is resolved once at startup, in this precedence:
-//! CLI flag (`--dry-run` / `--live`) > env var (`FRESHCRAB_DRY_RUN`) >
-//! config file (`dry_run`). It is logged loudly at startup so it is
-//! always obvious which mode is running. The state namespace
-//! (live or shadow fork) is fixed at startup and never switches
-//! in-process. The daemon re-resolves the config-sourced gate
-//! every cycle (see `set_enabled`): a CLI or env override is
-//! fixed for the run, and a config reload may turn dry-run on
-//! but never off (the mode boundary), so going live takes a
-//! restart. Turning dry-run on over a live namespace engages
-//! the gate without moving the store: external actions are
-//! would-do and state mutations refuse the live fork, so
-//! nothing live is written; the shadow preview persists only
-//! after a restart into the shadow namespace.
-//! A live state path must not end in `.dry-run`; that suffix
-//! names the shadow namespace and startup refuses it as a
-//! live path.
-//!
-//! Reads are NOT gated: the watcher still polls the collectors in dry-run
-//! (it has to, to say what it WOULD queue), and the queue still evaluates
-//! the dedup rules. Collector cache/quota state is shadow state too;
-//! a usable live Repology dump may be read, never mutated.
+//! Mode resolves once at startup: CLI flag > env var > config. The
+//! state namespace is fixed at startup; a config reload may turn
+//! dry-run on but never off, so going live takes a restart.
+//! Turning it on over a live namespace engages the gate without
+//! moving the store. A live path must not end in `.dry-run`.
+//! Reads are not gated: collectors still poll and dedup still
+//! evaluates; collector cache/quota state is shadow state, and a
+//! usable live Repology dump may be read, never mutated.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;

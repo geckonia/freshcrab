@@ -1,89 +1,39 @@
-//! The daemon-side JSON/mutation API server and the shared
-//! dashboard data logic behind it.
+//! The daemon-side JSON/mutation API server and shared dashboard data
+//! logic. JSON only on `api_bind:api_port` (default `127.0.0.1:8081`;
+//! `api_port: 0` disables the listener). Reads: state, entry-view,
+//! worker-log, metrics, queue/item/budget/activity, scope. Mutations:
+//! priority, decide, review-decide, update-check, cancel, retry, scope,
+//! releaser role.
 //!
-//! The daemon serves JSON only on `api_bind:api_port` (defaults
-//! `127.0.0.1:8081`; `api_port: 0` disables the listener for a
-//! headless daemon): `GET /api/state` (the published state as one
-//! DTO, see `crate::api_dto`), `GET /api/entry-view` (one
-//! entry's OCR/comparison view for the item page),
-//! `GET /api/worker-log` (the item page's initial
-//! worker-activity page), `GET /api/metrics` (the efficiency
-//! metrics — once published, as of the last publish, the same
-//! shape the cycle tab renders, so `api_request` counts lag
-//! until the next publish; before the first publication, a
-//! live fallback take, below), the existing
-//! `/api/queue`, `/api/item`, `/api/item/log`, `/api/budget` and
-//! `/api/activity` JSON handlers, `GET /api/scope`, and the mutations
-//! (`POST /api/priority`, `/api/decide`, `/api/review-decide`,
-//! `/api/update-check`, `/api/item/cancel`, `/api/item/retry`,
-//! `/api/scope/preview`, `/api/scope/apply`,
-//! `/api/roles/releaser-mode`)
-//! with their peer rules (loopback-or-bearer-token for
-//! priority/decide/review-decide, loopback-caller-only for update-check, worker-control, scope and the releaser role switch, attested by token plus protocol header across a bridge), `application/json`
-//! requirement, audit lines, and coordinated disk writes
-//! while a cycle holds the queue lock: a mutation lands
-//! through the same guarded-save path the CLI operator
-//! actions use, with its binding re-validated per attempt,
-//! instead of refusing for the cycle's whole length. Every mutation parse rejects cross-site fetch metadata and any
-//! `Sec-Fetch-Site` other than `same-origin` (the same-site
-//! local-alias exception below aside) and a browser
-//! `Origin` that is not the UI's own: a loopback peer must
-//! name this loopback UI, a non-loopback token mutation must
-//! be same-origin (`Origin` matching `Host`), and scope
-//! additionally requires a local `Host`. The one exception
-//! is `Sec-Fetch-Site: same-site` with an `http` `Origin`
-//! naming a local alias of a local `Host` (localhost versus
-//! a loopback address) on the same port: browsers treat
-//! those names as different origins for the same machine,
-//! so that shape passes the origin gate; the alias attests
-//! no peer by itself, and the handler peer/token/CSRF
-//! rules still decide. A client with no
-//! `Origin` (the CLI, the UI proxy hop) passes that gate and
-//! still faces the peer/token rule. Browser reads from a loopback peer face the same
-//! origin rule, so a DNS-rebound site cannot read state through
-//! the victim's browser; reads from a non-loopback peer keep the
-//! documented unauthenticated LAN/bridge behaviour. With
-//! browser password auth enabled, POSTs to the UI sign-in and
-//! logout routes face the same-origin rule too, and so does
-//! every `Authorization`-carrying request on any route:
-//! cached Basic credentials are ambient, so the origin gate
-//! is what stops a cross-site form or subresource riding
-//! them into a session mint, a cookie clear, or an argon2
-//! verify on a read or unknown route. Headerless,
-//! same-origin, and `Sec-Fetch-Site: none` requests pass
-//! that gate, as does a same-site local-alias
-//! `Authorization` request; sign-in and logout POSTs from
-//! a non-attested peer take no alias exception and keep
-//! the same-origin rule. The
-//! credential check still decides. The
-//! `freshcrab-ui` process renders HTML from `/api/state` and
-//! proxies `/api/*` here, adding `Freshcrab-Update-Check: v1`
-//! after validating update-check callers and the worker-control
-//! protocol header after validating cancel/retry callers. It holds the daemon token server-side, no queue or config file.
+//! Peer rules: loopback-or-bearer-token for priority/decide/
+//! review-decide; loopback-caller-only for update-check, worker-control,
+//! scope and the releaser switch (token plus protocol header across a
+//! bridge). Mutations require `application/json`, write audit lines, and
+//! land through the CLI guarded-save path, binding re-validated per
+//! attempt, so a cycle holding the queue lock does not refuse them.
+//! For the request types the origin gate checks below
+//! (mutations, auth POSTs, browser reads, and
+//! `Authorization`-carrying requests under browser auth),
+//! cross-site fetch metadata, `Sec-Fetch-Site` other than
+//! `same-origin`/`none`, or a foreign browser `Origin` is
+//! rejected, except `same-site` with an `http` `Origin` naming
+//! a local alias of a local `Host` on the same port (localhost
+//! vs loopback), which attests no peer by itself;
+//! sign-in/logout POSTs from a non-attested peer take no such
+//! exception. Loopback browser reads use the local-origin
+//! rule (local-origin paths reject `none` outright); a
+//! non-loopback peer's read returns early from
+//! `read_origin_allowed`, keeping LAN/bridge read behaviour.
+//! No-`Origin` clients still face the peer rule.
+//! `freshcrab-ui` renders from `/api/state`, proxies `/api/*`, holds the
+//! daemon token server-side, and holds no queue or config file.
 //!
-//! Reads render from the daemon-published snapshot, never the
-//! live queue: `ArcSwap<PublishedState>` seeded at startup,
-//! refreshed during worker runs and at cycle stage boundaries
-//! (poll, discovery, classify) via the queue `on_progress`
-//! hook — entries, poll and coverage advancing together —
-//! and re-published at cycle end. Before the first publish
-//! `/api/state` answers 503; the other reads keep the
-//! per-request fallback take. `/api/metrics` is one of those:
-//! before the first publication it answers 200 from that
-//! fallback take, so its efficiency metrics are a live
-//! snapshot of the metrics store at request time (503 only
-//! when no queue/budget take is available at all); after the
-//! first publication it serves the published
-//! `efficiency_metrics` as of the last publish, so counts
-//! recorded since lag until the next publish. Redaction
-//! (`safe_record`) and the identity-record scrub run here, with
-//! the data, before anything crosses the wire.
-//!
-//! One request per connection, no keep-alive: a single-threaded
-//! accept loop with socket timeouts bounds what one slow client
-//! can hold up. A bind failure is fatal when the API is enabled,
-//! matching the dashboard rule it replaces; disabling is the
-//! explicit `api_port: 0` config choice.
+//! Reads render from the published snapshot, refreshed at cycle stage
+//! boundaries and cycle end, never the live queue. Before first publish
+//! `/api/state` is 503, other reads use the fallback take, and metrics
+//! are live; afterwards metrics are as of the last publish. Redaction
+//! runs here, before the wire. One request per connection; bind failure
+//! is fatal when enabled.
 
 pub mod builds;
 pub mod item_log;

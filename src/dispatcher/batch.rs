@@ -890,42 +890,19 @@ impl<'a> Dispatcher<'a> {
                 self.record_outcome(queue, report.outcomes.last().expect("outcome just pushed"))?;
                 continue;
             }
-            // The cap is exhausted: an entry that can only file an
-            // SR skips with an outcome, and the loop continues —
-            // breaking here would starve every entry behind it,
-            // and restoring the cursor to retry it next run would
-            // re-run its full worker only to discard the filing
-            // again. Whether the entry is SR-bound is a pure
-            // function of its target and any recorded filing, known
-            // before the worker runs: a Factory entry always files
-            // an SR, and a Leap entry with a recorded
-            // maintenance-obs filing spends a slot like one. A Leap
-            // entry with no filing recorded passes: whether it
-            // files a Gitea pull request (no slot) or an SLE OBS
-            // incident (a slot) is decided by SLE membership in
-            // the worker, so the kind-aware cap gates at handoff,
-            // collect, and submitter time judge that filing; a
-            // NotMaintained one files nothing. The backoff skip
-            // above runs first, matching the submitter's order (see
-            // `run_direct_filings`): both stages record the same
-            // reason for one entry, so the fold counts it once. The
-            // entry spends no
-            // batch slot and the cursor moves on, like a gated
-            // entry.
-            // A filing the testing hold will withhold spends none
-            // of the daily SR cap: it is held, never filed, so the
-            // cap never stops it — the worker must still run and
-            // hand the filing over, or the submitter has nothing
-            // to hold. A live run skips the same way for an entry
-            // marked testing in an earlier run. A graduated filing
-            // files live in a testing run, so the cap stops it like
-            // any other filing: `testing_hold_applies` is the one
-            // spelling of "will this filing be held", shared with
-            // the submitter's hold and the handoff reserve. Only
-            // effective Testing withholds: under dry-run the gate
-            // is DryRun and testing has no effect, so the cap
-            // stops the entry exactly as in a dry run without
-            // testing.
+            // Cap exhausted: an entry that can only file an SR skips with an
+            // outcome and the loop continues, spending no batch slot; breaking
+            // would starve entries behind it. SR-bound is known before the
+            // worker runs (Factory always; Leap with a recorded
+            // maintenance-obs filing). A Leap entry with no filing passes:
+            // Gitea PR vs SLE incident is decided in the worker, and the
+            // kind-aware cap gates at handoff, collect and submitter time.
+            // The backoff skip runs first, matching the submitter's order, so
+            // both stages record one reason. A filing the testing hold will
+            // withhold spends no cap (`testing_hold_applies` is the one
+            // spelling, shared with submitter and handoff reserve); a
+            // graduated filing files live and is capped. Only effective
+            // Testing withholds: under dry-run the cap stops the entry.
             if queue.no_sr_slot_left(self.config.daily_sr_cap)
                 && Queue::sr_bound(entry)
                 && !entry.testing_hold_applies(gate.is_testing())

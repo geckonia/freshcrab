@@ -1102,43 +1102,19 @@ pub fn geectl_watch_health(
     out
 }
 
-/// Build the registry from the config's `forges:` list, fresh for
-/// one poll cycle. The daemon core calls this each cycle with the
-/// current config, so a newly configured forge is picked up on the
-/// next cycle with no restart.
-///
-/// `obs` / `gitea` are the unified pull-request clients the core
-/// built, one per configured instance, keyed by the instance label
-/// the config entry carries (`obs:api.opensuse.org`); `http` is the
-/// shared HTTP client the bugwarden source reads Bugzilla through
-/// and the GitHub/GitLab sources read their forges through;
-/// `bugzilla_api_key` is the Bugzilla API key when one is configured
-/// (None for public reads), read by the caller from the environment
-/// or a mounted secret; `github_tokens` / `gitlab_tokens` are the
-/// per-host GitHub/GitLab tokens the same way, keyed by normalized
-/// host (a host with no entry, or a `None` entry, reads the forge
-/// unconfigured). The GitHub arm also reads the config's per-host
-/// `github_repos` lists: a GitHub entry with no repos for its host
-/// polls nothing.
-/// The instance labels come from the config,
-/// not from geectl (geectl exposes no OBS base-URL accessor): the
-/// queue handle keys on them, so a second instance is a second
-/// entry with its own client. A forge listed with no client for its
-/// instance (or, for bugwarden, no search) is registered inert, so
-/// the poll report names it. Two entries resolving to the same
-/// client register one source: the dedupe key is (forge kind,
-/// resolved client), so a bare `obs` and `obs:api.opensuse.org`
-/// poll the default instance once, while two genuinely distinct
-/// instances still poll separately; the GitHub/GitLab arms dedupe
-/// the same way on (forge kind, resolved host).
-/// The Jira and Redmine arms build the live source when the
-/// selection and the credential are configured, else the inert
-/// stand-in with the reason — the same direct-source shape as
-/// GitHub and GitLab. `redmine_api_key` is the Redmine API key
-/// when one is configured, read by the caller from the
-/// environment or a mounted secret.
-// The registry takes its inputs flat, one per forge credential;
-// a bundle struct would hide which credential each arm needs.
+/// Build the registry from the config's `forges:` list, fresh per
+/// poll cycle, so a new forge needs no restart. `obs`/`gitea` are
+/// per-instance clients keyed by config label; `http` is shared;
+/// credentials arrive from the caller (environment or mounted
+/// secret), tokens keyed by normalized host, a missing token
+/// reading unconfigured. A GitHub entry with no repos polls
+/// nothing. Labels come from config, not geectl. A forge with no
+/// client registers inert so the report names it; entries
+/// resolving to the same client or host dedupe to one source.
+/// Jira/Redmine build live when configured, else the inert
+/// stand-in with the reason.
+// Inputs stay flat, one per forge credential; a bundle struct
+// would hide which credential each arm needs.
 #[allow(clippy::too_many_arguments)]
 pub fn build_registry<'a>(
     config: &Config,

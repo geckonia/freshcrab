@@ -146,44 +146,19 @@ impl Queue {
         ))
     }
 
-    /// Record a human decision answering the entry's handoff
-    /// unknown and unpark the entry: `escalated` → `pending`, so
-    /// the next dispatch re-drives it with the brief, the handoff
-    /// record, and the decision, resuming from the unknown step
-    /// instead of restarting. An escalated entry without a decision
-    /// stays parked until a newer upstream version arrives; a
-    /// recorded decision unparks it immediately. The decision's
-    /// fingerprint must match the stored handoff's when one is
-    /// stored, so a decision never answers the wrong unknown; an
-    /// entry escalated without a handoff accepts any fingerprint.
-    /// The escalation reason and time are cleared — the entry is no
-    /// longer escalated — while the handoff record and the decision
-    /// stay attached for the resumed worker. The decision is cleared
-    /// only when the entry is refreshed with a new update (see
-    /// `add`). Hotfix entries take no decision: no worker applies
-    /// the answer, so recording one would silently discard it — the
-    /// fix work re-routes when new content arrives.
-    ///
-    /// A testing review answers a different unknown: a pending
-    /// testing-held entry's held filing, fingerprinted as
-    /// `testing-review:<filing tree>`.
-    /// The decision records on the already-pending entry — no
-    /// unpark, no status change, the filing stays — and the
-    /// submitter files an approved filing next cycle while a
-    /// decline returns the entry to the worker with the decision
-    /// text as feedback. Returns true when the entry was unparked
-    /// from escalated, false when a testing-review decision was
-    /// recorded on an already-pending entry.
-    ///
-    /// Errors when there is no entry and no held forward
-    /// answers the fingerprint, when the entry is a Hotfix entry,
-    /// when a testing-held entry's fingerprint does not match its
-    /// testing review, when a non-testing entry is not escalated
-    /// and no held forward answers it, or when the fingerprint
-    /// does not match the stored handoff. Those checks run before
-    /// the dry-run gate, so a dry-run decision errors the same
-    /// way; a valid decision in dry-run records the would-do and
-    /// mutates the shadow preview.
+    /// Record a human decision answering the entry's handoff unknown
+    /// and unpark it (`escalated` to `pending`) to resume from the
+    /// unknown step. The fingerprint must match the stored handoff
+    /// when one exists; escalation reason/time clear, handoff and
+    /// decision stay attached until a refresh clears the decision.
+    /// Hotfix entries take no decision. A testing review
+    /// (`testing-review:<filing tree>`) records on the already-pending
+    /// entry with no status change; the submitter files an approval,
+    /// a decline returns the entry to the worker as feedback.
+    /// Returns true when unparked, false for a testing-review record.
+    /// Errors (no matching entry/held forward, Hotfix, fingerprint
+    /// mismatch, not escalated) run before the dry-run gate; a valid
+    /// dry-run decision records the would-do in the shadow preview.
     pub fn record_handoff_decision(
         &mut self,
         package: &str,
@@ -615,7 +590,8 @@ impl Queue {
     /// `pending`, so the next dispatch retries them instead of losing
     /// them (`pending()` only matches `pending`). The dispatcher calls
     /// this at the start of every run. Each reset goes
-    /// through the state gate, so dry-run resets the shadow preview. Returns how many entries were reset.
+    /// through the state gate, so dry-run resets the shadow preview. Returns how many
+    /// entries were reset.
     /// Entries with a live spawn record are never reset here: a
     /// parked live-executor run keeps its lock and its spawn until
     /// the collect step finishes it — resetting one would drop
@@ -2158,7 +2134,8 @@ impl Queue {
     /// same-run union read it, so the mode survives compaction
     /// and duplicate merges.
     #[allow(clippy::too_many_arguments)]
-    /// `record_dispatch_intent_with_backend_and_mode_for_target` without naming the target: acts only
+    /// `record_dispatch_intent_with_backend_and_mode_for_target` without naming the
+    /// target: acts only
     /// when every entry for the (package, instance) pair shares
     /// one target. Several targets for one package make the
     /// pair ambiguous, and an ambiguous lookup acts on none of
@@ -2398,46 +2375,11 @@ impl Queue {
         self.add_dispatch_intent_for(target, package, instance, intent);
     }
 
-    /// Reclaim locks that are old and stale (see
-    /// `ItemLock::reclaimable`): an item with no mutating intent
-    /// goes back to `pending` for the next dispatch; an item whose
-    /// lock carries an action intent is escalated for manual
-    /// handling instead — it is never auto-retried, because the
-    /// action may already have happened on the server and only
-    /// reconciliation can tell. Only `in_progress` and `pending`
-    /// entries are considered: a lock may be taken while the entry
-    /// is still `pending` (the worker transitions it to
-    /// `in_progress` after locking), so a worker that dies
-    /// between the lock and the transition strands a reclaimable
-    /// lock on a `pending` entry. Reclaim is scoped by (package,
-    /// instance): each reclaimable lock acts on its own entry via
-    /// `escalate_for` / `set_status_for`, so a stale lock on one
-    /// instance never touches another instance's entry for the
-    /// same package. Each reclaim goes through the
-    /// state gate. Returns what happened; in dry-run the reclaim
-    /// lands in the shadow preview and the report counts it
-    /// (handover revocation stays live-only, below).
-    /// A live, unclaimed request is preserved, never reclaimed: a
-    /// spawn whose handover file is still `requested` and whose
-    /// watcher touched its liveness marker within the claim window
-    /// is a full watcher queuing internally, not a dead one — the
-    /// watcher is about to claim the request, so revoking it would
-    /// destroy work the live watcher owns (see
-    /// `handover_is_live_unclaimed_request`). Only the live,
-    /// unclaimed request is preserved; a claimed, completed, or
-    /// failed handover, or a stale or absent marker, reclaims as
-    /// before.
-    /// The reclaimable entries: `in_progress` or `pending` with a
-    /// lock reclaimable at `now`. The one reclaimable-entry filter:
-    /// `reclaim_stale` and `reclaimable_spawns` both read it, so the
-    /// kill pass can never kill containers the reclaim does not
-    /// reclaim, or miss ones it does. A lock may be taken while the
-    /// entry is still `pending` (the worker transitions it to
-    /// `in_progress` after locking), so a worker that dies between
-    /// the lock and the transition strands a reclaimable lock on a
-    /// `pending` entry. (`escalate_content_silence` shares only the
-    /// status half, with a different lock predicate, so it is not
-    /// part of this filter.)
+    /// The reclaimable entries: `in_progress`/`pending`, not
+    /// cancelling, not awaiting cancel collection, and not
+    /// settlement deferred, with a reclaimable lock. The one filter
+    /// `reclaim_stale` and `reclaimable_spawns` both read, so kill
+    /// and reclaim agree.
     pub fn reclaimable_entries(&self, now: u64) -> impl Iterator<Item = &QueueEntry> {
         self.entries.iter().filter(move |e| {
             (e.status == "in_progress" || e.status == "pending")
@@ -2635,6 +2577,14 @@ impl Queue {
         Ok((resolved, park, triage_reason))
     }
 
+    /// Reclaim old, stale locks: no mutating intent returns the item
+    /// to `pending`; an action intent escalates for manual handling,
+    /// never auto-retried. Only `in_progress` and `pending` entries
+    /// count, scoped by (package, instance), through the state gate.
+    /// Dry-run reclaim lands in the shadow preview. A live unclaimed
+    /// request (handover still `requested`, watcher marker fresh) is
+    /// preserved, never reclaimed; claimed/completed/failed or a
+    /// stale/absent marker reclaims as before.
     pub fn reclaim_stale(
         &mut self,
         now: u64,
@@ -3201,42 +3151,15 @@ impl Queue {
         &mut self.unknown_items
     }
 
-    /// Merge one discovery run's unknowns for one instance into
-    /// the durable list, prune what the run reclassified, and
-    /// retire what a complete poll proves closed. Only stably
-    /// unclassifiable unknowns merge (`UnknownItem::is_stable`):
-    /// a new stable key is added with `first_seen`/`last_seen`
-    /// at `now`, a known stable key refreshes `last_seen`, reason
-    /// and target. A transient unknown is never listed and never
-    /// refreshes a listed entry: a transient re-read proves
-    /// nothing about the item — its stable reason, if it had
-    /// one, stands until a fresh read reclassifies it — and an
-    /// item that stays unreadable for a transient reason must
-    /// keep failing the gate until it is reclassified, never go
-    /// exempt by listing.
-    /// A listed key the run reclassified on its fresh read
-    /// (`seen`, the kept rows' handles — a detail read, or the
-    /// list read alone on the GitHub/GitLab legs) but did not
-    /// find unknown again for any reason leaves the list — it
-    /// was reclassified (bucketed, or dropped as out-of-scope).
-    /// A listed key unknown again this run, stably or
-    /// transiently, stays: only a reclassification prunes.
-    /// Retirement: a listed key the poll no longer lists leaves
-    /// only when the poll was complete (`poll_complete` — every
-    /// leg of the instance Known, none truncated or failed). The
-    /// polls list open items only, so a complete poll's absence
-    /// proves the item closed; a partial poll omits items it
-    /// never saw, so its absences retire nothing — a listed key
-    /// absent from a partial poll stays. An instance the run did
-    /// not scan at all is never merged, so its keys stay too.
-    /// Retirement is scoped the same way: a complete poll
-    /// retires only keys carrying this instance's alias —
-    /// another instance's listed key stays, even when this
-    /// poll is complete, because only that instance's own
-    /// poll can prove its items closed.
-    /// In dry-run the list records in the shadow preview only.
-    /// Returns (added, removed), counting pruned and retired
-    /// keys together as removed.
+    /// Merge one discovery run's unknowns for one instance into the
+    /// durable list. Only stably unclassifiable unknowns merge; a
+    /// transient unknown is never listed or refreshed, so it keeps
+    /// failing the gate until reclassified. A listed key reclassified
+    /// on the fresh read leaves the list; unknown again, it stays.
+    /// Retirement needs a complete poll: absence then proves closed,
+    /// while a partial poll retires nothing, and only this instance's
+    /// keys retire. An unscanned instance is never merged. Dry-run
+    /// records in the shadow preview. Returns (added, removed).
     pub fn merge_unknown_items(
         &mut self,
         alias: &str,
@@ -3281,7 +3204,7 @@ impl Queue {
                     if stored.reason != item.reason {
                         // A changed reason is a new telling: a
                         // pending marker for the old reason must
-                        // not suppress or promote wrongly it.
+                        // not suppress it or promote it wrongly.
                         stored.pending_reason = None;
                     }
                     stored.reason = item.reason.clone();

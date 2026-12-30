@@ -1,56 +1,24 @@
-//! SUSE CSAF/VEX corroboration for operator-listed public
-//! Leap CVEs.
+//! SUSE CSAF/VEX corroboration for operator-listed public Leap CVEs.
+//! One CSAF 2.0 VEX document per CVE under
+//! `https://ftp.suse.com/pub/projects/security/csaf-vex/`; the tree
+//! is CVE-keyed with no package index, so this never discovers CVEs
+//! for a package, only corroborates a CVE listed in `leap_cves:`.
+//! Embargoed listings never reach here: the watcher holds the
+//! package before any public probe.
 //!
-//! SUSE publishes one CSAF 2.0 VEX document per CVE under
-//! `https://ftp.suse.com/pub/projects/security/csaf-vex/<year>/cve-<year>-<number>.json`.
-//! The tree is CVE-keyed: there is no proven package index, so
-//! this collector never discovers CVEs for a package — it only
-//! corroborates a CVE the operator already listed publicly in
-//! `leap_cves:`. An embargoed listing never reaches this
-//! module: the watcher holds the package before any public
-//! probe, so no embargoed id is fetched, logged, or carried
-//! here.
-//!
-//! Corroboration is exact and fail-closed. The document must
-//! be a `csaf_vex` 2.0 document naming the listed CVE, its
-//! product tree must relate the package as a component of the
-//! exact Leap product (`openSUSE Leap <version>`), and
-//! the vulnerability's `product_status` must place that
-//! exact product/package id in exactly one known status.
-//! Anything else — an unread or malformed document, a
-//! different CVE, a missing relationship, an absent
-//! product/package, or a conflicting or unknown status — is
-//! [`CsafVerdict::Uncorroborated`], never a fixed or
-//! not-affected verdict. Corroboration is evidence beside the
-//! changelog rule, which stays the deciding test: an
-//! uncorroborated or even CSAF-fixed CVE the Leap changelog
-//! does not name still queues from the operator list, and a
-//! corroborated CVE creates no work on its own.
-//!
-//! Discovery ([`discover`]) reads the tree's `changes.csv`
-//! index (most-recent-first) from a persisted watermark with
-//! a per-sweep document/byte budget and a judged-document
-//! cache, so a sweep never rescans the whole tree: the
-//! measured cost of the 200 most recently changed documents
-//! was 120 MB / 89 s, and roughly a thousand documents change
-//! per day (bulk regeneration days far more). Only exact
-//! Leap 16.0/16.1 `known_affected` product/package hits are
-//! discovered; the watcher admits a hit only for an explicit
-//! sweep package on a swept Leap release, and the Leap
-//! changelog still decides queueing. An incomplete scan
-//! (budget, unread or truncated index, fetch failure) is
-//! reported as such and the watermark does not advance
-//! past unjudged entries; a corrupt state file fails
-//! closed and is never silently reset, which would skip
-//! history. A backlog larger than the judged-document
-//! cache compacts each contiguous judged segment into a
-//! persisted interval and evicts its cache entries, so
-//! catch-up always progresses in-band; only a backlog
-//! segment the interval cannot claim (more entries at one
-//! timestamp than the cache holds, an index prefix past
-//! the walk cap, or a backlog fragmented into more than
-//! 1,024 disjoint compacted intervals) fails loud with
-//! the watermark kept.
+//! Corroboration is exact and fail-closed: a `csaf_vex` 2.0 document
+//! naming the listed CVE, relating the package as a component of the
+//! exact Leap product, with that product/package id in exactly one
+//! known status. Anything else is [`CsafVerdict::Uncorroborated`].
+//! It is evidence beside the changelog rule, which decides queueing.
+//! Discovery ([`discover`]) reads the `changes.csv` index from a
+//! persisted watermark under a per-sweep budget with a judged cache;
+//! only exact Leap 16.0/16.1 `known_affected` hits are discovered,
+//! admitted only for explicit sweep packages. An incomplete scan is
+//! reported and the watermark does not advance past unjudged
+//! entries; a corrupt state file fails closed, never silently reset.
+//! Backlog beyond the cache compacts into persisted intervals; only
+//! an unclaimable segment fails loud with the watermark kept.
 
 use crate::cve::CveId;
 use crate::http::HttpClient;

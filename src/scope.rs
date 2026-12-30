@@ -1,73 +1,25 @@
-//! Which OBS repo/arch counts, shared by the observer and the queues.
+//! Which OBS repo/arch counts, shared by observer and queues.
+//! Devel validation judges in-scope cells by parity with the
+//! previous version: already broken there does not block, newly
+//! broken is a regression, broken with no previous evidence is
+//! undetermined. Maintenance compares 1:1 across every arch, cell
+//! and flavor of its specified repository, exact settled status
+//! only. In scope: Factory repos and Leap 16 repos on x86_64 and
+//! aarch64. Repository identity is project-aware (`standard` is
+//! that project's own repo); maintenance matching is exact-shape
+//! only, aliases earn no 1:1 credit. Widening patterns live here,
+//! never per-consumer.
 //!
-//! One module defines the scope the judges share. The bounded wait
-//! and the review signal judge every in-scope cell by parity with
-//! the previous version: a cell already broken in the previous
-//! version does not block, a cell that built there and is broken
-//! in the candidate is a regression to determine, and a broken
-//! candidate cell with no previous-version evidence is
-//! undetermined, never parity by assumption. That subset is the
-//! devel-project validation economy; a maintenance incident
-//! compares 100% 1:1 across every arch, cell and multibuild
-//! flavor of its specified repository, exact settled status
-//! only ([`ValidationContext`], [`cell_is_settled_evidence`]):
-//! Factory repos (`openSUSE_(Factory|Tumbleweed)`, plus `standard`
-//! in `openSUSE:Factory*` projects and in `openSUSE:Tumbleweed`
-//! itself) and Leap 16 repos (including `standard` in an
-//! `openSUSE:Leap:16.x` release project, which
-//! is that release's repository), on x86_64 and aarch64.
-//! Repository identity is project-aware throughout: a
-//! project's `standard` repository is that project's own
-//! repository ([`repository_identity`]), so a release
-//! project's `standard` is its specified maintenance
-//! repository and a home or devel project's `standard` is
-//! neither the Tumbleweed cell nor any specified Leap
-//! repository. Maintenance matching is exact-shape only
-//! ([`maintenance_repository_key`]): an alias spelling the
-//! canonical identity unifies for devel parity is a
-//! repository whose definition was never verified against
-//! the release `standard`, so it earns no 1:1 credit.
-//! Widening takes optional extra repo/arch
-//! patterns in this one place; any further freshcrab target
-//! is added here, never per-consumer.
-//!
-//! Rust reimplementation of the skill's `_obs_scope.py` (pure scope
-//! logic only). The script's `origin` and `codes` helpers are not
-//! ported: they parse osc XML listings/results, and freshcrab's OBS data
-//! comes via geectl, never osc XML parsing.
-//!
-//! Semantics, preserved exactly from the source:
-//!
-//! * The repo patterns are full matches; the widening `repos`/`arches`
-//!   patterns are searches, not full matches.
-//! * `OFF` is `{"disabled"}` only: an `excluded` repo/arch still counts
-//!   as judged, because exclusion follows the spec the change may edit.
-//! * Settled repository evidence is an allowlist
-//!   (`repository_is_settled_evidence`): `published`,
-//!   `unpublished`, `building` and `publishing` prove the
-//!   repository state is known for build-status purposes. The
-//!   repository code is aggregate activity (other packages
-//!   building or publishing in a busy devel project); a
-//!   non-dirty terminal package status is final for that
-//!   package, and the dirty flag is the stale marker. Every
-//!   other repository code — `unknown`, `locked`, `disabled`,
-//!   pending, empty, unrecognized — is unsettled, so a package
-//!   status it carries is no evidence. Separately, a repository
-//!   cell whose own state is `broken` or `excluded` is OBS-side
-//!   state (`repository_carries_no_evidence`), and a `disabled`
-//!   repository is off: the devel and review judges skip both
-//!   under the one duplicate discipline
-//!   ([`dedupe_duplicate_cells`]) on the candidate side — a
-//!   skipped cell alone vanishes, a skipped duplicate beside
-//!   a retained cell of the same identity conflicts Unknown;
-//!   on the previous side a skipped duplicate vanishes, so
-//!   it never erases a proven baseline — while the
-//!   maintenance 1:1 judge skips neither: the cell is
-//!   unsettled evidence and the comparison defers Pending
-//!   until it settles. The hygiene sweep skips
-//!   broken/excluded repository cells for its own listing
-//!   purpose and keeps a `disabled` repository as an
-//!   unsettled veto.
+//! Repo patterns are full matches; widening patterns are
+//! searches. `OFF` is `disabled` only; `excluded` still counts.
+//! Settled evidence is an allowlist (`published`, `unpublished`,
+//! `building`, `publishing`); every other code is unsettled.
+//! Broken/excluded cells are OBS-side no-evidence and `disabled`
+//! is off: devel/review judges skip both under the duplicate
+//! discipline (skipped duplicate beside a retained cell conflicts
+//! Unknown; on the previous side it vanishes), the maintenance
+//! judge skips neither and defers Pending, and hygiene keeps
+//! `disabled` as an unsettled veto.
 
 use regex::Regex;
 use std::collections::{HashMap, HashSet};

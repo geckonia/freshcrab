@@ -1,77 +1,27 @@
-//! Notification hooks (Discord and Slack webhooks) for items needing
-//! human attention.
+//! Notification hooks (Discord and Slack webhooks) for items
+//! needing human attention: an item landing in the human review
+//! queue, a self-owned submission's cooldown expiring, a
+//! hotfix-priority arrival, an item becoming blocked or
+//! escalated, a hygiene entry qualifying for removal, and a
+//! stably unclassifiable unknown item needing review.
+//! Informational only, with item handle and state, and
+//! a forge link when one can be built; approval stays on the
+//! forge. Webhook URLs come from environment variables, one
+//! per channel; no URL means no notifications there. Only
+//! `https://` URLs are accepted and sends never follow
+//! redirects.
 //!
-//! The events:
-//!
-//! - an item lands in the human review queue (classification
-//!   lands it in the `mid`/`human` tier)
-//! - a self-owned submission's cooldown expires (24 hours; swept once
-//!   per pipeline run by `notify_expired_cooldowns` — one notification
-//!   per cooldown period, see `ReviewQueue::notify_cooldown_expired_for`)
-//! - a hotfix-priority item arrives (agent-found small fixes, ordered
-//!   first; the `notify_hotfix_arrivals` sweep notifies once per
-//!   pipeline run for every arrival not yet notified — a FIXABLE
-//!   verdict. `record_verdict` only records the membership; the
-//!   sweep is what emits, so a disabled sink or a failed save
-//!   defers the arrival to the next sweep instead of dropping it)
-//! - an item becomes blocked or escalated (`ReviewQueue::escalate`,
-//!   `Queue::escalate`)
-//! - a stably unclassifiable unknown item needs human review
-//!   (swept once per pipeline run by `notify_unknown_items` —
-//!   one notification per key+reason, re-notified on reason
-//!   change)
-//!
-//! Informational only: the message carries the item handle, its
-//! state, and a link to the submission on the forge (and to the
-//! package on the forge for updater entries). Approval stays on the
-//! forge: a notification never carries an approve action.
-//!
-//! Webhook URLs live outside the repo, in environment variables
-//! (`FRESHCRAB_DISCORD_WEBHOOK_URL`, `FRESHCRAB_SLACK_WEBHOOK_URL`),
-//! like all other credentials. One URL per channel per deployment;
-//! all events are on by default. No URL configured means no
-//! notifications on that channel. Only `https://` webhook URLs
-//! are accepted (the URL carries its secret in the path), and
-//! webhook sends never follow redirects.
-//!
-//! An event is recorded by `notify` and sent by `flush`, which the
-//! caller runs after the state change the event reports is saved:
-//! a crash or a failed save before the flush means no notification
-//! goes out, so a human never sees a notification for state that
-//! did not land. A failed save drops the recorded events (see
-//! `Notifier::discard_pending`), so a later stage's flush cannot
-//! send them either — but a failed send is re-queued separately
-//! from the recorded events, so a later failed save cannot drop
-//! the retry: the state it reports already landed. A notification
-//! failure never fails the run: it is a stderr warning, and the
-//! queue state change it reports still stands.
-//!
-//! Rate limiting is dedup by (event, item): each (event, instance,
-//! instance URL, reference, link) notifies at most once per
-//! process, with the escalation fingerprint (review records) or the
-//! reason (updater entries) discriminating a re-escalation from a
-//! repeat — and the cooldown deadline / verdict recording time
-//! discriminating a new cooldown period / a hotfix re-arrival from
-//! a repeat. The link is part of the key so an instance-alias rebound
-//! — same ref, new link — notifies again instead of leaving the
-//! human with the stale link; the instance URL is part of the key
-//! so a rebind across two non-default instances does not suppress
-//! the second notify. The instance URL and the link are
-//! canonicalized in the key (lowercased scheme and host, default
-//! port dropped — the `same_api_url` equivalence), so a config
-//! respelling of the same instance does not notify twice. A failed
-//! send is never marked sent: it is re-queued with exponential
-//! backoff, so a transient failure is retried in the same process
-//! without a new notify — bounded by attempt count, age, and queue
-//! size, with a loud drop when a bound is hit, so a dead webhook
-//! neither hammers nor grows memory without limit in the
-//! long-running daemon. The sent/noted dedup sets store key
-//! digests under a FIFO cap for the same reason. A later state
-//! change re-notifies across runs.
-//!
-//! In dry-run, nothing is sent: the would-send is noted through
-//! the run's `DryRun` at flush time, like every other would-do in
-//! the codebase.
+//! Events are recorded by `notify` and sent by `flush` after the
+//! reported state is saved, so a crash or failed save sends
+//! nothing; a failed save drops recorded events, while a failed
+//! send re-queues separately for retry. Notification failure
+//! never fails the run. Dedup is by (event, item) per process,
+//! discriminated by fingerprint/reason, cooldown deadline or
+//! verdict time, with canonicalized instance URL and link in the
+//! key so a rebind re-notifies but a respelling does not. Failed
+//! sends retry with bounded exponential backoff; dedup sets are
+//! digest-keyed under a FIFO cap. In dry-run, flush notes the
+//! would-send and sends nothing.
 
 use crate::dry_run::DryRun;
 use crate::http::{HttpClient, UreqClient, scrub_webhook_url};

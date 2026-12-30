@@ -785,7 +785,8 @@ pub trait PullRequestSource {
         body: &str,
         dry_run: &geectl::obs::DryRun,
     ) -> Result<Option<ReviewComment>, GeectlError>;
-    /// List the comments on the pull request, oldest first, through geectl's `PullRequestClient::comments`.
+    /// List the comments on the pull request, oldest first,
+    /// through geectl's `PullRequestClient::comments`.
     fn comments(&self, reference: &PullRequestRef) -> Result<Vec<ReviewComment>, GeectlError>;
     /// Request changes on the pull request, through
     /// geectl's `PullRequestClient::request_changes`. This is a

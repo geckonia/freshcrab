@@ -895,62 +895,10 @@ pub struct FixWorkRouteReport {
     pub skipped: usize,
 }
 
-/// The fix-work router: route the fix for a
-/// FIXABLE record as a Hotfix update entry, so the dispatcher
-/// takes it before Routine work in the same run. It runs after
-/// the verdict stage, so the records it routes on are current,
-/// and before the hotfix-arrival notifications. The fix work is
-/// dispatched through the LLM handoff: the entry carries an
-/// `Llm` handoff record naming the fix (step `fix`, the
-/// submission as the unknown), and the dispatcher routes it
-/// (re-spawn while the per-fingerprint budget allows, else
-/// escalate with the record) — the deterministic worker never
-/// runs it. The record starts un-attempted (attempt 0): each
-/// dispatch rebuilds it through `from_entry`, so the attempt
-/// advances once per routing and the escalate arm stays
-/// reachable. Priority is scheduling only: the Hotfix entry still
-/// goes through the review queue and needs its independent
-/// human accept bound to the exact reviewed revision; the
-/// router authorizes nothing.
-///
-/// Membership is the live verdict: a FIXABLE verdict with the
-/// hotfix flag, on a non-terminal record. A record whose update
-/// entry is already pending or in progress is skipped:
-/// refreshing it into a Hotfix entry would destroy the update
-/// in flight, so the fix waits for the next cycle. An escalated
-/// entry that is not a Hotfix entry is skipped the same way. An
-/// escalated Hotfix entry is refreshed instead: its fix work is
-/// dead — no handoff decision unparks it — so the new grade
-/// replaces it rather than waiting on an entry that never moves.
-/// A record whose fix work already ran for the reviewed content
-/// — its stamp key matches the routed marker set when the
-/// Hotfix entry was enqueued — is skipped the same way: the
-/// fix runs once per grade, and a repeat FIXABLE under the
-/// same key is the same content, not a new arrival. A record
-/// with no readable package defers: without a package there
-/// is nothing to enqueue. A record with no stamp key defers the
-/// same way: the marker guard needs Some on both sides, so a None-key
-/// record would re-route every cycle after each completion — it waits
-/// until a verdict with a key is recorded. The finding text itself is not on
-/// the record (the staged grade's finding is cleared when the
-/// verdict is recorded), so the handoff names the submission
-/// and the stamp key that pins the reviewed content; the worker
-/// re-derives which finding was graded by re-reviewing the
-/// pinned content.
-/// Whether the record's stamp key re-validates against the
-/// snapshot's held inputs: true for a Gitea
-/// record — the check is the OBS stamp-key re-validation, and a
-/// Gitea record holds no inputs (the daemon lists no trees) while
-/// its binding already covers the key's moving parts — and for an
-/// OBS record only when the snapshot holds inputs and the key they
-/// re-derive equals the recorded
-/// key. No held inputs is a deferral because the key cannot be
-/// re-derived, never a route; a key that differs is a deferral
-/// because the request's actions or the target files moved since
-/// the grade without moving the binding, so the graded content is
-/// no longer what the server holds. A record on any other
-/// backend defers: its binding is not the OBS re-validation, so
-/// no key is trusted unvalidated.
+/// Whether the stamp key re-validates: true for Gitea (binding
+/// covers the key), for OBS only when held inputs re-derive the
+/// recorded key; no inputs, a differing key, or another backend
+/// defers.
 pub(crate) fn stamp_key_revalidates(record: &ReviewRecord) -> bool {
     if record.backend == "gitea" {
         return true;
@@ -1049,6 +997,19 @@ pub(crate) fn refuse_stale_grade_stamp(
     )))
 }
 
+/// The fix-work router: route a FIXABLE record's fix as a Hotfix
+/// entry, after the verdict stage and before hotfix notifications.
+/// The entry carries an `Llm` handoff (step `fix`, submission as
+/// unknown, attempt 0); the deterministic worker never runs it.
+/// Priority is scheduling only: human accept bound to the exact
+/// revision is still required. Membership is a live FIXABLE
+/// verdict with the hotfix flag on a non-terminal record. Pending
+/// or in-progress entries and escalated non-Hotfix entries skip;
+/// an escalated Hotfix entry refreshes. A record whose stamp key
+/// matches the routed marker already ran and skips; no readable
+/// package or no stamp key defers. The handoff names submission
+/// and stamp key; the worker re-derives the finding by
+/// re-reviewing the pinned content.
 pub fn route_hotfix_fix_work(
     config: &Config,
     queue: &mut Queue,
@@ -1418,83 +1379,8 @@ pub(crate) fn stored_grade_is_pending_now(
     }
 }
 
-/// Dispatch contributor submission reviews through the handover:
-/// once per run, after the verdict stage, write a review handover
-/// for every non-terminal, unparked contributor record on a package
-/// the acting user maintains, with no verdict for the current stamp
-/// key. An escalated record whose escalation fingerprint still
-/// matches its current snapshot stays parked (see
-/// `record_is_parked`): the review for this key already happened
-/// and its outcome escalated to a human, so no second review is
-/// requested until the server state changes. It runs after the
-/// verdict stage, so a grade recorded this run suppresses its
-/// handover in the same run. The watcher
-/// claims the file, runs the incoming-review agent, and the agent
-/// stages its PASS/FIXABLE/BLOCK through the existing
-/// `record-verdict` path; the reviewer stage records it
-/// unchanged. Only the handover is new: no accept, decline, or
-/// comment comes from it.
-///
-/// A record is a contributor submission needing review when the
-/// fresh reviewer-discovery record lists its handle in the
-/// buckets for its instance — bucket A proves the acting user
-/// maintains the target (an explicit person `maintainer`), and
-/// buckets B, C, GitHub, and GitLab prove the user was asked to
-/// review it — the same determination the dispatch gate reads
-/// for INCOMING. Own submissions never dispatch: the author
-/// matches the acting OBS login for the instance, or the
-/// snapshot names the submission freshcrab's own filing.
-/// Non-OBS records defer: the daemon derives the current stamp
-/// key from the snapshot's held OBS inputs only — a Gitea key
-/// needs the head and merge-base trees, which the snapshot does
-/// not hold — so a Gitea record waits for a key derivation that
-/// can prove it, never a faked one. A record whose snapshot this
-/// run did not refresh defers the same way: the held inputs
-/// would derive a stale key, and a second handover for the fresh
-/// key would dispatch the same review twice.
-/// A closed submission, a terminal record, a verdict
-/// recorded for the current key, or a record parked after
-/// classification (escalated) retires the published request
-/// instead: the review is over — or, for a parked record,
-/// decided for a human — so an unclaimed `requested` file is
-/// removed rather than left claimable for work that can no
-/// longer land (see `retire_unclaimed_review_handovers`).
-/// The closure is confirmed by a snapshot this run refreshed
-/// — a stale snapshot proves nothing, so the file stays and
-/// the record defers — and the decided-review checks run before
-/// discovery is required at all: a closed submission drops out
-/// of the discovery buckets, and a run with no discovery record
-/// still retires a decided review. Claimed files stay: they are
-/// mid-review, and removing one would not stop the review.
-///
-/// One review handover per (record, stamp key): the file name
-/// carries the full key, so an outstanding file for the same key
-/// — `requested` or claimed — skips the record. A moved head
-/// yields a new key and a new file, and the superseded old-key
-/// files are reaped when the new file is written, so no orphaned
-/// file accumulates per moved head. A terminal file with no
-/// verdict recorded for the key — `failed`, or `completed` whose
-/// outcome never landed — re-dispatches: the stale file is
-/// removed and a fresh `requested` file written, so a terminal
-/// review agent run never blocks the review of that content.
-/// A `completed` file on a record still parked after classification
-/// does not re-dispatch either (see `record_is_parked`): the review
-/// already happened and its outcome escalated to a human, so the
-/// file stays until the server state changes and the park releases.
-/// A `completed` file whose outcome landed as a grade staged
-/// for the key does not re-dispatch: the grade is recorded by
-/// the next cycle's verdict stage, so the record defers
-/// instead. Dry-run removes nothing: it reports the would-write
-/// and the stale file stays on disk. A failure is logged loudly
-/// and the run continues, like the other review stages: one bad
-/// record never blocks the rest.
-/// The server status when the record's snapshot confirms the
-/// submission closed on this run: the snapshot parses, this run
-/// refreshed it (`freshness` matches), and the server status
-/// is neither `open` nor `unknown`. A stale or unparsable
-/// snapshot proves nothing — the submission may have
-/// reopened, or the poll may have failed — so it returns
-/// `None`: the next successful refresh decides.
+/// Server status when this run's refreshed snapshot confirms the
+/// submission closed; stale or unparsable proves nothing (`None`).
 pub(crate) fn closed_snapshot_status(record: &ReviewRecord, freshness: &str) -> Option<String> {
     let Some(stored) = &record.signal_snapshot else {
         return None;
@@ -1511,6 +1397,26 @@ pub(crate) fn closed_snapshot_status(record: &ReviewRecord, freshness: &str) -> 
     Some(snapshot.server.status)
 }
 
+/// Dispatch contributor submission reviews through the handover,
+/// once per run after the verdict stage: every non-terminal,
+/// unparked contributor record on a maintained package with no
+/// verdict for the current stamp key. A parked escalated record
+/// stays parked until server state changes. The agent stages
+/// PASS/FIXABLE/BLOCK through `record-verdict`; no accept,
+/// decline or comment comes from the handover. Contributor means
+/// the discovery record buckets the handle for its instance; own
+/// submissions never dispatch. Non-OBS records and unrefreshed
+/// snapshots defer rather than fake or stale the key.
+///
+/// Closed, terminal, already-verdicted or parked records retire
+/// their unclaimed `requested` file instead; closure needs a
+/// snapshot refreshed this run, decided checks run before
+/// discovery is required, and claimed files stay. One handover
+/// per (record, stamp key); a moved head writes a new file and
+/// reaps superseded ones. A terminal file with no landed verdict
+/// re-dispatches, except parked records and staged grades defer.
+/// Dry-run removes nothing. Failures log loudly; the run
+/// continues.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_review_handovers(
     config: &Config,
@@ -2225,7 +2131,8 @@ pub struct HumanHandoffItem {
     pub question: String,
 }
 
-/// The human-tier items in the queue file at `queue_path`: every escalated record, with its snapshot and question.
+/// The human-tier items in the queue file at `queue_path`:
+/// every escalated record, with its snapshot and question.
 /// The report is the handoff; the human acts through the geectl
 /// `pull-request` CLI or the web UI.
 pub fn human_handoff_report(queue: &Queue) -> Result<Vec<HumanHandoffItem>, ReviewQueueError> {
@@ -3495,43 +3402,20 @@ pub(crate) fn with_record_lock<R>(
     LockOutcome::Ran(outcome)
 }
 
-/// Post triage comments for the records on one instance arm whose
-/// decided action is `comment`. Each record's verdict is
-/// re-derived from its snapshot and the ruleset: a record whose
-/// stored verdict no longer matches the re-derived one is stale
-/// (the ruleset changed since classification) and is skipped,
-/// never acted on. The pull request is re-read right before
-/// acting: only an Open request with the exact recorded binding
-/// gets a comment, so a head or base change or a close between
-/// classify and post produces a stale verdict, never a stale
-/// comment. A re-run acts only on change: a comment already
-/// recorded for the current fingerprint is skipped, and a comment
-/// already on the server is adopted into the action history
-/// instead of posted again — but only when it is ours (posted by
-/// the acting identity, carrying the `freshcrab triage:` marker,
-/// top-level). A failed server read fails closed: the item is
-/// skipped, never posted blind. The shared action budget caps
-/// the run and paces the posts; repeated failures stop the arm.
-/// A snapshot this run did not refresh is stale: the acting stage
-/// skips it, like classification does, so a refresh outage for an
-/// instance never leaves last run's signals driving an action.
-/// The stage dispatches from the actionable list (see
-/// `ReviewQueue::actionable_prioritized`): targets run in
-/// effective-priority order, and a record still in its self-filed
-/// cooldown is never acted on — the cooldown is a timer before
-/// the reviewer acts. Records already actioned still re-scan:
-/// their skip/adopt accounting is re-verification, not a new
-/// action. The stage takes the assignment lock on each record
-/// before the server act (`lock_record`, executor `reviewer`)
-/// and releases it once the outcome is recorded, mirroring the
-/// dispatcher's queue-item locking: a record locked by another
-/// executor is skipped, never stolen. Stale record locks are
-/// reclaimed once per pipeline run, before the stages
-/// (`reclaim_for_cycle`).
-//
-// The arm drivers take their inputs flat, like the other drivers
-// here; the budget and the freshness token push this one past
-// clippy's argument count.
+/// Post triage comments for records on one instance arm decided
+/// `comment`. Verdicts re-derive from snapshot and ruleset; a
+/// stale stored verdict skips. The request re-reads right before
+/// acting: only Open with the exact recorded binding comments.
+/// A comment recorded for the fingerprint skips; an existing
+/// server comment adopts only when ours (acting identity,
+/// `freshcrab triage:` marker, top-level). Failed reads fail
+/// closed. The shared budget caps and paces posts; repeated
+/// failures stop the arm. Unrefreshed snapshots skip. Dispatch is
+/// in effective-priority order; self-filed cooldown records never
+/// act. Each record locks before the server act and releases
+/// after recording; another executor's lock skips, never steals.
+// The arm drivers take their inputs flat; the budget and the
+// freshness token push this one past clippy's argument count.
 #[allow(clippy::too_many_arguments)]
 pub fn comment_on(
     source: &dyn PullRequestSource,

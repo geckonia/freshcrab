@@ -2716,57 +2716,10 @@ pub(crate) fn unknown_discovery_instance(alias: &str, reason: &str) -> ReviewerD
     }
 }
 
-/// Run reviewer discovery over every
-/// enumerated instance and record the outcome in the store. The
-/// legs are scoped to the queued packages (see
-/// [`queued_package_set`]): the scope decision is made in
-/// `classify_*` after the detail fetch (the `show`), on the
-/// fetched detail target — the summary target may predate a
-/// retarget, so only fresh data can drop a row. An out-of-scope
-/// row still costs its detail read; scoping saves the follow-up
-/// reads and the classification, not the show. The budgets are
-/// derived from the queued-set size (see
-/// [`scoped_discovery_budgets`]): ten rows per queued name (at
-/// least the unscoped 50) and eight detail reads per kept row in
-/// total — never uncapped, because the search still returns every
-/// open row on the instance and fetching the detail for each of
-/// them would exhaust rate limits and stall dispatch. The set is
-/// always built — Factory names at minimum — so the pipeline no
-/// longer runs unscoped: a package whose devel name could not be
-/// resolved is listed in the record instead, and the gate fails
-/// that package closed on its own. (The discovery API still
-/// accepts an unscoped `None` from other callers; its fixed
-/// budgets are 50 kept rows and 10 detail reads per instance.)
-/// A leg dropping an in-scope row at its cap reads `Truncated`
-/// and warns loudly, never silently drops rows.
-/// Returns the acting identity per instance for the delta watch
-/// and the dispatch gate. Scan entries sharing an alias merge
-/// into one record (see [`run_reviewer_discovery_with`]): the
-/// two defaults are one logical instance, not two. The scan is
-/// enumerated once per run by the caller and shared with the
-/// delta watch, so the two stages never disagree; tests drive it
-/// through [`run_reviewer_discovery_with`] without the geectl
-/// config file. Also returns this run's fresh record, for the
-/// dispatch gate: the gate reads it from here, not the stored
-/// copy (dry-run persists only the shadow copy).
-/// `github` / `gitlab` are the direct sources the caller built
-/// from the config's forges entries — one per configured host
-/// (empty when the forge is not configured: the legs stay at
-/// their default `Known`, it is not an arm of this deployment).
-/// A listed forge without a token still builds: its poll reads
-/// `NotConfigured` and the leg reads UNKNOWN, never "nothing
-/// pending".
-/// What one reviewer-discovery run produced, for the dispatch
-/// gate: the acting identities, the fresh record (or None when
-/// discovery produced none), whether the save failed, the
-/// durable unknown-items list's (alias, key) pairs as of
-/// BEFORE this run's discovery, and the filing-instance devel
-/// resolutions the
-/// scope read. The gate reads the pre-run list snapshot, never
-/// the post-merge list, so a fresh stable unknown fails once
-/// and is exempt from the next run on; the gate reuses the devel
-/// resolutions instead of re-reading each queued package's devel
-/// name on the filing instance.
+/// What one discovery run produced for the dispatch gate: acting
+/// identities, fresh record, save failure, the pre-run
+/// unknown-items list (never post-merge, so a fresh unknown fails
+/// once then is exempt), and devel resolutions to reuse.
 pub(crate) struct ReviewerDiscoveryRun {
     pub(crate) identities: InstanceIdentities,
     pub(crate) fresh: Option<ReviewerDiscoveryRecord>,
@@ -2789,6 +2742,21 @@ impl ReviewerDiscoveryRun {
     }
 }
 
+/// Run reviewer discovery over every enumerated instance and
+/// record the outcome. Legs are scoped to queued packages, decided
+/// on the fetched detail target; an out-of-scope row still costs
+/// its detail read. Budgets derive from queued-set size (ten rows
+/// per name, at least 50; eight detail reads per kept row), never
+/// uncapped. The set is always built, so the pipeline never runs
+/// unscoped; an unresolved devel name is recorded and that package
+/// fails closed. A leg dropping an in-scope row at its cap reads
+/// `Truncated` and warns. Returns acting identities and this run's
+/// fresh record for the dispatch gate, which reads it from here,
+/// not the stored copy. Scan entries sharing an alias merge into
+/// one record; the scan is enumerated once and shared with the
+/// delta watch. `github`/`gitlab` hold one source per configured
+/// host; a listed forge without a token polls `NotConfigured` and
+/// reads UNKNOWN.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_reviewer_discovery(
     geectl_http: &dyn geectl::http::HttpClient,

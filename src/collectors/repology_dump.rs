@@ -1,65 +1,25 @@
-//! Repology database dump fallback (bulk path).
+//! Repology database dump fallback (bulk path), used when the API is
+//! unavailable, capped or blocked. The daily dump
+//! (https://dumps.repology.org/, ~2.6 GB zstd) has no checksum file,
+//! so it is verified by size and by consuming the zstd stream to EOF
+//! after the packages block; a corrupt tail fails the scan. It is
+//! streamed, never restored to PostgreSQL or held whole: only
+//! `COPY repology.packages` rows are scanned, aggregating one
+//! candidate per project.
 //!
-//! When the API is unavailable, capped, or blocked, the collector
-//! falls back to Repology's daily database dump instead of failing
-//! the package:
-//!
-//! * Dumps: https://dumps.repology.org/ — one complete PostgreSQL
-//!   dump per day (`repology-database-dump-latest.sql.zst`, ~2.6 GB
-//!   zstd-compressed, >10 GB restored). No checksum file is
-//!   published, so the download is verified by size (against
-//!   `Content-Length` /
-//!   `Content-Range`) and by the zstd stream itself, which fails
-//!   the scan on corrupt input: the decoder is consumed to EOF
-//!   after the packages block, so a corrupt tail fails the scan
-//!   instead of passing silently.
-//! * Streaming parse, not a restore: the dump is never loaded into
-//!   PostgreSQL and never held in memory whole. The `.zst` is
-//!   decoded in a stream and only the `COPY repology.packages` rows
-//!   are scanned, aggregating one candidate per project (`effname`).
-//!   A full restore would need a PostgreSQL server, the
-//!   `libversion`/`trgm` extensions, and >10 GB of disk for a
-//!   lookup the daemon makes a few times a day; the stream answers
-//!   the same question with one sequential pass.
-//! * A lookup never downloads or scans by default: with no
-//!   prefetched map available it fails closed as deferred,
-//!   so a poll cycle never pays the multi-GB download or
-//!   scan (or waits on the download lock).
-//!   The download runs outside the cycle — the daemon's
-//!   background prefetch thread, bounded to one attempt per
-//!   recheck interval with a longer backoff after a failure —
-//!   or inline only where a caller explicitly opts in (the
-//!   operator-invoked one-shot check). Prefetch downloads
-//!   (resumable, at most once a day per generation) and scans,
-//!   warming the shared map; a deferred lookup answers only
-//!   from that warmed map (or a remembered recheck failure)
-//!   and otherwise defers — it never downloads, scans, or
-//!   invalidates in-cycle, even when a fresh file is cached
-//!   but the map is cold. While CDN publication lags the
-//!   04:00 UTC rollover, each prefetch re-checks the served
-//!   identity (the body is dropped unread) and validates the
-//!   scanned previous-generation map for the current
-//!   generation, so deferred lookups answer from it until a
-//!   recheck finds the identity changed or fails — a failed
-//!   recheck clears the validation and deferred lookups read
-//!   the failure instead of the stale map. Concurrent
-//!   prefetch/inline downloads share the one download
-//!   (serialized — see `ensure_dump`) and each scan the
-//!   shared file. A scan
-//!   that fails leaves the original API error standing — the dump
-//!   never converts a failed read into a wrong answer — and a
-//!   read/zstd failure drops the corrupt file (its meta stays:
-//!   the recorded identity is what keeps a re-download during
-//!   publication lag stamped as the previous generation) when
-//!   it still belongs to the generation scanned, so the next
-//!   download attempt re-downloads instead of re-scanning the same broken
-//!   file for the rest of the day. A structural failure — a dump
-//!   the parser cannot use — is remembered for the generation
-//!   scanned, so later lookups in the sweep answer it without
-//!   rescanning the file; a replacement retries the scan. A resume records the
-//!   served dump identity with the partial file and restarts from
-//!   zero when it changes, so a download straddling the 04:00 UTC
-//!   rollover never splices two different dumps.
+//! A lookup never downloads or scans by default; with no prefetched
+//! map it fails closed as deferred. Downloads run in the daemon's
+//! background prefetch (bounded attempts, resumable, at most once a
+//! day per generation) or inline only on explicit opt-in, and are
+//! serialized through `ensure_dump`. During CDN publication lag past
+//! the 04:00 UTC rollover, prefetch re-checks the served identity and
+//! validates the previous-generation map until the identity changes
+//! or a recheck fails (which clears validation). A failed scan leaves
+//! the original API error standing; a read/zstd failure drops the
+//! corrupt file (meta stays) so the next attempt re-downloads; a
+//! structural failure is remembered for the generation. A resume
+//! restarts from zero when the served identity changes, so a download
+//! straddling rollover never splices two dumps.
 
 use crate::collectors::repology_limiter::utc_date_string;
 use crate::collectors::{Candidate, is_prerelease_shaped_version};

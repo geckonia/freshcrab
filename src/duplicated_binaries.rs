@@ -1,42 +1,23 @@
-//! The duplicated-binaries gate leg: two source packages
-//! producing the same binary name for one architecture in one
-//! repository break repository consistency — the published repo
-//! can carry only one of them, so the other source's build is
-//! silently shadowed. Proper checks this in staging
-//! (installchecker duplicated binaries); this leg judges the
-//! candidate's own binaries against the target repository's
-//! published listing before filing.
+//! The duplicated-binaries gate leg: two source packages producing
+//! the same binary name for one arch in one repository break repo
+//! consistency; the published repo carries only one. This leg
+//! judges the candidate's binaries against the target repository's
+//! published listing before filing. The judge is pure; the worker
+//! reads the evidence.
 //!
-//! The judge is pure: the worker reads the candidate binaries
-//! from the branch build and the published rows for those names
-//! from the target repository, and this module decides. Every
-//! gap reads Unknown, never Pass: an unread or partial listing,
-//! an incomplete candidate set (a judged cell that did not
-//! succeed, an unparsable RPM file name), a published row with
-//! no source attribution, or no candidate binaries at all. A
-//! malformed name or arch spelling (empty, whitespace or
-//! control characters; a source arch on a candidate binary)
-//! is unattributed evidence where it touches a candidate
-//! name, never a non-matching or foreign spelling that
-//! proves green. Own evidence is judged as slots
-//! against the colliding sources globally, across
-//! binaries and arches: a well-formed own source covers
-//! itself, a malformed spelling covers only the source
-//! it collapses to, and each spelling collapsing to
-//! nothing (or no own source at all, as one slot) covers
-//! any one source. Colliding sources the slots cannot
-//! cover prove a duplicate; coverable ones are
-//! unattributed, never a proven duplicate. A duplicate
-//! proven on partial evidence still fails - partial
-//! evidence can prove red, it just cannot prove green.
-//!
-//! Scope stated plainly: the listing is the target project's
-//! `standard` repository published index, judged per binary
-//! name the candidate produces. A binary another source
-//! produces that the candidate does not produce is not this
-//! submission's duplicate and is not judged. There is no
-//! allowlist in this slice: a proven duplicate reddens the run
-//! and surfaces for a human decision instead of filing silently.
+//! Every gap reads Unknown, never Pass: unread/partial listing,
+//! incomplete candidate set, unattributed published row, or no
+//! candidate binaries. Malformed name/arch spellings touching a
+//! candidate name are unattributed evidence, never proof of green.
+//! Own evidence is judged as slots against colliding sources
+//! globally: a well-formed own source covers itself, a malformed
+//! spelling only what it collapses to, each empty collapse (or no
+//! own source, as one slot) any one source. Uncoverable colliding
+//! sources prove a duplicate; coverable ones are unattributed. A
+//! duplicate proven on partial evidence still fails: partial
+//! evidence can prove red, never green. Scope is the target
+//! project's `standard` repo index, per candidate binary name; no
+//! allowlist.
 
 use crate::gates::CheckOutcome;
 use crate::notify::strip_newlines;
