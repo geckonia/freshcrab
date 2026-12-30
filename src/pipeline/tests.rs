@@ -2129,6 +2129,111 @@ fn executor_for_dispatch_muse_backend_down_and_opencode_down_refuses_live() {
 }
 
 #[test]
+fn executor_for_dispatch_external_backend_down_falls_back_to_opencode() {
+    // External watcher down (a handover still `requested`
+    // past the claim window) with the opencode path
+    // configured: the run falls back to the worker container
+    // instead of piling another handover onto a dead watcher.
+    let (dir, queue, now) = stale_handover_setup(
+        "m7-external-down-fallback",
+        MUSE_CLAIM_WINDOW_SECS,
+        AgentBackend::External,
+    );
+    let agent = AgentSettings {
+        backend: AgentBackend::External,
+        ..dispatch_agent(&dir)
+    };
+    let config = Config {
+        agent: Some(agent),
+        ..Config::default()
+    };
+    let executor = executor_for_dispatch(&config, &queue, &DryRun::new(false), now)
+        .expect("dispatch resolves an executor");
+    let plan = factory_plan();
+    let gateway = FakeObsGateway::new();
+    let dry = DryRun::new(true);
+    let execution = executor
+        .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+        .unwrap();
+    assert_eq!(execution, Execution::Planned);
+    let plan_lines = dry.plan();
+    assert!(
+        plan_lines
+            .iter()
+            .any(|l| l.contains("would spawn the worker container for foo 1.9 -> 2.0")),
+        "dry-run plan: {plan_lines:?}"
+    );
+    assert!(
+        !plan_lines
+            .iter()
+            .any(|l| l.contains("would hand foo 1.9 -> 2.0 to the external backend")),
+        "dry-run plan must not carry the external handover note: {plan_lines:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn executor_for_dispatch_external_backend_down_without_opencode_refuses_live() {
+    // External watcher down with no opencode path configured:
+    // live mode refuses like no `agent:` section instead of
+    // spawning into an unconfigured backend.
+    let (dir, queue, now) = stale_handover_setup(
+        "m7-external-down-refuses",
+        MUSE_CLAIM_WINDOW_SECS,
+        AgentBackend::External,
+    );
+    let agent = AgentSettings {
+        backend: AgentBackend::External,
+        ..muse_agent()
+    };
+    let config = Config {
+        agent: Some(agent),
+        ..Config::default()
+    };
+    let executor = executor_for_dispatch(&config, &queue, &DryRun::new(false), now)
+        .expect("dispatch resolves an executor");
+    let plan = factory_plan();
+    let gateway = FakeObsGateway::new();
+    let dry = DryRun::new(false);
+    let err = executor
+        .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+        .unwrap_err();
+    assert!(err.contains("the agent/CI step"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn executor_for_dispatch_external_backend_down_and_opencode_down_refuses_live() {
+    // External watcher down and the opencode fallback itself
+    // down (a declared outage): live mode refuses instead of
+    // spawning opencode containers into a declared outage.
+    let (dir, mut queue, now) = stale_handover_setup(
+        "m7-external-down-outage",
+        MUSE_CLAIM_WINDOW_SECS,
+        AgentBackend::External,
+    );
+    queue.declare_llm_outage(now_iso(), 3, &DryRun::new(false));
+    let agent = AgentSettings {
+        backend: AgentBackend::External,
+        ..dispatch_agent(&dir)
+    };
+    let config = Config {
+        agent: Some(agent),
+        ..Config::default()
+    };
+    let executor = executor_for_dispatch(&config, &queue, &DryRun::new(false), now)
+        .expect("dispatch resolves an executor");
+    let plan = factory_plan();
+    let gateway = FakeObsGateway::new();
+    let dry = DryRun::new(false);
+    let err = executor
+        .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+        .unwrap_err();
+    assert!(err.contains("the agent/CI step"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn executor_for_dispatch_auto_backend_engages_opencode_live() {
     // `backend: auto` prefers the configured primary,
     // opencode, while it is healthy: live mode engages the
