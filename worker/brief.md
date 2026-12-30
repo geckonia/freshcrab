@@ -138,8 +138,11 @@ step in that record, with its decision applied, instead of starting cold.
    every branch spec in full mode in its isolated container at
    collect (typed specs in, cleaned/diff/verdict out); never
    run spec-cleaner yourself. Write the spec cleanly; on a
-   re-spawn carrying the daemon's cleaned diff, apply it whole
-   and rebuild. Wrong output: fix spec-cleaner upstream and
+   re-spawn carrying the daemon's bounded diagnostic excerpt
+   (not a patch to apply), edit the spec so the daemon cleaner
+   leaves it unchanged, addressing the shown changes, and
+   rebuild for collect to re-clean. Wrong output: fix
+   spec-cleaner upstream and
    escalate, never substitute a local clean.
 4. **Build in OBS.** Run the local precommit gate in the
    checkout (`geectl local-build precommit <path from the

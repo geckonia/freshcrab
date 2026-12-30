@@ -8674,7 +8674,7 @@ fn daemon_no_go_is_recorded_with_ocr_review_handoff_and_reused() {
                 tree_digest: crate::grader::evidence_tree_digest(
                     &request.tree,
                     request.identity,
-                    request.files,
+                    request.stamped_files,
                 ),
                 grader: "daemon-grader:test".to_string(),
                 tool: "test grader".to_string(),
@@ -8812,7 +8812,7 @@ fn completed_no_go_claim_blocks_before_daemon_grading_and_deferred_stamping() {
                 tree_digest: crate::grader::evidence_tree_digest(
                     &request.tree,
                     request.identity,
-                    request.files,
+                    request.stamped_files,
                 ),
                 grader: "daemon-grader:test".to_string(),
                 tool: "test grader".to_string(),

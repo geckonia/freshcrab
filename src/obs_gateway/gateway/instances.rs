@@ -2151,20 +2151,15 @@ impl<'a> GeectlObsGateway<'a> {
             };
             identity = match (identity, again) {
                 (Some((first, first_files)), Some((second, second_files)))
-                    if first.eq_ignore_ascii_case(&second) =>
+                    if first.eq_ignore_ascii_case(&second) && first_files == second_files =>
                 {
-                    // The expanded entries ride the pin only
-                    // when both bracket reads name the same
-                    // expanded tree: entries that move under
-                    // one identity are no proven listing,
-                    // whatever the pin says.
-                    let expanded_files = if first_files == second_files {
-                        first_files
-                    } else {
-                        None
-                    };
-                    Some((first, expanded_files))
+                    Some((first, first_files))
                 }
+                // Equal identities with differing entry maps
+                // are an inconsistent capture: reject it whole
+                // (no pin, no entries), never keep the pin and
+                // drop the entries for a consumer to fall back
+                // to judging the plain listing partial.
                 _ => None,
             };
             listing = reread;

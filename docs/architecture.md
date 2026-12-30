@@ -1235,8 +1235,10 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
 - Branch from the devel project; Factory takes submissions from devel only.
 - One `.changes` entry per package per SR, describing the net change.
 - Daemon spec-cleaner in full mode at collect, in its isolated
-  container; no worker variant runs it. If its output is wrong,
-  fix spec-cleaner and apply its diff whole.
+  container; no worker variant runs it. Its Fail reason carries
+  a bounded diagnostic excerpt, not a patch to apply: edit the
+  spec so the cleaner leaves it unchanged. If its output is
+  wrong, fix spec-cleaner upstream and escalate.
 - rpmcrab over the built RPMs: target 0 errors / 0 warnings. Findings
   are fixed at the cause. Info-severity findings stay informational.
 - Pre-submit checks, one call, one verdict: target, tracked,
