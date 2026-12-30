@@ -2189,10 +2189,11 @@ pub fn run_pipeline_once_with_state(
     // prepares, holding every filing for the human click
     // through the testing hold below.
     let updater_audit = cycle_config.trust.updater == crate::config::TrustMode::Audit;
-    let config = if flipped_safe(cycle_config)
+    let flipped_safe_now = flipped_safe(cycle_config);
+    let config = if flipped_safe_now
         || cycle_config.trust.updater == crate::config::TrustMode::Human
     {
-        if flipped_safe(cycle_config) {
+        if flipped_safe_now {
             eprintln!(
                 "mode flipped safe mid-cycle ({}): dispatch and filing held this cycle",
                 broker_state.gate().as_str()

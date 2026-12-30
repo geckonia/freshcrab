@@ -564,6 +564,48 @@ def check_tabs(browser, fixtures):
         page.close()
 
 
+def check_prepared_form(browser, fixtures):
+    # Approval body round-trip: untouched omits the preview
+    # (original posts), cleared sends "" for validation to
+    # reject, edited sends the edit.
+    page = browser.new_page(viewport={"width": 1280, "height": 720})
+    payloads = []
+
+    def respond(route):
+        request = route.request
+        if request.resource_type == "document":
+            route.fulfill(path=fixtures / "prepared.html")
+        elif request.url.endswith("/api/prepared-action"):
+            payloads.append(request.post_data_json)
+            route.fulfill(status=400, json={"error": "prepared body must not be empty"})
+        else:
+            route.fulfill(status=204)
+
+    page.route("**/*", respond)
+    for body, expected in [
+        ("", ""),
+        (None, None),
+        ("edited body", "edited body"),
+    ]:
+        page.goto("http://fixture/item?kind=review&ref=obs:1")
+        form = page.locator("form[data-prepared]").first
+        textarea = form.locator("textarea[name=body]")
+        if body is not None:
+            textarea.fill(body)
+        form.locator("button[type=submit]").click()
+        page.wait_for_function(
+            "() => document.querySelector('form[data-prepared] [data-result]')"
+            ".textContent.length > 0"
+        )
+        payload = payloads[-1]
+        assert payload["action"] == "approve", payload
+        if expected is None:
+            assert "body" not in payload, payload
+        else:
+            assert payload.get("body") == expected, payload
+    page.close()
+
+
 if __name__ == "__main__":
     if not __debug__:
         sys.exit("Dashboard checks require Python assertions; disable optimization")
@@ -583,6 +625,7 @@ if __name__ == "__main__":
         for width in (375, 1280):
             check_update_form(chromium, fixtures, width)
         check_tabs(chromium, fixtures)
+        check_prepared_form(chromium, fixtures)
         check_reorder(chromium, fixtures, 1280, 1, "a")
         check_reorder(chromium, fixtures, 360, 1, "summary")
         check_reorder(chromium, fixtures, 720, 2, "summary")

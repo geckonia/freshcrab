@@ -218,12 +218,21 @@ pub(crate) fn route_batch_failure(
             }
         }
         _ => {
-            // Transient or OCR failure with the attempt
-            // budget spent: hold-all escalation naming the
-            // release, member count and blocking member.
-            let cause = format!(
-                "{reason}; the batch attempt budget is spent (decide: hold, retry, or file-partial)"
-            );
+            // Transient or OCR failure that may not retry:
+            // either the attempt budget is spent, or
+            // trust.unknown holds the automatic retry/re-run
+            // for a human with attempts remaining. Name the
+            // one that binds; hold-all escalation either way.
+            let cause = if batch.attempts <= config.handoff_max_respawns {
+                format!(
+                    "{reason}; trust.unknown is {} so the automatic retry is held for a human with attempts remaining (decide: hold, retry, or file-partial)",
+                    config.trust.unknown.label()
+                )
+            } else {
+                format!(
+                    "{reason}; the batch attempt budget is spent (decide: hold, retry, or file-partial)"
+                )
+            };
             queue.escalate_batch(batch_id, &cause, Some(member), handoff, dry_run);
             report.escalated += 1;
             for m in &batch.members {

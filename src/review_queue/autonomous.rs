@@ -546,6 +546,7 @@ pub fn approved_prepared(
     record: &ReviewRecord,
     kind: &str,
     fingerprint: &str,
+    ocr: &str,
     dry_run: &DryRun,
 ) -> Option<Option<super::PreparedReviewAction>> {
     let Some(prepared) = queue
@@ -581,7 +582,7 @@ pub fn approved_prepared(
         record,
         kind,
         record.matched_rule.as_deref(),
-        "stale",
+        ocr,
         "approved prepared action is stale: the snapshot moved since approval",
         "The prepared act no longer binds the current snapshot; what does a human decide?",
         fingerprint,
@@ -634,6 +635,7 @@ pub fn trust_checkpoint(
     grace: Option<(&str, u64)>,
     approved: bool,
     trust: crate::config::TrustMode,
+    ocr: &str,
     dry_run: &DryRun,
 ) -> TrustCheckpoint {
     use crate::config::TrustMode;
@@ -677,7 +679,7 @@ pub fn trust_checkpoint(
                 record,
                 kind,
                 record.matched_rule.as_deref(),
-                "human",
+                ocr,
                 &format!("trust.review is human: {kind} needs a human"),
                 &format!("A human must judge this {kind}; what is the decision?"),
                 fingerprint,
@@ -685,6 +687,36 @@ pub fn trust_checkpoint(
             );
             TrustCheckpoint::Escalated
         }
+    }
+}
+
+/// After an act lands (posted, adopted as already landed,
+/// planned in shadow, or its grace seeded): clear the
+/// standing preparation for it. An approved preparation
+/// finishes as human-approved; under agent trust a pending
+/// preparation the human never clicked is superseded by the
+/// autonomous act, so switching audit to agent never leaves
+/// it visible beside the landed act. Audit/human trust
+/// without the click keeps it standing.
+pub fn finish_prepared_after_act(
+    queue: &mut ReviewQueue,
+    instance: &str,
+    record: &ReviewRecord,
+    kind: &str,
+    fingerprint: &str,
+    approved: bool,
+    trust: crate::config::TrustMode,
+) {
+    if approved {
+        finish_approved_prepared(queue, instance, record, kind, fingerprint);
+    } else if trust == crate::config::TrustMode::Agent {
+        queue.clear_prepared(
+            instance,
+            &record.reference,
+            kind,
+            fingerprint,
+            &format!("prepared {kind} superseded by autonomous act (agent trust)"),
+        );
     }
 }
 

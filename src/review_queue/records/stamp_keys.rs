@@ -1426,8 +1426,15 @@ impl<'a> ReviewQueue<'a> {
                 "prepared escalation has no executable action: use the human decision".to_string(),
             ));
         }
+        // The dashboard preview is scrubbed where private
+        // content stands: submitting it back untouched is
+        // approval of the original, never an edit storing
+        // the redacted text. An explicit edit arrives
+        // changed from the preview and stores as written.
         if let Some(body) = body
             && body != prepared.body
+            && body.replace("\r\n", "\n")
+                != crate::api::ocr::scrubbed(&prepared.body).replace("\r\n", "\n")
         {
             if prepared.is_approved() {
                 return Err(ReviewQueueError(
@@ -1482,10 +1489,13 @@ impl<'a> ReviewQueue<'a> {
                 "prepared escalation has no editable body".to_string(),
             ));
         }
-        validate_prepared_body(&prepared.kind, body)?;
-        if prepared.body == body {
+        if prepared.body == body
+            || crate::api::ocr::scrubbed(&prepared.body).replace("\r\n", "\n")
+                == body.replace("\r\n", "\n")
+        {
             return Ok(Some(false));
         }
+        validate_prepared_body(&prepared.kind, body)?;
         prepared.body = body.to_string();
         prepared.edited = true;
         prepared.revision = crate::queue::new_decision_revision();

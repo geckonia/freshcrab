@@ -5135,6 +5135,21 @@ fn trust_releaser_mirrors_releaser_mode() {
     let config = load_config_text(&text).unwrap();
     assert_eq!(config.releaser_mode, ReleaserMode::DryRun);
     assert!(text.contains("releaser: audit # keep"), "{text}");
+    // A blank or column-zero comment between `trust:` and
+    // its indented `releaser:` does not end the section:
+    // the saved config reloads with both spellings moved.
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    std::fs::write(
+        &path,
+        "trust:\n\n# releaser below\n  releaser: human\n  review: audit\n",
+    )
+    .unwrap();
+    set_releaser_mode(&path, ReleaserMode::DryRun).unwrap();
+    let config = load_config(path.to_str().unwrap()).unwrap();
+    assert_eq!(config.releaser_mode, ReleaserMode::DryRun);
+    assert_eq!(config.trust.releaser, TrustMode::Audit);
+    assert_eq!(config.trust.review, TrustMode::Audit);
 }
 
 #[test]

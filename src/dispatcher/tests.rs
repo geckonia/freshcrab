@@ -12570,6 +12570,51 @@ fn dispatch_batch_failure_routing_counters_and_budget() {
         assert_eq!(queue.batches()[0].status, "escalated", "{reason}");
     }
 
+    // Either retryable class under audit/human unknown
+    // trust holds for a human with attempts remaining: the
+    // escalation names the policy hold, not a spent budget.
+    for reason in ["network transport error", "OCR NO-GO on the member tree"] {
+        for mode in [
+            crate::config::TrustMode::Audit,
+            crate::config::TrustMode::Human,
+        ] {
+            let (mut queue, _path) = batch_queue();
+            let batch_id = queue.batches()[0].id.clone();
+            let mut held = config(4, Some(20));
+            held.trust.unknown = mode;
+            let mut report = empty_report();
+            route_batch_failure(
+                &mut queue,
+                &held,
+                &live,
+                false,
+                &batch_id,
+                "pkg1",
+                reason,
+                None,
+                false,
+                None,
+                &mut report,
+            )
+            .unwrap();
+            assert_eq!(report.escalated, 1, "{reason} {mode:?}");
+            assert_eq!(report.stuck, 0, "{reason} {mode:?}");
+            let escalation = queue.batches()[0]
+                .escalation_reason
+                .clone()
+                .expect("escalated");
+            assert!(
+                escalation.contains("trust.unknown is")
+                    && escalation.contains("attempts remaining"),
+                "{reason} {mode:?}: {escalation}"
+            );
+            assert!(
+                !escalation.contains("budget is spent"),
+                "{reason} {mode:?}: {escalation}"
+            );
+        }
+    }
+
     // Deterministic with no readable graph holds whole and
     // counts one escalation.
     let (mut queue, _path) = batch_queue();
