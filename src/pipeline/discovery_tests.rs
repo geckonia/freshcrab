@@ -4486,6 +4486,7 @@ fn coverage_states_record_for_every_covered_entry() {
     assert_eq!(queue.srs_filed_on_day(yesterday_day), 1);
     let coverage = WatchCoverage {
         checked: 2,
+        scope_packages: 2,
         packages: vec![
             PackageCoverage {
                 target: crate::target::Target::Factory,

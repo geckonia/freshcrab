@@ -3043,6 +3043,7 @@ fn empty_sweep_reads_complete() {
 fn coverage_with(verdict: CoverageVerdict) -> WatchCoverage {
     WatchCoverage {
         checked: 0,
+        scope_packages: 0,
         packages: vec![],
         warnings: vec![],
         failed: vec![],

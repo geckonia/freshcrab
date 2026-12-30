@@ -29,6 +29,7 @@ code{display:block;color:var(--muted)}
     <div><h2>Packages &amp; Repositories</h2><code id="packages" translate="no"></code></div>
     <div><h2>Exclusions</h2><code id="exclusions" translate="no"></code></div>
   </div>
+  <p id="resolved"></p>
   <p>Config revision <code id="revision" translate="no"></code></p>
 </section>
 <section id="overrides" aria-labelledby="overrideTitle" hidden>
@@ -89,6 +90,11 @@ function show(scope) {
   $('mode').textContent = scope.mode;
   $('all').textContent = scope.watch_all_packages ? 'On' : 'Off';
   $('revision').textContent = scope.revision;
+  $('resolved').textContent = scope.resolved_scope_packages === 0
+    ? 'Resolved scope is empty: the last sweep watched nothing.'
+    : scope.resolved_scope_packages == null
+      ? 'Resolved scope size not yet known: no sweep has resolved it.'
+      : 'Resolved scope: ' + scope.resolved_scope_packages + ' package(s) in the last sweep.';
   for (const key of ['packages','exclusions']) $(key).textContent = scope[key].join(', ') || 'None';
   const list = $('reasons');
   list.replaceChildren();

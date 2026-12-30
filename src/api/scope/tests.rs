@@ -2266,6 +2266,7 @@ fn scope_bodies_deserialize_into_their_dtos() {
             "mode",
             "override_reasons",
             "packages",
+            "resolved_scope_packages",
             "revision",
             "watch_all_packages"
         ]
@@ -2280,6 +2281,7 @@ fn scope_bodies_deserialize_into_their_dtos() {
                 "mode",
                 "override_reasons",
                 "packages",
+                "resolved_scope_packages",
                 "revision",
                 "watch_all_packages"
             ],
@@ -2336,6 +2338,7 @@ fn scope_bodies_deserialize_into_their_dtos() {
             "mode",
             "override_reasons",
             "packages",
+            "resolved_scope_packages",
             "revision",
             "watch_all_packages"
         ]
@@ -2396,6 +2399,7 @@ fn confirmation_id_matches_legacy_value_form_with_nonempty_persisted_impact() {
         exclusions: vec![],
         watch_all_packages: false,
         override_reasons: vec![],
+        resolved_scope_packages: None,
     };
     let rows = vec![
         ScopeImpactRowDto::Entry(ScopeEntryImpactRowDto {

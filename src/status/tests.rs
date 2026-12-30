@@ -398,7 +398,8 @@ fn run_status_strips_hostile_instance_alias_and_url() {
     // warning for the missing store),
     // the caps usage line, the last-cycle dispatch line, the
     // budget warning line (no ledger beside the missing
-    // store), the Jira section (header, health, projects —
+    // store), the forge-health section (header and its
+    // unknown line: the config is missing), the Jira section (header, health, projects —
     // not configured: no Jira selection in the missing
     // config), the Redmine section (header, health,
     // assignees — not configured likewise), the releaser
@@ -408,7 +409,7 @@ fn run_status_strips_hostile_instance_alias_and_url() {
     // warning twice — once for the
     // default caps, once for the default budget (no config
     // file, so both sections warn).
-    assert_eq!(view.lines().count(), 31, "view was: {view}");
+    assert_eq!(view.lines().count(), 33, "view was: {view}");
     assert!(
         view.contains("== badalias (https://example.invalidforged): 0 row(s)"),
         "view was: {view}"

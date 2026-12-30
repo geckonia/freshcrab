@@ -1413,7 +1413,7 @@ pub(crate) fn carries_no_go_excerpt(text: &str) -> bool {
 }
 
 /// Older journal entries and unflushed notifications embed the findings verbatim.
-pub(crate) fn public_escalation_reason(reason: &str) -> &str {
+pub fn public_escalation_reason(reason: &str) -> &str {
     if carries_no_go_excerpt(reason) {
         "OCR NO-GO (see OCR findings)"
     } else {

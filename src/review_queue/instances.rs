@@ -251,6 +251,88 @@ pub struct InstanceScan {
     pub unscannable: Vec<(String, String)>,
 }
 
+/// The labels one instance answers to for `forge`: the URL
+/// host, the geectl alias, and the forge name for the default
+/// instance. One derivation: the daemon's client registry and
+/// the watch-health leg check both read it, so a configured
+/// leg the registry registers inert is the same leg health
+/// names.
+pub fn client_labels(instance: &Instance, forge: &str) -> Vec<String> {
+    let labels = vec![
+        crate::url::url_host(&instance.url).to_string(),
+        instance.alias.clone(),
+    ];
+    let mut labels = if instance.alias == "default" {
+        labels.into_iter().chain([forge.to_string()]).collect()
+    } else {
+        labels
+    };
+    let mut seen = std::collections::HashSet::new();
+    labels.retain(|label| seen.insert(label.clone()));
+    labels
+}
+
+/// One built arm client: the OBS or Gitea client the daemon
+/// polls with.
+pub enum ArmClient<'a> {
+    Obs(crate::credential_policy::SshObsClient<'a>),
+    Gitea(geectl::gitea::GiteaClient<'a>),
+}
+
+/// Build one arm's client exactly as the daemon polls with
+/// it: credentials, base-URL and credential-form validation,
+/// and the devel Gitea credential attach on the OBS arm.
+/// One builder: the daemon's poll and the watch-health check
+/// both read it, so a construction step added here cannot
+/// drift from health. Construction presents nothing.
+pub fn build_arm_client<'a>(
+    instance: &Instance,
+    forge: ForgeKind,
+    http: &'a dyn geectl::http::HttpClient,
+) -> Result<ArmClient<'a>, String> {
+    match forge {
+        ForgeKind::Obs => {
+            let Some(creds) = &instance.obs_credentials else {
+                return Err("no OBS credentials".to_string());
+            };
+            crate::credential_policy::SshObsClient::with_base_and_credentials(
+                http,
+                &instance.url,
+                creds.clone(),
+            )
+            .and_then(|obs| {
+                crate::obs_gateway::with_devel_gitea_credentials(
+                    obs,
+                    instance.devel_gitea_credentials.as_ref(),
+                )
+            })
+            .map(ArmClient::Obs)
+            .map_err(|error| error.to_string())
+        }
+        ForgeKind::Gitea => {
+            let Some(creds) = &instance.gitea_credentials else {
+                return Err("no Gitea credentials".to_string());
+            };
+            geectl::gitea::GiteaClient::with_base(http, &instance.url, creds.clone())
+                .map(ArmClient::Gitea)
+                .map_err(|error| error.to_string())
+        }
+        _ => Err("not a geectl forge".to_string()),
+    }
+}
+
+/// Whether one arm of `instance` builds, for watch health:
+/// the shared builder over a throwaway HTTP client, dropped
+/// unpresented. A health-check HTTP client that itself
+/// cannot construct proves nothing about the leg — the
+/// daemon polls with its own — so that failure is named
+/// distinctly and health treats the leg as unjudged.
+pub fn arm_buildable(instance: &Instance, forge: ForgeKind) -> Result<(), String> {
+    let http = geectl::http::UreqClient::new(geectl::http::Timeout::default())
+        .map_err(|error| format!("health-check HTTP client unavailable: {error}"))?;
+    build_arm_client(instance, forge, &http).map(|_| ())
+}
+
 /// Enumerate the configured instances from the geectl config file
 /// (`[instances]` plus the effective `obs_url` / `gitea_url`).
 /// A missing config file is an empty config: only the two defaults.

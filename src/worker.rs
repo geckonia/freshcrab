@@ -148,15 +148,15 @@ pub(crate) use executor::{
 };
 pub use plan::{
     BatchDrive, BatchPlan, CHANGELOG_AUTHOR, CompletedEvidence, CompletedSteps, DryRunExecutor,
-    Execution, FilingPayload,
+    Execution, FilingPayload, public_escalation_reason,
 };
 pub(crate) use plan::{
     CandidateGraphEvidenceOutcome, GateRecordFailure, GraderExtraFiles, build_cycle_gate_verdict,
     candidate_graph_evidence, carries_no_go_excerpt, gate_target_project, judged_sle_incident,
-    maintenance_release_project, muse_delegate_grader, ownership_gate_outcome,
-    public_escalation_reason, rdeps_gate_outcome, sensitive_evidence, soname_and_symbol_legs,
-    soname_previous_projects, stable_merge_escalation_reason, valid_gate_stamp_tree,
-    validate_external_completion, validate_muse_completion, verify_specified_repository,
+    maintenance_release_project, muse_delegate_grader, ownership_gate_outcome, rdeps_gate_outcome,
+    sensitive_evidence, soname_and_symbol_legs, soname_previous_projects,
+    stable_merge_escalation_reason, valid_gate_stamp_tree, validate_external_completion,
+    validate_muse_completion, verify_specified_repository,
 };
 pub use plan::{
     GraderStagedFiles, MuseCompletion, MuseProofFailure, MuseVerdictMerge, OcrFinding, OcrGrade,

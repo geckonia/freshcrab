@@ -248,6 +248,9 @@ pub struct QueueSnapshot {
     /// read batches beside entries or they read false none
     /// mid-batch, exactly like the status view.
     pub batches: Vec<crate::batch::BatchRecord>,
+    /// Unknown items needing human review, carried beside
+    /// the rows so the dashboard shows and counts them.
+    pub unknown_items: Vec<crate::queue::UnknownItemRecord>,
     pub last_cycle_dispatch: Option<LastCycleDispatch>,
     pub check_instance: Option<String>,
     pub update_checks: Vec<crate::api_dto::UpdateCheckDto>,
@@ -299,6 +302,7 @@ impl QueueSnapshot {
             outcomes,
             reviews: queue.reviews().to_vec(),
             batches: queue.batches().to_vec(),
+            unknown_items: queue.unknown_items().to_vec(),
             check_instance: queue.check_instance.clone(),
             update_checks: queue
                 .update_checks

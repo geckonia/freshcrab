@@ -1511,6 +1511,38 @@ impl ReviewRecord {
     pub fn cooldown_expired(&self, now: u64) -> bool {
         self.cooldown_expiry_ts().is_some_and(|t| now >= t)
     }
+
+    /// True when the record parks for a human: escalated, or
+    /// inconclusive (reconciliation could not determine whether
+    /// a mutating act landed). One predicate for status, the
+    /// dashboard needs-human view, and the decision form, so a
+    /// parked record can never be invisible on one surface.
+    /// Inconclusive records are never auto-retried; visibility
+    /// here changes no act behaviour.
+    pub fn needs_manual_handling(&self) -> bool {
+        matches!(self.status.as_str(), "escalated" | "inconclusive")
+    }
+
+    /// Why the record needs a human, for the queue row ask:
+    /// the escalation question or reason when recorded, else
+    /// the manual-handling state itself.
+    pub fn manual_handling_reason(&self) -> Option<String> {
+        if !self.needs_manual_handling() {
+            return None;
+        }
+        Some(
+            self.escalation_question
+                .clone()
+                .or_else(|| self.escalation_reason.clone())
+                .unwrap_or_else(|| {
+                    if self.status == "inconclusive" {
+                        "inconclusive: reconciliation could not determine whether a mutating act landed; manual handling required".to_string()
+                    } else {
+                        "escalated for manual handling".to_string()
+                    }
+                }),
+        )
+    }
 }
 
 /// The canonical JSON for a stamp key: sorted keys, compact

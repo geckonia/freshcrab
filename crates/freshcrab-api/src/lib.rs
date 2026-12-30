@@ -121,6 +121,7 @@ mod tests {
                 entries: vec![entry()],
                 reviews: vec![review()],
                 batches: Vec::new(),
+                unknown_items: Vec::new(),
                 last_cycle_dispatch: Some(LastCycleDispatch {
                     at: "1700000300".to_string(),
                     by_forge,
@@ -239,6 +240,7 @@ mod tests {
                 records: Vec::new(),
                 error: None,
             }),
+            watch_health: Vec::new(),
             tool_metrics: ToolMetricsDto {
                 geectl: GeectlMetricsDto {
                     http_requests: 100,
@@ -641,6 +643,7 @@ mod tests {
                 package: "foo".to_string(),
                 reasons: vec!["Skipped: pinned".to_string()],
             }],
+            resolved_scope_packages: Some(1),
         };
         let preview = ScopePreviewDto {
             before: scope_view.clone(),

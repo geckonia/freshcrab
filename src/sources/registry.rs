@@ -871,6 +871,218 @@ impl<'a> SourceRegistry<'a> {
     }
 }
 
+/// One configured forge leg that cannot poll: the forge, its
+/// instance label, and the missing piece, for status and the
+/// operator banner. Credential values are never carried;
+/// only variable names appear in reasons.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchHealth {
+    pub forge: ForgeKind,
+    pub instance: String,
+    pub reason: String,
+    /// The instance scan's unscannable report already names
+    /// this leg's cause, so a surface that prints both (the
+    /// status verdict) does not degrade twice for one cause.
+    /// The UI banner still shows the leg: it has no scan
+    /// report beside it.
+    pub explained_by_unscannable: bool,
+}
+
+/// The configured direct-forge legs that cannot poll, derived
+/// from config plus credential presence (`read` is the process
+/// environment in production, a canned map in tests): GitHub
+/// token/repos, GitLab token, Bugwarden search/assignees, Jira
+/// and Redmine selection/credentials — the same missing-piece
+/// rules the sources' own `health()` applies, so status and
+/// the banner cannot drift from the poll. OBS and Gitea legs
+/// are judged against the instance scan by
+/// `geectl_watch_health`, which the callers merge in.
+/// Deduplicated by forge and instance.
+pub fn configured_watch_health(
+    config: &Config,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Vec<WatchHealth> {
+    let mut out: Vec<WatchHealth> = Vec::new();
+    let mut seen: HashSet<(ForgeKind, String)> = HashSet::new();
+    for entry in &config.forges {
+        let Some((kind, instance)) = forge_instance_label(entry) else {
+            continue;
+        };
+        if !seen.insert((kind, instance.clone())) {
+            continue;
+        }
+        let reason = match kind {
+            ForgeKind::Obs | ForgeKind::Gitea => None,
+            ForgeKind::Bugwarden => {
+                if config.bugzilla_search.trim().is_empty() {
+                    Some("no bugzilla_search configured".to_string())
+                } else if config.bugzilla_assignees.is_empty() {
+                    Some("no bugzilla_assignees configured".to_string())
+                } else {
+                    None
+                }
+            }
+            ForgeKind::GitHub => {
+                let var = crate::sources::token_var_for_host(
+                    crate::sources::github::TOKEN_ENV,
+                    crate::sources::github::DEFAULT_HOST,
+                    &instance,
+                );
+                if read(&var).is_none() {
+                    Some(format!("no {var} configured"))
+                } else if config.github_repos_for_host(&instance).is_empty() {
+                    Some(if instance == crate::sources::github::DEFAULT_HOST {
+                        "no github_repos configured".to_string()
+                    } else {
+                        format!(
+                            "no github_repos_{} configured",
+                            crate::sources::host_suffix(&instance)
+                        )
+                    })
+                } else {
+                    None
+                }
+            }
+            ForgeKind::GitLab => {
+                let var = crate::sources::token_var_for_host(
+                    crate::sources::gitlab::TOKEN_ENV,
+                    crate::sources::gitlab::DEFAULT_HOST,
+                    &instance,
+                );
+                read(&var).is_none().then(|| format!("no {var} configured"))
+            }
+            ForgeKind::Jira => match JiraSource::health_for(
+                &config.jira_search,
+                &config.jira_projects,
+                &config.jira_assignees,
+                &config.jira_base_url,
+                &crate::sources::jira::jira_credentials_from(
+                    read(crate::sources::jira::USER_ENV),
+                    read(crate::sources::jira::TOKEN_ENV),
+                ),
+            ) {
+                SourceHealth::NotConfigured { reason } => Some(reason),
+                _ => None,
+            },
+            ForgeKind::Redmine => match RedmineSource::health_for(
+                &config.redmine_assignees,
+                &config.redmine_base_url,
+                &read(crate::sources::redmine::API_KEY_ENV),
+            ) {
+                SourceHealth::NotConfigured { reason } => Some(reason),
+                _ => None,
+            },
+        };
+        if let Some(reason) = reason {
+            out.push(WatchHealth {
+                forge: kind,
+                instance,
+                reason,
+                explained_by_unscannable: false,
+            });
+        }
+    }
+    out
+}
+
+/// The configured OBS/Gitea legs that cannot poll, judged
+/// against the instance scan: a leg whose label no scanned
+/// instance answers to, whose instance carries no
+/// credentials on that arm, or whose client construction
+/// the daemon would refuse registers inert in the registry
+/// ("no client for instance") — health names it here instead
+/// of leaving it silent. Deduplicated by forge and label.
+pub fn geectl_watch_health(
+    config: &Config,
+    scan: &crate::review_queue::InstanceScan,
+) -> Vec<WatchHealth> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<(ForgeKind, String)> = HashSet::new();
+    for entry in &config.forges {
+        let Some(kind) = entry.kind() else { continue };
+        if !matches!(kind, ForgeKind::Obs | ForgeKind::Gitea) {
+            continue;
+        }
+        let label = entry.instance.clone();
+        if !seen.insert((kind, label.clone())) {
+            continue;
+        }
+        let matching: Vec<&crate::review_queue::Instance> = scan
+            .instances
+            .iter()
+            .filter(|instance| {
+                crate::review_queue::client_labels(instance, kind.as_str())
+                    .iter()
+                    .any(|candidate| candidate == &label)
+            })
+            .collect();
+        let build_errors: Vec<String> = matching
+            .iter()
+            .filter_map(|instance| crate::review_queue::arm_buildable(instance, kind).err())
+            // A health-check HTTP client that cannot construct
+            // judges nothing: the daemon polls with its own.
+            .filter(|error| !error.starts_with("health-check HTTP client unavailable"))
+            .collect();
+        if build_errors.len() < matching.len() {
+            continue;
+        }
+        let forge_name = if kind == ForgeKind::Obs {
+            "OBS"
+        } else {
+            "Gitea"
+        };
+        let reason = if matching.is_empty() {
+            format!("no {forge_name} client for instance {label}")
+        } else if build_errors
+            .iter()
+            .all(|error| error.starts_with("no ") && error.ends_with("credentials"))
+        {
+            format!("no {forge_name} credentials for instance {label}")
+        } else {
+            format!(
+                "cannot build the {forge_name} client for instance {label}: {}",
+                build_errors[0]
+            )
+        };
+        // Explained when the scan's unscannable report already
+        // names this leg's cause: a matching instance whose
+        // alias is unscannable, or — with no matching instance
+        // — an unscannable entry for this forge whose reason
+        // carries the leg's host or names this forge's
+        // default for a bare leg. Tied to this leg, never to
+        // any unscannable entry at all.
+        let explained_by_unscannable = if matching.is_empty() {
+            scan.unscannable.iter().any(|(alias, reason)| {
+                alias == &label
+                    || reason
+                        .strip_prefix(&format!("{forge_name} default ("))
+                        .and_then(|rest| rest.split_once(')'))
+                        .is_some_and(|(url, _)| {
+                            label == kind.as_str()
+                                || url
+                                    .split("://")
+                                    .nth(1)
+                                    .and_then(|rest| rest.split('/').next())
+                                    == Some(label.as_str())
+                        })
+            })
+        } else {
+            matching.iter().any(|instance| {
+                scan.unscannable
+                    .iter()
+                    .any(|(alias, _)| alias == &instance.alias)
+            })
+        };
+        out.push(WatchHealth {
+            forge: kind,
+            instance: label,
+            reason,
+            explained_by_unscannable,
+        });
+    }
+    out
+}
+
 /// Build the registry from the config's `forges:` list, fresh for
 /// one poll cycle. The daemon core calls this each cycle with the
 /// current config, so a newly configured forge is picked up on the
@@ -3075,5 +3287,132 @@ mod tests {
             PollOutcome::SkippedNotConfigured { reason }
                 if reason == "no GITLAB_TOKEN_GITLAB_EXAMPLE_COM configured"
         ));
+    }
+
+    #[test]
+    fn configured_watch_health_names_each_missing_piece() {
+        let config = load_config_text(
+            "forges:\n  - github\n  - gitlab\n  - bugwarden\n  - jira\n  - redmine\n",
+        )
+        .unwrap();
+        let none = |_: &str| None;
+        let health = configured_watch_health(&config, &none);
+        let reasons: Vec<(&str, &str)> = health
+            .iter()
+            .map(|h| (h.forge.as_str(), h.reason.as_str()))
+            .collect();
+        assert_eq!(
+            reasons,
+            vec![
+                ("github", "no GITHUB_TOKEN configured"),
+                ("gitlab", "no GITLAB_TOKEN configured"),
+                ("bugwarden", "no bugzilla_search configured"),
+                ("jira", "no jira_search configured"),
+                ("redmine", "no redmine_assignees configured"),
+            ]
+        );
+        // Token present but no repos: the repo list is named.
+        let token_only = |var: &str| (var == "GITHUB_TOKEN").then(|| "x".to_string());
+        let health = configured_watch_health(&config, &token_only);
+        assert!(
+            health
+                .iter()
+                .any(|h| h.forge == ForgeKind::GitHub && h.reason == "no github_repos configured"),
+            "{health:?}"
+        );
+    }
+
+    #[test]
+    fn geectl_watch_health_names_absent_and_credentialless_legs() {
+        let config =
+            load_config_text("forges:\n  - obs:missing.example\n  - gitea:src.example\n").unwrap();
+        let scan = crate::review_queue::InstanceScan {
+            instances: vec![crate::review_queue::Instance {
+                alias: "src".to_string(),
+                alias_configured: true,
+                url: "https://src.example".to_string(),
+                obs_credentials: None,
+                gitea_credentials: None,
+                obs_descriptor: None,
+                gitea_descriptor: None,
+                obs_error: None,
+                devel_gitea_credentials: None,
+                gitea_error: None,
+            }],
+            unscannable: Vec::new(),
+        };
+        let health = geectl_watch_health(&config, &scan);
+        let reasons: Vec<(&str, &str, &str)> = health
+            .iter()
+            .map(|h| (h.forge.as_str(), h.instance.as_str(), h.reason.as_str()))
+            .collect();
+        assert_eq!(
+            reasons,
+            vec![
+                (
+                    "obs",
+                    "missing.example",
+                    "no OBS client for instance missing.example"
+                ),
+                (
+                    "gitea",
+                    "src.example",
+                    "no Gitea credentials for instance src.example"
+                ),
+            ]
+        );
+
+        // An absent Gitea leg spells the forge name, and an
+        // unrelated unscannable entry explains nothing.
+        let config = load_config_text("forges:\n  - gitea:missing.example\n").unwrap();
+        let mut scan = scan;
+        scan.unscannable.push((
+            "default".to_string(),
+            "OBS default (https://api.opensuse.org): no credentials".to_string(),
+        ));
+        let health = geectl_watch_health(&config, &scan);
+        assert_eq!(health.len(), 1);
+        assert_eq!(
+            health[0].reason,
+            "no Gitea client for instance missing.example"
+        );
+        assert!(!health[0].explained_by_unscannable);
+
+        // The unscannable OBS default explains the host-label
+        // leg: one cause, not two degraded reasons.
+        let config = load_config_text("forges:\n  - obs:api.opensuse.org\n").unwrap();
+        let health = geectl_watch_health(&config, &scan);
+        assert_eq!(health.len(), 1);
+        assert!(health[0].explained_by_unscannable);
+
+        // A matching instance whose client construction is
+        // refused names the refusal, not silence.
+        let scan = crate::review_queue::InstanceScan {
+            instances: vec![crate::review_queue::Instance {
+                alias: "broken".to_string(),
+                alias_configured: true,
+                url: "not a url".to_string(),
+                obs_credentials: None,
+                gitea_credentials: Some(geectl::auth::Credentials::Bearer {
+                    token: String::from("fix").into(),
+                }),
+                obs_descriptor: None,
+                gitea_descriptor: None,
+                obs_error: None,
+                devel_gitea_credentials: None,
+                gitea_error: None,
+            }],
+            unscannable: Vec::new(),
+        };
+        let config = load_config_text("forges:\n  - gitea:broken\n").unwrap();
+        let health = geectl_watch_health(&config, &scan);
+        assert_eq!(health.len(), 1);
+        assert!(
+            health[0]
+                .reason
+                .starts_with("cannot build the Gitea client for instance broken: "),
+            "{}",
+            health[0].reason
+        );
     }
 }

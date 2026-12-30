@@ -2574,6 +2574,7 @@ pub(crate) fn finish_feed_observation(
                     crate::feed::FeedCoverageVerdict::Partial => "partial".to_string(),
                 },
                 checked: feed.coverage.checked,
+                scope_packages: feed.coverage.scope_packages,
                 lost: feed.coverage.lost_sources.clone(),
                 undetermined: feed.coverage.undetermined.clone(),
                 failed: feed.coverage.failed.clone(),

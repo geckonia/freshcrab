@@ -1617,18 +1617,7 @@ pub(crate) fn ingest_poll_items_with_vars(
 /// alias-labeled entries. Mirrors `label_to_alias` (the ingest
 /// side), which maps the same labels, per forge, to the alias.
 pub(crate) fn client_labels(instance: &Instance, forge: &str) -> Vec<String> {
-    let labels = vec![
-        crate::url::url_host(&instance.url).to_string(),
-        instance.alias.clone(),
-    ];
-    let mut labels = if instance.alias == "default" {
-        labels.into_iter().chain([forge.to_string()]).collect()
-    } else {
-        labels
-    };
-    let mut seen = std::collections::HashSet::new();
-    labels.retain(|label| seen.insert(label.clone()));
-    labels
+    crate::review_queue::client_labels(instance, forge)
 }
 
 /// The (forge, label) keys one instance contributes to
@@ -2157,15 +2146,9 @@ pub(crate) fn poll_and_ingest_with_tokens(
     for instance in &scan.instances {
         let mut obs_built = false;
         let mut gitea_built = false;
-        if let Some(creds) = &instance.obs_credentials {
-            match SshObsClient::with_base_and_credentials(geectl_http, &instance.url, creds.clone())
-                .and_then(|obs| {
-                    crate::obs_gateway::with_devel_gitea_credentials(
-                        obs,
-                        instance.devel_gitea_credentials.as_ref(),
-                    )
-                }) {
-                Ok(obs) => {
+        if instance.obs_credentials.is_some() {
+            match crate::review_queue::build_arm_client(instance, ForgeKind::Obs, geectl_http) {
+                Ok(crate::review_queue::ArmClient::Obs(obs)) => {
                     obs_backends.push(obs);
                     let index = obs_backends.len() - 1;
                     for label in client_labels(instance, "obs") {
@@ -2176,15 +2159,16 @@ pub(crate) fn poll_and_ingest_with_tokens(
                     }
                     obs_built = true;
                 }
+                Ok(crate::review_queue::ArmClient::Gitea(_)) => unreachable!(),
                 Err(e) => eprintln!(
                     "cannot build the OBS client for {} ({e}): its OBS arm is not polled",
                     instance.alias
                 ),
             }
         }
-        if let Some(creds) = &instance.gitea_credentials {
-            match GiteaClient::with_base(geectl_http, &instance.url, creds.clone()) {
-                Ok(gitea) => {
+        if instance.gitea_credentials.is_some() {
+            match crate::review_queue::build_arm_client(instance, ForgeKind::Gitea, geectl_http) {
+                Ok(crate::review_queue::ArmClient::Gitea(gitea)) => {
                     gitea_backends.push(gitea);
                     let index = gitea_backends.len() - 1;
                     for label in client_labels(instance, "gitea") {
@@ -2195,6 +2179,7 @@ pub(crate) fn poll_and_ingest_with_tokens(
                     }
                     gitea_built = true;
                 }
+                Ok(crate::review_queue::ArmClient::Obs(_)) => unreachable!(),
                 Err(e) => eprintln!(
                     "cannot build the Gitea client for {} ({e}): its Gitea arm is not polled",
                     instance.alias

@@ -315,6 +315,7 @@ fn canned_snapshot() -> QueueSnapshot {
 
     QueueSnapshot {
         batches: Vec::new(),
+        unknown_items: Vec::new(),
         shadow: false,
         check_instance: None,
         update_checks: vec![],
@@ -791,6 +792,7 @@ fn canned_activity_snapshot(now: u64) -> QueueSnapshot {
 
     QueueSnapshot {
         batches: Vec::new(),
+        unknown_items: Vec::new(),
         shadow: false,
         check_instance: None,
         update_checks: vec![],
@@ -1338,6 +1340,7 @@ fn dashboard_rows_with_the_same_updated_at_render_the_same_age() {
     two.updated_at = "1699999941".to_string();
     let snapshot = QueueSnapshot {
         batches: Vec::new(),
+        unknown_items: Vec::new(),
         shadow: false,
         check_instance: None,
         update_checks: vec![],
@@ -1753,6 +1756,7 @@ fn dashboard_shows_last_good_config_banner_on_unreadable_config() {
         Some("config unreadable: no such file"),
         panel.degraded.as_deref(),
         None,
+        &[],
         None,
         None,
         &CycleStatus::default(),
@@ -1813,6 +1817,7 @@ fn dashboard_shows_kill_switch_banner() {
         None,
         None,
         None,
+        &[],
         None,
         None,
         &CycleStatus::default(),
@@ -1860,6 +1865,7 @@ fn operator_banner_distinguishes_stale_scan_from_unavailable() {
             None,
             None,
             None,
+            &[],
             None,
             None,
             &CycleStatus::default(),
@@ -4166,6 +4172,7 @@ fn operator_banner_shows_every_health_line_on_every_page() {
     state.coverage = Some(freshcrab::api_dto::CoverageHealthDto {
         verdict: "partial".to_string(),
         checked: 7,
+        scope_packages: Some(7),
         lost: vec!["repology".to_string()],
         undetermined: vec!["curl".to_string()],
         failed: vec!["wget".to_string()],
@@ -4178,6 +4185,11 @@ fn operator_banner_shows_every_health_line_on_every_page() {
         now_unix() - 3_600,
         "cannot read ruleset file review_ruleset.json: <missing>".to_string(),
     ));
+    state.watch_health = vec![freshcrab::api_dto::WatchHealthDto {
+        forge: "github".to_string(),
+        instance: "github.com".to_string(),
+        reason: "no github_repos configured".to_string(),
+    }];
     state.cycle.in_progress = true;
     state.instances.warning = Some("instance scan unavailable".to_string());
     for path in ["/", "/budget", "/activity", "/scope"] {
@@ -4194,6 +4206,7 @@ fn operator_banner_shows_every_health_line_on_every_page() {
             "deliberate skips: pinned-pkg",
             "WARNING: source &lt;repology&gt; lost",
             "Review classification failed, 1h old: cannot read ruleset file review_ruleset.json: &lt;missing&gt; (ruleset review_ruleset.json)",
+            "Forge github (github.com) cannot poll: no github_repos configured.",
             "Instance scan unavailable",
             "Cycle in progress",
             "Decisions and controls record during the cycle",
@@ -4205,6 +4218,34 @@ fn operator_banner_shows_every_health_line_on_every_page() {
             );
         }
     }
+    // A complete sweep that checked nothing banners as
+    // watching nothing, with the empty resolved scope named.
+    state.coverage = Some(freshcrab::api_dto::CoverageHealthDto {
+        verdict: "complete".to_string(),
+        checked: 0,
+        scope_packages: Some(0),
+        lost: Vec::new(),
+        undetermined: Vec::new(),
+        failed: Vec::new(),
+        deliberate_skips: Vec::new(),
+        warnings: Vec::new(),
+        at: now_unix(),
+    });
+    let response = freshcrab_ui::webui::route_html(&get("/"), &state, None, None, true);
+    assert!(
+        response
+            .body
+            .contains("Discovery coverage complete: checked 0 package(s)"),
+        "{}",
+        response.body
+    );
+    assert!(
+        response
+            .body
+            .contains("watching nothing (resolved scope is empty)"),
+        "{}",
+        response.body
+    );
     // Healthy state: no banner at all.
     let mut fresh = snapshot.clone();
     fresh.snapshot_at = now_unix();
@@ -4222,5 +4263,92 @@ fn operator_banner_shows_every_health_line_on_every_page() {
         !response.body.contains("Operator warnings"),
         "{}",
         response.body
+    );
+}
+
+#[test]
+fn dashboard_shows_unknown_items_and_inconclusive_in_needs_human() {
+    let mut snapshot = canned_snapshot();
+    snapshot.unknown_items = vec![freshcrab::queue::UnknownItemRecord {
+        key: "default:obs:99".to_string(),
+        alias: "default".to_string(),
+        target: "devel:foo/bar".to_string(),
+        reason: "unjudgeable submission shape".to_string(),
+        first_seen: "2026-12-30T00:00:00Z".to_string(),
+        last_seen: "2026-12-30T01:00:00Z".to_string(),
+    }];
+    let mut inconclusive = test_record("obs:42", "default");
+    inconclusive.status = "inconclusive".to_string();
+    inconclusive.updated_at = "850".to_string();
+    snapshot.reviews.push(inconclusive);
+    let config = canned_config();
+    let query = ListQuery::default();
+    let html = freshcrab_ui::webui::render_dashboard(
+        &snapshot,
+        &canned_panel(&snapshot, &config),
+        &config,
+        &query,
+        None,
+        &CycleStatus::default(),
+        None,
+        &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        true,
+        "",
+        None,
+    );
+    assert!(
+        html.contains("Unknown Items Needing Human Review (1)"),
+        "{html}"
+    );
+    assert!(html.contains("default:obs:99"), "{html}");
+    assert!(html.contains("unjudgeable submission shape"), "{html}");
+    // Canned needs-human rows (escalated entry, escalated
+    // record, expired cooldown) plus the inconclusive record
+    // plus the unknown item.
+    assert!(
+        html.contains("Needs Human</span> <strong>5</strong>"),
+        "{html}"
+    );
+    // A state filter hides the unknown section (unknown items
+    // carry no state) while the Needs Human count keeps it:
+    // the preset replaces the state filter, so the count
+    // predicate is the wider one.
+    let filtered = ListQuery {
+        state: Some("escalated".to_string()),
+        ..ListQuery::default()
+    };
+    let html = freshcrab_ui::webui::render_dashboard(
+        &snapshot,
+        &canned_panel(&snapshot, &config),
+        &config,
+        &filtered,
+        None,
+        &CycleStatus::default(),
+        None,
+        &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        true,
+        "",
+        None,
+    );
+    assert!(
+        !html.contains("Unknown Items Needing Human Review"),
+        "{html}"
+    );
+    assert!(
+        html.contains("Needs Human</span> <strong>5</strong>"),
+        "{html}"
+    );
+    let row = record_row(
+        snapshot.reviews.last().unwrap(),
+        &config.prepare_priority_overrides(),
+        now_unix(),
+    );
+    assert!(
+        row.ask
+            .as_deref()
+            .is_some_and(|ask| ask.contains("manual handling")),
+        "{row:?}"
     );
 }
