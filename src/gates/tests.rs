@@ -3125,6 +3125,79 @@ fn spec_cleaner_exec_scrubs_the_environment() {
 
 #[cfg(unix)]
 #[test]
+fn spec_cleaner_podman_client_keeps_config_selectors_not_credentials() {
+    // A set podman configuration selector reaches the
+    // cleaner client — on the run and on the timeout
+    // force-remove alike — so a host with a custom storage
+    // root or remote connection resolves the same store its
+    // worker containers use; daemon credentials in the same
+    // environment never ride along. The lookup is injected:
+    // the process environment is never mutated.
+    let dir = crate::test_support::test_tempdir().expect("tempdir");
+    let run_dump = dir.path().join("run-env");
+    let rm_dump = dir.path().join("rm-env");
+    let lookup = |name: &str| match name {
+        "PATH" => Some(std::ffi::OsString::from("/usr/bin:/bin")),
+        "CONTAINERS_STORAGE_CONF" => Some(std::ffi::OsString::from("/etc/containers/storage.conf")),
+        "OBS_PASSWORD" => Some(std::ffi::OsString::from(
+            crate::test_support::fake_password(),
+        )),
+        _ => None,
+    };
+    let specs = [SpecFileInput {
+        name: "foo.spec".to_string(),
+        text: "Name: foo\n".to_string(),
+    }];
+    // The run: selector present, credential absent.
+    let (_script_dir, program) = fake_podman(&format!("env > {}\nexit 0", run_dump.display()));
+    let outcome = run_container_spec_cleaner_with(
+        &program,
+        "localhost/freshcrab-worker:latest",
+        &specs,
+        std::time::Duration::from_secs(10),
+        &lookup,
+    );
+    assert_eq!(outcome.verdict, CheckOutcome::Pass);
+    let dumped = std::fs::read_to_string(&run_dump).expect("run env dump");
+    assert!(
+        dumped.contains("CONTAINERS_STORAGE_CONF=/etc/containers/storage.conf"),
+        "selector reaches the cleaner client: {dumped}"
+    );
+    assert!(
+        !dumped.contains("OBS_PASSWORD"),
+        "daemon credential stays out of the cleaner client: {dumped}"
+    );
+    // The timeout force-remove: same shape. The fake runtime
+    // hangs on `run` and dumps its environment on `rm`.
+    let (_script_dir, program) = scripted_tool(&format!(
+        "case \"$1\" in\n  rm) env > {} ;;\n  *) exec sleep 30 ;;\nesac",
+        rm_dump.display()
+    ));
+    let outcome = run_container_spec_cleaner_with(
+        &program,
+        "localhost/freshcrab-worker:latest",
+        &specs,
+        std::time::Duration::from_millis(300),
+        &lookup,
+    );
+    assert!(
+        matches!(outcome.verdict, CheckOutcome::Unknown { .. }),
+        "timed-out cleaner is Unknown: {:?}",
+        outcome.verdict
+    );
+    let dumped = std::fs::read_to_string(&rm_dump).expect("rm env dump");
+    assert!(
+        dumped.contains("CONTAINERS_STORAGE_CONF=/etc/containers/storage.conf"),
+        "selector reaches the timeout force-remove: {dumped}"
+    );
+    assert!(
+        !dumped.contains("OBS_PASSWORD"),
+        "daemon credential stays out of the force-remove: {dumped}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn rpmcrab_exec_judges_the_json_report_and_scrubs_the_environment() {
     // A scripted tool emitting the pinned report shape:
     // the run reads its tool identity and counters, the
@@ -3150,7 +3223,7 @@ fn rpmcrab_exec_judges_the_json_report_and_scrubs_the_environment() {
     assert_eq!(run.metrics.packages_parsed, 2);
     let dumped = std::fs::read_to_string(&dump).expect("env dump");
     assert!(
-        dumped.contains(&format!("PATH={SPEC_CLEANER_PATH}")),
+        dumped.contains(&format!("PATH={PINNED_RPMCRAB_PATH}")),
         "fixed PATH: {dumped}"
     );
     for line in dumped.lines() {

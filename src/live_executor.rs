@@ -894,9 +894,30 @@ const PODMAN_ENV_KEEP: &[&str] = &[
     "SSL_CERT_DIR",
 ];
 
+/// Scrub a podman client's environment: [`scrub_child_env`]
+/// plus the podman configuration selectors
+/// ([`PODMAN_ENV_KEEP`]) when set, so the client resolves
+/// the same store, config, and remote connection the
+/// operator configured. Every podman client the daemon
+/// spawns goes through here — the worker/grader spawner via
+/// [`podman_command`], and a client built around an injected
+/// program (the daemon spec-cleaner step) directly — so no
+/// podman invocation can silently read the default store
+/// while its siblings read the configured one.
+pub(crate) fn scrub_podman_env_from(
+    command: &mut std::process::Command,
+    lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) {
+    scrub_child_env_from(command, lookup);
+    for name in PODMAN_ENV_KEEP {
+        if let Some(value) = lookup(name) {
+            command.env(name, value);
+        }
+    }
+}
+
 /// A `podman` command with a scrubbed environment (see
-/// [`scrub_child_env`]) plus the podman configuration
-/// selectors ([`PODMAN_ENV_KEEP`]).
+/// [`scrub_podman_env_from`]).
 fn podman_command() -> std::process::Command {
     podman_command_from(&|name| std::env::var_os(name))
 }
@@ -905,12 +926,7 @@ fn podman_command_from(
     lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) -> std::process::Command {
     let mut command = std::process::Command::new("podman");
-    scrub_child_env_from(&mut command, lookup);
-    for name in PODMAN_ENV_KEEP {
-        if let Some(value) = lookup(name) {
-            command.env(name, value);
-        }
-    }
+    scrub_podman_env_from(&mut command, lookup);
     command
 }
 

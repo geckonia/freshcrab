@@ -712,6 +712,14 @@ impl RpmcrabRunner for SystemRpmcrab {
 #[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 const MAX_RPMCRAB_REPORT_BYTES: u64 = 64 * 1024 * 1024;
 
+/// The fixed PATH the pinned rpmcrab exec runs with. Never
+/// the daemon's inherited PATH. The daemon spec-cleaner
+/// step pins no PATH here: its podman client takes the
+/// scrubbed daemon PATH and the container takes the
+/// image's.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+const PINNED_RPMCRAB_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+
 /// One rpmcrab run over `inputs`, judged by its JSON
 /// report. Split from [`SystemRpmcrab`] so tests drive the
 /// exec shape with a scripted tool. A nonzero exit carrying
@@ -732,7 +740,7 @@ fn run_rpmcrab(
         .args(inputs)
         .current_dir(dir.path())
         .env_clear()
-        .env("PATH", SPEC_CLEANER_PATH)
+        .env("PATH", PINNED_RPMCRAB_PATH)
         .env("HOME", dir.path())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1783,7 +1791,7 @@ pub struct DaemonGateEvidence<'a> {
     /// ([`build_gate_outcome`] over the gateway read, or Unknown
     /// when the read failed).
     pub build: CheckOutcome,
-    /// The daemon-run daemon spec-cleaner container outcome
+    /// The daemon spec-cleaner container outcome
     /// ([`spec_cleaner_outcome`]).
     pub spec_cleaner: CheckOutcome,
     /// The daemon-judged build-cycle outcome
@@ -3148,11 +3156,6 @@ pub static UNAVAILABLE_SPEC_CLEANER: UnavailableSpecCleaner = UnavailableSpecCle
     ),
 };
 
-/// The fixed PATH the daemon's container runtime resolves
-/// and runs with. Never the daemon's inherited PATH.
-#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
-const SPEC_CLEANER_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
-
 /// The mount point of the spec staging dir inside the
 /// spec-cleaner container: the typed spec files are the
 /// only writable path and the only mount.
@@ -3246,8 +3249,8 @@ pub fn spec_cleaner_container_argv(
 
 /// The daemon spec-cleaner step in the configured container
 /// image: the daemon stages the typed spec files alone in a
-/// fresh temp dir, runs the image's daemon spec-cleaner container
-/// over them in the isolated container
+/// fresh temp dir, runs the image's spec-cleaner over them
+/// in the isolated container
 /// ([`spec_cleaner_container_argv`]), and reads the cleaned
 /// files back. The worker never runs spec-cleaner — not in
 /// its container, not over SSH, not in a watcher container —
@@ -3305,6 +3308,29 @@ fn run_container_spec_cleaner(
     program: &std::path::Path,
     image: &str,
     specs: &[SpecFileInput],
+) -> SpecCleanerOutcome {
+    run_container_spec_cleaner_with(
+        program,
+        image,
+        specs,
+        std::time::Duration::from_secs(SPEC_CLEANER_TIMEOUT_SECS),
+        &|name| std::env::var_os(name),
+    )
+}
+
+/// [`run_container_spec_cleaner`] with the wait bound and
+/// the daemon-environment lookup injected, so tests pin the
+/// podman client's environment (run and timeout
+/// force-remove alike) and the timeout path without waiting
+/// out the production bound or mutating the process
+/// environment.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+fn run_container_spec_cleaner_with(
+    program: &std::path::Path,
+    image: &str,
+    specs: &[SpecFileInput],
+    timeout: std::time::Duration,
+    lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) -> SpecCleanerOutcome {
     if image.trim().is_empty() {
         return SpecCleanerOutcome::unknown(
@@ -3381,7 +3407,7 @@ fn run_container_spec_cleaner(
     // out). Stdin/stdout/stderr are null: stderr is
     // discarded, never piped unread to stall the container
     // on a full pipe, and no reason string uses it.
-    crate::live_executor::scrub_child_env(&mut command);
+    crate::live_executor::scrub_podman_env_from(&mut command, lookup);
     let mut child = match command
         .args(&argv)
         .current_dir(dir.path())
@@ -3397,8 +3423,7 @@ fn run_container_spec_cleaner(
             ));
         }
     };
-    let deadline =
-        std::time::Instant::now() + std::time::Duration::from_secs(SPEC_CLEANER_TIMEOUT_SECS);
+    let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -3412,7 +3437,11 @@ fn run_container_spec_cleaner(
                 let _ = child.kill();
                 let _ = child.wait();
                 let mut remove = std::process::Command::new(program);
-                crate::live_executor::scrub_child_env(&mut remove);
+                // The force-remove resolves the container
+                // through the same configured store/connection
+                // as the run, so it takes the same scrubbed
+                // podman environment.
+                crate::live_executor::scrub_podman_env_from(&mut remove, lookup);
                 if let Ok(mut remove_child) = remove
                     .args(["rm", "--force", &container_name])
                     .stdin(std::process::Stdio::null())
@@ -3440,7 +3469,7 @@ fn run_container_spec_cleaner(
                     }
                 }
                 return SpecCleanerOutcome::unknown(format!(
-                    "daemon spec-cleaner container did not finish within {SPEC_CLEANER_TIMEOUT_SECS}s"
+                    "daemon spec-cleaner container did not finish within {timeout:?}"
                 ));
             }
             Err(err) => {
