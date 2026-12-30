@@ -33789,28 +33789,23 @@ fn follow_up_trivial_on_skips_when_the_acting_identity_is_unresolvable() {
     let _ = fs::remove_file(format!("{path}.lock"));
 }
 
-#[test]
-fn follow_up_trivial_on_accepts_a_group_approval() {
-    // A group approval authorizes: the forge names no
-    // acceptor for one, so the recorded approver is the
-    // addressee ("group reviewers"), not a person — the
-    // documented residual, not a refusal.
-    let path = tmp_path("follow-up-group-approval");
+/// Run the follow-up arm in dry-run over the standard seeded
+/// queue at `path` with one fresh approval from `reviewer`.
+fn follow_up_dry_report(path: &str, reviewer: &str) -> FollowUpInstanceReport {
     let dry_run = dry();
-    follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
     let ruleset = shipped_ruleset();
     let source = with_guard_answers(FakeSource::new(vec![]))
         .with_show(
             "obs:123",
             Ok(obs_pr_with_reviews(vec![review_opinion_at(
-                "group reviewers",
+                reviewer,
                 OpinionState::Approved,
                 FOLLOW_UP_APPROVED_AT,
             )])),
         )
         .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
     let http = FakeHttpClient::new();
-    let mut store = Queue::open(&path).unwrap();
+    let mut store = Queue::open(path).unwrap();
     let mut queue = ReviewQueue::new(&mut store);
     let report = follow_up_trivial_on(
         &source,
@@ -33825,11 +33820,169 @@ fn follow_up_trivial_on_accepts_a_group_approval() {
         None,
         &http,
     );
-    assert_eq!(report.planned, 1);
-    assert_eq!(report.awaiting_approval, 0);
     queue.save(&dry_run).unwrap();
-    let _ = fs::remove_file(&path);
+    report
+}
+
+fn follow_up_cleanup(path: &str) {
+    let _ = fs::remove_file(path);
     let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
+fn follow_up_trivial_on_refuses_a_group_approval() {
+    // A group approval names no acceptor: the write is an
+    // accept-equivalent target commit, so only a named human
+    // approver authorizes it. A group/project approval waits.
+    let path = tmp_path("follow-up-group-approval");
+    follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+    let report = follow_up_dry_report(&path, "group reviewers");
+    assert_eq!(report.planned, 0);
+    assert_eq!(report.followed_up, 0);
+    assert_eq!(report.awaiting_approval, 1);
+    follow_up_cleanup(&path);
+}
+
+#[test]
+fn follow_up_trivial_on_refuses_the_authors_own_approval() {
+    // The submission author approving their own trivial fix
+    // is not a human acceptor distinct from the author: the
+    // write waits for another named approver.
+    let path = tmp_path("follow-up-author-approval");
+    follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+    let report = follow_up_dry_report(&path, "user someone");
+    assert_eq!(report.planned, 0);
+    assert_eq!(report.followed_up, 0);
+    assert_eq!(report.awaiting_approval, 1);
+    follow_up_cleanup(&path);
+}
+
+#[test]
+fn follow_up_trivial_on_escalates_when_ocr_blocks_at_write_time() {
+    // An OCR BLOCK landing during the grace period stops the
+    // write: the gate is re-judged at write time, never only
+    // when the grace was seeded.
+    let path = tmp_path("follow-up-ocr-block");
+    follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+    {
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let i = queue.position("default", "obs:123").unwrap();
+        queue.records[i].verdict = Some("BLOCK".to_string());
+        queue.save(&live()).unwrap();
+    }
+    let report = follow_up_dry_report(&path, "user alice");
+    assert_eq!(report.planned, 0);
+    assert_eq!(report.followed_up, 0);
+    assert_eq!(report.escalated, 1);
+    follow_up_cleanup(&path);
+}
+
+#[test]
+fn follow_up_trivial_on_escalates_without_an_ocr_verdict_at_write_time() {
+    // No OCR verdict at write time is no GO: the trivial rule
+    // is not mechanical, so a verdict lost or cleared during
+    // the grace escalates instead of writing.
+    let path = tmp_path("follow-up-ocr-none");
+    follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+    {
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let i = queue.position("default", "obs:123").unwrap();
+        queue.records[i].verdict = None;
+        queue.records[i].stamp_key = None;
+        queue.save(&live()).unwrap();
+    }
+    let report = follow_up_dry_report(&path, "user alice");
+    assert_eq!(report.planned, 0);
+    assert_eq!(report.followed_up, 0);
+    assert_eq!(report.escalated, 1);
+    follow_up_cleanup(&path);
+}
+
+#[test]
+fn follow_up_write_gate_escalates_read_errors_and_security() {
+    // The gate arms the arm-level tests cannot reach through
+    // the seeded queue (a snapshot edit moves the grace
+    // fingerprint first): a signal read error and a security
+    // package both escalate at write time; a clean exact-
+    // binding GO proceeds.
+    let mut record = signal_record("obs:123", "obs");
+    record.verdict = Some("PASS".to_string());
+    let mut snapshot = graded_trivial_snapshot();
+    record.stamp_key = Some(obs_stamp_key(
+        "123",
+        "someone",
+        &[],
+        "srcmd5",
+        &BTreeMap::new(),
+        true,
+        &BTreeMap::new(),
+    ));
+    assert!(matches!(
+        follow_up_write_gate(&record, &snapshot),
+        AutonomousGate::Act("go")
+    ));
+    snapshot.read_errors = vec!["review: boom".to_string()];
+    assert!(matches!(
+        follow_up_write_gate(&record, &snapshot),
+        AutonomousGate::Escalate(..)
+    ));
+    snapshot.read_errors.clear();
+    snapshot.package.is_security = Some(true);
+    assert!(matches!(
+        follow_up_write_gate(&record, &snapshot),
+        AutonomousGate::Escalate(..)
+    ));
+}
+
+#[test]
+fn named_human_approver_names_exactly_one_person() {
+    // OBS user form and Gitea bare login name a person;
+    // group/project/team addressees and multi-target strings
+    // name no single acceptor.
+    assert_eq!(
+        named_human_approver("user alice", PullRequestBackend::Obs).as_deref(),
+        Some("alice")
+    );
+    assert_eq!(
+        named_human_approver("alice", PullRequestBackend::Gitea).as_deref(),
+        Some("alice")
+    );
+    for (reviewer, backend) in [
+        ("group reviewers", PullRequestBackend::Obs),
+        ("project devel:foo", PullRequestBackend::Obs),
+        ("user alice, group reviewers", PullRequestBackend::Obs),
+        ("user ", PullRequestBackend::Obs),
+        ("@team-a", PullRequestBackend::Gitea),
+        ("group reviewers", PullRequestBackend::Gitea),
+        ("alice,bob", PullRequestBackend::Gitea),
+        ("org/team", PullRequestBackend::Gitea),
+        ("user a,b", PullRequestBackend::Obs),
+    ] {
+        assert_eq!(named_human_approver(reviewer, backend), None, "{reviewer}");
+    }
+}
+
+#[test]
+fn follow_up_trivial_on_escalates_an_embargo_title_at_write_time() {
+    // Embargo wording arriving during the grace period stops
+    // the write and escalates: no autonomous target commit on
+    // a security/embargo case.
+    let path = tmp_path("follow-up-embargo");
+    follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+    {
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let i = queue.position("default", "obs:123").unwrap();
+        queue.records[i].title = "embargo fix for foo".to_string();
+        queue.save(&live()).unwrap();
+    }
+    let report = follow_up_dry_report(&path, "user alice");
+    assert_eq!(report.planned, 0);
+    assert_eq!(report.followed_up, 0);
+    assert_eq!(report.escalated, 1);
+    follow_up_cleanup(&path);
 }
 
 #[test]
@@ -33869,6 +34022,10 @@ fn follow_up_trivial_on_plans_gitea_under_fresh_approval() {
             Some("trivial-changelog-only"),
             "2"
         ));
+        // The write gate re-judges OCR state at write time:
+        // seed the exact-binding PASS the grace was seeded
+        // under, like the OBS fixture does.
+        seed_ocr_pass(&mut queue, "default", &reference.to_string());
         let fingerprint = follow_up_fingerprint();
         assert!(queue.set_grace(
             "default",
@@ -33957,6 +34114,10 @@ fn follow_up_trivial_on_gitea_waits_on_self_approval() {
             Some("trivial-changelog-only"),
             "2"
         ));
+        // The write gate re-judges OCR state at write time:
+        // seed the exact-binding PASS the grace was seeded
+        // under, like the OBS fixture does.
+        seed_ocr_pass(&mut queue, "default", &reference.to_string());
         let fingerprint = follow_up_fingerprint();
         assert!(queue.set_grace(
             "default",
@@ -34111,6 +34272,7 @@ fn follow_up_trivial_on_keeps_grace_when_pin_learned() {
     {
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
+        seed_ocr_pass(&mut queue, "default", "obs:123");
         let fingerprint = content_fingerprint(
             &shipped_ruleset().version,
             &graded_trivial_snapshot(),
@@ -34860,7 +35022,9 @@ fn select_fresh_approval_skips_a_stale_first_approval() {
     let review = review_state(&pr);
     let fresh = select_fresh_approval(
         &review,
+        PullRequestBackend::Obs,
         "user freshcrab",
+        "someone",
         Some(FOLLOW_UP_GRACE_STARTED),
         FOLLOW_UP_NOW,
     );
@@ -34876,7 +35040,9 @@ fn select_fresh_approval_skips_a_stale_first_approval() {
     assert!(
         select_fresh_approval(
             &review,
+            PullRequestBackend::Obs,
             "user freshcrab",
+            "someone",
             Some(FOLLOW_UP_GRACE_STARTED),
             FOLLOW_UP_NOW,
         )

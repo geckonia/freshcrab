@@ -1297,17 +1297,43 @@ pub(crate) const APPROVAL_CLOCK_SKEW_SECS: i64 = 300;
 /// within the cap by construction.
 pub(crate) const MAX_FOLLOW_UP_FILE_BYTES: usize = 1_048_576;
 
-/// The non-self approvals in `review`: approved reviews whose
-/// reviewer is not the asked reviewer (the acting identity's own
-/// approval never authorizes its own write), in server order.
+/// The approvals in `review` that can authorize a follow-up
+/// write: approved reviews by a named approver account (see
+/// `named_human_approver` — a group, project, or team approval
+/// names no acceptor and never authorizes; the forge carries
+/// no bot flag on a review, so a named account is the
+/// strongest acceptor identity available) who is neither the
+/// acting identity (its own approval never authorizes its
+/// own write) nor the submission author, in server order.
+/// An unread author authorizes nothing: without it the
+/// distinct-from-author check cannot be proven.
 pub(crate) fn non_self_approvals<'a>(
     review: &'a ReviewSignal,
+    backend: PullRequestBackend,
     asked: &str,
+    author: &str,
 ) -> Vec<&'a ReviewEntry> {
+    if author.trim().is_empty() {
+        return Vec::new();
+    }
+    let forge = forge_of_backend(backend.as_str());
+    // The acting login behind the asked form, so the
+    // self-exclusion folds case like the author exclusion:
+    // an exact-string compare would let a case-variant
+    // self-approval through on a folding forge.
+    let acting = match backend {
+        PullRequestBackend::Obs => asked.strip_prefix("user ").unwrap_or(asked),
+        PullRequestBackend::Gitea => asked,
+    };
     review
         .reviews
         .iter()
-        .filter(|r| r.state == "approved" && !reviewer_names(&r.reviewer, asked))
+        .filter(|r| {
+            r.state == "approved"
+                && named_human_approver(&r.reviewer, backend).is_some_and(|login| {
+                    !forge.logins_equal(&login, acting) && !forge.logins_equal(&login, author)
+                })
+        })
         .collect()
 }
 
@@ -1334,17 +1360,21 @@ pub(crate) fn approval_fresh(at: Option<i64>, seed: Option<u64>, now: u64) -> bo
 /// nothing prompts. `None` when no approval qualifies.
 pub(crate) fn select_fresh_approval<'a>(
     review: &'a ReviewSignal,
+    backend: PullRequestBackend,
     asked: &str,
+    author: &str,
     seed: Option<u64>,
     now: u64,
 ) -> Option<&'a ReviewEntry> {
-    non_self_approvals(review, asked).into_iter().find(|r| {
-        approval_fresh(
-            r.when.as_deref().and_then(parse_approval_timestamp),
-            seed,
-            now,
-        )
-    })
+    non_self_approvals(review, backend, asked, author)
+        .into_iter()
+        .find(|r| {
+            approval_fresh(
+                r.when.as_deref().and_then(parse_approval_timestamp),
+                seed,
+                now,
+            )
+        })
 }
 
 /// Start trivial-fix grace periods on the records on one
@@ -2013,10 +2043,14 @@ pub(crate) fn act_follow_up_with_scan(
 /// exact recorded binding gets a follow-up, so a head or base change
 /// or a close between classify and write produces a stale verdict,
 /// never a stale write. The approval is read from the same fresh
-/// snapshot: an Approved review by a reviewer other than the acting
-/// identity, with the review signal `approved` (no outstanding ask
-/// or changes-requested) — without it the item waits for the next
-/// run, never written. The fresh diff is re-derived trivial-only:
+/// snapshot: an Approved review by a named human approver
+/// distinct from both the acting identity and the submission
+/// author, with the review signal `approved` (no outstanding
+/// ask or changes-requested) — without it the item waits for
+/// the next run, never written. The write gate is likewise
+/// re-judged at write time (`follow_up_write_gate`): OCR
+/// state, embargo, and signal read errors as they stand now,
+/// not as they stood when the grace was seeded. The fresh diff is re-derived trivial-only:
 /// a diff that is no longer a changelog-only change is skipped,
 /// never written. The write goes through geectl's working-copy
 /// `commit` (see `follow_up_write_obs`): the changed files are
@@ -2188,6 +2222,30 @@ pub fn follow_up_trivial_on(
             report.skipped_unchanged += 1;
             continue;
         }
+        // The write gate, re-judged at write time: the grace
+        // was seeded under an exact-binding OCR GO, but a
+        // BLOCK, an unbound or lost verdict, embargo, or a
+        // signal read error landing during the grace stops
+        // the write here and escalates — the write is an
+        // accept-equivalent target commit, so it never rides
+        // the seeding judgement alone.
+        if let AutonomousGate::Escalate(reason, question) = follow_up_write_gate(record, &snapshot)
+        {
+            escalate_autonomous(
+                queue,
+                instance_alias,
+                record,
+                "follow-up",
+                verdict.rule.as_deref(),
+                ocr_state(record, &snapshot),
+                &reason,
+                &question,
+                &fingerprint,
+                dry_run,
+            );
+            report.escalated += 1;
+            continue;
+        }
         // Live binding and status re-check, right before acting:
         // the pull request is re-read and its fresh binding
         // compared with the recorded one — a head or base change
@@ -2231,11 +2289,11 @@ pub fn follow_up_trivial_on(
         // the acting account's own approval authorize the write
         // ("user freshcrab" != "freshcrab"). The acting identity
         // must resolve, or the approval is unverifiable and the
-        // item waits. A group or project approval authorizes —
-        // the forge names no acceptor for one, so the recorded
-        // approver is the addressee, not a person — and the forge
-        // carries no bot flag on a review either, so a second
-        // automation approving would also authorize. The binding
+        // item waits. Only a named human approver distinct
+        // from the author authorizes: a group or project
+        // approval names no acceptor, and the author's own
+        // approval is not an acceptor either — both wait for
+        // a named approver. The binding
         // check above is the exact-revision binding — the head
         // commit is the binding's source commit — so an approval
         // on this snapshot approves this revision. OBS reviews
@@ -2275,7 +2333,15 @@ pub fn follow_up_trivial_on(
             // waits forever for a re-approval nothing prompts. Fall back
             // to the first approved review so the staleness warning
             // below still names an approval.
-            select_approval_for_write(&fresh_review, &asked, grace_seed, now, true)
+            select_approval_for_write(
+                &fresh_review,
+                backend,
+                &asked,
+                &fresh.author,
+                grace_seed,
+                now,
+                true,
+            )
         } else {
             None
         };
@@ -2476,7 +2542,15 @@ pub fn follow_up_trivial_on(
                 // grace binds staleness, not the head check.
                 let fresh_review_again = review_state_raw(&fresh_again);
                 let approver_again = if fresh_review_again.state == "approved" {
-                    select_approval_for_write(&fresh_review_again, &asked, grace_seed, now, false)
+                    select_approval_for_write(
+                        &fresh_review_again,
+                        backend,
+                        &asked,
+                        &fresh_again.author,
+                        grace_seed,
+                        now,
+                        false,
+                    )
                 } else {
                     None
                 };
@@ -2492,6 +2566,27 @@ pub fn follow_up_trivial_on(
                 // first read's: the evidence records the head and approver
                 // the write actually relied on.
                 let approver = approver_again;
+                // The embargo gate judged the stored title; a
+                // title edited into embargo wording between
+                // refresh and commit (binding unchanged) is
+                // re-judged on the live re-read here, before
+                // any intent is recorded.
+                if embargoed_title(&fresh_again.title) {
+                    escalate_autonomous(
+                        queue,
+                        instance_alias,
+                        record,
+                        "follow-up",
+                        verdict.rule.as_deref(),
+                        ocr_state(record, &snapshot),
+                        "security or embargo case: autonomous acts are refused",
+                        "A human must handle this security/embargo case; what is the decision?",
+                        &fingerprint,
+                        dry_run,
+                    );
+                    report.escalated += 1;
+                    return LockFlow::Next;
+                }
                 let fresh_review = review_state_raw(&fresh_again);
                 // The deterministic checks run before the intent is
                 // persisted: a record that would fail them must escalate

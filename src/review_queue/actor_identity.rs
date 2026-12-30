@@ -39,6 +39,42 @@ pub(super) fn reviewer_names(reviewer: &str, asked: &str) -> bool {
     reviewer.split(", ").any(|part| part == asked)
 }
 
+/// The named human login a reviewer string identifies, when
+/// it identifies exactly one person: `user <login>` on OBS, a
+/// bare login on Gitea. A group, project, or team addressee
+/// (`group <name>`, `project <p>`, `@team`) names no acceptor,
+/// and a multi-target string names no single one either —
+/// both return `None`, so neither can authorize a write that
+/// needs a named human approver.
+pub(super) fn named_human_approver(reviewer: &str, backend: PullRequestBackend) -> Option<String> {
+    let mut parts = reviewer.split(", ");
+    let part = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let login = match backend {
+        PullRequestBackend::Obs => part.strip_prefix("user ")?,
+        PullRequestBackend::Gitea => {
+            if part.starts_with('@') || part.contains(' ') {
+                return None;
+            }
+            part
+        }
+    };
+    // A login is one token of login characters: a comma,
+    // slash, or whitespace inside it is a shape the forge's
+    // describe() never produces for one person, so it names
+    // nobody here.
+    if login.is_empty()
+        || !login
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return None;
+    }
+    Some(login.to_string())
+}
+
 /// True when a server comment is ours: posted by the acting
 /// identity, and matching the recorded action id or the body it
 /// would post. Either evidence suffices: the canary knows the

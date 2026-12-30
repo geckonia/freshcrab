@@ -141,6 +141,66 @@ pub(super) fn ocr_state(record: &ReviewRecord, snapshot: &SignalSnapshot) -> &'s
     }
 }
 
+/// Whether the record is a security/embargo case: the package
+/// signal says security, or the title names embargo,
+/// confidentiality, or a CVE. One definition for the comment
+/// gate and the follow-up write gate, so the two never drift.
+fn embargoed(record: &ReviewRecord, snapshot: &SignalSnapshot) -> bool {
+    snapshot.package.is_security == Some(true) || embargoed_title(&record.title)
+}
+
+/// Whether a title names embargo, confidentiality, or a CVE:
+/// the one title rule, shared by the stored-record embargo
+/// check and the follow-up write's live re-read title check,
+/// so the two never drift.
+pub(super) fn embargoed_title(title: &str) -> bool {
+    let title = title.to_ascii_lowercase();
+    title.contains("embargo") || title.contains("confidential") || title.contains("cve-")
+}
+
+/// The gate for the follow-up write: an accept-equivalent
+/// target commit, re-judged at write time against the current
+/// record and snapshot — never only when the grace was seeded.
+/// An OCR BLOCK, an unbound or missing verdict, embargo, or a
+/// signal read error landing during the grace period stops
+/// the write and escalates; only an exact-binding GO (or
+/// low/nit-only FIXABLE) with clean reads proceeds. The
+/// trivial rule is not mechanical, so no verdict is no GO.
+/// The named-human approval is checked by the caller beside
+/// this gate; together they are the write's authorization.
+pub fn follow_up_write_gate(record: &ReviewRecord, snapshot: &SignalSnapshot) -> AutonomousGate {
+    let escalate = |reason: &str, question: &str| {
+        AutonomousGate::Escalate(reason.to_string(), question.to_string())
+    };
+    if embargoed(record, snapshot) {
+        return escalate(
+            "security or embargo case: autonomous acts are refused",
+            "A human must handle this security/embargo case; what is the decision?",
+        );
+    }
+    if !snapshot.read_errors.is_empty() {
+        return escalate(
+            "a signal read failed; the state is unread",
+            "Which signal read failed, and what does the server actually say?",
+        );
+    }
+    match ocr_state(record, snapshot) {
+        "blocked" => escalate(
+            "OCR state is blocking (medium or worse)",
+            "OCR found a blocking issue; what does a human decide?",
+        ),
+        "unbound" => escalate(
+            "OCR verdict is not bound to the reviewed content",
+            "The OCR verdict does not bind to this content; can a human re-grade or decide?",
+        ),
+        "none" => escalate(
+            "no OCR verdict covers this submission",
+            "No OCR verdict covers this submission; can a human grade or decide?",
+        ),
+        ocr => AutonomousGate::Act(ocr),
+    }
+}
+
 /// One shared autonomous decision for OBS, Gitea, GitHub, and
 /// GitLab comment/request-changes acts. Adapters only discover
 /// and transport; classification, caps, dedup, canary,
@@ -177,12 +237,7 @@ pub fn autonomous_gate(
     // confidentiality, never gets an autonomous public act —
     // embargoed detail must not leak to Factory or public
     // surfaces. The reason names no embargoed detail.
-    let title = record.title.to_ascii_lowercase();
-    if snapshot.package.is_security == Some(true)
-        || title.contains("embargo")
-        || title.contains("confidential")
-        || title.contains("cve-")
-    {
+    if embargoed(record, snapshot) {
         return escalate(
             "security or embargo case: autonomous acts are refused",
             "A human must handle this security/embargo case; what is the decision?",
