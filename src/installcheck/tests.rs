@@ -181,6 +181,14 @@ fn snapshot_binds_source_identity_not_binary_names() {
         &mappings,
         "foo"
     ));
+    // A subset of the mapped cells binds nothing: the
+    // aarch64 mapping returned no cell, so that cell
+    // went unjudged however clean x86_64 reads.
+    assert!(!snapshot_bound(
+        std::slice::from_ref(&judged),
+        &mappings,
+        "foo.openSUSE_Leap_16.0_Update"
+    ));
     // No mapping requested binds nothing.
     assert!(!snapshot_bound(
         std::slice::from_ref(&judged),

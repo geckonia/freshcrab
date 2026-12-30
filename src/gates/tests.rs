@@ -989,6 +989,37 @@ fn source_validator_linked_candidate_judges_expanded_signing() {
 }
 
 #[test]
+fn source_validator_judges_expanded_only_files() {
+    // An expanded-only patch escapes no leg: the plain
+    // listing is clean, the proven expanded tree carries
+    // an empty patch the spec applies, and the byte
+    // rules refuse it. Judging the plain `_link` view
+    // beside the expansion passed this tree.
+    let (mut listing, mut local) = clean_listing_and_snapshot();
+    listing.insert("_link".to_string(), "l".repeat(32));
+    let mut expanded = clean_listing_and_snapshot().0;
+    expanded.insert("fix.patch".to_string(), "p".repeat(32));
+    local.files.insert(
+        "foo.spec".to_string(),
+        "Name:           foo\nVersion:        2.0\nRelease:        0\nSummary:        Foo\nLicense:        MIT\nSource0:        foo-2.0.tar.gz\nPatch0:         fix.patch\n\n%description\nFoo.\n%prep\n%patch -P0\n".to_string(),
+    );
+    let byte_files = BTreeMap::from([("fix.patch".to_string(), Vec::new())]);
+    let mut evidence = daemon_evidence(
+        &listing,
+        Some(&local),
+        CheckOutcome::Pass,
+        CheckOutcome::Pass,
+    );
+    evidence.expanded_listing = Some(&expanded);
+    evidence.byte_files = Some(&byte_files);
+    let outcome = source_validator_outcome(&evidence);
+    assert!(
+        matches!(&outcome, CheckOutcome::Fail { .. }),
+        "expanded-only empty patch refuses: {outcome:?}"
+    );
+}
+
+#[test]
 fn daemon_gate_source_binaries_judges_expanded_listing() {
     // Linked plain listing, proven expanded listing: the
     // scan judges the expanded names — clean passes, an
