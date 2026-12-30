@@ -2316,11 +2316,17 @@ deployment, the daemon bearer token server-side (see Auth).
   unauthenticated as a no-op that clears nothing: only a
   CSRF-valid session or a valid Basic header logs out.
   Cross-site and same-site POSTs to the sign-in and logout
-  routes, and any cross-site or same-site request carrying
-  an `Authorization` header on any route, refuse at the
-  request parser's origin gate, so cached Basic cannot be
-  ridden into an argon2 verify or a lockout failure;
-  headerless, same-origin, and navigation requests pass.
+  routes from a non-attested peer refuse at the request
+  parser's origin gate: those routes take no local-alias
+  exception there. Any cross-site
+  request carrying an `Authorization` header on any route,
+  and any same-site one whose `Origin` is not a local alias
+  of a local `Host` on the same port, refuses there too,
+  so cached Basic cannot be ridden into an argon2 verify
+  or a lockout failure; headerless, same-origin,
+  navigation, and same-site local-alias `Authorization`
+  requests pass the gate, and the credential check still
+  decides.
   Sessions are
   server-side, 12-hour absolute expiry, cookie HttpOnly +
   SameSite=Strict + `Secure` when `X-Forwarded-Proto:
@@ -2418,7 +2424,14 @@ deployment, the daemon bearer token server-side (see Auth).
   (the TLS reverse-proxy shape, scheme pinned as above),
   because the session/Basic
   credential is bound to the dashboard host and a rebound
-  site carries none. Scope, update-check, worker control
+  site carries none. The one exception is
+  `Sec-Fetch-Site: same-site` with an `http` `Origin`
+  naming a local alias of a local `Host` (localhost versus
+  a loopback address) on the same port: browsers treat
+  those names as different origins for the same machine,
+  so that shape passes the origin gate, attesting no peer
+  by itself; the handler peer, token, and CSRF rules
+  still decide. Scope, update-check, worker control
   and the role switch keep the local-Host rules either
   way, so through a public-Host reverse proxy (loopback
   peer, public `Host`)

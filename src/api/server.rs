@@ -2570,10 +2570,18 @@ pub(crate) fn local_host(host: Option<&str>) -> bool {
     host.parse::<SocketAddr>()
         .is_ok_and(|addr| ip_is_loopback(addr.ip()))
         || host.parse::<std::net::IpAddr>().is_ok_and(ip_is_loopback)
-        || lower
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-            .is_some_and(|addr| addr.parse::<std::net::IpAddr>().is_ok_and(ip_is_loopback))
+        || lower.strip_prefix('[').is_some_and(|rest| {
+            let (addr, port) = match rest.split_once(']') {
+                Some((addr, "")) => (addr, None),
+                Some((addr, rest)) => match rest.strip_prefix(':') {
+                    Some(port) => (addr, Some(port)),
+                    None => return false,
+                },
+                None => return false,
+            };
+            addr.parse::<std::net::IpAddr>().is_ok_and(ip_is_loopback)
+                && port.is_none_or(|port| port.parse::<u16>().is_ok())
+        })
         || matches!(lower.as_str(), "localhost" | "localhost.")
         || lower
             .strip_prefix("localhost:")
@@ -2643,12 +2651,45 @@ pub(crate) fn origin_matches_host(origin: &str, host: &str, schemes: &[&str]) ->
     }
 }
 
+/// A browser Origin naming a local alias of this UI
+/// (localhost, a loopback address) on the same port as a
+/// local Host. Browsers treat localhost and 127.0.0.1 as
+/// different origins, so a dashboard opened under one name
+/// fetching under the other arrives same-site with a
+/// mismatched Origin; both names are this machine. The
+/// alias alone attests no peer: it only passes the origin
+/// gate, and the handler's peer, token, CSRF, and
+/// credential rules still decide the caller. A different
+/// port or a non-local Origin still refuses.
+pub(crate) fn local_alias_origin(host: Option<&str>, origin: &str) -> bool {
+    let Some(host) = host else { return false };
+    if !local_host(Some(host)) {
+        return false;
+    }
+    let Some((scheme, origin_authority)) = origin.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") || !local_host(Some(origin_authority)) {
+        return false;
+    }
+    let normalize = |(name, port): (String, Option<u16>)| (name, port.filter(|port| *port != 80));
+    match (authority(origin_authority), authority(host)) {
+        (Some(origin), Some(host)) => normalize(origin).1 == normalize(host).1,
+        _ => false,
+    }
+}
+
 // CLI clients need no Origin. Browser mutations must come from this loopback UI.
 pub(crate) fn local_origin(host: Option<&str>, origin: Option<&str>, site: Option<&str>) -> bool {
+    let Some(origin) = origin else {
+        return site.is_none_or(|value| value == "same-origin");
+    };
+    if site == Some("same-site") {
+        return local_alias_origin(host, origin);
+    }
     if site.is_some_and(|value| value != "same-origin") {
         return false;
     }
-    let Some(origin) = origin else { return true };
     local_host(host) && host.is_some_and(|host| origin_matches_host(origin, host, &["http"]))
 }
 
@@ -3302,12 +3343,13 @@ pub(crate) fn parse_head(
         // sandboxed browser), or naming this local Host over
         // http, and no cross-site fetch metadata. Mutations
         // still carry the CSRF token check in the handler.
-        site.is_none_or(|value| matches!(value, "same-origin" | "none"))
+        (site.is_none_or(|value| matches!(value, "same-origin" | "none"))
             && (origin.is_none()
                 || origin_null
                 || origin.is_some_and(|o| {
                     host.is_some_and(|host| origin_matches_host(o, host, &["http"]))
-                }))
+                })))
+            || (site == Some("same-site") && origin.is_some_and(|o| local_alias_origin(host, o)))
     } else if scope_read {
         // Scope reads require a local Host even with no Origin:
         // a DNS-rebound site reaches loopback under its own name.
@@ -3321,10 +3363,12 @@ pub(crate) fn parse_head(
             && origin.is_none()
             && site.is_none())
             || (local_host(host)
-                && site.is_none_or(|value| matches!(value, "same-origin" | "none"))
-                && origin.is_none_or(|o| {
-                    host.is_some_and(|host| origin_matches_host(o, host, &["http"]))
-                }))
+                && ((site.is_none_or(|value| matches!(value, "same-origin" | "none"))
+                    && origin.is_none_or(|o| {
+                        host.is_some_and(|host| origin_matches_host(o, host, &["http"]))
+                    }))
+                    || (site == Some("same-site")
+                        && origin.is_some_and(|o| local_alias_origin(host, o)))))
     } else if scope_path {
         // Scope is loopback-only: no bearer token opens it, so
         // it never takes the token mutation origin allowance.
@@ -3408,6 +3452,7 @@ pub(crate) fn parse_head(
         || loopback_trusted
         || authorization.is_none()
         || same_origin(host, origin, site)
+        || (site == Some("same-site") && origin.is_some_and(|o| local_alias_origin(host, o)))
         || (origin_null
             && (auth_post
                 || (read && origin_null_read_path(path))

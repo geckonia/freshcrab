@@ -25,11 +25,19 @@
 //! through the same guarded-save path the CLI operator
 //! actions use, with its binding re-validated per attempt,
 //! instead of refusing for the cycle's whole length. Every mutation parse rejects cross-site fetch metadata and any
-//! `Sec-Fetch-Site` other than `same-origin` and a browser
+//! `Sec-Fetch-Site` other than `same-origin` (the same-site
+//! local-alias exception below aside) and a browser
 //! `Origin` that is not the UI's own: a loopback peer must
 //! name this loopback UI, a non-loopback token mutation must
 //! be same-origin (`Origin` matching `Host`), and scope
-//! additionally requires a local `Host`. A client with no
+//! additionally requires a local `Host`. The one exception
+//! is `Sec-Fetch-Site: same-site` with an `http` `Origin`
+//! naming a local alias of a local `Host` (localhost versus
+//! a loopback address) on the same port: browsers treat
+//! those names as different origins for the same machine,
+//! so that shape passes the origin gate; the alias attests
+//! no peer by itself, and the handler peer/token/CSRF
+//! rules still decide. A client with no
 //! `Origin` (the CLI, the UI proxy hop) passes that gate and
 //! still faces the peer/token rule. Browser reads from a loopback peer face the same
 //! origin rule, so a DNS-rebound site cannot read state through
@@ -43,7 +51,11 @@
 //! them into a session mint, a cookie clear, or an argon2
 //! verify on a read or unknown route. Headerless,
 //! same-origin, and `Sec-Fetch-Site: none` requests pass
-//! that gate; the credential check still decides. The
+//! that gate, as does a same-site local-alias
+//! `Authorization` request; sign-in and logout POSTs from
+//! a non-attested peer take no alias exception and keep
+//! the same-origin rule. The
+//! credential check still decides. The
 //! `freshcrab-ui` process renders HTML from `/api/state` and
 //! proxies `/api/*` here, adding `Freshcrab-Update-Check: v1`
 //! after validating update-check callers and the worker-control
