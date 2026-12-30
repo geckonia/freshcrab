@@ -1166,6 +1166,333 @@ fn run_status_auth_rejection_skips_later_instances() {
 }
 
 #[test]
+fn run_status_open_leg_is_the_credential_representative() {
+    // Open legs spawn before terminal legs in a credential
+    // group: a rejected credential fails the open leg and
+    // skips the closed follower, never the other way round
+    // (terminal history must not consume the one presentation
+    // of a credential that then turns out rejected).
+    let http = FakeHttpClient::new().with_status(
+        "https://src.opensuse.org/api/v1/user",
+        401,
+        "unauthorized",
+    );
+    let scan = InstanceScan {
+        instances: vec![Instance {
+            alias: "gitea".to_string(),
+            alias_configured: false,
+            url: "https://src.opensuse.org".to_string(),
+            obs_credentials: None,
+            gitea_credentials: Some(geectl::auth::Credentials::Bearer {
+                token: "token".to_string().into(),
+            }),
+            obs_descriptor: None,
+            gitea_descriptor: None,
+            obs_error: None,
+            devel_gitea_credentials: None,
+            gitea_error: None,
+        }],
+        unscannable: Vec::new(),
+    };
+    let view = run_status_on(
+        Arc::new(http),
+        None,
+        40,
+        &scan,
+        &missing_queue_path(),
+        &missing_config_path(),
+        &shipped_ruleset_path(),
+    )
+    .unwrap();
+    assert!(
+        view.contains("gitea gitea open search failed:"),
+        "view was: {view}"
+    );
+    assert!(
+        view.contains("gitea gitea closed search skipped: authentication already rejected"),
+        "view was: {view}"
+    );
+    assert!(
+        !view.contains("gitea gitea closed search failed:"),
+        "terminal leg ran first; view was: {view}"
+    );
+    assert!(
+        !view.contains("gitea gitea open search skipped"),
+        "open leg was the follower; view was: {view}"
+    );
+}
+
+#[test]
+fn run_status_packages_filter_keeps_matching_rows() {
+    // The packages filter keeps a row whose target package
+    // matches and drops the rest: a matching row is not
+    // dropped for having a readable (non-empty) package.
+    let row = |number: u64, repo: &str| {
+        format!(
+            r#"{{"number": {number}, "user": {{"login": "scarabeusiv"}}, "title": "row_{number}", "body": "A test PR body.", "labels": [], "state": "open", "pull_request": {{"merged": false, "draft": false}}, "repository": {{"full_name": "{repo}"}}}}"#
+        )
+    };
+    let pr = |number: u64, repo: &str| {
+        format!(
+            r#"{{"number": {number}, "user": {{"login": "scarabeusiv"}}, "title": "row_{number}", "body": "A test PR body.", "labels": [], "state": "open", "draft": false, "merged": false, "mergeable": true, "head": {{"label": "scarabeusiv:row-{number}", "ref": "row-{number}", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {{"full_name": "scarabeusiv/geectl"}}}}, "base": {{"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {{"full_name": "{repo}"}}}}}}"#
+        )
+    };
+    let http = FakeHttpClient::new()
+        .with(
+            "https://src.opensuse.org/api/v1/user",
+            r#"{"login": "scarabeusiv"}"#,
+        )
+        .with(
+            "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&created_by=scarabeusiv&page=1&limit=50",
+            &format!("[{},{}]", row(201, "openSUSE/geectl"), row(202, "openSUSE/otherpkg")),
+        )
+        .with(
+            "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=closed&created_by=scarabeusiv&page=1&limit=50",
+            "[]",
+        )
+        .with(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/201",
+            &pr(201, "openSUSE/geectl"),
+        )
+        .with(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/otherpkg/pulls/202",
+            &pr(202, "openSUSE/otherpkg"),
+        );
+    let scan = InstanceScan {
+        instances: vec![Instance {
+            alias: "gitea".to_string(),
+            alias_configured: false,
+            url: "https://src.opensuse.org".to_string(),
+            obs_credentials: None,
+            gitea_credentials: Some(geectl::auth::Credentials::Bearer {
+                token: "token".to_string().into(),
+            }),
+            obs_descriptor: None,
+            gitea_descriptor: None,
+            obs_error: None,
+            devel_gitea_credentials: None,
+            gitea_error: None,
+        }],
+        unscannable: Vec::new(),
+    };
+    let packages = vec!["geectl".to_string()];
+    let view = run_status_on(
+        Arc::new(http),
+        Some(&packages),
+        40,
+        &scan,
+        &missing_queue_path(),
+        &missing_config_path(),
+        &shipped_ruleset_path(),
+    )
+    .unwrap();
+    assert!(view.contains("1 row(s)"), "view was: {view}");
+    assert!(
+        view.contains("gitea:openSUSE/geectl#201"),
+        "matching row dropped; view was: {view}"
+    );
+    assert!(
+        !view.contains("otherpkg#202"),
+        "non-matching row kept; view was: {view}"
+    );
+}
+
+#[test]
+fn run_status_search_orphan_renders_detail_fallback() {
+    // A search leg abandoned at its deadline may still
+    // present the credential, so the detail phase does not
+    // start beside it: rows render unchecked naming the
+    // search orphan, not the detail budget.
+    let open_url = "https://api.opensuse.org/search/request?match=%40creator%3D%27freshcrab%27%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D";
+    let declined_url = "https://api.opensuse.org/search/request?match=%40creator%3D%27freshcrab%27%20and%20state%5B%40name%3D%27declined%27%5D";
+    let declined = "<collection matches=\"1\"><request creator=\"freshcrab\" id=\"7\"><action type=\"submit\"><source package=\"foo\" project=\"home:alice\" /><target package=\"foo\" project=\"openSUSE:Factory\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"alice\" /></request></collection>";
+    let http = FakeHttpClient::new()
+        .with_stalled(open_url)
+        .with(declined_url, declined);
+    let view = run_status_on_with_search_deadline(
+        Arc::new(http),
+        None,
+        40,
+        &obs_only_scan(None, None),
+        1,
+        &missing_queue_path(),
+        &missing_config_path(),
+        &shipped_ruleset_path(),
+    )
+    .unwrap();
+    assert!(view.contains("1 row(s)"), "view was: {view}");
+    assert!(
+        view.contains("warning: search thread still presenting credential"),
+        "view was: {view}"
+    );
+    assert!(
+        view.contains("degraded: forge: default: search thread still presenting credential"),
+        "view was: {view}"
+    );
+}
+
+#[test]
+fn run_status_detail_auth_rejection_skips_next_instance_detail() {
+    // A credential rejected in the first instance's detail
+    // phase is not presented again for the second instance
+    // sharing it: its rows render unchecked under the
+    // rejection instead of running STALE lookups.
+    let collection = |id: u64| {
+        format!(
+            "<collection matches=\"1\"><request creator=\"freshcrab\" id=\"{id}\"><action type=\"submit\"><source package=\"foo\" project=\"home:alice\" /><target package=\"foo\" project=\"openSUSE:Factory\" /></action><state name=\"review\" when=\"2010-12-27T01:36:29\" who=\"alice\" /></request></collection>"
+        )
+    };
+    let search = |host: &str, state: &str| {
+        format!("https://{host}/search/request?match=%40creator%3D%27freshcrab%27%20and%20{state}")
+    };
+    let open = "state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D";
+    let declined = "state%5B%40name%3D%27declined%27%5D";
+    let http = FakeHttpClient::new()
+        .with(&search("api.opensuse.org", open), &collection(1))
+        .with(
+            &search("api.opensuse.org", declined),
+            "<collection matches=\"0\"></collection>",
+        )
+        .with(&search("obs2.example.com", open), &collection(2))
+        .with(
+            &search("obs2.example.com", declined),
+            "<collection matches=\"0\"></collection>",
+        )
+        .with_status(
+            "https://api.opensuse.org/request/1?withhistory=1",
+            401,
+            "unauthorized",
+        );
+    let instance = |alias: &str, url: &str| Instance {
+        alias: alias.to_string(),
+        alias_configured: false,
+        url: url.to_string(),
+        obs_credentials: Some(geectl::auth::Credentials::Signature {
+            username: "freshcrab".to_string(),
+            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
+        }),
+        gitea_credentials: None,
+        obs_descriptor: None,
+        gitea_descriptor: None,
+        obs_error: None,
+        devel_gitea_credentials: None,
+        gitea_error: None,
+    };
+    let scan = InstanceScan {
+        instances: vec![
+            instance("first", "https://api.opensuse.org"),
+            instance("second", "https://obs2.example.com"),
+        ],
+        unscannable: Vec::new(),
+    };
+    let view = run_status_on(
+        Arc::new(http),
+        None,
+        40,
+        &scan,
+        &missing_queue_path(),
+        &missing_config_path(),
+        &shipped_ruleset_path(),
+    )
+    .unwrap();
+    assert!(
+        view.contains("== second (https://obs2.example.com): 1 row(s)"),
+        "view was: {view}"
+    );
+    assert!(
+        view.contains("warning: OBS authentication rejected"),
+        "second detail ran beside the rejection; view was: {view}"
+    );
+    assert!(
+        view.contains("(not fetched: authentication rejected)"),
+        "view was: {view}"
+    );
+}
+
+#[test]
+fn run_status_detail_without_auth_rejection_keeps_next_instance_detail() {
+    // The mirror pin: a detail phase with no rejection does
+    // not mark the credential rejected, so the next instance
+    // sharing it still runs its detail phase instead of
+    // rendering under a phantom rejection.
+    let collection = |id: u64| {
+        format!(
+            "<collection matches=\"1\"><request creator=\"freshcrab\" id=\"{id}\"><action type=\"submit\"><source package=\"foo\" project=\"home:alice\" /><target package=\"foo\" project=\"openSUSE:Factory\" /></action><state name=\"review\" when=\"2010-12-27T01:36:29\" who=\"alice\" /></request></collection>"
+        )
+    };
+    let search = |host: &str, state: &str| {
+        format!("https://{host}/search/request?match=%40creator%3D%27freshcrab%27%20and%20{state}")
+    };
+    let open = "state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D";
+    let declined = "state%5B%40name%3D%27declined%27%5D";
+    let show = "<request creator=\"freshcrab\" id=\"1\"><action type=\"submit\"><source package=\"foo\" project=\"home:alice\" rev=\"3\" /><target package=\"foo\" project=\"openSUSE:Factory\" /></action><state name=\"review\" when=\"2010-12-27T01:36:29\" who=\"alice\" /></request>";
+    let http = FakeHttpClient::new()
+        .with(&search("api.opensuse.org", open), &collection(1))
+        .with(
+            &search("api.opensuse.org", declined),
+            "<collection matches=\"0\"></collection>",
+        )
+        .with(&search("obs2.example.com", open), &collection(2))
+        .with(
+            &search("obs2.example.com", declined),
+            "<collection matches=\"0\"></collection>",
+        )
+        .with("https://api.opensuse.org/request/1?withhistory=1", show)
+        .with(
+            "https://api.opensuse.org/source/home:alice/foo",
+            "<directory name=\"foo\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"11111111111111111111111111111111\" size=\"10\" mtime=\"1700000000\"/></directory>",
+        )
+        .with(
+            "https://api.opensuse.org/source/home:alice/foo?rev=3",
+            "<directory name=\"foo\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" md5=\"22222222222222222222222222222222\" size=\"10\" mtime=\"1600000000\"/></directory>",
+        );
+    let instance = |alias: &str, url: &str| Instance {
+        alias: alias.to_string(),
+        alias_configured: false,
+        url: url.to_string(),
+        obs_credentials: Some(geectl::auth::Credentials::Signature {
+            username: "freshcrab".to_string(),
+            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
+        }),
+        gitea_credentials: None,
+        obs_descriptor: None,
+        gitea_descriptor: None,
+        obs_error: None,
+        devel_gitea_credentials: None,
+        gitea_error: None,
+    };
+    let scan = InstanceScan {
+        instances: vec![
+            instance("first", "https://api.opensuse.org"),
+            instance("second", "https://obs2.example.com"),
+        ],
+        unscannable: Vec::new(),
+    };
+    let view = run_status_on(
+        Arc::new(http),
+        None,
+        40,
+        &scan,
+        &missing_queue_path(),
+        &missing_config_path(),
+        &shipped_ruleset_path(),
+    )
+    .unwrap();
+    assert!(
+        view.contains("== second (https://obs2.example.com): 1 row(s)"),
+        "view was: {view}"
+    );
+    assert!(
+        !view.contains("OBS authentication rejected"),
+        "phantom rejection marked; view was: {view}"
+    );
+    assert!(
+        !view.contains("(not fetched: authentication rejected)"),
+        "view was: {view}"
+    );
+}
+
+#[test]
 fn fallback_view_labels_rows_like_status_view_and_warns_on_truncation() {
     // The detail-budget fallback shares status_view's
     // selection and labels: a decline reads "declined" and a
