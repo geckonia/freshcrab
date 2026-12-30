@@ -1374,7 +1374,7 @@ fn render_queue(
         <table class=\"striped\"><thead><tr><th>Handle</th><th>Version / Title</th><th>State</th><th>Phase / Ask</th><th>Updated</th></tr></thead>\n<tbody>\n");
     for row in &page_rows {
         let href = row_href(row);
-        let key = escape_html(href.as_deref().unwrap_or(&row.handle));
+        let key = escape_html(&row.row_id);
         // A row with no page here and no forge page renders
         // its handle plain: a wrong link is worse than none.
         let handle = match &href {

@@ -1670,10 +1670,13 @@ impl Config {
     /// repository on any forge — bare names only, or
     /// qualified entries whose packages are all excluded.
     /// The warning names the actual cause and fix; `None`
-    /// when a qualified entry admits, the list is empty
-    /// (the broad default), or every package is watched.
+    /// when a qualified entry admits or the list is empty
+    /// (the broad default). `watch_all_packages` broadens
+    /// the OBS update poll only for an empty list; with a
+    /// non-empty bare-only list it admits no repository,
+    /// so it never suppresses this warning.
     pub fn watch_scope_warning(&self) -> Option<String> {
-        if self.packages.is_empty() || self.watch_all_packages {
+        if self.packages.is_empty() {
             return None;
         }
         let forges = [

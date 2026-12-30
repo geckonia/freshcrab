@@ -234,10 +234,32 @@ def check(browser, fixtures):
     }""")
     tick(decision)
     assert page.evaluate("pager === document.activeElement && blurCount === 0")
+    # Two incoming findings on one SR keep distinct rows
+    # across refreshes: the forge link and the plain
+    # handle both survive, neither becomes an updater link.
+    incoming = dict(decision)
+    base = dict(first, handle="obs:123", queue="incoming", is_record=False,
+                kind="comment", title="first finding")
+    linked = dict(base, row_id="incoming:key-a",
+                  external_url="https://build.opensuse.org/request/show/123")
+    plain = dict(base, row_id="incoming:key-b", external_url=None,
+                 kind="notification", title="second finding")
+    incoming.update(rows=[linked, plain], shown=2, total=2)
+    for _ in range(2):
+        tick(incoming)
+        rows = page.locator("#queue tbody tr")
+        assert rows.count() == 2
+        assert rows.nth(0).locator("a").get_attribute("href") == linked["external_url"]
+        assert rows.nth(1).locator("a").get_attribute("href") is None
+        assert "obs:123" in rows.nth(1).inner_text()
+        assert "second finding" in rows.nth(1).inner_text()
     decision.update(rows=[], shown=0, total=0)
     tick(decision)
     assert page.evaluate("document.activeElement.id") == "queue-count"
-    assert "No items" in page.locator("#queue-empty").inner_text()
+    assert "drain warning" in page.locator("#queue-empty").inner_text()
+    tick(incoming)
+    assert page.locator("#queue-empty").inner_text() == ""
+    tick(decision)
 
     # Leave only the dashboard's abort signal in control of the stalled fetch.
     page.evaluate("""() => {
@@ -326,7 +348,7 @@ def check_reorder(browser, fixtures, width, zoom, control):
     page.clock.pause_at("2026-12-16T12:00:10Z")
     data = json.loads((fixtures / "start.json").read_text())
     worker = next(row for row in data["rows"] if row["handle"] == "grad-pkg")
-    rows = [dict(worker, handle=f"pkg-{i:02}") for i in range(60)]
+    rows = [dict(worker, handle=f"pkg-{i:02}", row_id=f"updater:test:pkg-{i:02}") for i in range(60)]
     data.update(rows=rows, shown=len(rows), total=len(rows))
     tick, _ = load(page, fixtures / "queue.html", "", lambda: data)
     # Exercise horizontal scrolling with a table wider than the viewport.
@@ -424,8 +446,9 @@ def check_tabs(browser, fixtures):
             page, fixtures / f"{tab}.html", "?" + query, lambda data=data: data
         )
         selected = "queue" if tab == "filtered" else tab
-        assert page.locator("main > section").count() == 1
-        assert page.locator("main > section").get_attribute("id") == selected
+        # The operator-warnings banner is its own section;
+        # the tab section is the one named by the tab.
+        assert page.locator(f"main > section#{selected}").count() == 1
         before = page.locator("main > p").all_text_contents()
         assert before
         note = page.locator("main > p").last.inner_text()

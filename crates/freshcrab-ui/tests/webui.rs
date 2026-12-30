@@ -2332,7 +2332,7 @@ fn dashboard_browser() {
         true,
         "",
         None,
-        &[],
+        &["GitHub queue is not watched: drain warning".to_string()],
     );
     std::fs::write(dir.path().join("index.html"), html).unwrap();
     let mut paged = canned_snapshot();
@@ -2350,7 +2350,16 @@ fn dashboard_browser() {
         ),
     ] {
         for (endpoint, ext) in [("/", "html"), ("/api/queue", "json")] {
-            let response = route_test(&get(&format!("{endpoint}?{query}")), &paged, &config);
+            // The API refuses duplicate keys by policy; the
+            // duplicate fixture exercises client pager
+            // normalization, so its JSON payload comes from
+            // the effective single-value query.
+            let effective = if name == "duplicate" && ext == "json" {
+                "q=pkg&state=pending&page=2"
+            } else {
+                query
+            };
+            let response = route_test(&get(&format!("{endpoint}?{effective}")), &paged, &config);
             assert_eq!(response.status, 200);
             std::fs::write(dir.path().join(format!("{name}.{ext}")), response.body).unwrap();
         }
@@ -3302,7 +3311,7 @@ fn queue_identity_survives_filtering_and_distinguishes_instances() {
     other.instance = "other&host".into();
     snapshot.entries.push(other);
     let config = canned_config();
-    let key = "data-row-key=\"/item?kind=updater&amp;package=alpha&amp;instance=other%26host\"";
+    let key = "data-row-key=\"updater:other&amp;host:alpha\"";
     for path in ["/", "/?instance=other%26host"] {
         let html = route_test(&get(path), &snapshot, &config).body;
         assert_eq!(html.matches(key).count(), 1);
