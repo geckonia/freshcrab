@@ -783,8 +783,9 @@ impl NotifyEvent {
     }
 
     /// The unknown-item event for a durable unknown record:
-    /// the handle, the target as title, and the forge link
-    /// where one is derivable from the handle.
+    /// the handle, with the target as title. No forge link:
+    /// the record stores no instance URL and the alias cannot
+    /// identify a host.
     pub fn unknown_item(record: &UnknownItemRecord) -> Self {
         let handle = record.handle();
         let instance = if record.alias.is_empty() {
@@ -1037,9 +1038,13 @@ fn format_message_for(event: &NotifyEvent, slack: bool) -> String {
             format!("freshcrab: hygiene candidate {reference} — qualified for removal")
         }
         NotifyEvent::UnknownItem { reason, .. } => {
+            // Same disclosure rule as the status view's
+            // unknown-item row: a legacy stored reason embedding
+            // OCR findings collapses before escaping. The dedup
+            // key keeps the raw reason.
             format!(
                 "freshcrab: {reference} needs human review — unknown: {}",
-                esc(reason)
+                esc(crate::worker::public_escalation_reason(reason))
             )
         }
     };
@@ -3966,6 +3971,40 @@ pub(crate) mod tests {
             assert!(body.contains("OCR NO-GO"));
             assert!(!body.contains("sample.spec"));
             assert!(!body.contains("sample excerpt"));
+        }
+    }
+
+    #[test]
+    fn unknown_item_withholds_legacy_ocr_details_in_both_payloads() {
+        // The stored reason crosses to the webhook under the
+        // same disclosure rule as the status view: a legacy
+        // reason embedding OCR findings collapses, while the
+        // dedup key keeps the raw reason so a changed reason
+        // still re-notifies.
+        let record = UnknownItemRecord {
+            key: "default:obs:123".to_string(),
+            alias: "default".to_string(),
+            target: "foo".to_string(),
+            reason: "OCR NO-GO on tree abc: sample.spec:1 sample excerpt".to_string(),
+            first_seen: "2026-12-30T00:00:00Z".to_string(),
+            last_seen: "2026-12-30T00:00:00Z".to_string(),
+            notified_reason: None,
+            pending_reason: None,
+        };
+        let event = NotifyEvent::unknown_item(&record);
+        assert_eq!(event.dedup_key().reason, record.reason);
+        let (notifier, client) = test_notifier();
+        notifier.notify(&event);
+        notifier.flush(&live());
+        let posted = client.posted();
+        assert_eq!(posted.len(), 2);
+        for (_, body) in posted {
+            assert!(
+                body.contains("OCR NO-GO (see OCR findings)"),
+                "body: {body}"
+            );
+            assert!(!body.contains("sample.spec"), "body: {body}");
+            assert!(!body.contains("sample excerpt"), "body: {body}");
         }
     }
 
