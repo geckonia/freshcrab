@@ -218,11 +218,28 @@ impl IncomingPollState {
             // retained escalation still holds: dropping that
             // key would re-escalate (and re-notify) a finding
             // still listed.
-            let protected: std::collections::HashSet<&str> = self
+            let mut protected: std::collections::HashSet<String> = self
                 .escalations
                 .iter()
-                .map(|escalation| escalation.key.as_str())
+                .map(|escalation| escalation.key.clone())
                 .collect();
+            // A decline identity tied to a retained row is
+            // likewise load-bearing: draining it re-opens
+            // the duplicate the other leg would create.
+            for key in &self.seen_keys {
+                if let Some(rest) = key.split('|').nth(1)
+                    && let Some(id) = rest
+                        .strip_prefix("decline:")
+                        .and_then(|rest| rest.split(':').next())
+                        .and_then(|id| id.parse::<u64>().ok())
+                    && self
+                        .escalations
+                        .iter()
+                        .any(|escalation| escalation.request_id == Some(id))
+                {
+                    protected.insert(key.clone());
+                }
+            }
             let mut excess = self.seen_keys.len() - MAX_SEEN_KEYS;
             self.seen_keys.retain(|key| {
                 if excess > 0 && !protected.contains(key.as_str()) {
@@ -1262,6 +1279,15 @@ fn comment_finding_id(instance_url: &str, request_id: u64, who: &str, body: &str
     )
 }
 
+/// The shared identity of one decline, whichever leg
+/// reports it first: request, decliner and the event
+/// time both payloads carry. A genuinely new decline of
+/// the same request keys differently (new event time)
+/// and escalates again.
+fn decline_identity(instance_url: &str, request_id: u64, who: &str, when: &str) -> String {
+    format!("{instance_url}|decline:{request_id}:{who}:{when}")
+}
+
 /// Escalate one bucket request when its key is unseen. The
 /// key carries the request state and its change time, so a
 /// state change re-escalates and an unchanged repeat does
@@ -1285,6 +1311,35 @@ fn escalate_bucket_request(
     );
     let state = queue.incoming_poll_state_mut();
     if state.seen(&key) {
+        return;
+    }
+    // The notification leg already escalated this exact
+    // decline (the bucket read failed that poll): the
+    // shared identity suppresses a second row/webhook,
+    // but the comment check is still owed.
+    let decline = (kind == "own-declined").then(|| {
+        decline_identity(
+            &instance_url,
+            request.id,
+            &request.state.who,
+            &request.state.when,
+        )
+    });
+    if let Some(identity) = &decline
+        && state.seen(identity)
+    {
+        let check = PendingCommentCheck {
+            instance: arm.alias.clone(),
+            instance_url: instance_url.clone(),
+            request_id: request.id,
+            attempts: 0,
+        };
+        if state.comment_check_fits(&check) {
+            state.mark_seen(key);
+            state.queue_comment_check(check);
+        } else {
+            report.note_deferred(key);
+        }
         return;
     }
     // Backpressure: the comment check is part of the
@@ -1364,6 +1419,9 @@ fn escalate_bucket_request(
     };
     report.new_escalations.push(escalation.clone());
     state.record(escalation);
+    if let Some(identity) = decline {
+        state.mark_seen(identity);
+    }
     state.queue_comment_check(check);
 }
 
@@ -1528,12 +1586,12 @@ fn comment_already_escalated(
     let notification_tail = format!(": {}", excerpt(body));
     let instance_url = canonical_instance_url(&arm.url);
     state.escalations.iter().any(|escalation| {
-        canonical_instance_url(&escalation.instance_url) == instance_url
-            && escalation.request_id == Some(request_id)
+        escalation.request_id == Some(request_id)
             && escalation.author == who
             && ((escalation.kind == "comment" && escalation.summary == comment_summary)
                 || (escalation.kind == "notification"
                     && escalation.summary.ends_with(&notification_tail)))
+            && canonical_instance_url(&escalation.instance_url) == instance_url
     })
 }
 
@@ -1631,16 +1689,35 @@ fn escalate_notification(
     // bucket copy — the bucket read failed or the request
     // aged out of it — the notification is the fallback
     // and escalates below.
+    let decline = if notification.event_type == "request_statechange"
+        && notification.state.as_deref() == Some("declined")
+    {
+        match (
+            notification.request_number,
+            notification.who.as_deref(),
+            notification.when.as_deref(),
+        ) {
+            (Some(request_id), Some(who), Some(when)) => {
+                Some(decline_identity(&instance_url, request_id, who, when))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     let bucket_declined = notification.event_type == "request_statechange"
         && notification.state.as_deref() == Some("declined")
-        && notification.request_number.is_some_and(|request_id| {
-            let instance_url = canonical_instance_url(&arm.url);
-            state.escalations.iter().any(|escalation| {
-                escalation.kind == "own-declined"
-                    && escalation.request_id == Some(request_id)
-                    && canonical_instance_url(&escalation.instance_url) == instance_url
-            })
-        });
+        && (decline
+            .as_deref()
+            .is_some_and(|identity| state.seen(identity))
+            || (decline.is_none()
+                && notification.request_number.is_some_and(|request_id| {
+                    state.escalations.iter().any(|escalation| {
+                        escalation.kind == "own-declined"
+                            && escalation.request_id == Some(request_id)
+                            && canonical_instance_url(&escalation.instance_url) == instance_url
+                    })
+                })));
     let own = notification.who.as_deref() == Some(arm.login.as_str());
     let terminal_good = notification.event_type == "request_statechange"
         && matches!(
@@ -1754,6 +1831,9 @@ fn escalate_notification(
     };
     report.new_escalations.push(escalation.clone());
     state.record(escalation);
+    if let Some(identity) = decline {
+        state.mark_seen(identity);
+    }
 }
 
 /// The target a bucket summary names: ` targeting
@@ -2269,6 +2349,7 @@ mod tests {
         ));
         let mut note = notification(7, "request_statechange", "carol", Some(11));
         note.state = Some("declined".to_string());
+        note.when = Some("2026-12-30T09:00:00".to_string());
         source.notifications = vec![note];
         let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_000).expect("poll runs");
         let kinds: Vec<&str> = report
@@ -2283,6 +2364,7 @@ mod tests {
         let mut source = FakeSource::new(buckets(Vec::new(), Vec::new(), Vec::new()));
         let mut note = notification(7, "request_statechange", "carol", Some(11));
         note.state = Some("declined".to_string());
+        note.when = Some("2026-12-30T09:00:00".to_string());
         source.notifications = vec![note];
         let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_000).expect("poll runs");
         assert_eq!(report.new_escalations.len(), 1, "{report:?}");
@@ -2307,6 +2389,7 @@ mod tests {
         ));
         let mut note = notification(7, "request_statechange", "carol", Some(11));
         note.state = Some("declined".to_string());
+        note.when = Some("2026-12-30T09:00:00".to_string());
         source.notifications = vec![note];
         let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_000).expect("poll runs");
         assert!(report.new_escalations.is_empty(), "{report:?}");
@@ -2322,6 +2405,63 @@ mod tests {
             .map(|escalation| escalation.kind.as_str())
             .collect();
         assert_eq!(kinds, vec!["own-declined"], "{report:?}");
+    }
+
+    #[test]
+    fn decline_notification_first_then_bucket_recovery_dedupes() {
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, http) = open_queue();
+        // Bucket read failed/empty: notification fallback
+        // escalates and records the shared decline identity.
+        let mut source = FakeSource::new(buckets(Vec::new(), Vec::new(), Vec::new()));
+        let mut note = notification(7, "request_statechange", "carol", Some(11));
+        note.state = Some("declined".to_string());
+        note.when = Some("2026-12-30T09:00:00".to_string());
+        source.notifications = vec![note];
+        let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_000).expect("poll runs");
+        assert_eq!(report.new_escalations.len(), 1, "{report:?}");
+        assert_eq!(http.posted().len(), 1);
+        // Bucket recovers with the same decline: no second
+        // row or webhook.
+        source.incoming = buckets(
+            vec![request(11, "alice", "declined", "carol")],
+            Vec::new(),
+            Vec::new(),
+        );
+        let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_600).expect("poll runs");
+        assert!(report.new_escalations.is_empty(), "{report:?}");
+        assert_eq!(queue.incoming_poll_state().escalations.len(), 1);
+        assert_eq!(http.posted().len(), 1);
+        // A genuinely new decline (new event time) still
+        // escalates from the bucket.
+        let xml = r#"<request creator="alice" id="11">
+  <action type="submit">
+    <source package="foo" project="home:alice" rev="6" />
+    <target package="foo" project="devel:foo" />
+  </action>
+  <state name="declined" when="2026-12-30T12:00:00" who="carol"><comment>again</comment></state>
+  <description>Update foo</description>
+</request>"#;
+        source.incoming = buckets(
+            vec![geectl::obs::parse_request(xml).expect("fixture parses")],
+            Vec::new(),
+            Vec::new(),
+        );
+        source.notifications = Vec::new();
+        let report = poll_obs(&mut queue, &[arm(&source)], 1_700_001_200).expect("poll runs");
+        assert_eq!(report.new_escalations.len(), 1, "{report:?}");
+        assert_eq!(report.new_escalations[0].kind, "own-declined");
+        // Reverse: a genuinely new decline notification
+        // with the bucket absent is not suppressed by the
+        // retained earlier decline.
+        source.incoming = buckets(Vec::new(), Vec::new(), Vec::new());
+        let mut note = notification(8, "request_statechange", "carol", Some(11));
+        note.state = Some("declined".to_string());
+        note.when = Some("2026-12-30T15:00:00".to_string());
+        source.notifications = vec![note];
+        let report = poll_obs(&mut queue, &[arm(&source)], 1_700_001_800).expect("poll runs");
+        assert_eq!(report.new_escalations.len(), 1, "{report:?}");
+        assert_eq!(report.new_escalations[0].kind, "notification");
     }
 
     /// The fake GitHub seam: one canned queue read, a call
