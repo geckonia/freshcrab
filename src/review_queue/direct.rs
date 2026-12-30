@@ -772,8 +772,8 @@ pub fn direct_stage(
                 &fingerprint,
                 dry_run,
             ) {
-                Ok(approved) => approved,
-                Err(()) => {
+                Some(approved) => approved,
+                None => {
                     skipped += 1;
                     continue;
                 }

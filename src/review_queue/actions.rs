@@ -3512,8 +3512,8 @@ pub fn comment_on(
             &fingerprint,
             dry_run,
         ) {
-            Ok(approved) => approved,
-            Err(()) => {
+            Some(approved) => approved,
+            None => {
                 report.skipped_other += 1;
                 continue;
             }
