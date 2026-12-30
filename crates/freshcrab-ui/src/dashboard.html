@@ -53,11 +53,13 @@
         }
     }
     let timer, pending, previous;
-    // Warnings are a page-load snapshot: the server-rendered
-    // empty state naming them survives row refreshes while
-    // the queue stays empty.
+    // Warnings are a page-load snapshot: the server renders
+    // the empty-state warning list independently of the
+    // initial rows, so a refresh draining the queue to
+    // empty names the same causes as a page loaded empty.
     const emptyEl = byId("queue-empty");
-    const emptyWarnings = emptyEl?.querySelector("ul") ? emptyEl.innerHTML : "";
+    const emptyWarnings = byId("queue-empty-warnings")?.innerHTML ||
+        (emptyEl?.querySelector("ul") ? emptyEl.innerHTML : "");
 
     function utc(seconds) {
         const date = new Date(Number(seconds) * 1000);

@@ -332,6 +332,21 @@ pub enum GitHubQueueKind {
 }
 
 impl GitHubQueueKind {
+    /// How strongly the relation asks for the acting
+    /// login: a verdict on an own pull request outranks a
+    /// review ask, which outranks an assignment; authored
+    /// and org-queue rows are the same weak "it is open"
+    /// notice. One item escalates under its strongest
+    /// relation, within a poll and across polls.
+    pub fn strength(self) -> u8 {
+        match self {
+            GitHubQueueKind::ChangesRequested => 3,
+            GitHubQueueKind::ReviewRequested => 2,
+            GitHubQueueKind::Assigned => 1,
+            GitHubQueueKind::Authored | GitHubQueueKind::OrgQueue => 0,
+        }
+    }
+
     /// The escalation kind spelling the UI and the store
     /// carry.
     pub fn as_str(self) -> &'static str {
@@ -363,16 +378,34 @@ pub struct GitHubQueueItem {
     pub html_url: Option<String>,
 }
 
+/// Why one queue query left unseen items unread. Only
+/// the unseen cap drains over later polls; the search
+/// window bounds what search can name at all, and an
+/// incomplete index promises nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitHubQueueTruncation {
+    /// The per-query unseen cap: seen items page past on
+    /// later polls and the tail drains.
+    UnseenCap,
+    /// More items than the search window serves: unseen
+    /// items past it do not escalate while the queue
+    /// stays over the window.
+    SearchWindow,
+    /// The index reported itself incomplete, or a row
+    /// could not be named: unseen items may be missing.
+    Incomplete,
+}
+
 /// One incoming-queue read: unseen items, strongest
 /// relation first, one row per item. `truncated` names
-/// each query that left unseen items unread; `failures`
-/// names each query that failed, with its error — the
-/// items other queries read stand either way.
+/// each query that left unseen items unread, with why;
+/// `failures` names each query that failed, with its
+/// error — the items other queries read stand either way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitHubQueueRead {
     pub login: String,
     pub items: Vec<GitHubQueueItem>,
-    pub truncated: Vec<String>,
+    pub truncated: Vec<(String, GitHubQueueTruncation)>,
     pub failures: Vec<(String, SourceError)>,
 }
 
@@ -781,21 +814,35 @@ impl<'a> GitHubSource<'a> {
         for repo in repos {
             queries.push((GitHubQueueKind::OrgQueue, format!("is:open repo:{repo}")));
         }
+        // One row per item under its strongest relation:
+        // queries run in coverage order (a refusal stops
+        // the rest, so the identity queue reads before the
+        // org queues), and a later query naming an item
+        // under a stronger relation upgrades its row
+        // instead of the weaker relation standing and the
+        // stronger one duplicating it next poll.
         let mut items: Vec<GitHubQueueItem> = Vec::new();
-        let mut collected: HashSet<(String, u64)> = HashSet::new();
-        let mut truncated: Vec<String> = Vec::new();
+        let mut collected: std::collections::HashMap<(String, u64), usize> =
+            std::collections::HashMap::new();
+        let mut truncated: Vec<(String, GitHubQueueTruncation)> = Vec::new();
         let mut failures: Vec<(String, SourceError)> = Vec::new();
         for (kind, query) in &queries {
-            let skip = |item: &GitHubQueueItem| {
-                collected.contains(&(item.repo.clone(), item.number)) || seen(item)
-            };
-            let (rows, cut, failure) = self.search_queue(token, *kind, query, &skip);
-            if cut {
-                truncated.push(query.clone());
+            let (rows, cut, failure) = self.search_queue(token, *kind, query, seen);
+            for reason in cut {
+                truncated.push((query.clone(), reason));
             }
             for row in rows {
-                collected.insert((row.repo.clone(), row.number));
-                items.push(row);
+                match collected.get(&(row.repo.clone(), row.number)) {
+                    Some(&index) => {
+                        if row.kind.strength() > items[index].kind.strength() {
+                            items[index] = row;
+                        }
+                    }
+                    None => {
+                        collected.insert((row.repo.clone(), row.number), items.len());
+                        items.push(row);
+                    }
+                }
             }
             if let Some(error) = failure {
                 let stop = matches!(
@@ -810,6 +857,7 @@ impl<'a> GitHubSource<'a> {
                 }
             }
         }
+        items.sort_by_key(|item| std::cmp::Reverse(item.kind.strength()));
         Ok(GitHubQueueRead {
             login,
             items,
@@ -820,7 +868,7 @@ impl<'a> GitHubSource<'a> {
 
     /// One queue search query: pages past seen items
     /// within the page budget, collecting unseen items to
-    /// the per-query cap. The boolean says unseen items
+    /// the per-query cap. The reasons say why unseen items
     /// were left unread (cap, search window, incomplete
     /// index, or an unnamed row); a failure keeps the rows
     /// already read.
@@ -830,9 +878,18 @@ impl<'a> GitHubSource<'a> {
         kind: GitHubQueueKind,
         query: &str,
         skip: &dyn Fn(&GitHubQueueItem) -> bool,
-    ) -> (Vec<GitHubQueueItem>, bool, Option<SourceError>) {
+    ) -> (
+        Vec<GitHubQueueItem>,
+        Vec<GitHubQueueTruncation>,
+        Option<SourceError>,
+    ) {
         let mut rows: Vec<GitHubQueueItem> = Vec::new();
-        let mut truncated = false;
+        let mut truncated: Vec<GitHubQueueTruncation> = Vec::new();
+        let note = |truncated: &mut Vec<GitHubQueueTruncation>, reason: GitHubQueueTruncation| {
+            if !truncated.contains(&reason) {
+                truncated.push(reason);
+            }
+        };
         let mut scanned: u64 = 0;
         for page in 1..=MAX_QUEUE_SEARCH_PAGES {
             let url = format!(
@@ -870,7 +927,7 @@ impl<'a> GitHubSource<'a> {
                 }
             };
             if response.incomplete_results {
-                truncated = true;
+                note(&mut truncated, GitHubQueueTruncation::Incomplete);
             }
             let raw = response.items.len() as u64;
             scanned += raw;
@@ -882,7 +939,7 @@ impl<'a> GitHubSource<'a> {
                     .unwrap_or_default()
                     .to_string();
                 if !crate::validate::is_owner_repo(&repo) {
-                    truncated = true;
+                    note(&mut truncated, GitHubQueueTruncation::Incomplete);
                     continue;
                 }
                 let row = GitHubQueueItem {
@@ -903,7 +960,8 @@ impl<'a> GitHubSource<'a> {
                     // Unseen items remain past the cap:
                     // they wait for a later poll, which
                     // pages past these once seen.
-                    return (rows, true, None);
+                    note(&mut truncated, GitHubQueueTruncation::UnseenCap);
+                    return (rows, truncated, None);
                 }
                 rows.push(row);
             }
@@ -911,7 +969,7 @@ impl<'a> GitHubSource<'a> {
                 return (rows, truncated, None);
             }
             if page == MAX_QUEUE_SEARCH_PAGES {
-                truncated = true;
+                note(&mut truncated, GitHubQueueTruncation::SearchWindow);
             }
         }
         (rows, truncated, None)
@@ -2916,7 +2974,10 @@ mod tests {
                 &search("is:pr is:open review-requested:alice"),
                 &page(vec![item("geckonia/geectl", 9, true)]),
             )
-            .with(&search("is:open assignee:alice"), &page(vec![]))
+            .with(
+                &search("is:open assignee:alice"),
+                &page(vec![item("owner/spec-cleaner", 3, false)]),
+            )
             .with(
                 &search("is:open org:geckonia"),
                 &page(vec![
@@ -2952,13 +3013,13 @@ mod tests {
             kinds,
             [
                 ("github-changes-requested", 42),
-                ("github-authored", 3),
                 ("github-review-requested", 9),
+                ("github-assigned", 3),
                 ("github-org-queue", 7),
                 ("github-org-queue", 11),
             ]
         );
-        assert!(!read.items[1].is_pull_request);
+        assert!(!read.items[2].is_pull_request);
         assert_eq!(read.items[3].repo, "geckonia/buildcrab");
 
         // A rejected token fails the read as AuthRejected:
@@ -3185,7 +3246,10 @@ mod tests {
             .queue_items(&[], &[], &|_| false)
             .expect("queue read");
         assert_eq!(read.items.len(), 200, "{read:?}");
-        assert_eq!(read.truncated, [authored.to_string()]);
+        assert_eq!(
+            read.truncated,
+            [(authored.to_string(), GitHubQueueTruncation::UnseenCap)]
+        );
         // Past the search window: ten full pages of seen
         // items, more behind them — truncated, never a
         // silent whole queue.
@@ -3199,7 +3263,24 @@ mod tests {
         let source = new_source(&http, &repos());
         let read = source.queue_items(&[], &[], &|_| true).expect("queue read");
         assert!(read.items.is_empty(), "{read:?}");
-        assert_eq!(read.truncated, [authored.to_string()]);
+        assert_eq!(
+            read.truncated,
+            [(authored.to_string(), GitHubQueueTruncation::SearchWindow)]
+        );
+        // An incomplete index names its own reason: the
+        // rows read stand, unseen items may be missing,
+        // and nothing promises a later drain.
+        let incomplete = r#"{"total_count": 1, "incomplete_results": true, "items": [{"number": 7, "title": "t7", "user": {"login": "alice"}, "draft": false, "updated_at": "2026-12-30T10:00:00Z", "html_url": "https://github.com/alice/widgets/issues/7", "repository_url": "https://api.github.com/repos/alice/widgets"}]}"#;
+        let http = base(FakeHttpClient::new()).with(&search(authored, 1), incomplete);
+        let source = new_source(&http, &repos());
+        let read = source
+            .queue_items(&[], &[], &|_| false)
+            .expect("queue read");
+        assert_eq!(read.items.len(), 1, "{read:?}");
+        assert_eq!(
+            read.truncated,
+            [(authored.to_string(), GitHubQueueTruncation::Incomplete)]
+        );
     }
 
     #[test]
