@@ -964,10 +964,12 @@ human decision.
   line to the item's dashboard page, after the forge link; unset
   means no UI line. The dashboard link is not part of the dedup
   key, so a base-URL change neither re-notifies nor suppresses.
-- Four events notify: an item lands in the human review
+- Events notify: an item lands in the human review
   queue, a self-owned submission's cooldown expires (24 hours), a
   hotfix-priority item arrives, an item becomes blocked or
-  escalated. The cooldown-expiry event fires once per cooldown
+  escalated, a stably unclassifiable unknown item needs human
+  review (once per item and reason, re-notified on reason
+  change, from the per-run notify_unknown_items sweep). The cooldown-expiry event fires once per cooldown
   period from the pipeline sweep; the hotfix-arrival event is
   recorded on the transition into hotfix membership and emitted
   by the per-run notify_hotfix_arrivals sweep. Terminal records
