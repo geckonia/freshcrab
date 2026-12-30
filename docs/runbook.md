@@ -1521,6 +1521,11 @@ Select the backend in the `agent:` section of the config:
 ```yaml
 agent:
   backend: muse
+  # Required on every backend: the daemon cleans specs with
+  # this image's spec-cleaner in an isolated container (no
+  # worker variant cleans); config load refuses without it,
+  # and a live daemon without podman refuses at startup.
+  container_image: localhost/freshcrab-worker:latest
   # Optional; default 1200 (20 minutes).
   muse_claim_window_secs: 1200
 ```
@@ -1532,8 +1537,9 @@ agent:
   priced model, container image, workdir root, non-empty
   `egress_allowlist`, and an opencode command — so
   `backend: auto` alone refuses config load.
-- A handover-only section needs no model, container image,
-  workdir root, or egress allowlist. Setting those fields
+- A handover-only muse or external section needs the
+  container image (above) but no model, workdir root, or
+  egress allowlist; external also requires `grader_prefix`. Setting those fields
   with a valid model shape (no whitespace, `:`, or `=`)
   plus a non-empty `egress_allowlist` configures the
   opencode fallback used when the Muse backend is declared
@@ -2149,12 +2155,12 @@ ARGs: the weekly tool-pin-bump workflow bumps pins behind their
 registry and opens a PR; pins ahead of their registry are left
 untouched. Freshness fails on a pin differing from registry
 latest, or a digest on the Tumbleweed base.
-The agent invokes the tools by name:
+The agent invokes the tools by name, except spec-cleaner: cleaning is a daemon step in an isolated container from the configured image, and no worker variant runs it.
 
 | Tool | What it is | How the agent invokes it |
 |---|---|---|
 | `rpmcrab` | the linter | `rpmcrab --format json <rpm>` — target 0 errors / 0 warnings; the `summary.metrics` object rides the completion file |
-| `spec-cleaner` | the spec cleaner | `spec-cleaner -i --remove-groups --suse-copyright <spec>` (full mode, final step) |
+| `spec-cleaner` | the spec cleaner | daemon only: isolated container, full mode at collect; never invoked by a worker |
 | `geectl` | the OBS client | branch, build, and commit — through the daemon broker (`freshcrab worker-obs …`) in the opencode container, which holds no OBS credential, and through the geectl equivalents on a trusted Muse/external host; the worker never files (`geectl request file` is the submitter's, daemon-side) |
 | `ocr` | the review grader (open-code-review) | the agent runs it over the final diff |
 | opensuse-packaging-skill docs | the packaging skill (fetched at build time, tag v4.12.1) | read at `/usr/share/doc/freshcrab/opensuse-packaging-skill/` — `SKILL.md` first, then the `references/` section for the block in progress |

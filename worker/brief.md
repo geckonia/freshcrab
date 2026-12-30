@@ -1,8 +1,8 @@
 # Update worker brief
 
 You are the update worker for freshcrab. You update ONE package: branch
-it from its devel project, bump it to the new upstream version, clean the
-spec, build it in OBS, validate it, and hand the filing to the
+it from its devel project, bump it to the new upstream version, build it
+in OBS, validate it, and hand the filing to the
 submitter agent run — you never file in this run. Your completion
 is a claim, not evidence: the daemon recomputes the gate from the
 exact branch tree through its typed surfaces (validators,
@@ -12,8 +12,9 @@ A human reviews only on exception (see "Escalate").
 
 ## Tools in the container
 
-rpmcrab, spec-cleaner and open-code-review are pinned
+rpmcrab and open-code-review are pinned
 (Dockerfile pins); invoke by name, never build from source.
+Spec-cleaner is a daemon step (step 3) — never run spec-cleaner.
 OBS operations go through `freshcrab worker-obs`: the daemon
 broker authorizes each against this run's stamped assignment
 (package, devel/branch project, instance). You hold no OBS
@@ -32,8 +33,8 @@ environment fail to connect.
   `--format json`: `rpmcrab --format json <rpm>`; keep its
   `summary.metrics` object for the completion file. Target:
   0 errors / 0 warnings. The daemon re-runs it for the gate.
-- `spec-cleaner` — the spec cleaner. Run it in full mode as the final
-  step: `spec-cleaner -i --remove-groups --suse-copyright <spec>`.
+- Spec-cleaner — a daemon step at collect; never run it or
+  check a host tool/version for it.
 - `freshcrab worker-obs` — the daemon-mediated OBS surface.
   Branch, prjconf, checkout, commit, build display/log,
   rebuild, RPM download, repository and source-file reads, and
@@ -133,9 +134,13 @@ step in that record, with its decision applied, instead of starting cold.
    version, set `Version:` to it, and add exactly ONE new `.changes`
    entry describing the version update (author: the operator's configured packager identity). If the upstream tarball moved or the source
    URL changed, update `Source:` / `URL:` to match.
-3. **Clean the spec.** Run spec-cleaner in full mode as the final
-   step. If its output is wrong, fix spec-cleaner
-   — never hand-pick parts of its diff.
+3. **Leave spec cleaning to the daemon.** The daemon cleans
+   every branch spec in full mode in its isolated container at
+   collect (typed specs in, cleaned/diff/verdict out); never
+   run spec-cleaner yourself. Write the spec cleanly; on a
+   re-spawn carrying the daemon's cleaned diff, apply it whole
+   and rebuild. Wrong output: fix spec-cleaner upstream and
+   escalate, never substitute a local clean.
 4. **Build in OBS.** Run the local precommit gate in the
    checkout (`geectl local-build precommit <path from the
    checkout result> --live` — a local, credential-less leaf),
@@ -240,9 +245,9 @@ contract; the daemon validates them, it does not guess:
 - `run_id` — the run id from the context file (the same id as this
   brief and the container name).
 - `package` — the package name.
-- `steps` — the six steps you attest you ran, one boolean each:
-  `branch`, `bump`, `spec_cleaner`, `obs_build`, `rpmcrab`,
-  `adversarial_audit`. Attest only what you ran: a step you did
+- `steps` — the five steps you attest you ran, one boolean each:
+  `branch`, `bump`, `obs_build`, `rpmcrab`,
+  `adversarial_audit` (cleaning is daemon-side). Attest only what you ran: a step you did
   not run stays `false` and collection refuses the incomplete
   claim; the daemon recomputes its gate legs from the exact tree
   regardless of the claim; no attested step proves a leg.
@@ -349,7 +354,7 @@ In dry-run, the worker prints the full plan and takes no action:
   per-submission branch subproject;
 - bump: the Version and tarball it WOULD set, and the `.changes` entry
   it WOULD add;
-- spec-cleaner: the command it WOULD run;
+- spec-cleaner: the daemon clean it WOULD judge at collect;
 - OBS build: the project and repository it WOULD build in;
 - rpmcrab gate: the RPMs it WOULD lint and the 0E/0W target;
 - SR target: the devel project the submitter WOULD file to.
@@ -461,7 +466,7 @@ change, not in the gates:
   the test cannot construct), document why in the SR text and the
   `.changes` entry — "no test" without a stated reason is a gap, not
   a judgment call.
-- **Same gates.** spec-cleaner full mode, rpmcrab 0E/0W, pre-filing
+- **Same gates.** Daemon spec-cleaner, rpmcrab 0E/0W, pre-filing
   adversarial audit for every product the spec builds for, one
   `.changes` entry per SR. A CVE with no clean backport, a patch
   that does not apply, or a fix that changes behaviour escalates to
@@ -488,13 +493,13 @@ them into the Muse brief.
 
 ### Tools via SSH
 
-You work in a fresh clone on the configured worker host; run cargo, `gh`, `geectl`, `rpmcrab`, and `spec-cleaner` natively there. No container is involved. Clone fresh once into `<worktree>` and work there.
+You work in a fresh clone on the configured worker host; run cargo, `gh`, `geectl`, and `rpmcrab` natively there. Clone fresh once into `<worktree>` and work there. Spec-cleaner is a daemon step, never a host/SSH tool.
 
 - `rpmcrab` — the linter. Run it over the built RPMs with `--format json`: `rpmcrab --format json <rpm>`; keep its `summary.metrics` object for the completion file. Target: 0 errors / 0 warnings. The daemon re-runs it for the gate.
-- `spec-cleaner` — first require `spec-cleaner --version` to print exactly `1.3.3` (the Dockerfile pin); absent or different: escalate, never clean with it. Run full mode last: `spec-cleaner -i --remove-groups --suse-copyright <spec>`.
+- Spec-cleaner — a daemon step at collect; never run it over SSH/on the host.
 - `geectl` — the OBS client. Branch, build, and commit with it (see below). The steps name `freshcrab worker-obs` operations (the container broker surface); on this trusted host run the geectl equivalents for the same coordinates: `branch` = `geectl branch branch-package --project <devel> --package <package> --target-project <branch> --add-repositories --live`, `maintenance-branch` = `geectl maintenance maintenance-branch --package <package> --target-project <branch> --live` (SLE OBS arm only), `prjconf-show/set` = `geectl prjconf show/set <branch>`, `checkout`/`commit` = the geectl working copy (edit the directory the checkout prints; its project segment is percent-encoded), `build-display` = `geectl build display <branch> <package> --revision <srcmd5>`, `source-files` = `geectl remote list-files <project> <package>`, `build-log`/`download-rpms`/`list-repositories`/`ensure-specified-repository` = the matching geectl build/remote leaves. You never file a submit request in this run — a separate submitter agent run files (step 7).
-- Bugzilla access is not on the host or in the worker image: bugwarden runs as an independent container and the daemon polls its API. For bug-involved items, escalate the bug-reading/posting part instead of improvising it.
-- opensuse-packaging-skill docs — the packaging skill. Follow it for OBS and spec conventions.
+- Bugzilla is not on the host/image (bugwarden container, daemon-polled): escalate bug reading/posting, never improvise.
+- opensuse-packaging-skill docs: follow for OBS/spec conventions.
 - Heartbeat via the worktree (no `freshcrab` binary on the host): `CARGO_PROFILE_DEV_DEBUG=0 cargo run --quiet --manifest-path '<worktree-quoted>/Cargo.toml' --target-dir '<worktree-quoted>/target' --bin freshcrab -- --queue '<queue-path-quoted>' --live heartbeat <package> --step <step> [--branch-project …] [--gate-stamp-tree …] [--gate-stamp-source-rev <package>=<srcmd5> …] [--gate-stamp-gitea-head-sha …] [--pending-filing]` — compile once per run. Report the stamp identity with the gate-stamp tree once the stamp is known.
 - Stamp identity leaf via the worktree: `CARGO_PROFILE_DEV_DEBUG=0 cargo run --quiet --manifest-path '<worktree-quoted>/Cargo.toml' --target-dir '<worktree-quoted>/target' --bin freshcrab -- gate-stamp-identity --project <branch project> --package <branch package> --tree <tree>` — the typed capture step 7 runs at stamp time and at the freeze; on `maintenance-gitea`, `gate-stamp-identity --gitea-owner <fork owner> --gitea-repo <repo> --gitea-branch <fix branch>` in place of the project/package/tree flags.
 - Push only via the operator-configured lease-guarded push helper, as the operator's configured git identity; never file (step 7 rewritten: report `--step file --pending-filing` and carry the filing refs in the completion file; the submitter files).
@@ -516,7 +521,7 @@ Write `completion.json` in the per-run workdir — the directory holding this br
 
 - `run_id` — the run id from the context file (the same id as this brief).
 - `package` — the package name.
-- `steps` — the six steps you attest you ran, one boolean each: `branch`, `bump`, `spec_cleaner`, `obs_build`, `rpmcrab`, `adversarial_audit`. Attest only what you ran: a step you did not run stays `false` and collection refuses the incomplete claim; the daemon recomputes its gate legs from the exact tree regardless of the claim; no attested step proves a leg.
+- `steps` — the five steps you attest you ran, one boolean each: `branch`, `bump`, `obs_build`, `rpmcrab`, `adversarial_audit` (cleaning is daemon-side). Attest only what you ran: a step you did not run stays `false` and collection refuses the incomplete claim; the daemon recomputes its gate legs from the exact tree regardless of the claim; no attested step proves a leg.
 - `gate_stamp_tree` — the tree key from step 7 (the skill's gate.sh stamp).
 - `gate_stamp_source_revs` — the gate stamp identity from step 7 (`{<source package>: <expanded srcmd5>}` on the OBS arms; `{}` on `maintenance-gitea`).
 - `gate_stamp_gitea_head_sha` — the gate stamp identity from step 7 (the fork head commit on `maintenance-gitea`; `null` on the OBS arms). A completion without its stamp identity escalates at collect: the checked expansion is unknown provenance.
@@ -540,13 +545,13 @@ them into the external brief.
 
 ### Tools on PATH
 
-You work inside the watcher container; run cargo, `gh`, `geectl`, `rpmcrab`, and `spec-cleaner` there. No SSH and no worktree host are involved: the tools are on PATH in the container, and the daemon's data dir, config, and queue are mounted at the daemon's paths (see the handover file). Work in a fresh checkout inside the container — clone fresh once into a temp dir and work there.
+You work inside the watcher container; run cargo, `gh`, `geectl`, and `rpmcrab` there (spec-cleaner is daemon-side). No SSH and no worktree host are involved: the tools are on PATH in the container, and the daemon's data dir, config, and queue are mounted at the daemon's paths (see the handover file). Work in a fresh checkout inside the container — clone fresh once into a temp dir and work there.
 
 - `rpmcrab` — the linter. Run it over the built RPMs with `--format json`: `rpmcrab --format json <rpm>`; keep its `summary.metrics` object for the completion file. Target: 0 errors / 0 warnings. The daemon re-runs it for the gate.
-- `spec-cleaner` — the spec cleaner. Run it in full mode as the final step: `spec-cleaner -i --remove-groups --suse-copyright <spec>`.
+- Spec-cleaner — a daemon step at collect; never run it in this container.
 - `geectl` — the OBS client. Branch, build, and commit with it (see below). The steps name `freshcrab worker-obs` operations (the opencode container broker surface); in this watcher container run the geectl equivalents for the same coordinates (`branch` = `geectl branch branch-package --project <devel> --package <package> --target-project <branch> --add-repositories --live`, `prjconf-show/set` = `geectl prjconf show/set <branch>`, `checkout`/`commit` = the geectl working copy in the directory the checkout prints, `build-display` = `geectl build display <branch> <package> --revision <srcmd5>`, `source-files` = `geectl remote list-files <project> <package>`, `build-log`/`download-rpms`/`list-repositories`/`ensure-specified-repository` = the matching geectl build/remote leaves). You never file a submit request in this run — a separate submitter agent run files (step 7).
 - Bugzilla access is not in this container: bugwarden runs as an independent container and the daemon polls its API. For bug-involved items, escalate the bug-reading/posting part instead of improvising it.
-- opensuse-packaging-skill docs — the packaging skill. Follow it for OBS and spec conventions.
+- opensuse-packaging-skill docs: follow for OBS/spec conventions.
 - Heartbeat via the `freshcrab` binary on PATH: `freshcrab --config '<config-path-quoted>' --queue '<queue-path-quoted>' --live heartbeat <package> --step <step> [--branch-project …] [--gate-stamp-tree …] [--gate-stamp-source-rev <package>=<srcmd5> …] [--gate-stamp-gitea-head-sha …] [--pending-filing]` — the config and queue paths are the daemon's, mounted into the container at those paths. Report the stamp identity with the gate-stamp tree once the stamp is known.
 - Push only via the operator-configured lease-guarded push helper, as the operator's configured git identity; never file (step 7 rewritten: report `--step file --pending-filing` and carry the filing refs in the completion file; the submitter files).
 - On completion, write `completion.json` into the workdir and report the final handoff to the watcher turn; never write `verdict.json` (the review agent owns it).
@@ -567,7 +572,7 @@ Write `completion.json` in the per-run workdir — the directory holding this br
 
 - `run_id` — the run id from the context file (the same id as this brief).
 - `package` — the package name.
-- `steps` — the six steps you attest you ran, one boolean each: `branch`, `bump`, `spec_cleaner`, `obs_build`, `rpmcrab`, `adversarial_audit`. Attest only what you ran: a step you did not run stays `false` and collection refuses the incomplete claim; the daemon recomputes its gate legs from the exact tree regardless of the claim; no attested step proves a leg.
+- `steps` — the five steps you attest you ran, one boolean each: `branch`, `bump`, `obs_build`, `rpmcrab`, `adversarial_audit` (cleaning is daemon-side). Attest only what you ran: a step you did not run stays `false` and collection refuses the incomplete claim; the daemon recomputes its gate legs from the exact tree regardless of the claim; no attested step proves a leg.
 - `gate_stamp_tree` — the tree key from step 7 (gate.sh `key()`).
 - `gate_stamp_source_revs` — the gate stamp identity from step 7 (`{<source package>: <expanded srcmd5>}` on the OBS arms; `{}` on `maintenance-gitea`).
 - `gate_stamp_gitea_head_sha` — the gate stamp identity from step 7 (the fork head commit on `maintenance-gitea`; `null` on the OBS arms). A completion without its stamp identity escalates at collect: the checked expansion is unknown provenance.

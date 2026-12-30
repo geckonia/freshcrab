@@ -14,12 +14,20 @@ fn worker_brief_stays_under_the_playbook_cap() {
 }
 
 #[test]
-fn ssh_brief_requires_the_dockerfile_spec_cleaner_pin() {
-    // The SSH worker runs spec-cleaner natively, outside the
-    // pinned image: the brief must require the host tool to
-    // report the Dockerfile pin exactly, or the worker
-    // attests a clean the daemon's pinned cleaner refuses.
+fn worker_never_runs_spec_cleaner_daemon_cleans_in_container() {
+    // Spec-cleaner is a daemon step in an isolated container:
+    // no worker variant (container, Muse SSH, external) runs
+    // it, mounts a checkout for it, or checks a host tool or
+    // version. The brief names the daemon step instead.
     let brief = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/worker/brief.md"));
+    let muse_template = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/worker/muse-spawn-template.md"
+    ));
+    let external_template = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/worker/external-spawn-template.md"
+    ));
     let dockerfile = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Dockerfile"));
     let pin = dockerfile
         .lines()
@@ -27,20 +35,27 @@ fn ssh_brief_requires_the_dockerfile_spec_cleaner_pin() {
         .expect("Dockerfile spec-cleaner pin")
         .trim();
     assert!(!pin.is_empty());
-    let ssh = brief
-        .split("### Tools via SSH")
-        .nth(1)
-        .expect("SSH tools section")
-        .split("### Step 7")
-        .next()
-        .expect("SSH tools section end");
+    for text in [brief, muse_template, external_template] {
+        for forbidden in [
+            "spec-cleaner -i",
+            "spec-cleaner --version",
+            "podman run",
+            "<container-image-quoted>",
+            "spec_cleaner",
+            pin,
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "worker text must not carry {forbidden:?}"
+            );
+        }
+    }
     assert!(
-        ssh.contains("spec-cleaner --version"),
-        "SSH brief names the version check"
+        brief.contains("daemon cleans"),
+        "brief names the daemon spec-cleaner step"
     );
-    assert!(ssh.contains(pin), "SSH brief names the pinned {pin}");
     assert!(
-        ssh.contains("escalate"),
-        "SSH brief escalates a mismatch or absent tool"
+        brief.contains("never run spec-cleaner"),
+        "brief forbids worker spec-cleaner runs"
     );
 }

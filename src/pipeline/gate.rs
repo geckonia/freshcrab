@@ -258,6 +258,39 @@ pub(crate) fn reconcile_cancellations_only(
     )
 }
 
+/// The daemon spec-cleaner step for this deployment: the
+/// isolated container step over the configured agent image
+/// when the agent section names one (every backend — the
+/// worker never cleans, so muse and external need the image
+/// exactly like opencode), unavailable otherwise — a
+/// deployment without the image refuses the leg Unknown
+/// instead of falling back to a host tool or a worker
+/// claim. Test builds clean with the clean double, like
+/// the grader seam.
+pub(crate) fn daemon_spec_cleaner_for(config: &Config) -> Box<dyn crate::gates::SpecCleanerRunner> {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        let _ = config;
+        Box::new(crate::test_support::CleanSpecCleaner)
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        match &config.agent {
+            Some(agent) if !agent.container_image.trim().is_empty() => Box::new(
+                crate::gates::ContainerSpecCleaner::new(agent.container_image.clone()),
+            ),
+            Some(_) => Box::new(crate::gates::UnavailableSpecCleaner {
+                reason: "daemon spec-cleaner step unavailable: the agent section configures no container_image, so no daemon spec-cleaner container can run"
+                    .into(),
+            }),
+            None => Box::new(crate::gates::UnavailableSpecCleaner {
+                reason: "daemon spec-cleaner step unavailable: no agent section configures a container image, so no daemon spec-cleaner container can run"
+                    .into(),
+            }),
+        }
+    }
+}
+
 /// The daemon grader for this deployment: the configured
 /// agent in a separate worker-image container when the agent
 /// section configures one, unavailable otherwise — a
@@ -342,6 +375,7 @@ pub(crate) fn collect_only(
     )
     .with_downgrade_overrides(&config.downgrade_overrides);
     let grader = daemon_grader_for(config);
+    let spec_cleaner = daemon_spec_cleaner_for(config);
     let worker = Worker::new(&gateway, &DryRunExecutor, &config.home_project, dry)
         .with_metrics(metrics)
         .with_build_cycle_allowlist(config.build_cycle_allowlist.clone())
@@ -354,6 +388,7 @@ pub(crate) fn collect_only(
         )
         .with_watch_scope(config.prepare_scope(ForgeKind::Obs))
         .with_daemon_grader(grader.as_ref())
+        .with_spec_cleaner_runner(spec_cleaner.as_ref())
         .with_daemon_grader_enabled(
             crate::live_gate::MayAct::resolve(config, dry, testing).live_run(),
         )
@@ -740,6 +775,7 @@ pub fn run_pipeline_once_with_state(
         .with_downgrade_overrides(&config.downgrade_overrides)
     };
     let grader = daemon_grader_for(config);
+    let spec_cleaner = daemon_spec_cleaner_for(config);
     let collect_worker = Worker::new(&gateway, &DryRunExecutor, &config.home_project, dry_run)
         .with_metrics(metrics)
         .with_build_cycle_allowlist(config.build_cycle_allowlist.clone())
@@ -752,6 +788,7 @@ pub fn run_pipeline_once_with_state(
         )
         .with_watch_scope(config.prepare_scope(ForgeKind::Obs))
         .with_daemon_grader(grader.as_ref())
+        .with_spec_cleaner_runner(spec_cleaner.as_ref())
         .with_daemon_grader_enabled(
             crate::live_gate::MayAct::resolve(config, dry_run, testing.enabled()).live_run(),
         )
@@ -2135,6 +2172,7 @@ pub fn run_pipeline_once_with_state(
         )
         .with_watch_scope(config.prepare_scope(ForgeKind::Obs))
         .with_daemon_grader(grader.as_ref())
+        .with_spec_cleaner_runner(spec_cleaner.as_ref())
         .with_daemon_grader_enabled(
             crate::live_gate::MayAct::resolve(config, dry_run, testing.enabled()).live_run(),
         )

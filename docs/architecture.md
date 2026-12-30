@@ -765,9 +765,13 @@ rules — is `docs/handover-watcher.md`; this section does
 not restate it.
 
 The Muse worker runs on the configured worker host over
-SSH, in a fresh clone there, with no container and no
-`freshcrab` binary on the host (it reports through the
-worktree's cargo run). The external watcher runs
+SSH, in a fresh clone there, with no daemon-spawned worker
+container and no `freshcrab` binary on the host (it reports
+through the worktree's cargo run). Spec-cleaner is a daemon
+step on every backend: the daemon cleans the branch specs in
+an isolated container from the configured image (typed spec
+files in, cleaned/diff/verdict out, no checkout mount, no
+network) and no worker variant runs it. The external watcher runs
 container-local with tools on PATH. A Muse worker cannot
 meter its own usage — its completion carries `tokens_*`
 and `model` as `null`, the daemon commits the observer's
@@ -1010,7 +1014,8 @@ daemon run with a real watcher is not covered.
    `Execution::Started`; the Muse and external
    `HandoverExecutor` (`src/handover.rs`) writes the handover file
    and returns `Started` the same way. The agent performs the
-   branch, bump, spec-cleaner, OBS build, rpmcrab and audit steps
+   branch, bump, OBS build, rpmcrab and audit steps (spec
+   cleaning is the daemon's isolated-container step at collect)
    following `worker/brief.md` and reports a completion file; it
    never files. Collect validates that completion against the
    verdict and the daemon's own gate recomputation before any
@@ -1229,7 +1234,8 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
 
 - Branch from the devel project; Factory takes submissions from devel only.
 - One `.changes` entry per package per SR, describing the net change.
-- spec-cleaner in full mode last; if its output is wrong,
+- Daemon spec-cleaner in full mode at collect, in its isolated
+  container; no worker variant runs it. If its output is wrong,
   fix spec-cleaner and apply its diff whole.
 - rpmcrab over the built RPMs: target 0 errors / 0 warnings. Findings
   are fixed at the cause. Info-severity findings stay informational.
@@ -1316,7 +1322,7 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   read into the hash-verified snapshot, and a listing
   spec/changes the snapshot did not read — a generated
   spec/changes — reads UNKNOWN, never a verdict on a partial
-  view), runs the pinned spec-cleaner over every spec, reads
+  view), runs the daemon spec-cleaner container over every spec, reads
   OBS build state through
   the gateway for `rpmspec`/`prep`/`build-summary`, and proves
   `branch-attestation` by the branch tree it read itself — a
@@ -1463,7 +1469,7 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   a spec source — unmatched generated output reads UNKNOWN.
   `parse-surface` records a note with unknown provenance: the
   parse evidence the stamp carries is the `rpmspec` build-cell
-  leg and the pinned spec-cleaner over every spec in the
+  leg and the daemon spec-cleaner container over every spec in the
   snapshot, and the note claims no parse of every spec in the
   listing beyond those legs.
   The `build-cycle` leg judges the target project's
@@ -1581,16 +1587,20 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   silently. The production adapter reads geectl's checked
   published-binary search leaf, whose completeness verdict
   decides whether absence is proven.
-  The spec-cleaner exec runs only the pinned image symlink
-  (off-image, with the symlink absent, the leg reads UNKNOWN,
-  never an unpinned tool resolved through PATH) with a
-  scrubbed environment, the staging dir as working
-  directory, and discarded stderr. A filing naming sibling
+  The spec-cleaner step runs only the configured image's
+  spec-cleaner by absolute path, in an isolated container
+  (`--pull=never`, `--network=none`, `--http-proxy=false`,
+  `--cap-drop=ALL`, `--security-opt=no-new-privileges`,
+  read-only root, tmpfs scratch, only the typed spec files
+  mounted): no image, no podman, or a failed container reads
+  UNKNOWN, never a host tool or a version check. The podman
+  client environment is scrubbed, the staging dir is its
+  working directory, and stderr is discarded. A filing naming sibling
   source packages beyond the branch package the gate binds
   stays UNJUDGED naming them: their legs were not
   daemon-computed and their trees are not stamp-bound, so no
   proven GREEN stamps over unjudged siblings. Collect still
-  requires all six steps attested as a completeness contract
+  requires all five steps attested as a completeness contract
   — a missing step blocks filing — but no claimed step
   proves a daemon-computable leg.
   `changelog-validate` also

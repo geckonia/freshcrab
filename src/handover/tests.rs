@@ -7,7 +7,7 @@ fn muse_agent() -> AgentSettings {
     AgentSettings {
         command: "opencode".to_string(),
         model: String::new(),
-        container_image: String::new(),
+        container_image: "localhost/freshcrab-worker:latest".to_string(),
         workdir_root: String::new(),
         max_run_secs: 6 * 60 * 60,
         backend: AgentBackend::Muse,
@@ -592,6 +592,15 @@ fn render_replaces_tools_and_old_step_7() {
     assert!(brief.contains("- Package: foo (instance default)"));
     assert!(brief.contains("/srv/freshcrab"));
     assert!(brief.contains("CARGO_PROFILE_DEV_DEBUG=0 cargo run"));
+    // Spec-cleaner is a daemon step: the SSH worker never
+    // runs it, mounts no checkout for it, and checks no host
+    // tool or version.
+    assert!(brief.contains("daemon cleans"));
+    assert!(brief.contains("never run it over SSH"));
+    assert!(!brief.contains("podman run"));
+    assert!(!brief.contains("spec-cleaner -i"));
+    assert!(!brief.contains("spec-cleaner --version"));
+    assert!(!brief.contains("<container-image-quoted>"));
     assert!(brief.contains("--target-dir '/srv/freshcrab/worktrees/freshcrab-muse-run-1/target'"));
     assert!(brief.contains("/srv/freshcrab/worktrees/freshcrab-muse-run-1"));
     // The heartbeat names the resolved queue path.

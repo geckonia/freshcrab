@@ -26614,7 +26614,7 @@ fn embedded_stamp_identity_keeps_wire_names() {
     let back: crate::live_executor::CompletionFile = serde_json::from_str(&text).unwrap();
     assert_eq!(back.identity, completion.identity);
     let legacy: crate::live_executor::CompletionFile = serde_json::from_str(
-        r#"{"run_id":"run1","package":"foo","steps":{"branch":true,"bump":true,"spec_cleaner":true,"obs_build":true,"rpmcrab":true,"adversarial_audit":true},"gate_stamp_tree":"t","branch_project":"home:alice:branches:foo","started_at":1,"finished_at":2,"log_tail":[]}"#,
+        r#"{"run_id":"run1","package":"foo","steps":{"branch":true,"bump":true,"obs_build":true,"rpmcrab":true,"adversarial_audit":true},"gate_stamp_tree":"t","branch_project":"home:alice:branches:foo","started_at":1,"finished_at":2,"log_tail":[]}"#,
     )
     .unwrap();
     assert!(legacy.identity.is_empty());

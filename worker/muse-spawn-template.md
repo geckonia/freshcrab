@@ -15,7 +15,7 @@ You are the update worker for freshcrab, running as a Muse subagent. You update 
 
 ## Venue
 
-All heavy work runs on the configured worker host, reached over the operator-configured SSH route. Clone fresh once into `{{data_dir}}/worktrees/freshcrab-muse-{{run_id}}/` and work there; the daemon creates no checkout for you. Run cargo, `gh`, `geectl`, `rpmcrab`, and `spec-cleaner` natively on the worker host. Push only via the operator-configured lease-guarded push helper, as the operator's configured git identity; verify author and committer from `git log` after the gate run and after the push. Never write a `Bearer <token>` literal in any file; construct auth headers at runtime.
+All heavy work runs on the configured worker host, reached over the operator-configured SSH route. Clone fresh once into `{{data_dir}}/worktrees/freshcrab-muse-{{run_id}}/` and work there; the daemon creates no checkout for you. Run cargo, `gh`, `geectl`, and `rpmcrab` natively on the worker host; spec-cleaner is a daemon step in its isolated container — never run spec-cleaner over SSH or on the host, as the brief's Tools via SSH section names. Push only via the operator-configured lease-guarded push helper, as the operator's configured git identity; verify author and committer from `git log` after the gate run and after the push. Never write a `Bearer <token>` literal in any file; construct auth headers at runtime.
 
 ## The brief
 

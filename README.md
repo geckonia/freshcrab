@@ -418,8 +418,8 @@ dependencies are distro-sourced to match the image's rpm. The
 image provides:
 
 - `rpmcrab` — the linter (`rpmcrab <rpm>`).
-- `spec-cleaner` — the spec cleaner
-  (`spec-cleaner -i --remove-groups --suse-copyright <spec>`).
+- `spec-cleaner` — the spec cleaner, run by the daemon alone
+  in an isolated container at collect; no worker variant runs it.
 - `geectl` — the OBS client.
 - `ocr` — the review grader (open-code-review).
 - opensuse-packaging-skill docs — at

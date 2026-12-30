@@ -5845,15 +5845,27 @@ pub(crate) fn can_leap_16_gitea_foo_files(
     }
 }
 
-/// Test double for the daemon spec-cleaner leg: the branch spec
-/// reads clean, so gate tests that are not about spec-cleaner do
-/// not exec the pinned tool. Forged-claim probes inject their own
-/// runner through `Worker::with_spec_cleaner_runner`.
+/// Test double for the daemon spec-cleaner step: the branch
+/// specs read clean, so gate tests that are not about
+/// spec-cleaner do not spawn the container. Forged-claim
+/// probes inject their own runner through
+/// `Worker::with_spec_cleaner_runner`.
 pub struct CleanSpecCleaner;
 
 impl crate::gates::SpecCleanerRunner for CleanSpecCleaner {
-    fn check(&self, _spec_name: &str, _spec_text: &str) -> crate::gates::CheckOutcome {
-        crate::gates::CheckOutcome::Pass
+    fn clean(&self, specs: &[crate::gates::SpecFileInput]) -> crate::gates::SpecCleanerOutcome {
+        crate::gates::SpecCleanerOutcome {
+            files: specs
+                .iter()
+                .map(|spec| crate::gates::CleanedSpecFile {
+                    name: spec.name.clone(),
+                    cleaned: spec.text.clone(),
+                    diff: String::new(),
+                    changed: false,
+                })
+                .collect(),
+            verdict: crate::gates::CheckOutcome::Pass,
+        }
     }
 }
 

@@ -1672,8 +1672,11 @@ pub(crate) const AGENT_KEYS: &[&str] = &[
 /// configured: `None`, and live mode keeps refusing. A present
 /// section requires a model, a container image, and a workdir
 /// root — unless `backend` is a handover backend (`muse`,
-/// `external`), which runs no container and prices nothing,
-/// so those three are optional and ignored there;
+/// `external`), for which the daemon spawns no worker
+/// container and prices nothing: model and workdir root are
+/// optional there, and both still require the container
+/// image (the daemon cleans specs in that image's isolated
+/// spec-cleaner container; no worker variant cleans);
 /// `auto` requires them like `opencode` does (it needs the
 /// opencode path available as a fallback). The model must have
 /// a price entry in `observer:` prices, or the spend cannot be
@@ -1765,8 +1768,10 @@ pub(crate) fn require_agent(
         Some(agent)
     };
     // The opencode path needs a priced model, a container image,
-    // and a workdir root; a handover backend needs none of the
-    // three (no container, no priced model) and ignores them.
+    // and a workdir root. A handover backend needs no priced
+    // model or workdir root; both still need the container
+    // image (the daemon cleans specs in that image's isolated
+    // spec-cleaner container; no worker variant cleans).
     let model = require_section_string(section, "model", "agent")?;
     // Trimmed before the required checks below: a whitespace-only
     // image or workdir is blank and rejected at load, instead of
@@ -1805,6 +1810,12 @@ pub(crate) fn require_agent(
                 "agent workdir_root: required when the agent: section is present".to_string(),
             ));
         }
+    }
+    if backend.is_handover() && container_image.is_empty() {
+        return Err(ConfigError(format!(
+            "agent container_image: required when backend is {} (the daemon cleans specs with that image's spec-cleaner in an isolated container; no worker variant cleans)",
+            backend.as_str()
+        )));
     }
     // The external backend's grader identity: the review
     // agent the verdict sidecar must name. Required when the
