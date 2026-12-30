@@ -8148,6 +8148,35 @@ fn notify_unknown_items_non_default_alias_links_nothing_and_dry_then_live_sends(
 }
 
 #[test]
+fn notify_unknown_items_respects_notify_trust_mode() {
+    let path = tmp_path("unknown-sweep-trust");
+    let mut store = Queue::open(&path).unwrap();
+    let (notifier, client) = test_notifier();
+    store.set_notifier(notifier);
+    seed_unknown_item(&mut store, "target repository is not project/package");
+    // Human notify trust: the sweep records nothing and sets
+    // no marker, so the item is not lost — it sweeps again
+    // once the mode allows sending.
+    store
+        .notifier()
+        .set_trust_mode(crate::config::TrustMode::Human);
+    assert_eq!(notify_unknown_items(&mut store, &live()).unwrap(), 0);
+    assert!(client.posted().is_empty());
+    assert!(store.unknown_items()[0].pending_reason.is_none());
+    assert!(store.unknown_items()[0].notified_reason.is_none());
+    // Audit notify trust: the sweep sends, marked as audit.
+    store
+        .notifier()
+        .set_trust_mode(crate::config::TrustMode::Audit);
+    assert_eq!(notify_unknown_items(&mut store, &live()).unwrap(), 1);
+    assert_eq!(client.posted().len(), 2);
+    assert!(client.posted()[0].1.contains("[audit]"));
+    assert!(client.posted()[0].1.contains("needs human review"));
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
 fn notify_expired_cooldowns_sweeps_once_and_saves() {
     let path = tmp_path("cooldown-sweep");
     let mut store = Queue::open(&path).unwrap();
