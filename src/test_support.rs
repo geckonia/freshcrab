@@ -2718,6 +2718,14 @@ pub struct FakeObsGateway {
     /// (a gone devel package) while another is present pin the
     /// NotFound here instead of failing every listing.
     pub source_files_err_by_key: BTreeMap<(String, String), GeectlError>,
+    /// Listing answers `source_files` pops in call order
+    /// before the canned listing: `Some(err)` fails that
+    /// read, `None` falls through. Tests that need a read
+    /// to fail only on a later re-read of one filing (the
+    /// stamp check, then the post-parity pin bracket) pin
+    /// the sequence here.
+    pub source_files_err_sequence:
+        std::cell::RefCell<std::collections::VecDeque<Option<GeectlError>>>,
     /// Tree listings by (project, package, revision), checked
     /// before `source_files`: tests that need the listing at the
     /// reviewed revision to differ from the current one pin it
@@ -3013,6 +3021,7 @@ impl FakeObsGateway {
             source_files: Ok(BTreeMap::new()),
             source_files_by_key: BTreeMap::new(),
             source_files_err_by_key: BTreeMap::new(),
+            source_files_err_sequence: std::cell::RefCell::new(std::collections::VecDeque::new()),
             source_files_by_rev: BTreeMap::new(),
             source_srcmd5: Some(TEST_SOURCE_SRCMD5.to_string()),
             source_srcmd5_sequence: std::cell::RefCell::new(std::collections::VecDeque::new()),
@@ -3888,6 +3897,9 @@ impl ObsGateway for FakeObsGateway {
         let hook = self.source_files_hook.borrow().clone();
         if let Some(hook) = hook {
             hook();
+        }
+        if let Some(Some(err)) = self.source_files_err_sequence.borrow_mut().pop_front() {
+            return Err(err);
         }
         if let Some(err) = self
             .source_files_err_by_key
