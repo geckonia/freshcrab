@@ -233,6 +233,13 @@ struct BrokerAuth {
     /// `None` outer is unlatched, `Some(None)` is a rejection
     /// with no recorded generation (fails closed).
     latched: Option<Option<String>>,
+    /// The Gitea counterpart: a rejected Gitea token bound
+    /// to its credential generation, same shape as `latched`.
+    /// Separate so the slot itself refuses only
+    /// Gitea-presenting operations; the boundary sync still
+    /// trips the daemon breaker on it. The fingerprint
+    /// covers both backends, so one rotation releases both.
+    gitea_latched: Option<Option<String>>,
     /// Bumped on every latch transition, so a snapshot-clear
     /// or a breaker sync can tell a newer rejection from the
     /// one it already judged.
@@ -253,6 +260,7 @@ impl std::fmt::Debug for BrokerAuth {
             .field("generation", &self.generation)
             .field("generation_stamp", &self.generation_stamp)
             .field("latched", &self.latched)
+            .field("gitea_latched", &self.gitea_latched)
             .field("epoch", &self.epoch)
             .field("resolver", &self.resolver.is_some())
             .finish()
@@ -359,14 +367,22 @@ impl BrokerState {
         let stamp = GenerationStamp {
             sequence: auth.sequence,
         };
-        if auth
-            .latched
-            .as_ref()
-            .is_some_and(|latched| latched.as_deref().is_some_and(|bound| bound != generation))
-        {
-            auth.latched = None;
-            auth.epoch += 1;
+        let mut released = 0;
+        let BrokerAuth {
+            latched,
+            gitea_latched,
+            ..
+        } = &mut *auth;
+        for slot in [latched, gitea_latched] {
+            if slot
+                .as_ref()
+                .is_some_and(|latched| latched.as_deref().is_some_and(|bound| bound != generation))
+            {
+                *slot = None;
+                released += 1;
+            }
         }
+        auth.epoch += released;
         auth.generation = Some(generation.to_string());
         auth.generation_stamp = stamp;
         auth.resolver = resolver;
@@ -442,6 +458,21 @@ impl BrokerState {
     }
 
     fn trip_auth_latch_locked(auth: &mut BrokerAuth, generation: Option<&str>) -> u64 {
+        let published = auth.generation.clone();
+        if Self::trip_slot_locked(&mut auth.latched, published.as_deref(), generation) {
+            auth.epoch += 1;
+        }
+        auth.epoch
+    }
+
+    /// One latch slot's trip transition, shared by the OBS
+    /// and Gitea slots so their binding rules cannot drift.
+    /// Returns whether the epoch bumps.
+    fn trip_slot_locked(
+        slot: &mut Option<Option<String>>,
+        published: Option<&str>,
+        generation: Option<&str>,
+    ) -> bool {
         // An unknown-generation latch fails closed against
         // every generation until cleared: a bound rejection
         // never downgrades it to that generation, or a later
@@ -449,36 +480,27 @@ impl BrokerState {
         // proven to bind the rotated-away credential. A fresh
         // unknown rejection still bumps the epoch, so a probe
         // clear cannot erase it.
-        if matches!(auth.latched, Some(None)) && generation.is_some() {
-            // The bound rejection is fresh evidence beside
-            // the unknown latch: bump the epoch so a clear
-            // proved against a pre-rejection snapshot cannot
-            // erase it, and the boundary sync re-arms.
-            auth.epoch += 1;
-            return auth.epoch;
+        if matches!(slot, Some(None)) && generation.is_some() {
+            return true;
         }
         // The standing latch binds unless it is proven stale
         // against the published generation; the incoming
         // rejection binds only when it is proven current (or
         // carries no generation and fails closed).
-        let standing_binds = match &auth.latched {
+        let standing_binds = match slot {
             None => false,
             Some(None) => true,
-            Some(Some(bound)) => auth
-                .generation
-                .as_deref()
-                .is_none_or(|published| published == bound),
+            Some(Some(bound)) => published.is_none_or(|published| published == bound),
         };
         let incoming_binds = match generation {
             None => true,
-            Some(bound) => auth.generation.as_deref() == Some(bound),
+            Some(bound) => published == Some(bound),
         };
         if standing_binds && !incoming_binds {
-            return auth.epoch;
+            return false;
         }
-        auth.latched = Some(generation.map(str::to_string));
-        auth.epoch += 1;
-        auth.epoch
+        *slot = Some(generation.map(str::to_string));
+        true
     }
 
     /// Latch `generation` only when no latch stands: the
@@ -522,8 +544,13 @@ impl BrokerState {
         if auth.epoch != snapshot.epoch {
             return None;
         }
-        if auth.latched.is_some() {
+        // The probe proved the credential generation; the
+        // Gitea latch releases with the OBS one so recovery
+        // is one bounded re-presentation that re-latches if
+        // the token is still rejected, never a retry loop.
+        if auth.latched.is_some() || auth.gitea_latched.is_some() {
             auth.latched = None;
+            auth.gitea_latched = None;
             auth.epoch += 1;
         }
         Some(auth.epoch)
@@ -535,6 +562,45 @@ impl BrokerState {
     pub fn auth_latched(&self) -> bool {
         let auth = self.auth();
         match &auth.latched {
+            None => false,
+            Some(None) => true,
+            Some(Some(bound)) => auth
+                .generation
+                .as_deref()
+                .is_none_or(|generation| generation == bound),
+        }
+    }
+
+    /// Latch a Gitea rejection bound to the generation its
+    /// resolved credential presented, mirroring
+    /// [`BrokerState::trip_auth_latch_for_resolved`] for the
+    /// Gitea slot: an unknown-generation latch fails closed
+    /// and is never downgraded, a late rejection bound to a
+    /// rotated-away generation never overwrites a refusal
+    /// binding the published generation.
+    pub fn trip_gitea_auth_latch_for_resolved(&self, resolved: &ResolvedGeneration) {
+        let mut auth = self.auth();
+        if let Some(generation) = &resolved.generation
+            && resolved.stamp >= auth.generation_stamp
+        {
+            auth.generation = Some(generation.clone());
+            auth.generation_stamp = resolved.stamp;
+        }
+        let published = auth.generation.clone();
+        if Self::trip_slot_locked(
+            &mut auth.gitea_latched,
+            published.as_deref(),
+            resolved.generation.as_deref(),
+        ) {
+            auth.epoch += 1;
+        }
+    }
+
+    /// Whether the Gitea latch refuses the currently
+    /// published generation.
+    pub fn gitea_auth_latched(&self) -> bool {
+        let auth = self.auth();
+        match &auth.gitea_latched {
             None => false,
             Some(None) => true,
             Some(Some(bound)) => auth
@@ -584,34 +650,47 @@ impl BrokerState {
         // rotation back re-mirrors at that sync.
         let mirror = mirror.filter(|mirror| *mirror == current);
         let mut auth = self.auth();
-        match &auth.latched {
-            None => match mirror {
-                Some(mirror) => {
-                    auth.latched = Some(Some(mirror.to_string()));
-                    auth.epoch += 1;
-                    AuthLatchSync::MirroredRejected { epoch: auth.epoch }
-                }
-                None => AuthLatchSync::Unlatched { epoch: auth.epoch },
-            },
-            Some(None) => AuthLatchSync::CurrentRejected { epoch: auth.epoch },
-            Some(Some(bound)) if bound == current => {
-                AuthLatchSync::CurrentRejected { epoch: auth.epoch }
+        // Both slots judge: a current Gitea rejection reports
+        // like a current OBS one, so the breaker trips and
+        // its probe interval bounds re-presentation. Without
+        // this a Gitea-only latch reads unlatched here and
+        // the next routine successful poll clear releases
+        // it, re-presenting the rejected token every cycle.
+        let slot_current = |slot: &Option<Option<String>>| match slot {
+            None => false,
+            Some(None) => true,
+            Some(Some(bound)) => {
+                bound == current
+                    || (auth.generation.as_deref() == Some(bound.as_str())
+                        && stamp < auth.generation_stamp)
             }
-            Some(Some(bound))
-                if auth.generation.as_deref() == Some(bound.as_str())
-                    && stamp < auth.generation_stamp =>
-            {
-                AuthLatchSync::CurrentRejected { epoch: auth.epoch }
+        };
+        if slot_current(&auth.latched) || slot_current(&auth.gitea_latched) {
+            return AuthLatchSync::CurrentRejected { epoch: auth.epoch };
+        }
+        // No current rejection: stale slots release, the
+        // breaker mirror installs into the OBS slot.
+        let mut released = false;
+        let BrokerAuth {
+            latched,
+            gitea_latched,
+            ..
+        } = &mut *auth;
+        for slot in [latched, gitea_latched] {
+            if slot.is_some() {
+                *slot = None;
+                released = true;
             }
-            Some(Some(_)) => {
-                auth.latched = mirror.map(|mirror| Some(mirror.to_string()));
-                auth.epoch += 1;
-                if mirror.is_some() {
-                    AuthLatchSync::MirroredRejected { epoch: auth.epoch }
-                } else {
-                    AuthLatchSync::StaleReleased { epoch: auth.epoch }
-                }
-            }
+        }
+        if let Some(mirror) = mirror {
+            auth.latched = Some(Some(mirror.to_string()));
+            auth.epoch += 1;
+            AuthLatchSync::MirroredRejected { epoch: auth.epoch }
+        } else if released {
+            auth.epoch += 1;
+            AuthLatchSync::StaleReleased { epoch: auth.epoch }
+        } else {
+            AuthLatchSync::Unlatched { epoch: auth.epoch }
         }
     }
 }
@@ -1938,15 +2017,14 @@ pub fn call_at(socket: &Path, token: &str, op: &BrokerOp) -> Result<serde_json::
 /// URL, and none returns credential material to the worker.
 pub struct GeectlBrokerOps {
     workdir_host: PathBuf,
-    /// Latched on the first authentication failure: a broken
-    /// daemon credential must not turn a looping worker into
-    /// repeated authenticated requests against OBS. Later
-    /// operations refuse locally, without touching the network.
-    auth_failed: bool,
-    /// The daemon-wide gate/auth state: the auth latch here
-    /// is daemon-shared, so one broker's rejection (or the
-    /// daemon breaker's trip) stops every running broker
-    /// presenting the credential, not only this run's.
+    /// The daemon-wide gate/auth state: the auth latches here
+    /// are daemon-shared and bound to the credential
+    /// generation, so one broker's rejection (or the daemon
+    /// breaker's trip) stops every running broker presenting
+    /// the credential, and a rotation or breaker clear
+    /// releases every broker again. No per-broker latch: a
+    /// local boolean never resets and would refuse forever
+    /// after the credential is fixed.
     state: Arc<BrokerState>,
 }
 
@@ -1958,7 +2036,6 @@ impl GeectlBrokerOps {
     pub fn with_state(workdir_host: PathBuf, state: Arc<BrokerState>) -> Self {
         Self {
             workdir_host,
-            auth_failed: false,
             state,
         }
     }
@@ -2021,17 +2098,48 @@ impl GeectlBrokerOps {
 
 /// Record an OBS authentication failure for the broker latch
 /// and render the error for the worker. Only OBS authentication
-/// latches: a Gitea transport credential problem must not
-/// refuse later pure OBS operations whose credential is fine,
-/// so git-transport errors never pass through here.
+/// latches the OBS slot: a Gitea transport credential problem
+/// latches its own slot, so git-transport errors pass through
+/// [`note_gitea_auth`] or [`note_transport_auth`] instead.
 fn note_obs_auth(auth_failed: &std::cell::Cell<bool>, error: geectl::error::GeectlError) -> String {
+    note_auth(auth_failed, &error);
+    error.to_string()
+}
+
+/// Record a Gitea authentication failure for the Gitea latch:
+/// a rejected token is presented once, then Gitea-presenting
+/// operations refuse locally until the credential rotates or
+/// the breaker clears, instead of a looping worker
+/// re-presenting it until the run deadline.
+fn note_gitea_auth(
+    gitea_failed: &std::cell::Cell<bool>,
+    error: geectl::error::GeectlError,
+) -> String {
+    note_auth(gitea_failed, &error);
+    error.to_string()
+}
+
+/// Record a checkout/commit authentication failure: the
+/// operation presents both credentials and the error kind
+/// does not attribute it to one side, so both slots latch
+/// (fail closed) rather than neither.
+fn note_transport_auth(
+    auth_failed: &std::cell::Cell<bool>,
+    gitea_failed: &std::cell::Cell<bool>,
+    error: geectl::error::GeectlError,
+) -> String {
+    note_auth(auth_failed, &error);
+    note_auth(gitea_failed, &error);
+    error.to_string()
+}
+
+fn note_auth(failed: &std::cell::Cell<bool>, error: &geectl::error::GeectlError) {
     if matches!(
         error.kind(),
         geectl::error::ErrorKind::AuthFailed | geectl::error::ErrorKind::MissingCredentials
     ) {
-        auth_failed.set(true);
+        failed.set(true);
     }
-    error.to_string()
 }
 
 /// The SSH-only policy at the broker's resolution boundary:
@@ -2208,17 +2316,18 @@ fn gitea_token(
     scope: &BrokerScope,
     file_config: &geectl::config::Config,
     url: &str,
+    gitea_failed: &std::cell::Cell<bool>,
 ) -> Result<Option<geectl::auth::Credentials>, String> {
     let plain_token = |url: &str| {
         geectl::auth::EnvGiteaAuth::credentials_for_url_optional(url, url, &file_config.instances)
-            .map_err(|e| e.to_string())
+            .map_err(|e| note_gitea_auth(gitea_failed, e))
     };
     if scope.instance_alias_configured {
         match geectl::auth::EnvGiteaAuth::credentials_for_instance_optional(
             &scope.instance_alias,
             &file_config.instances,
         )
-        .map_err(|e| e.to_string())?
+        .map_err(|e| note_gitea_auth(gitea_failed, e))?
         {
             Some(token) => Ok(Some(token)),
             // A configured default alias with only the plain
@@ -2240,13 +2349,14 @@ fn gitea_token(
 /// synthesized) — never the plain credential for another
 /// instance. A token that does not cover the server-derived
 /// scmsync clone URL is dropped rather than presented out of
-/// scope. Failures here are git-transport failures: they
-/// never latch the broker (see `note_obs_auth`).
+/// scope. Authentication failures here latch the Gitea
+/// slot (see `note_gitea_auth`), never the OBS slot.
 fn gitea_transport(
     scope: &BrokerScope,
     scmsync: Option<&str>,
     file_config: &geectl::config::Config,
     gitea_url: Option<&str>,
+    gitea_failed: &std::cell::Cell<bool>,
 ) -> Result<Option<GiteaTransport>, String> {
     let Some(scmsync) = scmsync else {
         return Ok(None);
@@ -2259,7 +2369,7 @@ fn gitea_transport(
     let url = gitea_url
         .map(str::to_string)
         .unwrap_or_else(|| geectl::config::DEFAULT_GITEA_URL.to_string());
-    let token = gitea_token(scope, file_config, &url)?
+    let token = gitea_token(scope, file_config, &url, gitea_failed)?
         .filter(|_| token_covers_clone_url(&url, &destination.clone_url));
     let key = if scope.instance_alias_configured {
         // Geectl's per-instance key resolution falls back to
@@ -2271,7 +2381,7 @@ fn gitea_transport(
             &scope.instance_alias,
             &file_config.instances,
         )
-        .map_err(|e| e.to_string())?
+        .map_err(|e| note_gitea_auth(gitea_failed, e))?
         {
             Some((key, descriptor))
                 if descriptor.effective_scope().is_plain() && !plain_scope_allowed(scope) =>
@@ -2286,7 +2396,7 @@ fn gitea_transport(
         use geectl::auth::AuthProvider;
         geectl::auth::GiteaSshKey
             .credentials()
-            .map_err(|e| e.to_string())?
+            .map_err(|e| note_gitea_auth(gitea_failed, e))?
     };
     Ok(transport_from_credentials(token, key, url))
 }
@@ -2677,18 +2787,50 @@ impl BrokerOps for GeectlBrokerOps {
         // operations itself, so no caller can reach geectl
         // with an unauthorized operation.
         authorize_at(scope, op, self.state.gate())?;
-        if self.auth_failed || self.state.auth_latched() {
-            return Err(
-                "broker authentication failed earlier; refusing further OBS operations without presenting the credential again"
-                    .to_string(),
-            );
+        if let Some(refusal) = self.auth_refusal(scope, op) {
+            return Err(refusal);
         }
         let auth_failed = std::cell::Cell::new(false);
-        self.execute_inner(scope, op, &auth_failed)
+        let result = self.execute_inner(scope, op, &auth_failed);
+        // The guarded OBS client notes rejections on this
+        // long-lived broker thread; drain the note with the
+        // operation that noted it. Cross-operation refusal
+        // is the generation-bound daemon latch, so a stale
+        // note must not refuse a rotated credential through
+        // the guard forever.
+        let _ = crate::error::take_auth_rejection();
+        result
     }
 }
 
 impl GeectlBrokerOps {
+    /// The local refusal for a latched credential, if any:
+    /// the OBS latch refuses every operation (each resolves
+    /// the OBS credential first), the Gitea latch only
+    /// checkout, commit and the Gitea stamp read — including
+    /// an OBS-backend checkout/commit, which presents no
+    /// token but fails closed rather than guessing the
+    /// backend before the server read. Pure OBS operations
+    /// are unaffected by the Gitea latch.
+    fn auth_refusal(&self, scope: &BrokerScope, op: &BrokerOp) -> Option<String> {
+        if self.state.auth_latched() {
+            return Some(
+                "broker authentication failed earlier; refusing further OBS operations without presenting the credential again"
+                    .to_string(),
+            );
+        }
+        let presents_gitea = matches!(op, BrokerOp::Checkout | BrokerOp::Commit { .. })
+            || (matches!(op, BrokerOp::GateStampIdentity { .. })
+                && scope.arm == BrokerArm::LeapGitea);
+        if presents_gitea && self.state.gitea_auth_latched() {
+            return Some(
+                "broker Gitea authentication failed earlier; refusing further Gitea operations without presenting the token again"
+                    .to_string(),
+            );
+        }
+        None
+    }
+
     fn execute_inner(
         &mut self,
         scope: &BrokerScope,
@@ -2738,14 +2880,26 @@ impl GeectlBrokerOps {
     ) -> Result<serde_json::Value, String> {
         let resolved = self.state.resolve_credential_generation();
         let auth_failed = std::cell::Cell::new(false);
-        let result = self.execute_with_client(scope, op, execution, &auth_failed);
+        let gitea_failed = std::cell::Cell::new(false);
+        let result = self.execute_with_client(scope, op, execution, &auth_failed, &gitea_failed);
+        // Daemon-shared: every other running broker refuses
+        // locally from here, and the daemon breaker reads
+        // the same latch. Both slots bind the generation
+        // actually presented, so rotation releases them.
         if auth_failed.get() {
-            self.auth_failed = true;
-            // Daemon-shared: every other running broker
-            // refuses locally from here, and the daemon
-            // breaker reads the same latch.
             self.state.trip_auth_latch_for_resolved(&resolved);
         }
+        if gitea_failed.get() {
+            // The Gitea credential resolves inside the arms,
+            // after the OBS generation capture: recompute
+            // after presentation so a rotation in that window
+            // binds the generation actually presented (or a
+            // newer one, failing closed), never the stale
+            // capture a publish would release.
+            let resolved = self.state.resolve_credential_generation();
+            self.state.trip_gitea_auth_latch_for_resolved(&resolved);
+        }
+        let _ = crate::error::take_auth_rejection();
         result
     }
 
@@ -2753,7 +2907,6 @@ impl GeectlBrokerOps {
     /// to the generation recomputed after the attempt.
     fn latch_resolved_auth_failure(&mut self) {
         let resolved = self.state.resolve_credential_generation();
-        self.auth_failed = true;
         self.state.trip_auth_latch_for_resolved(&resolved);
     }
 
@@ -2767,6 +2920,7 @@ impl GeectlBrokerOps {
         op: &BrokerOp,
         execution: &ScopedExecution,
         auth_failed: &std::cell::Cell<bool>,
+        gitea_failed: &std::cell::Cell<bool>,
     ) -> Result<serde_json::Value, String> {
         let client = execution.client;
         let instance_url = execution.instance_url;
@@ -2869,14 +3023,16 @@ impl GeectlBrokerOps {
                 // for the stamped instance and that destination,
                 // and the landed record is verified against it.
                 // This OBS read is also the latch gate: an OBS
-                // authentication failure latches here, while the
-                // checkout's own git-transport failures do not.
+                // authentication failure latches here, and the
+                // checkout's own transport auth failure latches
+                // both slots (see `note_transport_auth`).
                 let expected_scmsync = server_scmsync(client, scope, auth_failed)?;
                 let transport = gitea_transport(
                     scope,
                     expected_scmsync.as_deref(),
                     execution.file_config,
                     execution.config.gitea_url.as_deref(),
+                    gitea_failed,
                 )?;
                 let auth = transport.as_ref().map(|t| geectl::working_copy::GiteaAuth {
                     token: t.token.as_ref(),
@@ -2892,7 +3048,7 @@ impl GeectlBrokerOps {
                     auth.as_ref(),
                     &live(),
                 )
-                .map_err(|e| e.to_string())?
+                .map_err(|e| note_transport_auth(auth_failed, gitea_failed, e))?
                 .ok_or_else(|| "checkout returned no working copy in live mode".to_string())?;
                 if wc.project != branch || wc.package != package {
                     return Err(format!(
@@ -2940,7 +3096,7 @@ impl GeectlBrokerOps {
                 verify_contained_dir(&self.workdir_host, &path.join(".git"))?;
                 verify_git_dir(&path)?;
                 let mut wc = geectl::working_copy::open_for(client.as_obs(), &path)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| note_obs_auth(auth_failed, e))?;
                 if wc.project != branch || wc.package != package {
                     return Err(format!(
                         "checkout record names {}/{} instead of the stamped {branch}/{package}; refusing to commit",
@@ -2971,8 +3127,8 @@ impl GeectlBrokerOps {
                 // server's scmsync for the stamped branch
                 // package, because every one of them lives in
                 // worker-writable state. This OBS read is the
-                // latch gate; the commit's own git-transport
-                // failures do not latch the broker.
+                // latch gate; the commit's own transport auth
+                // failure latches both slots.
                 let expected_scmsync = server_scmsync(client, scope, auth_failed)?;
                 let backend_matches = matches!(
                     (&expected_scmsync, wc.backend),
@@ -3000,6 +3156,7 @@ impl GeectlBrokerOps {
                     expected_scmsync.as_deref(),
                     execution.file_config,
                     execution.config.gitea_url.as_deref(),
+                    gitea_failed,
                 )?;
                 let auth = transport.as_ref().map(|t| geectl::working_copy::GiteaAuth {
                     token: t.token.as_ref(),
@@ -3025,7 +3182,7 @@ impl GeectlBrokerOps {
                     &live(),
                     geectl::obs::DevelGuardBypass::Enforce,
                 )
-                .map_err(|e| e.to_string())?
+                .map_err(|e| note_transport_auth(auth_failed, gitea_failed, e))?
                 .ok_or_else(|| "commit returned no report in live mode".to_string())?;
                 Ok(serde_json::json!({
                     "files": report.files,
@@ -3324,7 +3481,7 @@ impl GeectlBrokerOps {
                             .gitea_url
                             .clone()
                             .unwrap_or_else(|| geectl::config::DEFAULT_GITEA_URL.to_string());
-                        match gitea_token(scope, execution.file_config, &url) {
+                        match gitea_token(scope, execution.file_config, &url, gitea_failed) {
                             Ok(Some(token)) => {
                                 match geectl::gitea::GiteaClient::with_base(
                                     execution.http,
@@ -3337,15 +3494,26 @@ impl GeectlBrokerOps {
                                             &fork.repo,
                                             &fork.branch,
                                             &mut || {
-                                                gitea.branch_head(
-                                                    &fork.owner,
-                                                    &fork.repo,
-                                                    &fork.branch,
-                                                )
+                                                gitea
+                                                    .branch_head(
+                                                        &fork.owner,
+                                                        &fork.repo,
+                                                        &fork.branch,
+                                                    )
+                                                    .inspect_err(|e| {
+                                                        // Latch like
+                                                        // every Gitea
+                                                        // presentation;
+                                                        // the capture
+                                                        // carries the
+                                                        // error itself.
+                                                        note_auth(gitea_failed, e);
+                                                    })
                                             },
                                         )
                                     }
                                     Err(e) => {
+                                        note_auth(gitea_failed, &e);
                                         crate::gate_identity::StampIdentityCapture::unproven(
                                             format!(
                                                 "cannot build the Gitea client for the stamp identity read: {e}"
