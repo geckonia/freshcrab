@@ -116,6 +116,7 @@ pub fn dashboard_from_state(state: &StateDto) -> DashboardSnapshot {
             incoming_total: state.snapshot.incoming_total,
             incoming_warnings: state.snapshot.incoming_warnings.clone(),
             incoming_last_poll_unix: state.snapshot.incoming_last_poll_unix,
+            incoming_arms_scanned: state.snapshot.incoming_arms_scanned,
         }),
         budget: Arc::new(BudgetTake {
             snapshot: state.budget.snapshot.clone(),
@@ -379,6 +380,28 @@ pub fn route_html(
         );
     }
     queue_warnings.extend(snapshot.incoming_warnings.iter().cloned());
+    // Never-polled and stale are banner facts, not a silent
+    // empty queue: the poll stamp distinguishes them from
+    // polled-empty. The kill switch and the off switch
+    // already banner their own line, so neither repeats here.
+    let now = now_unix();
+    if state.config_view.incoming_poll && !config.kill_switch {
+        if snapshot.incoming_last_poll_unix == 0 {
+            queue_warnings.push(
+                "incoming queue has never polled: OBS and GitHub queue items are not watched yet"
+                    .to_string(),
+            );
+        } else if config.planner.poll_interval_seconds > 0
+            && now.saturating_sub(snapshot.incoming_last_poll_unix)
+                > config.planner.poll_interval_seconds.saturating_mul(2)
+        {
+            queue_warnings.push(format!(
+                "incoming queue poll is stale: last polled {} ago across {} arm(s)",
+                duration_text(now.saturating_sub(snapshot.incoming_last_poll_unix)),
+                snapshot.incoming_arms_scanned
+            ));
+        }
+    }
     let banner = operator_banner(
         config.kill_switch,
         state.config_view.config_error.as_deref(),
@@ -392,7 +415,7 @@ pub fn route_html(
         config.planner.poll_interval_seconds,
         state.instances.warning.as_deref(),
         state.instances.stale,
-        now_unix(),
+        now,
         // The cycle tab's own section states cycle and poll.
         !(request.path == "/" && ListQuery::from_dashboard(&request.query).tab == Some("cycle")),
         &queue_warnings,
@@ -1334,11 +1357,23 @@ fn render_queue(
          <p id=\"queue-count\" tabindex=\"-1\">{shown} of {total} shown (page {page})</p>\n",
         utc_time(&snapshot.snapshot_at.to_string())
     ));
+    out.push_str(&format!("<p>{}</p>\n", incoming_poll_line(snapshot, now)));
     out.push_str("<p><small>Scroll horizontally for more columns. Expand Updated for queue details.</small></p>\
         <div class=\"overflow-auto\" tabindex=\"0\" role=\"region\" aria-label=\"Queue items\">\
         <table class=\"striped\"><thead><tr><th>Handle</th><th>Version / Title</th><th>State</th><th>Phase / Ask</th><th>Updated</th></tr></thead>\n<tbody>\n");
     for row in &page_rows {
-        let key = escape_html(&row_href(row));
+        let href = row_href(row);
+        let key = escape_html(href.as_deref().unwrap_or(&row.handle));
+        // A row with no page here and no forge page renders
+        // its handle plain: a wrong link is worse than none.
+        let handle = match &href {
+            Some(url) => format!(
+                "<a href=\"{}\">{}</a>",
+                escape_html(url),
+                escape_html(&row.handle)
+            ),
+            None => escape_html(&row.handle),
+        };
         let age = escape_html(&age_text(&row.updated_at, now));
         let version = match row.entry_index {
             Some(index) => format!(
@@ -1349,13 +1384,12 @@ fn render_queue(
             None => escape_html(&row.title),
         };
         out.push_str(&format!(
-            "<tr data-row-key=\"{key}\"><td translate=\"no\"><a href=\"{key}\">{}</a><br><small>{} {}</small></td>\
+            "<tr data-row-key=\"{key}\"><td translate=\"no\">{handle}<br><small>{} {}</small></td>\
              <td>{version}</td><td><strong class=\"badge\">{}</strong>{}{}</td>\
              <td>{}<br><small>{}</small></td>\
              <td><details data-disclosure=\"queue-details\"><summary aria-label=\"{age} — time and queue details for {}\">{age}</summary>\
              <dl><dt>Updated (UTC)</dt><dd>{}</dd><dt>Kind</dt><dd>{}</dd><dt>Priority</dt><dd>{}{}</dd>\
              <dt>Lock</dt><dd>{}</dd><dt>Cooldown</dt><dd>{}</dd><dt>Grace</dt><dd>{}</dd></dl></details></td></tr>\n",
-            escape_html(&row.handle),
             escape_html(row.queue),
             escape_html(&row.instance),
             escape_html(&row.state),
@@ -1407,26 +1441,62 @@ fn render_queue(
     out.push_str("</p>\n");
 }
 
-/// The item-page link for one row: entries link by package,
-/// records by ref, each with the instance.
-fn row_href(row: &QueueRow) -> String {
-    if let Some(url) = &row.external_url {
-        // An incoming escalation has no item page here:
-        // the human acts on the forge.
-        return url.clone();
-    }
-    if row.is_record {
+/// The incoming poll's health line for the queue and
+/// escalated tabs: when it last ran, the arms it scanned,
+/// and the retained window the snapshot serves — so
+/// never-polled, stale, polled-empty, and a cut serving
+/// window each read as themselves, never as the whole
+/// queue.
+fn incoming_poll_line(snapshot: &QueueSnapshot, now: u64) -> String {
+    let poll = if snapshot.incoming_last_poll_unix == 0 {
+        "Incoming queue has never polled".to_string()
+    } else {
         format!(
-            "/item?kind=review&ref={}&instance={}",
-            encode_query_value(&row.handle),
-            encode_query_value(&row.instance),
+            "Incoming queue last polled {} ago across {} arm(s)",
+            duration_text(now.saturating_sub(snapshot.incoming_last_poll_unix)),
+            snapshot.incoming_arms_scanned
+        )
+    };
+    if snapshot.incoming_total > snapshot.incoming.len() {
+        format!(
+            "{poll}; showing the newest {} of {} incoming escalations (the oldest retained are not listed).",
+            snapshot.incoming.len(),
+            snapshot.incoming_total
         )
     } else {
         format!(
+            "{poll}; {} incoming escalation(s) retained.",
+            snapshot.incoming_total
+        )
+    }
+}
+
+/// The item-page link for one row: entries link by package,
+/// records by ref, each with the instance. An incoming row
+/// links only its forge page; with none named it links
+/// nothing — it is neither entry nor record, so the entry
+/// branch would name a wrong updater item page.
+fn row_href(row: &QueueRow) -> Option<String> {
+    if let Some(url) = &row.external_url {
+        // An incoming escalation has no item page here:
+        // the human acts on the forge.
+        return Some(url.clone());
+    }
+    if row.queue == "incoming" {
+        return None;
+    }
+    if row.is_record {
+        Some(format!(
+            "/item?kind=review&ref={}&instance={}",
+            encode_query_value(&row.handle),
+            encode_query_value(&row.instance),
+        ))
+    } else {
+        Some(format!(
             "/item?kind=updater&package={}&instance={}",
             encode_query_value(&row.handle),
             encode_query_value(&row.instance),
-        )
+        ))
     }
 }
 
@@ -1559,9 +1629,12 @@ fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
     // everything the acting login owns that the poll found,
     // beside the entries and records.
     let incoming = &snapshot.incoming;
+    // The header counts the retained incoming total, not
+    // the served window; the poll line below discloses the
+    // cut when the window is partial.
     let mut out = format!(
         "<h2>Escalated (store-read): {}</h2>\n",
-        entries.len() + records.len() + batches.len() + incoming.len()
+        entries.len() + records.len() + batches.len() + snapshot.incoming_total
     );
     if entries.is_empty() && records.is_empty() && batches.is_empty() && incoming.is_empty() {
         out.push_str("<p>none escalated</p>\n");
@@ -1614,10 +1687,11 @@ fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
         ));
     }
     for escalation in incoming {
-        let link = freshcrab::notify::submission_url(
+        let link = freshcrab::notify::incoming_external_url(
             &escalation.reference,
             &escalation.instance,
             &escalation.instance_url,
+            escalation.external_url.as_deref(),
         );
         let handle = match &link {
             Some(url) => format!(
@@ -1634,13 +1708,10 @@ fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
         ));
     }
     out.push_str("</ul>\n");
-    if snapshot.incoming_total > incoming.len() {
-        out.push_str(&format!(
-            "<p>Showing the newest {} of {} incoming escalations.</p>\n",
-            incoming.len(),
-            snapshot.incoming_total
-        ));
-    }
+    out.push_str(&format!(
+        "<p>{}</p>\n",
+        incoming_poll_line(snapshot, now_unix())
+    ));
     out
 }
 

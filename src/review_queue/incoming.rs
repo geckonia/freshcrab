@@ -43,8 +43,11 @@
 //! a bucket request when the request first appears, whatever
 //! the notification's read state. Per-poll caps bound a first
 //! poll over a long-standing queue: excess findings stay
-//! unseen and escalate on later polls instead of flooding
-//! one run.
+//! unseen — or, for a comment list already read, pending —
+//! and escalate on later polls instead of flooding one run.
+//! Deferred work is never dropped and never marked seen: a
+//! finding the budget cannot record remains re-readable by
+//! the next poll, and the deferral banners in the UI.
 
 use super::*;
 use crate::sources::github::GitHubSource;
@@ -85,9 +88,11 @@ const MAX_RETAINED_ESCALATIONS: usize = 1000;
 /// unread list they arrived on.
 const MAX_SEEN_KEYS: usize = 5000;
 
-/// The comment checks retained as pending. A pending check
-/// whose instance leaves the configuration never runs; the
-/// cap drops the oldest such residue.
+/// The comment checks retained as pending. The cap is
+/// backpressure, never a drop: a bucket finding whose check
+/// cannot queue defers unseen and the bucket list re-reads
+/// it on a later poll, so no live pending check is ever
+/// drained to make room.
 const MAX_PENDING_COMMENT_CHECKS: usize = 200;
 
 /// One escalated incoming finding: what the poll found, the
@@ -128,6 +133,14 @@ pub struct IncomingEscalation {
     /// When the poll first recorded the finding, unix
     /// seconds.
     pub first_seen_unix: u64,
+    /// The exact forge page the read carried (a GitHub
+    /// search row's `html_url`: an issue links its issue
+    /// page, not a derived `/pull/` link relying on a
+    /// redirect). `None` when the read carried none; the
+    /// link then derives from the reference, or renders no
+    /// link when no page can be named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_url: Option<String>,
     /// True once the escalation notification is confirmed
     /// delivered (or noted in dry-run). An unnotified
     /// escalation re-records its notification on every poll
@@ -227,13 +240,17 @@ impl IncomingPollState {
         }
     }
 
+    /// True when `check` can queue: already pending, or a
+    /// slot is free under the cap.
+    fn comment_check_fits(&self, check: &PendingCommentCheck) -> bool {
+        self.pending_comment_checks.contains(check)
+            || self.pending_comment_checks.len() < MAX_PENDING_COMMENT_CHECKS
+    }
+
     fn queue_comment_check(&mut self, check: PendingCommentCheck) {
         if !self.pending_comment_checks.contains(&check) {
+            debug_assert!(self.comment_check_fits(&check));
             self.pending_comment_checks.push(check);
-        }
-        if self.pending_comment_checks.len() > MAX_PENDING_COMMENT_CHECKS {
-            let excess = self.pending_comment_checks.len() - MAX_PENDING_COMMENT_CHECKS;
-            self.pending_comment_checks.drain(..excess);
         }
     }
 }
@@ -344,11 +361,81 @@ pub fn poll_incoming(
     config: &Config,
     github_sources: &[GitHubSource],
 ) -> Result<IncomingPollReport, ReviewQueueError> {
-    let scan = enumerate_instances()
-        .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
+    poll_incoming_scanned(
+        http,
+        queue,
+        dry_run,
+        config,
+        github_sources,
+        enumerate_instances(),
+        crate::queue::now_unix(),
+    )
+}
+
+/// The poll over one enumeration outcome. A failed
+/// enumeration is a hard error for the caller, but it still
+/// stamps its warning and poll time first: a persistently
+/// failing enumeration must banner, never leave stale (or
+/// empty) warnings reading as a polled-empty queue.
+#[allow(clippy::too_many_arguments)]
+fn poll_incoming_scanned(
+    http: &dyn geectl::http::HttpClient,
+    queue: &mut Queue,
+    dry_run: &DryRun,
+    config: &Config,
+    github_sources: &[GitHubSource],
+    scan: Result<InstanceScan, GeectlError>,
+    now_unix: u64,
+) -> Result<IncomingPollReport, ReviewQueueError> {
+    let scan = match scan {
+        Ok(scan) => scan,
+        Err(e) => {
+            let failure = format!("cannot enumerate geectl instances: {e}");
+            let mut report = IncomingPollReport::default();
+            report.warnings.push(format!(
+                "incoming queue poll failed: {failure}; the queue is not being watched"
+            ));
+            return match stamp_poll_health(queue, dry_run, &report, now_unix) {
+                Ok(()) => Err(ReviewQueueError(failure)),
+                Err(stamp) => Err(ReviewQueueError(format!(
+                    "{failure}; recording the failure also failed: {stamp}"
+                ))),
+            };
+        }
+    };
     let mut clients: Vec<SshObsClient> = Vec::new();
     let mut arm_identities: Vec<(String, String, String)> = Vec::new();
     let mut report = IncomingPollReport::default();
+    // A configured instance that cannot scan at all is
+    // silently unwatched unless it banners here, beside the
+    // skipped arms below. The synthesized defaults are
+    // skipped: a single-forge install must not banner the
+    // forge nobody configured.
+    for entry in &scan.unscannable {
+        if !entry.is_synthesized_default() {
+            report
+                .arms_skipped
+                .push((entry.alias.clone(), entry.reason.clone()));
+        }
+    }
+    // Pending checks for an instance no longer in the
+    // configuration can never run; left in place they fill
+    // the pending cap and backpressure every live bucket
+    // finding behind residue. A check whose alias or URL
+    // still names a scanned or unscannable instance is
+    // live work and stays pending.
+    queue
+        .incoming_poll_state_mut()
+        .pending_comment_checks
+        .retain(|check| {
+            scan.instances.iter().any(|instance| {
+                instance.alias == check.instance
+                    || same_api_url(&instance.url, &check.instance_url).unwrap_or(false)
+            }) || scan
+                .unscannable
+                .iter()
+                .any(|entry| entry.alias == check.instance)
+        });
     for instance in &scan.instances {
         if instance.obs_credentials.is_none() {
             if let Some(error) = &instance.obs_error {
@@ -416,7 +503,7 @@ pub fn poll_incoming(
         &github_arms,
         &config.github_queue_orgs,
         &config.github_queue_repos,
-        crate::queue::now_unix(),
+        now_unix,
     )?;
     // Skipped OBS arms are watching-nothing lines too:
     // they lead the persisted warnings, in scan order.
@@ -501,9 +588,17 @@ pub fn poll_incoming_on(
         report.arms_scanned += 1;
         poll_arm(queue, arm, now_unix, &mut budget, &mut report);
     }
+    // A rate limit or refusal pauses that host for the
+    // rest of the poll; other hosts carry their own token
+    // and quota and still poll. Only an auth rejection
+    // stops the whole poll.
+    let mut stopped_github_hosts: Vec<&str> = Vec::new();
     for arm in github_arms {
         if report.auth_failed {
             break;
+        }
+        if stopped_github_hosts.contains(&arm.host.as_str()) {
+            continue;
         }
         if !arm.has_token {
             report.warnings.push(format!(
@@ -513,7 +608,7 @@ pub fn poll_incoming_on(
             continue;
         }
         report.arms_scanned += 1;
-        poll_github_arm(
+        if poll_github_arm(
             queue,
             arm,
             github_orgs,
@@ -521,7 +616,9 @@ pub fn poll_incoming_on(
             now_unix,
             &mut budget,
             &mut report,
-        );
+        ) {
+            stopped_github_hosts.push(arm.host.as_str());
+        }
     }
     // Read failures are partial-coverage warnings, not
     // just log lines: the banner names what was not read.
@@ -535,6 +632,22 @@ pub fn poll_incoming_on(
             "incoming queue poll stopped: a credential was rejected; fix it and the next poll retries"
                 .to_string(),
         );
+    }
+    // Partial coverage banners like a truncated search: a
+    // finding the per-poll cap deferred, and a comment
+    // check still pending, are work the queue has not
+    // shown yet — never a silent shorter queue.
+    if report.deferred > 0 {
+        report.warnings.push(format!(
+            "incoming queue poll deferred {} finding(s) past the per-poll cap; they escalate on later polls",
+            report.deferred
+        ));
+    }
+    let pending_checks = queue.incoming_poll_state().pending_comment_checks.len();
+    if pending_checks > 0 {
+        report.warnings.push(format!(
+            "incoming queue comment checks pending: {pending_checks} request(s) still owe a comment read; their comments escalate on later polls"
+        ));
     }
     {
         let state = queue.incoming_poll_state_mut();
@@ -610,9 +723,11 @@ fn record_escalation(
 /// One GitHub arm's poll: the identity queue read, then
 /// one escalation per new item. An auth rejection latches
 /// the cycle and stops the poll — the token is presented
-/// once. A rate limit or refusal stops the GitHub leg
-/// with a named error; the OBS findings already recorded
-/// stand.
+/// once. A rate limit or refusal is not a credential
+/// rejection: it pauses this host for the rest of the
+/// poll (the return value), names the actual bound in the
+/// warning, and leaves other hosts polling. The OBS
+/// findings already recorded stand either way.
 #[allow(clippy::too_many_arguments)]
 fn poll_github_arm(
     queue: &mut Queue,
@@ -622,29 +737,41 @@ fn poll_github_arm(
     now_unix: u64,
     budget: &mut usize,
     report: &mut IncomingPollReport,
-) {
+) -> bool {
     use crate::sources::SourceError;
     use crate::sources::github::GitHubQueueKind;
     let read = match arm.source.queue_items(orgs, repos) {
         Ok(read) => read,
         Err(error) => {
+            let mut stop_host = false;
             match &error {
                 SourceError::AuthRejected(_) => {
                     crate::error::note_auth_rejection(error.to_string());
                     report.auth_failed = true;
                 }
-                SourceError::RateLimited(_) | SourceError::Forbidden(_) => {
-                    // The quota or the token's scope is the
-                    // bound: presenting again this poll
-                    // only spends against it.
-                    report.auth_failed = true;
+                SourceError::RateLimited(_) => {
+                    // The quota is the bound, not the
+                    // credential: presenting again this
+                    // poll only spends against it.
+                    stop_host = true;
+                    report.warnings.push(format!(
+                        "GitHub queue ({}) paused this poll: rate limit reached; other hosts still poll and the next poll retries",
+                        arm.host
+                    ));
+                }
+                SourceError::Forbidden(_) => {
+                    stop_host = true;
+                    report.warnings.push(format!(
+                        "GitHub queue ({}) paused this poll: the forge forbade the read (token scope); other hosts still poll and the next poll retries",
+                        arm.host
+                    ));
                 }
                 _ => {}
             }
             report
                 .errors
                 .push((format!("github:{}", arm.host), error.to_string()));
-            return;
+            return stop_host;
         }
     };
     for query in &read.truncated {
@@ -714,12 +841,14 @@ fn poll_github_arm(
                 )),
                 proposed_action: proposed_action.to_string(),
                 first_seen_unix: now_unix,
+                external_url: item.html_url.clone(),
                 notified: false,
             },
             budget,
             report,
         );
     }
+    false
 }
 
 /// Record the notification for every escalation not yet
@@ -857,7 +986,17 @@ fn escalate_bucket_request(
     if state.seen(&key) {
         return;
     }
-    if *budget == 0 {
+    // Backpressure: the comment check is part of the
+    // finding, so a bucket whose check cannot queue defers
+    // whole and unseen — the bucket list re-reads it next
+    // poll — instead of recording it and dropping its
+    // comments, or draining an older live check for room.
+    let check = PendingCommentCheck {
+        instance: arm.alias.clone(),
+        instance_url: arm.url.clone(),
+        request_id: request.id,
+    };
+    if *budget == 0 || !state.comment_check_fits(&check) {
         report.deferred += 1;
         return;
     }
@@ -918,23 +1057,22 @@ fn escalate_bucket_request(
         summary,
         proposed_action,
         first_seen_unix: now_unix,
+        external_url: None,
         notified: false,
     };
     report.new_escalations.push(escalation.clone());
     state.record(escalation);
-    state.queue_comment_check(PendingCommentCheck {
-        instance: arm.alias.clone(),
-        instance_url: arm.url.clone(),
-        request_id: request.id,
-    });
+    state.queue_comment_check(check);
 }
 
 /// Read the comment lists this arm owes: checks queued by
 /// newly seen bucket requests and checks a failed or
-/// over-cap earlier poll left pending. A successful read
-/// clears its check and escalates every unseen comment by
-/// someone other than the acting login; a failed read
-/// leaves the check pending for the next poll.
+/// over-cap earlier poll left pending. A check clears only
+/// when every comment on the list recorded or marked seen:
+/// a comment the budget deferred keeps the check pending,
+/// so the next poll re-reads the list instead of the
+/// comment being lost behind a seen bucket request. A
+/// failed read likewise leaves the check pending.
 fn run_comment_checks(
     queue: &mut Queue,
     arm: &IncomingArm,
@@ -943,11 +1081,14 @@ fn run_comment_checks(
     report: &mut IncomingPollReport,
     fetched_comments: &mut Vec<(u64, String, String)>,
 ) {
+    // Instance identity is by URL equivalence, not
+    // spelling: a config respelling (trailing slash,
+    // default port) must not orphan the checks it queued.
     let owed: Vec<u64> = queue
         .incoming_poll_state()
         .pending_comment_checks
         .iter()
-        .filter(|check| check.instance_url == arm.url)
+        .filter(|check| same_api_url(&check.instance_url, &arm.url).unwrap_or(false))
         .map(|check| check.request_id)
         .collect();
     for request_id in owed.into_iter().take(MAX_COMMENT_CHECKS_PER_ARM) {
@@ -956,17 +1097,32 @@ fn run_comment_checks(
         }
         match arm.source.list_comments(request_id) {
             Ok(comments) => {
-                let state = queue.incoming_poll_state_mut();
-                state.pending_comment_checks.retain(|check| {
-                    !(check.instance_url == arm.url && check.request_id == request_id)
-                });
+                let mut all_handled = true;
                 for comment in &comments {
-                    fetched_comments.push((
-                        request_id,
-                        comment.who.clone(),
-                        comment.body.trim().to_string(),
-                    ));
-                    escalate_comment(queue, arm, request_id, comment, now_unix, budget, report);
+                    let handled =
+                        escalate_comment(queue, arm, request_id, comment, now_unix, budget, report);
+                    if handled {
+                        // Only a recorded/seen comment may
+                        // suppress its notification copy; a
+                        // deferred one escalates from
+                        // whichever leg reaches it first.
+                        fetched_comments.push((
+                            request_id,
+                            comment.who.clone(),
+                            comment.body.trim().to_string(),
+                        ));
+                    } else {
+                        all_handled = false;
+                    }
+                }
+                if all_handled {
+                    queue
+                        .incoming_poll_state_mut()
+                        .pending_comment_checks
+                        .retain(|check| {
+                            !(same_api_url(&check.instance_url, &arm.url).unwrap_or(false)
+                                && check.request_id == request_id)
+                        });
                 }
             }
             Err(e) => note_read_error(arm, &format!("comments on SR {request_id}"), &e, report),
@@ -974,10 +1130,41 @@ fn run_comment_checks(
     }
 }
 
+/// True when this comment's words already escalated, from
+/// either leg, in this poll or an earlier one: a retained
+/// comment escalation with the same summary, or a retained
+/// notification escalation carrying the same excerpt. The
+/// cross-dedupe reads persisted state, so a notification
+/// that arrives (or reads successfully) a poll after the
+/// comment escalated does not escalate the same words
+/// again, and neither does the comment list after its
+/// notification escalated first.
+fn comment_already_escalated(
+    state: &IncomingPollState,
+    arm: &IncomingArm,
+    request_id: u64,
+    who: &str,
+    body: &str,
+) -> bool {
+    let comment_summary = format!("{who} commented on SR {request_id}: {}", excerpt(body));
+    let notification_tail = format!(": {}", excerpt(body));
+    state.escalations.iter().any(|escalation| {
+        escalation.instance_url == arm.url
+            && escalation.request_id == Some(request_id)
+            && escalation.author == who
+            && ((escalation.kind == "comment" && escalation.summary == comment_summary)
+                || (escalation.kind == "notification"
+                    && escalation.summary.ends_with(&notification_tail)))
+    })
+}
+
 /// Escalate one comment by someone other than the acting
 /// login. Own comments mark seen without escalating: the
 /// human wrote them, and a later poll must not re-read
-/// them as findings.
+/// them as findings. The return value says whether the
+/// comment is handled (recorded or seen) or deferred past
+/// the budget, in which case it stays unseen and its
+/// check stays pending.
 fn escalate_comment(
     queue: &mut Queue,
     arm: &IncomingArm,
@@ -986,19 +1173,21 @@ fn escalate_comment(
     now_unix: u64,
     budget: &mut usize,
     report: &mut IncomingPollReport,
-) {
+) -> bool {
     let key = format!("{}|comment:{request_id}:{}", arm.url, comment.id);
     let state = queue.incoming_poll_state_mut();
     if state.seen(&key) {
-        return;
+        return true;
     }
-    if comment.who == arm.login {
+    if comment.who == arm.login
+        || comment_already_escalated(state, arm, request_id, &comment.who, &comment.body)
+    {
         state.mark_seen(key);
-        return;
+        return true;
     }
     if *budget == 0 {
         report.deferred += 1;
-        return;
+        return false;
     }
     *budget -= 1;
     let escalation = IncomingEscalation {
@@ -1020,10 +1209,12 @@ fn escalate_comment(
             comment.who
         ),
         first_seen_unix: now_unix,
+        external_url: None,
         notified: false,
     };
     report.new_escalations.push(escalation.clone());
     state.record(escalation);
+    true
 }
 
 /// Escalate one unread notification when its id is unseen.
@@ -1055,14 +1246,24 @@ fn escalate_notification(
         );
     let already_escalated_comment = notification.event_type == "comment_for_request"
         && notification.request_number.is_some_and(|request_id| {
-            fetched_comments.iter().any(|(fetched_request, who, body)| {
+            let fetched = fetched_comments.iter().any(|(fetched_request, who, body)| {
                 *fetched_request == request_id
                     && notification.who.as_deref() == Some(who.as_str())
                     && notification
                         .comment
                         .as_deref()
                         .is_some_and(|text| text.trim() == body)
-            })
+            });
+            // Persisted, not same-poll only: the comment
+            // may have escalated in an earlier poll whose
+            // notification read failed or had not arrived.
+            let persisted = match (notification.who.as_deref(), notification.comment.as_deref()) {
+                (Some(who), Some(text)) => {
+                    comment_already_escalated(state, arm, request_id, who, text)
+                }
+                _ => false,
+            };
+            fetched || persisted
         });
     if own || terminal_good || already_escalated_comment {
         state.mark_seen(key);
@@ -1107,6 +1308,7 @@ fn escalate_notification(
         summary,
         proposed_action,
         first_seen_unix: now_unix,
+        external_url: None,
         notified: false,
     };
     report.new_escalations.push(escalation.clone());
@@ -1534,6 +1736,8 @@ mod tests {
     struct FakeGitHub {
         read: crate::sources::github::GitHubQueueRead,
         auth_fails: bool,
+        rate_limited: bool,
+        forbidden: bool,
         calls: RefCell<usize>,
     }
 
@@ -1547,6 +1751,14 @@ mod tests {
             if self.auth_fails {
                 Err(crate::sources::SourceError::AuthRejected(
                     "github token rejected".to_string(),
+                ))
+            } else if self.rate_limited {
+                Err(crate::sources::SourceError::RateLimited(
+                    "github rate limit reached".to_string(),
+                ))
+            } else if self.forbidden {
+                Err(crate::sources::SourceError::Forbidden(
+                    "github request forbidden".to_string(),
                 ))
             } else {
                 Ok(self.read.clone())
@@ -1582,6 +1794,7 @@ mod tests {
         // ownership, so both escalate.
         let mut issue = github_item(GitHubQueueKind::OrgQueue, "geckonia/buildcrab", 7);
         issue.is_pull_request = false;
+        issue.html_url = Some("https://github.com/geckonia/buildcrab/issues/7".to_string());
         issue.author = "bob".to_string();
         let github = FakeGitHub {
             read: GitHubQueueRead {
@@ -1593,6 +1806,8 @@ mod tests {
                 truncated: Vec::new(),
             },
             auth_fails: false,
+            rate_limited: false,
+            forbidden: false,
             calls: RefCell::new(0),
         };
         let obs = FakeSource::new(buckets(
@@ -1639,10 +1854,15 @@ mod tests {
             Some("https://github.com/geckonia/freshcrab/pull/42")
         );
         assert!(cr.ask.as_deref().unwrap_or_default().contains("Proposed:"));
-        assert!(
-            incoming
-                .iter()
-                .any(|row| row.handle == "github:geckonia/buildcrab#7")
+        let issue_row = incoming
+            .iter()
+            .find(|row| row.handle == "github:geckonia/buildcrab#7")
+            .expect("org-queue issue row");
+        // The exact html_url the search read carried, not a
+        // derived /pull/ link relying on a redirect.
+        assert_eq!(
+            issue_row.external_url.as_deref(),
+            Some("https://github.com/geckonia/buildcrab/issues/7")
         );
         assert!(incoming.iter().any(|row| row.handle == "obs:1407906"));
 
@@ -1678,6 +1898,8 @@ mod tests {
                 truncated: Vec::new(),
             },
             auth_fails: true,
+            rate_limited: false,
+            forbidden: false,
             calls: RefCell::new(0),
         };
         let github_arm = GitHubIncomingArm {
@@ -1723,5 +1945,436 @@ mod tests {
         assert_eq!(report.warnings.len(), 2, "{report:?}");
         assert_eq!(queue.incoming_poll_state().warnings, report.warnings);
         assert_eq!(queue.incoming_poll_state().last_poll_unix, 1_700_000_000);
+    }
+
+    #[test]
+    fn budget_deferred_comments_stay_pending_and_escalate_next_poll() {
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, _http) = open_queue();
+        // A first poll over a full budget of bucket findings:
+        // every comment list read that poll defers past the
+        // budget, so its check must stay pending and its
+        // notification must not be suppressed as escalated.
+        let requests: Vec<Request> = (1..=200)
+            .map(|id| request(id, "bob", "new", "bob"))
+            .collect();
+        let mut source = FakeSource::new(buckets(Vec::new(), requests, Vec::new()));
+        source.comments = (1..=50)
+            .map(|id| (id, vec![comment(9000 + id, "carol", "please rebase")]))
+            .collect();
+        let mut note = notification(99, "comment_for_request", "carol", Some(1));
+        note.comment = Some("please rebase".to_string());
+        source.notifications = vec![note];
+
+        let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_000).expect("poll runs");
+        assert_eq!(report.new_escalations.len(), 200, "{report:?}");
+        assert!(report.deferred > 0, "{report:?}");
+        let state = queue.incoming_poll_state();
+        assert_eq!(state.pending_comment_checks.len(), 200, "{state:?}");
+        assert!(
+            !state
+                .seen_keys
+                .iter()
+                .any(|key| key.contains("notification:99")),
+            "deferred comment suppressed its notification: {state:?}"
+        );
+        assert!(
+            state.warnings.iter().any(|w| w.contains("deferred")),
+            "deferred findings undisclosed: {:?}",
+            state.warnings
+        );
+
+        // The next poll re-reads the pending checks and the
+        // comments escalate; the notification dedupes against
+        // the recorded comment instead of duplicating it.
+        let report =
+            poll_obs(&mut queue, &[arm(&source)], 1_700_000_600).expect("second poll runs");
+        let comments = report
+            .new_escalations
+            .iter()
+            .filter(|escalation| escalation.kind == "comment")
+            .count();
+        assert_eq!(comments, 50, "{report:?}");
+        assert_eq!(report.new_escalations.len(), 50, "{report:?}");
+        assert_eq!(
+            queue.incoming_poll_state().pending_comment_checks.len(),
+            150
+        );
+    }
+
+    #[test]
+    fn pending_comment_check_cap_defers_bucket_instead_of_dropping_oldest() {
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, _http) = open_queue();
+        // A full pending backlog: a new bucket finding whose
+        // comment check cannot queue defers unseen (the bucket
+        // list re-reads it next poll) instead of draining the
+        // oldest live pending check.
+        queue.incoming_poll_state_mut().pending_comment_checks = (1..=200)
+            .map(|id| PendingCommentCheck {
+                instance: "other".to_string(),
+                instance_url: "https://api.example.org".to_string(),
+                request_id: id,
+            })
+            .collect();
+        let source = FakeSource::new(buckets(
+            Vec::new(),
+            vec![request(31, "bob", "new", "bob")],
+            Vec::new(),
+        ));
+        let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_000).expect("poll runs");
+        assert!(report.new_escalations.is_empty(), "{report:?}");
+        assert_eq!(report.deferred, 1, "{report:?}");
+        let pending = &queue.incoming_poll_state().pending_comment_checks;
+        assert_eq!(pending.len(), 200);
+        assert_eq!(pending[0].request_id, 1, "oldest live check dropped");
+        assert!(
+            queue.incoming_poll_state().seen_keys.is_empty(),
+            "deferred bucket marked seen"
+        );
+    }
+
+    #[test]
+    fn comment_notification_cross_dedupe_holds_across_polls() {
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, _http) = open_queue();
+        // Poll one escalates the comment from the comment list
+        // while its notification is absent; poll two reads the
+        // unread notification and must not escalate the same
+        // words again.
+        let mut source = FakeSource::new(buckets(
+            Vec::new(),
+            vec![request(41, "bob", "new", "bob")],
+            Vec::new(),
+        ));
+        source.comments = vec![(41, vec![comment(5, "carol", "please rebase")])];
+        let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_000).expect("poll runs");
+        assert_eq!(report.new_escalations.len(), 2, "{report:?}");
+
+        let mut source = FakeSource::new(buckets(
+            Vec::new(),
+            vec![request(41, "bob", "new", "bob")],
+            Vec::new(),
+        ));
+        let mut note = notification(99, "comment_for_request", "carol", Some(41));
+        note.comment = Some("please rebase".to_string());
+        source.notifications = vec![note];
+        let report =
+            poll_obs(&mut queue, &[arm(&source)], 1_700_000_600).expect("second poll runs");
+        assert!(report.new_escalations.is_empty(), "{report:?}");
+
+        // The reverse order dedupes too: a notification that
+        // escalated first suppresses the comment-list copy
+        // when the bucket request appears later.
+        let (_path, mut queue, _http) = open_queue();
+        let mut source = FakeSource::new(buckets(Vec::new(), Vec::new(), Vec::new()));
+        let mut note = notification(98, "comment_for_request", "carol", Some(42));
+        note.comment = Some("please rebase".to_string());
+        source.notifications = vec![note];
+        let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_000).expect("poll runs");
+        assert_eq!(report.new_escalations.len(), 1, "{report:?}");
+        let mut source = FakeSource::new(buckets(
+            Vec::new(),
+            vec![request(42, "bob", "new", "bob")],
+            Vec::new(),
+        ));
+        source.comments = vec![(42, vec![comment(6, "carol", "please rebase")])];
+        let report =
+            poll_obs(&mut queue, &[arm(&source)], 1_700_000_600).expect("second poll runs");
+        let kinds: Vec<&str> = report
+            .new_escalations
+            .iter()
+            .map(|escalation| escalation.kind.as_str())
+            .collect();
+        assert_eq!(kinds, vec!["incoming"], "{report:?}");
+    }
+
+    #[test]
+    fn github_rate_limit_pauses_that_host_only_and_names_the_bound() {
+        use crate::sources::github::{GitHubQueueKind, GitHubQueueRead};
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, _http) = open_queue();
+        let limited = FakeGitHub {
+            read: GitHubQueueRead {
+                login: "alice".to_string(),
+                items: Vec::new(),
+                truncated: Vec::new(),
+            },
+            auth_fails: false,
+            rate_limited: true,
+            forbidden: false,
+            calls: RefCell::new(0),
+        };
+        let same_host = FakeGitHub {
+            read: GitHubQueueRead {
+                login: "alice".to_string(),
+                items: vec![github_item(GitHubQueueKind::Authored, "alice/widgets", 3)],
+                truncated: Vec::new(),
+            },
+            auth_fails: false,
+            rate_limited: false,
+            forbidden: false,
+            calls: RefCell::new(0),
+        };
+        let other_host = FakeGitHub {
+            read: GitHubQueueRead {
+                login: "alice".to_string(),
+                items: vec![github_item(GitHubQueueKind::Authored, "alice/gadgets", 4)],
+                truncated: Vec::new(),
+            },
+            auth_fails: false,
+            rate_limited: false,
+            forbidden: false,
+            calls: RefCell::new(0),
+        };
+        let arms = [
+            GitHubIncomingArm {
+                host: "github.com".to_string(),
+                has_token: true,
+                source: &limited,
+            },
+            GitHubIncomingArm {
+                host: "github.com".to_string(),
+                has_token: true,
+                source: &same_host,
+            },
+            GitHubIncomingArm {
+                host: "ghe.example.com".to_string(),
+                has_token: true,
+                source: &other_host,
+            },
+        ];
+        let report = poll_incoming_on(&mut queue, &live(), &[], &arms, &[], &[], 1_700_000_000)
+            .expect("poll runs");
+        assert!(!report.auth_failed, "{report:?}");
+        // The other host still polls and escalates; the same
+        // host is not presented against the exhausted quota.
+        assert_eq!(report.new_escalations.len(), 1, "{report:?}");
+        assert_eq!(*same_host.calls.borrow(), 0);
+        assert_eq!(*other_host.calls.borrow(), 1);
+        let warnings = &queue.incoming_poll_state().warnings;
+        assert!(
+            warnings.iter().any(|w| w.contains("rate limit")),
+            "{warnings:?}"
+        );
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| w.contains("credential was rejected")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn github_forbidden_pauses_that_host_only_and_names_the_bound() {
+        use crate::sources::github::{GitHubQueueKind, GitHubQueueRead};
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, _http) = open_queue();
+        let forbidden = FakeGitHub {
+            read: GitHubQueueRead {
+                login: "alice".to_string(),
+                items: Vec::new(),
+                truncated: Vec::new(),
+            },
+            auth_fails: false,
+            rate_limited: false,
+            forbidden: true,
+            calls: RefCell::new(0),
+        };
+        let other_host = FakeGitHub {
+            read: GitHubQueueRead {
+                login: "alice".to_string(),
+                items: vec![github_item(GitHubQueueKind::Authored, "alice/gadgets", 4)],
+                truncated: Vec::new(),
+            },
+            auth_fails: false,
+            rate_limited: false,
+            forbidden: false,
+            calls: RefCell::new(0),
+        };
+        let arms = [
+            GitHubIncomingArm {
+                host: "github.com".to_string(),
+                has_token: true,
+                source: &forbidden,
+            },
+            GitHubIncomingArm {
+                host: "ghe.example.com".to_string(),
+                has_token: true,
+                source: &other_host,
+            },
+        ];
+        let report = poll_incoming_on(&mut queue, &live(), &[], &arms, &[], &[], 1_700_000_000)
+            .expect("poll runs");
+        assert!(!report.auth_failed, "{report:?}");
+        assert_eq!(report.new_escalations.len(), 1, "{report:?}");
+        let warnings = &queue.incoming_poll_state().warnings;
+        assert!(
+            warnings.iter().any(|w| w.contains("forbade the read")),
+            "{warnings:?}"
+        );
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| w.contains("credential was rejected")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn incoming_rows_obey_day_and_activity_filters() {
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, _http) = open_queue();
+        let source = FakeSource::new(buckets(
+            Vec::new(),
+            vec![request(51, "bob", "new", "bob")],
+            Vec::new(),
+        ));
+        // 1_700_000_000 is 2023-11-14 UTC.
+        poll_obs(&mut queue, &[arm(&source)], 1_700_000_000).expect("poll runs");
+        let snapshot = crate::api::QueueSnapshot::from_queue_at(&queue, 1_700_000_000);
+        let config = Config::default();
+        let incoming_rows = |query: &crate::api::ListQuery| {
+            crate::api::dashboard_rows(&snapshot, &config, query, 1_700_000_000)
+                .iter()
+                .filter(|row| row.queue == "incoming")
+                .count()
+        };
+        assert_eq!(incoming_rows(&crate::api::ListQuery::default()), 1);
+        let same_day = crate::api::ListQuery {
+            day: Some(1_699_920_000),
+            ..Default::default()
+        };
+        assert_eq!(incoming_rows(&same_day), 1);
+        let other_day = crate::api::ListQuery {
+            day: Some(1_699_920_000 - 86_400),
+            ..Default::default()
+        };
+        assert_eq!(incoming_rows(&other_day), 0);
+        let activity = crate::api::ListQuery {
+            activity: Some("reviewed".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(incoming_rows(&activity), 0);
+    }
+
+    #[test]
+    fn configured_unscannable_instance_banners_synthesized_default_does_not() {
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, http) = open_queue();
+        // A configured instance that cannot scan is unwatched
+        // and banners by alias; the synthesized default of
+        // the forge nobody configured stays silent.
+        let scan = InstanceScan {
+            instances: Vec::new(),
+            unscannable: vec![
+                UnscannableInstance::new(
+                    "staging",
+                    "https://api.example.org",
+                    None,
+                    "no OBS credentials and no Gitea token configured for this instance",
+                ),
+                UnscannableInstance::new(
+                    "default",
+                    "https://src.opensuse.org",
+                    Some(ForgeKind::Gitea),
+                    "Gitea default (https://src.opensuse.org): no OBS credentials and no Gitea token configured for this instance",
+                ),
+            ],
+        };
+        let report = poll_incoming_scanned(
+            &*http,
+            &mut queue,
+            &live(),
+            &Config::default(),
+            &[],
+            Ok(scan),
+            1_700_000_000,
+        )
+        .expect("poll runs");
+        let warnings = &queue.incoming_poll_state().warnings;
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("OBS incoming queue (staging) is not watched")),
+            "{warnings:?}"
+        );
+        assert!(
+            !warnings.iter().any(|w| w.contains("Gitea default")),
+            "synthesized default bannered: {warnings:?}"
+        );
+        assert!(
+            report
+                .arms_skipped
+                .iter()
+                .any(|(alias, _)| alias == "staging"),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn pending_checks_for_removed_instance_prune_live_ones_stay() {
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, http) = open_queue();
+        queue.incoming_poll_state_mut().pending_comment_checks = vec![
+            PendingCommentCheck {
+                instance: "gone".to_string(),
+                instance_url: "https://api.gone.example".to_string(),
+                request_id: 1,
+            },
+            PendingCommentCheck {
+                instance: "staging".to_string(),
+                instance_url: "https://api.example.org".to_string(),
+                request_id: 2,
+            },
+        ];
+        let scan = InstanceScan {
+            instances: Vec::new(),
+            unscannable: vec![UnscannableInstance::new(
+                "staging",
+                "https://api.example.org",
+                None,
+                "no OBS credentials and no Gitea token configured for this instance",
+            )],
+        };
+        poll_incoming_scanned(
+            &*http,
+            &mut queue,
+            &live(),
+            &Config::default(),
+            &[],
+            Ok(scan),
+            1_700_000_000,
+        )
+        .expect("poll runs");
+        let pending = &queue.incoming_poll_state().pending_comment_checks;
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        assert_eq!(pending[0].instance, "staging");
+    }
+
+    #[test]
+    fn enumerate_failure_stamps_warning_instead_of_stale_empty() {
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, http) = open_queue();
+        let result = poll_incoming_scanned(
+            &*http,
+            &mut queue,
+            &live(),
+            &Config::default(),
+            &[],
+            Err(GeectlError::new(ErrorKind::ServerError, "boom")),
+            1_700_000_000,
+        );
+        assert!(result.is_err());
+        let state = queue.incoming_poll_state();
+        assert_eq!(state.last_poll_unix, 1_700_000_000);
+        assert_eq!(state.arms_scanned, 0);
+        assert!(
+            state
+                .warnings
+                .iter()
+                .any(|w| w.contains("cannot enumerate geectl instances")),
+            "{state:?}"
+        );
     }
 }

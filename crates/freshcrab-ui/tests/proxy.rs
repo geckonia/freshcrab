@@ -47,6 +47,7 @@ fn dashboard_with_records(
             incoming_total: 0,
             incoming_warnings: Vec::new(),
             incoming_last_poll_unix: 0,
+            incoming_arms_scanned: 0,
             check_instance: Some("obs/https/api.opensuse.org".into()),
             update_checks: vec![freshcrab_api::UpdateCheckDto {
                 id: 42,

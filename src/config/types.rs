@@ -976,19 +976,22 @@ pub struct Config {
     /// host the way the per-host token variables spell it
     /// (`github_repos_GHE_EXAMPLE_COM` for `ghe.example.com`).
     pub github_repos_by_host: BTreeMap<String, Vec<String>>,
-    /// The GitHub organizations whose whole open queue the
+    /// The GitHub owners whose whole open queue the
     /// incoming poll escalates (`github_queue_orgs:`): every
-    /// open pull request and issue in the org, whoever filed
-    /// it. The queue scope is ownership, never the update
-    /// watch list: the acting login's authored,
-    /// review-requested, and assigned items escalate with no
-    /// org configured, and a named org adds the rest of the
-    /// org's queue. Empty (the default) adds no org.
+    /// open pull request and issue under the owner, whoever
+    /// filed it. An entry may name an organization or a
+    /// user login; the search reads both spellings, so a
+    /// user-owned queue watches like an org's. The queue
+    /// scope is ownership, never the update watch list: the
+    /// acting login's authored, review-requested, and
+    /// assigned items escalate with no owner configured,
+    /// and a named owner adds the rest of that queue. Empty
+    /// (the default) adds no owner.
     pub github_queue_orgs: Vec<String>,
     /// Extra GitHub repos whose whole open queue the
     /// incoming poll escalates (`github_queue_repos:`,
     /// `owner/repo` spellings), for a repo the operator owns
-    /// outside a configured org. Empty (the default) adds
+    /// outside a configured owner. Empty (the default) adds
     /// no repo; `github_repos` is the update/review poll
     /// scope and does not name queue scope.
     pub github_queue_repos: Vec<String>,
