@@ -1,6 +1,6 @@
 use super::*;
 
-/// The binding of a freshly read pull request (step 6): the
+/// The binding of a freshly read pull request: the
 /// source and target repositories and their commits — the OBS
 /// source revision when the action pins one, the PR head and
 /// base on Gitea. Compared with the record's stored binding
@@ -201,7 +201,7 @@ review_stage_reports!(
     canary_stopped,
 );
 
-/// Request changes (step 6, reject stage): records whose decided
+/// Request changes: records whose decided
 /// action is `request-changes`, on every scannable instance arm,
 /// through geectl's `PullRequestClient::request_changes`. A
 /// review-level act only: it never declines the request itself.
@@ -770,7 +770,7 @@ pub fn request_changes_on(
     report
 }
 
-/// Start trivial-fix grace periods (step 7, accept stage):
+/// Start trivial-fix grace periods (accept stage):
 /// records whose decided action is `accept-trivial`. For each,
 /// the stage posts the triage comment — with the grace period
 /// the owner gets — and records the grace on the record: the
@@ -1586,7 +1586,7 @@ pub fn accept_trivial_on(
             }
         };
         // The validator freshness guard: the graded trees may
-        // have moved since the step-2 read, so the accept
+        // have moved since the signal read, so the accept
         // re-proves them before anything posts. A stale refusal
         // skips the record for this run; the next cycle's
         // refresh re-grades it. An ungraded run escalates for

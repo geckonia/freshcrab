@@ -9,12 +9,12 @@ use super::ObsStampInputs;
 use crate::queue::now_iso;
 use serde::{Deserialize, Serialize};
 
-/// The signal snapshot (step 2): the confidence signals read for one
+/// The signal snapshot: the confidence signals read for one
 /// review record, stored as JSON on the record. Report-only: the
 /// snapshot describes the submission; it changes no review state and
 /// files nothing. A failed read is never green: the failing signal
 /// reads `unknown` and the failure is named in `read_errors`, so the
-/// item goes to the human tier (step 3) instead of being silently
+/// item goes to the human tier instead of being silently
 /// skipped. Unknown fields default on load, like the record itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignalSnapshot {
@@ -403,6 +403,22 @@ pub struct DiffSignal {
     /// existed.
     #[serde(default)]
     pub trivial_only: bool,
+    /// The bounded diff-text checks that fired, in fixed
+    /// order: `patch-not-in-changes`,
+    /// `changes-not-insertion-only`, `set-badness`,
+    /// `check-weakened`, `patch-source-in-conditional`,
+    /// `changelog-claim-unmatched`. Each is positive text
+    /// evidence from the diff itself (added or removed lines,
+    /// never parsed or executed); an empty list is no
+    /// finding, not a clean bill — checks needing the full
+    /// file set (patch declared vs applied, orphan sources,
+    /// signature against the keyring) are the validator
+    /// registry's, over the file sets it already reads.
+    /// Empty for snapshots written before the field existed,
+    /// and absent on the wire when empty so a legacy
+    /// snapshot's fingerprint does not flip on re-serialize.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_checks: Vec<String>,
     /// Why the diff is empty, when it is (the diff could not be read).
     #[serde(default)]
     pub reason: Option<String>,
@@ -422,6 +438,7 @@ impl DiffSignal {
             tarball_changed: false,
             truncated: false,
             trivial_only: false,
+            text_checks: Vec::new(),
             reason,
         }
     }
@@ -630,7 +647,7 @@ impl Default for ValidatorSignal {
 /// geectl's `ObsClient::maintainers` for the target package) and
 /// `None` on Gitea or when the read fails. `first_time_submitter`
 /// is `None` (unknown): it needs the author's submission history,
-/// which step 2 does not read. The bools are `Option` so a failed
+/// which the signal readers do not read. The bools are `Option` so a failed
 /// read is unknown, never a false claim.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorSignal {

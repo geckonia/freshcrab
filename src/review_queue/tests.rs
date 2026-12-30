@@ -14050,7 +14050,7 @@ fn discover_on_leaves_an_omitted_out_of_scope_ref_untouched() {
     let _ = fs::remove_file(format!("{path}.lock"));
 }
 
-// ---- Step 2: signal readers ----
+// ---- signal readers ----
 
 fn build_matrix(cells: Vec<(&str, &str, &str)>) -> BuildResults {
     build_matrix_in("home:alice", cells)
@@ -14403,6 +14403,7 @@ fn signal_snapshot_serde_roundtrip() {
             changelog_changed: true,
             new_version: Some("1.1".to_string()),
             cve_ids: Vec::new(),
+            text_checks: Vec::new(),
             reason: None,
         },
         author: AuthorSignal {
@@ -15592,6 +15593,191 @@ fn parse_diff_lowercase_version_and_release_tags_are_a_bump() {
     );
     assert!(diff.version_bump_only);
     assert_eq!(diff.new_version.as_deref(), Some("1.1"));
+}
+
+#[test]
+fn parse_diff_text_checks_patch_named_in_changes() {
+    // An added patch the added changelog entry never names is
+    // the mechanical finding; naming it literally clears it.
+    let unnamed = parse_diff(
+        "diff --git a/fix-crash.patch b/fix-crash.patch\nnew file mode 100644\n--- /dev/null\n+++ b/fix-crash.patch\n@@ -0,0 +1 @@\n+--- a/x.c\ndiff --git a/foo.changes b/foo.changes\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,3 +1,5 @@\n+- Fix the crash.\n+\n -------------------------------------------------------------------\n",
+    );
+    assert_eq!(
+        unnamed.text_checks,
+        vec!["patch-not-in-changes"],
+        "{unnamed:?}"
+    );
+    let named = parse_diff(
+        "diff --git a/fix-crash.patch b/fix-crash.patch\nnew file mode 100644\n--- /dev/null\n+++ b/fix-crash.patch\n@@ -0,0 +1 @@\n+--- a/x.c\ndiff --git a/foo.changes b/foo.changes\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,3 +1,5 @@\n+- Add fix-crash.patch: fix the crash.\n+\n -------------------------------------------------------------------\n",
+    );
+    assert!(named.text_checks.is_empty(), "{named:?}");
+    // A removed patch is named the same way.
+    let removed = parse_diff(
+        "diff --git a/old-fix.patch b/old-fix.patch\ndeleted file mode 100644\n--- a/old-fix.patch\n+++ /dev/null\n@@ -1 +0,0 @@\n---- a/x.c\ndiff --git a/foo.changes b/foo.changes\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,3 +1,5 @@\n+- Drop the old fix.\n+\n -------------------------------------------------------------------\n",
+    );
+    assert_eq!(
+        removed.text_checks,
+        vec!["patch-not-in-changes"],
+        "{removed:?}"
+    );
+}
+
+#[test]
+fn parse_diff_text_checks_changes_insertion_only() {
+    let diff = parse_diff(
+        "diff --git a/foo.changes b/foo.changes\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,6 +1,6 @@\n -------------------------------------------------------------------\n Tue Nov 24 2026 someone@example.com\n \n-- Fix a typo in the summary.\n+- Fix a typo in the description.\n -------------------------------------------------------------------\n",
+    );
+    assert_eq!(
+        diff.text_checks,
+        vec!["changes-not-insertion-only"],
+        "{diff:?}"
+    );
+}
+
+#[test]
+fn parse_diff_text_checks_set_badness() {
+    let diff = parse_diff(
+        "diff --git a/foo-rpmlintrc b/foo-rpmlintrc\n--- a/foo-rpmlintrc\n+++ b/foo-rpmlintrc\n@@ -1,2 +1,3 @@\n addFilter(\"zero-length\")\n+setBadness(\"zero-length\", 0)\n",
+    );
+    assert_eq!(diff.text_checks, vec!["set-badness"], "{diff:?}");
+    // The same text in a spec comment is not an rpmlintrc act.
+    let spec = parse_diff(
+        "diff --git a/foo.spec b/foo.spec\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,3 +1,4 @@\n Name: foo\n+# setBadness is not used here\n Version: 1.0\n",
+    );
+    assert!(spec.text_checks.is_empty(), "{spec:?}");
+}
+
+#[test]
+fn parse_diff_text_checks_check_weakened() {
+    // Masked, narrowed, dropped, and %if 0-wrapped %check all
+    // fire; a reason in both a spec comment and the changelog
+    // clears the finding.
+    for body in [
+        " %check\n-%{meson_test}\n+%{meson_test} || true\n",
+        " %check\n-pytest\n+pytest --exclude tests/slow -j1\n",
+        "-%check\n-pytest\n %files\n",
+        "+%if 0\n %check\n pytest\n+%endif\n",
+    ] {
+        let diff = parse_diff(&format!(
+            "diff --git a/foo.spec b/foo.spec\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,6 +1,6 @@\n Name: foo\n{body}"
+        ));
+        assert_eq!(diff.text_checks, vec!["check-weakened"], "{body}: {diff:?}");
+    }
+    let reasoned = parse_diff(
+        "diff --git a/foo.spec b/foo.spec\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,6 +1,7 @@\n Name: foo\n %check\n-pytest\n+# The check suite needs network; skip it until upstream fixes that.\n+pytest --exclude tests/network\ndiff --git a/foo.changes b/foo.changes\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,3 +1,5 @@\n+- Exclude the network tests from %check: they need network.\n+\n -------------------------------------------------------------------\n",
+    );
+    assert!(reasoned.text_checks.is_empty(), "{reasoned:?}");
+    // Narrowing flags outside %check are build flags, not a
+    // weakened test suite.
+    let build = parse_diff(
+        "diff --git a/foo.spec b/foo.spec\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,6 +1,6 @@\n Name: foo\n %build\n-make -j1\n+make -j1 --exclude generated\n",
+    );
+    assert!(build.text_checks.is_empty(), "{build:?}");
+}
+
+#[test]
+fn parse_diff_text_checks_patch_source_in_conditional() {
+    let diff = parse_diff(
+        "diff --git a/foo.spec b/foo.spec\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,8 +1,10 @@\n Name: foo\n Source0: foo-1.0.tar.gz\n+%if 0%{?suse_version} >= 1600\n+Patch0: fix-crash.patch\n+%endif\n %description\n",
+    );
+    assert_eq!(
+        diff.text_checks,
+        vec!["patch-source-in-conditional"],
+        "{diff:?}"
+    );
+    let plain = parse_diff(
+        "diff --git a/foo.spec b/foo.spec\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,8 +1,9 @@\n Name: foo\n Source0: foo-1.0.tar.gz\n+Patch0: fix-crash.patch\n %description\n",
+    );
+    assert!(plain.text_checks.is_empty(), "{plain:?}");
+}
+
+#[test]
+fn parse_diff_text_checks_changelog_claim_unmatched() {
+    // The added entry names a patch the diff never touches:
+    // a claim without a matching hunk.
+    let diff = parse_diff(
+        "diff --git a/foo.changes b/foo.changes\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,3 +1,5 @@\n+- Add fix-crash.patch: fix the crash.\n+\n -------------------------------------------------------------------\n",
+    );
+    assert_eq!(
+        diff.text_checks,
+        vec!["changelog-claim-unmatched"],
+        "{diff:?}"
+    );
+}
+
+#[test]
+fn parse_diff_text_checks_no_false_positives() {
+    // First submission: new spec + new .changes + new patch
+    // the initial entry does not enumerate.
+    let first = parse_diff(
+        "diff --git a/foo.spec b/foo.spec\nnew file mode 100644\n--- /dev/null\n+++ b/foo.spec\n@@ -0,0 +1,3 @@\n+Name: foo\n+Patch0: fix.patch\n+%check\ndiff --git a/fix.patch b/fix.patch\nnew file mode 100644\n--- /dev/null\n+++ b/fix.patch\n@@ -0,0 +1 @@\n+--- a/x.c\ndiff --git a/foo.changes b/foo.changes\nnew file mode 100644\n--- /dev/null\n+++ b/foo.changes\n@@ -0,0 +1,3 @@\n+- Initial package.\n",
+    );
+    assert!(first.text_checks.is_empty(), "{first:?}");
+    // Comment/echo flag mentions and `-k nothing` do not
+    // weaken %check; a new %check section is not a weakening.
+    let mentions = parse_diff(
+        "diff --git a/foo.spec b/foo.spec\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,6 +1,9 @@\n Name: foo\n %check\n+# never use --skip or || true here\n+echo running tests\n+pytest -k nothing\n",
+    );
+    assert!(mentions.text_checks.is_empty(), "{mentions:?}");
+    let new_check = parse_diff(
+        "diff --git a/foo.spec b/foo.spec\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,4 +1,7 @@\n Name: foo\n+%check\n+pytest || true\n %files\n",
+    );
+    assert!(new_check.text_checks.is_empty(), "{new_check:?}");
+    // `data.patch` in the entry does not name added `a.patch`.
+    let substring = parse_diff(
+        "diff --git a/a.patch b/a.patch\nnew file mode 100644\n--- /dev/null\n+++ b/a.patch\n@@ -0,0 +1 @@\n+--- a/x.c\ndiff --git a/foo.changes b/foo.changes\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,3 +1,5 @@\n+- Refresh data.patch.\n+\n -------------------------------------------------------------------\n",
+    );
+    assert_eq!(
+        substring.text_checks,
+        vec!["patch-not-in-changes", "changelog-claim-unmatched"],
+        "{substring:?}"
+    );
+    // Glued version guard still conditions a declaration;
+    // %else clears a pending %if 0 wrap.
+    let glued = parse_diff(
+        "diff --git a/foo.spec b/foo.spec\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,6 +1,8 @@\n Name: foo\n+%if0%{?suse_version} >= 1600\n+patch0: fix.patch\n+%endif\n",
+    );
+    assert_eq!(
+        glued.text_checks,
+        vec!["patch-source-in-conditional"],
+        "{glued:?}"
+    );
+    let else_branch = parse_diff(
+        "diff --git a/foo.spec b/foo.spec\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,8 +1,10 @@\n Name: foo\n+%if 0\n+echo disabled\n+%else\n %check\n pytest\n+%endif\n",
+    );
+    assert!(else_branch.text_checks.is_empty(), "{else_branch:?}");
+    // A comment outside %check is not the reason.
+    let fake_reason = parse_diff(
+        "diff --git a/foo.spec b/foo.spec\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,6 +1,7 @@\n Name: foo\n+# the check suite is fine\n %check\n-pytest\n+pytest --skip slow\ndiff --git a/foo.changes b/foo.changes\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,3 +1,5 @@\n+- Update to latest.\n+\n -------------------------------------------------------------------\n",
+    );
+    assert_eq!(
+        fake_reason.text_checks,
+        vec!["check-weakened"],
+        "{fake_reason:?}"
+    );
+    // Token judging: --exclude-dir, inline comments, and
+    // echo segments do not weaken; a renamed patch must be
+    // named; a dropped suite re-added masked still fires.
+    let tokens = parse_diff(
+        "diff --git a/foo.spec b/foo.spec\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,6 +1,9 @@\n Name: foo\n %check\n+grep -r --exclude-dir=.git . # --skip nothing\n+echo done; printf ok\n+pytest\n",
+    );
+    assert!(tokens.text_checks.is_empty(), "{tokens:?}");
+    let renamed = parse_diff(
+        "diff --git a/old.patch b/new.patch\nsimilarity index 90%\nrename from old.patch\nrename to new.patch\ndiff --git a/foo.changes b/foo.changes\n--- a/foo.changes\n+++ b/foo.changes\n@@ -1,3 +1,5 @@\n+- Rename the patch.\n+\n -------------------------------------------------------------------\n",
+    );
+    assert_eq!(
+        renamed.text_checks,
+        vec!["patch-not-in-changes"],
+        "{renamed:?}"
+    );
+    let readded_masked = parse_diff(
+        "diff --git a/foo.spec b/foo.spec\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,8 +1,8 @@\n Name: foo\n-%check\n-pytest\n+%check\n+pytest || true\n %files\n",
+    );
+    assert_eq!(
+        readded_masked.text_checks,
+        vec!["check-weakened"],
+        "{readded_masked:?}"
+    );
 }
 
 #[test]
@@ -23684,7 +23870,7 @@ fn refresh_on_blanks_held_stamp_inputs_for_a_retargeted_record() {
     let _ = fs::remove_file(format!("{path}.lock"));
 }
 
-// Step 3: ruleset and evaluator.
+// ruleset and evaluator.
 
 /// A clean all-green version-bump snapshot: the baseline every
 /// classify test mutates.
@@ -23719,6 +23905,7 @@ fn base_snapshot() -> SignalSnapshot {
             changelog_changed: true,
             new_version: Some("2.0".to_string()),
             cve_ids: Vec::new(),
+            text_checks: Vec::new(),
             reason: None,
         },
         author: AuthorSignal {
@@ -23884,7 +24071,7 @@ fn ruleset_load_rejects_bad_files() {
 #[test]
 fn ruleset_shipped_file_loads() {
     let ruleset = shipped_ruleset();
-    assert_eq!(ruleset.version, "7");
+    assert_eq!(ruleset.version, "8");
     assert!(
         ruleset.rules.iter().any(|r| r.name == "clean-bump"),
         "shipped ruleset carries the clean-bump rule"
@@ -23927,6 +24114,29 @@ fn classify_clean_bump_is_auto_comment() {
     let verdict = classify(&ruleset, &approved);
     assert_eq!(verdict.tier, "auto");
     assert_eq!(verdict.rule.as_deref(), Some("clean-bump"));
+}
+
+#[test]
+fn classify_text_checks_drive_the_shipped_rules() {
+    // Each diff-text check classifies through the shipped
+    // ruleset to its rule and action, ahead of clean-bump:
+    // a green build never masks a mechanical finding.
+    let ruleset = shipped_ruleset();
+    assert_eq!(ruleset.version, "8");
+    for (check, action) in [
+        ("set-badness", "escalate-human"),
+        ("check-weakened", "request-changes"),
+        ("patch-not-in-changes", "request-changes"),
+        ("patch-source-in-conditional", "request-changes"),
+        ("changes-not-insertion-only", "escalate-human"),
+        ("changelog-claim-unmatched", "escalate-human"),
+    ] {
+        let mut snapshot = base_snapshot();
+        snapshot.diff.text_checks = vec![check.to_string()];
+        let verdict = classify(&ruleset, &snapshot);
+        assert_eq!(verdict.action, action, "{check}: {verdict:?}");
+        assert_eq!(verdict.rule.as_deref(), Some(check), "{check}");
+    }
 }
 
 #[test]
@@ -24587,7 +24797,7 @@ fn classify_records_persists_verdicts() {
     assert_eq!(clean_record.tier, "auto");
     assert_eq!(clean_record.action.as_deref(), Some("comment"));
     assert_eq!(clean_record.matched_rule.as_deref(), Some("clean-bump"));
-    assert_eq!(clean_record.ruleset_version.as_deref(), Some("7"));
+    assert_eq!(clean_record.ruleset_version.as_deref(), Some("8"));
     assert_eq!(clean_record.status, "triaged");
     let failed_record = queue.find("default", "obs:124").unwrap();
     assert_eq!(failed_record.tier, "human");
@@ -24725,7 +24935,7 @@ fn classify_records_refuses_a_bad_ruleset() {
     let _ = fs::remove_file(format!("{queue_path}.lock"));
 }
 
-// Step 4: human handoff.
+// human handoff.
 
 #[test]
 fn escalate_and_clear_escalation() {
@@ -25647,7 +25857,7 @@ fn content_fingerprint_ignores_review_signal() {
 
 /// A queue file with one clean record (obs:123) and one
 /// failed-read record (obs:124), snapshots recorded, for the
-/// step-4 classify tests.
+/// handoff classify tests.
 fn handoff_queue(path: &str) {
     let live_run = live();
     let mut store = Queue::open(path).unwrap();
@@ -26157,7 +26367,7 @@ fn human_handoff_report_lists_escalated_only() {
     assert_eq!(item.reference, "obs:124");
     assert_eq!(item.instance, "default");
     assert_eq!(item.tier, "human");
-    assert_eq!(item.ruleset_version.as_deref(), Some("7"));
+    assert_eq!(item.ruleset_version.as_deref(), Some("8"));
     assert!(item.signal_snapshot.is_some());
     assert!(item.question.contains("signal read failed"));
 
@@ -26196,7 +26406,7 @@ fn human_handoff_report_lists_escalated_only() {
     let _ = fs::remove_file(format!("{path}.lock"));
 }
 
-// Step 5: comment action.
+// comment action.
 
 #[test]
 fn review_stage_ready_off_on_misordered() {
@@ -26540,7 +26750,7 @@ fn record_action_marks_actioned() {
 }
 
 /// A queue file with one clean record (obs:123), snapshot
-/// recorded and classified, for the step-5 comment tests. The
+/// recorded and classified, for the comment-stage tests. The
 /// record carries the binding the comment re-check requires:
 /// it matches the PR `obs_pr_with_reviews` returns.
 fn comment_queue(path: &str) {
@@ -31065,7 +31275,7 @@ fn comment_on_rejects_foreign_same_body_comment() {
     let _ = fs::remove_file(format!("{path}.lock"));
 }
 
-// Step 6: request-changes action.
+// request-changes action.
 
 /// A ruleset whose one rule matches the clean bump snapshot
 /// and yields `request-changes`: the driver acts on the
@@ -31125,7 +31335,7 @@ fn request_queue(path: &str) {
     }
 }
 
-// Step 7: accept action.
+// accept action.
 
 /// The trivial snapshot: a changelog-only diff, everything
 /// else green — the `trivial-changelog-only` rule's case.
@@ -40781,7 +40991,7 @@ fn reclaim_park_survives_classify() {
                 .unwrap()
                 .ruleset_version
                 .as_deref(),
-            Some("7")
+            Some("8")
         );
         q.lock_record("default", "obs:123", "worker-1", 1000, &live_run)
             .unwrap();
@@ -40852,7 +41062,7 @@ fn reclaim_park_of_never_classified_record_reopens_once() {
                 .unwrap()
                 .ruleset_version
                 .as_deref(),
-            Some("7")
+            Some("8")
         );
         // Park it again, now classified: the park carries the
         // real fingerprint and survives the next classify.

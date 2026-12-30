@@ -3,7 +3,7 @@ use super::*;
 /// Grace periods for the trivial-fix tiers:
 /// package maintainer 7 days, project maintainer 3 days, factory
 /// maintainer 1 day. Carried on the record so the state names the
-/// values the ruleset (step 3) enforces; this step does not enforce
+/// values the ruleset enforces; this module does not enforce
 /// them — it is report-only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GracePeriods {
@@ -102,7 +102,7 @@ impl PartialEq for ReviewBinding {
 
 /// One recorded action on a review item (a posted comment or a
 /// review-state change), with the server-side id it produced, so a
-/// re-run never double-posts. Empty until step 5 acts.
+/// re-run never double-posts. Empty until a stage acts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewAction {
     pub action: String,
@@ -110,7 +110,7 @@ pub struct ReviewAction {
     /// When the action was recorded (epoch seconds, like `updated_at`).
     pub at: String,
     /// The fingerprint of the snapshot (and ruleset version) the
-    /// action was raised on (step 5): a re-run posts again only
+    /// action was raised on: a re-run posts again only
     /// when the fingerprint changed. Empty for actions recorded
     /// before fingerprints existed.
     #[serde(default)]
@@ -120,7 +120,7 @@ pub struct ReviewAction {
 /// The review-record statuses (see the design's Queue state).
 pub const REVIEW_STATUSES: &[&str] = &["open", "triaged", "actioned", "escalated", "terminal"];
 
-/// The human decisions recordable on a review item (step 4):
+/// The human decisions recordable on a review item (human handoff):
 /// `approved` (the human approved the submission), `declined`
 /// (the human declined it), `dismissed` (dismissed as not a
 /// queue item).
@@ -353,31 +353,30 @@ pub struct ReviewRecord {
     /// staleness rule as `review_sha`.
     #[serde(default)]
     pub check_sha: String,
-    /// The triage tier: empty means unclassified (steps 2-3 set it);
+    /// The triage tier: empty means unclassified (signals and classification set it);
     /// `auto` | `mid` | `human` once classified.
     #[serde(default)]
     pub tier: String,
-    /// The signal snapshot (step 2). None until signals are read.
+    /// The signal snapshot. None until signals are read.
     #[serde(default)]
     pub signal_snapshot: Option<serde_json::Value>,
-    /// The ruleset version that produced the tier (step 3). None
+    /// The ruleset version that produced the tier. None
     /// until a ruleset exists.
     #[serde(default)]
     pub ruleset_version: Option<String>,
-    /// The rule that classified this record (step 3). None until
+    /// The rule that classified this record. None until
     /// a rule matches; a record that matched no rule (human tier
     /// by fail-closed default) carries None.
     #[serde(default)]
     pub matched_rule: Option<String>,
-    /// The action the ruleset decided for this record (step 3):
+    /// The action the ruleset decided for this record:
     /// `comment` | `request-changes` | `escalate-human` | `hold` |
     /// `accept-trivial`. None until classified. This is the decided
     /// next action, not a posted one — posted actions live in
-    /// `action_history` (steps 5-7).
+    /// `action_history` (the action stages).
     #[serde(default)]
     pub action: Option<String>,
-    /// Why this record was escalated to a human, if it was (step
-    /// 4). Persisted on the record, like the update queue's
+    /// Why this record was escalated to a human, if it was. Persisted on the record, like the update queue's
     /// `escalation_reason`, so triage never depends on a captured
     /// run log. Records without an escalation carry None.
     #[serde(default)]
@@ -386,13 +385,13 @@ pub struct ReviewRecord {
     /// `updated_at`). None when never escalated.
     #[serde(default)]
     pub escalated_at: Option<String>,
-    /// The exact question for the human (step 4), from the
+    /// The exact question for the human (human handoff), from the
     /// matching rule. None when never escalated, or when the rule
     /// carries no question.
     #[serde(default)]
     pub escalation_question: Option<String>,
     /// The fingerprint of the snapshot (and ruleset version) the
-    /// escalation was raised on (step 4). Classification skips an
+    /// escalation was raised on (human handoff). Classification skips an
     /// escalated record while this still matches the current
     /// snapshot, and re-opens it when the snapshot changes.
     /// Learning the target pin does not re-open it: the match
@@ -411,8 +410,7 @@ pub struct ReviewRecord {
     /// actions until re-escalated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation_revision: Option<String>,
-    /// The human decision on this item, if a human acted (step
-    /// 4): `approved` | `declined` | `dismissed` (dismissed as
+    /// The human decision on this item, if a human acted: `approved` | `declined` | `dismissed` (dismissed as
     /// not a queue item). A decision moves the record to
     /// `terminal`, so a re-run never re-escalates it.
     #[serde(default)]
@@ -546,7 +544,7 @@ pub struct ReviewRecord {
     #[serde(default)]
     pub audit_log: Vec<String>,
     /// The grace periods for the trivial-fix tiers. Carried on
-    /// the record; enforced by step 7.
+    /// the record; enforced by the accept stage.
     #[serde(default)]
     pub grace_periods: GracePeriods,
     /// When the record was last checked against the server (epoch
@@ -3207,7 +3205,7 @@ pub(crate) fn read_validator_signal(
         ..ValidationCtx::default()
     };
     // Validators are pure over small inputs, but a panic must
-    // not kill the daemon run: step-2 failures are per-record
+    // not kill the daemon run: signal-read failures are per-record
     // and the run continues. The registry's version-downgrade
     // validator judges the full EVR on every target kind, so
     // its downgrade and unjudgeable error findings are the

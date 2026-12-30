@@ -376,7 +376,7 @@ pub struct ClassifyReport {
     /// Records outside the current acting scope.
     pub skipped_out_of_scope: usize,
     /// Escalated records whose server state is unchanged:
-    /// classification leaves them parked (step 4 re-opens them
+    /// classification leaves them parked (the handoff re-opens them
     /// only when the state changes).
     pub skipped_escalated: usize,
     /// Records with no signal snapshot yet (an unscannable
@@ -401,7 +401,7 @@ pub struct ClassifyReport {
 /// verdict; it posts nothing. A ruleset that fails to load
 /// refuses the run: the error is returned and nothing is
 /// classified. Terminal records are skipped. An escalated record
-/// is skipped while its server state is unchanged (step 4 parks
+/// is skipped while its server state is unchanged (the handoff parks
 /// it); when the state changes, the escalation is cleared and
 /// the record is re-classified, and a human verdict escalates it
 /// again with the new fingerprint. Records with no snapshot yet
@@ -446,7 +446,7 @@ pub fn classify_records(
             continue;
         }
         if record.status == "escalated" {
-            // Parked (step 4): re-classify only when the server
+            // Parked (human handoff): re-classify only when the server
             // state changed — see `record_is_parked`.
             if record_is_parked(&record, &ruleset.version) {
                 report.skipped_escalated += 1;
@@ -510,7 +510,7 @@ pub fn classify_records(
             report.classified += 1;
         }
         if verdict.tier == "human" {
-            // Escalate in place (step 4): the reason, the
+            // Escalate in place (human handoff): the reason, the
             // question, and the fingerprint of the snapshot this
             // verdict was raised on, so the next run can tell a
             // changed item from an unchanged one.
@@ -2212,7 +2212,7 @@ pub(crate) fn dispatch_review_handovers_with_guard_hook(
     report
 }
 
-/// One human-tier item in the run report (step 4): the ref, the
+/// One human-tier item in the run report (human handoff): the ref, the
 /// tier, the signal snapshot, the ruleset version, and the exact
 /// question for the human.
 #[derive(Debug, Clone, PartialEq)]
@@ -2225,8 +2225,7 @@ pub struct HumanHandoffItem {
     pub question: String,
 }
 
-/// The human-tier items in the queue file at `queue_path` (step
-/// 4): every escalated record, with its snapshot and question.
+/// The human-tier items in the queue file at `queue_path`: every escalated record, with its snapshot and question.
 /// The report is the handoff; the human acts through the geectl
 /// `pull-request` CLI or the web UI.
 pub fn human_handoff_report(queue: &Queue) -> Result<Vec<HumanHandoffItem>, ReviewQueueError> {
@@ -2249,7 +2248,7 @@ pub fn human_handoff_report(queue: &Queue) -> Result<Vec<HumanHandoffItem>, Revi
         .collect())
 }
 
-/// A review-queue action stage (steps 5-7): comment-only, then
+/// A review-queue action stage (the action stages): comment-only, then
 /// request-changes, then trivial-fix accept. Each stage starts
 /// only on an explicit go-ahead, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2776,7 +2775,7 @@ pub(crate) enum ValidatorFreshness {
 
 /// The accept-stage validator freshness guard: the source and
 /// target the validator run graded may have moved between the
-/// step-2 read and the accept write, so the accept re-proves
+/// signal read and the accept write, so the accept re-proves
 /// them before anything posts. OBS only — the validator run
 /// grades OBS submissions; a Gitea record carries no run to
 /// guard.
@@ -3064,7 +3063,7 @@ review_stage_reports!(
     canary_stopped,
 );
 
-/// The outcome of the trivial-fix grace stage (step 7, accept
+/// The outcome of the trivial-fix grace stage (accept
 /// stage) over all instances.
 #[derive(Debug, Default)]
 pub struct AcceptReport {
@@ -3350,7 +3349,7 @@ where
     )
 }
 
-/// Post triage comments (step 5, comment-only stage): records
+/// Post triage comments (comment-only stage): records
 /// whose decided action is `comment`, on every scannable
 /// instance arm, through geectl's `PullRequestClient::comment`.
 /// No review-state changes. The stage must be ready

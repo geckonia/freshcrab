@@ -1,4 +1,4 @@
-//! The ruleset (step 3): the declarative `review_ruleset.json`
+//! The ruleset: the declarative `review_ruleset.json`
 //! file shape, its load-time validation, the path resolution for
 //! the file one run loads, and the evaluator that classifies one
 //! signal snapshot into a tier and decided action. The parent
@@ -43,6 +43,7 @@ const RULESET_PATHS: &[&str] = &[
     "diff.tarball_changed",
     "diff.truncated",
     "diff.trivial_only",
+    "diff.text_checks",
     "author.is_own_filing",
     "author.is_package_maintainer",
     "author.first_time_submitter",
@@ -99,7 +100,7 @@ pub struct RuleCondition {
 
 /// One rule in the ruleset file: its signal pattern, its action,
 /// the finding text, and — for human-tier rules — the exact
-/// question for the human (step 4). The fields are private on
+/// question for the human. The fields are private on
 /// purpose: a rule only ever reaches the evaluator through
 /// `Ruleset::load_text`, which deserializes it and validates it
 /// first, so a hand-built rule can never reach the evaluator's
@@ -318,7 +319,7 @@ impl Ruleset {
 /// The evaluator's verdict for one record: the tier, the decided
 /// action, the matching rule (None when no rule matched), the
 /// finding text, and — for human-tier verdicts — the exact
-/// question for the human (step 4).
+/// question for the human.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Classification {
     pub tier: String,

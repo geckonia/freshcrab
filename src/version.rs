@@ -504,7 +504,7 @@ pub(crate) fn spec_section_header(content: &str) -> Option<bool> {
 /// invocation (`%iffoo`), never a guard. `%else` /
 /// `%elif` (glued or spaced) open nothing: the branch stays at the depth
 /// the `%if` opened, so they need no handling here.
-fn spec_if_directive(directive: &str) -> bool {
+pub(crate) fn spec_if_directive(directive: &str) -> bool {
     if ["%if", "%ifarch", "%ifnarch", "%ifos", "%ifnos"]
         .iter()
         .any(|candidate| directive.eq_ignore_ascii_case(candidate))

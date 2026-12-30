@@ -23,6 +23,9 @@ pub const AUTONOMOUS_ACT_CAP: usize = 3;
 /// needed to act on them. Every other auto rule needs an
 /// exact-binding OCR GO (or a low/nit-only FIXABLE).
 const OCR_EXEMPT_RULES: &[&str] = &[
+    "check-weakened",
+    "patch-not-in-changes",
+    "patch-source-in-conditional",
     "validator-errors",
     "validator-warnings",
     "checks-failed",

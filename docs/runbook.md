@@ -1079,7 +1079,8 @@ GitHub and GitLab records carry their head (GitHub list
 sources expose comment and request-changes, each re-reading the
 request and refusing unless it is still open at that head;
 accept, decline, and merge stay human-only. The queue's
-auto-acting stages do not drive these acts yet.
+auto-acting stages drive these acts through the shared
+autonomous core, like OBS and Gitea.
 
 ## Run the daemon
 

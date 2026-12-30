@@ -11,8 +11,8 @@ use super::{ReviewBinding, ReviewRecord, ReviewSignal, SignalSnapshot};
 /// read time changes on every run and is not server state), and
 /// the binding. Two runs over unchanged server state produce the
 /// same fingerprint; any server change — or a new ruleset
-/// version — produces a different one. Step 4 parks escalated
-/// records on it; steps 5-6 use it to tell a changed item (act
+/// version — produces a different one. The handoff parks escalated
+/// records on it; the acting stages use it to tell a changed item (act
 /// again) from an unchanged one (skip).
 pub fn classification_fingerprint(
     ruleset_version: &str,
@@ -106,7 +106,7 @@ pub(super) fn classification_fingerprint_matches(
 }
 
 /// True when the record is still parked after classification
-/// (step 4): it carries an escalation whose fingerprint still
+/// (human handoff): it carries an escalation whose fingerprint still
 /// matches its current snapshot under the LOADED ruleset
 /// version, so the server state has not changed since the
 /// escalation. Learning the target pin is not a server-state

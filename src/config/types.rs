@@ -777,7 +777,7 @@ pub struct Config {
     /// project to build an SR payload; without it, live filing
     /// escalates and dry-run planning notes the gap.
     pub home_project: String,
-    /// The review-queue stages (steps 5-7). Each stage is off by
+    /// The review-queue action stages. Each stage is off by
     /// default and starts only on an explicit go-ahead: the
     /// comment-only stage first, then request-changes (which needs
     /// the comment stage on), then trivial-fix accept (which needs

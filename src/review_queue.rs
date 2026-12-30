@@ -1,7 +1,7 @@
 //! Review queue: triage state for OBS submit requests and Gitea pull
 //! requests, read through geectl's unified pull-request surface.
 //!
-//! Step 1 (this module): the review records and discovery — a
+//! Discovery: the review records and discovery — a
 //! pull-request search on both arms, scoped to the watch scope,
 //! deduplicated, one record per ref. The records live in the
 //! single queue store (`queue.json`, one record per
@@ -11,10 +11,9 @@
 //! a watch entry names the whole repository (`project/package`
 //! on OBS, `owner/repo` on Gitea), so the same basename in
 //! another project is never in scope; an empty watch list is
-//! the broad default. Report-only: discovery reads and records;
-//! it posts nothing, changes no review state, files nothing,
-//! and merges nothing. The ruleset (step 3), the human handoff
-//! (step 4) and the actions (steps 5-7) are not built here.
+//! the broad default. Discovery itself only reads and records;
+//! classification, the human handoff, and the stage-gated
+//! actions below act on the records it writes.
 //!
 //! Stamp fields: a recorded review verdict
 //! (`verdict`, bound by the sha256 `stamp_key` over the reviewed
@@ -28,19 +27,19 @@
 //! PASS/BLOCK, the contributor-submission review is ternary
 //! PASS/FIXABLE/BLOCK (`verdict_role`).
 //!
-//! Step 2 (this module): the signal readers — build status, review
-//! state, diff scope, author trust, package risk, server state —
-//! read for every non-terminal record on every run and recorded on
-//! the record as its signal snapshot. Report-only, like discovery:
-//! the readers read and record; they post nothing, change no
-//! review state, file nothing, and merge nothing. The tier stays
-//! empty until the ruleset (step 3) classifies the snapshot.
+//! Signals: the signal readers — build status, review
+//! state, diff scope (including the bounded diff-text checks),
+//! author trust, package risk, server state, and the validator
+//! registry run — read for every non-terminal record on every
+//! run and recorded on the record as its signal snapshot. The
+//! readers only read and record; the ruleset classifies the
+//! snapshot into a tier and decided action.
 //!
-//! Step 3 (this module): the ruleset file (`review_ruleset.json`,
+//! Ruleset: the ruleset file (`review_ruleset.json`,
 //! a separate declarative file in the repo, versioned with the
 //! code — not a section of `config.yaml`) and the evaluator.
 //! A rule names its signal pattern (`when`: conditions over the
-//! step-2 signal snapshot) and its action (`comment`,
+//! signal snapshot) and its action (`comment`,
 //! `request-changes`, `decline`, `escalate-human`, `hold`,
 //! `accept-trivial`). Rules are evaluated in file order; the first
 //! matching rule wins; no rule matching means the human tier.
@@ -51,28 +50,24 @@
 //! that fails to load refuses the run (classify returns the error;
 //! the run classifies nothing). `decline` is normalized to
 //! `comment` at evaluation: OBS decline is human-only, so the
-//! queue comments in the ruleset cases instead of declining.
-//! Report-only, like steps 1-2: classification records the
-//! tier and action; it posts nothing. The human handoff (step 4)
-//! and the actions (steps 5-7) are not built here.
+//! queue comments in the ruleset cases instead of declining,
+//! and a decline match escalates for the human decision.
+//! Classification records the tier and action; the stages
+//! below post, request changes, and run the trivial-fix grace.
 //!
-//! The initial rule set encodes only the clear cases the step-2
-//! snapshot supports: signal statuses (build, review, server),
-//! file names from the diff (risk-flag files), and the bumped
-//! version string (pre-release markers). The rest of the
-//! ruleset signals needs diff text the snapshot does not carry
-//! (changelog wording and format, `%check` changes, spec findings,
-//! patch-to-changelog naming, tarball equality, `setBadness`);
-//! those cases match no rule and fall through to the human tier
-//! until diff-text signals land. `validator-errors` yields
-//! `request-changes` over the `validator.status` signal; the
-//! diff-text case still needs diff-text signals the step-2
-//! snapshot does not capture, so it matches no rule.
+//! The rule set encodes the clear cases the snapshot
+//! supports: signal statuses (build, review, server), file
+//! names from the diff (risk-flag files), the bumped version
+//! string (pre-release markers), the bounded diff-text checks
+//! (`diff.text_checks`: patch naming, changelog insertion,
+//! `setBadness`, `%check` weakening, conditional declarations,
+//! unmatched changelog claims), and the validator verdict.
+//! Cases no rule covers fall through to the human tier.
 //! `accept-trivial` is yielded by
 //! `trivial-changelog-only`, over the `diff.trivial_only` signal
 //! (changelog-only, derived in `parse_diff`).
 //!
-//! Step 4 (this module): the human handoff. A human-tier verdict
+//! Human handoff: A human-tier verdict
 //! escalates the record in place: `escalation_reason` /
 //! `escalated_at` / `escalation_question` are persisted on the
 //! record (like the update queue's escalation), with the
@@ -92,7 +87,7 @@
 //! question for the human; the human acts through the geectl
 //! `pull-request` CLI or the web UI.
 //!
-//! Step 5 (this module): the comment action (comment-only stage).
+//! Comment action (comment-only stage):
 //! Triage comments post on auto-actionable and mid-confidence
 //! items (records whose decided action is `comment`), via
 //! geectl's `PullRequestClient::comment` library call; no
@@ -124,8 +119,7 @@
 //! quotes text must indent the quote so no quoted line starts
 //! with a trigger).
 //!
-//! Step 6 (this module): the request-changes action (reject
-//! stage). Changes are requested on records whose decided action
+//! Request-changes action (reject stage): Changes are requested on records whose decided action
 //! is `request-changes`, via geectl's
 //! `PullRequestClient::request_changes` library call — a
 //! review-level act, never the PR-level decline (declining the
@@ -155,13 +149,12 @@
 //! the recorded action, like the comment stage. On a Gitea
 //! ref the review is pinned to the fresh head commit (geectl
 //! re-checks the head itself); on OBS no pin is passed (geectl
-//! refuses one). Stage-gated like step 5: off by default, and
+//! refuses one). Stage-gated like the comment stage: off by default, and
 //! the reject stage needs the comment stage on. `validator-errors`
 //! yields `request-changes` over the `validator.status` signal,
-//! so the stage acts on validator errors; the spec's diff-text
-//! case (a `%check` change without a reason in a spec comment
-//! and a changelog line) still needs diff-text signals the step-2
-//! snapshot does not capture. (An OBS source with no pinned rev
+//! so the stage acts on validator errors and on the
+//! diff-text request-changes rules (`check-weakened`,
+//! `patch-not-in-changes`, `patch-source-in-conditional`). (An OBS source with no pinned rev
 //! carries no
 //! revision in the binding, so the re-check compares
 //! repositories only there; the snapshot fingerprint is the
@@ -169,8 +162,7 @@
 //! binding, so the re-check compares repositories only there; the
 //! snapshot fingerprint is the remaining guard.)
 //!
-//! Step 7 (this module): the trivial-fix accept action (accept
-//! stage). Grace periods start on records whose decided action
+//! Trivial-fix accept action (accept stage): Grace periods start on records whose decided action
 //! is `accept-trivial`, via geectl's
 //! `PullRequestClient::comment` library call plus a grace record
 //! on the queue record — a comment and a deadline, never a
@@ -237,7 +229,7 @@
 //! the grace (tier and days, never the absolute deadline, so
 //! the body stays deterministic across runs); the deadline
 //! lives on the record (`grace_until`, `grace_tier`,
-//! `grace_fingerprint`). Stage-gated like step 5: off by
+//! `grace_fingerprint`). Stage-gated like the comment stage: off by
 //! default, and the accept stage needs the comment and
 //! request-changes stages on.
 //!

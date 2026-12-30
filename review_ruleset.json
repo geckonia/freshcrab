@@ -1,5 +1,5 @@
 {
-  "version": "7",
+  "version": "8",
   "rules": [
     {
       "name": "failed-read",
@@ -266,6 +266,81 @@
       "action": "escalate-human",
       "message": "The validator run never graded this submission, so the item cannot be judged green.",
       "question": "The validator run never graded this submission — what does the run's reason say, and does a human need to take this one?"
+    },
+    {
+      "name": "set-badness",
+      "when": [
+        {
+          "op": "contains",
+          "path": "diff.text_checks",
+          "value": "set-badness"
+        }
+      ],
+      "action": "escalate-human",
+      "message": "The submission adds setBadness to an rpmlintrc, an automatic decline match.",
+      "question": "The submission adds setBadness to an rpmlintrc — does a human decline it, or is there a reason the badness override stands?"
+    },
+    {
+      "name": "check-weakened",
+      "when": [
+        {
+          "op": "contains",
+          "path": "diff.text_checks",
+          "value": "check-weakened"
+        }
+      ],
+      "action": "request-changes",
+      "message": "The submission drops, masks, or narrows %check without a reason in a spec comment and a changelog line; changes are requested."
+    },
+    {
+      "name": "patch-not-in-changes",
+      "when": [
+        {
+          "op": "contains",
+          "path": "diff.text_checks",
+          "value": "patch-not-in-changes"
+        }
+      ],
+      "action": "request-changes",
+      "message": "An added or removed patch is not named literally in the changelog entry; changes are requested."
+    },
+    {
+      "name": "patch-source-in-conditional",
+      "when": [
+        {
+          "op": "contains",
+          "path": "diff.text_checks",
+          "value": "patch-source-in-conditional"
+        }
+      ],
+      "action": "request-changes",
+      "message": "A Patch or Source declaration sits inside a conditional; changes are requested."
+    },
+    {
+      "name": "changes-not-insertion-only",
+      "when": [
+        {
+          "op": "contains",
+          "path": "diff.text_checks",
+          "value": "changes-not-insertion-only"
+        }
+      ],
+      "action": "escalate-human",
+      "message": "The changelog edit removes existing lines; entries are insertion-only.",
+      "question": "The changelog edit removes existing lines — is it a wording fix a human accepts, or a rewrite of history?"
+    },
+    {
+      "name": "changelog-claim-unmatched",
+      "when": [
+        {
+          "op": "contains",
+          "path": "diff.text_checks",
+          "value": "changelog-claim-unmatched"
+        }
+      ],
+      "action": "escalate-human",
+      "message": "The added changelog entry names a patch the diff does not touch.",
+      "question": "The added changelog entry names a patch the diff does not touch — is the claim wrong, or is a hunk missing?"
     },
     {
       "name": "review-asked-pending",
