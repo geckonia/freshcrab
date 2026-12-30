@@ -311,6 +311,11 @@ pub struct CompletedSteps {
     pub branch: bool,
     /// The bump step ran (version bump + sources + services).
     pub bump: bool,
+    /// Legacy `steps.spec_cleaner` from a worker launched
+    /// under the previous brief: accepted and discarded on
+    /// read, never evidence and never serialized back.
+    #[serde(default, skip_serializing)]
+    pub spec_cleaner: Option<bool>,
     // No spec-cleaner attestation: cleaning is a daemon step
     // in an isolated container, never a worker step, so a
     // completion attesting it would be a false claim. The
@@ -330,6 +335,7 @@ impl CompletedSteps {
         Self {
             branch: true,
             bump: true,
+            spec_cleaner: None,
             obs_build: true,
             rpmcrab: true,
             adversarial_audit: true,

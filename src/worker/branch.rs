@@ -1398,14 +1398,15 @@ pub(crate) fn installcheck_mappings(
         if cell.project != matrix.project {
             continue;
         }
-        let succeeded = cell.statuses.iter().any(|status| {
-            status.code == "succeeded"
-                && (status.package == build_package
-                    || status
-                        .package
-                        .strip_prefix(build_package)
-                        .is_some_and(|rest| rest.starts_with(':')))
-        });
+        // Same settled-evidence test as the cell judges: a
+        // dirty or unsettled-repository success is a previous
+        // build's stale status, never a landing mapping.
+        let succeeded = !cell.dirty
+            && crate::scope::repository_is_settled_evidence(&cell.code)
+            && cell.statuses.iter().any(|status| {
+                status.code == "succeeded"
+                    && crate::scope::flavor_suffix(&status.package, build_package).is_some()
+            });
         if !succeeded {
             continue;
         }
@@ -1443,14 +1444,20 @@ pub(crate) fn installcheck_mappings(
                         "opensuse_tumbleweed" | "opensuse_factory" | "opensuse_factory_arm",
                         "aarch64",
                     ) => Some("openSUSE:Factory:ARM"),
-                    // The target project's own `standard`
-                    // cell (a candidate read in Factory or
-                    // Factory:ARM itself) lands where it
-                    // stands.
-                    ("standard", "x86_64") if cell.project == "openSUSE:Factory" => {
+                    // A `standard` cell on the Factory arm
+                    // (Factory, Factory:Staging:*, Tumbleweed)
+                    // lands by arch, like the named Factory
+                    // repositories.
+                    ("standard", "x86_64")
+                        if repository_arm(&cell.project, repository)
+                            == Some(RepositoryArm::Factory) =>
+                    {
                         Some("openSUSE:Factory")
                     }
-                    ("standard", "aarch64") if cell.project == "openSUSE:Factory:ARM" => {
+                    ("standard", "aarch64")
+                        if repository_arm(&cell.project, repository)
+                            == Some(RepositoryArm::Factory) =>
+                    {
                         Some("openSUSE:Factory:ARM")
                     }
                     _ => None,

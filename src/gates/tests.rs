@@ -2304,6 +2304,57 @@ fn download_files_matched_output_with_unresolved_second_source_is_unknown() {
 }
 
 #[test]
+fn download_files_expanded_only_unmatched_generated_is_unknown() {
+    // The generated download exists only in the proven
+    // expansion and names no spec source: the leg judges
+    // the effective listing, so it reads Unknown, never
+    // Pass over the plain listing.
+    let spec = "Name:           foo\nVersion:        2.0\nRelease:        0\nSummary:        Foo\nLicense:        MIT\nSource0:        foo-2.0.tar.gz\n\n%description\nFoo.\n";
+    let listing = BTreeMap::from([
+        ("_link".to_string(), "l".repeat(32)),
+        ("foo.spec".to_string(), "a".repeat(32)),
+        ("foo.changes".to_string(), "b".repeat(32)),
+    ]);
+    let mut expanded = listing.clone();
+    expanded.remove("_link");
+    expanded.insert("_service".to_string(), "d".repeat(32));
+    expanded.insert(
+        "_service:download_files:unmatched.tar.gz".to_string(),
+        "e".repeat(32),
+    );
+    expanded.insert("foo-2.0.tar.gz".to_string(), "f".repeat(32));
+    let local = PackageSnapshot {
+        files: BTreeMap::from([
+            ("foo.spec".to_string(), spec.to_string()),
+            ("foo.changes".to_string(), "entry".to_string()),
+        ]),
+        ..Default::default()
+    };
+    let mut evidence = daemon_evidence(
+        &listing,
+        Some(&local),
+        CheckOutcome::Pass,
+        CheckOutcome::Pass,
+    );
+    evidence.expanded_listing = Some(&expanded);
+    let outcome = download_files_outcome(&evidence);
+    assert!(
+        matches!(&outcome, CheckOutcome::Unknown { reason }
+            if reason.contains("unmatched.tar.gz")),
+        "expanded-only unmatched generated download: {outcome:?}"
+    );
+}
+
+#[test]
+fn spec_cleaner_diff_name_is_single_line() {
+    // A line break in a listing-derived spec name cannot
+    // split the diagnostic header.
+    let diff = spec_cleaner_diff("foo\nbar.spec", "a\n", "b\n");
+    assert!(diff.contains(r#""foo\nbar.spec""#), "{diff}");
+    assert_eq!(diff.lines().count(), 5, "{diff}");
+}
+
+#[test]
 fn spec_cleaner_container_argv_is_isolated_and_spec_only() {
     // The daemon step's container shape is pinned: no
     // network, no proxy env, no capabilities, no new

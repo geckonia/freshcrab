@@ -2811,7 +2811,7 @@ fn download_files_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         };
     }
     let generated: Vec<&str> = evidence
-        .listing
+        .effective_listing()
         .keys()
         .filter_map(|name| {
             opensuse_source_validator::validators::generated_service_entry(name)
@@ -3540,7 +3540,7 @@ fn run_container_spec_cleaner_with(
                 .unwrap_or_default();
             CheckOutcome::Fail {
                 reason: format!(
-                    "daemon spec-cleaner container would rewrite {} ({}); apply the daemon cleaned diff whole, never hand-pick it:\n{}",
+                    "daemon spec-cleaner container would rewrite {:?} ({}); apply the daemon cleaned diff whole, never hand-pick it:\n{}",
                     file.name,
                     spec_cleaner_first_difference(original, &file.cleaned),
                     bounded_reason_diff(&file.diff),
@@ -3573,6 +3573,7 @@ fn spec_cleaner_diff(name: &str, original: &str, cleaned: &str) -> String {
         before_end -= 1;
         after_end -= 1;
     }
+    let name = format!("{name:?}");
     let mut diff = format!(
         "--- a/{name}\n+++ b/{name}\n@@ -{},{} +{},{} @@\n",
         start + 1,

@@ -27,7 +27,7 @@ impl<'a> Worker<'a> {
         local_snapshot: Option<&PackageSnapshot>,
         tree: &str,
         identity: &StampIdentity,
-        stamped_files: &BTreeMap<String, String>,
+        effective_files: &BTreeMap<String, String>,
     ) -> Result<LegEvidence, GeectlError> {
         let Some(candidate_project) = plan.branch_project.as_deref() else {
             return Ok(LegEvidence::rpmcrab_unavailable(format!(
@@ -53,7 +53,7 @@ impl<'a> Worker<'a> {
         // UNJUDGED instead of judging unfiltered.
         let mut filters: Vec<(String, String)> = Vec::new();
         let mut filter_bytes = 0usize;
-        for (name, listed) in stamped_files
+        for (name, listed) in effective_files
             .iter()
             .filter(|(name, _)| is_rpmlintrc_file(name))
         {
@@ -142,7 +142,7 @@ impl<'a> Worker<'a> {
             &filters,
             tree,
             identity,
-            stamped_files,
+            effective_files,
         ))
     }
 
@@ -171,7 +171,7 @@ impl<'a> Worker<'a> {
         maintenance_target: Option<&MaintenanceTarget>,
         changelog_target: Option<(&str, &str)>,
         branch_package: &str,
-        stamped_files: &BTreeMap<String, String>,
+        effective_files: &BTreeMap<String, String>,
         local_snapshot: Option<&PackageSnapshot>,
         target_snapshot: Option<&PackageSnapshot>,
     ) -> Result<GraderExtraFiles, GeectlError> {
@@ -192,7 +192,7 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        let names: Vec<&String> = stamped_files
+        let names: Vec<&String> = effective_files
             .keys()
             .filter(|name| {
                 !local_snapshot.is_some_and(|snapshot| snapshot.files.contains_key(*name))
@@ -351,7 +351,7 @@ impl<'a> Worker<'a> {
             Ok(())
         };
         for name in names {
-            let listed = &stamped_files[name];
+            let listed = &effective_files[name];
             if listed == "-" {
                 return Ok(Err(format!(
                     "daemon grader cannot verify branch file {name:?}: the listing carries no hash"
@@ -438,7 +438,7 @@ impl<'a> Worker<'a> {
         if let Some(base) = &base_files {
             let mut deleted_text = 0usize;
             for (name, base_hash) in base {
-                if stamped_files.contains_key(name)
+                if effective_files.contains_key(name)
                     || target_snapshot.is_some_and(|snapshot| snapshot.files.contains_key(name))
                 {
                     continue;
@@ -479,7 +479,7 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        for (name, listed) in stamped_files {
+        for (name, listed) in effective_files {
             if extra_local.contains_key(name)
                 || local_snapshot.is_some_and(|snapshot| snapshot.files.contains_key(name))
                 || grader_text_file(name)

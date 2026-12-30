@@ -1,5 +1,22 @@
 use super::*;
 
+/// The effective manifest notice/grader consumers judge:
+/// the proven expanded listing when present, else the plain
+/// listing, with `_link`/`_service:*` metadata dropped like
+/// the stamp. Inherited files a linked branch carries only
+/// in its expansion are present here.
+pub(crate) fn effective_manifest(
+    files: &BTreeMap<String, String>,
+    expanded: Option<&BTreeMap<String, String>>,
+) -> BTreeMap<String, String> {
+    expanded
+        .unwrap_or(files)
+        .iter()
+        .filter(|(name, _)| name.as_str() != "_link" && !name.starts_with("_service:"))
+        .map(|(name, hash)| (name.clone(), hash.clone()))
+        .collect()
+}
+
 /// Which forge an auth failure names. The dispatcher renders the
 /// remediation from it: OBS failures name `GEECTL_OBS_*`, Gitea failures
 /// name the Gitea token — a Gitea failure must never render as an
@@ -2864,6 +2881,12 @@ impl<'a> Worker<'a> {
             .map(|(name, hash)| (name.clone(), hash.clone()))
             .collect();
         let tree = QueueEntry::gate_tree_key(&stamped_files);
+        // The manifest notice/grader consumers judge: the
+        // effective (expanded) tree, so inherited patch and
+        // rpmlintrc files are present, never read as deleted
+        // or missing. Stamp identity above stays the plain
+        // listing's, separate from this manifest.
+        let effective_files = effective_manifest(&files, expanded_listing.as_ref());
         // The daemon rpmcrab leg downloads the built RPMs:
         // it runs only when every other non-grader leg passes
         // (below), so a gate that cannot stamp GREEN spends
@@ -3104,7 +3127,7 @@ impl<'a> Worker<'a> {
                 local_snapshot.as_ref(),
                 &tree,
                 &identity,
-                &stamped_files,
+                &effective_files,
             )?
         } else {
             LegEvidence::rpmcrab_unavailable(
@@ -3166,7 +3189,7 @@ impl<'a> Worker<'a> {
                 maintenance_target,
                 changelog_target,
                 branch_package,
-                &stamped_files,
+                &effective_files,
                 local_snapshot.as_ref(),
                 target_snapshot.as_ref(),
             )? {
@@ -3175,7 +3198,7 @@ impl<'a> Worker<'a> {
                         package: &plan.package,
                         tree: tree.clone(),
                         identity: &identity,
-                        files: &stamped_files,
+                        files: &effective_files,
                         base_files: staged.base_files.as_ref(),
                         local: local_snapshot.as_ref(),
                         target: target_snapshot.as_ref(),
