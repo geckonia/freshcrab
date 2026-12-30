@@ -2894,9 +2894,11 @@ impl<'a> Worker<'a> {
         // Factory-arm repository in the daemon-read matrix
         // otherwise — a branch project's own `standard`
         // earns no credit), each judged against the shipped
-        // previous build (Factory for a devel filing, the
-        // Leap update and release projects for maintenance,
-        // never the devel baseline), with the abi-symbols
+        // previous build (Factory for a devel filing, plus
+        // Factory:ARM when the matrix carries a credited
+        // settled aarch64 cell, the Leap update and release
+        // projects for maintenance, never the devel
+        // baseline), with the abi-symbols
         // warning leg riding the same evidence. See
         // `soname_and_symbol_legs` for the evidence
         // discipline; an auth failure propagates like the
@@ -2916,7 +2918,12 @@ impl<'a> Worker<'a> {
                 &plan.package,
                 maintenance,
                 specified_repo.as_deref(),
-                &soname_previous_projects(plan, maintenance),
+                &soname_previous_projects(
+                    plan,
+                    maintenance,
+                    candidate_matrix.as_ref(),
+                    build_package,
+                ),
                 soname_removal_allow,
             )?
         };

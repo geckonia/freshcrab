@@ -4464,7 +4464,9 @@ fn soname_leg_judges_every_factory_arm_repository() {
     // credited and each judged; the Leap 16 repository
     // and the branch `standard` are not read. One
     // credited repository dropping the soname fails the
-    // leg even though the other keeps it.
+    // leg even though the other keeps it. The previous
+    // aarch64 surface is Factory:ARM's `standard`, not
+    // Factory's (x86_64/i586 only).
     let mut gateway = FakeObsGateway::new();
     let matrix = settled_matrix(&[
         ("standard", "x86_64"),
@@ -4496,17 +4498,36 @@ fn soname_leg_judges_every_factory_arm_repository() {
         &mut gateway,
         "openSUSE:Factory",
         "standard",
-        Some(vec![
-            abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "aarch64"),
-            abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], "x86_64"),
-        ]),
+        Some(vec![abi_binary(
+            "libfoo1",
+            &["libfoo.so.1()(64bit)"],
+            "x86_64",
+        )]),
     );
-    let outcome = leg(&gateway, &matrix, false, None, &["openSUSE:Factory"]).unwrap();
+    pin_abi(
+        &mut gateway,
+        "openSUSE:Factory:ARM",
+        "standard",
+        Some(vec![abi_binary(
+            "libfoo1",
+            &["libfoo.so.1()(64bit)"],
+            "aarch64",
+        )]),
+    );
+    let outcome = leg(
+        &gateway,
+        &matrix,
+        false,
+        None,
+        &["openSUSE:Factory", "openSUSE:Factory:ARM"],
+    )
+    .unwrap();
     assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
     // Exact reads, each row's own project: the two
     // credited branch repositories (sorted), then the
-    // previous Factory `standard` — the branch
-    // `standard` and the Leap repository are never read.
+    // previous Factory and Factory:ARM `standard`
+    // surfaces — the branch `standard` and the Leap
+    // repository are never read.
     assert_eq!(
         *gateway.binary_abi_calls.borrow(),
         vec![
@@ -4525,7 +4546,121 @@ fn soname_leg_judges_every_factory_arm_repository() {
                 "foo".to_string(),
                 "standard".to_string()
             ),
+            (
+                "openSUSE:Factory:ARM".to_string(),
+                "foo".to_string(),
+                "standard".to_string()
+            ),
         ]
+    );
+}
+
+#[test]
+fn soname_leg_candidate_only_arch_beside_common_passes_disjoint_only_unknown() {
+    // A credited aarch64 repository beside a judged
+    // x86_64 repository, against a previous surface
+    // carrying x86_64 only: the aarch64 repository shares
+    // no architecture with the previous build, so its
+    // no-common-arch outcome is dropped on both legs and
+    // the judged common arch decides. The same aarch64
+    // repository alone shares nothing with the previous
+    // build at all: both legs stand Unknown.
+    let previous = vec!["openSUSE:Factory".to_string()];
+    let run = |gateway: &FakeObsGateway, matrix: &BuildMatrix| {
+        soname_and_symbol_legs(
+            gateway,
+            Some(matrix),
+            "foo",
+            "foo",
+            false,
+            None,
+            &previous,
+            &[],
+        )
+        .unwrap()
+    };
+    let pin_previous = |gateway: &mut FakeObsGateway| {
+        pin_abi(
+            gateway,
+            "openSUSE:Factory",
+            "standard",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "x86_64",
+            )]),
+        );
+    };
+    let pin_arm_candidate = |gateway: &mut FakeObsGateway| {
+        pin_abi(
+            gateway,
+            LEG_BRANCH,
+            "openSUSE_Factory_ARM",
+            Some(vec![abi_binary(
+                "libfoo1",
+                &["libfoo.so.1()(64bit)"],
+                "aarch64",
+            )]),
+        );
+    };
+
+    let matrix = BuildMatrix::new(
+        LEG_BRANCH,
+        settled_matrix(&[
+            ("openSUSE_Tumbleweed", "x86_64"),
+            ("openSUSE_Factory_ARM", "aarch64"),
+        ]),
+    );
+    let mut gateway = FakeObsGateway::new();
+    pin_abi(
+        &mut gateway,
+        LEG_BRANCH,
+        "openSUSE_Tumbleweed",
+        Some(vec![abi_binary(
+            "libfoo1",
+            &["libfoo.so.1()(64bit)"],
+            "x86_64",
+        )]),
+    );
+    pin_arm_candidate(&mut gateway);
+    pin_previous(&mut gateway);
+    for (project, repository) in [
+        (LEG_BRANCH, "openSUSE_Tumbleweed"),
+        ("openSUSE:Factory", "standard"),
+    ] {
+        gateway.binary_symbols_by_key.insert(
+            (
+                project.to_string(),
+                "foo".to_string(),
+                repository.to_string(),
+            ),
+            Ok(symbol_surface_fixture(&["foo_bar"])),
+        );
+    }
+    let (soname, symbols) = run(&gateway, &matrix);
+    assert_eq!(soname, CheckOutcome::Pass);
+    assert_eq!(symbols, CheckOutcome::Pass);
+
+    let matrix = BuildMatrix::new(
+        LEG_BRANCH,
+        settled_matrix(&[("openSUSE_Factory_ARM", "aarch64")]),
+    );
+    let mut gateway = FakeObsGateway::new();
+    pin_arm_candidate(&mut gateway);
+    pin_previous(&mut gateway);
+    let (soname, symbols) = run(&gateway, &matrix);
+    for outcome in [soname, symbols] {
+        match outcome {
+            CheckOutcome::Unknown { reason } => {
+                assert!(reason.contains("share no architecture"), "{reason}");
+            }
+            other => panic!("expected no-common-arch Unknown, got {other:?}"),
+        }
+    }
+    assert!(
+        gateway.binary_symbols_calls.borrow().is_empty(),
+        "disjoint arches download nothing: {:?}",
+        gateway.binary_symbols_calls.borrow()
     );
 }
 
@@ -5608,27 +5743,67 @@ fn soname_leg_previous_auth_after_unread_propagates() {
 fn soname_previous_projects_shapes() {
     let mut plan = crate::test_support::factory_plan();
     assert_eq!(
-        soname_previous_projects(&plan, false),
+        soname_previous_projects(&plan, false, None, "foo"),
         vec!["openSUSE:Factory".to_string()]
     );
+    // A credited settled aarch64 cell adds the shipped
+    // ARM surface; an x86_64-only, unsettled-aarch64 or
+    // Leap-arm-aarch64 matrix does not.
+    let arm_matrix = BuildMatrix::new(
+        LEG_BRANCH,
+        settled_matrix(&[
+            ("openSUSE_Tumbleweed", "x86_64"),
+            ("openSUSE_Factory_ARM", "aarch64"),
+        ]),
+    );
+    assert_eq!(
+        soname_previous_projects(&plan, false, Some(&arm_matrix), "foo"),
+        vec![
+            "openSUSE:Factory".to_string(),
+            "openSUSE:Factory:ARM".to_string()
+        ]
+    );
+    for matrix in [
+        settled_matrix(&[("openSUSE_Tumbleweed", "x86_64")]),
+        settled_matrix(&[("openSUSE_Leap_16.0", "aarch64")]),
+        matrix_cells(
+            LEG_BRANCH,
+            &[(
+                "openSUSE_Factory_ARM",
+                "aarch64",
+                &[("foo", "building")][..],
+            )],
+        ),
+    ] {
+        let matrix = BuildMatrix::new(LEG_BRANCH, matrix);
+        assert_eq!(
+            soname_previous_projects(&plan, false, Some(&matrix), "foo"),
+            vec!["openSUSE:Factory".to_string()]
+        );
+    }
     // An end-of-life release has no maintenance route, so
     // no previous project judges its sonames.
     plan.target = Target::Leap {
         version: "15.6".to_string(),
     };
-    assert_eq!(soname_previous_projects(&plan, true), Vec::<String>::new());
+    assert_eq!(
+        soname_previous_projects(&plan, true, None, "foo"),
+        Vec::<String>::new()
+    );
     plan.target = Target::Leap {
         version: "16.0".to_string(),
     };
+    // Maintenance never adds the Factory ARM surface,
+    // credited aarch64 cell or not.
     assert_eq!(
-        soname_previous_projects(&plan, true),
+        soname_previous_projects(&plan, true, Some(&arm_matrix), "foo"),
         vec!["openSUSE:Leap:16.0".to_string()]
     );
     // The SLE incident arm judges against the update
     // project and the GA project it updates.
     plan.sle_incident = Some(sle_incident_plan_fixture());
     assert_eq!(
-        soname_previous_projects(&plan, true),
+        soname_previous_projects(&plan, true, None, "foo"),
         vec![
             "SUSE:SLE-15-SP6:Update".to_string(),
             "SUSE:SLE-15-SP6:GA".to_string()
@@ -10423,7 +10598,7 @@ fn sle_incident_plan_beside_eol_target_fails_closed() {
     assert!(gateway.maintenance_branch_gitea_calls().is_empty());
     assert!(worker.maintenance_target(&gateway, &plan).is_err());
     assert_eq!(maintenance_release_project(&plan), None);
-    assert!(soname_previous_projects(&plan, true).is_empty());
+    assert!(soname_previous_projects(&plan, true, None, "foo").is_empty());
     // A Factory target beside the plan refuses the same way.
     plan.target = Target::Factory;
     assert!(
