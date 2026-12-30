@@ -391,8 +391,8 @@ pub fn request_changes_on(
             &fingerprint,
             dry_run,
         ) {
-            Ok(approved) => approved,
-            Err(()) => {
+            Some(approved) => approved,
+            None => {
                 report.skipped_other += 1;
                 continue;
             }
@@ -1695,8 +1695,8 @@ pub fn accept_trivial_on(
             &fingerprint,
             dry_run,
         ) {
-            Ok(approved) => approved,
-            Err(()) => {
+            Some(approved) => approved,
+            None => {
                 report.skipped_other += 1;
                 continue;
             }
@@ -2337,8 +2337,8 @@ pub fn follow_up_trivial_on(
             &grace_fingerprint,
             dry_run,
         ) {
-            Ok(approved) => approved,
-            Err(()) => {
+            Some(approved) => approved,
+            None => {
                 report.skipped_other += 1;
                 continue;
             }

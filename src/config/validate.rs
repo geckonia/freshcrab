@@ -1713,7 +1713,7 @@ pub(crate) fn require_trust(
     check_unknown_keys(section, TRUST_KEYS, "trust", &[])?;
     let mut releaser = None;
     for name in TRUST_KEYS {
-        if section.get(*name).is_none() {
+        if section.get(name).is_none() {
             continue;
         }
         let value = require_section_string(section, name, "trust")?;

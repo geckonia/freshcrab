@@ -3154,6 +3154,7 @@ mod tests {
             first_seen_unix,
             external_url: None,
             notified,
+            evidence: Vec::new(),
         }
     }
 
@@ -3653,8 +3654,10 @@ mod tests {
         let mut report = IncomingPollReport::default();
         record_escalation(&mut queue, escalation("human"), &mut budget, &mut report);
         assert!(report.new_escalations[0].evidence.is_empty());
-        let mut trust = crate::config::TrustSettings::default();
-        trust.incoming = crate::config::TrustMode::Audit;
+        let trust = crate::config::TrustSettings {
+            incoming: crate::config::TrustMode::Audit,
+            ..Default::default()
+        };
         queue.set_trust(trust);
         record_escalation(&mut queue, escalation("audit"), &mut budget, &mut report);
         let evidence = &report.new_escalations[1].evidence;

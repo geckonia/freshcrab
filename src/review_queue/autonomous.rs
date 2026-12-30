@@ -536,7 +536,7 @@ pub fn prepared_evidence(
 /// human clicked it and it still binds the current
 /// fingerprint. An approved preparation whose fingerprint
 /// moved is stale: it clears and escalates, never posts.
-/// `Err(())` means skip this record this run.
+/// Outer `None` means skip this record this run.
 pub fn approved_prepared(
     queue: &mut ReviewQueue,
     instance: &str,
@@ -544,18 +544,18 @@ pub fn approved_prepared(
     kind: &str,
     fingerprint: &str,
     dry_run: &DryRun,
-) -> Result<Option<super::PreparedReviewAction>, ()> {
+) -> Option<Option<super::PreparedReviewAction>> {
     let Some(prepared) = queue
         .find(instance, &record.reference)
         .and_then(|current| current.prepared_action.clone())
     else {
-        return Ok(None);
+        return Some(None);
     };
     if prepared.kind != kind || !prepared.is_approved() {
-        return Ok(None);
+        return Some(None);
     }
     if prepared.fingerprint == fingerprint {
-        return Ok(Some(prepared));
+        return Some(Some(prepared));
     }
     queue.clear_prepared(
         instance,
@@ -576,7 +576,7 @@ pub fn approved_prepared(
         fingerprint,
         dry_run,
     );
-    Err(())
+    None
 }
 
 /// What the trust checkpoint decided at the transport

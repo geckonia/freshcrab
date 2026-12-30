@@ -4018,15 +4018,12 @@ fn assert_decision_form(html: &str, endpoint: &str) {
     // revision is missing or empty instead of posting the
     // decision without its binding: the guard runs before
     // the fetch.
-    assert!(
-        html.contains("querySelector(\"[name=decision_revision]\")"),
-        "{html}"
-    );
+    assert!(html.contains("[name=decision_revision]"), "{html}");
     assert!(html.contains("!revisionInput.value.trim()"), "{html}");
     assert!(html.contains("no decision binding"), "{html}");
     let guard = html.find("no decision binding").expect("binding guard");
     let fetch = html
-        .find("fetch(priority || roleMode || form.dataset.decide")
+        .find("fetch(priority || roleMode || prepared || form.dataset.decide")
         .expect("fetch");
     assert!(guard < fetch, "binding guard after fetch: {html}");
     // A stale question is distinguished from other refusals,
