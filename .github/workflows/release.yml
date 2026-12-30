@@ -269,14 +269,51 @@ jobs:
           gpg-public-key: ${{ vars.GPG_PUBLIC_KEY }}
           gpg-signing-fingerprint: ${{ secrets.GPG_SIGNING_FINGERPRINT }}
 
+  # Package verification rebuilds the crate, so build scripts and
+  # proc macros from the locked tree run here. This job is read-only
+  # and holds no publishing authority: no id-token permission, so
+  # nothing it executes can mint a crates.io token.
+  verify-crate-package:
+    if: github.event_name == 'push'
+    needs: [check-version]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # `cargo package` strips patch sections and git/path sources
+      # from the published manifest, so packaging with one active
+      # would ship a crate requiring a registry version that may
+      # not exist.
+      - name: Refuse to package while a temporary dependency source is active
+        run: python3 scripts/check-release-sources.py
+      - uses: geckonia/shared-ci-actions/read-rust-version@d8857a865383511297ed32a3f5f0ddafee56b4f1 # v3.6.0
+        id: toolchain
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: ${{ steps.toolchain.outputs.value }}
+      - name: Package and verify
+        run: cargo package --locked
+
   # Publish the crate to crates.io after the GitHub release is out, so a
   # failed registry publish never burns a version without a release
   # behind it. A re-run skips a version already on the registry.
+  # Verification already ran in verify-crate-package, so this job
+  # publishes --no-verify and never executes build scripts or
+  # proc macros under its id-token: write permission.
   publish-crates-io:
     if: github.event_name == 'push'
-    needs: [check-version, release]
+    needs: [check-version, release, verify-crate-package]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      # Trusted Publishing exchanges this OIDC token for a short-lived
+      # crates.io token, so no registry credential is stored in the repo.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -289,49 +326,50 @@ jobs:
       # requiring a registry version that may not exist.
       - name: Refuse to publish while a temporary dependency source is active
         run: python3 scripts/check-release-sources.py
-      # Same derivation as the build job: publish verifies the package
-      # by building it, so the verification build uses the release
-      # toolchain.
       - uses: geckonia/shared-ci-actions/read-rust-version@d8857a865383511297ed32a3f5f0ddafee56b4f1 # v3.6.0
         id: toolchain
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: ${{ steps.toolchain.outputs.value }}
-      # The registry token reaches only the final publish step. `cargo
-      # publish` verifies the package by rebuilding it, and build scripts
-      # and proc macros from the locked tree would inherit any token in
-      # the environment — so the package is built and verified first with
-      # no token present, and the publish itself runs --no-verify.
-      - name: Package and verify without the registry token
-        run: cargo package --locked
       # A 200 from crates.io proves only that the name is taken, not
       # by whom: a squatted name would otherwise let the shared
       # publish step skip without testing the token's authority.
       # Require the expected owner when the version already exists,
-      # and fail closed otherwise.
+      # and fail closed otherwise. Crate owners are public, so this
+      # runs unauthenticated, before any token is minted.
       - name: Refuse to skip over a squatted crate name
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
           RELEASE_VERSION: ${{ needs.check-version.outputs.version }}
         run: |
           set -euo pipefail
-          test -n "${CARGO_REGISTRY_TOKEN:-}" || { echo "::error::CARGO_REGISTRY_TOKEN is not set" >&2; exit 1; }
-          code=$(curl -sS -A "freshcrab-release" -o /dev/null -w "%{http_code}" "https://crates.io/api/v1/crates/freshcrab/$RELEASE_VERSION")
-          if [ "$code" = "200" ]; then
-            if ! grep -qx scarabeusiv <<< "$(cargo owner --list freshcrab | awk '{print $1}')"; then
-              echo "::error::freshcrab $RELEASE_VERSION is on crates.io but scarabeusiv is not an owner; refusing to skip — the crate name may be squatted" >&2
+          code=$(curl -sS --max-time 30 -A "freshcrab-release" -o /dev/null -w "%{http_code}" "https://crates.io/api/v1/crates/freshcrab/$RELEASE_VERSION")
+          case "$code" in
+            404) ;;
+            200)
+              owners=$(curl -fsS --max-time 30 -A "freshcrab-release" "https://crates.io/api/v1/crates/freshcrab/owners")
+              if ! python3 -c 'import json,sys; logins={u.get("login") for u in json.load(sys.stdin).get("users",[])}; sys.exit(0 if logins & {"scarabeusiv","github:geckonia:maintainers"} else 1)' <<< "$owners"; then
+                echo "::error::freshcrab $RELEASE_VERSION is on crates.io but neither scarabeusiv nor github:geckonia:maintainers is an owner; refusing to skip — the crate name may be squatted" >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::crates.io returned HTTP $code for freshcrab $RELEASE_VERSION; refusing to publish without the ownership check" >&2
               exit 1
-            fi
-          fi
+              ;;
+          esac
+      - name: Authenticate to crates.io
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
       # Registry versions are immutable: the shared action skips a
       # version already on the registry and fails on an unknown
-      # registry state. --no-verify: the package was built and
-      # verified above with no token present.
+      # registry state. --no-verify: verify-crate-package already
+      # built and verified this revision without publishing
+      # authority. The token reaches only this step.
       - uses: geckonia/shared-ci-actions/crates-publish@d8857a865383511297ed32a3f5f0ddafee56b4f1 # v3.6.0
         with:
           crates: freshcrab
           version: ${{ needs.check-version.outputs.version }}
-          token: ${{ secrets.CRATES_IO_TOKEN }}
+          token: ${{ steps.auth.outputs.token }}
           publish-args: --locked --no-verify
 
   # Opens the post-release development bump (X.Y.Z -> X.Y.(Z+1)) as a PR
