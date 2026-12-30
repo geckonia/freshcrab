@@ -21,7 +21,10 @@
     const byId = id => document.getElementById(id);
     const queue = byId("queue");
     const cycle = byId("cycle-state");
-    const section = document.querySelector("section");
+    // The tab section, not the operator-warnings banner
+    // section that can precede it.
+    const section = document.querySelector("main > section[id]") ||
+        document.querySelector("section");
     // The dashboard-only lock filter cannot be applied after API pagination.
     const progress = new URLSearchParams(location.search).getAll("progress").includes("1");
     const body = !progress && queue?.querySelector("tbody");
@@ -43,8 +46,7 @@
     const compact = body && queue.querySelectorAll("thead th").length === 5;
     const scroller = body ? body.closest(".overflow-auto") : null;
     const template = byId(compact ? "queue-row-compact" : "queue-row");
-    const identity = href => new URL(href, location.href).searchParams.toString();
-    const rowKey = tr => identity(tr.dataset.rowKey || tr.querySelector("a").href);
+    const rowKey = tr => tr.dataset.rowKey || tr.querySelector("a").href;
     const versions = new Map();
     if (compact) {
         for (const tr of body.rows) {
@@ -80,13 +82,17 @@
     }
 
     function rowNode(row, now, existing) {
-        const kind = row.is_record ? "review&ref" : "updater&package";
-        const href = `/item?kind=${kind}=${encodeURIComponent(row.handle)}&instance=${encodeURIComponent(row.instance)}`;
-        const key = identity(href);
+        // Incoming rows link only their forge page; with
+        // none named the handle stays plain — never an
+        // updater item page for work with no record here.
+        const href = row.external_url ?? (row.queue === "incoming" ? null :
+            `/item?kind=${row.is_record ? "review&ref" : "updater&package"}=${encodeURIComponent(row.handle)}&instance=${encodeURIComponent(row.instance)}`);
+        const key = row.row_id || href || `${row.queue}:${row.instance}:${row.handle}:${row.kind}`;
         const old = existing.get(key);
         const tr = old?.querySelector("[data-field]") ? old : template.content.firstElementChild.cloneNode(true);
-        tr.dataset.rowKey = href;
-        tr.querySelector("a").href = href;
+        tr.dataset.rowKey = key;
+        const anchor = tr.querySelector("a");
+        if (href) anchor.href = href; else anchor.removeAttribute("href");
         const elapsed = Math.max(0, now - (Number(row.updated_at) || 0));
         const time = utc(row.updated_at);
         let age = !time ? "Unknown" : elapsed < 5 ? "just now" : duration(elapsed) + " ago";
@@ -97,7 +103,7 @@
             ...row, age, time: time ? displayTime(time) : row.updated_at, lock,
             updated: `${time ?? row.updated_at} (${age})`,
             location: `${row.queue} ${row.instance}`,
-            version: row.is_record ? row.title : "Reload for versions",
+            version: row.is_record || row.queue === "incoming" ? row.title : "Reload for versions",
             flags: (row.lock_holder != null ? " · Has lock" : "") + (row.cooldown_expired ? " · Cooldown expired" : ""),
             phase: (row.phase || "—") + (row.stale ? " (stale)" : ""),
             ask: row.ask ?? "—", priority: row.priority + (row.priority_overridden ? " (override)" : ""),
@@ -242,6 +248,9 @@
     function validRow(row) {
         return row && ["handle", "instance", "queue", "title", "state", "phase", "kind", "priority",
             "updated_at"].every(field => typeof row[field] === "string")
+            && (row.row_id === undefined || typeof row.row_id === "string")
+            && (row.external_url === undefined || row.external_url === null ||
+                typeof row.external_url === "string")
             && ["is_record", "stale", "priority_overridden", "cooldown_expired"].every(
                 field => typeof row[field] === "boolean")
             && ["lock_holder", "lock_step", "ask"].every(

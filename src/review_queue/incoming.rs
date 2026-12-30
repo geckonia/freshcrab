@@ -61,6 +61,14 @@ const MAX_SEEN_KEYS: usize = 5000;
 /// drained to make room.
 const MAX_PENDING_COMMENT_CHECKS: usize = 200;
 
+/// Failed comment reads one check survives before it
+/// gives up visibly: retries rotate to the back of the
+/// pending list, so a persistently failing list never
+/// starves later checks, and past this bound the check
+/// escalates its failure instead of retrying forever
+/// and holding a pending slot against new findings.
+const MAX_COMMENT_CHECK_ATTEMPTS: u32 = 5;
+
 /// One escalated incoming finding: what the poll found, the
 /// summary the human reads, and the action proposed for the
 /// human to take. Persisted in the queue store; `key` is
@@ -125,6 +133,25 @@ pub struct PendingCommentCheck {
     pub instance: String,
     pub instance_url: String,
     pub request_id: u64,
+    /// Failed reads so far; bounded by
+    /// `MAX_COMMENT_CHECK_ATTEMPTS`. Defaults for state
+    /// stored before the bound existed.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub attempts: u32,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+impl PendingCommentCheck {
+    /// Same check, whatever its attempt count: identity
+    /// is instance plus request, never the retry state.
+    fn same_check(&self, other: &PendingCommentCheck) -> bool {
+        self.instance == other.instance
+            && self.instance_url == other.instance_url
+            && self.request_id == other.request_id
+    }
 }
 
 /// The incoming poll's persisted state, in the queue store
@@ -235,12 +262,18 @@ impl IncomingPollState {
     /// True when `check` can queue: already pending, or a
     /// slot is free under the cap.
     fn comment_check_fits(&self, check: &PendingCommentCheck) -> bool {
-        self.pending_comment_checks.contains(check)
+        self.pending_comment_checks
+            .iter()
+            .any(|pending| pending.same_check(check))
             || self.pending_comment_checks.len() < MAX_PENDING_COMMENT_CHECKS
     }
 
     fn queue_comment_check(&mut self, check: PendingCommentCheck) {
-        if !self.pending_comment_checks.contains(&check) {
+        if !self
+            .pending_comment_checks
+            .iter()
+            .any(|pending| pending.same_check(&check))
+        {
             debug_assert!(self.comment_check_fits(&check));
             self.pending_comment_checks.push(check);
         }
@@ -1164,9 +1197,11 @@ fn canonical_key(key: &str) -> String {
 /// re-escalating the whole queue.
 fn canonicalize_stored_state(state: &mut IncomingPollState) {
     let mut seen: Vec<String> = Vec::with_capacity(state.seen_keys.len());
+    let mut seen_set: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(state.seen_keys.len());
     for key in state.seen_keys.drain(..) {
         let key = canonical_key(&key);
-        if !seen.contains(&key) {
+        if seen_set.insert(key.clone()) {
             seen.push(key);
         }
     }
@@ -1176,14 +1211,14 @@ fn canonicalize_stored_state(state: &mut IncomingPollState) {
     // stands, notified if any copy was, so the duplicate
     // neither lists twice nor notifies a second time.
     let mut escalations: Vec<IncomingEscalation> = Vec::with_capacity(state.escalations.len());
+    let mut escalation_index: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(state.escalations.len());
     for mut escalation in state.escalations.drain(..) {
         escalation.key = canonical_key(&escalation.key);
         escalation.instance_url = canonical_instance_url(&escalation.instance_url);
-        match escalations
-            .iter_mut()
-            .find(|kept| kept.key == escalation.key)
-        {
-            Some(kept) => {
+        match escalation_index.get(&escalation.key).copied() {
+            Some(index) => {
+                let kept = &mut escalations[index];
                 kept.notified |= escalation.notified;
                 if escalation.first_seen_unix < kept.first_seen_unix {
                     let notified = kept.notified;
@@ -1191,15 +1226,27 @@ fn canonicalize_stored_state(state: &mut IncomingPollState) {
                     kept.notified = notified;
                 }
             }
-            None => escalations.push(escalation),
+            None => {
+                escalation_index.insert(escalation.key.clone(), escalations.len());
+                escalations.push(escalation);
+            }
         }
     }
     state.escalations = escalations;
     let mut checks: Vec<PendingCommentCheck> = Vec::new();
+    let mut check_set: std::collections::HashSet<(String, String, u64)> =
+        std::collections::HashSet::new();
     for mut check in state.pending_comment_checks.drain(..) {
         check.instance_url = canonical_instance_url(&check.instance_url);
-        if !checks.contains(&check) {
+        let identity = (
+            check.instance.clone(),
+            check.instance_url.clone(),
+            check.request_id,
+        );
+        if check_set.insert(identity) {
             checks.push(check);
+        } else if let Some(kept) = checks.iter_mut().find(|kept| kept.same_check(&check)) {
+            kept.attempts = kept.attempts.max(check.attempts);
         }
     }
     state.pending_comment_checks = checks;
@@ -1249,6 +1296,7 @@ fn escalate_bucket_request(
         instance: arm.alias.clone(),
         instance_url: instance_url.clone(),
         request_id: request.id,
+        attempts: 0,
     };
     if *budget == 0 || !state.comment_check_fits(&check) {
         report.note_deferred(key);
@@ -1379,9 +1427,85 @@ fn run_comment_checks(
                         });
                 }
             }
-            Err(e) => note_read_error(arm, &format!("comments on SR {request_id}"), &e, report),
+            Err(e) => {
+                note_read_error(arm, &format!("comments on SR {request_id}"), &e, report);
+                if !report.auth_failed {
+                    fail_comment_check(queue, arm, request_id, now_unix, budget, report);
+                }
+            }
         }
     }
+}
+
+/// One failed comment read: count the attempt and rotate
+/// the check to the back of the pending list, so the
+/// next poll reads later checks first and a persistently
+/// failing list cannot starve them (or, at the pending
+/// cap, block new bucket findings forever). Past the
+/// attempt bound the check drops and its failure
+/// escalates visibly instead of retrying without end;
+/// with no budget left it stays pending at the back and
+/// escalates on a later poll.
+fn fail_comment_check(
+    queue: &mut Queue,
+    arm: &IncomingArm,
+    request_id: u64,
+    now_unix: u64,
+    budget: &mut usize,
+    report: &mut IncomingPollReport,
+) {
+    let state = queue.incoming_poll_state_mut();
+    let Some(position) = state.pending_comment_checks.iter().position(|check| {
+        same_api_url(&check.instance_url, &arm.url).unwrap_or(false)
+            && check.request_id == request_id
+    }) else {
+        return;
+    };
+    let mut check = state.pending_comment_checks.remove(position);
+    check.attempts = check.attempts.saturating_add(1);
+    let instance_url = canonical_instance_url(&arm.url);
+    let key = format!("{instance_url}|comment-check-failed:{request_id}");
+    // At the bound with the failure already escalated, the
+    // check drops now — even with no budget — instead of
+    // rotating as a deferred finding that never escalates.
+    // Below the bound it keeps retrying: the read may yet
+    // succeed and escalate the comments themselves.
+    if check.attempts >= MAX_COMMENT_CHECK_ATTEMPTS && state.seen(&key) {
+        return;
+    }
+    if check.attempts < MAX_COMMENT_CHECK_ATTEMPTS || *budget == 0 {
+        if check.attempts >= MAX_COMMENT_CHECK_ATTEMPTS {
+            report.note_deferred(format!(
+                "{}|comment-check-failed:{request_id}",
+                canonical_instance_url(&arm.url)
+            ));
+        }
+        state.pending_comment_checks.push(check);
+        return;
+    }
+    *budget -= 1;
+    let escalation = IncomingEscalation {
+        key,
+        instance: arm.alias.clone(),
+        instance_url,
+        kind: "comment-check-failed".to_string(),
+        request_id: Some(request_id),
+        reference: format!("obs:{request_id}"),
+        title: String::new(),
+        author: String::new(),
+        summary: format!(
+            "Reading comments on SR {request_id} failed {} times; giving up on that comment list.",
+            check.attempts
+        ),
+        proposed_action: format!(
+            "Open SR {request_id} on OBS and read its comments there; freshcrab stopped retrying the comment read."
+        ),
+        first_seen_unix: now_unix,
+        external_url: None,
+        notified: false,
+    };
+    report.new_escalations.push(escalation.clone());
+    state.record(escalation);
 }
 
 /// True when this comment's words already escalated, from
@@ -1500,6 +1624,23 @@ fn escalate_notification(
     if state.seen(&key) {
         return;
     }
+    // The own-declined bucket already represents this
+    // decline (same poll or retained): the notification
+    // copy is the same event under a different key, so it
+    // marks seen instead of a second finding. With no
+    // bucket copy — the bucket read failed or the request
+    // aged out of it — the notification is the fallback
+    // and escalates below.
+    let bucket_declined = notification.event_type == "request_statechange"
+        && notification.state.as_deref() == Some("declined")
+        && notification.request_number.is_some_and(|request_id| {
+            let instance_url = canonical_instance_url(&arm.url);
+            state.escalations.iter().any(|escalation| {
+                escalation.kind == "own-declined"
+                    && escalation.request_id == Some(request_id)
+                    && canonical_instance_url(&escalation.instance_url) == instance_url
+            })
+        });
     let own = notification.who.as_deref() == Some(arm.login.as_str());
     let terminal_good = notification.event_type == "request_statechange"
         && matches!(
@@ -1527,8 +1668,35 @@ fn escalate_notification(
             };
             fetched || persisted
         });
-    if own || terminal_good || already_escalated_comment {
+    if own || terminal_good || bucket_declined || already_escalated_comment {
         state.mark_seen(key);
+        return;
+    }
+    // The bucket copy deferred this poll (pending-check
+    // cap or budget): it records on a later poll and the
+    // notification then dedupes against it, so defer the
+    // notification unseen rather than escalating a fallback
+    // the bucket would duplicate. If the request ages out
+    // of the bucket first, no deferred identity remains
+    // and the fallback escalates then.
+    let bucket_deferred = if notification.event_type == "request_statechange"
+        && notification.state.as_deref() == Some("declined")
+    {
+        notification.request_number.and_then(|request_id| {
+            let prefix = format!("{instance_url}|bucket:own-declined:{request_id}:");
+            report
+                .deferred_identities
+                .iter()
+                .find(|identity| identity.starts_with(&prefix))
+                .cloned()
+        })
+    } else {
+        None
+    };
+    if let Some(identity) = bucket_deferred {
+        // Count the one decline once, under the bucket
+        // identity it already deferred as.
+        report.note_deferred(identity);
         return;
     }
     if *budget == 0 {
@@ -1663,6 +1831,7 @@ mod tests {
         incoming: IncomingRequests,
         notifications: Vec<Notification>,
         comments: Vec<(u64, Vec<RequestComment>)>,
+        failing_comments: Vec<u64>,
         auth_fails: bool,
         calls: RefCell<Vec<String>>,
     }
@@ -1673,6 +1842,7 @@ mod tests {
                 incoming,
                 notifications: Vec::new(),
                 comments: Vec::new(),
+                failing_comments: Vec::new(),
                 auth_fails: false,
                 calls: RefCell::new(Vec::new()),
             }
@@ -1704,6 +1874,9 @@ mod tests {
 
         fn list_comments(&self, request_id: u64) -> Result<Vec<RequestComment>, GeectlError> {
             self.gate(format!("comments:{request_id}"))?;
+            if self.failing_comments.contains(&request_id) {
+                return Err(GeectlError::new(ErrorKind::ServerError, "boom"));
+            }
             Ok(self
                 .comments
                 .iter()
@@ -2004,6 +2177,153 @@ mod tests {
                 .is_empty()
         );
     }
+    #[test]
+    fn failing_comment_checks_rotate_and_give_up_visibly() {
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, _http) = open_queue();
+        // Fifty persistently failing checks ahead of one
+        // readable list: rotation puts the readable check
+        // first next poll instead of starving it forever.
+        queue.incoming_poll_state_mut().pending_comment_checks = (1..=51)
+            .map(|id| PendingCommentCheck {
+                instance: "default".to_string(),
+                instance_url: "https://api.opensuse.org".to_string(),
+                request_id: id,
+                attempts: 0,
+            })
+            .collect();
+        let mut source = FakeSource::new(buckets(Vec::new(), Vec::new(), Vec::new()));
+        source.failing_comments = (1..=50).collect();
+        source.comments = vec![(51, vec![comment(5, "carol", "readable")])];
+        let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_000).expect("poll runs");
+        assert!(report.new_escalations.is_empty(), "{report:?}");
+        assert_eq!(
+            queue.incoming_poll_state().pending_comment_checks[0].request_id,
+            51
+        );
+        let report =
+            poll_obs(&mut queue, &[arm(&source)], 1_700_000_600).expect("second poll runs");
+        assert_eq!(report.new_escalations.len(), 1, "{report:?}");
+        assert_eq!(report.new_escalations[0].kind, "comment");
+        assert!(
+            report.new_escalations[0].summary.contains("readable"),
+            "{report:?}"
+        );
+
+        // Past the attempt bound the check drops and the
+        // failure itself escalates, freeing its slot.
+        let (_path, mut queue, _http) = open_queue();
+        queue.incoming_poll_state_mut().pending_comment_checks = vec![PendingCommentCheck {
+            instance: "default".to_string(),
+            instance_url: "https://api.opensuse.org".to_string(),
+            request_id: 61,
+            attempts: MAX_COMMENT_CHECK_ATTEMPTS - 1,
+        }];
+        let mut source = FakeSource::new(buckets(Vec::new(), Vec::new(), Vec::new()));
+        source.failing_comments = vec![61];
+        let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_000).expect("poll runs");
+        assert_eq!(report.new_escalations.len(), 1, "{report:?}");
+        assert_eq!(report.new_escalations[0].kind, "comment-check-failed");
+        assert!(
+            queue
+                .incoming_poll_state()
+                .pending_comment_checks
+                .is_empty()
+        );
+
+        // A state change re-queues the check; failing the
+        // bound again drops it without a duplicate finding.
+        queue.incoming_poll_state_mut().pending_comment_checks = vec![PendingCommentCheck {
+            instance: "default".to_string(),
+            instance_url: "https://api.opensuse.org".to_string(),
+            request_id: 61,
+            attempts: MAX_COMMENT_CHECK_ATTEMPTS - 1,
+        }];
+        let report = poll_obs(&mut queue, &[arm(&source)], 1_700_001_200).expect("poll runs");
+        assert!(report.new_escalations.is_empty(), "{report:?}");
+        assert!(
+            queue
+                .incoming_poll_state()
+                .pending_comment_checks
+                .is_empty()
+        );
+        assert_eq!(
+            queue
+                .incoming_poll_state()
+                .escalations
+                .iter()
+                .filter(|escalation| escalation.kind == "comment-check-failed")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn declined_notification_dedupes_against_bucket_with_fallback() {
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, _http) = open_queue();
+        let mut source = FakeSource::new(buckets(
+            vec![request(11, "alice", "declined", "carol")],
+            Vec::new(),
+            Vec::new(),
+        ));
+        let mut note = notification(7, "request_statechange", "carol", Some(11));
+        note.state = Some("declined".to_string());
+        source.notifications = vec![note];
+        let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_000).expect("poll runs");
+        let kinds: Vec<&str> = report
+            .new_escalations
+            .iter()
+            .map(|escalation| escalation.kind.as_str())
+            .collect();
+        assert_eq!(kinds, vec!["own-declined"], "{report:?}");
+
+        // No bucket copy: the notification is the fallback.
+        let (_path, mut queue, _http) = open_queue();
+        let mut source = FakeSource::new(buckets(Vec::new(), Vec::new(), Vec::new()));
+        let mut note = notification(7, "request_statechange", "carol", Some(11));
+        note.state = Some("declined".to_string());
+        source.notifications = vec![note];
+        let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_000).expect("poll runs");
+        assert_eq!(report.new_escalations.len(), 1, "{report:?}");
+        assert_eq!(report.new_escalations[0].kind, "notification");
+
+        // Bucket copy cap-deferred: the notification defers
+        // unseen instead of escalating a fallback the bucket
+        // would duplicate once the cap drains.
+        let (_path, mut queue, _http) = open_queue();
+        queue.incoming_poll_state_mut().pending_comment_checks = (1000..1200)
+            .map(|id| PendingCommentCheck {
+                instance: "default".to_string(),
+                instance_url: "https://api.opensuse.org".to_string(),
+                request_id: id,
+                attempts: 0,
+            })
+            .collect();
+        let mut source = FakeSource::new(buckets(
+            vec![request(11, "alice", "declined", "carol")],
+            Vec::new(),
+            Vec::new(),
+        ));
+        let mut note = notification(7, "request_statechange", "carol", Some(11));
+        note.state = Some("declined".to_string());
+        source.notifications = vec![note];
+        let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_000).expect("poll runs");
+        assert!(report.new_escalations.is_empty(), "{report:?}");
+        assert!(report.deferred > 0, "{report:?}");
+        queue
+            .incoming_poll_state_mut()
+            .pending_comment_checks
+            .clear();
+        let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_600).expect("poll runs");
+        let kinds: Vec<&str> = report
+            .new_escalations
+            .iter()
+            .map(|escalation| escalation.kind.as_str())
+            .collect();
+        assert_eq!(kinds, vec!["own-declined"], "{report:?}");
+    }
+
     /// The fake GitHub seam: one canned queue read, a call
     /// count, and an optional auth rejection.
     struct FakeGitHub {
@@ -2302,6 +2622,7 @@ mod tests {
                 instance: "other".to_string(),
                 instance_url: "https://api.example.org".to_string(),
                 request_id: id,
+                attempts: 0,
             })
             .collect();
         let source = FakeSource::new(buckets(
@@ -3089,11 +3410,13 @@ mod tests {
                 instance: "gone".to_string(),
                 instance_url: "https://api.gone.example".to_string(),
                 request_id: 1,
+                attempts: 0,
             },
             PendingCommentCheck {
                 instance: "staging".to_string(),
                 instance_url: "https://api.example.org".to_string(),
                 request_id: 2,
+                attempts: 0,
             },
         ];
         let scan = InstanceScan {

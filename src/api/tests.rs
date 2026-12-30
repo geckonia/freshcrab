@@ -822,6 +822,7 @@ fn queue_response_body_deserializes_into_its_dto() {
             "grace_remaining_secs",
             "obs_build",
             "external_url",
+            "row_id",
         ],
     );
 

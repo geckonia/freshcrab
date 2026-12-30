@@ -497,6 +497,12 @@ pub enum NotifyEvent {
     BlockedEscalated {
         item: NotifyItem,
         reason: String,
+        /// True for an incoming-poll finding: its summary
+        /// is forge text, not a worker escalation, so the
+        /// formatter never runs worker redaction over it
+        /// (a title like "no-go for release" is not an OCR
+        /// verdict).
+        incoming: bool,
         fingerprint: Option<String>,
         ask: Option<String>,
         options: Vec<String>,
@@ -604,6 +610,7 @@ impl NotifyEvent {
         NotifyEvent::BlockedEscalated {
             item: NotifyItem::from_record(record),
             reason: reason.to_string(),
+            incoming: false,
             fingerprint: Some(fingerprint.to_string()),
             ask: None,
             options: Vec::new(),
@@ -621,6 +628,7 @@ impl NotifyEvent {
         NotifyEvent::BlockedEscalated {
             item: NotifyItem::for_package(entry),
             reason: reason.to_string(),
+            incoming: false,
             fingerprint: entry
                 .handoff
                 .as_ref()
@@ -681,6 +689,7 @@ impl NotifyEvent {
             reason: format!(
                 "LLM backend outage: {packages} distinct packages accumulated across runs; LLM dispatch paused, parked items keep their handoff records"
             ),
+            incoming: false,
             fingerprint: Some(declared_at.to_string()),
             ask: None,
             options: Vec::new(),
@@ -705,6 +714,7 @@ impl NotifyEvent {
                 ui_path: None,
             },
             reason: "LLM backend back: probe completed cleanly; resuming LLM dispatch".to_string(),
+            incoming: false,
             fingerprint: Some(cleared_at.to_string()),
             ask: None,
             options: Vec::new(),
@@ -750,6 +760,7 @@ impl NotifyEvent {
                 ui_path: None,
             },
             reason: summary.to_string(),
+            incoming: true,
             fingerprint: Some(dedupe_key.to_string()),
             ask: Some(proposed_action.to_string()),
             options: Vec::new(),
@@ -1037,6 +1048,16 @@ fn discord_escape(text: &str) -> String {
         .replace(']', "\\]")
 }
 
+/// Worker escalations redact OCR excerpts; incoming
+/// forge text passes verbatim.
+fn public_escalation_text(incoming: bool, text: &str) -> &str {
+    if incoming {
+        text
+    } else {
+        crate::worker::public_escalation_reason(text)
+    }
+}
+
 fn format_message_for(event: &NotifyEvent, slack: bool) -> String {
     let item = event.item();
     let esc = |text: &str| -> String {
@@ -1059,9 +1080,13 @@ fn format_message_for(event: &NotifyEvent, slack: bool) -> String {
         NotifyEvent::HotfixArrived { .. } => {
             format!("freshcrab: hotfix-priority item {reference} arrived")
         }
-        NotifyEvent::BlockedEscalated { reason, .. } => {
+        NotifyEvent::BlockedEscalated {
+            reason, incoming, ..
+        } => {
             // Keep the original dedup key, including for replayed events.
-            let public = crate::worker::public_escalation_reason(reason);
+            // Incoming summaries are forge text: worker
+            // redaction would misread them as verdicts.
+            let public = public_escalation_text(*incoming, reason);
             format!("freshcrab: {reference} escalated — {}", esc(public))
         }
         NotifyEvent::HygieneCandidate { .. } => {
@@ -1093,18 +1118,23 @@ fn format_message_for(event: &NotifyEvent, slack: bool) -> String {
     // head cap like the link lines, so a long ask truncates the
     // head before the ask or the links.
     let ask_lines = match event {
-        NotifyEvent::BlockedEscalated { ask, options, .. } => {
+        NotifyEvent::BlockedEscalated {
+            ask,
+            options,
+            incoming,
+            ..
+        } => {
             let mut lines = String::new();
             if let Some(ask) = ask {
                 lines.push_str(&format!(
                     "\nAsk: {}",
-                    esc(crate::worker::public_escalation_reason(ask))
+                    esc(public_escalation_text(*incoming, ask))
                 ));
             }
             if !options.is_empty() {
                 let joined = options
                     .iter()
-                    .map(|option| esc(crate::worker::public_escalation_reason(option)))
+                    .map(|option| esc(public_escalation_text(*incoming, option)))
                     .collect::<Vec<_>>()
                     .join(" | ");
                 lines.push_str(&format!("\nOptions: {joined}"));
@@ -2268,12 +2298,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn incoming_summary_is_not_worker_redacted() {
+        let event = NotifyEvent::incoming_escalation(
+            "github.com",
+            "https://github.com",
+            "github:geckonia/freshcrab#7",
+            None,
+            "no-go for release",
+            "bob",
+            "issue geckonia/freshcrab#7 is open: no-go for release",
+            "triage it",
+            "key",
+        );
+        let message = format_message(&event);
+        assert!(message.contains("no-go for release"), "{message}");
+        assert!(!message.contains("OCR NO-GO (see"), "{message}");
+    }
+
+    #[test]
     fn format_message_blocked_escalated_carries_reason_and_instance() {
         let mut item = test_item();
         item.instance = "staging".to_string();
         let message = format_message(&NotifyEvent::BlockedEscalated {
             item,
             reason: "build failed".to_string(),
+            incoming: false,
             fingerprint: Some("fp".to_string()),
             ask: None,
             options: Vec::new(),
@@ -4178,6 +4227,7 @@ pub(crate) mod tests {
                 NotifyEvent::BlockedEscalated {
                     item: item.clone(),
                     reason: "blocked".to_string(),
+                    incoming: false,
                     fingerprint: None,
                     ask: None,
                     options: Vec::new(),

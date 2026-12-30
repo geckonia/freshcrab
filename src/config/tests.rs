@@ -1380,13 +1380,18 @@ fn watch_scope_warning_names_bare_only_watch_list() {
     let warning = cfg.watch_scope_warning().expect("bare-only list warns");
     assert!(warning.contains("watches nothing"), "{warning}");
     assert!(warning.contains("foo"), "{warning}");
-    // A qualified entry, the broad default, and
-    // watch-everything each watch something: no warning.
+    // A qualified entry and the broad default each watch
+    // something: no warning.
     let cfg = load_config_text("packages:\n  - foo\n  - devel:foo/foo\n").unwrap();
     assert_eq!(cfg.watch_scope_warning(), None);
     let cfg = load_config_text("").unwrap();
     assert_eq!(cfg.watch_scope_warning(), None);
+    // watch_all_packages broadens the update poll only
+    // for an empty list: beside a bare-only list the
+    // review queue still watches nothing and warns.
     let cfg = load_config_text("packages:\n  - foo\nwatch_all_packages: true\n").unwrap();
+    assert!(cfg.watch_scope_warning().is_some());
+    let cfg = load_config_text("watch_all_packages: true\n").unwrap();
     assert_eq!(cfg.watch_scope_warning(), None);
 }
 
