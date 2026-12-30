@@ -11114,6 +11114,9 @@ fn testing_hold_applies_follows_graduation() {
     assert!(entry.testing_hold_applies(true));
     entry.testing_graduated = true;
     assert!(!entry.testing_hold_applies(true));
+    // Audit updater: graduation does not release the hold;
+    // only the explicit approval does.
+    assert!(entry.testing_hold_applies_with(true, true));
     let _ = fs::remove_file(&path);
 }
 

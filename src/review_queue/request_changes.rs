@@ -627,7 +627,7 @@ pub fn request_changes_on(
                         report.prepared += 1;
                         return LockFlow::Next;
                     }
-                    TrustCheckpoint::Escalated => {
+                    TrustCheckpoint::Escalated | TrustCheckpoint::Suppressed => {
                         report.skipped_other += 1;
                         return LockFlow::Next;
                     }
@@ -1879,7 +1879,7 @@ pub fn accept_trivial_on(
                             report.prepared += 1;
                             return LockFlow::Next;
                         }
-                        TrustCheckpoint::Escalated => {
+                        TrustCheckpoint::Escalated | TrustCheckpoint::Suppressed => {
                             report.escalated += 1;
                             return LockFlow::Next;
                         }
@@ -2629,7 +2629,7 @@ pub fn follow_up_trivial_on(
                         report.prepared += 1;
                         return LockFlow::Next;
                     }
-                    TrustCheckpoint::Escalated => {
+                    TrustCheckpoint::Escalated | TrustCheckpoint::Suppressed => {
                         report.escalated += 1;
                         return LockFlow::Next;
                     }

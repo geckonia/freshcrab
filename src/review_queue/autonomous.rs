@@ -589,6 +589,9 @@ pub enum TrustCheckpoint {
     Prepared,
     /// Escalated for the human; no forge mutation.
     Escalated,
+    /// The human dismissed this exact preparation; no
+    /// forge mutation and nothing re-prepared.
+    Suppressed,
 }
 
 /// The trust checkpoint every autonomous transport site
@@ -633,7 +636,17 @@ pub fn trust_checkpoint(
                     approved_at: None,
                 },
             );
-            TrustCheckpoint::Prepared
+            let standing = queue
+                .find(instance, &record.reference)
+                .and_then(|record| record.prepared_action.as_ref())
+                .is_some_and(|prepared| {
+                    prepared.kind == kind && prepared.fingerprint == fingerprint
+                });
+            if standing {
+                TrustCheckpoint::Prepared
+            } else {
+                TrustCheckpoint::Suppressed
+            }
         }
         TrustMode::Human => {
             escalate_autonomous(

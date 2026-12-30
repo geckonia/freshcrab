@@ -219,6 +219,24 @@ incoming_poll: true
 # See docs/releaser.md.
 releaser_mode: disabled
 
+# Per-surface trust: agent acts autonomously, audit prepares
+# the exact act with its evidence for a human click in the UI
+# (no forge mutation before the click), human takes no
+# autonomous act on that surface. Defaults preserve the
+# autonomous behaviour. A reload may move a surface only
+# toward human; moving toward agent takes a restart. Unknown
+# surfaces and values fail config load.
+# trust:
+#   updater: agent    # audit holds every filing for approval
+#   review: agent     # audit prepares comment/request-changes/
+#                     # grace/follow-up; human escalates instead
+#   releaser: human   # mirrors releaser_mode; set one spelling
+#   notify: agent     # audit marks messages; human sends none
+#   incoming: human   # audit adds evidence; agent is refused
+#   decide: human     # audit shows prepared evidence; agent refused
+#   unknown: agent    # audit/human escalate without re-spawn
+#   mutations: agent  # audit/human plan cleanup/rebuilds only
+
 # Projects the hygiene sweeps (`freshcrab hygiene`) skip: an explicit
 # exclusion list for exceptions. The swept projects come from the
 # authenticated user's project-level maintainerships instead (minus

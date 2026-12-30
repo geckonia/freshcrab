@@ -42002,6 +42002,249 @@ fn direct_github_checks_failed_requests_changes_once() {
     let _ = fs::remove_file(format!("{path}.lock"));
 }
 
+fn trust_direct_github_queue<'a>(
+    path: &str,
+    http: &'a FakeHttpClient,
+) -> (Queue, GitHubSource<'a>) {
+    let source = GitHubSource::new(
+        http,
+        "github.com",
+        &["owner/foo".to_string()],
+        Some("token".to_string()),
+    );
+    let mut store = Queue::open(path).unwrap();
+    {
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "github:owner/foo#7",
+            "github.com",
+            "github",
+            "fix foo",
+            "someone",
+            None,
+        ));
+        let (refreshed, failed) = refresh_direct_signals(
+            &test_config(),
+            std::slice::from_ref(&source),
+            &[],
+            &mut queue,
+            "run-token",
+        );
+        assert_eq!((refreshed, failed), (1, 0));
+        queue.save(&live()).unwrap();
+    }
+    classify_records(
+        &test_config(),
+        "review_ruleset.json",
+        &mut store,
+        &live(),
+        Some("run-token"),
+    )
+    .unwrap();
+    (store, source)
+}
+
+#[test]
+fn trust_audit_direct_prepares_then_approved_click_posts_exact_body_once() {
+    let path = tmp_path("trust-audit-direct");
+    let http = direct_github_http();
+    let (mut store, source) = trust_direct_github_queue(&path, &http);
+    let mut config = test_config();
+    config.trust.review = crate::config::TrustMode::Audit;
+    let ruleset = shipped_ruleset();
+    let budget = ActionBudget::for_tests();
+    let mut queue = ReviewQueue::new(&mut store);
+    let (acted, planned, prepared, _skipped, failed) = direct_stage(
+        &config,
+        std::slice::from_ref(&source),
+        &[],
+        &mut queue,
+        &ruleset,
+        &live(),
+        &budget,
+        Some("run-token"),
+        1000,
+        true,
+    );
+    assert_eq!((acted, planned, prepared, failed), (0, 0, 1, 0));
+    assert!(http.posted_json().is_empty(), "audit mode posts nothing");
+    let record = queue.find("github.com", "github:owner/foo#7").unwrap();
+    let action = record.prepared_action.clone().expect("prepared");
+    assert_eq!(action.kind, "request-changes");
+    assert!(!action.body.is_empty());
+    assert!(
+        action
+            .evidence
+            .iter()
+            .any(|line| line.contains("checks-failed")),
+        "evidence names the rule: {:?}",
+        action.evidence
+    );
+    assert!(
+        action.evidence.iter().any(|line| line.contains("budget")),
+        "evidence names caps/budget: {:?}",
+        action.evidence
+    );
+    // A stale revision refuses; the standing revision approves
+    // with an edited body.
+    assert!(
+        queue
+            .approve_prepared("github.com", "github:owner/foo#7", "stale", None)
+            .is_err()
+    );
+    assert_eq!(
+        queue
+            .approve_prepared(
+                "github.com",
+                "github:owner/foo#7",
+                &action.revision,
+                Some("edited by the human: please fix CI"),
+            )
+            .unwrap(),
+        Some(true)
+    );
+    // Idempotent re-approve.
+    assert_eq!(
+        queue
+            .approve_prepared("github.com", "github:owner/foo#7", &action.revision, None)
+            .unwrap(),
+        Some(false)
+    );
+    let (acted, _planned, prepared, _skipped, failed) = direct_stage(
+        &config,
+        std::slice::from_ref(&source),
+        &[],
+        &mut queue,
+        &ruleset,
+        &live(),
+        &budget,
+        Some("run-token"),
+        1000,
+        true,
+    );
+    assert_eq!((acted, prepared, failed), (1, 0, 0));
+    assert_eq!(http.posted_json().len(), 1);
+    assert!(
+        http.posted_json()[0]
+            .1
+            .contains("edited by the human: please fix CI"),
+        "exact approved body posts: {:?}",
+        http.posted_json()
+    );
+    let record = queue.find("github.com", "github:owner/foo#7").unwrap();
+    assert!(record.prepared_action.is_none());
+    assert!(
+        record
+            .audit_log
+            .iter()
+            .any(|e| e.contains("human-approved prepared request-changes executed")),
+        "audit records the approved execution: {:?}",
+        record.audit_log
+    );
+    // Rerun dedups: no second post.
+    let (acted, _, _, _, _) = direct_stage(
+        &config,
+        std::slice::from_ref(&source),
+        &[],
+        &mut queue,
+        &ruleset,
+        &live(),
+        &budget,
+        Some("run-token"),
+        1000,
+        true,
+    );
+    assert_eq!(acted, 0);
+    assert_eq!(http.posted_json().len(), 1);
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
+fn trust_audit_dismiss_suppresses_reprepare_and_human_escalates() {
+    let path = tmp_path("trust-audit-dismiss");
+    let http = direct_github_http();
+    let (mut store, source) = trust_direct_github_queue(&path, &http);
+    let mut config = test_config();
+    config.trust.review = crate::config::TrustMode::Audit;
+    let ruleset = shipped_ruleset();
+    let budget = ActionBudget::for_tests();
+    let mut queue = ReviewQueue::new(&mut store);
+    let (_, _, prepared, _, _) = direct_stage(
+        &config,
+        std::slice::from_ref(&source),
+        &[],
+        &mut queue,
+        &ruleset,
+        &live(),
+        &budget,
+        Some("run-token"),
+        1000,
+        true,
+    );
+    assert_eq!(prepared, 1);
+    let revision = queue
+        .find("github.com", "github:owner/foo#7")
+        .unwrap()
+        .prepared_action
+        .as_ref()
+        .unwrap()
+        .revision
+        .clone();
+    assert_eq!(
+        queue
+            .dismiss_prepared("github.com", "github:owner/foo#7", &revision)
+            .unwrap(),
+        Some(true)
+    );
+    let (acted, _, prepared, _, _) = direct_stage(
+        &config,
+        std::slice::from_ref(&source),
+        &[],
+        &mut queue,
+        &ruleset,
+        &live(),
+        &budget,
+        Some("run-token"),
+        1000,
+        true,
+    );
+    assert_eq!(
+        (acted, prepared),
+        (0, 0),
+        "dismissed fingerprint stays dismissed"
+    );
+    assert!(http.posted_json().is_empty());
+    // Human trust escalates instead of acting.
+    config.trust.review = crate::config::TrustMode::Human;
+    let (acted, _, prepared, _, _) = direct_stage(
+        &config,
+        std::slice::from_ref(&source),
+        &[],
+        &mut queue,
+        &ruleset,
+        &live(),
+        &budget,
+        Some("run-token"),
+        1000,
+        true,
+    );
+    assert_eq!((acted, prepared), (0, 0));
+    assert!(http.posted_json().is_empty());
+    let record = queue.find("github.com", "github:owner/foo#7").unwrap();
+    assert_eq!(record.status, "escalated");
+    assert!(
+        record
+            .escalation_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("trust.review is human")),
+        "human escalation names the trust mode: {:?}",
+        record.escalation_reason
+    );
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
 #[test]
 fn direct_gitlab_pipeline_failed_requests_changes() {
     let path = tmp_path("direct-gitlab");
