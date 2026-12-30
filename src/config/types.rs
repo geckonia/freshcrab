@@ -12,6 +12,15 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+/// The dynamic per-host GitHub key families
+/// (`github_repos_<HOST>`, `github_queue_orgs_<HOST>`,
+/// `github_queue_repos_<HOST>`): the one prefix table the
+/// unknown-key filter, the list-key check, and the
+/// diagnostic redaction all read, so a new family cannot
+/// land in one site and miss another.
+pub(crate) const GITHUB_PER_HOST_KEY_PREFIXES: &[&str] =
+    &["github_repos_", "github_queue_orgs_", "github_queue_repos_"];
+
 pub(crate) const KNOWN_KEYS: &[&str] = &[
     "packages",
     "exclusions",
@@ -1886,25 +1895,67 @@ pub(crate) fn strip_comment(line: &str) -> &str {
     line
 }
 
-/// A malformed config line safe to echo in a pre-pass error:
-/// the line number names the line, so the echo only needs
-/// its shape. A `key:value` or URL-bearing line redacts
-/// through [`redact_url_for_error`] (scheme+host, or the key
-/// alone); a bare token line — no colon at all — could be a
-/// pasted credential and echoes nothing.
+/// The per-host key family `key` belongs to, when it
+/// carries a non-empty host suffix: the one prefix match
+/// every key-position diagnostic reads, so the suffix
+/// redacts the same way in each.
+fn per_host_key_prefix(key: &str) -> Option<&'static str> {
+    GITHUB_PER_HOST_KEY_PREFIXES.iter().copied().find(|prefix| {
+        key.strip_prefix(prefix)
+            .is_some_and(|suffix| !suffix.is_empty())
+    })
+}
+
+/// Config text safe to echo in a diagnostic: the line
+/// number or field name locates it, so the echo only needs
+/// its shape. A per-host key spelling in label position
+/// keeps its family with the host suffix redacted, like
+/// [`shown_config_key`]; anything else redacts through
+/// [`redact_url_for_error`] (scheme+host, or the label
+/// alone; a bare token echoes nothing beyond a forge-kind
+/// word or `localhost`). Every config diagnostic echoing
+/// raw operator text goes through here or
+/// [`shown_config_label`], so the per-host suffix redacts
+/// in each of them.
 pub(crate) fn shown_config_line(trimmed: &str) -> String {
-    if trimmed.contains(':') {
-        redact_url_for_error(trimmed)
+    let key = trimmed.split(':').next().unwrap_or_default().trim();
+    if let Some(prefix) = per_host_key_prefix(key) {
+        if trimmed.contains(':') {
+            format!("{prefix}<redacted>:<redacted>")
+        } else {
+            format!("{prefix}<redacted>")
+        }
     } else {
-        "<redacted>".to_string()
+        redact_url_for_error(trimmed)
+    }
+}
+
+/// An identifier label from config text safe to echo in a
+/// diagnostic: [`redact_label_for_error`], except a
+/// per-host key spelling in label position keeps its
+/// family with the host suffix redacted, like
+/// [`shown_config_line`] — a bare entry or a
+/// `label:value` entry naming that spelling must not echo
+/// the suffix the key diagnostics redact.
+pub(crate) fn shown_config_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let label = trimmed.split(':').next().unwrap_or_default().trim();
+    if let Some(prefix) = per_host_key_prefix(label) {
+        if trimmed.contains(':') {
+            format!("{prefix}<redacted>:<redacted>")
+        } else {
+            format!("{prefix}<redacted>")
+        }
+    } else {
+        redact_label_for_error(raw)
     }
 }
 
 /// A config key safe to echo in an error: only the config-key
 /// shape (lowercase snake_case, no digits, bounded length —
 /// every static known key fits) echoes, plus the known
-/// `github_repos_` prefix of a dynamic per-host key
-/// (`github_repos_<HOST>`, the host uppercased by
+/// prefix of a dynamic per-host key
+/// (`GITHUB_PER_HOST_KEY_PREFIXES`, the host uppercased by
 /// `host_suffix`) with its untrusted suffix redacted. Any
 /// other key is arbitrary operator text and does not echo
 /// through a duplicate/invalid-key diagnostic; the line
@@ -1917,11 +1968,8 @@ pub(crate) fn shown_config_line(trimmed: &str) -> String {
 /// duplicate diagnostic names the entry and both lines
 /// instead.
 pub(crate) fn shown_config_key(key: &str) -> String {
-    if key
-        .strip_prefix("github_repos_")
-        .is_some_and(|suffix| !suffix.is_empty())
-    {
-        "github_repos_<redacted>".to_string()
+    if let Some(prefix) = per_host_key_prefix(key) {
+        format!("{prefix}<redacted>")
     } else if !key.is_empty()
         && key.len() <= 40
         && key.starts_with(|c: char| c.is_ascii_lowercase())
@@ -2133,7 +2181,7 @@ pub(crate) fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
                 return Err(ConfigError(format!(
                     "line {lineno}: ':' in a {shown_key} list item is not a mapping, got {shown:?}",
                     shown_key = shown_config_key(key),
-                    shown = redact_url_for_error(item)
+                    shown = shown_config_line(item)
                 )));
             }
             continue;
@@ -2405,9 +2453,9 @@ pub(crate) fn is_list_or_section_key(key: &str, indented: bool) -> bool {
                 | "observer"
                 | "planner"
                 | "agent"
-        ) || key.starts_with("github_repos_")
-            || key.starts_with("github_queue_orgs_")
-            || key.starts_with("github_queue_repos_")
+        ) || GITHUB_PER_HOST_KEY_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
     }
 }
 
@@ -2498,13 +2546,13 @@ pub(crate) fn check_subset_scalar(raw: &str, lineno: usize) -> Result<(), Config
     if raw.contains('[') || raw.contains(']') || raw.contains('{') || raw.contains('}') {
         return Err(ConfigError(format!(
             "line {lineno}: unsupported value syntax: {:?}",
-            redact_url_for_error(raw)
+            shown_config_line(raw)
         )));
     }
     if raw.starts_with(['&', '*', '!', '|', '>']) {
         return Err(ConfigError(format!(
             "line {lineno}: unsupported value syntax: {:?}",
-            redact_url_for_error(raw)
+            shown_config_line(raw)
         )));
     }
     // The four refused spellings are known literals, so the
@@ -2519,13 +2567,13 @@ pub(crate) fn check_subset_scalar(raw: &str, lineno: usize) -> Result<(), Config
     if raw.ends_with(':') {
         return Err(ConfigError(format!(
             "line {lineno}: ':' at the end of an unquoted value must be quoted: {:?}",
-            redact_url_for_error(raw)
+            shown_config_line(raw)
         )));
     }
     if contains_unquoted_colon_space(raw) {
         return Err(ConfigError(format!(
             "line {lineno}: ':' inside an unquoted value must be quoted: {:?}",
-            redact_url_for_error(raw)
+            shown_config_line(raw)
         )));
     }
     // A `+` sign is only an integer spelling when every character
@@ -2917,12 +2965,7 @@ pub(crate) fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError>
     // Per-host `github_*_<HOST>` keys pass this filter: they
     // are validated against the configured GitHub hosts below, where
     // a key for an unconfigured host fails.
-    check_unknown_keys(
-        map,
-        KNOWN_KEYS,
-        "config",
-        &["github_repos_", "github_queue_orgs_", "github_queue_repos_"],
-    )?;
+    check_unknown_keys(map, KNOWN_KEYS, "config", GITHUB_PER_HOST_KEY_PREFIXES)?;
 
     let forges = validate_forges(require_list(map, "forges")?)?;
     let github_repos_by_host = validate_github_repos_by_host(map, &forges)?;
@@ -3118,7 +3161,7 @@ pub(crate) fn validate_bind(
     value.parse::<std::net::IpAddr>().map_err(|_| {
         ConfigError(format!(
             "{key}: expected an IP address, got {shown:?}",
-            shown = redact_url_for_error(&value)
+            shown = shown_config_line(&value)
         ))
     })?;
     Ok(value)
@@ -3132,7 +3175,7 @@ pub(crate) fn validate_bind(
 /// Trailing slashes are stripped, so the base joins the `/item?...`
 /// path cleanly.
 pub(crate) fn validate_ui_base_url(raw: String) -> Result<Option<String>, ConfigError> {
-    let shown = redact_url_for_error(&raw);
+    let shown = shown_config_line(&raw);
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
