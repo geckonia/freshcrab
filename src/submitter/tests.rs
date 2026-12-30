@@ -1,6 +1,7 @@
 use super::changes::{
     forward_ownership, set_submitter_retry, strip_proven_dead_package_maintainers,
 };
+use super::filing::{exit_testing_hold, record_direct_filed};
 use super::*;
 use crate::obs_gateway::FakeObsGateway;
 use crate::queue::{DedupChecks, HandoffDecision, HandoffKind, HandoffProgress, HandoffRecord};
@@ -3506,6 +3507,171 @@ fn drain_hold_save_failure_propagates_and_counts_nothing() {
     );
     assert_eq!(report.direct_held, 0);
     assert_eq!(report.forwards_held, 0);
+}
+
+#[test]
+fn submitter_drain_hold_counts_and_save_guard() {
+    let dry = live();
+    // One direct filing and one forward: both counts land
+    // in the report.
+    let mut queue = test_queue();
+    let tree = add_stamped_entry(&mut queue);
+    queue
+        .record_pending_filing("foo", submit_filing(tree), &dry)
+        .expect("record filing");
+    let mut record = forward_record();
+    record.signal_snapshot = Some(serde_json::json!({}));
+    queue.reviews_mut().push(record);
+    let mut report = SubmitterReport::default();
+    let (direct, forwards) = drain_hold_and_save(&mut queue, &dry, None, &mut report).unwrap();
+    assert_eq!((direct, forwards), (1, 1));
+    assert_eq!(report.direct_held, 1);
+    assert_eq!(report.forwards_held, 1);
+
+    // A hold of both kinds persists at the drain point: a
+    // broken store fails the drain rather than reporting
+    // holds that never reached the store.
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let path = dir.path().join("queue.json");
+    let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+    let tree = add_stamped_entry(&mut queue);
+    queue
+        .record_pending_filing("foo", submit_filing(tree), &dry)
+        .expect("record filing");
+    let mut record = forward_record();
+    record.signal_snapshot = Some(serde_json::json!({}));
+    queue.reviews_mut().push(record);
+    queue.save(&dry).unwrap();
+    std::fs::remove_dir_all(dir.path()).unwrap();
+    let mut report = SubmitterReport::default();
+    let err = drain_hold_and_save(&mut queue, &dry, None, &mut report)
+        .expect_err("a drain hold that cannot persist must fail");
+    assert!(err.to_string().contains("cannot save drain hold"), "{err}");
+
+    // Nothing to hold: no save is attempted, so a broken
+    // store does not fail an empty drain.
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let path = dir.path().join("queue.json");
+    let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+    queue.save(&dry).unwrap();
+    std::fs::remove_dir_all(dir.path()).unwrap();
+    let mut report = SubmitterReport::default();
+    let (direct, forwards) = drain_hold_and_save(&mut queue, &dry, None, &mut report).unwrap();
+    assert_eq!((direct, forwards), (0, 0));
+}
+
+#[test]
+fn submitter_exit_hold_mapping_hold_counts_once() {
+    let dry = live();
+    let decisions = ExitDecisions {
+        direct_ineligible: std::collections::HashSet::new(),
+        forward_ineligible: std::collections::HashSet::new(),
+    };
+    // A fresh unresolved-forward mapping hold counts one
+    // held forward with its outcome row.
+    let mut queue = test_queue();
+    let mut record = forward_record();
+    record.signal_snapshot = Some(serde_json::json!({}));
+    queue.reviews_mut().push(record);
+    let mut report = SubmitterReport::default();
+    exit_testing_hold(
+        &mut queue,
+        &config(Some(10)),
+        None,
+        &dry,
+        None,
+        &mut report,
+        &decisions,
+    )
+    .unwrap();
+    assert_eq!(report.forwards_held, 1, "{:?}", report.outcomes);
+    assert!(queue.reviews()[0].testing_mapping_hold);
+
+    // The same hold already standing is not recounted.
+    let mut queue = test_queue();
+    let mut record = forward_record();
+    record.signal_snapshot = Some(serde_json::json!({}));
+    record.testing_mapping_hold = true;
+    queue.reviews_mut().push(record);
+    let mut report = SubmitterReport::default();
+    exit_testing_hold(
+        &mut queue,
+        &config(Some(10)),
+        None,
+        &dry,
+        None,
+        &mut report,
+        &decisions,
+    )
+    .unwrap();
+    assert_eq!(report.forwards_held, 0, "{:?}", report.outcomes);
+    assert!(report.outcomes.is_empty());
+
+    // An unresolved forward with no eligible name takes no
+    // mapping hold and counts no held forward.
+    let mut queue = test_queue();
+    let mut record = forward_record();
+    record.signal_snapshot = Some(serde_json::json!({}));
+    queue.reviews_mut().push(record);
+    let mut cfg = config(Some(10));
+    cfg.exclusions.push("foo".to_string());
+    let mut report = SubmitterReport::default();
+    exit_testing_hold(&mut queue, &cfg, None, &dry, None, &mut report, &decisions).unwrap();
+    assert!(!queue.reviews()[0].testing_mapping_hold);
+    assert_eq!(report.forwards_held, 0, "{:?}", report.outcomes);
+    assert!(report.outcomes.is_empty());
+}
+
+#[test]
+fn submitter_record_direct_filed_dry_run_records_no_outcome() {
+    // A dry-run submit records no submitted outcome: the
+    // outcome ledger only carries live filings.
+    let dry = crate::test_support::dry();
+    let mut queue = test_queue();
+    let tree = add_stamped_entry(&mut queue);
+    let filing = submit_filing(tree);
+    let gateway = FakeObsGateway::new();
+    let mut entries = EntryIndex::prepare(&queue);
+    record_direct_filed(
+        &mut queue,
+        &mut entries,
+        &gateway,
+        &Target::Factory,
+        "foo",
+        "",
+        &filing,
+        None,
+        "1400001",
+        None,
+        &dry,
+    )
+    .unwrap();
+    assert!(queue.outcomes.obs_submits.is_empty());
+
+    // A live non-submit filing likewise records no
+    // submitted outcome.
+    let dry = live();
+    let mut queue = test_queue();
+    let tree = add_stamped_entry(&mut queue);
+    let mut filing = submit_filing(tree);
+    filing.kind = "forward".to_string();
+    let gateway = FakeObsGateway::new();
+    let mut entries = EntryIndex::prepare(&queue);
+    record_direct_filed(
+        &mut queue,
+        &mut entries,
+        &gateway,
+        &Target::Factory,
+        "foo",
+        "",
+        &filing,
+        None,
+        "1400001",
+        None,
+        &dry,
+    )
+    .unwrap();
+    assert!(queue.outcomes.obs_submits.is_empty());
 }
 
 #[test]
