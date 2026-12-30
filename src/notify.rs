@@ -794,13 +794,11 @@ impl NotifyEvent {
         };
         NotifyEvent::UnknownItem {
             item: NotifyItem {
-                // The record stores no instance URL, so only
-                // the default instance's host is provable from
-                // the alias; a non-default alias links nothing
-                // rather than fabricating a host from the alias.
-                url: (instance == "default")
-                    .then(|| submission_url(handle, &instance, ""))
-                    .flatten(),
+                // The record stores no instance URL and the
+                // alias proves no host (a configured default
+                // can point anywhere), so no forge link is
+                // derivable: link nothing rather than guessing.
+                url: None,
                 instance,
                 instance_url: String::new(),
                 reference: handle.to_string(),
