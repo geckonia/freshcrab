@@ -845,6 +845,11 @@ pub struct ConfigViewDto {
     /// a silent empty queue.
     #[serde(default)]
     pub watch_warning: Option<String>,
+    /// The per-surface trust modes as effectively loaded.
+    /// Omitted (an older daemon) decodes as the defaults,
+    /// which preserve the autonomous behaviour.
+    #[serde(default)]
+    pub trust: crate::config::TrustSettings,
 }
 
 fn default_true() -> bool {
@@ -1230,6 +1235,39 @@ pub struct ReviewDecideRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub decision_revision: Option<String>,
+}
+
+/// `POST /api/prepared-action` request: approve, edit, or
+/// dismiss one prepared review action, bound by its opaque
+/// revision. `body` carries the edited prepared body on
+/// approve/edit; absent approves the prepared body as shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedActionRequest {
+    pub instance: String,
+    pub reference: String,
+    pub action: String,
+    pub prepared_revision: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub body: Option<String>,
+}
+
+/// `POST /api/prepared-action` response. Approval records
+/// the human click; execution runs next cycle through the
+/// same arm after revalidation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparedActionResponse {
+    pub instance: String,
+    pub reference: String,
+    pub action: String,
+    pub outcome: String,
+    pub recorded: bool,
+    pub dry_run: bool,
+    pub next_cycle_within_secs: u64,
 }
 
 /// `POST /api/review-decide` response.

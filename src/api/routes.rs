@@ -1534,6 +1534,180 @@ pub(crate) fn handle_review_decide(
     })
 }
 
+/// Parse the prepared-action body: `{"instance", "reference",
+/// "action", "prepared_revision", "body"?}` with the action
+/// one of approve/edit/dismiss; edit requires a body.
+pub(crate) fn parse_prepared_action_body(
+    body: &[u8],
+) -> Option<(String, String, String, String, Option<String>)> {
+    let request: PreparedActionRequest = parse_mutation_body(body)?;
+    let PreparedActionRequest {
+        instance,
+        reference,
+        action,
+        prepared_revision,
+        body,
+    } = request;
+    let action = required_body_field(action)?;
+    if !matches!(action.as_str(), "approve" | "edit" | "dismiss") {
+        return None;
+    }
+    let body = optional_required_body_field(body)?;
+    if action == "edit" && body.is_none() {
+        return None;
+    }
+    Some((
+        required_body_field(instance)?,
+        required_body_field(reference)?,
+        action,
+        required_body_field(prepared_revision)?,
+        body,
+    ))
+}
+
+/// `POST /api/prepared-action`: approve, edit, or dismiss
+/// one prepared review action (audit trust), bound by its
+/// opaque revision like the review decide. Approval only
+/// records the human click; the next stage run executes
+/// through the same arm after revalidating head, binding,
+/// authority, and budget. A stale revision is a 409, a
+/// missing record a 404. Auth, content type, dry-run
+/// namespace, and the coordinated disk path follow the
+/// review-decide endpoint.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_prepared_action(
+    request: &HttpRequest,
+    queue: &Mutex<Queue>,
+    queue_path: &str,
+    published: &ArcSwap<PublishedState>,
+    config: &Config,
+    dry_run_override: Option<bool>,
+    remote: Option<SocketAddr>,
+    mutation_token: Option<&str>,
+) -> Response {
+    let remote_str = remote
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let Some(auth) = mutation_authorized(
+        attested_peer(request, remote),
+        request.authorization.as_deref(),
+        mutation_token,
+    ) else {
+        audit_log(format!(
+            "freshcrab-api: refused prepared-action mutation from {remote_str} (mutation not authorized)"
+        ));
+        return mutation_refusal(request.authorization.as_deref(), mutation_token);
+    };
+    if !is_json_content_type(request.content_type.as_deref()) {
+        audit_log(format!(
+            "freshcrab-api: refused prepared-action mutation from {remote_str} (content type is not application/json)"
+        ));
+        return Response::unsupported_media_type(true);
+    }
+    let Some((instance, reference, action, revision, body)) =
+        parse_prepared_action_body(&request.body)
+    else {
+        return Response::bad_request(true);
+    };
+    let dry_run = DryRun::new(effective_dry_run(dry_run_override, config.dry_run));
+    if let Some(snapshot) = published.load().snapshot.clone()
+        && let Some(record) = snapshot
+            .reviews
+            .iter()
+            .find(|record| record.instance == instance && record.reference == reference)
+        && !record
+            .prepared_action
+            .as_ref()
+            .is_some_and(|prepared| prepared.revision == revision)
+    {
+        return Response::stale_decision(true);
+    }
+    let target_desc = format!(
+        "prepared-action {action} for {} on {}",
+        sanitize_for_log(&reference),
+        sanitize_for_log(&instance)
+    );
+    let act_instance = instance.clone();
+    let act_reference = reference.clone();
+    let act_action = action.clone();
+    let result = coordinated_mutation(
+        queue,
+        queue_path,
+        published,
+        config,
+        &dry_run,
+        &target_desc,
+        |locked| {
+            let mut records = ReviewQueue::new(locked);
+            let outcome = match act_action.as_str() {
+                "approve" => records.approve_prepared(
+                    &act_instance,
+                    &act_reference,
+                    &revision,
+                    body.as_deref(),
+                ),
+                "edit" => records.edit_prepared(
+                    &act_instance,
+                    &act_reference,
+                    &revision,
+                    body.as_deref().unwrap_or_default(),
+                ),
+                _ => records.dismiss_prepared(&act_instance, &act_reference, &revision),
+            };
+            match outcome {
+                Ok(Some(changed)) => {
+                    records.write_back();
+                    Ok((changed, true))
+                }
+                Ok(None) => Err(Response::not_found(true)),
+                Err(e) => {
+                    audit_detail(format!(
+                        "prepared-action failed for {} on {}: {}",
+                        sanitize_for_log(&act_reference),
+                        sanitize_for_log(&act_instance),
+                        sanitize_for_log(&e.to_string())
+                    ));
+                    if e.to_string().starts_with("stale prepared action") {
+                        Err(Response::stale_decision(true))
+                    } else {
+                        Err(Response::bad_request(true))
+                    }
+                }
+            }
+        },
+    );
+    let (changed, disk) = match result {
+        Ok(done) => done,
+        Err(response) => return response,
+    };
+    if let Some((before, after)) = &disk {
+        overlay_published_record(published, before, after, &instance, &reference);
+    }
+    let outcome = match (action.as_str(), changed, dry_run.enabled()) {
+        (_, _, true) => "recorded-shadow",
+        ("approve", true, false) => "approved",
+        ("approve", false, false) => "already-approved",
+        ("edit", true, false) => "edited",
+        ("edit", false, false) => "unchanged",
+        _ => "dismissed",
+    };
+    audit_log_success(format!(
+        "freshcrab-api: prepared-action {action} {} on {}: {outcome} from {remote_str} via {}",
+        sanitize_for_log(&reference),
+        sanitize_for_log(&instance),
+        auth.label()
+    ));
+    Response::json(&PreparedActionResponse {
+        instance,
+        reference,
+        action,
+        outcome: outcome.to_string(),
+        recorded: true,
+        dry_run: dry_run.enabled(),
+        next_cycle_within_secs: config.planner.poll_interval_seconds,
+    })
+}
+
 /// One item on the item page: an updater entry or a review
 /// record, borrowed from the snapshot.
 pub enum Item<'a> {

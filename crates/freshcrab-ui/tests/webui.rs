@@ -1854,6 +1854,7 @@ fn dashboard_shows_incoming_escalations_and_watching_nothing_warnings() {
         first_seen_unix: 1_700_000_000,
         external_url: None,
         notified: false,
+        evidence: Vec::new(),
     }];
     snapshot.incoming_total = 1;
     snapshot.incoming_warnings =
@@ -1941,6 +1942,7 @@ fn dashboard_incoming_partial_window_last_poll_and_no_link_row() {
         first_seen_unix: 1_700_000_000,
         external_url: None,
         notified: false,
+        evidence: Vec::new(),
     }];
     snapshot.incoming_total = 5;
     snapshot.incoming_last_poll_unix = snapshot.snapshot_at.saturating_sub(3600);

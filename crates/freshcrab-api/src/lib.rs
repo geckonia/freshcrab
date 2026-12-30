@@ -205,6 +205,7 @@ mod tests {
                 review_follow_up_stage: false,
                 incoming_poll: true,
                 watch_warning: None,
+                trust: Default::default(),
             },
             instances: InstancesDto {
                 present: Some(BTreeSet::from([
