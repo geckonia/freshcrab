@@ -1351,6 +1351,151 @@ pub(crate) fn format_changes_date(epoch_secs: u64) -> String {
 #[cfg(test)]
 pub(crate) use tests::factory_gateway;
 
+/// The installcheck cell mappings for one submission,
+/// derived from the filing target and the candidate build
+/// matrix under the shared repository scope
+/// (`crate::scope`): one mapping per succeeded judged
+/// candidate cell that lands in the filing target, naming
+/// the branch repository it built in and the target
+/// project/repository it lands in. Branch repository
+/// names are not target names: a Factory filing's
+/// `openSUSE_Tumbleweed`/`openSUSE_Factory` x86_64 cell
+/// lands in `openSUSE:Factory`/`standard`, its
+/// `openSUSE_Factory_ARM` aarch64 cell in
+/// `openSUSE:Factory:ARM`/`standard` (an aarch64 cell
+/// under the Tumbleweed/Factory spelling lands in the
+/// ARM project the same way). A Leap/maintenance filing
+/// maps only its specified repository
+/// (`specified_repository` of the release project, the
+/// repository whose definition is verified against the
+/// release project's `standard`) into that release
+/// project/`standard`, on every arch it succeeded on;
+/// that landing shape is the scope module's stated
+/// production shape, not separately live-proven here.
+/// Cells on the other arm (a Leap parity cell beside a
+/// Factory filing, a Factory cell beside a maintenance
+/// filing) land nowhere in this filing and map nothing:
+/// the build-parity judge owns them. A succeeded judged
+/// cell on the filing arm with no landing mapping this
+/// derivation knows (a suffixed Factory repository on
+/// the wrong arch, say) is an error naming the cell:
+/// judging a subset and passing would silently drop a
+/// landed cell. No matrix, or no succeeded judged cell,
+/// maps nothing; the leg reads that Unknown.
+pub(crate) fn installcheck_mappings(
+    target: &Target,
+    maintenance_release: Option<&str>,
+    specified_repo: Option<&str>,
+    matrix: Option<&BuildMatrix>,
+    build_package: &str,
+) -> Result<Vec<crate::installcheck::RepoCellMapping>, String> {
+    let Some(matrix) = matrix else {
+        return Ok(Vec::new());
+    };
+    let scope = crate::scope::Scope::default();
+    let mut mappings = std::collections::BTreeSet::new();
+    for cell in &matrix.results.results {
+        if cell.project != matrix.project {
+            continue;
+        }
+        let succeeded = cell.statuses.iter().any(|status| {
+            status.code == "succeeded"
+                && (status.package == build_package
+                    || status
+                        .package
+                        .strip_prefix(build_package)
+                        .is_some_and(|rest| rest.starts_with(':')))
+        });
+        if !succeeded {
+            continue;
+        }
+        let repository = cell.repository.as_str();
+        let arch = cell.arch.as_str();
+        let mapping = |target_project: &str| crate::installcheck::RepoCellMapping {
+            candidate_repository: repository.to_string(),
+            arch: arch.to_string(),
+            target_project: target_project.to_string(),
+            target_repository: "standard".to_string(),
+        };
+        if let Some(specified) = specified_repo {
+            // Maintenance: the specified repository only,
+            // every arch, into the release project.
+            if repository != specified {
+                continue;
+            }
+            let release = maintenance_release
+                .map(str::to_string)
+                .unwrap_or_else(|| target.obs_project());
+            mappings.insert(mapping(&release));
+            continue;
+        }
+        if !scope.judged(&cell.project, repository, arch) {
+            continue;
+        }
+        match target {
+            Target::Factory => {
+                let lower = repository.to_ascii_lowercase();
+                let landing = match (lower.as_str(), arch) {
+                    ("opensuse_tumbleweed" | "opensuse_factory", "x86_64") => {
+                        Some("openSUSE:Factory")
+                    }
+                    (
+                        "opensuse_tumbleweed" | "opensuse_factory" | "opensuse_factory_arm",
+                        "aarch64",
+                    ) => Some("openSUSE:Factory:ARM"),
+                    // The target project's own `standard`
+                    // cell (a candidate read in Factory or
+                    // Factory:ARM itself) lands where it
+                    // stands.
+                    ("standard", "x86_64") if cell.project == "openSUSE:Factory" => {
+                        Some("openSUSE:Factory")
+                    }
+                    ("standard", "aarch64") if cell.project == "openSUSE:Factory:ARM" => {
+                        Some("openSUSE:Factory:ARM")
+                    }
+                    _ => None,
+                };
+                match landing {
+                    Some(project) => {
+                        mappings.insert(mapping(project));
+                    }
+                    None if repository_arm(&cell.project, repository)
+                        == Some(RepositoryArm::Leap16) =>
+                    {
+                        // Leap parity cell beside a Factory
+                        // filing: lands nowhere here.
+                    }
+                    None => {
+                        return Err(format!(
+                            "installcheck has no landing mapping for succeeded cell {repository}/{arch} in {}: the cell is unjudged, never dropped",
+                            cell.project
+                        ));
+                    }
+                }
+            }
+            Target::Leap { .. } => {
+                // A Leap target with no maintenance route
+                // named: the Leap arm cell lands in the
+                // release project's `standard`; a Factory
+                // parity cell lands nowhere here.
+                match repository_arm(&cell.project, repository) {
+                    Some(RepositoryArm::Leap16) => {
+                        mappings.insert(mapping(&target.obs_project()));
+                    }
+                    Some(RepositoryArm::Factory) => {}
+                    None => {
+                        return Err(format!(
+                            "installcheck has no landing mapping for succeeded cell {repository}/{arch} in {}: the cell is unjudged, never dropped",
+                            cell.project
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(mappings.into_iter().collect())
+}
+
 /// The merged-repo installcheck leg for one submission:
 /// the candidate-only leaf first — candidate binaries plus
 /// the target snapshot identity, no target repodata — and
@@ -1361,36 +1506,55 @@ pub(crate) use tests::factory_gateway;
 /// next submission. A cached verdict unproven on
 /// co-owned file identity alone falls through to the merged
 /// read, whose identity read covers this candidate's
-/// co-owners. No judged cell, an unbound snapshot, or
-/// a failed read reads Unknown and the run stays
-/// UNJUDGED — never a defaulted Pass. An auth failure
-/// propagates, like the build read.
+/// co-owners. The cells are requested and bound per
+/// mapping (`mappings`: candidate repository/arch into
+/// target project/repository, derived by
+/// [`installcheck_mappings`]); no mapping, no judged cell,
+/// an unbound snapshot, or a failed read reads Unknown
+/// and the run stays UNJUDGED — never a defaulted Pass.
+/// An auth failure propagates, like the build read.
 pub(crate) fn installcheck_leg(
     gateway: &dyn ObsGateway,
     candidate_project: &str,
     build_package: &str,
-    target_project: &str,
+    mappings: &[crate::installcheck::RepoCellMapping],
     package: &str,
 ) -> Result<CheckOutcome, GeectlError> {
+    if mappings.is_empty() {
+        return Ok(CheckOutcome::Unknown {
+            reason: format!(
+                "no installcheck repository mapping derived for {package}: no succeeded judged build cell names a landing repository"
+            ),
+        });
+    }
     let bound = |cells: &[crate::installcheck::RepoCell]| {
-        cells.is_empty()
-            || crate::installcheck::snapshot_bound(cells, target_project, build_package)
+        cells.is_empty() || crate::installcheck::snapshot_bound(cells, mappings, build_package)
     };
     let unbound = || CheckOutcome::Unknown {
         reason: format!(
-            "merged-repo snapshot for {package} does not name {target_project} with a judged candidate cell for source {build_package}"
+            "merged-repo snapshot for {package} does not name the mapped landing repositories ({}) with a judged candidate cell for source {build_package}",
+            mappings
+                .iter()
+                .map(|mapping| format!(
+                    "{}/{} -> {}/{}",
+                    mapping.candidate_repository,
+                    mapping.arch,
+                    mapping.target_project,
+                    mapping.target_repository
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
     };
-    let candidate =
-        match gateway.candidate_repo_cells(candidate_project, build_package, target_project) {
-            Ok(cells) => cells,
-            Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
-            Err(e) => {
-                return Ok(CheckOutcome::Unknown {
-                    reason: format!("daemon candidate-repo read failed for {package}: {e}"),
-                });
-            }
-        };
+    let candidate = match gateway.candidate_repo_cells(candidate_project, build_package, mappings) {
+        Ok(cells) => cells,
+        Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+        Err(e) => {
+            return Ok(CheckOutcome::Unknown {
+                reason: format!("daemon candidate-repo read failed for {package}: {e}"),
+            });
+        }
+    };
     if !bound(&candidate) {
         return Ok(unbound());
     }
@@ -1412,7 +1576,7 @@ pub(crate) fn installcheck_leg(
         if !co_owned_unproven {
             return Ok(outcome);
         }
-        return match gateway.merged_repo_cells(candidate_project, build_package, target_project) {
+        return match gateway.merged_repo_cells(candidate_project, build_package, mappings) {
             Ok(cells) if !bound(&cells) => Ok(unbound()),
             Ok(cells) => Ok(crate::installcheck::installcheck_outcome(Some(&cells))),
             Err(e) if e.kind() == ErrorKind::AuthFailed => Err(e),
@@ -1422,7 +1586,7 @@ pub(crate) fn installcheck_leg(
             Err(_) => Ok(outcome),
         };
     }
-    match gateway.merged_repo_cells(candidate_project, build_package, target_project) {
+    match gateway.merged_repo_cells(candidate_project, build_package, mappings) {
         Ok(cells) if !bound(&cells) => Ok(unbound()),
         Ok(cells) => Ok(crate::installcheck::installcheck_outcome(Some(&cells))),
         Err(e) if e.kind() == ErrorKind::AuthFailed => Err(e),

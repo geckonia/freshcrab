@@ -59,6 +59,15 @@ fn installcheck_leg_skips_merged_read_on_snapshot_cache_hit() {
     use crate::installcheck::{
         BinaryPackage, PackageFile, RepoCell, SnapshotChecksum, SnapshotIdentity, SnapshotSource,
     };
+    // Branch-shape mapping: the branch repository
+    // `openSUSE_Tumbleweed` x86_64 lands in
+    // `openSUSE:Factory`/`standard`.
+    let mappings = vec![crate::installcheck::RepoCellMapping {
+        candidate_repository: "openSUSE_Tumbleweed".to_string(),
+        arch: "x86_64".to_string(),
+        target_project: "openSUSE:Factory".to_string(),
+        target_repository: "standard".to_string(),
+    }];
     let binary = |evr: &str| BinaryPackage {
         name: "foo".to_string(),
         arch: "x86_64".to_string(),
@@ -100,7 +109,8 @@ fn installcheck_leg_skips_merged_read_on_snapshot_cache_hit() {
     let cell = |tag: &str, target: Vec<BinaryPackage>| RepoCell {
         project: "openSUSE:Factory".to_string(),
         source_package: "foo".to_string(),
-        repository: "standard".to_string(),
+        repository: "openSUSE_Tumbleweed".to_string(),
+        target_repository: "standard".to_string(),
         arch: "x86_64".to_string(),
         complete: true,
         judged: true,
@@ -124,7 +134,7 @@ fn installcheck_leg_skips_merged_read_on_snapshot_cache_hit() {
             &gateway,
             "home:alice:branches:devel:foo",
             "foo",
-            "openSUSE:Factory",
+            &mappings,
             "foo",
         )
         .expect("leg"),
@@ -132,6 +142,12 @@ fn installcheck_leg_skips_merged_read_on_snapshot_cache_hit() {
     );
     assert_eq!(gateway.candidate_repo_cells_calls.get(), 1);
     assert_eq!(gateway.merged_repo_cells_calls.get(), 0);
+    assert_eq!(
+        gateway.candidate_repo_cells_mappings.borrow().as_slice(),
+        [mappings.clone()],
+        "the candidate read was asked for the branch-shape mapping"
+    );
+    assert!(gateway.merged_repo_cells_mappings.borrow().is_empty());
 
     let mut gateway = FakeObsGateway::new();
     gateway.candidate_repo_cells = Some(Ok(vec![cell("miss-1148", Vec::new())]));
@@ -141,13 +157,18 @@ fn installcheck_leg_skips_merged_read_on_snapshot_cache_hit() {
             &gateway,
             "home:alice:branches:devel:foo",
             "foo",
-            "openSUSE:Factory",
+            &mappings,
             "foo",
         )
         .expect("leg"),
         CheckOutcome::Pass
     );
     assert_eq!(gateway.merged_repo_cells_calls.get(), 1);
+    assert_eq!(
+        gateway.merged_repo_cells_mappings.borrow().as_slice(),
+        [mappings],
+        "the merged read was asked for the same mapping"
+    );
 }
 
 #[test]
@@ -159,6 +180,15 @@ fn installcheck_leg_falls_through_on_co_owned_identity_unknown() {
     use crate::installcheck::{
         BinaryPackage, PackageFile, RepoCell, SnapshotChecksum, SnapshotIdentity, SnapshotSource,
     };
+    // Branch-shape mapping: the branch repository
+    // `openSUSE_Tumbleweed` x86_64 lands in
+    // `openSUSE:Factory`/`standard`.
+    let mappings = vec![crate::installcheck::RepoCellMapping {
+        candidate_repository: "openSUSE_Tumbleweed".to_string(),
+        arch: "x86_64".to_string(),
+        target_project: "openSUSE:Factory".to_string(),
+        target_repository: "standard".to_string(),
+    }];
     let file = |digest: Option<&str>| PackageFile {
         path: "/usr/share/data".to_string(),
         is_dir: false,
@@ -182,7 +212,8 @@ fn installcheck_leg_falls_through_on_co_owned_identity_unknown() {
     let cell = |target: Vec<BinaryPackage>| RepoCell {
         project: "openSUSE:Factory".to_string(),
         source_package: "foo".to_string(),
-        repository: "standard".to_string(),
+        repository: "openSUSE_Tumbleweed".to_string(),
+        target_repository: "standard".to_string(),
         arch: "x86_64".to_string(),
         complete: true,
         judged: true,
@@ -228,7 +259,7 @@ fn installcheck_leg_falls_through_on_co_owned_identity_unknown() {
             &gateway,
             "home:alice:branches:devel:foo",
             "foo",
-            "openSUSE:Factory",
+            &mappings,
             "foo",
         )
         .expect("leg"),
@@ -247,7 +278,7 @@ fn installcheck_leg_falls_through_on_co_owned_identity_unknown() {
             &gateway,
             "home:alice:branches:devel:foo",
             "foo",
-            "openSUSE:Factory",
+            &mappings,
             "foo",
         )
         .expect("leg"),
@@ -267,6 +298,15 @@ fn installcheck_leg_keeps_mixed_unknown_without_merged_read() {
         BinaryPackage, PackageFile, RepoCell, SnapshotChecksum, SnapshotIdentity, SnapshotSource,
         SourceIdentity,
     };
+    // Branch-shape mapping: the branch repository
+    // `openSUSE_Tumbleweed` x86_64 lands in
+    // `openSUSE:Factory`/`standard`.
+    let mappings = vec![crate::installcheck::RepoCellMapping {
+        candidate_repository: "openSUSE_Tumbleweed".to_string(),
+        arch: "x86_64".to_string(),
+        target_project: "openSUSE:Factory".to_string(),
+        target_repository: "standard".to_string(),
+    }];
     let binary = |name: &str, evr: &str, digest: Option<&str>| BinaryPackage {
         name: name.to_string(),
         arch: "x86_64".to_string(),
@@ -292,7 +332,8 @@ fn installcheck_leg_keeps_mixed_unknown_without_merged_read() {
         RepoCell {
             project: "openSUSE:Factory".to_string(),
             source_package: "foo".to_string(),
-            repository: "standard".to_string(),
+            repository: "openSUSE_Tumbleweed".to_string(),
+            target_repository: "standard".to_string(),
             arch: "x86_64".to_string(),
             complete: true,
             judged: true,
@@ -349,13 +390,97 @@ fn installcheck_leg_keeps_mixed_unknown_without_merged_read() {
             &gateway,
             "home:alice:branches:devel:foo",
             "foo",
-            "openSUSE:Factory",
+            &mappings,
             "foo",
         )
         .expect("leg"),
         CheckOutcome::Unknown { .. }
     ));
     assert_eq!(gateway.merged_repo_cells_calls.get(), 0);
+}
+
+#[test]
+fn installcheck_mappings_derive_landing_repositories_per_cell() {
+    // Factory filing: branch repository names map to
+    // their landing target project/repository per cell;
+    // a Leap parity cell and a failed cell map nothing.
+    // Maintenance: the specified repository maps into
+    // the release project on every succeeded arch. A
+    // succeeded judged Factory-arm cell on the wrong
+    // arch has no landing mapping and errors, never
+    // silently drops.
+    let branch = "home:alice:branches:foo-2.0";
+    let matrix = BuildMatrix::new(
+        branch,
+        matrix_cells(
+            branch,
+            &[
+                ("openSUSE_Tumbleweed", "x86_64", &[("foo", "succeeded")]),
+                ("openSUSE_Factory_ARM", "aarch64", &[("foo", "succeeded")]),
+                ("openSUSE_Leap_16.0", "x86_64", &[("foo", "succeeded")]),
+                ("openSUSE_Factory", "x86_64", &[("foo", "failed")]),
+            ],
+        ),
+    );
+    let mapping =
+        |candidate: &str, arch: &str, project: &str| crate::installcheck::RepoCellMapping {
+            candidate_repository: candidate.to_string(),
+            arch: arch.to_string(),
+            target_project: project.to_string(),
+            target_repository: "standard".to_string(),
+        };
+    assert_eq!(
+        installcheck_mappings(&Target::Factory, None, None, Some(&matrix), "foo")
+            .expect("factory mappings"),
+        vec![
+            mapping("openSUSE_Factory_ARM", "aarch64", "openSUSE:Factory:ARM"),
+            mapping("openSUSE_Tumbleweed", "x86_64", "openSUSE:Factory"),
+        ]
+    );
+    let leap_matrix = BuildMatrix::new(
+        branch,
+        matrix_cells(
+            branch,
+            &[
+                ("openSUSE_Leap_16.0", "x86_64", &[("foo", "succeeded")]),
+                ("openSUSE_Leap_16.0", "aarch64", &[("foo", "succeeded")]),
+                ("openSUSE_Tumbleweed", "x86_64", &[("foo", "succeeded")]),
+            ],
+        ),
+    );
+    assert_eq!(
+        installcheck_mappings(
+            &Target::Leap {
+                version: "16.0".to_string(),
+            },
+            Some("openSUSE:Leap:16.0"),
+            Some("openSUSE_Leap_16.0"),
+            Some(&leap_matrix),
+            "foo",
+        )
+        .expect("maintenance mappings"),
+        vec![
+            mapping("openSUSE_Leap_16.0", "aarch64", "openSUSE:Leap:16.0"),
+            mapping("openSUSE_Leap_16.0", "x86_64", "openSUSE:Leap:16.0"),
+        ]
+    );
+    let wrong_arch = BuildMatrix::new(
+        branch,
+        matrix_cells(
+            branch,
+            &[("openSUSE_Factory_ARM", "x86_64", &[("foo", "succeeded")])],
+        ),
+    );
+    let error = installcheck_mappings(&Target::Factory, None, None, Some(&wrong_arch), "foo")
+        .expect_err("unmapped cell errors");
+    assert!(
+        error.contains("openSUSE_Factory_ARM/x86_64"),
+        "error names the unmapped cell: {error}"
+    );
+    assert_eq!(
+        installcheck_mappings(&Target::Factory, None, None, None, "foo").expect("no matrix"),
+        Vec::new()
+    );
 }
 
 #[test]
@@ -11675,6 +11800,373 @@ fn collect_round_trips_a_completed_factory_run() {
         } => assert_eq!(*collected, *filing),
         other => panic!("expected ReadyToFile, got {other:?}"),
     }
+}
+
+/// The acpica-shaped handover, end to end with no LLM:
+/// a valid Factory update whose branch listing is linked,
+/// whose branch builds in `openSUSE_Tumbleweed` (x86_64)
+/// and `openSUSE_Factory_ARM` (aarch64) under those branch
+/// repository names, and whose subpackage name is also
+/// claimed elsewhere (a foreign published row on a
+/// non-colliding arch, and another graph entry claiming
+/// the subpackage) is collected, held for review, approved
+/// through the decide queue API, and filed by the
+/// submitter fake, with the SR id recorded on the entry.
+/// Only external surfaces are faked (the OBS gateway, the
+/// executor/grader attestation the collect harness already
+/// fakes, and the pinned rpmcrab/spec-cleaner outcomes
+/// that harness carries); every gate leg judges the
+/// fixture evidence itself.
+#[test]
+fn collect_decide_file_acpica_shaped_factory_update() {
+    let _clock = pin_collect_round_trip_clock();
+    let branch = "home:scarabeus_iv:branches:foo-2.0";
+    let mut gateway = factory_gateway();
+    // Linked branch listing: the plain listing names
+    // `_link` beside the expanded spec/changes/tarball the
+    // gate stamps, and the expansion floats with the link
+    // target, so the checked pin is the expanded srcmd5.
+    let link = "<link project=\"devel:languages:python\" package=\"foo\"/>\n";
+    let mut listing = gate_tree_files_for(
+        &changelog_spec("2.0"),
+        &changelog_branch_changes_from_plan(),
+    );
+    listing.insert("_link".to_string(), obs_content_md5(link));
+    gateway.source_files = Ok(listing);
+    gateway.source_file_by_key.insert(
+        (branch.to_string(), "foo".to_string(), "_link".to_string()),
+        link.to_string(),
+    );
+    gateway.source_expansion_floats = true;
+    // Branch build matrix under branch repository names:
+    // Tumbleweed on x86_64, Factory_ARM on aarch64, both
+    // settled succeeded. No `openSUSE_Factory` repository
+    // exists in the branch project.
+    gateway.build_results_by_key.insert(
+        (branch.to_string(), "foo".to_string()),
+        Ok(matrix_cells(
+            branch,
+            &[
+                ("openSUSE_Tumbleweed", "x86_64", &[("foo", "succeeded")]),
+                ("openSUSE_Factory_ARM", "aarch64", &[("foo", "succeeded")]),
+            ],
+        )),
+    );
+    // Candidate binaries: the main package and its two
+    // subpackages, on both judged arches.
+    gateway.candidate_binaries = Ok(CandidateBinaries {
+        binaries: ["x86_64", "aarch64"]
+            .into_iter()
+            .flat_map(|arch| {
+                ["foo", "libfoo1", "foo-tools"]
+                    .into_iter()
+                    .map(move |name| crate::duplicated_binaries::CandidateBinary {
+                        name: name.to_string(),
+                        arch: arch.to_string(),
+                    })
+            })
+            .collect(),
+        complete: true,
+    });
+    // Published rows in the target `standard` repository:
+    // the candidate's own previous build on both arches,
+    // plus a duplicate subpackage claim elsewhere — a
+    // foreign source producing `libfoo1`/`foo-tools` on
+    // arches this submission does not build, which shadow
+    // nothing in the judged cells.
+    let row = |name: &str, arch: &str, source: &str| PublishedBinaryRow {
+        name: name.to_string(),
+        arch: arch.to_string(),
+        source: Some(source.to_string()),
+    };
+    gateway.published_binary_rows = Ok((
+        vec![
+            row("foo", "x86_64", "foo"),
+            row("libfoo1", "x86_64", "foo"),
+            row("foo-tools", "x86_64", "foo"),
+            row("foo", "aarch64", "foo"),
+            row("libfoo1", "aarch64", "foo"),
+            row("foo-tools", "aarch64", "foo"),
+            row("libfoo1", "ppc64le", "other-foo"),
+            row("foo-tools", "s390x", "other-foo"),
+        ],
+        true,
+    ));
+    // Build graph: the target graph carries `foo` with its
+    // subpackages, a consumer of `libfoo1`, and another
+    // entry also claiming `libfoo1` as its subpackage; the
+    // candidate entry is read from the branch repositories
+    // that exist, never an `openSUSE_Factory` repository
+    // the branch does not carry.
+    let deps = |name: &str, dependencies: &[&str], subpackages: &[&str]| PackageDeps {
+        name: name.to_string(),
+        source: None,
+        dependencies: dependencies.iter().map(|d| d.to_string()).collect(),
+        subpackages: subpackages.iter().map(|d| d.to_string()).collect(),
+    };
+    let target_graph = || {
+        vec![
+            deps("foo", &["libbar"], &["foo", "libfoo1", "foo-tools"]),
+            deps("bar", &["libfoo1"], &["bar"]),
+            deps("other-foo", &[], &["other-foo", "libfoo1"]),
+            deps("libbar", &[], &["libbar"]),
+        ]
+    };
+    let candidate_entry = || vec![deps("foo", &["libbar"], &["foo", "libfoo1", "foo-tools"])];
+    for (project, repository, arch, package, entries) in [
+        (
+            "openSUSE:Factory",
+            "standard",
+            "x86_64",
+            None,
+            target_graph(),
+        ),
+        (
+            "openSUSE:Factory",
+            "standard",
+            "aarch64",
+            None,
+            target_graph(),
+        ),
+        (
+            "openSUSE:Factory:ARM",
+            "standard",
+            "aarch64",
+            None,
+            target_graph(),
+        ),
+        (
+            branch,
+            "openSUSE_Tumbleweed",
+            "x86_64",
+            Some("foo"),
+            candidate_entry(),
+        ),
+        (
+            branch,
+            "openSUSE_Factory_ARM",
+            "aarch64",
+            Some("foo"),
+            candidate_entry(),
+        ),
+    ] {
+        gateway.build_dependencies_by_key.insert(
+            (
+                project.to_string(),
+                repository.to_string(),
+                arch.to_string(),
+                package.map(str::to_string),
+            ),
+            Ok(entries),
+        );
+    }
+    gateway.build_dependencies_by_key.insert(
+        (
+            branch.to_string(),
+            "openSUSE_Factory".to_string(),
+            "x86_64".to_string(),
+            Some("foo".to_string()),
+        ),
+        Err(GeectlError::new(
+            ErrorKind::NotFound,
+            "no openSUSE_Factory repository in the branch project",
+        )),
+    );
+    // Soname surfaces: the candidate `libfoo1` in each
+    // branch repository, judged against the shipped
+    // previous build in each target project it lands in.
+    for (project, repository, arch) in [
+        (branch, "openSUSE_Tumbleweed", "x86_64"),
+        (branch, "openSUSE_Factory_ARM", "aarch64"),
+        ("openSUSE:Factory", "standard", "x86_64"),
+        ("openSUSE:Factory:ARM", "standard", "aarch64"),
+    ] {
+        gateway.binary_abi_by_key.insert(
+            (
+                project.to_string(),
+                "foo".to_string(),
+                repository.to_string(),
+            ),
+            Ok(Some(vec![
+                abi_binary("libfoo1", &["libfoo.so.1()(64bit)"], arch),
+                abi_binary("foo", &[], arch),
+                abi_binary("foo-tools", &[], arch),
+            ])),
+        );
+    }
+    // Installcheck cells under branch repository names,
+    // each landing in its target project's `standard`
+    // repository: Tumbleweed x86_64 into Factory, and
+    // Factory_ARM aarch64 into Factory:ARM.
+    let binary = |name: &str, arch: &str, evr: &str| crate::installcheck::BinaryPackage {
+        name: name.to_string(),
+        arch: arch.to_string(),
+        evr: evr.to_string(),
+        source: None,
+        provides: if name == "libfoo1" {
+            vec!["libfoo.so.1()(64bit)".to_string()]
+        } else {
+            Vec::new()
+        },
+        requires: if name == "foo" || name == "bar" {
+            vec!["libfoo.so.1()(64bit)".to_string()]
+        } else {
+            Vec::new()
+        },
+        conflicts: Vec::new(),
+        obsoletes: Vec::new(),
+        files: vec![crate::installcheck::PackageFile {
+            path: format!("/usr/bin/{name}"),
+            is_dir: false,
+            ghost: false,
+            digest: Some(format!("digest-{name}-{evr}")),
+            link_target: None,
+            mode: Some("0100755".to_string()),
+            owner: Some("root:root".to_string()),
+        }],
+    };
+    let cell = |project: &str, repository: &str, arch: &str| crate::installcheck::RepoCell {
+        project: project.to_string(),
+        source_package: "foo".to_string(),
+        repository: repository.to_string(),
+        target_repository: "standard".to_string(),
+        arch: arch.to_string(),
+        complete: true,
+        judged: true,
+        target_identity: None,
+        candidate: ["foo", "libfoo1", "foo-tools"]
+            .into_iter()
+            .map(|name| binary(name, arch, "2.0-1"))
+            .collect(),
+        target: ["foo", "libfoo1", "foo-tools", "bar"]
+            .into_iter()
+            .map(|name| binary(name, arch, "1.9-1"))
+            .collect(),
+    };
+    gateway.merged_repo_cells = Some(Ok(vec![
+        cell("openSUSE:Factory", "openSUSE_Tumbleweed", "x86_64"),
+        cell("openSUSE:Factory:ARM", "openSUSE_Factory_ARM", "aarch64"),
+    ]));
+    gateway.file_submit = Ok(Some(("1400999".to_string(), Vec::new())));
+
+    let dry = DryRun::new(false);
+    let executor = CompletedExecutor;
+    let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+    let entry = entry("foo");
+    let mut queue = test_queue();
+    queue
+        .add(entry.clone(), DedupChecks::none(), &dry)
+        .expect("queue add");
+    let run_outcome = worker.run(&entry, &mut queue);
+    let WorkerOutcome::ReadyToFile { filing, .. } = run_outcome else {
+        panic!("expected run() to reach ReadyToFile, got {run_outcome:?}");
+    };
+    let verdict = OcrVerdict::go(
+        filing.tree.clone(),
+        "ocr-run-1".to_string(),
+        Some("ocr-model".to_string()),
+        "2026-12-09T17:30:00Z".to_string(),
+    )
+    .unwrap();
+    let completion = collect_completion(
+        (*filing).clone(),
+        verdict,
+        filing.tree.clone(),
+        filing.source_project.clone(),
+    );
+    let collected = match worker.collect(&entry, &mut queue, &completion) {
+        WorkerOutcome::ReadyToFile {
+            filing: collected, ..
+        } => *collected,
+        other => panic!("expected collect ReadyToFile, got {other:?}"),
+    };
+    assert_eq!(collected, *filing);
+    // The installcheck reads were asked for the
+    // branch-shape mappings, per cell: Tumbleweed x86_64
+    // into Factory/standard, Factory_ARM aarch64 into
+    // Factory:ARM/standard.
+    let expected_mappings = vec![
+        crate::installcheck::RepoCellMapping {
+            candidate_repository: "openSUSE_Factory_ARM".to_string(),
+            arch: "aarch64".to_string(),
+            target_project: "openSUSE:Factory:ARM".to_string(),
+            target_repository: "standard".to_string(),
+        },
+        crate::installcheck::RepoCellMapping {
+            candidate_repository: "openSUSE_Tumbleweed".to_string(),
+            arch: "x86_64".to_string(),
+            target_project: "openSUSE:Factory".to_string(),
+            target_repository: "standard".to_string(),
+        },
+    ];
+    assert_eq!(
+        gateway
+            .candidate_repo_cells_mappings
+            .borrow()
+            .last()
+            .expect("candidate installcheck read"),
+        &expected_mappings
+    );
+    assert_eq!(
+        gateway
+            .merged_repo_cells_mappings
+            .borrow()
+            .last()
+            .expect("merged installcheck read"),
+        &expected_mappings
+    );
+    // Held filing: the collected filing records on the
+    // entry under the testing hold, nothing filed yet.
+    queue
+        .record_pending_filing("foo", collected.clone(), &dry)
+        .expect("record held filing");
+    queue
+        .mark_testing_for("foo", "", &dry)
+        .expect("mark testing");
+    let held = queue.find("foo").expect("held entry");
+    assert_eq!(held.pending_filing.as_ref(), Some(&collected));
+    assert!(held.testing, "held filing carries the testing hold");
+    assert!(held.sr_id.is_none(), "nothing filed before decide");
+    assert!(gateway.file_submit_payloads.borrow().is_empty());
+    // Decide approve through the queue API, bound to the
+    // held filing's review fingerprint.
+    let fingerprint = held
+        .testing_review_fingerprint()
+        .expect("held filing fingerprint");
+    queue
+        .record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+            &dry,
+        )
+        .expect("decide approve");
+    assert!(
+        queue.find("foo").expect("entry").testing_review_approved(),
+        "decide approve records on the held filing"
+    );
+    // File through the submitter fake: the SR files, the
+    // payload readback is the one submission, and the SR
+    // id records on the entry.
+    let config = crate::config::Config {
+        daily_sr_cap: Some(10),
+        report_only: false,
+        ..crate::config::Config::default()
+    };
+    let report = crate::submitter::run_submitter(&mut queue, &gateway, &config, None, &dry, true)
+        .expect("submitter run");
+    assert_eq!(report.direct_filed, 1, "{report:?}");
+    assert_eq!(report.direct_held, 0, "{report:?}");
+    assert_eq!(report.outcomes.len(), 1, "{report:?}");
+    assert_eq!(report.outcomes[0].outcome, "filed", "{report:?}");
+    assert_eq!(
+        gateway.file_submit_payloads.borrow().len(),
+        1,
+        "exactly one SR submission"
+    );
+    let filed = queue.find("foo").expect("filed entry");
+    assert_eq!(filed.status, "done");
+    assert_eq!(filed.sr_id.as_deref(), Some("1400999"));
+    assert!(filed.pending_filing.is_none());
 }
 
 #[test]

@@ -588,26 +588,26 @@ impl<'a> SshObsClient<'a> {
                 .search_published_binaries_checked(project, repository, binary)
         })
     }
-    pub fn merged_repo_cells(
+    pub fn merged_repo_cells_mapped(
         &self,
         candidate_project: &str,
         package: &str,
-        target_project: &str,
+        mappings: &[geectl::obs::RepoCellMapping],
     ) -> Result<Vec<geectl::obs::MergedRepoCell>, geectl::error::GeectlError> {
         crate::error::guarded_geectl(|| {
             self.inner
-                .merged_repo_cells(candidate_project, package, target_project)
+                .merged_repo_cells_mapped(candidate_project, package, mappings)
         })
     }
-    pub fn candidate_repo_cells(
+    pub fn candidate_repo_cells_mapped(
         &self,
         candidate_project: &str,
         package: &str,
-        target_project: &str,
+        mappings: &[geectl::obs::RepoCellMapping],
     ) -> Result<Vec<geectl::obs::CandidateRepoCell>, geectl::error::GeectlError> {
         crate::error::guarded_geectl(|| {
             self.inner
-                .candidate_repo_cells(candidate_project, package, target_project)
+                .candidate_repo_cells_mapped(candidate_project, package, mappings)
         })
     }
     pub fn delete_package(
@@ -1259,29 +1259,56 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
         }
         let gateway = crate::obs_gateway::GeectlObsGateway::new(self);
         // Installcheck over the merged repo the candidate
-        // lands in.
-        let installcheck = match gateway.merged_repo_cells(
-            &source_project,
-            &source_package,
-            &target_project,
-        ) {
-            Ok(cells)
-                if cells.is_empty()
-                    || crate::installcheck::snapshot_bound(
-                        &cells,
-                        &target_project,
-                        &source_package,
-                    ) =>
-            {
-                crate::installcheck::installcheck_outcome(Some(&cells))
+        // lands in, mapped per cell from the candidate's
+        // own build matrix: branch/devel repository names
+        // land in the target project/repository the
+        // shared derivation names, never a shared-name
+        // guess. An unread matrix, a succeeded cell with
+        // no landing mapping, or no succeeded judged cell
+        // reads Unknown, like a failed merged read.
+        let installcheck = match gateway.build_results(&source_project, &source_package) {
+            Ok(results) => {
+                let matrix = crate::waits::BuildMatrix::new(source_project.clone(), results);
+                match crate::worker::installcheck_mappings(
+                    &crate::target::Target::Factory,
+                    None,
+                    None,
+                    Some(&matrix),
+                    &source_package,
+                ) {
+                    Ok(mappings) if !mappings.is_empty() => {
+                        match gateway.merged_repo_cells(&source_project, &source_package, &mappings)
+                        {
+                            Ok(cells)
+                                if cells.is_empty()
+                                    || crate::installcheck::snapshot_bound(
+                                        &cells,
+                                        &mappings,
+                                        &source_package,
+                                    ) =>
+                            {
+                                crate::installcheck::installcheck_outcome(Some(&cells))
+                            }
+                            Ok(_) => CheckOutcome::Unknown {
+                                reason: format!(
+                                    "merged-repo snapshot does not name the mapped landing repositories for {target_project} with a judged candidate cell for source {source_package}"
+                                ),
+                            },
+                            Err(error) => CheckOutcome::Unknown {
+                                reason: format!("merged-repo read failed: {error}"),
+                            },
+                        }
+                    }
+                    Ok(_) => CheckOutcome::Unknown {
+                        reason: format!(
+                            "no installcheck repository mapping derived for {source_package}: no succeeded judged build cell names a landing repository"
+                        ),
+                    },
+                    Err(reason) => CheckOutcome::Unknown { reason },
+                }
             }
-            Ok(_) => CheckOutcome::Unknown {
-                reason: format!(
-                    "merged-repo snapshot does not name {target_project} with a judged candidate cell for source {source_package}"
-                ),
-            },
             Err(error) => CheckOutcome::Unknown {
-                reason: format!("merged-repo read failed: {error}"),
+                reason: format!("candidate build matrix unreadable: {error}"),
             },
         };
         // Duplicated binaries: candidate binaries against

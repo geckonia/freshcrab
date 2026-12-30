@@ -317,8 +317,8 @@ pub(crate) use judge::{
     parsed_view, requirement_satisfied,
 };
 pub use judge::{
-    RepoCell, SnapshotCache, SnapshotChecksum, SnapshotIdentity, SnapshotSource, SourceIdentity,
-    installcheck_outcome, installcheck_outcome_if_cached,
+    RepoCell, RepoCellMapping, SnapshotCache, SnapshotChecksum, SnapshotIdentity, SnapshotSource,
+    SourceIdentity, installcheck_outcome, installcheck_outcome_if_cached,
 };
 pub use judge::{snapshot_bound, unknown_only_co_owned_identity};
 pub(crate) use snapshot::{cap_text, judge_cell, judge_cell_pinned};
