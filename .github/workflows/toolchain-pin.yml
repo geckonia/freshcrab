@@ -40,6 +40,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/toolchain-pin@9b22cc11a7d2415cb2cd02da06db0655519cf201 # v3.5.0
+      - uses: geckonia/shared-ci-actions/toolchain-pin@d8857a865383511297ed32a3f5f0ddafee56b4f1 # v3.6.0
         with:
           token: ${{ github.token }}
