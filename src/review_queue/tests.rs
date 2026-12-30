@@ -11072,6 +11072,17 @@ fn binding_matches_fresh_multi_action_later_bound_action() {
     assert!(binding_matches_fresh(&source, &fresh, &stored));
     let unreadable = FakeSource::new(vec![]);
     assert!(!binding_matches_fresh(&unreadable, &fresh, &stored));
+    // A raw read answering a different request id proves
+    // nothing about this one, however well its actions match.
+    let wrong_id = FakeSource::new(vec![]).with_obs_request(
+        5,
+        Ok(obs_request_two_targets(
+            6,
+            ("devel:gcc", "gcc"),
+            ("devel:foo", "foo"),
+        )),
+    );
+    assert!(!binding_matches_fresh(&wrong_id, &fresh, &stored));
 }
 
 #[test]
@@ -15565,6 +15576,27 @@ fn follow_up_landed_decides_the_state_table_once() {
         follow_up_landed(PullRequestStatus::Open, true, &truncated),
         LandedProof::Inconclusive
     );
+    // Each incomplete-inspection marker alone blocks the
+    // landed proof on an empty diff.
+    for incomplete in [
+        DiffSignal {
+            truncated: true,
+            ..parse_diff("")
+        },
+        DiffSignal {
+            tarball_changed: true,
+            ..parse_diff("")
+        },
+        DiffSignal {
+            reason: Some("uninspected".to_string()),
+            ..parse_diff("")
+        },
+    ] {
+        assert_eq!(
+            follow_up_landed(PullRequestStatus::Open, true, &incomplete),
+            LandedProof::Inconclusive
+        );
+    }
 }
 
 #[test]
@@ -28716,6 +28748,8 @@ fn accept_spend_does_not_consume_comment_cap() {
         &budget,
         None,
     );
+    assert_eq!(report.alias, "default");
+    assert_eq!(report.backend, "obs");
     assert_eq!(report.posted, 1);
     assert_eq!(report.graces_started, 1);
     // The one accept spent the Accept run cap; the Comment
@@ -31421,6 +31455,21 @@ fn grace_started_at_prefers_the_stored_seed() {
     bogus.grace_until = Some(FOLLOW_UP_GRACE_UNTIL.to_string());
     bogus.grace_tier = Some("mystery".to_string());
     assert_eq!(grace_started_at(&bogus), None);
+    // The project and factory tiers derive from their own
+    // periods, not the package tier's.
+    let mut tiered = seedless.clone();
+    tiered.grace_periods.project_maintainer_days = 2;
+    tiered.grace_periods.factory_maintainer_days = 3;
+    tiered.grace_tier = Some("project".to_string());
+    assert_eq!(
+        grace_started_at(&tiered),
+        Some(FOLLOW_UP_GRACE_UNTIL - 2 * 86_400)
+    );
+    tiered.grace_tier = Some("factory".to_string());
+    assert_eq!(
+        grace_started_at(&tiered),
+        Some(FOLLOW_UP_GRACE_UNTIL - 3 * 86_400)
+    );
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(format!("{path}.lock"));
 }
@@ -32766,6 +32815,155 @@ fn accept_trivial_on_skips_when_the_grace_group_read_fails() {
 }
 
 #[test]
+fn grace_tier_unprovable_reads_each_collision_shape() {
+    // The tier is unprovable only when every package entry
+    // could be covered by the project tier under some
+    // reading: a proven person must be covered by name, a
+    // colliding group entry by name or by all its members.
+    let person = |name: &str| NamedRole {
+        email: Some(format!("{name}@example.com")),
+        ..named_role(name)
+    };
+    let groups: BTreeSet<String> = ["team".to_string()].into_iter().collect();
+    let members: BTreeMap<String, Vec<String>> = [("team".to_string(), vec!["alice".to_string()])]
+        .into_iter()
+        .collect();
+    let cover: BTreeSet<String> = ["alice".to_string()].into_iter().collect();
+    // A project entry outside the directory, or carrying a
+    // proven identity, never covers a same-named person.
+    assert!(!super::request_changes::grace_tier_unprovable(
+        &[person("team")],
+        &[named_role("team")],
+        &BTreeSet::new(),
+        &members,
+        &cover,
+    ));
+    assert!(!super::request_changes::grace_tier_unprovable(
+        &[person("team")],
+        &[person("team")],
+        &groups,
+        &members,
+        &cover,
+    ));
+    // A proven person, or a name outside the directory,
+    // uncovered by the project tier proves the tier.
+    assert!(!super::request_changes::grace_tier_unprovable(
+        &[person("team")],
+        &[],
+        &groups,
+        &members,
+        &cover,
+    ));
+    assert!(!super::request_changes::grace_tier_unprovable(
+        &[named_role("mallory")],
+        &[],
+        &groups,
+        &members,
+        &cover,
+    ));
+    // A name outside the directory is a person by
+    // elimination even when a same-named member list is
+    // fully covered: the member reading only applies to a
+    // colliding group entry.
+    let mallory_members: BTreeMap<String, Vec<String>> =
+        [("mallory".to_string(), vec!["alice".to_string()])]
+            .into_iter()
+            .collect();
+    assert!(!super::request_changes::grace_tier_unprovable(
+        &[named_role("mallory")],
+        &[],
+        &groups,
+        &mallory_members,
+        &cover,
+    ));
+    // A colliding group entry covered by all its members
+    // is unprovable; uncovered members prove the tier.
+    assert!(super::request_changes::grace_tier_unprovable(
+        &[named_role("team")],
+        &[],
+        &groups,
+        &members,
+        &cover,
+    ));
+    assert!(!super::request_changes::grace_tier_unprovable(
+        &[named_role("team")],
+        &[],
+        &groups,
+        &members,
+        &BTreeSet::new(),
+    ));
+}
+
+#[test]
+fn request_changes_report_names_its_instance() {
+    // The per-instance report carries the alias and backend
+    // it ran for, even when no record is targeted.
+    let path = tmp_path("request-changes-report-identity");
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    let config = test_config();
+    let report = request_changes_on(
+        &FakeSource::new(vec![]),
+        PullRequestBackend::Obs,
+        &test_instance(),
+        &mut queue,
+        &config,
+        1000,
+        &dry(),
+        &shipped_ruleset(),
+        &ActionBudget::for_tests(),
+        None,
+    );
+    assert_eq!(report.alias, "default");
+    assert_eq!(report.backend, "obs");
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
+fn follow_up_trivial_on_waits_on_a_stale_approval() {
+    // An approval predating the running grace cannot be
+    // proven to target the current head: the arm waits for
+    // a fresh approval and plans no write.
+    let path = tmp_path("follow-up-stale-approval");
+    let dry_run = dry();
+    follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+    let ruleset = shipped_ruleset();
+    let source = with_guard_answers(FakeSource::new(vec![]))
+        .with_show(
+            "obs:123",
+            Ok(obs_pr_with_reviews(vec![review_opinion_at(
+                "user alice",
+                OpinionState::Approved,
+                "2025-12-01T00:00:00Z",
+            )])),
+        )
+        .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+    let http = FakeHttpClient::new();
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    let report = follow_up_trivial_on(
+        &source,
+        PullRequestBackend::Obs,
+        &test_instance(),
+        &mut queue,
+        &test_config(),
+        FOLLOW_UP_NOW,
+        &dry_run,
+        &ruleset,
+        &ActionBudget::for_tests(),
+        None,
+        &http,
+    );
+    assert_eq!(report.awaiting_approval, 1);
+    assert_eq!(report.planned, 0);
+    assert_eq!(report.followed_up, 0);
+    queue.save(&dry_run).unwrap();
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
 fn follow_up_trivial_on_plans_the_write_in_dry_run() {
     // Expired grace + a human approval + a trivial fresh
     // diff, dry on the live store: the write is planned,
@@ -32801,6 +32999,8 @@ fn follow_up_trivial_on_plans_the_write_in_dry_run() {
         None,
         &http,
     );
+    assert_eq!(report.alias, "default");
+    assert_eq!(report.backend, "obs");
     assert_eq!(report.planned, 1);
     assert_eq!(report.followed_up, 0);
     assert_eq!(report.awaiting_approval, 0);
