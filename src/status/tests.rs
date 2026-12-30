@@ -1501,6 +1501,14 @@ fn run_status_detail_budget_is_independent_of_search_deadline() {
 }
 
 #[test]
+fn status_detail_opts_carry_the_shared_deadline() {
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    let opts = detail_status_opts(40, deadline);
+    assert_eq!(opts.row_limit, Some(40));
+    assert_eq!(opts.detail_deadline, deadline);
+}
+
+#[test]
 fn status_live_budget_is_seconds() {
     // The whole live phase fits the budget: a serialized
     // open/terminal pair per credential group, each leg on

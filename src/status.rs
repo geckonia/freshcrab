@@ -596,6 +596,18 @@ impl StatusData {
 pub const STATUS_SEARCH_DEADLINE_SECS: u64 = 15;
 pub const STATUS_DETAIL_BUDGET_SECS: u64 = 4;
 
+/// The detail thread's options: the row limit and the exact
+/// shared detail deadline instant the collecting loop uses,
+/// so an abandoned thread stops starting lookups at the same
+/// instant the loop stops waiting for it.
+fn detail_status_opts(limit: usize, detail_deadline: std::time::Instant) -> StatusOpts {
+    StatusOpts {
+        row_limit: Some(limit),
+        detail_deadline,
+        ..StatusOpts::default()
+    }
+}
+
 /// The deadline `secs` from now, checked: a caller-supplied
 /// seconds count that no `Instant` can represent is a descriptive
 /// error, never a panic on the addition.
@@ -1352,11 +1364,7 @@ fn run_status_on_to(
                     &client,
                     heads,
                     summaries,
-                    StatusOpts {
-                        row_limit: Some(limit),
-                        detail_deadline,
-                        ..StatusOpts::default()
-                    },
+                    detail_status_opts(limit, detail_deadline),
                 );
                 let _ = tx.send((view, crate::error::auth_rejection_noted()));
             });
