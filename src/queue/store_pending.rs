@@ -234,6 +234,19 @@ impl Queue {
         self.scan_cursor.as_deref()
     }
 
+    /// The OBS incoming poll's escalations and dedupe
+    /// watermark (see `IncomingPollState`).
+    pub fn incoming_poll_state(&self) -> &IncomingPollState {
+        &self.incoming_poll
+    }
+
+    /// The incoming poll state, mutably: the poll records
+    /// its escalations and watermark here, persisted by the
+    /// poll's own save under the stage contract.
+    pub fn incoming_poll_state_mut(&mut self) -> &mut IncomingPollState {
+        &mut self.incoming_poll
+    }
+
     /// Record where a scan stopped: the next scan resumes after
     /// this package. Persisted by the next queue save.
     pub fn set_scan_cursor(&mut self, package: Option<String>, dry_run: &DryRun) {

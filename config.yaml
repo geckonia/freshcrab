@@ -161,6 +161,19 @@ bugzilla_search: product:openSUSE Tumbleweed
 # github_repos:
 #   - geckonia/freshcrab
 
+# The GitHub incoming queue scope: the acting login's
+# authored, review-requested, and assigned open pull
+# requests and issues always escalate to the human in the
+# UI (escalate-only, like the OBS incoming poll). Naming an
+# organization adds its whole open queue, whoever filed
+# each item; naming a repo adds that repo's whole open
+# queue, for a repo owned outside a named org. The update
+# watch list never filters the queue.
+# github_queue_orgs:
+#   - geckonia
+# github_queue_repos:
+#   - owner/spec-cleaner
+
 # The review-queue stages (steps 5-7). Each stage is
 # off by default and starts only on an explicit go-ahead, in order:
 # comment-only first, then request-changes, then trivial-fix
@@ -172,6 +185,22 @@ review_comment_stage: false
 review_request_changes_stage: false
 review_accept_stage: false
 review_follow_up_stage: false
+
+# The incoming poll: each run reads everything the acting
+# login owns — the OBS incoming-request queue (own declined,
+# new requests targeting maintained projects/packages,
+# review-requested) and its comment/request/review
+# notifications, and the GitHub authored, changes-requested,
+# review-requested, assigned, and configured org/repo queue —
+# and escalates every new item to the human in the UI queue
+# and escalated surface with a proposed action. Queue scope
+# is ownership, never the update watch list. Escalate-only:
+# it accepts, declines, comments on, marks read, merges, and
+# reviews nothing, so it defaults on, runs in report-only
+# mode, and a reload may toggle it either way. The kill
+# switch pauses it. Set false to silence the poll; the UI
+# banners that the queue is then unwatched.
+incoming_poll: true
 
 # The releaser role mode: disabled (the default) refuses every
 # release decision, dry-run turns gate-passing typed decisions

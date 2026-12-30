@@ -71,12 +71,12 @@ pub(crate) use validate::{
     build_jira_jql, read_editable_config, replace_config, require_agent, require_observer,
     require_planner, valid_exclusion_entry, valid_model_name, valid_package_entry,
     valid_project_name, validate_bugzilla_assignees, validate_downgrade_overrides,
-    validate_exclusions, validate_forges, validate_github_repos, validate_github_repos_by_host,
-    validate_home_project, validate_hygiene_projects, validate_jira_assignees,
-    validate_jira_base_url, validate_jira_built_jql_len, validate_jira_projects,
-    validate_jira_search, validate_maintenance_gitea_host, validate_package_overrides,
-    validate_packages, validate_priority_overrides, validate_redmine_assignees,
-    validate_redmine_base_url,
+    validate_exclusions, validate_forges, validate_github_queue_orgs, validate_github_repos,
+    validate_github_repos_by_host, validate_home_project, validate_hygiene_projects,
+    validate_jira_assignees, validate_jira_base_url, validate_jira_built_jql_len,
+    validate_jira_projects, validate_jira_search, validate_maintenance_gitea_host,
+    validate_package_overrides, validate_packages, validate_priority_overrides,
+    validate_redmine_assignees, validate_redmine_base_url,
 };
 pub use validate::{
     valid_bare_package_name, valid_override_handle, validate_build_cycle_allowlist,

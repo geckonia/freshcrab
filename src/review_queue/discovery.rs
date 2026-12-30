@@ -2022,14 +2022,12 @@ pub fn discover(
 ) -> Result<DiscoveryReport, ReviewQueueError> {
     // A bare package name scopes nothing in the review queue:
     // scope needs a qualified `project/package` (OBS) or
-    // `owner/repo` (Gitea). Warn once when the configured
-    // packages carry no qualified entry, instead of silently
-    // watching nothing.
-    if !config.packages.is_empty() && !config.packages.iter().any(|p| p.contains('/')) {
-        eprintln!(
-            "warning: review queue packages {:?} carry no qualified project/package or owner/repo entry; the queue watches nothing",
-            config.packages
-        );
+    // `owner/repo` (Gitea/GitHub). Warn once when the
+    // configured packages carry no qualified entry, instead
+    // of silently watching nothing; the same derivation
+    // banners in the UI (`Config::watch_scope_warning`).
+    if let Some(warning) = config.watch_scope_warning() {
+        eprintln!("warning: {warning}");
     }
     let scan = enumerate_instances()
         .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;

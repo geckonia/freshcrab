@@ -61,6 +61,9 @@ pub const STAGE_REVIEW_SIGNALS: &str = "review_signals";
 pub const STAGE_DELTA_WATCH: &str = "delta_watch";
 /// Review classification against the ruleset.
 pub const STAGE_REVIEW_CLASSIFY: &str = "review_classify";
+/// The OBS incoming poll: the acting login's incoming queue
+/// and notifications, escalated to the human.
+pub const STAGE_INCOMING_POLL: &str = "incoming_poll";
 /// The daemon reviewer stage: recording the verdict grades staged
 /// on review records after classification.
 pub const STAGE_REVIEWER_VERDICT: &str = "reviewer_verdict";

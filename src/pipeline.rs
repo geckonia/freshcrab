@@ -58,10 +58,10 @@ use crate::live_executor::{
     WorkdirReadError, reports_missing_container,
 };
 use crate::metrics::{
-    Metrics, STAGE_COLLECT, STAGE_DELTA_WATCH, STAGE_DISPATCH, STAGE_RECLAIM, STAGE_RECONCILE,
-    STAGE_REVIEW_CLASSIFY, STAGE_REVIEW_COMMENT, STAGE_REVIEW_DISCOVERY, STAGE_REVIEW_FOLLOWUP,
-    STAGE_REVIEW_REQUEST_CHANGES, STAGE_REVIEW_SIGNALS, STAGE_REVIEW_TRIVIAL,
-    STAGE_REVIEWER_DISCOVERY, STAGE_REVIEWER_VERDICT, STAGE_SPAWN_TO_COLLECT,
+    Metrics, STAGE_COLLECT, STAGE_DELTA_WATCH, STAGE_DISPATCH, STAGE_INCOMING_POLL, STAGE_RECLAIM,
+    STAGE_RECONCILE, STAGE_REVIEW_CLASSIFY, STAGE_REVIEW_COMMENT, STAGE_REVIEW_DISCOVERY,
+    STAGE_REVIEW_FOLLOWUP, STAGE_REVIEW_REQUEST_CHANGES, STAGE_REVIEW_SIGNALS,
+    STAGE_REVIEW_TRIVIAL, STAGE_REVIEWER_DISCOVERY, STAGE_REVIEWER_VERDICT, STAGE_SPAWN_TO_COLLECT,
     STAGE_UPDATE_DISCOVERY, STAGE_WORKER_RUN,
 };
 use crate::notify::strip_newlines;
@@ -81,9 +81,9 @@ use crate::review_queue::{
     dispatch_review_handovers, effective_obs_url_and_instances, enumerate_instances,
     filing_obs_instance, format_cap, freshness_token, human_handoff_report, instance_clients,
     is_maintenance_target, notify_expired_cooldowns, notify_hotfix_arrivals, notify_unknown_items,
-    own_filings, post_comments, reconcile_parked, record_pending_verdicts, refresh_direct_signals,
-    refresh_signals, request_changes, review_stage_ready, route_hotfix_fix_work,
-    verify_direct_canaries,
+    own_filings, poll_incoming, post_comments, reconcile_parked, record_pending_verdicts,
+    refresh_direct_signals, refresh_signals, request_changes, review_stage_ready,
+    route_hotfix_fix_work, verify_direct_canaries,
 };
 use crate::sources::github::GitHubSource;
 use crate::sources::gitlab::GitLabSource;

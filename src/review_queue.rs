@@ -1,18 +1,18 @@
 //! Review queue: triage state for OBS submit requests and Gitea
 //! pull requests, read through geectl's unified pull-request
 //! surface. Records live in the single queue store, one per ref;
-//! `ReviewQueue` is a view over them, not a second file. Watch
-//! scope names whole repositories; an empty watch list is the
-//! broad default. Discovery and signal readers are report-only.
+//! `ReviewQueue` views them, not a second file. Watch scope
+//! names whole repositories; empty means broad. Discovery and
+//! signal readers are report-only.
 //! Verdicts bind to reviewed content by sha256 `stamp_key` with
 //! `hold` and `binding`; own-change verdicts are PASS/BLOCK,
 //! contributor verdicts PASS/FIXABLE/BLOCK, never collapsed.
 //!
 //! Classification evaluates `review_ruleset.json` in file
-//! order (signals include bounded `diff.text_checks` and the
-//! validator), first match wins, no match is the human tier;
-//! tier, action and ruleset version record together; a
-//! ruleset that fails to load refuses the run. `decline` normalizes to `comment`:
+//! order (signals include bounded `diff.text_checks` and
+//! validator), first match wins, no match is human tier;
+//! tier, action, ruleset version record together; a ruleset
+//! load failure refuses the run. `decline` normalizes to `comment`:
 //! declining stays human-only. Human-tier records escalate in
 //! place with fingerprint and question, stay parked while the
 //! fingerprint is unchanged, and a human decision moves them
@@ -28,11 +28,13 @@
 //! Comment bodies never carry the ruleset version or a line
 //! starting with an approval trigger.
 //!
-//! Discovery runs across all configured instances with usable
-//! credentials; an unusable instance is named in the report, a
-//! failed search is recorded against the affected instance and
-//! the run continues. OBS/Gitea access and credentials are
-//! geectl's.
+//! Discovery runs across configured instances with usable
+//! credentials; unusable instances are named, failed searches
+//! recorded against the instance, and the run continues.
+//! OBS/Gitea access and credentials are geectl's. The incoming
+//! poll (`incoming`) reads ownership-scoped OBS/GitHub queues,
+//! escalates new findings only, and dedupes on a persisted
+//! watermark.
 //! Fail-closed: a failed search or show is never green and never
 //! drops a record; absence re-checks with `show` before terminal.
 
@@ -180,7 +182,12 @@ use triage::check_body_size;
 use triage::{MAX_TRIAGE_FINDING_CHARS, MAX_TRIAGE_FINDING_LINES};
 pub use triage::{check_comment_body, triage_comment_body};
 
+mod incoming;
 mod records;
+pub use incoming::{
+    GitHubIncomingArm, GitHubQueueSource, IncomingArm, IncomingEscalation, IncomingPollReport,
+    IncomingPollState, IncomingSource, PendingCommentCheck, poll_incoming, poll_incoming_on,
+};
 #[macro_use]
 mod discovery;
 mod actions;

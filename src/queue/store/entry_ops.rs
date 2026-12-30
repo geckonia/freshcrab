@@ -1882,6 +1882,7 @@ pub(crate) const STORE_FIELDS: &[&str] = &[
     "submission_baseline",
     "decisions",
     "scan_cursor",
+    "incoming_poll",
     "pending_collection",
     "pending_dispatch",
     "retire_charge",
@@ -2010,6 +2011,12 @@ pub(crate) struct QueueStoreFile<Entries = Vec<QueueEntry>, Reviews = Vec<Review
     /// without the field load with none (scan from the start).
     #[serde(default)]
     pub(crate) scan_cursor: Option<String>,
+    /// The OBS incoming poll's escalations and dedupe
+    /// watermark (see `IncomingPollState`). Queue files
+    /// without the field load with none (the poll has never
+    /// recorded), and an empty state writes no field.
+    #[serde(default, skip_serializing_if = "IncomingPollState::is_empty")]
+    pub(crate) incoming_poll: IncomingPollState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pending_collection: Option<PendingCollection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2300,6 +2307,10 @@ pub struct Queue {
     /// at, or None before the first scan. Persisted with the store
     /// (see `QueueStoreFile`).
     pub(crate) scan_cursor: Option<String>,
+    /// The OBS incoming poll's escalations and dedupe
+    /// watermark (see `IncomingPollState`). Persisted with
+    /// the store (see `QueueStoreFile`).
+    pub(crate) incoming_poll: IncomingPollState,
     pub(crate) pending_collection: Option<PendingCollection>,
     pub(crate) pending_dispatch: Option<crate::observer::PendingDispatch>,
     pub(crate) retire_charge: Option<String>,

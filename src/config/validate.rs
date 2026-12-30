@@ -2338,6 +2338,21 @@ pub(crate) fn validate_github_repos(
     validate_string_list(repos, shown_key, "owner/repo", true, true, is_owner_repo)
 }
 
+/// Validate a `github_queue_orgs` value at config load:
+/// every entry is one bare owner name (an organization or
+/// user login) the queue search names with `org:`/`user:`.
+/// A qualified `owner/repo` entry belongs in
+/// `github_queue_repos`; anything else can never name an
+/// org queue, so it fails here instead of polling nothing.
+pub(crate) fn validate_github_queue_orgs(orgs: Vec<String>) -> Result<Vec<String>, ConfigError> {
+    validate_string_list(orgs, "github_queue_orgs", "owner name", true, true, |org| {
+        !org.is_empty()
+            && org.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && !org.starts_with('-')
+            && !org.ends_with('-')
+    })
+}
+
 /// Validate the per-host `github_repos_<HOST>` keys at config load:
 /// one key per configured GitHub host, the host spelled the way the
 /// per-host token variables spell it. The default host reads

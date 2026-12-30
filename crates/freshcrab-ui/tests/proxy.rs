@@ -43,6 +43,10 @@ fn dashboard_with_records(
             batches: Vec::new(),
             unknown_items: Vec::new(),
             shadow: false,
+            incoming: Vec::new(),
+            incoming_total: 0,
+            incoming_warnings: Vec::new(),
+            incoming_last_poll_unix: 0,
             check_instance: Some("obs/https/api.opensuse.org".into()),
             update_checks: vec![freshcrab_api::UpdateCheckDto {
                 id: 42,

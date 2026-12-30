@@ -131,6 +131,10 @@ mod tests {
                 reserved_sr_slots: 1,
                 hygiene_watched: BTreeSet::from(["tmux".to_string(), "vim".to_string()]),
                 snapshot_at: 1_700_000_300,
+                incoming: Vec::new(),
+                incoming_total: 0,
+                incoming_warnings: Vec::new(),
+                incoming_last_poll_unix: 0,
             },
             budget: BudgetDto {
                 snapshot: BudgetSnapshot {
@@ -198,6 +202,8 @@ mod tests {
                 review_request_changes_stage: false,
                 review_accept_stage: false,
                 review_follow_up_stage: false,
+                incoming_poll: true,
+                watch_warning: None,
             },
             instances: InstancesDto {
                 present: Some(BTreeSet::from([
