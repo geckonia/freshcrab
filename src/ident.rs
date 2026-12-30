@@ -548,6 +548,46 @@ mod tests {
             vec![1, 1, 1]
         );
         assert!(obs_search_target_batches(Vec::new()).is_empty());
+        // Count boundary exactly: a full batch at the pair
+        // cap stays together, the next pair opens a new one.
+        let full: Vec<(String, String)> = (0..OBS_SEARCH_TARGETS_PER_QUERY)
+            .map(|i| ("openSUSE:Factory".to_string(), format!("pkg{i}")))
+            .collect();
+        assert_eq!(obs_search_target_batches(full.clone()), vec![full.clone()]);
+        let mut one_over = full;
+        one_over.push(("openSUSE:Factory".to_string(), "pkg-extra".to_string()));
+        assert_eq!(
+            obs_search_target_batches(one_over)
+                .iter()
+                .map(Vec::len)
+                .collect::<Vec<_>>(),
+            vec![OBS_SEARCH_TARGETS_PER_QUERY, 1]
+        );
+        // Byte boundary exactly: a pair whose project and
+        // package total 656 characters costs 80 + 3 * 656 =
+        // 2048 estimated bytes, so two fill the 4096-byte
+        // budget exactly and stay in one batch; the budget
+        // is inclusive, only a pair past it splits.
+        let pair = |total_len: usize| ("p".repeat(total_len - 1), "k".to_string());
+        let exact = vec![pair(656), pair(656)];
+        assert_eq!(obs_search_target_batches(exact.clone()), vec![exact]);
+        // One character more on the second pair costs three
+        // estimated bytes past the budget and splits.
+        let past = vec![pair(656), pair(657)];
+        assert_eq!(
+            obs_search_target_batches(past.clone()),
+            vec![vec![past[0].clone()], vec![past[1].clone()]]
+        );
+        // A batch filled to the budget exactly still splits
+        // before the next pair, however small.
+        let filled_then_small = vec![pair(656), pair(656), small.clone()];
+        assert_eq!(
+            obs_search_target_batches(filled_then_small)
+                .iter()
+                .map(Vec::len)
+                .collect::<Vec<_>>(),
+            vec![2, 1]
+        );
     }
 
     #[test]
