@@ -4276,6 +4276,8 @@ fn dashboard_shows_unknown_items_and_inconclusive_in_needs_human() {
         reason: "unjudgeable submission shape".to_string(),
         first_seen: "2026-12-30T00:00:00Z".to_string(),
         last_seen: "2026-12-30T01:00:00Z".to_string(),
+        notified_reason: None,
+        pending_reason: None,
     }];
     let mut inconclusive = test_record("obs:42", "default");
     inconclusive.status = "inconclusive".to_string();
