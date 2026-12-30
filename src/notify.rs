@@ -29,7 +29,7 @@ use crate::http::{HttpClient, UreqClient, scrub_webhook_url};
 use crate::queue::{QueueEntry, UnknownItemRecord};
 use crate::review_queue::ReviewRecord;
 use crate::sources::ForgeKind;
-use crate::url::{canonical_url, is_http_base, strip_api_suffix};
+use crate::url::{canonical_url, is_http_base, strip_api_suffix, url_host};
 use geectl::auth::same_api_url;
 use geectl::obs::OBS_API_BASE;
 use serde::{Deserialize, Serialize};
@@ -355,11 +355,22 @@ pub fn incoming_external_url(
     stored: Option<&str>,
 ) -> Option<String> {
     if let Some(url) = stored {
-        let host = url
-            .strip_prefix("https://")
-            .and_then(|rest| rest.split('/').next())
-            .map(|host_port| host_port.split(':').next().unwrap_or_default());
-        if host == Some(instance)
+        // Host and port normalize the same way on both
+        // sides through `canonical_url`: a non-default port
+        // is part of the identity (a GHE label keeps its
+        // port), while the default https port and host
+        // case fold away. The instance must be a bare
+        // hostport — a path, userinfo, or query in the
+        // label names no host and links nothing stored.
+        let instance_base = format!("https://{instance}");
+        let same_host = !instance.is_empty()
+            && !instance.chars().any(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '@' | '"' | '<' | '>')
+            })
+            && is_http_base(&instance_base)
+            && url_host(&canonical_url(url)) == url_host(&canonical_url(&instance_base));
+        if url.to_ascii_lowercase().starts_with("https://")
+            && same_host
             && is_http_base(url)
             && !url.contains(|c: char| {
                 c.is_whitespace() || matches!(c, '?' | '#' | '"' | '<' | '>' | '\\')
@@ -1967,6 +1978,38 @@ pub(crate) mod tests {
                 Some("https://github.com/geckonia/buildcrab/issues/7"),
             ),
             Some("https://github.com/geckonia/buildcrab/issues/7".to_string())
+        );
+        // A non-default port is part of the host identity:
+        // the exact issue page on that port links, and a
+        // stored page on another port does not.
+        assert_eq!(
+            incoming_external_url(
+                "github:geckonia/buildcrab#7",
+                "github.example.com:8443",
+                "https://github.example.com:8443",
+                Some("https://github.example.com:8443/geckonia/buildcrab/issues/7"),
+            ),
+            Some("https://github.example.com:8443/geckonia/buildcrab/issues/7".to_string())
+        );
+        assert_eq!(
+            incoming_external_url(
+                "github:geckonia/buildcrab#7",
+                "github.example.com:8443",
+                "https://github.example.com:8443",
+                Some("https://github.example.com:9443/geckonia/buildcrab/issues/7"),
+            ),
+            Some("https://github.example.com:8443/geckonia/buildcrab/pull/7".to_string())
+        );
+        // The default https port and host case normalize
+        // away on both sides of the comparison.
+        assert_eq!(
+            incoming_external_url(
+                "github:geckonia/buildcrab#7",
+                "GitHub.Example.COM:443",
+                "https://github.example.com",
+                Some("https://github.example.com/geckonia/buildcrab/issues/7"),
+            ),
+            Some("https://github.example.com/geckonia/buildcrab/issues/7".to_string())
         );
         // Off-host, non-https, and malformed stored URLs
         // never link; the derived page stands instead.
