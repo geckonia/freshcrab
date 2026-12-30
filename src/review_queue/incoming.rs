@@ -759,13 +759,13 @@ fn stamp_poll_health(
 /// and the per-poll budget: seen keys record nothing, an
 /// exhausted budget defers the finding unseen for a later
 /// poll.
-fn record_escalation(
-    queue: &mut Queue,
-    mut escalation: IncomingEscalation,
-    budget: &mut usize,
-    report: &mut IncomingPollReport,
-) -> bool {
-    if queue.trust().incoming == crate::config::TrustMode::Audit && escalation.evidence.is_empty() {
+/// Attach the audit evidence (`trust.incoming: audit`) to
+/// one escalation: every constructor — bucket, comment,
+/// notification, and the GitHub record path — goes through
+/// here, so no kind escalates without the evidence the
+/// trust table promises.
+fn attach_audit_evidence(audit: bool, escalation: &mut IncomingEscalation) {
+    if audit && escalation.evidence.is_empty() {
         escalation.evidence = vec![
             format!("kind: {}", escalation.kind),
             format!(
@@ -777,6 +777,18 @@ fn record_escalation(
             "authority: incoming poll is escalate-only; no forge act taken".to_string(),
         ];
     }
+}
+
+fn record_escalation(
+    queue: &mut Queue,
+    mut escalation: IncomingEscalation,
+    budget: &mut usize,
+    report: &mut IncomingPollReport,
+) -> bool {
+    attach_audit_evidence(
+        queue.trust().incoming == crate::config::TrustMode::Audit,
+        &mut escalation,
+    );
     let state = queue.incoming_poll_state_mut();
     if state.seen(&escalation.key) {
         return false;
@@ -1327,6 +1339,7 @@ fn escalate_bucket_request(
         request.state.name.as_str(),
         request.state.when
     );
+    let audit = queue.trust().incoming == crate::config::TrustMode::Audit;
     let state = queue.incoming_poll_state_mut();
     if state.seen(&key) {
         return;
@@ -1420,7 +1433,7 @@ fn escalate_bucket_request(
             ),
         ),
     };
-    let escalation = IncomingEscalation {
+    let mut escalation = IncomingEscalation {
         key,
         instance: arm.alias.clone(),
         instance_url,
@@ -1436,6 +1449,7 @@ fn escalate_bucket_request(
         notified: false,
         evidence: Vec::new(),
     };
+    attach_audit_evidence(audit, &mut escalation);
     report.new_escalations.push(escalation.clone());
     state.record(escalation);
     if let Some(identity) = decline {
@@ -1531,6 +1545,7 @@ fn fail_comment_check(
     budget: &mut usize,
     report: &mut IncomingPollReport,
 ) {
+    let audit = queue.trust().incoming == crate::config::TrustMode::Audit;
     let state = queue.incoming_poll_state_mut();
     let Some(position) = state.pending_comment_checks.iter().position(|check| {
         same_api_url(&check.instance_url, &arm.url).unwrap_or(false)
@@ -1561,7 +1576,7 @@ fn fail_comment_check(
         return;
     }
     *budget -= 1;
-    let escalation = IncomingEscalation {
+    let mut escalation = IncomingEscalation {
         key,
         instance: arm.alias.clone(),
         instance_url,
@@ -1580,7 +1595,9 @@ fn fail_comment_check(
         first_seen_unix: now_unix,
         external_url: None,
         notified: false,
+        evidence: Vec::new(),
     };
+    attach_audit_evidence(audit, &mut escalation);
     report.new_escalations.push(escalation.clone());
     state.record(escalation);
 }
@@ -1632,6 +1649,7 @@ fn escalate_comment(
 ) -> bool {
     let instance_url = canonical_instance_url(&arm.url);
     let key = format!("{instance_url}|comment:{request_id}:{}", comment.id);
+    let audit = queue.trust().incoming == crate::config::TrustMode::Audit;
     let state = queue.incoming_poll_state_mut();
     if state.seen(&key) {
         return true;
@@ -1652,7 +1670,7 @@ fn escalate_comment(
         return false;
     }
     *budget -= 1;
-    let escalation = IncomingEscalation {
+    let mut escalation = IncomingEscalation {
         key,
         instance: arm.alias.clone(),
         instance_url,
@@ -1675,6 +1693,7 @@ fn escalate_comment(
         notified: false,
         evidence: Vec::new(),
     };
+    attach_audit_evidence(audit, &mut escalation);
     report.new_escalations.push(escalation.clone());
     state.record(escalation);
     true
@@ -1698,6 +1717,7 @@ fn escalate_notification(
 ) {
     let instance_url = canonical_instance_url(&arm.url);
     let key = format!("{instance_url}|notification:{}", notification.id);
+    let audit = queue.trust().incoming == crate::config::TrustMode::Audit;
     let state = queue.incoming_poll_state_mut();
     if state.seen(&key) {
         return;
@@ -1834,7 +1854,7 @@ fn escalate_notification(
         Some(text) => format!("{}: {text}", strip_newlines(&notification.title)),
         None => strip_newlines(&notification.title),
     };
-    let escalation = IncomingEscalation {
+    let mut escalation = IncomingEscalation {
         key,
         instance: arm.alias.clone(),
         instance_url,
@@ -1850,6 +1870,7 @@ fn escalate_notification(
         notified: false,
         evidence: Vec::new(),
     };
+    attach_audit_evidence(audit, &mut escalation);
     report.new_escalations.push(escalation.clone());
     state.record(escalation);
     if let Some(identity) = decline {
@@ -3666,5 +3687,43 @@ mod tests {
             "audit evidence names the authority basis: {evidence:?}"
         );
         assert!(evidence.iter().any(|line| line.contains("alice")));
+
+        // Every constructor attaches it, not only the GitHub
+        // record_escalation path: bucket, comment, and
+        // notification findings all carry audit evidence.
+        let (_path, mut queue, _http) = open_queue();
+        queue.set_trust(crate::config::TrustSettings {
+            incoming: crate::config::TrustMode::Audit,
+            ..Default::default()
+        });
+        let mut source = FakeSource::new(buckets(
+            Vec::new(),
+            vec![request(41, "bob", "new", "bob")],
+            Vec::new(),
+        ));
+        source.comments = vec![(41, vec![comment(9, "carol", "please fix")])];
+        source.notifications = vec![notification(10, "request_statechange", "dave", Some(42))];
+        let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_000).expect("poll runs");
+        let kinds: Vec<&str> = report
+            .new_escalations
+            .iter()
+            .map(|escalation| escalation.kind.as_str())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec!["incoming", "comment", "notification"],
+            "{report:?}"
+        );
+        for escalation in &report.new_escalations {
+            assert!(
+                escalation
+                    .evidence
+                    .iter()
+                    .any(|line| line.contains("escalate-only")),
+                "{} carries audit evidence: {:?}",
+                escalation.kind,
+                escalation.evidence
+            );
+        }
     }
 }

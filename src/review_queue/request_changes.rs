@@ -495,7 +495,10 @@ pub fn request_changes_on(
             // verification. The record is skipped either way
             // (already requested on the server); only the
             // recording is deferred to the next run.
-            if adopted && !budget.canary_pending(ReviewActionKind::RequestChanges, queue) {
+            if adopted
+                && adoption_may_record(config.trust.review, approved.is_some())
+                && !budget.canary_pending(ReviewActionKind::RequestChanges, queue)
+            {
                 let reviewer = asked_reviewer_for(backend, acting.as_deref().unwrap_or_default());
                 queue.record_action(
                     instance_alias,
@@ -523,6 +526,42 @@ pub fn request_changes_on(
                         &fingerprint,
                     );
                 }
+            }
+            if adopted && !adoption_may_record(config.trust.review, approved.is_some()) {
+                // Already requested on the server, but audit
+                // or human trust records no adoption without
+                // the click: prepare (or escalate) the exact
+                // act; approval lets the next run adopt it.
+                match trust_checkpoint(
+                    queue,
+                    instance_alias,
+                    record,
+                    "request-changes",
+                    &body,
+                    &fingerprint,
+                    prepared_evidence(
+                        record,
+                        &snapshot,
+                        &verdict,
+                        ocr,
+                        &format!(
+                            "already requested on the server; acting identity {}",
+                            acting.as_deref().unwrap_or("unresolved")
+                        ),
+                        &budget_evidence(budget, ReviewActionKind::RequestChanges, config, queue),
+                    ),
+                    None,
+                    false,
+                    config.trust.review,
+                    dry_run,
+                ) {
+                    TrustCheckpoint::Prepared => report.prepared += 1,
+                    TrustCheckpoint::Escalated | TrustCheckpoint::Suppressed => {
+                        report.skipped_other += 1
+                    }
+                    TrustCheckpoint::Act => {}
+                }
+                continue;
             }
             report.skipped_already_requested += 1;
             continue;
@@ -1780,7 +1819,8 @@ pub fn accept_trivial_on(
             // verification. The adoption is deferred to the next
             // run; the record below is skipped by the budget
             // check instead.
-            if !budget.canary_pending(ReviewActionKind::Accept, queue)
+            if adoption_may_record(config.trust.review, approved.is_some())
+                && !budget.canary_pending(ReviewActionKind::Accept, queue)
                 && let Some(existing) = {
                     let prepared_acting =
                         acting.as_deref().map(|login| forge.normalize_login(login));
@@ -2027,6 +2067,42 @@ pub fn accept_trivial_on(
                             "accept-trivial",
                             &fingerprint,
                         );
+                    }
+                    return LockFlow::Next;
+                }
+                if accept_done && !adoption_may_record(config.trust.review, approved.is_some()) {
+                    // The grace comment is already recorded,
+                    // but audit/human trust seeds no grace
+                    // without the click: prepare (or escalate)
+                    // the exact act; approval seeds it next run.
+                    match trust_checkpoint(
+                        queue,
+                        instance_alias,
+                        record,
+                        "accept-trivial",
+                        &body,
+                        &fingerprint,
+                        prepared_evidence(
+                            record,
+                            &snapshot,
+                            &verdict,
+                            ocr,
+                            &format!(
+                                "grace comment already recorded; acting identity {}; grace tier {tier} ({days} days)",
+                                acting.as_deref().unwrap_or("unresolved")
+                            ),
+                            &budget_evidence(budget, ReviewActionKind::Accept, config, queue),
+                        ),
+                        Some((tier, days)),
+                        false,
+                        config.trust.review,
+                        dry_run,
+                    ) {
+                        TrustCheckpoint::Prepared => report.prepared += 1,
+                        TrustCheckpoint::Escalated | TrustCheckpoint::Suppressed => {
+                            report.escalated += 1
+                        }
+                        TrustCheckpoint::Act => {}
                     }
                     return LockFlow::Next;
                 }

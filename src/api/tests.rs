@@ -4151,21 +4151,12 @@ fn operator_queue_is_live_when_free_and_disk_when_held() {
     let (queue, _dir, path) = decide_test_queue();
     let config = live_config();
     assert!(matches!(
-        operator_queue(
-            &queue,
-            path.to_str().unwrap(),
-            config.ui_base_url.clone(),
-            &DryRun::new(false),
-        ),
+        operator_queue(&queue, path.to_str().unwrap(), &config, &DryRun::new(false)),
         Ok(locked) if locked.is_live()
     ));
     let _held = queue.lock().unwrap();
-    let Ok(disk) = operator_queue(
-        &queue,
-        path.to_str().unwrap(),
-        config.ui_base_url.clone(),
-        &DryRun::new(false),
-    ) else {
+    let Ok(disk) = operator_queue(&queue, path.to_str().unwrap(), &config, &DryRun::new(false))
+    else {
         panic!("disk queue opens while the lock is held");
     };
     assert!(!disk.is_live());
@@ -5603,18 +5594,23 @@ fn live_mutation_flushes_only_its_own_notifications() {
 fn operator_queue_disk_notifier_carries_the_configured_ui_base() {
     let (queue, _dir, path) = decide_test_queue();
     let _held = queue.lock().unwrap();
-    let Ok(disk) = operator_queue(
-        &queue,
-        path.to_str().unwrap(),
-        Some("https://freshcrab.lab.example".to_string()),
-        &DryRun::new(false),
-    ) else {
+    let mut config = live_config();
+    config.ui_base_url = Some("https://freshcrab.lab.example".to_string());
+    config.trust.notify = crate::config::TrustMode::Human;
+    let Ok(disk) = operator_queue(&queue, path.to_str().unwrap(), &config, &DryRun::new(false))
+    else {
         panic!("disk queue opens while the lock is held");
     };
     assert_eq!(
         disk.notifier().ui_base_url().as_deref(),
         Some("https://freshcrab.lab.example")
     );
+    assert_eq!(
+        disk.notifier().trust_mode(),
+        crate::config::TrustMode::Human,
+        "the disk fork notifier carries the config notify trust"
+    );
+    assert_eq!(disk.trust().notify, crate::config::TrustMode::Human);
 }
 
 #[test]

@@ -270,8 +270,13 @@ pub(crate) fn run_submitter_with_state(
         // this a flip back would file them unreviewed.
         let (direct, forwards) = drain_hold_and_save(queue, dry_run, filing_instance, &mut report)?;
         eprintln!(
-            "submitter: {} mode: nothing filed, {direct} direct + {forwards} forward(s) drain-held",
-            gate.as_str()
+            "submitter: {} mode{}: nothing filed, {direct} direct + {forwards} forward(s) drain-held",
+            gate.as_str(),
+            if may_act.trust_updater() == crate::config::TrustMode::Human {
+                ", trust.updater human"
+            } else {
+                ""
+            }
         );
         return Ok(report);
     }
@@ -412,7 +417,10 @@ pub(crate) fn exit_testing_hold(
                 && !entry.cancelling()
                 && entry.pending_filing.is_some()
                 && !entry.testing
-                && entry.testing_hold_applies(true)
+                && entry.testing_hold_applies_with(
+                    true,
+                    config.trust.updater != crate::config::TrustMode::Agent,
+                )
                 && !decisions.direct_ineligible.contains(&(
                     entry.target.clone(),
                     entry.package.clone(),
@@ -957,7 +965,7 @@ pub(crate) fn file_batch_filing(
     // flips live and even for graduated members: the stamp
     // is on the member, the approval binds the batch stamp.
     let member_testing = member_entries.iter().any(|e| e.testing);
-    let graduated = config.trust.updater != crate::config::TrustMode::Audit
+    let graduated = config.trust.updater == crate::config::TrustMode::Agent
         && !member_testing
         && member_entries
             .iter()
@@ -2080,7 +2088,7 @@ pub(crate) fn run_direct_filings(
         if dry_run.live()
             && entry.testing_hold_applies_with(
                 effective_testing,
-                config.trust.updater == crate::config::TrustMode::Audit,
+                config.trust.updater != crate::config::TrustMode::Agent,
             )
         {
             queue

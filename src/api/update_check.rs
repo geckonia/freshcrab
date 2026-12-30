@@ -206,11 +206,10 @@ fn post(
         // Dry-run manual checks queue into the shadow fork and
         // run discovery there; the disk fork follows the mode.
         let dry_run = DryRun::new(effective_dry_run(dry_run_override, config.dry_run));
-        let mut locked =
-            match operator_queue(queue, queue_path, config.ui_base_url.clone(), &dry_run) {
-                Ok(locked) => locked,
-                Err(response) => return response,
-            };
+        let mut locked = match operator_queue(queue, queue_path, &config, &dry_run) {
+            Ok(locked) => locked,
+            Err(response) => return response,
+        };
         let bound_instance = if locked.is_live() {
             locked.check_instance.as_deref()
         } else {

@@ -3584,7 +3584,8 @@ pub fn comment_on(
         // open the gate without any verification. The adoption
         // is deferred to the next run; the record below is
         // skipped by the budget check instead.
-        if !budget.canary_pending(ReviewActionKind::Comment, queue)
+        if adoption_may_record(config.trust.review, approved.is_some())
+            && !budget.canary_pending(ReviewActionKind::Comment, queue)
             && let Some(existing) = {
                 let prepared_acting = acting.as_deref().map(|login| forge.normalize_login(login));
                 server_comments.iter().find(|c| {
