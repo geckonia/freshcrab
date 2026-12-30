@@ -867,6 +867,7 @@ fn notify_unnotified(queue: &mut Queue, dry_run: &DryRun) {
             &escalation.instance,
             &escalation.instance_url,
             &escalation.reference,
+            escalation.external_url.as_deref(),
             &escalation.title,
             &escalation.author,
             &escalation.summary,
@@ -1788,7 +1789,7 @@ mod tests {
     fn github_queue_escalates_to_ui_state_and_dedupes() {
         use crate::sources::github::{GitHubQueueKind, GitHubQueueRead};
         let _ = crate::error::take_auth_rejection();
-        let (_path, mut queue, _http) = open_queue();
+        let (_path, mut queue, http) = open_queue();
         // A changes-requested own PR and an org-queue issue
         // in a repo no watch list names: queue scope is
         // ownership, so both escalate.
@@ -1865,6 +1866,23 @@ mod tests {
             Some("https://github.com/geckonia/buildcrab/issues/7")
         );
         assert!(incoming.iter().any(|row| row.handle == "obs:1407906"));
+
+        // The notification copy links the exact issue page
+        // the read carried, like the row above — not a
+        // derived /pull/ link relying on a redirect.
+        let posted: Vec<String> = http.posted().into_iter().map(|(_, body)| body).collect();
+        assert!(
+            posted
+                .iter()
+                .any(|body| body.contains("https://github.com/geckonia/buildcrab/issues/7")),
+            "{posted:?}"
+        );
+        assert!(
+            posted
+                .iter()
+                .all(|body| !body.contains("https://github.com/geckonia/buildcrab/pull/7")),
+            "{posted:?}"
+        );
 
         // Second poll over unchanged state: silent.
         let github_arm = GitHubIncomingArm {

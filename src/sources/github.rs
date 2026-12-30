@@ -751,14 +751,14 @@ impl<'a> GitHubSource<'a> {
     /// requested, own open pull requests and issues,
     /// review requests, assignments, and the whole open
     /// queue of each configured org/user owner and repo.
-    /// The update
-    /// watch list never filters this read — queue scope is
-    /// ownership. Search is the only enumeration across
-    /// repos; index lag delays an escalation, and a
-    /// truncated or incomplete query is named in the read
-    /// rather than read as an empty queue. A rejected
-    /// token fails the read (`AuthRejected`) and the
-    /// caller stops; nothing here writes.
+    /// The update watch list never filters this read —
+    /// queue scope is ownership. Search is the only
+    /// enumeration across repos; index lag delays an
+    /// escalation, and a truncated or incomplete query is
+    /// named in the read rather than read as an empty
+    /// queue. A rejected token fails the read
+    /// (`AuthRejected`) and the caller stops; nothing here
+    /// writes.
     pub fn queue_items(
         &self,
         orgs: &[String],
