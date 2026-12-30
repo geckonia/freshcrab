@@ -14147,3 +14147,56 @@ fn poll_in_scope_applies_exclusions_and_the_maintained_set() {
         Vec::<&str>::new()
     );
 }
+
+#[test]
+fn spawn_container_targets_unions_extras_without_empties_or_duplicates() {
+    use super::stages::spawn_container_targets;
+    // A mixed identity (extra target beyond the id/name pair)
+    // arms the whole union: derived name, recorded id and
+    // name, then each extra exactly once. An empty extra
+    // names nothing and a repeat of a standing target adds
+    // nothing.
+    let mut spawn = SpawnRecord::new("opencode-123456-42-0", "cid-a", "name-a", "/tmp/work-a");
+    spawn.extra_container_targets = vec![
+        String::new(),
+        "cid-a".to_string(),
+        "freshcrab-worker-opencode-123456-42-0".to_string(),
+        "cid-b".to_string(),
+        "cid-b".to_string(),
+    ];
+    assert_eq!(
+        spawn_container_targets(&spawn),
+        vec![
+            "freshcrab-worker-opencode-123456-42-0".to_string(),
+            "cid-a".to_string(),
+            "name-a".to_string(),
+            "cid-b".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn crash_outcome_names_the_run_only_for_its_own_workdir() {
+    use super::stages::crash_outcome;
+    // The crash-log run id is the spawn's only when the
+    // crashed workdir is that spawn's workdir; a crash in
+    // another workdir names no run.
+    let mut entry = factory_entry();
+    entry.spawn_record = Some(SpawnRecord::new(
+        "opencode-123456-42-0",
+        "cid-a",
+        "name-a",
+        "/tmp/work-a",
+    ));
+    let WorkerOutcome::Stuck { handoff } = crash_outcome(&entry, "/tmp/work-a", "boom") else {
+        panic!("a crash routes stuck");
+    };
+    assert_eq!(
+        handoff.crash_log_run_id.as_deref(),
+        Some("opencode-123456-42-0")
+    );
+    let WorkerOutcome::Stuck { handoff } = crash_outcome(&entry, "/tmp/work-b", "boom") else {
+        panic!("a crash routes stuck");
+    };
+    assert_eq!(handoff.crash_log_run_id, None);
+}
