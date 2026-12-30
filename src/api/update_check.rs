@@ -191,10 +191,11 @@ fn post(
     let mut outcome = format!("instance={instance} package={package} outcome=changed");
     let mut response = reply(409, "Conflict", None, "Queue changed: retry the check");
     for attempt in 1..=crate::queue::HEARTBEAT_SAVE_ATTEMPTS {
+        let snapshot_generation = mode_boundary.releaser_switch_generation();
         let Ok(mut config) = load_config(config_path) else {
             return Response::service_unavailable(true, "Cannot verify the current configuration");
         };
-        mode_boundary.clamp_reload(&mut config);
+        mode_boundary.clamp_reload(snapshot_generation, &mut config);
         // Publish a safe flip this attempt observed to
         // running brokers now, before the resolve and
         // queue I/O below: the router reload published
@@ -780,7 +781,7 @@ mod tests {
         assert_eq!(boundary.gate(), crate::live_gate::LiveGate::Live);
         // The router reload clamp the request arrives with.
         let mut served = load_config(config.to_str().unwrap()).unwrap();
-        boundary.clamp_reload(&mut served);
+        boundary.clamp_reload(boundary.releaser_switch_generation(), &mut served);
         let broker_state = crate::worker_broker::BrokerState::default();
         let request = HttpRequest {
             update_check_v1: true,
@@ -859,9 +860,10 @@ mod tests {
                 }
                 Err(e) => panic!("unexpected parse error: {e:?}"),
             };
+            let snapshot_generation = boundary.releaser_switch_generation();
             let config_error = match load_config(config.to_str().unwrap()) {
                 Ok(mut reloaded) => {
-                    boundary.clamp_reload(&mut reloaded);
+                    boundary.clamp_reload(snapshot_generation, &mut reloaded);
                     *current.borrow_mut() = reloaded;
                     None
                 }
@@ -1226,7 +1228,7 @@ mod attestation_tests {
         // The router clamp that served `safe` ratcheted the
         // shared boundary dry; the per-attempt reload clamps
         // to that same boundary.
-        boundary.clamp_reload(&mut safe.clone());
+        boundary.clamp_reload(boundary.releaser_switch_generation(), &mut safe.clone());
         let response = send(&request(Some(&format!("Bearer {token}")), true), None);
         assert_eq!(response.status, 409, "{}", response.body);
         // Dry-run over the live store is a namespace

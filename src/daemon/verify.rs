@@ -36,6 +36,7 @@ pub(crate) fn clamp_cycle_config(
     boundary: &SharedModeBoundary,
     broker_state: &crate::worker_broker::BrokerState,
     current: &mut Config,
+    snapshot_generation: u64,
     reloaded: Result<Config, crate::config::ConfigError>,
 ) -> bool {
     // The shared mode boundary: the reload may move only
@@ -45,7 +46,7 @@ pub(crate) fn clamp_cycle_config(
     // the next request (and the reverse).
     let config_current = match reloaded {
         Ok(mut reloaded) => {
-            boundary.clamp_reload(&mut reloaded);
+            boundary.clamp_reload(snapshot_generation, &mut reloaded);
             *current = reloaded;
             true
         }
@@ -1502,11 +1503,17 @@ pub fn run_daemon(
         // filing-alias lookup and drain-hold persistence
         // below: a running broker must not authorize
         // against the previous gate during that I/O.
+        // Capture the switch generation before reading the
+        // file: a snapshot read before an operator switch
+        // must not undo it when this clamp lands.
+        let snapshot_generation = api_state.mode_boundary.releaser_switch_generation();
+        let reloaded = load_config(config_path);
         config_current = clamp_cycle_config(
             &api_state.mode_boundary,
             &api_state.broker_state,
             &mut current,
-            load_config(config_path),
+            snapshot_generation,
+            reloaded,
         );
         // The dry-run gate follows the clamped config unless the
         // CLI or env overrode it at startup: a reload may turn

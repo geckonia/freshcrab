@@ -673,6 +673,10 @@ fn updater_state(config: &Config) -> &'static str {
 /// while an earlier one is off is misordered — the stage
 /// refuses, never acts — and report-only suppresses every
 /// reviewer write, so neither reads as a plain stage-on.
+/// Dry-run binds the stages too: with stages ordered and
+/// report-only off, reviewer actions are recorded as
+/// planned instead of posted, and the state says so; beside
+/// a misorder or report-only it is still named.
 fn maintainer_state(config: &Config) -> String {
     if config.kill_switch {
         return "paused (kill switch)".to_string();
@@ -702,7 +706,7 @@ fn maintainer_state(config: &Config) -> String {
             .find(|(earlier_on, _)| !earlier_on)
             .map(|(_, earlier)| (*name, *earlier))
     });
-    match (misordered, config.report_only) {
+    let state = match (misordered, config.report_only) {
         (Some((stage, earlier)), true) => format!(
             "misordered stages ({stage} stage on but {earlier} stage off; \
              stages start in order comment, request-changes, accept, \
@@ -717,6 +721,13 @@ fn maintainer_state(config: &Config) -> String {
             enabled.join(", ")
         ),
         (None, false) => enabled.join(", "),
+    };
+    if !config.dry_run {
+        state
+    } else if misordered.is_none() && !config.report_only {
+        format!("{state}; dry-run records reviewer actions as planned, not posted")
+    } else {
+        format!("{state}; dry-run also on")
     }
 }
 
@@ -2131,7 +2142,10 @@ fn priority_html(handle: &str, current: Priority, overridden: bool) -> String {
 /// rides along. A network error is unknown, never a
 /// refusal: the daemon may have acted before the answer
 /// was lost, so the wording says to reload and check
-/// before retrying. A decision form whose revision is missing
+/// before retrying. An unconfirmed 503 from the UI proxy
+/// is the same unknown — the daemon may have committed
+/// before its response became unreadable — and reads the
+/// same way for every form, never as a definite refusal. A decision form whose revision is missing
 /// or empty never submits: empty fields drop out of the
 /// serialized body, so posting would record the decision
 /// without its binding. Each section binds only its own
@@ -2176,7 +2190,9 @@ var mutationSection = document.currentScript && document.currentScript.closest("
           button.disabled = false;
           result.textContent = response.ok
             ? "The daemon answered without confirming the mode switch; reload the page to check."
-            : "Refused (" + response.status + "): the releaser mode was not changed. Reload the page and try again.";
+            : response.status === 503
+              ? "The daemon response could not be confirmed (503); whether the releaser mode changed is unknown. Reload the page to check before retrying."
+              : "Refused (" + response.status + "): the releaser mode was not changed. Reload the page and try again.";
           return;
         }
         if (priority) {
@@ -2191,6 +2207,10 @@ var mutationSection = document.currentScript && document.currentScript.closest("
             result.textContent = "The daemon answered without confirming the priority was stored; reload the page to check.";
             return;
           }
+          if (response.status === 503) {
+            result.textContent = "The daemon response could not be confirmed (503); whether the priority changed is unknown. Reload the page to check before retrying.";
+            return;
+          }
           result.textContent = "Refused (" + response.status + "): the priority was not changed. Reload the page and try again.";
           return;
         }
@@ -2203,6 +2223,10 @@ var mutationSection = document.currentScript && document.currentScript.closest("
         }
         if (response.ok) {
           result.textContent = "The daemon answered without confirming the decision was recorded; reload the page to check.";
+          return;
+        }
+        if (response.status === 503) {
+          result.textContent = "The daemon response could not be confirmed (503); whether the decision was recorded is unknown. Reload the page to check before retrying.";
           return;
         }
         if (data && data.error && data.error.indexOf("namespace mismatch") !== -1) {
@@ -2848,6 +2872,52 @@ mod releaser_tab_tests {
     }
 
     #[test]
+    fn maintainer_state_names_dry_run_restriction() {
+        // Dry-run on, report-only off, comment stage on: the
+        // action records a plan instead of posting, and both
+        // role displays say so instead of a plain stage-on.
+        let config = Config {
+            dry_run: true,
+            report_only: false,
+            review_comment_stage: true,
+            ..Config::default()
+        };
+        let state = maintainer_state(&config);
+        assert!(state.contains("comment stage on"), "{state}");
+        assert!(
+            state.contains("dry-run records reviewer actions as planned, not posted"),
+            "{state}"
+        );
+        let section = render_roles_section(&config, None, false);
+        assert!(
+            section.contains("dry-run records reviewer actions as planned, not posted"),
+            "{section}"
+        );
+        let strip = roles_strip(&config);
+        assert!(
+            strip.contains("dry-run records reviewer actions as planned, not posted"),
+            "{strip}"
+        );
+        // Beside report-only or a misorder, dry-run is still
+        // named, without claiming actions are planned.
+        let both = Config {
+            report_only: true,
+            ..config.clone()
+        };
+        let state = maintainer_state(&both);
+        assert!(state.contains("report-only"), "{state}");
+        assert!(state.contains("dry-run also on"), "{state}");
+        let misordered = Config {
+            review_comment_stage: false,
+            review_accept_stage: true,
+            ..config
+        };
+        let state = maintainer_state(&misordered);
+        assert!(state.contains("misordered"), "{state}");
+        assert!(state.contains("dry-run also on"), "{state}");
+    }
+
+    #[test]
     fn releaser_live_wording_names_caps_and_network_error_is_unknown() {
         let config = Config {
             releaser_mode: freshcrab::releaser::ReleaserMode::Live,
@@ -2881,6 +2951,18 @@ mod releaser_tab_tests {
             section.contains("whether the decision was recorded is unknown"),
             "{section}"
         );
+        // An unconfirmed proxy 503 is the same unknown for
+        // every mutation form, never a definite refusal: the
+        // daemon may have committed before its response
+        // became unreadable.
+        for needle in [
+            "response.status === 503",
+            "whether the releaser mode changed is unknown. Reload the page to check before retrying.",
+            "whether the priority changed is unknown. Reload the page to check before retrying.",
+            "whether the decision was recorded is unknown. Reload the page to check before retrying.",
+        ] {
+            assert!(section.contains(needle), "missing {needle} in {section}");
+        }
     }
 
     #[test]

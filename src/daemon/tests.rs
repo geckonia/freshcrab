@@ -5741,6 +5741,7 @@ fn cycle_clamp_publishes_restriction_before_drain_hold_save() {
         &boundary,
         &state,
         &mut current,
+        boundary.releaser_switch_generation(),
         Ok(reloaded)
     ));
     assert!(current.dry_run);
@@ -5781,6 +5782,7 @@ fn cycle_clamp_publishes_restriction_before_drain_hold_save() {
         &dry_boundary,
         &state,
         &mut current,
+        dry_boundary.releaser_switch_generation(),
         Err(crate::config::ConfigError("broken".into()))
     ));
     assert!(current.dry_run);
@@ -5853,7 +5855,7 @@ fn repology_prefetch_attempt_gate_success_failure_panic() {
         testing: false,
         ..Config::default()
     };
-    api_boundary.clamp_reload(&mut reloaded);
+    api_boundary.clamp_reload(api_boundary.releaser_switch_generation(), &mut reloaded);
     let (attempt, _) =
         repology_prefetch_attempt(&dump.prefetch_handle(), &http, &live_boundary, false);
     assert_eq!(attempt, PrefetchAttempt::Paused);

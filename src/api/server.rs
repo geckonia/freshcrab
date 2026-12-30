@@ -896,9 +896,14 @@ impl ConfigCache {
             self.broker_state.tighten_gate(self.mode_boundary.gate());
             return;
         }
+        // Capture the switch generation before reading the
+        // file, so a snapshot predating an operator switch
+        // cannot undo it at clamp time.
+        let snapshot_generation = self.mode_boundary.releaser_switch_generation();
         match load_config(path) {
             Ok(mut reloaded) => {
-                self.mode_boundary.clamp_reload(&mut reloaded);
+                self.mode_boundary
+                    .clamp_reload(snapshot_generation, &mut reloaded);
                 // Publish the ratcheted gate: a safe flip
                 // observed here binds running brokers now,
                 // not at the daemon's next reload.

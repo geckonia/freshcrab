@@ -10481,7 +10481,7 @@ fn api_reload_tightens_the_broker_gate_never_loosens_it() {
         kill_switch: true,
         ..startup.clone()
     };
-    boundary.clamp_reload(&mut daemon_reloaded);
+    boundary.clamp_reload(boundary.releaser_switch_generation(), &mut daemon_reloaded);
     state.set_gate(crate::live_gate::LiveGate::Live);
     cache.reload_if_stale(path.to_str().unwrap(), &mut config);
     assert_eq!(state.gate(), crate::live_gate::LiveGate::KillSwitch);
@@ -10609,7 +10609,7 @@ fn daemon_safe_window_binds_the_api_through_the_shared_boundary() {
         review_comment_stage: false,
         ..live.clone()
     };
-    boundary.clamp_reload(&mut daemon_reloaded);
+    boundary.clamp_reload(boundary.releaser_switch_generation(), &mut daemon_reloaded);
     // The file flips back to live before the next request:
     // the API reload is refused by the shared ratchet.
     write_live(20);
@@ -10644,7 +10644,7 @@ fn daemon_safe_window_binds_the_api_through_the_shared_boundary() {
     cache.reload_if_stale(path.to_str().unwrap(), &mut config);
     assert!(config.dry_run && config.report_only);
     let mut daemon_reloaded = live;
-    boundary.clamp_reload(&mut daemon_reloaded);
+    boundary.clamp_reload(boundary.releaser_switch_generation(), &mut daemon_reloaded);
     assert!(
         daemon_reloaded.dry_run && daemon_reloaded.report_only,
         "daemon went live after an API safe window"

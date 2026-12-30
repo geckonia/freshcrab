@@ -2584,7 +2584,11 @@ pub(crate) fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, Co
 /// boundary in the same locked step, so the file and the
 /// boundary can never disagree about which choice the
 /// operator made. The reload ratchet itself is unchanged:
-/// a file edit alone still cannot lift the mode. The target list is held the same way:
+/// a file edit alone still cannot lift the mode. A config
+/// snapshot read before a successful switch is discarded
+/// for the releaser mode by generation check at clamp
+/// time, so a pending reload cannot undo the switch it
+/// predates. The target list is held the same way:
 /// switching the filing targets mid-run would strand queue
 /// entries keyed by target, so a reload naming other targets
 /// is refused and the startup targets stand. The Leap scope is
@@ -2617,6 +2621,12 @@ pub struct ModeBoundary {
     pub(crate) review_accept_stage: bool,
     pub(crate) review_follow_up_stage: bool,
     pub(crate) releaser_mode: ReleaserMode,
+    /// Bumped by every successful operator releaser-mode
+    /// switch. A reload snapshot carries the generation it
+    /// was read under; a mismatch at clamp time means the
+    /// snapshot predates a switch and its releaser mode is
+    /// stale, however safe it looks.
+    pub(crate) releaser_switch_generation: u64,
     /// The startup target list: a reload naming other targets
     /// is refused (see the boundary doc).
     pub(crate) targets: Vec<Target>,
@@ -2656,6 +2666,7 @@ impl ModeBoundary {
             review_accept_stage: startup.review_accept_stage,
             review_follow_up_stage: startup.review_follow_up_stage,
             releaser_mode: startup.releaser_mode,
+            releaser_switch_generation: 0,
             targets: startup.targets.clone(),
             leap_cves: startup.leap_cves.clone(),
             leap_packages: startup
@@ -2873,16 +2884,31 @@ impl SharedModeBoundary {
     }
 
     /// Clamp a reloaded config and ratchet the shared
-    /// boundary (see `ModeBoundary::clamp_reload`). A
-    /// refused flip logs once per distinct refused set,
-    /// whichever holder observes it first.
-    pub fn clamp_reload(&self, reloaded: &mut Config) -> Vec<&'static str> {
+    /// boundary (see `ModeBoundary::clamp_reload`).
+    /// `snapshot_generation` is the releaser switch
+    /// generation captured before the snapshot was read:
+    /// when a successful operator switch landed since, the
+    /// snapshot's releaser mode predates it and is
+    /// discarded for the boundary's current mode, so the
+    /// pending clamp cannot ratchet the switch back toward
+    /// disabled and strand it there. Every other field
+    /// still reloads as read. A refused flip logs once per
+    /// distinct refused set, whichever holder observes it
+    /// first.
+    pub fn clamp_reload(
+        &self,
+        snapshot_generation: u64,
+        reloaded: &mut Config,
+    ) -> Vec<&'static str> {
         // Decide the log line under the lock, print it after
         // dropping the guard: a blocked stderr (a full log
         // pipe) must not hold the shared boundary and stall
         // the other holder with it.
         let (refused, log_line) = {
             let mut boundary = self.lock();
+            if snapshot_generation != boundary.releaser_switch_generation {
+                reloaded.releaser_mode = boundary.releaser_mode;
+            }
             let refused = boundary.clamp_reload(reloaded);
             let log_line = refused_log_line(&mut boundary, &refused, true);
             (refused, log_line)
@@ -2924,9 +2950,13 @@ pub enum ReleaserModeSwitchError {
     /// Switching toward live needs the explicit confirm;
     /// toward safer never does.
     ConfirmRequired { current: ReleaserMode },
-    /// The config persist failed; detail for the audit log,
-    /// never the wire.
-    Persist(String),
+    /// The config persist failed and the boundary did not
+    /// move; `current` is the mode that still holds, detail
+    /// is for the audit log, never the wire.
+    Persist {
+        current: ReleaserMode,
+        detail: String,
+    },
 }
 
 impl SharedModeBoundary {
@@ -2935,6 +2965,14 @@ impl SharedModeBoundary {
     /// cached config still says.
     pub fn releaser_mode(&self) -> ReleaserMode {
         self.lock().releaser_mode
+    }
+
+    /// The current releaser switch generation: capture it
+    /// before reading a config snapshot that will later be
+    /// clamped, so `clamp_reload` can tell a snapshot that
+    /// predates a successful switch from a fresh read.
+    pub fn releaser_switch_generation(&self) -> u64 {
+        self.lock().releaser_switch_generation
     }
 
     /// The audited operator releaser-mode switch: the only
@@ -2947,8 +2985,11 @@ impl SharedModeBoundary {
     /// boundary lock before the boundary moves, so a reload
     /// cannot interleave a ratchet between the file landing
     /// and the boundary following it, and a failed persist
-    /// leaves the boundary exactly where it was. Returns
-    /// the previous mode for the audit line. A config file
+    /// leaves the boundary exactly where it was. A
+    /// successful switch bumps the switch generation, so
+    /// snapshots read before it cannot undo it at clamp
+    /// time. Returns the previous mode for the audit line.
+    /// A config file
     /// edit alone still cannot do any of this: the reload
     /// ratchet in `enforce`/`clamp_reload` is unchanged.
     pub fn operator_switch_releaser_mode(
@@ -2966,8 +3007,9 @@ impl SharedModeBoundary {
         if target == ReleaserMode::Live && target.rank() > current.rank() && !confirm_live {
             return Err(ReleaserModeSwitchError::ConfirmRequired { current });
         }
-        persist().map_err(ReleaserModeSwitchError::Persist)?;
+        persist().map_err(|detail| ReleaserModeSwitchError::Persist { current, detail })?;
         boundary.releaser_mode = target;
+        boundary.releaser_switch_generation = boundary.releaser_switch_generation.wrapping_add(1);
         Ok(current)
     }
 }
