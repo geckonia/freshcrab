@@ -2514,7 +2514,7 @@ pub struct SignalInstanceReport {
 /// Read the signal snapshot for one record through `source`.
 /// Never fails the run: every failed read is recorded as `unknown`
 /// with the failure named in `read_errors`, so the item goes to the
-/// human tier (step 3) instead of being silently skipped. The
+/// human tier instead of being silently skipped. The
 /// snapshot is the record's state at read time; a re-run re-reads
 /// it. `freshness` is the per-run token (see `refresh_signals`):
 /// every snapshot this read returns carries it, including unknown

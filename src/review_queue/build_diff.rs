@@ -6,7 +6,7 @@
 //! output; tests stay in the parent.
 
 use super::{BuildCell, BuildSignal, DiffSignal, PullRequestSource};
-use crate::gates::{is_changes_file, is_spec_file, is_text_file};
+use crate::gates::{is_changes_file, is_rpmlintrc_file, is_spec_file, is_text_file};
 use crate::ident::split_repository;
 use crate::scope::{
     CellBuildState, CellParity, DuplicateRelation, canonical_repository, cell_carries_no_evidence,
@@ -526,6 +526,29 @@ pub(super) fn parse_diff(text: &str) -> DiffSignal {
     // (the uninspected tail may hold anything).
     let mut lines_seen = 0usize;
     let mut truncated = false;
+    // Diff-text check state (see `DiffSignal::text_checks`):
+    // streaming, per file, reset at every file and hunk
+    // boundary — state a hunk does not show is unknown, never
+    // assumed, so a check fires only on positive evidence
+    // inside one hunk.
+    let mut deleted_files: Vec<String> = Vec::new();
+    let mut seen_deleted_files: HashSet<String> = HashSet::new();
+    let mut if_depth = 0usize;
+    let mut in_check = false;
+    let mut pending_if_zero = false;
+    // Per spec file: a %check dropped in one spec is never
+    // cleared by a header or reason in another.
+    let mut check_weakened_files: HashSet<String> = HashSet::new();
+    let mut check_dropped_files: HashSet<String> = HashSet::new();
+    let mut check_header_added_files: HashSet<String> = HashSet::new();
+    // Weakening tokens inside a suite the same diff added,
+    // and reason comments added inside %check, per file.
+    let mut new_suite_weakened_files: HashSet<String> = HashSet::new();
+    let mut check_reason_files: HashSet<String> = HashSet::new();
+    let mut renamed_files: Vec<(String, String)> = Vec::new();
+    let mut pending_rename_from: Option<String> = None;
+    let mut set_badness = false;
+    let mut patch_source_in_conditional = false;
 
     for line in text.lines() {
         lines_seen += 1;
@@ -555,7 +578,34 @@ pub(super) fn parse_diff(text: &str) -> DiffSignal {
                 tarball_changed = true;
             } else {
                 in_tarball_contents = false;
-                if marker.ends_with(" (new)") || marker.starts_with("new ") {
+                if let Some((old, new)) = marker.split_once(" -> ") {
+                    renamed_files.push((old.to_string(), new.to_string()));
+                    if seen_files.insert(old.to_string()) && files.len() < MAX_DIFF_FILES {
+                        files.push(old.to_string());
+                    }
+                    if seen_deleted_files.insert(old.to_string()) {
+                        if deleted_files.len() < MAX_DIFF_FILES {
+                            deleted_files.push(old.to_string());
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                    if seen_new_files.insert(new.to_string()) {
+                        if new_files.len() < MAX_DIFF_FILES {
+                            new_files.push(new.to_string());
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                } else if let Some(deleted) = marker.strip_suffix(" (deleted)") {
+                    if seen_deleted_files.insert(deleted.to_string()) {
+                        if deleted_files.len() < MAX_DIFF_FILES {
+                            deleted_files.push(deleted.to_string());
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                } else if marker.ends_with(" (new)") || marker.starts_with("new ") {
                     pending_new = true;
                 }
             }
@@ -573,9 +623,67 @@ pub(super) fn parse_diff(text: &str) -> DiffSignal {
             current_git_style = true;
             in_changelog = false;
             pending_new = false;
+            if_depth = 0;
+            in_check = false;
+            pending_if_zero = false;
             if seen_files.insert(path.to_string()) {
                 if files.len() < MAX_DIFF_FILES {
                     files.push(path.to_string());
+                } else {
+                    truncated = true;
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("rename from ") {
+            pending_rename_from = Some(rest.to_string());
+            if seen_files.insert(rest.to_string()) && files.len() < MAX_DIFF_FILES {
+                files.push(rest.to_string());
+            }
+            if seen_deleted_files.insert(rest.to_string()) {
+                if deleted_files.len() < MAX_DIFF_FILES {
+                    deleted_files.push(rest.to_string());
+                } else {
+                    truncated = true;
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("rename to ") {
+            if let Some(old) = pending_rename_from.take() {
+                renamed_files.push((old, rest.to_string()));
+            }
+            if seen_new_files.insert(rest.to_string()) {
+                if new_files.len() < MAX_DIFF_FILES {
+                    new_files.push(rest.to_string());
+                } else {
+                    truncated = true;
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("copy from ") {
+            if seen_files.insert(rest.to_string()) && files.len() < MAX_DIFF_FILES {
+                files.push(rest.to_string());
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("copy to ") {
+            if seen_new_files.insert(rest.to_string()) {
+                if new_files.len() < MAX_DIFF_FILES {
+                    new_files.push(rest.to_string());
+                } else {
+                    truncated = true;
+                }
+            }
+            continue;
+        }
+        if line.starts_with("deleted file mode") {
+            if let Some(path) = &current
+                && seen_deleted_files.insert(path.clone())
+            {
+                if deleted_files.len() < MAX_DIFF_FILES {
+                    deleted_files.push(path.clone());
                 } else {
                     truncated = true;
                 }
@@ -601,6 +709,9 @@ pub(super) fn parse_diff(text: &str) -> DiffSignal {
             } else {
                 current = Some(path.clone());
                 in_changelog = false;
+                if_depth = 0;
+                in_check = false;
+                pending_if_zero = false;
                 if seen_files.insert(path.clone()) {
                     if files.len() < MAX_DIFF_FILES {
                         files.push(path);
@@ -613,9 +724,22 @@ pub(super) fn parse_diff(text: &str) -> DiffSignal {
         }
         if let Some(rest) = line.strip_prefix("+++ ") {
             let path = header_path(rest, if current_git_style { Some("b/") } else { None });
-            if path != "/dev/null" {
+            if path == "/dev/null" {
+                if let Some(deleted) = &current
+                    && seen_deleted_files.insert(deleted.clone())
+                {
+                    if deleted_files.len() < MAX_DIFF_FILES {
+                        deleted_files.push(deleted.clone());
+                    } else {
+                        truncated = true;
+                    }
+                }
+            } else {
                 current = Some(path.clone());
                 in_changelog = false;
+                if_depth = 0;
+                in_check = false;
+                pending_if_zero = false;
                 if seen_files.insert(path.clone()) {
                     if files.len() < MAX_DIFF_FILES {
                         files.push(path.clone());
@@ -639,6 +763,12 @@ pub(super) fn parse_diff(text: &str) -> DiffSignal {
             continue;
         }
         if line.starts_with("@@ ") {
+            check_header_added_files.clear();
+            // A new hunk: conditional/section state between
+            // hunks is unshown, so it resets to unknown.
+            if_depth = 0;
+            in_check = false;
+            pending_if_zero = false;
             continue;
         }
         let Some(path) = &current else {
@@ -648,6 +778,21 @@ pub(super) fn parse_diff(text: &str) -> DiffSignal {
         if let Some(context) = line.strip_prefix(' ') {
             if let Some(is_changelog) = section_header(context) {
                 in_changelog = is_changelog;
+                in_check = is_check_header(context);
+                if pending_if_zero && in_check {
+                    check_weakened_files.insert(path.clone());
+                }
+                pending_if_zero = false;
+            }
+            if is_spec_file(path) {
+                if is_conditional_open(context) {
+                    if_depth += 1;
+                } else if is_conditional_close(context) {
+                    if_depth = if_depth.saturating_sub(1);
+                    pending_if_zero = false;
+                } else if is_conditional_else(context) {
+                    pending_if_zero = false;
+                }
             }
             continue;
         }
@@ -657,6 +802,49 @@ pub(super) fn parse_diff(text: &str) -> DiffSignal {
             }
             if let Some(is_changelog) = section_header(added) {
                 in_changelog = is_changelog;
+                in_check = is_check_header(added);
+                if in_check {
+                    check_header_added_files.insert(path.clone());
+                    if pending_if_zero {
+                        check_weakened_files.insert(path.clone());
+                    }
+                }
+                pending_if_zero = false;
+            }
+            if is_spec_file(path) {
+                if is_conditional_open(added) {
+                    if is_if_zero(added) {
+                        if in_check {
+                            check_weakened_files.insert(path.clone());
+                        } else {
+                            pending_if_zero = true;
+                        }
+                    }
+                    if_depth += 1;
+                } else if is_conditional_close(added) {
+                    if_depth = if_depth.saturating_sub(1);
+                    pending_if_zero = false;
+                } else if is_conditional_else(added) {
+                    pending_if_zero = false;
+                } else if if_depth > 0 && is_patch_source_declaration(added) {
+                    patch_source_in_conditional = true;
+                }
+                if in_check
+                    && added.trim_start().starts_with('#')
+                    && added.split_whitespace().count() >= 5
+                {
+                    check_reason_files.insert(path.clone());
+                }
+                if in_check && check_line_weakens(added) {
+                    if check_header_added_files.contains(path) {
+                        new_suite_weakened_files.insert(path.clone());
+                    } else {
+                        check_weakened_files.insert(path.clone());
+                    }
+                }
+            }
+            if is_rpmlintrc_file(path) && added.trim_start().starts_with("setBadness(") {
+                set_badness = true;
             }
             let is_changelog_line = is_changes_file(path) || in_changelog;
             changed.push((path.clone(), true, added.to_string(), is_changelog_line));
@@ -666,6 +854,9 @@ pub(super) fn parse_diff(text: &str) -> DiffSignal {
             }
             if let Some(is_changelog) = section_header(removed) {
                 in_changelog = is_changelog;
+                if is_spec_file(path) && is_check_header(removed) {
+                    check_dropped_files.insert(path.clone());
+                }
             }
             let is_changelog_line = is_changes_file(path) || in_changelog;
             changed.push((path.clone(), false, removed.to_string(), is_changelog_line));
@@ -750,6 +941,158 @@ pub(super) fn parse_diff(text: &str) -> DiffSignal {
         && !tarball_changed
         && !truncated;
 
+    // The bounded diff-text checks, in fixed order. Each
+    // fires only on positive evidence in the inspected diff;
+    // the two absence checks (a patch the changelog never
+    // names, a changelog claim no hunk matches) stay silent
+    // on a truncated diff, whose uninspected tail may hold
+    // the naming entry or the claimed patch.
+    let added_changelog: Vec<&str> = changed
+        .iter()
+        .filter(|(path, added, _, is_changelog)| *added && (is_changes_file(path) || *is_changelog))
+        .map(|(_, _, content, _)| content.as_str())
+        .collect();
+    // Naming evidence: the added changelog entry, plus added
+    // spec changelog bullets (the %changelog header may sit
+    // outside the hunk). Token-exact, shared with the claim
+    // check: `data.patch` never names `a.patch`.
+    let naming_lines: Vec<&str> = added_changelog
+        .iter()
+        .copied()
+        .chain(changed.iter().filter_map(|(path, added, content, _)| {
+            (*added && is_spec_file(path) && content.trim_start().starts_with("- "))
+                .then_some(content.as_str())
+        }))
+        .collect();
+    let patch_named = |name: &str| {
+        naming_lines
+            .iter()
+            .any(|line| patch_tokens(line).any(|token| token == name))
+    };
+    // A first submission (new spec or new .changes) does not
+    // enumerate its patches in the initial entry.
+    let first_submission = new_files
+        .iter()
+        .any(|path| is_spec_file(path) || is_changes_file(path));
+    let mut text_checks: Vec<String> = Vec::new();
+    if !truncated
+        && !first_submission
+        && new_files
+            .iter()
+            .chain(deleted_files.iter())
+            .filter(|path| is_patch_file(path))
+            .any(|path| {
+                !patch_named(basename(path))
+                    && !renamed_files.iter().any(|(old, new)| {
+                        (old == path || new == path)
+                            && (patch_named(basename(old)) || patch_named(basename(new)))
+                    })
+            })
+    {
+        text_checks.push("patch-not-in-changes".to_string());
+    }
+    if changed.iter().any(|(path, added, content, _)| {
+        !*added && is_changes_file(path) && !content.trim().is_empty()
+    }) {
+        text_checks.push("changes-not-insertion-only".to_string());
+    }
+    if set_badness {
+        text_checks.push("set-badness".to_string());
+    }
+    // The reason: a substantive comment added inside
+    // %check in that file, plus an added changelog bullet
+    // naming the suite or the act. Either alone is not the
+    // documented exception.
+    let changelog_reason = added_changelog.iter().any(|line| {
+        line.trim_start().starts_with("- ")
+            && line
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '%')
+                .any(|word| {
+                    [
+                        "check", "%check", "test", "tests", "disable", "disabled", "skip",
+                        "exclude", "drop", "dropped",
+                    ]
+                    .iter()
+                    .any(|term| word.eq_ignore_ascii_case(term))
+                })
+    });
+    let check_weakened = check_weakened_files
+        .iter()
+        .chain(check_dropped_files.iter())
+        .any(|file| {
+            let readded_masked =
+                check_dropped_files.contains(file) && new_suite_weakened_files.contains(file);
+            if !check_weakened_files.contains(file)
+                && check_header_added_files.contains(file)
+                && !readded_masked
+            {
+                return false;
+            }
+            !(check_reason_files.contains(file) && changelog_reason)
+        });
+    if check_weakened {
+        text_checks.push("check-weakened".to_string());
+    }
+    if patch_source_in_conditional {
+        text_checks.push("patch-source-in-conditional".to_string());
+    }
+    if !truncated
+        && added_changelog
+            .iter()
+            .filter(|line| line.trim_start().starts_with("- "))
+            .any(|line| {
+                let words: Vec<&str> = line.split_whitespace().collect();
+                words.iter().enumerate().any(|(idx, word)| {
+                    let name = basename(word.trim_matches(|c: char| {
+                        matches!(
+                            c,
+                            ':' | ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'' | '`' | '.'
+                        )
+                    }));
+                    is_patch_file(name)
+                        && !files.iter().any(|path| basename(path) == name)
+                        && words[idx.saturating_sub(5)..idx].iter().any(|prior| {
+                            let prior = prior
+                                .trim_matches(|c: char| !c.is_ascii_alphabetic())
+                                .to_ascii_lowercase();
+                            [
+                                "add",
+                                "adds",
+                                "added",
+                                "adding",
+                                "drop",
+                                "drops",
+                                "dropped",
+                                "dropping",
+                                "remove",
+                                "removes",
+                                "removed",
+                                "removing",
+                                "refresh",
+                                "refreshes",
+                                "refreshed",
+                                "refreshing",
+                                "update",
+                                "updates",
+                                "updated",
+                                "updating",
+                                "rebase",
+                                "rebases",
+                                "rebased",
+                                "rebasing",
+                                "rename",
+                                "renames",
+                                "renamed",
+                                "renaming",
+                            ]
+                            .contains(&prior.as_str())
+                        })
+                })
+            })
+    {
+        text_checks.push("changelog-claim-unmatched".to_string());
+    }
+
     DiffSignal {
         files,
         spec_changed,
@@ -762,9 +1105,178 @@ pub(super) fn parse_diff(text: &str) -> DiffSignal {
         tarball_changed,
         truncated,
         trivial_only,
+        text_checks,
         reason: truncated
             .then_some("diff truncated at the parse cap; uninspected tail".to_string()),
     }
+}
+
+/// The basename of a diff path.
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// True for a patch file name (`.patch` / `.diff`).
+fn is_patch_file(path: &str) -> bool {
+    path.ends_with(".patch") || path.ends_with(".diff")
+}
+
+/// The patch file names a line names as whole tokens:
+/// whitespace-split, punctuation-trimmed, basename-exact.
+/// URL tokens name no package patch.
+fn patch_tokens(line: &str) -> impl Iterator<Item = &str> {
+    line.split_whitespace().filter_map(|word| {
+        if word.contains("://") {
+            return None;
+        }
+        let name = basename(word.trim_matches(|c: char| {
+            matches!(
+                c,
+                ':' | ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'' | '`' | '.'
+            )
+        }));
+        is_patch_file(name).then_some(name)
+    })
+}
+
+/// True for a `%check` section header line.
+fn is_check_header(content: &str) -> bool {
+    let trimmed = content.trim_start();
+    trimmed.eq_ignore_ascii_case("%check")
+        || (trimmed
+            .get(..6)
+            .is_some_and(|head| head.eq_ignore_ascii_case("%check"))
+            && trimmed[6..].starts_with([' ', '\t']))
+}
+
+/// True for a conditional opener, judged by the shared
+/// spec directive reader (glued `%if0%{?suse_version}`
+/// included).
+fn is_conditional_open(content: &str) -> bool {
+    let directive = content.split_whitespace().next().unwrap_or("");
+    crate::version::spec_if_directive(directive)
+}
+
+/// True for `%endif` as a whole directive.
+fn is_conditional_close(content: &str) -> bool {
+    content
+        .split_whitespace()
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("%endif"))
+}
+
+/// True for `%else` / `%elif*` as a whole directive.
+fn is_conditional_else(content: &str) -> bool {
+    content.split_whitespace().next().is_some_and(|word| {
+        word.eq_ignore_ascii_case("%else")
+            || ["%elif", "%elifarch", "%elifos", "%elifnarch", "%elifnos"]
+                .iter()
+                .any(|directive| {
+                    word.get(..directive.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(directive))
+                        && word[directive.len()..]
+                            .chars()
+                            .next()
+                            .is_none_or(|c| !c.is_ascii_alphabetic())
+                })
+    })
+}
+
+/// True for `%if 0` / `%if0` — the wrap that disables what
+/// follows. `%if 0%{?suse_version}` is a version guard, not
+/// a disable, and never matches.
+fn is_if_zero(content: &str) -> bool {
+    let trimmed = content.trim_start();
+    let Some(rest) = trimmed
+        .get(..3)
+        .filter(|head| head.eq_ignore_ascii_case("%if"))
+        .map(|_| &trimmed[3..])
+    else {
+        return false;
+    };
+    let rest = rest.split('#').next().unwrap_or("").trim();
+    !rest.is_empty() && rest.bytes().all(|byte| byte == b'0')
+}
+
+/// True for a `Patch:` / `PatchN:` / `Source:` / `SourceN:`
+/// declaration line.
+fn is_patch_source_declaration(content: &str) -> bool {
+    let trimmed = content.trim_start();
+    for tag in ["Patch", "Source"] {
+        if let Some(rest) = trimmed
+            .get(..tag.len())
+            .filter(|head| head.eq_ignore_ascii_case(tag))
+            .map(|_| &trimmed[tag.len()..])
+        {
+            let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+            if rest.starts_with(':') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True for an added `%check` line that masks or narrows
+/// the suite, judged on shell tokens per command segment:
+/// `|| true` / `|| :` as a segment, `--exclude` / `--skip`
+/// as whole options (never `--exclude-dir`), or `-k not`.
+/// Comment text, inline comments, and echo/printf segments
+/// mention flags; they do not run them.
+fn check_line_weakens(content: &str) -> bool {
+    let trimmed = content.trim_start();
+    if trimmed.starts_with('#') {
+        return false;
+    }
+    let code = match content.find(" #") {
+        Some(idx) if content[..idx].matches('"').count() % 2 == 0 => &content[..idx],
+        _ => content,
+    };
+    for segment in code.split([';', '&']) {
+        let segment = segment.trim();
+        if segment.starts_with("echo ") || segment.starts_with("printf ") {
+            continue;
+        }
+        let command = segment
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('(');
+        if [
+            "grep", "egrep", "fgrep", "rsync", "find", "cp", "mv", "rm", "ls", "cat", "sed", "awk",
+            "tar", "install", "mkdir", "chmod", "ln",
+        ]
+        .contains(&command)
+        {
+            continue;
+        }
+        for token in segment.split_whitespace() {
+            let token = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ';'));
+            if token == "--exclude"
+                || token == "--skip"
+                || token.starts_with("--exclude=")
+                || token.starts_with("--skip=")
+            {
+                return true;
+            }
+        }
+        if ["-k not ", "-k 'not ", "-k \"not "]
+            .iter()
+            .any(|token| segment.contains(token))
+            || segment.trim_end().ends_with("-k not")
+        {
+            return true;
+        }
+    }
+    code.split("||").skip(1).any(|segment| {
+        let segment = segment.trim();
+        segment == "true"
+            || segment.starts_with("true ")
+            || segment.starts_with("true;")
+            || segment == ":"
+            || segment.starts_with(": ")
+            || segment.starts_with(":;")
+    })
 }
 
 /// True for a `++++++` marker naming tarball contents. OBS's

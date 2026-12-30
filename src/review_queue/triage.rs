@@ -6,7 +6,7 @@
 use super::{Classification, ReviewQueueError, SignalSnapshot};
 use crate::notify::strip_newlines;
 
-/// The triage comment body for one snapshot (step 5): the tier,
+/// The triage comment body for one snapshot: the tier,
 /// the matching rule, the finding, and one line per signal. The
 /// body never carries the ruleset version, and it quotes no
 /// submission text — the signals are summarized, never pasted —

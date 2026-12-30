@@ -610,7 +610,7 @@ pub trait PullRequestSource {
             "maintainership needs the Gitea arm: this client has no Gitea backend",
         ))
     }
-    /// Post a comment on the pull request (step 5), through
+    /// Post a comment on the pull request, through
     /// geectl's `PullRequestClient::comment`. Returns the created
     /// comment, or `None` in dry-run.
     fn comment(
@@ -619,10 +619,9 @@ pub trait PullRequestSource {
         body: &str,
         dry_run: &geectl::obs::DryRun,
     ) -> Result<Option<ReviewComment>, GeectlError>;
-    /// List the comments on the pull request, oldest first (step
-    /// 5), through geectl's `PullRequestClient::comments`.
+    /// List the comments on the pull request, oldest first, through geectl's `PullRequestClient::comments`.
     fn comments(&self, reference: &PullRequestRef) -> Result<Vec<ReviewComment>, GeectlError>;
-    /// Request changes on the pull request (step 6), through
+    /// Request changes on the pull request, through
     /// geectl's `PullRequestClient::request_changes`. This is a
     /// review-level act: on OBS it declines the review asked of
     /// the acting user, never the request itself — declining the

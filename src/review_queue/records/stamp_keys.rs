@@ -977,7 +977,7 @@ impl<'a> ReviewQueue<'a> {
     /// `reference`): the tier, the decided action, the matching
     /// rule, and the ruleset version that produced them. An `open`
     /// record becomes `triaged`; any other status is kept (an
-    /// escalated record is re-classified only after step 4
+    /// escalated record is re-classified only after the handoff
     /// re-opens it on a server-state change). When the tier
     /// becomes `mid` or `human` — first classification, or a
     /// transition from `auto` (or unclassified) into `mid`/`human`
@@ -1059,7 +1059,7 @@ impl<'a> ReviewQueue<'a> {
     }
 
     /// Start the trivial-fix grace period on the record for
-    /// (`instance`, `reference`) (step 7): `grace_until` is the
+    /// (`instance`, `reference`) : `grace_until` is the
     /// deadline (epoch seconds, as a string, like `updated_at`),
     /// `grace_tier` the tier the grace belongs to, and
     /// `grace_fingerprint` the content fingerprint the
@@ -1161,7 +1161,7 @@ impl<'a> ReviewQueue<'a> {
     }
 
     /// Escalate the record for (`instance`, `reference`) to a
-    /// human (step 4): status `escalated`, with the reason, the
+    /// human (human handoff): status `escalated`, with the reason, the
     /// exact question, and the fingerprint of the snapshot the
     /// escalation was raised on. Returns false when no such
     /// record exists.
@@ -1217,7 +1217,7 @@ impl<'a> ReviewQueue<'a> {
     }
 
     /// Clear the escalation on the record for (`instance`,
-    /// `reference`) and re-open it (step 4): the server state
+    /// `reference`) and re-open it (human handoff): the server state
     /// changed, so the old escalation no longer describes the
     /// item. The human decision, if one was recorded, is kept.
     /// Returns false when no such record exists.
@@ -2077,7 +2077,7 @@ impl<'a> ReviewQueue<'a> {
     }
 
     /// Record a human decision on the record for (`instance`,
-    /// `reference`) (step 4): `approved` | `declined` |
+    /// `reference`) (human handoff): `approved` | `declined` |
     /// `dismissed` (dismissed as not a queue item). A decision
     /// moves the record to `terminal`, so a re-run never
     /// re-escalates the same submission. A running grace is
@@ -2455,7 +2455,7 @@ impl<'a> ReviewQueue<'a> {
     /// The `escalation_fingerprint` is the classification
     /// fingerprint of the record's current snapshot (see
     /// `classification_fingerprint`): the escalation parks the
-    /// record until the server state changes, like any step-4
+    /// record until the server state changes, like any handoff
     /// escalation. Returns `Recorded(false)` when no such record
     /// exists, `BorderlineEscalated` when the finding escalated;
     /// a borderline grade on a terminal record is refused, so the
@@ -2785,7 +2785,7 @@ impl<'a> ReviewQueue<'a> {
     }
 
     /// Record a posted action on the record for (`instance`,
-    /// `reference`) (step 5): the action name (`comment`,
+    /// `reference`): the action name (`comment`,
     /// `request-changes`, `follow-up`, `accept`), the server-side
     /// id it produced, and the fingerprint of the snapshot it
     /// was raised on. An accept id packs the comment id and the
@@ -2837,7 +2837,7 @@ impl<'a> ReviewQueue<'a> {
 
     /// True when the record for (`instance`, `reference`) already
     /// carries an action named `action` raised on `fingerprint`
-    /// (step 5): a re-run skips it instead of acting again.
+    /// A re-run skips it instead of acting again.
     /// False when no such record exists.
     pub fn action_recorded(
         &self,

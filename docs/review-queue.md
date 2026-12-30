@@ -196,9 +196,9 @@ every other act:
   on every ingest path. A FIXABLE verdict is low/nit-only
   and does not block; a BLOCK verdict (medium or worse), an
   unbound verdict, or a pending grade above low/nit
-  escalates. Mechanical rules (validator errors/warnings,
-  checks failed/green, review approved, clean bump) are
-  OCR-exempt; any other auto rule without an OCR verdict
+  escalates. Mechanical rules (diff-text request-changes,
+  validator errors/warnings, checks failed/green, review
+  approved, clean bump) are OCR-exempt; any other auto rule without an OCR verdict
   escalates — the trivial rule included.
 - At most three autonomous acts per record without a human
   decision (grace comments count); the next would-be act
@@ -678,24 +678,49 @@ reviewers decline.
 
 - Validator registry run: `validator.status`, `validator.rules`,
   `validator.skipped` — see Validator.
-- Every added or removed patch named literally in `.changes`.
-- `.changes` edits insertion-only.
-- Tarball bytes equal to the Source URL.
+- Diff-text checks on the snapshot (`diff.text_checks`), each
+  positive evidence from the diff text itself, never parsed
+  or executed: `patch-not-in-changes` (an added, removed, or renamed
+  patch the added changelog entry never names literally;
+  requests changes; a first submission's initial entry is
+  exempt), `changes-not-insertion-only` (a removed
+  `.changes` line; escalates), `set-badness` (an added
+  `setBadness` in an rpmlintrc; escalates — the decline match
+  stays human), `check-weakened` (`%check` dropped, wrapped
+  in `%if 0`, masked with `|| true`, or narrowed with
+  skip/exclude flags, without the reason in both
+  a spec comment and a changelog line; requests changes),
+  `patch-source-in-conditional` (a `Patch:`/`Source:`
+  declaration added inside `%if`; requests changes), and
+  `changelog-claim-unmatched` (the added entry names a patch
+  the diff does not touch; escalates). The absence checks
+  stay silent on a truncated diff. Checks needing the full
+  file set — patch declared vs applied, orphan sources,
+  signature against the keyring — are the validator
+  registry's, over the file sets it already reads.
+- Tarball bytes equal to the Source URL (the registry's
+  source-urls rule; skipped in review — no downloader).
 
 ### Validator
 
 The review queue runs the geectl validator registry over the OBS
 file sets — source at the reviewed revision, target at current —
 and classifies from the run. OBS submissions only; a Gitea record
-carries no validator run. The registry runs five validators:
-copyright (warning), changelog (error), source-files (error),
-version-downgrade (error), source-urls (error; skipped in review —
-no downloader, so URL mismatches stay uncovered). Freshcrab's EVR
-downgrade guard runs beside the registry on the same file sets:
+carries no validator run. The source-urls rule is skipped in
+review — no downloader, so URL mismatches stay uncovered there.
+Freshcrab's EVR downgrade guard
+runs beside the registry on the same file sets:
 the submitted epoch/version/release against the target's on every
 target kind, Factory included (the registry validator judges
-`Version:` only and never runs on Tumbleweed). A downgrade, or a
-malformed/missing deciding EVR input, is a `version-downgrade`
+`Version:` only and never runs on Tumbleweed). The registry
+run is the geectl validator registry over the effective file
+sets of a spec-bearing submission (a spec-less package runs
+the byte/baselibs/name-target remainder beside the policy) —
+patches applied, files present and referenced,
+keyring/signature, stale changes, spec shape, and the rest —
+with the source-policy judge and the signing-delta guard
+beside it; their findings fold into the same signal.
+A downgrade, or a malformed/missing deciding EVR input, is a `version-downgrade`
 error finding; a first submission records the skip. An
 intentional downgrade is refused unless the operator recorded
 the decision as a `downgrade_overrides:` config entry naming
@@ -727,14 +752,14 @@ validator rule and falls through to the build rules. Skipped rules
 never change the status on their own; a finding with an unrecognized
 severity reads as warnings, never clean.
 
-Ruleset rules (version 6): `validator-errors` requests changes on
+Ruleset rules (version 8): `validator-errors` requests changes on
 `validator.status` `errors`; `validator-warnings` posts a triage
 comment on `warnings`, and accept stays eligible. `validator-unknown`
 escalates on `unknown` (OBS records only — a Gitea record carries
 `not-applicable`): a run that never graded — no single submit, a
 missing source package, an unresolvable link, or a missing pin —
 goes to the human tier instead of falling through to a later rule.
-The validator rules are the 12th, 13th, and 14th of 20 rules, after
+The validator rules are the 15th, 16th, and 17th of 29 rules, after
 `failed-build-submit` and before `review-asked-pending`: a submit-side
 build failure escalates first, and a validator verdict fires instead
 of parking on the pending ask. Request-changes and comment bodies render rule plus
