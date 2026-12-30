@@ -5,10 +5,16 @@
 //! over the shared HTTP client, following the bugwarden pattern
 //! (`src/sources/bugwarden.rs`): a plain GET on the REST API, the
 //! limit-plus-one probe, a shared page budget, and a client-side
-//! scope filter as the authoritative backstop. No client crate, no
-//! search API: the search index can lag behind the live state, and
-//! the list endpoint is fresh and reads the primary bucket. The
-//! poll reads only; it files nothing. The act surface
+//! scope filter as the authoritative backstop. No client crate,
+//! and no search API for the repo poll: the search index can lag
+//! behind the live state, and the list endpoint is fresh and
+//! reads the primary bucket. The one search reader is the
+//! incoming-queue poll (`queue_items`): authored,
+//! review-requested, and assigned items across every repo have
+//! no list endpoint, the queue escalates to the human rather
+//! than acting, and index lag delays an escalation instead of
+//! misclassifying a merge. The poll reads only; it files
+//! nothing. The act surface
 //! (`comment` / `request_changes`) writes only against a
 //! re-read open pull request whose head still matches the
 //! caller's binding, and refuses on any unread or moved state.
@@ -28,7 +34,7 @@
 //! (`GET /orgs/{org}/teams/{team}/memberships/{username}`), cached
 //! per team per cycle.
 
-use crate::collectors::encode_path;
+use crate::collectors::{encode_path, encode_query};
 use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
 use crate::ident::{identity_name, split_repository};
@@ -326,6 +332,107 @@ fn count_skip(pages: &mut u32, budget: u32, ledger: &mut PollLedger) -> bool {
 
 /// The GitHub source: polls GitHub for open pull requests into the
 /// queue.
+/// Why one GitHub queue item escalates: the relation that
+/// put it in the acting login's queue, or the configured
+/// org/repo whose whole queue escalates. The incoming poll
+/// keys dedupe and the proposed action on this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitHubQueueKind {
+    /// An own pull request with changes requested.
+    ChangesRequested,
+    /// An own open pull request or issue.
+    Authored,
+    /// A pull request asking the acting login for review.
+    ReviewRequested,
+    /// An open item assigned to the acting login.
+    Assigned,
+    /// An open item in a configured queue org or repo,
+    /// whoever filed it.
+    OrgQueue,
+}
+
+impl GitHubQueueKind {
+    /// The escalation kind spelling the UI and the store
+    /// carry.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GitHubQueueKind::ChangesRequested => "github-changes-requested",
+            GitHubQueueKind::Authored => "github-authored",
+            GitHubQueueKind::ReviewRequested => "github-review-requested",
+            GitHubQueueKind::Assigned => "github-assigned",
+            GitHubQueueKind::OrgQueue => "github-org-queue",
+        }
+    }
+}
+
+/// One open GitHub pull request or issue in the acting
+/// login's queue, as the search read spells it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubQueueItem {
+    pub kind: GitHubQueueKind,
+    /// `owner/repo`.
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub author: String,
+    pub is_pull_request: bool,
+    pub draft: bool,
+    /// The search row's `updated_at`, the activity stamp
+    /// dedupe keys on for identity-scoped kinds.
+    pub updated_at: String,
+    pub html_url: Option<String>,
+}
+
+/// One incoming-queue read: the acting login and every
+/// item, strongest relation first (changes-requested
+/// before authored before review-requested before assigned
+/// before org queue), one row per item. `truncated` names
+/// each query whose page cap or incomplete index left
+/// items unread, so the poll warns instead of reading a
+/// partial queue as the whole queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubQueueRead {
+    pub login: String,
+    pub items: Vec<GitHubQueueItem>,
+    pub truncated: Vec<String>,
+}
+
+/// Search pages one queue query reads. Two pages of 100
+/// cover a personal queue; past the cap the read reports
+/// truncated rather than paging an org's whole history
+/// into one cycle.
+const MAX_QUEUE_SEARCH_PAGES: usize = 2;
+
+#[derive(Deserialize)]
+struct GitHubSearchResponse {
+    #[serde(default)]
+    total_count: u64,
+    #[serde(default)]
+    incomplete_results: bool,
+    #[serde(default)]
+    items: Vec<GitHubSearchItem>,
+}
+
+#[derive(Deserialize)]
+struct GitHubSearchItem {
+    number: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    user: Option<GitHubUser>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    updated_at: String,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    repository_url: String,
+    /// Present only on pull-request rows.
+    #[serde(default)]
+    pull_request: Option<serde_json::Value>,
+}
+
 pub struct GitHubSource<'a> {
     http: &'a dyn HttpClient,
     host: String,
@@ -628,6 +735,160 @@ impl<'a> GitHubSource<'a> {
     pub fn acting_identity(&self) -> Result<String, SourceError> {
         let token = self.act_token()?;
         self.fetch_identity(token)
+    }
+
+    /// True when a token is configured, whatever the repo
+    /// list: the incoming queue reads by identity and
+    /// needs no configured repo, so its configured check
+    /// is the token alone (`is_configured` also demands
+    /// repos for the review poll).
+    pub fn has_token(&self) -> bool {
+        self.token.is_some()
+    }
+
+    /// The acting login's whole open queue on this host,
+    /// escalate-only: own pull requests with changes
+    /// requested, own open pull requests and issues,
+    /// review requests, assignments, and the whole open
+    /// queue of each configured org and repo. The update
+    /// watch list never filters this read — queue scope is
+    /// ownership. Search is the only enumeration across
+    /// repos; index lag delays an escalation, and a
+    /// truncated or incomplete query is named in the read
+    /// rather than read as an empty queue. A rejected
+    /// token fails the read (`AuthRejected`) and the
+    /// caller stops; nothing here writes.
+    pub fn queue_items(
+        &self,
+        orgs: &[String],
+        repos: &[String],
+    ) -> Result<GitHubQueueRead, SourceError> {
+        let token = self.act_token()?;
+        let login = self.fetch_identity(token)?;
+        // The login rides search qualifiers verbatim: a
+        // login outside the owner-name grammar would
+        // rewrite the query, so it fails closed.
+        if login.is_empty() || !login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(SourceError::WrongResponse(
+                "github user response login is not an owner name".to_string(),
+            ));
+        }
+        let mut queries: Vec<(GitHubQueueKind, String)> = vec![
+            (
+                GitHubQueueKind::ChangesRequested,
+                format!("is:pr is:open author:{login} review:changes_requested"),
+            ),
+            (GitHubQueueKind::Authored, format!("is:open author:{login}")),
+            (
+                GitHubQueueKind::ReviewRequested,
+                format!("is:pr is:open review-requested:{login}"),
+            ),
+            (
+                GitHubQueueKind::Assigned,
+                format!("is:open assignee:{login}"),
+            ),
+        ];
+        for org in orgs {
+            queries.push((GitHubQueueKind::OrgQueue, format!("is:open org:{org}")));
+        }
+        for repo in repos {
+            queries.push((GitHubQueueKind::OrgQueue, format!("is:open repo:{repo}")));
+        }
+        let mut items: Vec<GitHubQueueItem> = Vec::new();
+        let mut seen: HashSet<(String, u64)> = HashSet::new();
+        let mut truncated: Vec<String> = Vec::new();
+        for (kind, query) in &queries {
+            let (rows, cut) = self.search_queue(token, query)?;
+            if cut {
+                truncated.push(query.clone());
+            }
+            for row in rows {
+                // One row per item, strongest relation
+                // first: a changes-requested own PR is not
+                // also an authored row and an org row.
+                if !seen.insert((row.repo.clone(), row.number)) {
+                    continue;
+                }
+                items.push(GitHubQueueItem { kind: *kind, ..row });
+            }
+        }
+        Ok(GitHubQueueRead {
+            login,
+            items,
+            truncated,
+        })
+    }
+
+    /// One queue search query, paged to the cap. The
+    /// boolean says the cap or an incomplete index left
+    /// rows unread. A row whose repository cannot be
+    /// named is dropped and counts as truncation: an
+    /// unnamed item cannot escalate, and dropping it
+    /// silently would read as a shorter queue.
+    fn search_queue(
+        &self,
+        token: &str,
+        query: &str,
+    ) -> Result<(Vec<GitHubQueueItem>, bool), SourceError> {
+        let mut rows: Vec<GitHubQueueItem> = Vec::new();
+        let mut truncated = false;
+        for page in 1..=MAX_QUEUE_SEARCH_PAGES {
+            let url = format!(
+                "{}/search/issues?q={}&per_page=100&page={page}",
+                self.api_base(),
+                encode_query(query)
+            );
+            let body = self.http.get_bearer(&url, token).map_err(|error| {
+                map_keyed_error(
+                    error,
+                    GITHUB_RATE_LIMIT_MESSAGE,
+                    "github token rejected",
+                    "github request forbidden",
+                    "github queue search failed",
+                )
+            })?;
+            let response: GitHubSearchResponse = serde_json::from_str(&body).map_err(|error| {
+                SourceError::WrongResponse(parse_failure_description(
+                    &error,
+                    "github queue search response",
+                ))
+            })?;
+            if response.incomplete_results {
+                truncated = true;
+            }
+            let raw = response.items.len();
+            for item in response.items {
+                let repo = item
+                    .repository_url
+                    .rsplit("/repos/")
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                if !crate::validate::is_owner_repo(&repo) {
+                    truncated = true;
+                    continue;
+                }
+                rows.push(GitHubQueueItem {
+                    // The caller stamps the query's kind.
+                    kind: GitHubQueueKind::OrgQueue,
+                    repo,
+                    number: item.number,
+                    title: item.title,
+                    author: item.user.map(|user| user.login).unwrap_or_default(),
+                    is_pull_request: item.pull_request.is_some(),
+                    draft: item.draft,
+                    updated_at: item.updated_at,
+                    html_url: item.html_url,
+                });
+            }
+            if raw < 100 {
+                return Ok((rows, truncated));
+            }
+            if page == MAX_QUEUE_SEARCH_PAGES && (response.total_count as usize) > rows.len() {
+                truncated = true;
+            }
+        }
+        Ok((rows, truncated))
     }
 
     /// One pull request's fresh detail for the shared core:
@@ -2581,6 +2842,105 @@ mod tests {
             source.comment("geckonia", "freshcrab", 12, "aaa1111", "please fix"),
             Err(SourceError::NotConfigured(_))
         ));
+    }
+
+    #[test]
+    fn queue_items_reads_identity_and_org_queues_once_each() {
+        // The search read is the queue enumeration: identity
+        // kinds first, strongest relation wins per item, org
+        // queue last. Fixture URLs are the exact encoded
+        // queries the source builds.
+        let search = |query: &str| {
+            format!(
+                "https://api.github.com/search/issues?q={}&per_page=100&page=1",
+                crate::collectors::encode_query(query)
+            )
+        };
+        let item = |repo: &str, number: u64, pr: bool| {
+            format!(
+                r#"{{"number": {number}, "title": "t{number}", "user": {{"login": "alice"}}, "draft": false, "updated_at": "2026-12-30T10:00:00Z", "html_url": "https://github.com/{repo}/pull/{number}", "repository_url": "https://api.github.com/repos/{repo}"{}}}"#,
+                if pr {
+                    r#", "pull_request": {"url": "x"}"#
+                } else {
+                    ""
+                }
+            )
+        };
+        let page = |items: Vec<String>| {
+            format!(
+                r#"{{"total_count": {}, "incomplete_results": false, "items": [{}]}}"#,
+                items.len(),
+                items.join(",")
+            )
+        };
+        let http = FakeHttpClient::new()
+            .with("https://api.github.com/user", r#"{"login": "alice"}"#)
+            .with(
+                &search("is:pr is:open author:alice review:changes_requested"),
+                &page(vec![item("geckonia/freshcrab", 42, true)]),
+            )
+            .with(
+                &search("is:open author:alice"),
+                &page(vec![
+                    item("geckonia/freshcrab", 42, true),
+                    item("owner/spec-cleaner", 3, false),
+                ]),
+            )
+            .with(
+                &search("is:pr is:open review-requested:alice"),
+                &page(vec![item("geckonia/geectl", 9, true)]),
+            )
+            .with(&search("is:open assignee:alice"), &page(vec![]))
+            .with(
+                &search("is:open org:geckonia"),
+                &page(vec![
+                    item("geckonia/freshcrab", 42, true),
+                    item("geckonia/buildcrab", 7, false),
+                ]),
+            );
+        let source = new_source(&http, &repos());
+        let read = source
+            .queue_items(&["geckonia".to_string()], &[])
+            .expect("queue read");
+        assert_eq!(read.login, "alice");
+        assert!(read.truncated.is_empty(), "{read:?}");
+        let kinds: Vec<(&str, u64)> = read
+            .items
+            .iter()
+            .map(|item| (item.kind.as_str(), item.number))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("github-changes-requested", 42),
+                ("github-authored", 3),
+                ("github-review-requested", 9),
+                ("github-org-queue", 7),
+            ]
+        );
+        assert!(!read.items[1].is_pull_request);
+        assert_eq!(read.items[3].repo, "geckonia/buildcrab");
+
+        // A rejected token fails the read as AuthRejected:
+        // the caller latches and never presents it again.
+        let http = FakeHttpClient::new().with_status(
+            "https://api.github.com/user",
+            401,
+            r#"{"message": "Bad credentials"}"#,
+        );
+        let source = new_source(&http, &repos());
+        assert!(matches!(
+            source.queue_items(&[], &[]),
+            Err(SourceError::AuthRejected(_))
+        ));
+        // No token is NotConfigured, never an empty queue.
+        let http = FakeHttpClient::new();
+        let source = GitHubSource::new(&http, "github.com", &repos(), None);
+        assert!(matches!(
+            source.queue_items(&[], &[]),
+            Err(SourceError::NotConfigured(_))
+        ));
+        assert!(!source.has_token());
     }
 
     #[test]

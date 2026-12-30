@@ -47,7 +47,7 @@ use crate::filing_diff::Record as ComparisonRecord;
 pub use crate::obs_build::Counts;
 use crate::observer::BudgetSnapshot;
 use crate::queue::{LastCycleDispatch, QueueEntry};
-use crate::review_queue::ReviewRecord;
+use crate::review_queue::{IncomingEscalation, ReviewRecord};
 use crate::worker::OcrFinding;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -510,6 +510,26 @@ pub struct SnapshotDto {
     pub hygiene_watched: BTreeSet<String>,
     /// When the snapshot was taken, epoch seconds.
     pub snapshot_at: u64,
+    /// The incoming-queue escalations awaiting the human,
+    /// latest first-seen last, bounded to the newest
+    /// serving window; `incoming_total` carries the full
+    /// retained count when the window cuts. Defaulted so
+    /// a state from a daemon that predates the field
+    /// decodes with an empty queue.
+    #[serde(default)]
+    pub incoming: Vec<IncomingEscalation>,
+    #[serde(default)]
+    pub incoming_total: usize,
+    /// Why part or all of the incoming queue is not being
+    /// watched, from the latest poll. The UI banners each
+    /// line: watching nothing is loud, never a silent
+    /// empty queue.
+    #[serde(default)]
+    pub incoming_warnings: Vec<String>,
+    /// When the incoming poll last ran, epoch seconds; 0
+    /// when it never has.
+    #[serde(default)]
+    pub incoming_last_poll_unix: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -811,6 +831,21 @@ pub struct ConfigViewDto {
     pub review_accept_stage: bool,
     #[serde(default)]
     pub review_follow_up_stage: bool,
+    /// True when the escalate-only incoming poll runs.
+    /// Defaulted true for an older daemon: the poll's
+    /// default is on, and the UI must not claim it is off.
+    #[serde(default = "default_true")]
+    pub incoming_poll: bool,
+    /// Why the review queue watches nothing, when it does
+    /// (a watch list of bare package names admits no
+    /// repository). The UI banners it instead of showing
+    /// a silent empty queue.
+    #[serde(default)]
+    pub watch_warning: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// The instance-scan result, resolved daemon-side where the
@@ -1538,6 +1573,11 @@ pub struct QueueRowDto {
     pub cooldown_remaining_secs: Option<u64>,
     pub grace_remaining_secs: Option<u64>,
     pub obs_build: Option<ObsBuildSummaryDto>,
+    /// The forge page for a row with no item page here
+    /// (an incoming escalation); defaulted for an older
+    /// daemon.
+    #[serde(default)]
+    pub external_url: Option<String>,
 }
 
 /// `GET /api/queue` response: one page of rows plus the

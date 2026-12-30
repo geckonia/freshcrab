@@ -978,6 +978,57 @@ human decision.
   an LLM-backend outage pauses LLM dispatch with one outage
   escalation, and a probe run that completes cleanly resumes it.
 
+## Incoming queue
+
+Discovery is watch-scope search. The incoming poll is the other
+half: everything the acting login owns, escalated to the human.
+Queue scope is ownership, never the update watch list — an item
+outside the watch scope escalates exactly like one inside it.
+
+- OBS leg, per configured instance with credentials: geectl's
+  typed `incoming_requests` (own declined requests, new requests
+  targeting maintained projects/packages, review-requested), the
+  comments on newly seen bucket requests, and the login's unread
+  comment/request/review notifications. A comment escalated from
+  the comment list does not escalate again from its notification.
+- GitHub leg, per configured GitHub forge with a token: search
+  for the acting login's open queue — own pull requests with
+  changes requested, own open pull requests and issues,
+  review-requested, assigned — plus the whole open queue of each
+  `github_queue_orgs` org and `github_queue_repos` repo.
+  Identity-scoped items re-escalate on new activity; org-queue
+  items escalate once. Search index lag delays an escalation; a
+  truncated or incomplete search is named as a warning.
+- Escalate-only on both forges: the poll accepts, declines,
+  comments on, marks read, merges, and reviews nothing. Every
+  new finding lands in the UI queue (the `incoming` queue,
+  state `escalated`) and the escalated tab with a summary, a
+  proposed action, and the forge link; the webhook notification
+  is the copy. Findings dedupe on a persisted watermark in the
+  queue store, so a repeat poll over unchanged state is silent.
+  There is no acknowledge/dismiss surface: the human acts on
+  the forge, and retained escalations age out at the store cap.
+- Watching nothing is loud. No OBS instance with credentials,
+  no GitHub forge, a GitHub forge with no token, a skipped
+  instance, a failed read, or `incoming_poll: false` each banner
+  in the UI and name themselves in the queue empty state,
+  instead of reading as an empty queue. A watch list of bare
+  package names admits no repository to the review queue and
+  banners the same way; qualify entries as `project/package`
+  or `owner/repo`, or clear the list.
+- Auth fails closed: a rejected credential is presented once,
+  the poll stops, and the cycle's auth latch refuses later
+  presentations. A failed read advances no watermark, so the
+  next poll retries the same ground. Notifications read unread
+  only: a comment already read on the web UI escalates from the
+  comment leg when its request first appears, not from the
+  notification leg. Per-poll caps bound a first poll over a
+  long-standing queue; excess findings stay unseen and escalate
+  on later polls.
+- `incoming_poll` defaults on: reading is the whole authority,
+  so it runs in report-only mode and a reload may toggle it
+  either way. The kill switch pauses it.
+
 ## Notifications
 
 - Discord and Slack webhooks notify a human when an item needs

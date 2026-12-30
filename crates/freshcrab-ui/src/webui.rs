@@ -87,6 +87,7 @@ pub fn config_from_view(view: &ConfigViewDto) -> Config {
         review_accept_stage: view.review_accept_stage,
         review_follow_up_stage: view.review_follow_up_stage,
         releaser_mode: view.releaser_mode,
+        incoming_poll: view.incoming_poll,
         ..Config::default()
     };
     config.planner.poll_interval_seconds = view.poll_interval_seconds;
@@ -111,6 +112,10 @@ pub fn dashboard_from_state(state: &StateDto) -> DashboardSnapshot {
             reserved_sr_slots: state.snapshot.reserved_sr_slots,
             hygiene_watched: state.snapshot.hygiene_watched.iter().cloned().collect(),
             snapshot_at: state.snapshot.snapshot_at,
+            incoming: state.snapshot.incoming.clone(),
+            incoming_total: state.snapshot.incoming_total,
+            incoming_warnings: state.snapshot.incoming_warnings.clone(),
+            incoming_last_poll_unix: state.snapshot.incoming_last_poll_unix,
         }),
         budget: Arc::new(BudgetTake {
             snapshot: state.budget.snapshot.clone(),
@@ -155,6 +160,7 @@ pub fn operator_banner(
     instance_stale: bool,
     now: u64,
     include_cycle_poll: bool,
+    queue_warnings: &[String],
 ) -> String {
     let mut lines: Vec<String> = Vec::new();
     if kill_switch {
@@ -168,6 +174,12 @@ pub fn operator_banner(
             "Config unreadable &mdash; showing last good config, live stages paused: {}",
             escape_html(error)
         ));
+    }
+    // Watching nothing is loud on every page: a bare-name
+    // watch list, a missing queue identity or credential,
+    // a failed queue read. Each line stands alone.
+    for warning in queue_warnings {
+        lines.push(escape_html(warning));
     }
     if let Some(coverage) = coverage.filter(|coverage| coverage.degraded()) {
         // The sweep age rides the line: coverage is retained
@@ -356,6 +368,17 @@ pub fn route_html(
         state.config_view.config_error.as_deref(),
     );
     let snapshot = &dashboard.snapshot;
+    let mut queue_warnings: Vec<String> = Vec::new();
+    if let Some(warning) = &state.config_view.watch_warning {
+        queue_warnings.push(warning.clone());
+    }
+    if !state.config_view.incoming_poll {
+        queue_warnings.push(
+            "incoming queue poll is off (incoming_poll in config.yaml): OBS and GitHub queue items are not watched"
+                .to_string(),
+        );
+    }
+    queue_warnings.extend(snapshot.incoming_warnings.iter().cloned());
     let banner = operator_banner(
         config.kill_switch,
         state.config_view.config_error.as_deref(),
@@ -372,6 +395,7 @@ pub fn route_html(
         now_unix(),
         // The cycle tab's own section states cycle and poll.
         !(request.path == "/" && ListQuery::from_dashboard(&request.query).tab == Some("cycle")),
+        &queue_warnings,
     );
     if !matches!(
         freshcrab::api::route_class(&request.path),
@@ -1355,6 +1379,14 @@ fn render_queue(
             out.push_str(&format!(
                 "<p>Page {page} is past the end of the list &mdash; {total} items in total.</p>\n"
             ));
+        } else if !snapshot.incoming_warnings.is_empty() {
+            // An empty queue while part of it is unwatched
+            // must not read as "nothing to do".
+            out.push_str("<p>No items match these filters, and part of the queue is not being watched:</p>\n<ul>\n");
+            for warning in &snapshot.incoming_warnings {
+                out.push_str(&format!("<li>{}</li>\n", escape_html(warning)));
+            }
+            out.push_str("</ul>\n");
         } else {
             out.push_str("<p>No items match these filters.</p>\n");
         }
@@ -1378,6 +1410,11 @@ fn render_queue(
 /// The item-page link for one row: entries link by package,
 /// records by ref, each with the instance.
 fn row_href(row: &QueueRow) -> String {
+    if let Some(url) = &row.external_url {
+        // An incoming escalation has no item page here:
+        // the human acts on the forge.
+        return url.clone();
+    }
     if row.is_record {
         format!(
             "/item?kind=review&ref={}&instance={}",
@@ -1518,11 +1555,15 @@ fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
     // A batch escalation leaves member state untouched: the
     // batch rows stand beside the entries and records.
     let batches = escalated_batches(&snapshot.batches);
+    // The incoming queue escalates to the human here too:
+    // everything the acting login owns that the poll found,
+    // beside the entries and records.
+    let incoming = &snapshot.incoming;
     let mut out = format!(
         "<h2>Escalated (store-read): {}</h2>\n",
-        entries.len() + records.len() + batches.len()
+        entries.len() + records.len() + batches.len() + incoming.len()
     );
-    if entries.is_empty() && records.is_empty() && batches.is_empty() {
+    if entries.is_empty() && records.is_empty() && batches.is_empty() && incoming.is_empty() {
         out.push_str("<p>none escalated</p>\n");
         return out;
     }
@@ -1572,7 +1613,34 @@ fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
             escape_html(reason),
         ));
     }
+    for escalation in incoming {
+        let link = freshcrab::notify::submission_url(
+            &escalation.reference,
+            &escalation.instance,
+            &escalation.instance_url,
+        );
+        let handle = match &link {
+            Some(url) => format!(
+                "<a href=\"{}\">{}</a>",
+                escape_html(url),
+                escape_html(&escalation.reference)
+            ),
+            None => escape_html(&escalation.reference),
+        };
+        out.push_str(&format!(
+            "<li>{handle} escalated to you &mdash; {} Proposed: {}</li>\n",
+            escape_html(&escalation.summary),
+            escape_html(&escalation.proposed_action),
+        ));
+    }
     out.push_str("</ul>\n");
+    if snapshot.incoming_total > incoming.len() {
+        out.push_str(&format!(
+            "<p>Showing the newest {} of {} incoming escalations.</p>\n",
+            incoming.len(),
+            snapshot.incoming_total
+        ));
+    }
     out
 }
 

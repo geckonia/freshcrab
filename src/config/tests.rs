@@ -1279,6 +1279,46 @@ fn review_stages_default_off() {
 }
 
 #[test]
+fn incoming_poll_defaults_on_and_github_queue_scope_validates() {
+    // Escalate-only is safe on: the poll defaults on and
+    // only an explicit false turns it off.
+    let cfg = load_config_text("").unwrap();
+    assert!(cfg.incoming_poll);
+    assert!(cfg.github_queue_orgs.is_empty());
+    assert!(cfg.github_queue_repos.is_empty());
+    let cfg = load_config_text(
+        "incoming_poll: false\ngithub_queue_orgs:\n  - geckonia\ngithub_queue_repos:\n  - owner/spec-cleaner\n",
+    )
+    .unwrap();
+    assert!(!cfg.incoming_poll);
+    assert_eq!(cfg.github_queue_orgs, ["geckonia"]);
+    assert_eq!(cfg.github_queue_repos, ["owner/spec-cleaner"]);
+    // A qualified entry in the org list and a bare entry
+    // in the repo list each name the wrong scope: both
+    // fail at load instead of polling nothing.
+    assert!(load_config_text("github_queue_orgs:\n  - geckonia/freshcrab\n").is_err());
+    assert!(load_config_text("github_queue_repos:\n  - spec-cleaner\n").is_err());
+}
+
+#[test]
+fn watch_scope_warning_names_bare_only_watch_list() {
+    // Bare names are update scope and admit no repository:
+    // the warning says the review queue watches nothing.
+    let cfg = load_config_text("packages:\n  - foo\n  - bar\n").unwrap();
+    let warning = cfg.watch_scope_warning().expect("bare-only list warns");
+    assert!(warning.contains("watches nothing"), "{warning}");
+    assert!(warning.contains("foo"), "{warning}");
+    // A qualified entry, the broad default, and
+    // watch-everything each watch something: no warning.
+    let cfg = load_config_text("packages:\n  - foo\n  - devel:foo/foo\n").unwrap();
+    assert_eq!(cfg.watch_scope_warning(), None);
+    let cfg = load_config_text("").unwrap();
+    assert_eq!(cfg.watch_scope_warning(), None);
+    let cfg = load_config_text("packages:\n  - foo\nwatch_all_packages: true\n").unwrap();
+    assert_eq!(cfg.watch_scope_warning(), None);
+}
+
+#[test]
 fn downgrade_overrides_parse_and_validate() {
     // Credential-shaped operator text in the new config
     // surfaces redacts in diagnostics, never echoes raw.

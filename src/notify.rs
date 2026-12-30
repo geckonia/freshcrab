@@ -2,8 +2,9 @@
 //! needing human attention: an item landing in the human review
 //! queue, a self-owned submission's cooldown expiring, a
 //! hotfix-priority arrival, an item becoming blocked or
-//! escalated, a hygiene entry qualifying for removal, and a
-//! stably unclassifiable unknown item needing review.
+//! escalated (including incoming-poll findings), a hygiene entry
+//! qualifying for removal, and a stably unclassifiable unknown
+//! item needing review.
 //! Informational only, with item handle and state, and
 //! a forge link when one can be built; approval stays on the
 //! forge. Webhook URLs come from environment variables, one
@@ -672,6 +673,45 @@ impl NotifyEvent {
             reason: "LLM backend back: probe completed cleanly; resuming LLM dispatch".to_string(),
             fingerprint: Some(cleared_at.to_string()),
             ask: None,
+            options: Vec::new(),
+        }
+    }
+
+    /// The blocked/escalated event for an incoming-poll
+    /// escalation: a request, comment, or review the OBS
+    /// incoming poll found and escalated to the human. The
+    /// reason is the escalation summary, the ask is the
+    /// proposed human action, and the fingerprint is the
+    /// escalation's dedupe key, so each distinct finding
+    /// notifies once and a repeat poll notifies nothing. The
+    /// item carries no UI page path: an incoming item need
+    /// not have a review record, so no dashboard page is
+    /// promised.
+    #[allow(clippy::too_many_arguments)]
+    pub fn incoming_escalation(
+        instance: &str,
+        instance_url: &str,
+        reference: &str,
+        title: &str,
+        author: &str,
+        summary: &str,
+        proposed_action: &str,
+        dedupe_key: &str,
+    ) -> Self {
+        NotifyEvent::BlockedEscalated {
+            item: NotifyItem {
+                instance: instance.to_string(),
+                instance_url: instance_url.to_string(),
+                reference: reference.to_string(),
+                title: title.to_string(),
+                author: author.to_string(),
+                url: submission_url(reference, instance, instance_url),
+                ui_url: None,
+                ui_path: None,
+            },
+            reason: summary.to_string(),
+            fingerprint: Some(dedupe_key.to_string()),
+            ask: Some(proposed_action.to_string()),
             options: Vec::new(),
         }
     }

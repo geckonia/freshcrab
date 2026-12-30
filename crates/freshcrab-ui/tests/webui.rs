@@ -317,6 +317,10 @@ fn canned_snapshot() -> QueueSnapshot {
         batches: Vec::new(),
         unknown_items: Vec::new(),
         shadow: false,
+        incoming: Vec::new(),
+        incoming_total: 0,
+        incoming_warnings: Vec::new(),
+        incoming_last_poll_unix: 0,
         check_instance: None,
         update_checks: vec![],
         outcomes: Default::default(),
@@ -794,6 +798,10 @@ fn canned_activity_snapshot(now: u64) -> QueueSnapshot {
         batches: Vec::new(),
         unknown_items: Vec::new(),
         shadow: false,
+        incoming: Vec::new(),
+        incoming_total: 0,
+        incoming_warnings: Vec::new(),
+        incoming_last_poll_unix: 0,
         check_instance: None,
         update_checks: vec![],
         outcomes: Default::default(),
@@ -1342,6 +1350,10 @@ fn dashboard_rows_with_the_same_updated_at_render_the_same_age() {
         batches: Vec::new(),
         unknown_items: Vec::new(),
         shadow: false,
+        incoming: Vec::new(),
+        incoming_total: 0,
+        incoming_warnings: Vec::new(),
+        incoming_last_poll_unix: 0,
         check_instance: None,
         update_checks: vec![],
         outcomes: Default::default(),
@@ -1766,6 +1778,7 @@ fn dashboard_shows_last_good_config_banner_on_unreadable_config() {
         false,
         snapshot.snapshot_at,
         true,
+        &[],
     );
     let html = freshcrab_ui::webui::render_dashboard(
         &snapshot,
@@ -1808,6 +1821,91 @@ fn dashboard_shows_last_good_config_banner_on_unreadable_config() {
 }
 
 #[test]
+fn dashboard_shows_incoming_escalations_and_watching_nothing_warnings() {
+    // The incoming queue escalates to the human in the UI:
+    // the queue tab rows it, the escalated tab lists it
+    // with its proposed action, and a watching-nothing
+    // warning banners instead of a silent empty queue.
+    let mut snapshot = canned_snapshot();
+    snapshot.incoming = vec![freshcrab::review_queue::IncomingEscalation {
+        key: "k".to_string(),
+        instance: "default".to_string(),
+        instance_url: "https://api.opensuse.org".to_string(),
+        kind: "comment".to_string(),
+        request_id: Some(1407906),
+        reference: "obs:1407906".to_string(),
+        title: "fix thing".to_string(),
+        author: "reviewer".to_string(),
+        summary: "reviewer commented on SR 1407906: please rebase".to_string(),
+        proposed_action: "Reply on SR 1407906.".to_string(),
+        first_seen_unix: 1_700_000_000,
+        notified: false,
+    }];
+    snapshot.incoming_total = 1;
+    snapshot.incoming_warnings =
+        vec!["GitHub queue is not watched: no GitHub forge is configured".to_string()];
+    let config = canned_config();
+    let panel = canned_panel(&snapshot, &config);
+    let render = |query: &ListQuery, banner: &str| {
+        freshcrab_ui::webui::render_dashboard(
+            &snapshot,
+            &panel,
+            &config,
+            query,
+            None,
+            &CycleStatus::default(),
+            None,
+            &freshcrab::api_dto::ToolMetricsDto::default(),
+            &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+            true,
+            banner,
+            None,
+        )
+    };
+    let html = render(&ListQuery::default(), "");
+    assert!(html.contains("obs:1407906"), "got: {html}");
+    assert!(html.contains("incoming"), "got: {html}");
+    assert!(html.contains("please rebase"), "got: {html}");
+    let html = render(
+        &ListQuery {
+            tab: Some("escalated"),
+            ..ListQuery::default()
+        },
+        "",
+    );
+    assert!(html.contains("escalated to you"), "got: {html}");
+    assert!(html.contains("Reply on SR 1407906."), "got: {html}");
+    // The banner carries the watch-scope and queue
+    // warnings verbatim.
+    let banner = freshcrab_ui::webui::operator_banner(
+        false,
+        None,
+        None,
+        None,
+        &[],
+        None,
+        None,
+        &CycleStatus::default(),
+        snapshot.snapshot_at,
+        config.planner.poll_interval_seconds,
+        None,
+        false,
+        snapshot.snapshot_at,
+        true,
+        &[
+            "watch list carries only bare package names (foo): the review queue watches nothing"
+                .to_string(),
+            "GitHub queue is not watched: no GitHub forge is configured".to_string(),
+        ],
+    );
+    assert!(banner.contains("watches nothing"), "got: {banner}");
+    assert!(
+        banner.contains("GitHub queue is not watched"),
+        "got: {banner}"
+    );
+}
+
+#[test]
 fn dashboard_shows_kill_switch_banner() {
     let snapshot = canned_snapshot();
     let mut config = canned_config();
@@ -1827,6 +1925,7 @@ fn dashboard_shows_kill_switch_banner() {
         false,
         snapshot.snapshot_at,
         true,
+        &[],
     );
     let html = freshcrab_ui::webui::render_dashboard(
         &snapshot,
@@ -1875,6 +1974,7 @@ fn operator_banner_distinguishes_stale_scan_from_unavailable() {
             stale,
             snapshot.snapshot_at,
             true,
+            &[],
         )
     };
     let stale = banner(None, true);
@@ -4325,6 +4425,7 @@ fn dashboard_shows_unknown_items_and_inconclusive_in_needs_human() {
         true,
         "",
         None,
+        &[],
     );
     assert!(
         html.contains("Unknown Items Needing Human Review (1)"),
@@ -4360,6 +4461,7 @@ fn dashboard_shows_unknown_items_and_inconclusive_in_needs_human() {
         true,
         "",
         None,
+        &[],
     );
     assert!(
         !html.contains("Unknown Items Needing Human Review"),
@@ -4388,6 +4490,7 @@ fn dashboard_shows_unknown_items_and_inconclusive_in_needs_human() {
         true,
         "",
         None,
+        &[],
     );
     assert!(
         !html.contains("Unknown Items Needing Human Review"),
@@ -4431,6 +4534,7 @@ fn dashboard_shows_unknown_items_and_inconclusive_in_needs_human() {
             true,
             "",
             None,
+            &[],
         );
         assert!(
             !html.contains("Unknown Items Needing Human Review"),
@@ -4454,6 +4558,7 @@ fn dashboard_shows_unknown_items_and_inconclusive_in_needs_human() {
             true,
             "",
             None,
+            &[],
         );
         let needs_human = |html: &str| {
             html.split("Needs Human</span> <strong>")
