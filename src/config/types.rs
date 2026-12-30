@@ -44,6 +44,7 @@ pub(crate) const KNOWN_KEYS: &[&str] = &[
     "review_request_changes_stage",
     "review_accept_stage",
     "review_follow_up_stage",
+    "incoming_poll",
     "releaser_mode",
     "hygiene_projects",
     "build_cycle_allowlist",
@@ -61,6 +62,8 @@ pub(crate) const KNOWN_KEYS: &[&str] = &[
     "redmine_assignees",
     "redmine_base_url",
     "github_repos",
+    "github_queue_orgs",
+    "github_queue_repos",
     "cleanup_interval_hours",
     "cleanup_usage_items_threshold",
     "cleanup_usage_bytes_threshold",
@@ -827,6 +830,21 @@ pub struct Config {
     pub review_request_changes_stage: bool,
     pub review_accept_stage: bool,
     pub review_follow_up_stage: bool,
+    /// The OBS incoming poll (`incoming_poll:`): each run
+    /// reads the acting login's incoming-request queue and
+    /// notifications through geectl and escalates every new
+    /// request, comment, and review to the human with a
+    /// proposed action. Escalate-only: the poll accepts,
+    /// declines, comments on, and marks read nothing, so
+    /// unlike the acting stages above it defaults on — a
+    /// missed reviewer comment is the failure it exists to
+    /// prevent, and reading is the whole of its authority.
+    /// It runs wherever OBS credentials resolve for an
+    /// instance, including `report_only`; the kill switch
+    /// pauses it like every stage. A config reload may turn
+    /// it off or on: neither direction grants a write, so
+    /// no mode boundary latches it. Default: true.
+    pub incoming_poll: bool,
     /// The releaser role mode (`releaser_mode:`): disabled
     /// by default, dry-run turns gate-passing typed
     /// decisions into would-do lines and writes nothing to
@@ -958,6 +976,22 @@ pub struct Config {
     /// host the way the per-host token variables spell it
     /// (`github_repos_GHE_EXAMPLE_COM` for `ghe.example.com`).
     pub github_repos_by_host: BTreeMap<String, Vec<String>>,
+    /// The GitHub organizations whose whole open queue the
+    /// incoming poll escalates (`github_queue_orgs:`): every
+    /// open pull request and issue in the org, whoever filed
+    /// it. The queue scope is ownership, never the update
+    /// watch list: the acting login's authored,
+    /// review-requested, and assigned items escalate with no
+    /// org configured, and a named org adds the rest of the
+    /// org's queue. Empty (the default) adds no org.
+    pub github_queue_orgs: Vec<String>,
+    /// Extra GitHub repos whose whole open queue the
+    /// incoming poll escalates (`github_queue_repos:`,
+    /// `owner/repo` spellings), for a repo the operator owns
+    /// outside a configured org. Empty (the default) adds
+    /// no repo; `github_repos` is the update/review poll
+    /// scope and does not name queue scope.
+    pub github_queue_repos: Vec<String>,
     /// The cleanup timer interval in hours (`src/cleanup.rs`): the
     /// planner runs a cleanup when this long has passed since the
     /// last run. 168 (the default) runs it weekly; 0 disables the
@@ -1064,6 +1098,7 @@ impl Default for Config {
             review_request_changes_stage: false,
             review_accept_stage: false,
             review_follow_up_stage: false,
+            incoming_poll: true,
             releaser_mode: ReleaserMode::Disabled,
             hygiene_projects: Vec::new(),
             build_cycle_allowlist: Vec::new(),
@@ -1082,6 +1117,8 @@ impl Default for Config {
             redmine_base_url: String::new(),
             github_repos: Vec::new(),
             github_repos_by_host: BTreeMap::new(),
+            github_queue_orgs: Vec::new(),
+            github_queue_repos: Vec::new(),
             cleanup_interval_hours: 168,
             cleanup_usage_items_threshold: 0,
             cleanup_usage_bytes_threshold: 0,
@@ -1593,6 +1630,38 @@ impl Config {
     /// matched on the bare package name.
     pub fn watched_repository(&self, repository: &str) -> bool {
         self.repository_in_scope(repository, None)
+    }
+
+    /// Why the review queue watches nothing, when it does:
+    /// a non-empty `packages` list with no qualified
+    /// `project/package` or `owner/repo` entry admits no
+    /// repository on any forge — bare names are update
+    /// scope, and the queue matches whole repositories
+    /// only. The warning names the fix; the UI banners it
+    /// instead of showing a silent empty queue. `None`
+    /// when a qualified entry exists, the list is empty
+    /// (the broad default), or every package is watched.
+    /// The incoming queue is not watch-scoped and is
+    /// unaffected either way.
+    pub fn watch_scope_warning(&self) -> Option<String> {
+        if self.packages.is_empty() || self.watch_all_packages {
+            return None;
+        }
+        let qualified = [
+            ForgeKind::Obs,
+            ForgeKind::Gitea,
+            ForgeKind::GitHub,
+            ForgeKind::GitLab,
+        ]
+        .iter()
+        .any(|forge| !self.qualified_entries_for(*forge).is_empty());
+        if qualified {
+            return None;
+        }
+        Some(format!(
+            "watch list carries only bare package names ({}): the review queue watches nothing — qualify entries as project/package or owner/repo, or clear the list to watch everything",
+            self.packages.join(", ")
+        ))
     }
 
     // Only already-bound work can also match its package. Discovery needs the full path.
@@ -2884,6 +2953,7 @@ pub(crate) fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError>
         review_request_changes_stage: require_bool(map, "review_request_changes_stage", false)?,
         review_accept_stage: require_bool(map, "review_accept_stage", false)?,
         review_follow_up_stage: require_bool(map, "review_follow_up_stage", false)?,
+        incoming_poll: require_bool(map, "incoming_poll", true)?,
         releaser_mode: require_releaser_mode(map)?,
         hygiene_projects: validate_hygiene_projects(require_list(map, "hygiene_projects")?)?,
         build_cycle_allowlist: validate_build_cycle_allowlist(require_list(
@@ -2908,6 +2978,11 @@ pub(crate) fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError>
         redmine_base_url,
         github_repos: validate_github_repos("github_repos", require_list(map, "github_repos")?)?,
         github_repos_by_host,
+        github_queue_orgs: validate_github_queue_orgs(require_list(map, "github_queue_orgs")?)?,
+        github_queue_repos: validate_github_repos(
+            "github_queue_repos",
+            require_list(map, "github_queue_repos")?,
+        )?,
         cleanup_interval_hours: require_int(map, "cleanup_interval_hours", 0, u32::MAX as i64)?
             as u32,
         cleanup_usage_items_threshold: require_int(

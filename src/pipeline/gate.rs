@@ -1402,6 +1402,74 @@ pub fn run_pipeline_once_with_state(
         }
     }
 
+    // The incoming poll: once per run, after the human
+    // handoff, read everything the acting login owns — the
+    // OBS incoming queue and unread notifications, and the
+    // GitHub authored/review-requested/assigned/org queue —
+    // and escalate every new item to the human in the UI
+    // with a proposed action. Queue scope is ownership,
+    // never the update watch list. Escalate-only: it
+    // accepts, declines, comments on, marks read, merges,
+    // and reviews nothing, so it runs in report-only
+    // mode and defaults on (`incoming_poll` in the config);
+    // the kill switch pauses it like every stage. A failure
+    // is logged loudly and the run continues, like the other
+    // review stages; an auth rejection stops here through
+    // the shared auth stop below.
+    if !config.incoming_poll {
+        eprintln!("incoming poll: skipped: incoming_poll is off");
+    } else if config.kill_switch {
+        eprintln!("incoming poll: skipped: kill switch");
+    } else {
+        let incoming_timer = metrics.timer(STAGE_INCOMING_POLL);
+        match poll_incoming(geectl_http, &mut *queue, dry_run, config, &github) {
+            Ok(report) => {
+                for (alias, reason) in &report.arms_skipped {
+                    eprintln!(
+                        "incoming poll: instance {} skipped: {}",
+                        strip_newlines(alias),
+                        strip_newlines(reason)
+                    );
+                }
+                for (alias, error) in &report.errors {
+                    auth_rejected =
+                        auth_rejected.or_else(|| crate::error::auth_rejection_reason(error));
+                    eprintln!(
+                        "incoming poll: {} read failed: {}",
+                        strip_newlines(alias),
+                        strip_newlines(error)
+                    );
+                }
+                for warning in &report.warnings {
+                    eprintln!("incoming poll: warning: {}", strip_newlines(warning));
+                }
+                for escalation in &report.new_escalations {
+                    eprintln!(
+                        "incoming poll: escalated {} {}: {} Proposed: {}",
+                        strip_newlines(&escalation.instance),
+                        strip_newlines(&escalation.reference),
+                        strip_newlines(&escalation.summary),
+                        strip_newlines(&escalation.proposed_action)
+                    );
+                }
+                if report.arms_scanned > 0 || !report.new_escalations.is_empty() {
+                    eprintln!(
+                        "incoming poll: {} instance arm(s) scanned, {} new escalation(s), {} deferred",
+                        report.arms_scanned,
+                        report.new_escalations.len(),
+                        report.deferred
+                    );
+                }
+            }
+            Err(e) => {
+                auth_rejected =
+                    auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
+                eprintln!("incoming poll failed: {e}");
+            }
+        }
+        drop(incoming_timer);
+    }
+
     // Handover/fix-work/notify auth stops here, before
     // collect files/escalates presenting credentials.
     auth_stop(&mut auth_rejected)?;

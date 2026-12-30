@@ -577,6 +577,33 @@ impl<'a> SshObsClient<'a> {
     pub fn whois(&self, login: &str) -> Result<geectl::obs::Person, geectl::error::GeectlError> {
         crate::error::guarded_geectl(|| self.inner.whois(login))
     }
+    /// The login's incoming-request queue (own declined,
+    /// maintained-target new, review-requested): a read, like
+    /// every wrapper here. The incoming poll escalates what it
+    /// finds; it accepts, declines, and comments on nothing.
+    pub fn incoming_requests(
+        &self,
+        login: &str,
+    ) -> Result<geectl::obs::IncomingRequests, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.incoming_requests(login))
+    }
+    /// The authenticated user's notifications for `query`: a
+    /// read. Marking a notification read is a write this
+    /// client does not expose, so the poll cannot clear the
+    /// human's queue by reading it.
+    pub fn notifications(
+        &self,
+        query: &geectl::obs::NotificationQuery,
+    ) -> Result<Vec<geectl::obs::Notification>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.notifications(query))
+    }
+    /// The comments on submit request `id`: a read.
+    pub fn list_comments(
+        &self,
+        id: &str,
+    ) -> Result<Vec<geectl::obs::RequestComment>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.list_comments(id))
+    }
     pub fn search_published_binaries_checked(
         &self,
         project: &str,

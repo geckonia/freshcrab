@@ -268,7 +268,21 @@ pub struct QueueSnapshot {
     /// the namespace of the state shown, fixed at startup
     /// whatever the config gate now says.
     pub shadow: bool,
+    /// The incoming-queue escalations awaiting the human
+    /// (newest serving window, oldest first), the full
+    /// retained count, the latest poll's watching-nothing
+    /// warnings, and when it last ran: the dashboard queue
+    /// and escalated sections read these beside the review
+    /// records, and the banner reads the warnings.
+    pub incoming: Vec<crate::review_queue::IncomingEscalation>,
+    pub incoming_total: usize,
+    pub incoming_warnings: Vec<String>,
+    pub incoming_last_poll_unix: u64,
 }
+
+/// The most incoming escalations one snapshot serves: the
+/// store retains more, and `incoming_total` says so.
+pub(crate) const MAX_SERVED_INCOMING: usize = 200;
 
 impl QueueSnapshot {
     /// True when no daily-SR-cap slot is left at snapshot time:
@@ -335,6 +349,14 @@ impl QueueSnapshot {
             hygiene_watched: queue.hygiene_watched_packages(),
             snapshot_at: now,
             shadow: queue.is_shadow(),
+            incoming: {
+                let escalations = &queue.incoming_poll_state().escalations;
+                let start = escalations.len().saturating_sub(MAX_SERVED_INCOMING);
+                escalations[start..].to_vec()
+            },
+            incoming_total: queue.incoming_poll_state().escalations.len(),
+            incoming_warnings: queue.incoming_poll_state().warnings.clone(),
+            incoming_last_poll_unix: queue.incoming_poll_state().last_poll_unix,
         }
     }
 }

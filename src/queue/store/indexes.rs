@@ -636,6 +636,7 @@ impl Queue {
             submission_baseline: None,
             decisions: Vec::new(),
             scan_cursor: None,
+            incoming_poll: IncomingPollState::default(),
             pending_collection: None,
             pending_dispatch: None,
             retire_charge: None,
@@ -759,6 +760,7 @@ impl Queue {
                 submission_baseline: None,
                 decisions: Vec::new(),
                 scan_cursor: None,
+                incoming_poll: IncomingPollState::default(),
                 pending_collection: None,
                 pending_dispatch: None,
                 retire_charge: None,
@@ -861,6 +863,7 @@ impl Queue {
         self.submission_baseline = store.submission_baseline;
         self.decisions = store.decisions;
         self.scan_cursor = store.scan_cursor;
+        self.incoming_poll = store.incoming_poll;
         self.pending_collection = store.pending_collection;
         self.pending_dispatch = store.pending_dispatch;
         self.retire_charge = store.retire_charge;
@@ -2753,6 +2756,7 @@ impl Queue {
             submission_baseline: self.submission_baseline.clone(),
             decisions: self.decisions.clone(),
             scan_cursor: self.scan_cursor.clone(),
+            incoming_poll: self.incoming_poll.clone(),
             pending_collection: self.pending_collection.clone(),
             pending_dispatch: self.pending_dispatch.clone(),
             retire_charge: self.retire_charge.clone(),

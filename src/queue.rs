@@ -39,7 +39,7 @@ use crate::ident::{forge_of_backend, identity_reference, package_of_target};
 use crate::notify::{EscalationMarker, Notifier, NotifyEvent, strip_newlines};
 use crate::provenance::EvidenceProvenance;
 use crate::review_queue::{
-    ReviewRecord, TERMINAL_RETENTION_DAYS, cap_reached, compact_review_records,
+    IncomingPollState, ReviewRecord, TERMINAL_RETENTION_DAYS, cap_reached, compact_review_records,
     repair_review_records,
 };
 use crate::sources::ForgeKind;

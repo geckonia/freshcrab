@@ -1641,7 +1641,14 @@ pub const DASHBOARD_TABS: &[(&str, &str)] = &[
     ("orphaned", "Orphaned"),
     ("releaser", "Roles"),
 ];
-pub const QUEUE_FILTER_VALUES: &[&str] = &["updater", "reviewer", "submitter", "hotfix", "cleanup"];
+pub const QUEUE_FILTER_VALUES: &[&str] = &[
+    "updater",
+    "reviewer",
+    "submitter",
+    "incoming",
+    "hotfix",
+    "cleanup",
+];
 /// The kind values the dashboard filter offers.
 pub const KIND_FILTER_VALUES: &[&str] = &["routine", "security", "hotfix"];
 /// The activity values the per-day table links use: the
@@ -1844,6 +1851,11 @@ pub struct QueueRow {
     /// Seconds of grace remaining, while a grace is running.
     pub grace_remaining_secs: Option<u64>,
     pub obs_build: Option<Box<builds::Summary>>,
+    /// The forge page for a row with no item page here
+    /// (an incoming escalation: the human acts on the
+    /// forge); `None` for entries and records, which link
+    /// to their item page.
+    pub external_url: Option<String>,
 }
 
 /// The queue an updater entry belongs to. Precedence is
@@ -1988,6 +2000,7 @@ pub(crate) fn entry_row(
         lock_step: entry.lock.as_ref().and_then(|lock| lock.step.clone()),
         cooldown_remaining_secs: None,
         grace_remaining_secs: None,
+        external_url: None,
     }
 }
 
@@ -2045,6 +2058,56 @@ pub fn record_row(
             None
         },
         grace_remaining_secs: remaining_secs(record.grace_until.as_deref(), now),
+        external_url: None,
+    }
+}
+
+/// One incoming escalation as a dashboard row: the
+/// `incoming` queue, state `escalated` (the human is the
+/// next actor, so the needs-a-human preset keeps it), the
+/// proposed action as the ask, and the forge page as the
+/// link — there is no item page for work freshcrab does
+/// not own a record of.
+pub fn incoming_row(
+    escalation: &crate::review_queue::IncomingEscalation,
+    overrides: &PreparedPriorityOverrides,
+) -> QueueRow {
+    let (priority, overridden) =
+        overrides.effective_with_override(&escalation.reference, Priority::Routine);
+    QueueRow {
+        handle: escalation.reference.clone(),
+        entry_index: None,
+        obs_build: None,
+        title: if escalation.title.is_empty() {
+            escalation.summary.clone()
+        } else {
+            escalation.title.clone()
+        },
+        author: escalation.author.clone(),
+        instance: escalation.instance.clone(),
+        queue: "incoming",
+        is_record: false,
+        state: "escalated".to_string(),
+        phase: String::new(),
+        stale: false,
+        ask: Some(format!(
+            "{} Proposed: {}",
+            escalation.summary, escalation.proposed_action
+        )),
+        kind: escalation.kind.clone(),
+        priority,
+        priority_overridden: overridden,
+        updated_at: escalation.first_seen_unix.to_string(),
+        cooldown_expired: false,
+        lock_holder: None,
+        lock_step: None,
+        cooldown_remaining_secs: None,
+        grace_remaining_secs: None,
+        external_url: crate::notify::submission_url(
+            &escalation.reference,
+            &escalation.instance,
+            &escalation.instance_url,
+        ),
     }
 }
 
@@ -2111,6 +2174,12 @@ pub fn dashboard_rows(
                 .iter()
                 .filter(|record| list_day_matches_record(record, query))
                 .map(|record| record_row(record, &overrides, now)),
+        )
+        .chain(
+            snapshot
+                .incoming
+                .iter()
+                .map(|escalation| incoming_row(escalation, &overrides)),
         )
         .collect();
     // Lowercase the search needle once, not once per row.
@@ -2469,6 +2538,7 @@ impl From<QueueRow> for QueueRowDto {
             cooldown_remaining_secs,
             grace_remaining_secs,
             obs_build,
+            external_url,
         } = row;
         QueueRowDto {
             handle,
@@ -2491,6 +2561,7 @@ impl From<QueueRow> for QueueRowDto {
             cooldown_remaining_secs,
             grace_remaining_secs,
             obs_build: obs_build.map(|summary| (*summary).into()),
+            external_url,
         }
     }
 }
