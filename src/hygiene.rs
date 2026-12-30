@@ -1,46 +1,20 @@
-//! Project hygiene sweeps: report-only detection of
-//! obsolete platforms and long-broken never-integrated packages in
-//! OBS devel and home projects.
+//! Project hygiene sweeps: report-only detection of obsolete
+//! platforms and long-broken never-integrated packages in OBS
+//! devel and home projects. Both sweeps list findings with
+//! evidence and change nothing; the long-broken sweep also lists
+//! packages failing in some or all counting repositories, with
+//! why, so broken packages surface and age in the report.
+//! Enforcement comes only once detection is trusted, for notified
+//! entries still qualifying after the grace period.
 //!
-//! Two sweeps, both report-only: they list findings with the evidence
-//! for each entry and change nothing. The long-broken sweep also
-//! lists every package currently failing in every repository that
-//! counts for it, with why it is or is not long-broken, plus
-//! packages failing in only some counting repositories while
-//! still building in the rest, so broken and unresolvable
-//! packages surface and age in the report even when they were
-//! integrated once, succeeded recently, or still build somewhere
-//! that counts.
-//! Automatic enforcement (removing a repository from a project
-//! meta, deleting a package) comes later,
-//! only once detection is trusted, and only for entries the maintainer
-//! was notified about that stayed qualifying through the grace period.
-//!
-//! Policy:
-//! - Duration threshold: 90 days.
-//! - Broken means not building anywhere: the package fails in every
-//!   repository that counts for it. For a package in Factory, that
-//!   includes Tumbleweed. For a package only in devel, failing on
-//!   Tumbleweed is fine as long as it builds on the older releases —
-//!   Tumbleweed does not count toward broken for devel-only packages.
-//! - Never-integrated means no accepted submit request ever: the
-//!   update queue tries to integrate every package it watches, so a
-//!   package that never got in was never meant to be in our projects,
-//!   which points to deletion.
-//! - Scope: both own devel projects and home projects.
-//!
-//! All OBS reads go through geectl's library (see
-//! docs/architecture.md for the rule): project meta, build results,
-//! job history, and the request search. A missing geectl surface is
-//! a geectl gap, not new OBS logic here. Both sweeps need OBS
-//! credentials: without them the calls fail closed instead of
-//! reading anonymously or reporting an unchecked result.
-//!
-//! The package list comes from geectl's authenticated read, so a
-//! project that is not publicly visible lists as the credentials
-//! see it and is swept like any other. A project the credentials
-//! cannot see fails the sweep instead of reporting an unchecked
-//! result.
+//! Policy: 90-day threshold; broken means failing in every
+//! repository that counts (Tumbleweed counts for Factory
+//! packages, not devel-only ones); never-integrated means no
+//! accepted submit request ever; scope is own devel and home
+//! projects. All OBS reads go through geectl's library; a missing
+//! surface is a geectl gap. Without credentials the sweeps fail
+//! closed; a project the credentials cannot see fails the sweep
+//! rather than reporting unchecked.
 
 use crate::credential_policy::SshObsClient;
 use crate::factory::FACTORY_PROJECT;

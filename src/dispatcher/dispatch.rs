@@ -2154,48 +2154,25 @@ impl<'a> Dispatcher<'a> {
         Ok(())
     }
 
-    /// Dispatch the pending queue entries. Returns the report. Each run
-    /// starts by resetting entries stranded in `in_progress` by a
-    /// crashed earlier run (crash recovery), and every status change is
-    /// propagated as an error — a failed `set_status`, `mark_filed`, or
-    /// `escalate` fails the run loudly instead of recording a false
-    /// success. Dispatch files nothing: a completed worker hands its
-    /// filing to the submitter queue (`pending-filing`, saved to the
-    /// queue file immediately with the outcome), and the submitter
-    /// files it in the same pipeline run — the queue is saved again
-    /// at the end (through the dry-run guard, so a dry-run changes
-    /// nothing on disk). A failed save is an error: after a live
-    /// handoff the pending filing lives only in the queue file, so
-    /// losing it would leave the entry pending with no filing to
-    /// file — the next run would rebuild it (the Factory open-SR
-    /// dedup re-check is the backstop, and a maintenance duplicate
-    /// escalates with the blocking id at filing time, but a silent
-    /// success here would hide the loss). An OBS
-    /// auth rejection
-    /// (401/403) also fails
-    /// the run loudly: the batch stops at once and the error propagates
-    /// instead of a report, so bad or rotated credentials yield one
-    /// loud signal rather than one escalation per package. With an
-    /// observer (`Some` on the daemon and one-shot paths), each
-    /// dispatched entry
-    /// reserves budget before the worker runs and commits its
-    /// estimated spend once the outcome is recorded; a throttled or
-    /// exhausted budget stops the batch, and a failed budget check
-    /// fails the run loudly (the observer is fail-closed). `None`
-    /// reserves nothing and defers persisted-retry entries.
-    /// The batch dispatch unit (see `docs/batched-updates.md`):
-    /// one batched coordinated release dispatches as one
-    /// exclusive operation — no solo entry dispatches beside
-    /// it in the same cycle, security/hotfix work and live
-    /// solo workers go first, and the scaled observer
-    /// reservation is taken whole or not at all. Member runs
-    /// drive sequentially in dependency order through the
-    /// worker; a spawned member parks the batch for collect,
-    /// proven members accumulate their filings on the batch,
-    /// and once every required member is proven the one
-    /// pending filing records on the batch with exactly one
-    /// SR-cap slot reserved. Report counts count the one
-    /// operation; outcomes list every member.
+    /// Dispatch pending queue entries; returns the report. Stranded
+    /// `in_progress` entries reset first (crash recovery). Every status
+    /// change propagates as an error, never a false success. Dispatch
+    /// files nothing: a completed worker hands its filing to the
+    /// submitter queue (`pending-filing`, saved immediately), the
+    /// submitter files it in the same run, and the queue saves again at
+    /// the end through the dry-run guard. A failed save is an error:
+    /// after a live handoff the filing lives only in the queue file.
+    /// An OBS auth rejection (401/403) stops the batch and propagates.
+    /// With an observer, each entry reserves budget before the worker
+    /// runs and commits estimated spend after the outcome; throttled
+    /// or exhausted budget stops the batch, a failed check fails
+    /// loudly. `None` reserves nothing and defers persisted retries.
+    /// A batched release dispatches as one exclusive operation:
+    /// security/hotfix and live solo workers first, scaled reservation
+    /// whole or not at all, members sequential in dependency order,
+    /// one pending filing with one SR-cap slot once all required
+    /// members are proven. Counts count the operation; outcomes list
+    /// every member.
     pub(crate) fn dispatch_batch(
         &self,
         queue: &mut Queue,

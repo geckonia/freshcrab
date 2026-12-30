@@ -571,48 +571,8 @@ pub(crate) fn read_guarded_bytes(
     Ok(Some((bytes, mtime)))
 }
 
-/// Write `text` to `path` atomically, but only when the target is unchanged
-/// since the caller loaded it: the optimistic-concurrency write for a writer
-/// that cannot hold the file lock. Two gates, both read after the tmp file is
-/// written and fsynced, immediately before the rename, so the
-/// check-then-write window is one read plus one rename, not the whole tmp
-/// write: a concurrent save landing during the tmp write is still caught.
-///
-/// POSIX has no compare-and-swap rename, so the check and the rename are
-/// still two separate operations — but they run while the
-/// compare-and-replace guard lock (`{path}.guard.lock`) is held, so no
-/// second writer can land between them: a concurrent save either runs
-/// entirely before the guard read (and is caught by the mtime/hash
-/// comparison) or entirely after the rename (and the next guard read
-/// sees it).
-/// The mtime must still equal `expected_mtime`, and the target's bytes must
-/// still hash to `expected_hash`. The hash is the gate that makes the check
-/// reliable: the mtime alone is not, two back-to-back writes can share one
-/// tick, so a concurrent save landing in the same tick as the load is
-/// invisible to the mtime and only the hash catches it. Returns `Ok(true)`
-/// when the write landed, `Ok(false)` when the target changed under the
-/// caller, the tmp file is removed and nothing is written, so the caller
-/// reloads and retries. A target missing at check time counts as changed
-/// when `expected_mtime` is `Some` (the file existed at load and is gone
-/// now); when both are `None` the target must still be missing for the write
-/// to proceed.
-///
-/// The guard read goes through the same checks as the bounded reader the
-/// caller loaded through: no-follow, nonblocking, regular-file, and the
-/// `max_bytes` size cap. A plain `File::open` plus unbounded `read_to_end`
-/// would let a symlink, a FIFO, or an over-cap file past the checks the
-/// load enforced — the FIFO case blocks forever on read, the symlink reads
-/// a file outside the guarded path. Each caller passes the cap its load
-/// enforces, so the handover guard reads at the handover cap; a caller
-/// whose load enforces no cap passes `None`, and the guard read then
-/// carries no size cap either — a cap the load does not enforce would
-/// refuse a file the caller itself wrote.
-/// How long a guarded writer waits for the compare-and-replace lock:
-/// the queue lock's own retry policy (50 attempts, 10 ms apart),
-/// retried across further windows (see
-/// `GUARD_TIMEOUT_RETRY_ATTEMPTS`): a scheduling delay under load
-/// can hold the lock for a whole window, and that delay is not a
-/// failure — only a lock held for the whole budget errors.
+/// Guard-lock retry bound for the guarded write below: only a
+/// lock held for the whole budget errors.
 const GUARD_LOCK_RETRY_ATTEMPTS: usize = 50;
 const GUARD_LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
 
@@ -853,9 +813,23 @@ fn guard_lock_with_retry_hook(
     })
 }
 
-/// The guarded atomic write for state: lands `0600` (see
-/// [`atomic_write_private`]), so the guarded state writers
-/// (queue, ledger, handover) tighten a legacy wider mode on save.
+/// Write `text` to `path` atomically only if the target is unchanged
+/// since the caller loaded it: optimistic concurrency for a writer
+/// that cannot hold the file lock. Both gates (mtime and hash) are
+/// read after the tmp file is written and fsynced, immediately before
+/// rename, under the compare-and-replace guard lock
+/// (`{path}.guard.lock`), so no second writer lands between check and
+/// rename. The hash is the reliable gate: back-to-back writes can
+/// share one mtime tick. Returns `Ok(true)` when the write landed,
+/// `Ok(false)` when the target changed (tmp removed, nothing written,
+/// caller reloads and retries). A missing target counts as changed
+/// when `expected_mtime` is `Some`; when both expectations are `None`
+/// it must still be missing. The guard read uses the bounded reader's
+/// checks (no-follow, nonblocking, regular-file, `max_bytes` cap);
+/// each caller passes its load's cap, or `None` when its load
+/// enforces none. Lands `0600` (see [`atomic_write_private`]), so
+/// the guarded state writers (queue, ledger, handover) tighten a
+/// legacy wider mode on save.
 pub(crate) fn atomic_write_if_unchanged_private(
     path: &Path,
     text: &str,

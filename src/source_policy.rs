@@ -1,97 +1,26 @@
-//! Source-policy judge: the submission-context rules a spec
-//! linter cannot judge without the checkout — `_service`
-//! modes and stray generated `_service:*` files, beside the
-//! duplicate plain-name ambiguity the registry view cannot
-//! see. Factory's source check declines a submission that
-//! breaks any of them, so the daemon gate and the review
-//! grading judge them before filing or acceptance instead of
-//! learning from the decline.
+//! Source-policy judge: submission-context rules a spec linter
+//! cannot judge without the checkout (`_service` modes, stray
+//! generated files, duplicate plain-name ambiguity), judged
+//! before filing instead of learning from Factory's decline.
+//! Neighbouring rules are not reimplemented: unmentioned files,
+//! URL enforce, stale `.changes`, patches, spec shape and
+//! sequence are geectl validators run beside this judge, each
+//! rule one definition; `_service` judgement is the registry
+//! validator's core, folded in here. The judge is pure over names
+//! and read contents; what inputs cannot judge is unknown, never
+//! a pass. Registry rules beside it (keyring, forbidden `%files`,
+//! baselibs, rust audit, Name/target, byte content) read skipped
+//! as unknown; the signing-delta guard refuses dropped or changed
+//! keyring material. Interactive prompts and licence-marking are
+//! not filing rules here. Findings deduplicate, bounded with a
+//! truncation summary.
 //!
-//! Neighbouring rules are not reimplemented here. Files no
-//! `Source:`/`Patch:` entry mentions are geectl's
-//! `SourceFilesValidator`, the URL enforce comparison
-//! (download each URL `Source:`, compare with the committed
-//! file) is geectl's `SourceUrlValidator`, and a `.changes`
-//! file naming no built (sub)package (`45-stale-changes`) is
-//! geectl's `StaleChangesValidator`; callers run those beside
-//! this judge over the same view, so each rule has one
-//! definition. This module supplies the gate's committed side
-//! and downloader inputs for the URL validator. The `_service`
-//! grammar, the submission mode allowlist, and the stray
-//! generated-file judgement are the validator's
-//! `judge_service_listing` (the registry's
-//! `ServiceModeValidator` core): this judge supplies the
-//! listing kind and folds its findings and unknowns in,
-//! instead of parsing `_service` itself.
-//!
-//! The judge is pure over names and the contents the caller
-//! already read. A rule the inputs cannot judge — `_service`
-//! bytes unread, a duplicate plain name with differing or
-//! unread copies — is an unknown, never a pass.
-//!
-//! The remaining Factory source-validator rules
-//! (`obs-service-source_validator`) split three ways. Already
-//! typed in geectl and run beside this judge: files present
-//! and referenced plus invalid names and the `http:` URL
-//! warning (`20-files-present-and-referenced`, upstream
-//! #102) in `SourceFilesValidator`/`SourceUrlValidator`,
-//! patches applied (`30-patches-applied`) in
-//! `PatchesAppliedValidator`, stale `.changes`
-//! (`45-stale-changes`) in `StaleChangesValidator`, spec
-//! version shape
-//! (`50-spec-version`) and the deprecated `rust-packaging`
-//! requirement (`80-rust-enforce-audit-capability`) in
-//! `SpecShapeValidator`, and the changes sequence
-//! (`40-sequence-changes`) in the changelog validator.
-//! Ingested here, over the same names-and-contents view:
-//! the `_service` mode and generated-file rules above. The
-//! remaining ingested rules run from the registry beside
-//! this judge,
-//! over the effective view the callers build from the same
-//! listing: keyring count and signature-without-keyring
-//! (`25-keyring-validate`, in `ByteContentValidator`),
-//! forbidden `%files` paths (`60-spec-filelist`, in
-//! `ForbiddenFilesPathsValidator`), `baselibs.conf`
-//! references (`70-baselibs`, in `BaselibsValidator`), the
-//! rust audit rule (`80-rust-enforce-audit-capability`, in
-//! `RustServiceValidator`), and the `Name:`/spec/changes
-//! stem against the target package (in
-//! `NameTargetValidator`, whose target arrives through the
-//! run context). A registry rule the view cannot judge
-//! reports skipped and the callers read it unknown, never
-//! a pass. Byte-judging
-//! rules — empty or non-validating patches,
-//! encrypted/empty zips (`20`), signature verification
-//! against the package keyring (`25`) — run beside this
-//! judge in geectl's `ByteContentValidator` over the daemon
-//! evidence bytes (signed payloads included); skipped byte
-//! rules read Unknown, and the signing delta guard
-//! (`crate::signing_delta`) refuses a dropped keyring or
-//! signature and changed keyring material against the
-//! target. Not ingested, with reason: the interactive
-//! special-file prompts and the
-//! `setBadness` rpmlintrc prompt (`20`) are review prompts,
-//! not filing rules, and `setBadness` is rpmcrab's; the
-//! `%doc` COPYING/LICENSE warning (`60`) is rpmcrab's
-//! licence-marking check. A `tar_scm` checkout directory
-//! (upstream #170) is local state and never a listing
-//! entry, so it cannot false-positive here. Findings surface to the caller, deduplicated and
-//! bounded with a truncation summary naming the bound
-//! (upstream #174).
-//!
-//! The gate downloader fetches spec-named URLs in the
-//! daemon itself, so it carries the outbound boundary
-//! itself rather than relying on a filtering egress proxy
-//! the daemon may not sit behind. That boundary — literal
-//! internal hosts and internal naming never fetched, a
-//! public name resolved and the whole answer refused when
-//! any resolved address is internal, connection only to
-//! the judged addresses on the first hop and every
-//! redirect, no environment proxy, resolution failure
-//! fails closed — is geectl's shared bounded GET
-//! (`geectl::bounded_get`, public-only egress); this
-//! module keeps only the gate's aggregate bounds (URL
-//! count, total bytes, total time) around it.
+//! The gate downloader carries its own outbound boundary through
+//! geectl's public-only bounded GET (internal hosts never
+//! fetched, whole DNS answer refused if any address is internal,
+//! judged addresses only on every hop, no environment proxy,
+//! resolution failure fails closed); this module keeps the
+//! aggregate URL/byte/time bounds.
 
 use crate::diagnostic::bounded_message;
 use crate::validate::has_suffix_ignore_case;

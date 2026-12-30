@@ -1,6 +1,7 @@
 //! `freshcrab-ui`: the standalone dashboard process. Renders
 //! HTML from the daemon's JSON API and proxies `/api/*` to it.
-//! Browser password auth, loopback peers and the daemon bearer token come from the environment (`FRESHCRAB_UI_PASSWORD_HASH[_FILE]`,
+//! Browser password auth, loopback peers and the daemon bearer token come from the
+//! environment (`FRESHCRAB_UI_PASSWORD_HASH[_FILE]`,
 //! `FRESHCRAB_API_TOKEN[_FILE]`); neither is ever sent to the
 //! browser. A non-loopback bind without a password refuses
 //! to start.

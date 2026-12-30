@@ -280,56 +280,23 @@ pub(crate) fn request_changes_with_scan(
     )
 }
 
-/// Request changes on the records on one instance arm whose
-/// decided action is `request-changes`. Each record's verdict is
-/// re-derived from its snapshot and the ruleset: a record whose
-/// stored verdict no longer matches the re-derived one is stale
-/// (the ruleset changed since classification) and is skipped,
-/// never acted on. The binding is re-checked right before acting:
-/// the pull request is re-read and its fresh binding compared
-/// with the recorded one — a mismatch, a missing binding, a
-/// failed re-read, or a no-longer-open request fails closed and
-/// the item is skipped. The review state is re-read too: changes
-/// already requested mean the item is skipped, never re-requested
-/// — and when the server's changes-requested review is ours (the
-/// acting identity, on the pinned head, with this body) it is
-/// adopted into the action history, so a post whose local record
-/// was lost is recovered instead of re-requested. Authority is
-/// verified, not assumed: the acting identity must hold an
-/// outstanding asked review — a direct user ask, or a team or
-/// group ask proven by a membership read (`team_member_get` on
-/// Gitea, `group_members` on OBS). A membership read that fails
-/// fails closed: the record is skipped. A re-run acts
-/// only on change: a request already
-/// recorded for the current fingerprint is skipped. On a Gitea
-/// ref the review is pinned to the fresh head commit; on OBS no
-/// pin is passed. The review text is the triage comment body,
-/// checked by the same guard as a posted comment. After a post,
-/// the request is re-read and the review verified on the pinned
-/// head: a definite mismatch escalates the record for a human,
-/// and a failed re-read records nothing (the next run recovers
-/// it). The shared action budget caps the run and paces the
-/// posts; repeated failures stop the arm. A snapshot this run
-/// did not refresh is stale: the acting stage skips it, like
-/// classification does, so a refresh outage for an instance
-/// never leaves last run's signals driving an action. The stage
-/// dispatches from the actionable list (see
-/// `ReviewQueue::actionable_prioritized`): targets run in
-/// effective-priority order, and a record still in its self-filed
-/// cooldown is never acted on — the cooldown is a timer before
-/// the reviewer acts. Records already actioned still re-scan:
-/// their skip/adopt accounting is re-verification, not a new
-/// action. The stage takes the assignment lock on each record
-/// before the server act (`lock_record`, executor `reviewer`)
-/// and releases it once the outcome is recorded, mirroring the
-/// dispatcher's queue-item locking: a record locked by another
-/// executor is skipped, never stolen. Stale record locks are
-/// reclaimed once per pipeline run, before the stages
-/// (`reclaim_for_cycle`).
-//
-// The arm drivers take their inputs flat, like the other drivers
-// here; the budget and the freshness token push this one past
-// clippy's argument count.
+/// Request changes on records on one instance arm decided
+/// `request-changes`. Stale verdicts (stored vs re-derived) skip.
+/// Binding re-checks on a fresh re-read; mismatch, missing
+/// binding, failed read or no-longer-open fails closed. Changes
+/// already requested skip, adopting ours (acting identity, pinned
+/// head, this body) into history. Authority is verified: an
+/// outstanding asked review, direct or via proven team/group
+/// membership; failed membership read fails closed. A recorded
+/// fingerprint skips. Gitea pins the fresh head, OBS passes no
+/// pin. After posting, the review verifies on the pinned head:
+/// definite mismatch escalates, failed re-read records nothing.
+/// Shared budget caps and paces; repeated failures stop the arm.
+/// Unrefreshed snapshots skip; dispatch is priority-ordered,
+/// cooldown records never act, records lock before acting and
+/// another executor's lock skips.
+// The arm drivers take their inputs flat; the budget and the
+// freshness token push this one past clippy's argument count.
 #[allow(clippy::too_many_arguments)]
 pub fn request_changes_on(
     source: &dyn PullRequestSource,
@@ -1377,61 +1344,21 @@ pub(crate) fn select_fresh_approval<'a>(
         })
 }
 
-/// Start trivial-fix grace periods on the records on one
-/// instance arm whose decided action is `accept-trivial`. Each
-/// record's verdict is re-derived from its snapshot and the
-/// ruleset: a record whose stored verdict no longer matches the
-/// re-derived one is stale (the ruleset changed since
-/// classification) and is skipped, never acted on. The pull
-/// request is re-read right before acting: only an Open request
-/// with the exact recorded binding gets a comment, so a head or
-/// base change or a close between classify and post produces a
-/// stale verdict, never a stale comment. The grace tier is
-/// resolved from the authority indexes
-/// (`maintainers(project, package)` and
-/// `project_maintainers(project)`): an expanded package login
-/// missing from the expanded project logins is the package tier
-/// (7 days), every expanded package login also an expanded
-/// project login with non-empty expanded project logins is the
-/// project tier (3 days), and empty expanded login lists are
-/// the factory tier (1 day); a failed maintainer read fails
-/// closed and the item is skipped. On Gitea the tier resolves
-/// from the target repo's `_maintainership.json` (see
-/// `resolve_grace_tier_gitea`). A re-run acts only
-/// on change: a comment already recorded for the current
-/// fingerprint is skipped, and a comment already on the server
-/// is adopted into the action history instead of posted again —
-/// but only when it is ours (posted by the acting identity,
-/// carrying the `freshcrab triage:` marker, top-level). The
-/// adoption match is a prefix match on the full body, grace line
-/// included: the grace line carries the tier and days, resolved
-/// from a live read, so a posted comment carrying an older tier
-/// is not adopted — a fresh comment posts with the current
-/// duration instead of seeding a grace the owner was never told.
-/// A grace already running for the
-/// current content fingerprint is never restarted; a content move
-/// starts a fresh grace. The stage takes the assignment lock on
-/// each record before the server act (`lock_record`, executor
-/// `reviewer`) and releases it once the outcome is recorded,
-/// mirroring the dispatcher's queue-item locking: a record
-/// locked by another executor is skipped, never stolen. Stale
-/// record locks are reclaimed once per pipeline run, before
-/// the stages (`reclaim_for_cycle`). A snapshot this run did not
-/// refresh is stale: the acting stage skips it, like
-/// classification does, so a refresh outage for an instance
-/// never leaves last run's signals driving an action. The stage
-/// dispatches from the actionable list (see
-/// `ReviewQueue::actionable_prioritized`): targets run in
-/// effective-priority order, and a record still in its self-filed
-/// cooldown is never acted on — the cooldown is a timer before
-/// the reviewer acts. Records already actioned still re-scan:
-/// their skip/adopt accounting is re-verification, not a new
-/// action. The shared action budget caps the run and paces the
-/// posts; repeated failures stop the arm.
-//
-// The arm drivers take their inputs flat, like the other drivers
-// here; the budget and the freshness token push this one past
-// clippy's argument count.
+/// Start trivial-fix grace periods on records decided
+/// `accept-trivial`. Stale verdicts skip; only an Open request
+/// with the exact recorded binding gets a comment. Grace tier
+/// resolves from authority indexes: package 7 days, project 3,
+/// factory 1; failed maintainer read fails closed. Gitea resolves
+/// from `_maintainership.json`. A recorded fingerprint skips; an
+/// existing server comment adopts only when ours and prefix-
+/// matching the full body including the grace line, so an older
+/// tier posts fresh instead of seeding an untold grace. A running
+/// grace for the fingerprint never restarts; a content move
+/// starts fresh. Records lock before acting; unrefreshed
+/// snapshots skip; priority order, cooldown never acts; shared
+/// budget caps and paces, repeated failures stop the arm.
+// The arm drivers take their inputs flat; the budget and the
+// freshness token push this one past clippy's argument count.
 #[allow(clippy::too_many_arguments)]
 pub fn accept_trivial_on(
     source: &dyn PullRequestSource,
@@ -2034,57 +1961,21 @@ pub(crate) fn act_follow_up_with_scan(
     )
 }
 
-/// Act on the records on one instance arm whose trivial-fix grace
-/// expired. Each record's verdict is re-derived from its snapshot
-/// and the ruleset: a record whose stored verdict no longer matches
-/// the re-derived one is stale (the ruleset changed since
-/// classification) and is skipped, never acted on. The pull request
-/// is re-read right before acting: only an Open request with the
-/// exact recorded binding gets a follow-up, so a head or base change
-/// or a close between classify and write produces a stale verdict,
-/// never a stale write. The approval is read from the same fresh
-/// snapshot: an Approved review by a named human approver
-/// distinct from both the acting identity and the submission
-/// author, with the review signal `approved` (no outstanding
-/// ask or changes-requested) — without it the item waits for
-/// the next run, never written. The write gate is likewise
-/// re-judged at write time (`follow_up_write_gate`): OCR
-/// state, embargo, and signal read errors as they stand now,
-/// not as they stood when the grace was seeded. The fresh diff is re-derived trivial-only:
-/// a diff that is no longer a changelog-only change is skipped,
-/// never written. The write goes through geectl's working-copy
-/// `commit` (see `follow_up_write_obs`): the changed files are
-/// read whole from the source package at the reviewed revision and
-/// written into a target checkout at the recorded target revision.
-/// On Gitea the write is the same landing through
-/// `follow_up_write_gitea`: the changed files read from the
-/// source repo at the recorded head commit into a checkout of
-/// the target package at the recorded base commit, proven to be
-/// the scmsync-backed target repo on the target branch before
-/// any file is written. The
-/// stage takes the assignment lock on each record before the server
-/// act (`lock_record`, executor `reviewer`) and releases it once
-/// the outcome is recorded, mirroring the dispatcher's queue-item
-/// locking: a record locked by another executor is skipped, never
-/// stolen. Stale record locks are reclaimed once per pipeline
-/// run, before the stages (`reclaim_for_cycle`). A snapshot this
-/// run did
-/// not refresh is stale: the acting stage skips it, like
-/// classification does, so a refresh outage for an instance never
-/// leaves last run's signals driving an action. The stage dispatches
-/// from the actionable list (see `ReviewQueue::actionable_prioritized`):
-/// targets run in effective-priority order, and a record still in its
-/// self-filed cooldown is never acted on — the cooldown is a timer
-/// before the reviewer acts. Records already actioned still re-scan:
-/// their skip accounting is re-verification, not a new action. The
-/// shared action budget caps the run and paces the writes; repeated
-/// failures stop the arm. A follow-up already recorded for the
-/// current fingerprint is never written twice; the grace is cleared
-/// once the write lands, so the record stops being a target.
-//
-// The arm drivers take their inputs flat, like the other drivers
-// here; the budget and the freshness token push this one past
-// clippy's argument count.
+/// Act on records whose trivial-fix grace expired. Stale verdicts
+/// skip; only an Open request with the exact recorded binding
+/// gets a follow-up. Approval must read from the fresh snapshot:
+/// Approved by a named human distinct from acting identity and
+/// author, signal `approved`; without it the item waits. The
+/// write gate re-judges at write time, and the fresh diff must
+/// still be trivial-only. Writes go through geectl working-copy
+/// `commit` on OBS, the same landing on Gitea after proving the
+/// scmsync target repo and branch. Records lock before acting;
+/// unrefreshed snapshots skip; priority order, cooldown never
+/// acts; shared budget caps and paces, repeated failures stop
+/// the arm. A recorded fingerprint never writes twice; grace
+/// clears once the write lands.
+// The arm drivers take their inputs flat; the budget and the
+// freshness token push this one past clippy's argument count.
 #[allow(clippy::too_many_arguments)]
 pub fn follow_up_trivial_on(
     source: &dyn PullRequestSource,

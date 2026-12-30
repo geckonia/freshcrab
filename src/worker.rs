@@ -1,71 +1,21 @@
-//! The update worker: drive one queued package through the update
-//! pipeline (branch, bump, build, validate, audit, file).
+//! The update worker: drive one queued package through branch,
+//! bump, build, validate and audit, following `worker/brief.md`
+//! (spec cleaning is the daemon's container step at collect, not
+//! an executor step). It resolves the branch project; for Factory
+//! it also resolves the devel project and re-checks dedup
+//! fail-closed at dispatch, while maintenance skips both and
+//! relies on geectl dedup at filing time. It builds the validated
+//! [`UpdatePlan`] with changelog rules enforced, and executes
+//! through the [`UpdateExecutor`]. A Leap entry routes by release:
+//! Gitea pull request for git-maintained releases, SLE-base
+//! packages to the SLE OBS incident arm with its proof chain
+//! judged live and filing escalated while unproven, anything else
+//! refused before any forge read. SLFO packages refuse with the
+//! feature-request redirect; unjudgeable membership escalates.
 //!
-//! The worker follows `worker/brief.md`. For one queue entry it:
-//!
-//! 1. resolves the devel project (via the OBS public API),
-//! 2. re-checks the deduplication rules (devel already has the version?
-//!    open SR already targets the package?) — the queue entry may be
-//!    stale, so the checks run again at dispatch time, fail-closed,
-//! 3. resolves the branch project (the per-submission branch
-//!    subproject the branch lives in: `home:{acting login}` — a
-//!    configured `home_project` is accepted only when it names
-//!    that same home — plus `:branches:<package>-<upstream
-//!    version>` — one subproject per submission, holding only that
-//!    one package; see `resolve_branch_project`),
-//! 4. builds the [`UpdatePlan`] — the structured, validated plan for
-//!    the update, including the one `.changes` entry and the SR
-//!    description — and enforces the changelog rules (a security entry
-//!    must name its CVE; see `docs/leap-and-cve.md`),
-//! 5. builds the [`SrPayload`](geectl::obs::SrPayload) for the submission,
-//! 6. executes the update steps through the [`UpdateExecutor`], and
-//! 7. files the SR through the [`ObsGateway`](crate::obs_gateway::ObsGateway)
-//!    (geectl's `SrFiling` behind it).
-//!
-//! A Leap entry takes a different path (`Worker::run_maintenance`):
-//! the forge is routed by release (`Target::maintenance_route`, one
-//! helper shared by the filing and the executor's branch step) — a
-//! Gitea pull request for a git-maintained release (the pool repo
-//! and fix branch name the target), and NotMaintained for anything
-//! else, refused before any forge read; no Leap release routes
-//! to an OBS incident. Before the filing, the SLE/SLFO membership
-//! of the package in the Leap target is consulted (geectl's
-//! `sle_membership` leaf). An SLFO package refuses with the
-//! feature-request redirect named. An SLE-base package takes the
-//! SLE OBS incident arm: SLE 12/15 are supported and still use
-//! OBS Maintenance workflows, so Leap 15.6 reaching end-of-life
-//! removes Leap's use of the arm, not the arm's merit. The arm
-//! judges its proof chain live — the server-recorded
-//! `OBS:UpdateProject` of the SLE project, then exactly one
-//! maintained instance on that proven update project — and
-//! escalates while the incident's maintenance target has no
-//! proven source, never falling back to the community Leap
-//! route. An unjudgeable membership escalates. There is no devel
-//! project, no devel-version check, and no open-SR check on that
-//! path — the open-pull-request dedup lives in geectl's filing
-//! path.
-//!
-//! The update steps themselves (branch, bump, OBS build, rpmcrab,
-//! adversarial audit) are performed by the executor; spec cleaning
-//! is not an executor step — the daemon runs it at collect in the
-//! configured container image and judges it as a gate leg, so no
-//! executor performs or attests it. Only the
-//! [`DryRunExecutor`] is shipped: in dry-run it logs the would-do steps
-//! and returns `Planned`; in live mode it refuses, so an SR is filed
-//! only on a plan that was actually executed. The live executor (the
-//! agent/CI step, per `worker/brief.md`) is the remaining work. Filing a
-//! live SR for an update that never happened would file a bogus request,
-//! so the pipeline stops and escalates instead.
-//!
-//! Dry-run / live boundary: external steps go through
-//! `DryRun::allow`, state mutations through the shadow state
-//! gate. In dry-run the worker logs the full plan and the exact
-//! SR payload and files nothing; the shadow queue entry stays
-//! `pending`. In live mode (only reachable with a live executor)
-//! the worker records the gate run for the completed plan and hands
-//! the filing to the submitter queue (`ReadyToFile`): the worker
-//! never files inline. The submitter files it, after re-checking
-//! the gate stamp for the filing's exact tree.
+//! In dry-run the worker logs the plan and exact payload and
+//! files nothing. Live, it records the gate run and hands the
+//! filing to the submitter queue; the worker never files inline.
 
 use crate::abi_symbols::{
     MAX_JUDGED_SONAMES_PER_BINARY, MAX_LEG_DOWNLOAD_BYTES, MAX_LEG_EXTRACTED_BYTES,

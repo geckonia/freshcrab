@@ -1,77 +1,33 @@
 //! Build-cycle gate leg: a submission must not close a build
-//! dependency cycle in its target project.
+//! dependency cycle in its target project. The target project's
+//! solver-resolved graph is judged with the submitted package's
+//! outgoing edges replaced by the submission's; a cycle is a strongly
+//! connected component of more than one package, or a self-dependency.
 //!
-//! The daemon reads the target project's solver-resolved build
-//! dependency graph (`_builddepinfo` through geectl's typed
-//! `dependson` leaf) and the submitted package's own resolved
-//! dependencies from the candidate branch project, then judges
-//! the graph with the submitted package's outgoing edges
-//! replaced by the submission's. A cycle is a strongly
-//! connected component of more than one package, or a package
-//! depending on itself.
-//!
-//! Only a cycle containing the submitted package judges the
-//! submission, and only when the submission closes or enlarges
-//! it: a component already present in the target graph before
-//! substitution that the submission keeps or shrinks is
-//! pre-existing and does not block an unrelated update to one
-//! of its members. A cycle
-//! the submission does close passes only when every member is
-//! allowlisted together — the cycle is a subset of one
-//! allowlist entry. One allowlisted member never masks the
-//! rest (the any-member masking in the staging checker this
-//! leg replaces). The allowlist is operator config
-//! (`build_cycle_allowlist:` in config.yaml, validated at load
-//! by `crate::config::validate_build_cycle_allowlist`), empty
-//! by default: an intentional new cycle — a bootstrap cycle
-//! is the real case — fails the gate until the operator names
-//! the whole cycle in config, an explicit human decision that
-//! needs no code change or redeploy, only a config edit the
-//! next cycle reloads. A malformed or dead entry (duplicate
-//! member or entry, an entry contained in another) fails
-//! config load, never silently exempts nothing.
-//!
-//! Fail-closed bounds, stated: an empty graph, a duplicate or
-//! empty package name, and an empty dependency token are
-//! Unknown, never Pass. A dependency token claimed as a
-//! subpackage by two graph packages — the flavour packages
-//! of one source each claiming its `-debugsource` is the
-//! real shape — resolves to every claimant: an
-//! over-approximation whose extra edges can only add a
-//! cycle, never hide one, so a no-cycle Pass and an
-//! allowlisted-cycle Pass stand, and a Fail stands when no
-//! ambiguous edge is internal to the after-cycle. An
-//! ambiguous edge internal to that cycle downgrades the
-//! Fail to Unknown — the true edge may leave the component
-//! — and one internal to the before-cycle downgrades a
-//! pre-existing-subset Pass to Unknown, since the apparent
-//! pre-existing cycle may be the over-approximation masking
-//! a cycle the submission closes. A candidate subpackage
-//! or alias claiming a token another package owns is
-//! Unknown, except a claimant that is a flavour of the
-//! submitted package (its name's base before `:` is the
-//! submitted name, or its source is) counts as the
-//! submission's own.
-//! A dependency token naming no graph package and no
-//! subpackage is an external leaf — it has no outgoing edges
-//! in the judged project graph, so no cycle returns through
-//! it inside this cell; a path back through another project's
-//! graph is outside the judged cell and no claim is made over
-//! it. The judged cell is deliberately one cell: the target
-//! project's `standard` repository on `x86_64` (see the worker
-//! wiring). Other repositories and architectures are not
-//! judged by this leg, and no claim is made over them: an
-//! arch-conditional cycle that exists only on, say, aarch64
-//! passes this leg when a non-empty x86_64 graph is readable.
-//! When no non-empty x86_64 graph is readable at all — an
-//! aarch64-only instance carries no such cell — the same
-//! repository on aarch64 is judged instead, target graph and
-//! candidate entry from one arch, never pooled, a partial
-//! aarch64 read judging under the same partial discipline. A
-//! readable non-empty x86_64 graph stands even beside an
-//! unread one and even when its candidate entry cannot be
-//! read: that failure stays Unknown, never swapped for the
-//! other arch.
+//! Only a cycle containing the submitted package judges it, and only
+//! when the submission closes or enlarges it; a pre-existing cycle it
+//! keeps or shrinks does not block. A closed cycle passes only when
+//! every member is allowlisted together in one
+//! `build_cycle_allowlist:` entry (empty by default, validated at
+//! config load; a malformed or dead entry fails load). Empty graph,
+//! duplicate/empty package name, or empty token is Unknown, never
+//! Pass. A token claimed as a subpackage by two graph packages
+//! resolves to every claimant (an over-approximation: extra edges
+//! can add, never hide, a cycle); an ambiguous edge internal to the
+//! after-cycle downgrades Fail to Unknown, and one internal to the
+//! before-cycle downgrades a pre-existing-subset Pass to Unknown. A
+//! candidate subpackage or alias claiming another package's token is
+//! Unknown, except a flavour of the submitted package counts as its
+//! own. A token naming a known subpackage resolves to its owner in
+//! the before graph, but in the after graph stale subpackages of the
+//! replaced package do not resolve (only candidate subpackages name
+//! the submission), so such a token, like one naming neither a graph
+//! package nor a subpackage, is an external leaf there with no
+//! outgoing edges. The judged cell is the target project's
+//! `standard` repo on x86_64, falling back to aarch64 only when no
+//! non-empty x86_64 graph is readable; arches are never pooled, and
+//! a readable x86_64 graph is never swapped for the other arch when
+//! its candidate entry is unreadable (Unknown).
 
 use crate::gates::CheckOutcome;
 use geectl::obs::PackageDeps;

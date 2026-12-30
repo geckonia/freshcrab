@@ -869,69 +869,27 @@ pub(crate) fn rearm_workdir_watchdog(
     }
 }
 
-/// Collect finished live-executor runs:
-/// entries with a spawn record whose container finished, crashed,
-/// or went stale are finished here, before `reclaim_for_cycle`
-/// reclaims stale locks — a collected entry's lock clears with
-/// its routing, so reclaim must never see it first. Only live
-/// mode collects: dry-run and report-only runs leave parked runs
-/// alone (the call site gates on that).
+/// Collect finished live-executor runs before `reclaim_for_cycle`
+/// reclaims stale locks; only live mode collects. Per spawned
+/// entry: Muse runs follow handover state plus heartbeat
+/// freshness (`failed` crashes; `collected` returns at once,
+/// already routed; an unattested `revoked` parks per attestation
+/// state, escalating past the window; a completion is
+/// trusted only once the watcher marked the pair `completed`; no
+/// completion with a fresh lock or live unclaimed request parks,
+/// stale or over backstop crashes). Inspect error parks with a
+/// heartbeat inside `max_run_secs`, escalates past it. Running
+/// stale or over backstop is killed then crashes, except drain
+/// modes never kill and park bounded; kill failure parks bounded.
+/// Exited non-zero crashes. Exited 0 or gone validates the
+/// completion: valid collects, routes, clears spawn, then commits
+/// metered spend; invalid crashes.
 ///
-/// The state machine, per spawned entry:
-/// - Muse: no container to inspect — the state machine is the
-///   handover state plus heartbeat freshness: a `failed`
-///   handover takes the crash path; `collected` stays parked
-///   without a heartbeat; `revoked` without a watcher-attested
-///   completion parks without a heartbeat — reclaim clears the
-///   spawn and requeues a fresh run when no completion sidecar
-///   is present and the attestation window has run out, and
-///   parks the entry with its spawn record when one is, keeping
-///   the collect path for the attestation to come; past the
-///   window an unattested completion escalates for triage
-///   instead of parking forever, with its evidence kept; a
-///   `revoked` handover the watcher already attested files
-///   through the normal completed path, and only the
-///   attested-pair race (the presence check saw the attested
-///   pair but a fresh read no longer shows it) escalates for
-///   triage; otherwise a completion present validates (a sidecar
-///   is only trusted once the watcher marked the pair
-///   `completed`); no completion with a fresh lock parks, with
-///   a stale lock or over the backstop takes the crash path — unless the handover is a live, unclaimed request (still `requested` with a fresh watcher marker), which parks like the fresh case: the watcher is about to claim it, and the reclaim that follows preserves it the same way.
-/// - inspect error: leave parked, log loudly, and heartbeat
-///   the lock so reclaim does not clear the spawn while the
-///   container may still mutate the branch — only inside the
-///   `max_run_secs` backstop; past it the park escalates for
-///   triage with the spawn kept (see `park_or_escalate`, which
-///   bounds every heartbeat park the same way); a running
-///   container that is fresh and within its backstop: leave
-///   parked.
-/// - running + stale (no progress for the worker limit) or over
-///   `max_run_secs`: kill, then the crash path — except in the
-///   drain modes (kill switch / report-only), which never kill:
-///   the entry parks bounded like the inspect-error path
-///   (heartbeat inside the backstop, escalate past it); a kill failure
-///   leaves the entry parked, heartbeating the lock like the
-///   inspect error — bounded by the same backstop, past which
-///   the park escalates instead.
-/// - exited non-zero: the crash path directly.
-/// - exited 0, or gone (`--rm` already removed the container):
-///   read + validate the completion file; a valid completion
-///   runs `Worker::collect`, routes the outcome, clears the
-///   spawn, and only then commits the metered spend; an
-///   unreadable or invalid completion takes the crash path.
-///
-/// The crash path synthesises a `Stuck` handoff (the agent died
-/// without attesting its steps) and routes it like dispatch does,
-/// with the agent log as the evidence pointer. The metered
-/// estimate stands on a crash: without a validated completion
-/// there is nothing to replace it with.
-///
-/// The spawn record clears before routing, and the routing save
-/// inside route() lands the routed + cleared state in one save —
-/// a routing failure on a later entry aborts the collect loudly,
-/// but the entries already routed stay routed (and their spend
-/// stays recorded exactly once). A filing the cap stops stays
-/// parked with its spawn for the next cycle.
+/// The crash path synthesises a `Stuck` handoff with the agent log
+/// as evidence; the metered estimate stands. Spawn clears before
+/// routing so routed+cleared persist in one save; a later entry's
+/// routing failure aborts loudly with earlier entries routed and
+/// spend recorded once. A cap-stopped filing stays parked.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_finished_runs(
     queue: &mut Queue,
@@ -2487,7 +2445,8 @@ pub(crate) fn record_run_metrics(
     }
 }
 
-// Atomic replacement changes the inode. Bind to the configured destination, never a queue-supplied path.
+// Atomic replacement changes the inode. Bind to the configured destination, never a
+// queue-supplied path.
 pub(crate) fn check_collection_ledger(observer: &Observer, key: &str) -> Result<(), String> {
     let Some((bound, _)) = key.split_once(':') else {
         return Err("pending collection requires the original budget ledger".into());
@@ -2892,69 +2851,23 @@ pub(crate) fn route_collected_outcome(
     }
     Ok(true)
 }
-/// Route one collected outcome and clear the spawn record before
-/// the routing save lands, so the routed + cleared state persists
-/// in a single save: a crash or save failure between a route
-/// save and a later clear save would leave a routed-but-spawned
-/// entry behind, and re-collecting it would rebuild the crash
-/// handoff with attempt+1 and escalate instead of parking stuck.
-/// The router never reads the queue's spawn record (it routes the
-/// snapshot entry), so clearing first changes nothing it sees.
-/// On a routing failure the spawn rolls back only when routing
-/// failed before mutating — a Started/Planned/AuthRejected-style
-/// early error, where the stored entry is unchanged: the route
-/// never landed, so the entry must stay collectable next cycle.
-/// When routing mutated the entry and then its save failed, the
-/// in-memory entry is already routed; restoring the spawn would
-/// re-create routed+spawned, and the cycle-end rescue would
-/// persist it for the next collect to re-collect (duplicate
-/// decision, attempt bump via fingerprint match, and — for a
-/// ReadyToFile outcome — a second cap reservation). The one-shot
-/// path has no rescue save: it aborts without saving, so disk
-/// keeps the unrouted+spawned state for a clean retry. A
-/// non-save failure after a mutation — the cap reservation
-/// failing after the verdict recorded — likewise keeps the
-/// cleared spawn: the entry carries a verdict but no filing, and
-/// the next dispatch drives it, not the next collect. The
-/// rollback decision compares the stored entry against its
-/// post-clear snapshot, so it holds whatever the failure was, not
-/// just the outcome being routed: the spawn record and
-/// `updated_at` are excluded, since the clear itself takes the
-/// spawn and stamps the time. Comparing against the pre-clear
-/// snapshot would misread the clear itself as a routing
-/// mutation: the clear also takes `revoked_at`, so with a
-/// persisted revocation timestamp a router error before any
-/// mutation looked like a routed change and lost the spawn.
-/// The rollback restores the spawn together with the original
-/// `revoked_at` (see `Queue::restore_spawn_for`):
-/// `record_spawn_for` alone clears it, which would restart the
-/// attestation window instead of keeping its deadline.
-/// For non-journaled runs, the timing samples and reported rpmcrab
-/// counters record once per retained clear: the
-/// spawn-to-collect dwell records here on the clear, and the
-/// worker run and the counters record from the completion when
-/// the collect carries one (the crash handoff has none, and a
-/// merge-Escalated outcome without a converted completion
-/// likewise carries no run to time and no counters to count) —
-/// in the caller after the routing save lands on the normal
-/// route, and here on a routing failure after mutation, where
-/// the retained clear makes the run uncollectable and the
-/// caller exits on the error. Every collect path that clears a
-/// spawn flows through this function, so the dwell records
-/// once per run on the normal route, the None-completion
-/// route, and the crash handoff alike, and the worker run and
-/// counters once per run whenever a completion is carried —
-/// including that routing failure, which keeps the spawn
-/// cleared for the rescue to persist — and never on a
-/// cap-stopped collect (which returns before this function
-/// runs) or a rolled-back one (the spawn is restored, so the
-/// next cycle re-collects the run and records then). The
-/// metered spend never records here: it
-/// commits only in the caller, after the routing save lands. The
-/// samples end at collection: the dwell reads a fresh timestamp
-/// at the recording point, not the pipeline-start clock the caller
-/// passes for its decisions, so discovery and delta watch between
-/// pipeline start and collection count toward the run's dwell.
+/// Route one collected outcome, clearing the spawn record before
+/// the routing save so routed+cleared persist in one save; the
+/// router reads the snapshot entry, not the spawn record. On
+/// routing failure the spawn rolls back only when routing failed
+/// before mutating; after a mutation the clear stands, since
+/// restoring it would re-collect a routed entry. The decision
+/// compares the stored entry to its post-clear snapshot (spawn
+/// and `updated_at` excluded), and rollback restores the original
+/// `revoked_at` with the spawn, keeping the attestation deadline.
+///
+/// Timing samples and rpmcrab counters record once per retained
+/// clear: dwell here, worker run and counters from the completion
+/// when carried — in the caller after the routing save, or here
+/// on a post-mutation routing failure. Never on cap-stopped or
+/// rolled-back collects. Metered spend commits only in the
+/// caller, after the routing save. Dwell ends at a fresh
+/// collection timestamp, not the pipeline-start clock.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn route_and_clear_spawn(
     queue: &mut Queue,
@@ -2974,7 +2887,8 @@ pub(crate) fn route_and_clear_spawn(
         .find_for_target(&entry.target, &entry.package, &entry.instance)
         .cloned()
         .map(|mut live| {
-            // Undo staged OCR evidence without undoing a cancellation reconciled since the snapshot.
+            // Undo staged OCR evidence without undoing a cancellation reconciled since
+            // the snapshot.
             if live.blocked_ocr.is_some() {
                 live.blocked_ocr.clone_from(&entry.blocked_ocr);
                 live.ocr_verdict.clone_from(&entry.ocr_verdict);

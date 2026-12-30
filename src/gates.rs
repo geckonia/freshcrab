@@ -1,170 +1,45 @@
-//! Daemon pre-submit gates: the packaging skill's
-//! `gate.sh` check list and stamp semantics, reimplemented as
-//! daemon-side checks recorded in the single queue store.
+//! Daemon pre-submit gates: the packaging skill's check list and
+//! stamp semantics as daemon-side checks recorded in the queue
+//! store. This module defines the checks, evaluates a run into a
+//! verdict, and records it against the entry's `GateStamp` through
+//! the queue API; the queue area owns all record fields. The Cargo
+//! geectl requirement is the floor: older geectl lacks leaves the
+//! gate consumes, and running without them would silently lose
+//! coverage.
 //!
-//! What transfers is the check list and the exact-tree binding;
-//! what does not transfer is the shell / `osc`-CLI / local-state
-//! execution shape. The checks run in the daemon (the worker that
-//! owns each check records its outcome here); this module defines
-//! the checks, evaluates a run into a verdict, and records the
-//! verdict against the entry's [`GateStamp`](crate::queue::GateStamp)
-//! through the existing `QueueEntry` API (`record_gate_green`,
-//! `record_gate_review`, `record_gate_build`, `record_gate_rpms`,
-//! `drop_gate_stamp`) — it reimplements none of that. The queue
-//! area owns all record fields; this module computes verdicts and
-//! the daemon core wires them into the store.
+//! [`GateCheck::all`] is the single-source inventory (23 red-able
+//! checks plus non-red `parse-surface`, `changes-range`,
+//! `abi-symbols`); counts derive from it, never a second hand-kept
+//! list. `changes-patches` is not a gate check: the patch-mention
+//! rule is judged by `geectl changelog validate`, which also
+//! judges history insertion-only against the target snapshot.
+//! Verdicts are daemon-computed from the exact checked tree, never
+//! worker-attested: validators, source-policy, spec-cleaner, OBS
+//! build state, branch attestation, the adversarial grader and
+//! spec-notices are proven by the daemon or read UNJUDGED when
+//! unavailable. Legs the daemon does not judge itself (`target`,
+//! `skill-scripts`, inferred build/spec legs) are attested, never
+//! proven; unattested or unresolved reads Unknown and stamps
+//! nothing. `ownership` requires a live holder per effective role
+//! for a package new to Factory. Only a run where every red-able
+//! check passed is GREEN; Unknown, Skipped, Note or unrecorded
+//! leaves it UNJUDGED. Provenance travels with every outcome: a
+//! GREEN run with attested checks stamps `attested`, never
+//! `proven`.
 //!
-//! Geectl floor: the gate consumes leaves only the required
-//! geectl carries — the `changelog validate` target args
-//! ([`validate_changelog_snapshots`]) and the `pull-request submit` leaf
-//! the pool route files through — so the Cargo requirement is
-//! the floor and cargo refuses anything older. An older geectl
-//! has no
-//! patch-mention check and no submit leaf, and running the gate
-//! without them would be a silent coverage loss. The build
-//! enforces the floor (the leaves do not exist in older geectl);
-//! the runtime capability surface is a geectl item (G-193-1),
-//! not this module.
+//! Listing-judged legs judge the effective listing: the proven
+//! expanded tree of a linked or serviced branch when present, else
+//! the plain listing; a linked plain listing with no proven
+//! expansion is Unknown, never judged partial. Spec cleaning is
+//! daemon-computed in the configured container image over the exact
+//! snapshot specs; no worker variant cleans, and an unavailable
+//! step is Unknown, never a host tool or attested fallback.
 //!
-//! The check list is the skill's 15 red-able checks, in `gate.sh`
-//! order — `target`, `tracked`, `skill-scripts`, `parse-surface`
-//! (a note, never red), `source_validator`, `download_files`, `rpmspec`,
-//! `prep`, `spec-cleaner`, `changelog-validate`,
-//! `changes-range` (note only), `build-summary`, `spec-notices`,
-//! `spec-header`, `spec-comments`, `patch-tags`,
-//! `source-binaries` — plus eight daemon-side checks,
-//! `branch-attestation`, `adversarial-audit`, `build-cycle`
-//! (the submission must not close a build dependency cycle
-//! in its target project; see `crate::build_cycle`), `rdeps`
-//! (the submission must not drop a binary/subpackage name
-//! other packages still build-require; see `crate::rdeps`),
-//! `ownership`, `soname-abi`, `duplicated-binaries` and
-//! `installcheck`, plus the daemon-side warning leg
-//! `abi-symbols` (exported symbols removed under a retained
-//! soname; see `crate::abi_symbols`). Twenty-three red-able
-//! checks in all, twenty-six with the three non-red ones
-//! (`parse-surface`, `changes-range`, `abi-symbols`): a Note
-//! or Unknown on a red-able leg would read UNJUDGED and
-//! block filing, so the warning leg is non-red-able like
-//! the two notes. The inventory is single-source: [`GateCheck::all`]
-//! is the list and [`GateCheck::red_able_count`] derives the
-//! count from it, so a leg landing after this one recounts
-//! by adding its variant and list entry — only the prose
-//! number here recounts by hand; the stamp-length and
-//! inventory expectations derive from the list, never a
-//! second hand-kept count.
-//! Three checks are absent from the inventory, and the inventory
-//! is pinned to the merged skill state: `changes-patches` is
-//! not a gate check — the patch-mention rule is rule V4
-//! (`patches-mentioned-in-changelog`)
-//! of `geectl changelog validate`, judged by that leaf with target
-//! args (see [`validate_changelog_snapshots`]). `source-binaries`
-//! is daemon-computed over the exact branch listing: a committed
-//! or service-generated prebuilt binary artifact in the sources
-//! reddens the run, except exact file names the package's
-//! `source_binaries_allow:` override lists; a proven pass
-//! records the stamp's separable RPM-check sub-record
-//! (`record_gate_rpms_stamped`) with
-//! proven provenance. The listing scan judges artifact names in
-//! the exact tree; bytes inside source archives are not daemon
-//! evidence and no claim is made over them.
-//! `changes-guard` and `changes-entry` have no plan-entry match
-//! to judge: the executor generates the real `.changes` entry
-//! from upstream (`geectl changelog generate`, TODO filled in),
-//! so it cannot match a generated template entry — `geectl
-//! changelog validate` over the branch snapshot is the only
-//! changelog gate, and that leaf judges the history
-//! insertion-only against the target snapshot: an older entry
-//! edited, re-headed or removed refuses the gate, while a
-//! defect in untouched frozen history stays scoped out. Gate
-//! verdicts are daemon-computed from the
-//! exact checked tree, never worker-attested: the daemon
-//! recomputes the source validators over the expanded listing
-//! view (service-generated files under their plain names, every
-//! spec read) beside the source-policy judge (`_service`
-//! modes, stray generated files; the registry remainder
-//! rules beside it)
-//! and the URL enforce comparison, runs the pinned
-//! spec-cleaner over every spec,
-//! reads OBS build state for `rpmspec`/`prep`/`build-summary`,
-//! and proves `branch-attestation` by the branch tree it read
-//! itself. The `adversarial-audit` leg is the daemon-run grader
-//! (see `crate::grader`): a separate container the daemon spawns
-//! over the exact checked tree, its verdict bound to the tree,
-//! pin identity, listing and staged snapshots by an evidence
-//! digest — a worker-attested GO never proves it, and an
-//! unavailable grader leaves the leg UNJUDGED. The
-//! `spec-notices` leg is likewise daemon-proven: the daemon
-//! downloads the built RPMs from the judged build cells and
-//! runs the pinned rpmcrab itself over them plus the branch
-//! specs from the verified snapshot, digested over the exact
-//! tree and the RPM bytes. The executor's reported counters
-//! prove nothing here — a fabricated clean claim stamps
-//! nothing — and an unavailable download or tool leaves the
-//! leg UNJUDGED, never an attested fallback.
-//! Legs the daemon does not judge itself are attested, never
-//! proven: `target` (the caller's resolved filing target),
-//! `skill-scripts` (the executor's attested skill-driven
-//! steps), passing `rpmspec`/`prep`/`build-summary` (inferred
-//! from the build state the daemon reads, not judged from the
-//! log), and passing `spec-header` / `spec-comments` /
-//! `patch-tags` (inferred from the spec-cleaner run, not
-//! judged separately); an unattested skill-scripts leg or an
-//! unresolved target reads Unknown with unknown provenance
-//! and stamps nothing, however clean the daemon legs read.
-//! `tracked` is proven from the daemon's config-scope read,
-//! or Unknown when no scope was supplied.
-//! `parse-surface` records a note with unknown provenance: the parse evidence
-//! the stamp carries is the `rpmspec` build-cell leg and the
-//! daemon spec-cleaner container over every spec in the snapshot, and the
-//! note claims no parse of every spec in the listing beyond
-//! The `ownership` leg judges a filing that would introduce a
-//! package to Factory: each of the devel package's effective
-//! bugowner and maintainer roles (package- and project-scoped
-//! owner entries) must carry at least one live holder — a
-//! `confirmed` person, or a group with an active member. One
-//! rule for persons and groups at every scope: dead holders
-//! beside a live one do not refuse, the same way inactive
-//! group members are ignored beside one active member, so a
-//! locked ancestor maintainer cannot red a well-owned filing.
-//! A role with no holder, or no live holder, refuses; a role
-//! whose holders could not be read and none read live is
-//! Unknown, never a pass. A package Factory already holds,
-//! and a maintenance filing, introduce nothing and pass.
-//! A gate that ends UNKNOWN-not-red (no verified snapshot, an
-//! unread spec in the listing, no settled build cell, the pinned
-//! tool unavailable) surfaces as "unjudged" and is never read
-//! as proven. Only a run in which every
-//! red-able check passed is GREEN: a red-able check that ends
-//! Unknown, Skipped, or Note — or that the run never recorded at
-//! all — leaves the run UNJUDGED, just as `gate.sh` reddens a
-//! skipped check instead of reading it green.
-//!
-//! Every check outcome carries its provenance (see
-//! `crate::provenance`): a Pass the daemon verified itself is
-//! `proven`, a Pass resting on an executor-attested step is
-//! `attested`. GREEN is the verdict; provenance is who stands
-//! behind it, and the stamp records both — a GREEN run with
-//! attested checks stamps `attested`, never `proven`.
-//!
-//! The exact-tree gate is the named replacement gate for the Leap
-//! `pool/` pull requests the reviewer queue leaves
-//! human-reviewed: a pool PR opens only with a GREEN build + PASS
-//! review for HEAD's exact tree and base, and the route opens or
-//! updates a PR and never merges.
-//!
-//! The pool route trusts no stamp this module builds:
-//! [`pool_route`] persists nothing, and its verdicts come only
-//! from the pool-stamp record the daemon core holds in the single
-//! store, read through [`pool_gate_input`]. The worker binds that
-//! record at filing time, when the filed base is resolved, via
-//! [`record_pool_stamp_from_gate`]: the gate stamp's verdicts
-//! (build GREEN for a `log`/`obs` kind, review PASS) for the
-//! stamp's exact tree, keyed by `pool_stamp_key` over that tree
-//! and the filed base. A `true` not read from the store record is
-//! caller misuse (see `PoolGateInput`). With no record for the
-//! tree and base, the route has no proof and reads NotReady — the
-//! gate stamp alone never authorizes a filing.
+//! The pool route trusts no stamp built here: verdicts come only
+//! from the store's pool-stamp record for the exact tree and filed
+//! base, bound at filing time. No record reads NotReady; the gate
+//! stamp alone never authorizes a filing. A pool PR opens or
+//! updates, never merges.
 
 use crate::config::DowngradeOverride;
 use crate::downgrade_policy::judge_downgrade;
@@ -1543,47 +1418,23 @@ pub(crate) fn snapshot_pairs(snapshot: &PackageSnapshot) -> Vec<(String, String)
         .collect()
 }
 
-/// Validate a `.changes` entry from snapshots the caller read
-/// through the gateway (no worktree): the branch snapshot against
-/// the filing target's snapshot, or no target when the target
-/// carries no package yet (a Gitea pool filing has no OBS target
-/// snapshot). The findings are scoped to the submission: the
-/// unscoped leaf judges the whole `.changes` file, so a defect in
-/// frozen history the submission did not touch — two tail entries
-/// sharing a timestamp, as in tmux — refuses the gate. The scoped
-/// report comes from geectl's registry validator
-/// ([`ChangelogValidator::report`]) judged with the caller's own
-/// options and expected references riding in the run context:
-/// identity, release list, entry count and expected CVE/bug
-/// references are all judged by that one run, and the daemon
-/// merges no second changelog run into it and reimplements
-/// none of the scoping. The one verdict the report defers is
-/// the downgrade: with a base to compare against, the
-/// upstream-releases OLDER finding defers to the version
-/// validator, so this leg judges it through the consumer
-/// policy over the validator's full-EVR judgement — a proven
-/// downgrade fails here once, under `version-downgrade`,
-/// unless the caller's options record it allowed (the
-/// recorded-override decision the worker resolved), an
-/// unjudgeable comparison reads Unknown, and a comparison
-/// that never ran against a present target reads Unknown
-/// too, never the whitelisted Pass below.
+/// Validate a `.changes` entry from gateway-read snapshots: branch
+/// against filing target, or no target when none exists yet.
+/// Findings are scoped to the submission via geectl's registry
+/// validator ([`ChangelogValidator::report`]) with the caller's
+/// options and expected references in the run context; the daemon
+/// merges no second run and reimplements no scoping. The deferred
+/// downgrade verdict is judged here through consumer policy over
+/// the full-EVR judgement: proven downgrade fails once under
+/// `version-downgrade` unless recorded allowed; unjudgeable, or
+/// never run against a present target, reads Unknown.
 ///
-/// The skipped-rule mapping differs from the directory form
-/// only in the whitelist: a report with no findings passes when
-/// the only skipped rule is upstream-releases and the local spec
-/// carries the planned version — the daemon cannot fetch the
-/// upstream release list (the plan carries the confirmed upstream
-/// version, not the list), so that rule always skips here, and
-/// the release-list comparison is the collector's already-done
-/// job (the version was confirmed against it before the plan was
-/// built). A tree at another version was never confirmed against
-/// the list, so the skip proves nothing about it. Any other
-/// skipped rule reads Note, never Pass: an unjudged rule is not a
-/// proven one. The skipped rules are named in the run log, never
-/// silently passed: a Pass here means no rule failed and nothing
-/// but the whitelisted rule skipped. An unreadable snapshot is
-/// the caller's Unknown, never a Pass.
+/// A clean report passes only when the sole skipped rule is
+/// upstream-releases and the spec carries the planned version
+/// (that rule always skips here; the collector already confirmed
+/// the version). Any other skipped rule reads Note, never Pass,
+/// and skipped rules are named in the run log. An unreadable
+/// snapshot is the caller's Unknown.
 pub fn validate_changelog_snapshots(
     local: &PackageSnapshot,
     target: Option<&PackageSnapshot>,
@@ -2210,51 +2061,24 @@ fn url_skip_is_pure(line: &str) -> bool {
     })
 }
 
-/// The `source_validator` outcome, computed by the daemon through
-/// geectl's typed validators — copyright holder, source files
-/// (the unmentioned-file rule), patches applied, byte content
-/// (empty/non-validating patch, encrypted/empty zip,
-/// signature verification against the package keyring over
-/// the evidence bytes), spec shape
-/// (`Name:`/`Version:` and the deprecated `rust-packaging`
-/// requirement) and the URL enforce
-/// comparison — beside the downgrade policy judgement, the
-/// signing delta guard (keyring/signature dropped or keyring
-/// material changed against the target refuses for human
-/// analysis; verification alone passes a dropped keyring
-/// vacuously), the stale-changes validator (a `.changes`
-/// naming no built (sub)package refuses; a rule the view
-/// cannot judge is unknown, never a pass), and the registry
-/// remainder rules, beside the source-policy judge (the
-/// validator's `_service` mode/stray judgement folded in),
-/// and the ingested Factory rules (keyring count,
-/// forbidden `%files` paths, `baselibs.conf` references,
-/// rust audit, Name/target), over the exact listing and
-/// snapshot. The downgrade leg judges
-/// the submitted EVR against the target EVR on every
-/// target kind, Factory included, through the consumer
-/// policy over the validator's full-EVR judgement: the
-/// registry validators run beside it here do not include
-/// the version-downgrade validator, whose verdict this
-/// leg renders itself so a recorded override authorizes
-/// its exact downgrade and an unjudgeable comparison
-/// reads Unknown rather than Fail. An error finding or a
-/// downgrade is Fail; warnings alone pass (the registry's own severity
-/// contract: a warning is reported, an error refuses). The
-/// changelog validator is the separate `changelog-validate`
-/// leg. A missing snapshot is Unknown, never Pass; so is a
-/// comparison that never ran or could not be judged — no
-/// target named, no base snapshot read, a malformed/missing
-/// deciding EVR input, a source-policy rule the evidence
-/// cannot judge, or a URL download no downloader fetched.
-/// The URL validator's pure skips (a non-http(s) URL, an
-/// unresolved macro, a service-generated tarball, a
-/// committed name with no md5) are its own contract, judged
-/// the same at filing; only a pending download reads
-/// Unknown here. The no-md5 skip is arm-wide on the Gitea
-/// arm, whose git listing carries blob SHAs, never md5s:
-/// URL enforce does not judge there, and the filing leg
-/// judges the download instead.
+/// The `source_validator` outcome, daemon-computed through
+/// geectl's typed validators (copyright, source files, patches,
+/// byte content and signature verification, spec shape, URL
+/// enforce) beside the downgrade policy, signing-delta guard,
+/// stale-changes validator, registry remainder rules,
+/// source-policy judge and ingested Factory rules, over the exact
+/// listing and snapshot. The downgrade leg renders its own verdict
+/// so a recorded override authorizes its exact downgrade and an
+/// unjudgeable comparison reads Unknown, not Fail. An error
+/// finding or downgrade is Fail; warnings alone pass. The
+/// changelog validator is the separate `changelog-validate` leg.
+///
+/// Missing snapshot, a comparison that never ran or could not be
+/// judged, an unjudgeable source-policy rule, or an unfetched URL
+/// download is Unknown, never Pass. The URL validator's pure skips
+/// are its own contract; only a pending download reads Unknown.
+/// On the Gitea arm (blob SHAs, no md5s) URL enforce does not
+/// judge; the filing leg judges the download instead.
 fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     let Some(local) = evidence.local else {
         return CheckOutcome::Unknown {

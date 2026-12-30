@@ -1,44 +1,19 @@
-//! Load and validate freshcrab configuration.
-//!
-//! The config file is YAML, but only the documented subset is supported
-//! (see `docs/runbook.md`): top-level `key: value` scalars (string,
-//! integer, boolean) and top-level `key:` followed by `  - item` string
-//! lists, plus the `observer:`, `planner:`, and `agent:` sections and the
-//! `package_overrides:` section (one nested map per package, with a `track:`
-//! map and `source_binaries_allow:` /
-//! `soname_removal_allow:` lists inside it). The file is
-//! parsed with noyalib; a lexical pre-pass (`check_subset_syntax`)
-//! rejects the YAML the subset never allowed (inline flow syntax,
-//! `0x`/`0o`/`0b` integers, leading-zero integers, YAML 1.1 booleans,
-//! anchors, tags, block
-//! scalars, document markers, quoted keys, indented lines outside a
-//! section), so a bad config still fails fast instead of being
-//! silently misread. noyalib 0.0.65 `ParserConfig::strict()`
-//! plus the `DenyAnchors`/`DenyTags` policies reject only
-//! anchors, custom tags and duplicate keys of the subset
-//! shapes — flow syntax,
-//! `0x`/leading-zero integers, YAML 1.1 booleans, core tags, block
-//! scalars, document markers, quoted keys and `key:value` lines are
-//! all still accepted —
-//! so the pre-pass stays until upstream can reject the subset shapes.
-//! The parsed tree is then validated by `validate` —
-//! the domain rules (OBS names, forges, prices, priority overrides,
-//! package overrides)
-//! are unchanged. Quoted escapes follow YAML (double-quoted
-//! escapes unescape and single-quoted `''` doubling unquotes),
-//! and a bare `null` or float is not read as a string (it is
-//! never a string in the subset). Shapes a lenient parser reads
-//! as literal strings are rejected instead: non-decimal
-//! integers (`0x10`), `+`-signed integers, YAML 1.1 booleans
-//! (`True`) and unbalanced quotes. The booleans are rejected
-//! even for string fields — the library reads them as
-//! booleans, so quote one (`"True"`) to load it
-//! as a string. An invalid non-decimal spelling (`0xZZ`) is not an
-//! integer, so it still loads as a string.
-//! A leading-zero integer (`010`) is refused by the pre-pass in
-//! every position: YAML reads it as a string, and the subset
-//! allows neither reading. Such values fail fast like any other
-//! invalid value.
+//! Load and validate freshcrab configuration. Only the documented
+//! YAML subset is supported (see `docs/runbook.md`): top-level
+//! scalars and string lists, the `observer:`/`planner:`/`agent:`
+//! sections, and `package_overrides:` nested maps. A lexical
+//! pre-pass (`check_subset_syntax`) rejects shapes outside the
+//! subset (flow syntax, non-decimal or leading-zero integers, YAML
+//! 1.1 booleans, anchors, tags, block scalars, document markers,
+//! quoted keys, stray indentation) so a bad config fails fast
+//! instead of being silently misread; the parser's strict mode
+//! alone accepts several of those, so the pre-pass stays. The
+//! parsed tree is then validated by `validate`. Quoted escapes
+//! follow YAML; a bare `null` or float is never a string; YAML 1.1
+//! booleans are rejected even for string fields (quote `"True"` to
+//! load it as a string), while an invalid spelling like `0xZZ`
+//! still loads as a string. A leading-zero integer is refused in
+//! every position.
 
 use crate::ident::{IdentityMembership, identity_reference, last_segment_package};
 use crate::releaser::ReleaserMode;

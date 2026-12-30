@@ -12117,7 +12117,8 @@ fn record_handoff_decision_rejects_mismatch_and_non_escalated() {
         )
         .is_err()
     );
-    assert_eq!(q.find("foo").unwrap().status, "escalated"); // Wrong fingerprint: the decision answers another unknown.
+    // Wrong fingerprint: the decision answers another unknown.
+    assert_eq!(q.find("foo").unwrap().status, "escalated");
     assert!(
         q.record_handoff_decision(
             "foo",

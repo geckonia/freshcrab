@@ -35991,7 +35991,9 @@ fn accept_trivial_on_adopts_server_comment() {
     let live_run = live();
     accept_queue(&path);
     let ruleset = shipped_ruleset();
-    // The adopted server comment is built from the graded snapshot the queue carries: triage bodies render validator evidence, so the ungraded snapshot renders a different body and the arm would never adopt it.
+    // The adopted server comment is built from the graded snapshot the queue carries:
+    // triage bodies render validator evidence, so the ungraded snapshot renders a
+    // different body and the arm would never adopt it.
     let snapshot = graded_trivial_snapshot();
     let verdict = classify(&ruleset, &snapshot);
     let body = format!(

@@ -3025,7 +3025,8 @@ impl Queue {
             let reason =
                 "Hotfix review provenance missing or stale; recheck the review before retrying";
             if let Some(intent) = intent {
-                // Escalation retains the intent and names it. Keep the routed grade: the action may have landed.
+                // Escalation retains the intent and names it. Keep the routed grade:
+                // the action may have landed.
                 self.escalate_for_target(
                     target,
                     package,

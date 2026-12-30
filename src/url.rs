@@ -173,7 +173,8 @@ pub fn is_http_base(url: &str) -> bool {
 /// A leading-zero port spelling canonicalizes to its number
 /// (`:0443` keys like `:443`). Spellings it cannot parse — no
 /// `://`, a non-http(s) scheme, an empty authority, userinfo —
-/// key in trailing-slash-trimmed form, without canonicalization. The `url` crate does not cover this:
+/// key in trailing-slash-trimmed form, without canonicalization. The `url` crate does
+/// not cover this:
 /// WHATWG inserts `/` before an empty path (`https://host?Q=1`
 /// becomes `https://host/?Q=1`) and rejects non-numeric ports,
 /// while the dedup key keeps both spellings as written.

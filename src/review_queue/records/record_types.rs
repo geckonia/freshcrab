@@ -376,7 +376,8 @@ pub struct ReviewRecord {
     /// `action_history` (the action stages).
     #[serde(default)]
     pub action: Option<String>,
-    /// Why this record was escalated to a human, if it was. Persisted on the record, like the update queue's
+    /// Why this record was escalated to a human, if it was.
+    /// Persisted on the record, like the update queue's
     /// `escalation_reason`, so triage never depends on a captured
     /// run log. Records without an escalation carry None.
     #[serde(default)]
@@ -410,7 +411,8 @@ pub struct ReviewRecord {
     /// actions until re-escalated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation_revision: Option<String>,
-    /// The human decision on this item, if a human acted: `approved` | `declined` | `dismissed` (dismissed as
+    /// The human decision on this item, if a human acted:
+    /// `approved` | `declined` | `dismissed` (dismissed as
     /// not a queue item). A decision moves the record to
     /// `terminal`, so a re-run never re-escalates it.
     #[serde(default)]
@@ -995,46 +997,10 @@ impl ReviewRecord {
         }
     }
 
-    /// Refresh the server-derived head, review state, and check
-    /// state from a re-polled record, in both upsert branches:
-    /// the head moves whenever the poll carries one, and each
-    /// state moves only when its read happened (a non-empty
-    /// incoming state), carrying the SHA it was read at. A read
-    /// that did not happen leaves the stored verdict alone as a
-    /// verdict — except the asks: the incoming asks are
-    /// authoritative listing state, so they reconcile
-    /// independently of verdict freshness. An outstanding ask
-    /// dominates a stored approval, absence, or stale verdict —
-    /// including after a withdraw-then-re-request on the same
-    /// SHA and when the incoming head is unknown — and a verdict
-    /// read at an older head does not dominate an ask either,
-    /// because the ask is on the current head. Only a changes
-    /// request for the current head still dominates an ask (see
-    /// `collapse_reviews`). A withdrawn ask marks a stored
-    /// `asked_pending` stale instead: the request no longer
-    /// exists, but the current verdict is unknown. And a verdict
-    /// read at a head the poll has moved past reads `stale` —
-    /// it belongs to the old head, not the current one. A stored
-    /// state with no SHA — read before the field existed —
-    /// cannot be attributed to any head, so a known incoming
-    /// head marks it `stale` the same way: an unknown provenance
-    /// never reads as the current head's. The entries stay: they
-    /// carry their reviewed SHAs, so the stale verdict is
-    /// visible, not silently dropped. A missing incoming head
-    /// cannot prove a move, so a head move alone never marks
-    /// anything stale. An incoming state without a SHA falls
-    /// back to the incoming head — the poll reads both in the
-    /// same cycle. The refresh moves the review and check entry
-    /// lists out of `incoming` (leaving them empty there), so
-    /// call it before moving any other field out of the incoming
-    /// record.
-    /// Drop the recorded verdict, its stamp, and any pending
-    /// grade: they were graded for content the head/binding no
-    /// longer names, so they must never gate an act on the new
-    /// content. The one clearing shape every head/binding-move
-    /// path reads (poll upsert, direct detail; the upsert
-    /// binding-change reset clears the wider classification
-    /// beside it).
+    /// Drop the recorded verdict, stamp, pending grade and hold:
+    /// graded for
+    /// content the head/binding no longer names, they must never gate
+    /// an act on new content.
     pub(crate) fn clear_verdict_on_head_move(&mut self) {
         self.verdict = None;
         self.verdict_role = String::new();
@@ -1044,6 +1010,16 @@ impl ReviewRecord {
         self.hold = false;
     }
 
+    /// Refresh head, review and check state from a re-polled record:
+    /// head moves whenever carried, each state only when its read
+    /// happened, carrying its SHA. Incoming asks are authoritative
+    /// and reconcile independently: an outstanding ask dominates a
+    /// stored approval or stale verdict, only a current-head changes
+    /// request dominates an ask, and a withdrawn ask marks
+    /// `asked_pending` stale. A verdict read at an older or unknown
+    /// head reads `stale` once a known head moves past it; a missing
+    /// incoming head proves no move. Entries stay with their SHAs.
+    /// Review/check lists move out of `incoming`, leaving them empty.
     pub(crate) fn refresh_polled_review_state(&mut self, incoming: &mut ReviewRecord) {
         if !incoming.head.is_empty() {
             // A known head moving past the graded content drops

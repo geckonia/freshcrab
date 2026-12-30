@@ -1,50 +1,22 @@
-//! Repology collector (primary).
+//! Repology collector (primary). `GET /api/v1/project/<name>` returns
+//! packages with `repo`, `version`, `status`. The candidate is the
+//! highest version among `newest` entries, confirmed multi-source
+//! only when at least two distinct repos report it (`newest` is a
+//! max, not a consensus); a single repo falls through to agreement
+//! with another collector or the upstream check. With no `newest`
+//! entry, the highest release-status version (`unique`, `outdated`,
+//! `legacy`, `rolling`) is used; devel/incorrect/untrusted/ignored
+//! stay out.
 //!
-//! Repology aggregates package versions across hundreds of distros and
-//! upstreams. Endpoint: `GET /api/v1/project/<name>` returns a JSON array
-//! of packages with `repo`, `version`, and `status` (one of `newest`,
-//! `devel`, `unique`, `outdated`, `legacy`, `rolling`, `noscheme`,
-//! `incorrect`, `untrusted`, `ignored`).
-//!
-//! The collector takes the highest version (by RPM comparison) among
-//! entries with status `newest`, but only when at least two distinct
-//! repos report that version: `newest` is a max, not a consensus, so
-//! one inflated repo entry confirms only with another source. A single
-//! `newest` repo returns the candidate as not-multi-source, so the
-//! confirmation rule falls through to agreement with another collector
-//! or to the direct upstream check. When no entry is `newest`, it falls
-//! back to the highest version among release statuses (`unique`,
-//! `outdated`, `legacy`, `rolling`). Development, incorrect, untrusted,
-//! and ignored entries stay out.
-//!
-//! Rate limit: 1 request per second, a daily cap well under the
-//! ~1000/day block threshold, and a 429 block for the rest of the
-//! day — enforced by a shared limiter in the client
-//! (`RepologyClient`), never by callers, so no collection path can
-//! pace around it. When the API is unavailable, capped, or
-//! blocked, the daily database dump answers instead
-//! (`RepologyDump`): the dump is streamed and parsed, never
-//! restored to PostgreSQL. A lookup never starts that
-//! multi-GB download or scan by default — it answers only
-//! from the prefetched dump map and otherwise fails closed
-//! as deferred, and the daemon's background prefetch
-//! downloads and scans outside the poll cycle; only an
-//! operator-invoked one-shot check opts in to downloading
-//! inline. Every request identifies itself with a
-//! User-Agent linking to the project repository (see `crate::http`).
-//!
-//! Repology refuses that agent: any `User-Agent`
-//! containing the lowercase client name `freshcrab`, or a
-//! parenthesised URL, answers 403, while `outdated-check/1.0` and
-//! a Mozilla agent answer 200 from the same hosts. The agent is
-//! kept as-is — DistroWatch requires the corrected form, and
-//! Repology's own terms require a descriptive agent — so the API
-//! path is expected to 403 (which reads as
-//! [`HttpError::Forbidden`], blocks the API for the rest of
-//! the day like a 429, and falls back to the dump) and the
-//! dump is the live path until Repology unblocks the client
-//! name. Do not rename or re-case the client to dodge the
-//! block.
+//! Rate limiting (1 request/second, daily cap, 429 blocks the day)
+//! is enforced by the shared limiter in `RepologyClient`, never by
+//! callers. When the API is unavailable, capped or blocked, the
+//! daily dump answers from the prefetched map only; a lookup never
+//! starts the multi-GB download by default. Repology 403s our
+//! User-Agent (lowercase `freshcrab` / parenthesised URL); the agent
+//! is kept as-is for DistroWatch and Repology's own terms, so the API
+//! path is expected to 403, block for the day like a 429, and fall
+//! back to the dump. Do not rename the client to dodge the block.
 
 use crate::collectors::repology_dump::RepologyDump;
 

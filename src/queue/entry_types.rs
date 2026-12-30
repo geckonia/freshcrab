@@ -2772,7 +2772,8 @@ pub struct QueueEntry {
     /// Why this entry was escalated to a human, if it was. Persisted
     /// with the entry, so triage reads it from the entry, and so a
     /// re-run skips re-escalating the same update: an escalated entry stays
-    /// parked until a newer upstream version arrives. Queue files without an `escalation_reason` field load with `None`.
+    /// parked until a newer upstream version arrives. Queue files without an
+    /// `escalation_reason` field load with `None`.
     #[serde(default)]
     pub escalation_reason: Option<String>,
     /// When the entry was escalated (epoch seconds, like `updated_at`).

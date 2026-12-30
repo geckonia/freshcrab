@@ -1,51 +1,17 @@
-//! The `abi-symbols` warning leg: exported dynamic symbols
-//! removed under a soname the candidate still provides.
+//! The `abi-symbols` warning leg: exported dynamic symbols removed under a
+//! soname the candidate still provides. It complements `soname-abi`, which
+//! judges soname and symbol-version provides; an unversioned symbol dropped
+//! while the soname stays is invisible there. This leg compares exported
+//! defined dynamic symbols of candidate and previous builds per retained
+//! soname and arch, by name only, so version drops are not reported twice.
 //!
-//! Complement to `soname-abi` (`crate::gates::soname_abi_outcome`),
-//! which judges soname provides including symbol-version
-//! provides (`libfoo.so.1(V1)(64bit)`): an unversioned symbol
-//! dropped while `libfoo.so.1` stays is invisible there and
-//! breaks downstream binaries at load time. This leg compares
-//! the exported defined dynamic symbols of the candidate and
-//! previous builds per retained soname and architecture, by
-//! symbol name only — symbol versions stay the soname leg's
-//! surface, so a version drop is not reported twice.
-//!
-//! Warning only, never red: the leg is non-red-able like
-//! `parse-surface` and `changes-range`, because a Note or
-//! Unknown on a red-able leg reads UNJUDGED and blocks
-//! filing, which is stronger than a warning. Removed symbols
-//! record a Note naming the soname, arch and symbols;
-//! retained symbols Pass; unjudgeable evidence (a download,
-//! extract or parse failure, missing evidence, no common
-//! arch) is Unknown, never a silent Pass — fail-closed in
-//! what it claims, without dead-legging the run. A soname
-//! dropped or bumped outright is not judged here: the
-//! soname leg owns drops, bumps, renames and the
-//! `soname_removal_allow:` exemption, and re-reporting every
-//! symbol of a bumped soname would bury the retained-soname
-//! signal this leg exists for.
-//!
-//! The gateway downloads candidate and previous RPMs only
-//! for binaries providing a soname retained on a common
-//! architecture (the worker prefilters by metadata,
-//! downloads each physical repository's and shipped
-//! project's own RPMs — identical filenames across them
-//! can carry different bytes — and bounds the leg's total
-//! downloads),
-//! extracts the payload with the `rpm` crate and parses
-//! ELF dynamic symbols with the `object` crate — dedicated
-//! libraries, no hand-rolled RPM or ELF parsing. Header
-//! and payload claims are validated against this leg's
-//! bounds by geectl's bounded RPM reader
-//! (`geectl::rpm::validate_rpm_header_claims` and
-//! `validate_rpm_payload_claims_by_format`) before the crate parses
-//! or extracts, so no allocation is sized by an unchecked
-//! claim.
-//! Downloads, payload, retained ELF bytes, symbol counts
-//! and the recorded detail are bounded; exceeding a bound
-//! is unjudgeable, never a truncated comparison that could
-//! prove a false removal or hide a real one.
+//! Warning only, never red: removed symbols record a Note naming soname,
+//! arch and symbols; retained symbols Pass; unjudgeable evidence is Unknown,
+//! never a silent Pass. A dropped or bumped soname is not judged here; the
+//! soname leg owns it. Downloads, payload, ELF bytes, symbol counts and
+//! detail are bounded; exceeding a bound is unjudgeable, never a truncated
+//! comparison. RPM header/payload claims are validated by geectl's bounded
+//! reader before the `rpm`/`object` crates parse or extract.
 
 use crate::gates::CheckOutcome;
 use std::collections::{BTreeMap, BTreeSet};

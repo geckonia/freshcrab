@@ -2207,46 +2207,19 @@ impl<'a> Worker<'a> {
         }
     }
 
-    /// Drive one Leap queue entry through the maintenance pipeline:
-    /// route the forge by release, build the plan and the maintenance
-    /// target, execute the update steps, record the gate run, and
-    /// hand the filing to the submitter queue. The worker never
-    /// files inline.
-    ///
-    /// Routing: a git-maintained release (16.0/16.1) files a
-    /// Gitea pull request against the pool repo's codestream
-    /// branch, from a fix branch in the token owner's fork (see
-    /// `gitea_fix_branch_name`). Anything else is not maintained
-    /// and is refused before any forge read
-    /// (`Target::maintenance_route`); no Leap release routes to
-    /// an OBS incident. An SLE-base package instead takes the
-    /// SLE OBS incident arm in the prologue: SLE 12/15 are
-    /// supported and still use OBS Maintenance workflows, so
-    /// the arm stands with its proof chain judged live and
-    /// filing escalated while the maintenance target is
-    /// unproven. The caller names the forge explicitly in the
-    /// target; there is no silent fallback between forges.
-    ///
-    /// The devel-project lookup, devel-version check, and open-SR
-    /// check of the Factory path do not apply: a Leap update has
-    /// no devel project, and an open maintenance pull request or
-    /// incident is refused by geectl's filing-time dedup (the
-    /// gateway's `file_maintenance_update` in live mode), so
-    /// there is no worker-side open-submission check. A
-    /// duplicate found that way escalates with the blocking
-    /// reference for human triage, not `Skipped`: the dedup
-    /// identity carries no fix/CVE identity, so the open
-    /// submission may be another maintainer's or for a different
-    /// CVE (see the submitter's duplicate handling). The branch
-    /// itself is an executor step, as on the Factory path: for
-    /// the SLE arm the executor creates the maintenance branch
-    /// with the gateway's `maintenance_branch` into the
-    /// instance target project; for the Gitea arm it forks the
-    /// pool repo with the gateway's `maintenance_branch_gitea`
-    /// into the plan's branch project — the candidate build
-    /// project the filing carries — and the fix branch is
-    /// created by the live executor's apply step under the
-    /// conventional name before filing.
+    /// Drive one Leap entry through the maintenance pipeline: route
+    /// the forge by release, build plan and target, execute, record
+    /// the gate run, hand the filing to the submitter. The worker
+    /// never files inline. Git-maintained releases (16.0/16.1) file a
+    /// Gitea pull request from a fix branch in the token owner's
+    /// fork; anything else is refused before any forge read, and no
+    /// Leap release routes to an OBS incident. SLE-base packages take
+    /// the SLE OBS incident arm, filing escalated while the target
+    /// is unproven. The caller names the forge; no silent fallback.
+    /// No devel lookup or worker-side open-submission check applies:
+    /// geectl's filing-time dedup refuses duplicates, escalating with
+    /// the blocking reference. Branch creation is an executor step on
+    /// both arms.
     pub(crate) fn run_maintenance(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
         let MaintenancePlan { target, plan } = match self.resolve_maintenance_plan(entry) {
             Ok(maint) => maint,

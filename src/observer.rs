@@ -1,62 +1,24 @@
-//! Central observer: token budget, pacing, and the spend ledger.
+//! Central observer: token budget, pacing and spend ledger. The
+//! monthly per-lab budget carries raw-token and monetary caps
+//! with per-model pricing, from the `observer:` config section,
+//! default unlimited; values live only in lab config.
 //!
-//! The token budget is LLM/agent token spend — real money — per lab
-//! per month. It carries two caps, a raw-token cap and a monetary
-//! cap, with per-model pricing (prices differ per model and token
-//! type); the values are per-lab config in the `observer:` section
-//! of `config.yaml` (see `crate::config::ObserverSettings`), default
-//! unlimited. No numbers are documented anywhere: the values live in
-//! the lab's own config file.
-//!
-//! Rules, all enforced here:
-//!
-//! - Pacing is a daily allowance: the month's budget minus spend
-//!   before today, over the days remaining in the month, so the
-//!   budget lasts the month instead of being spent in a day or a
-//!   week. Today's spend is excluded from the remainder, so the
-//!   full allowance is spendable today; the gate subtracts
-//!   today's spend from it. The division deals its remainder to
-//!   today, so unspent allowance banks into later days and on the
-//!   last day the allowance is exactly what remains — no tokens
-//!   of the cap are stranded by integer division. Each allowance
-//!   path captures today once and threads it through, so the date
-//!   and the spend it divides cannot straddle a midnight boundary.
-//! - The observer reserves budget to finish or roll back an action
-//!   unit before starting it (`Observer::check`); spend is recorded
-//!   against the reservation when the unit finishes
-//!   (`Observer::commit`) or the reservation is released
-//!   (`Observer::release`). The dispatcher takes one reservation
-//!   per dispatched unit through `Observer::check_action_unit`,
-//!   with the model and estimate from the `observer:` config, so
-//!   the budget covers action units, not just the per-cycle
-//!   headroom probe.
-//! - Fail-closed: if the observer cannot read budget state — a
-//!   missing or unreadable ledger, a failed save — the queues stop
-//!   new mutations, never run unbounded. A missing ledger is never
-//!   silently treated as zero spend: `Observer::load` refuses it,
-//!   and only `Observer::initialize` creates one, through the
-//!   dry-run guard, for a first run.
-//! - `unlimited` is never the live acting default: a live run that
-//!   acts on submissions carries a finite budget, and unlimited is
-//!   valid only for report-only and dry-run
-//!   (`Observer::require_finite_for_live`).
-//! - When the token budget is out, the daemon finishes: `check`
-//!   returns `BudgetDecision::BudgetExhausted` and the daemon loop
-//!   stops processing. When only the day's allowance is spent it
-//!   returns `BudgetDecision::Throttled`: report throttled until
-//!   the next day, do not busy-loop.
-//!
-//! Spend is recorded per client (`record_spend`): the forge clients
-//! (OBS and Gitea through geectl's library, GitHub and GitLab as
-//! separate forges, each with its own token and budget) and the
-//! collectors (Repology, Anitya, PyPI, npm, crates.io, Distrowatch). Credentials
-//! live outside the repo (environment variables / mounted secrets):
-//! the ledger names the credential source, never secret material.
-//!
-//! The ledger persists in `budget.json` next to the queue file
-//! (path configurable via `observer.budget_file`, default beside
-//! the queue file), written atomically. Days are UTC days; the
-//! month rolls over visibly (a stderr note, never a silent reset).
+//! Pacing is a daily allowance: budget minus spend before today,
+//! over days remaining, remainder dealt to today so unspent
+//! allowance banks and nothing is stranded by division; today is
+//! captured once per allowance path. Budget is reserved before an
+//! action unit (`Observer::check`, per dispatched unit via
+//! `check_action_unit`), then committed or released. Fail-closed:
+//! unreadable budget state stops new mutations, a missing ledger
+//! is never zero spend, and only `Observer::initialize` creates
+//! one. `unlimited` is valid only for report-only and dry-run.
+//! Budget out returns `BudgetExhausted` and the daemon finishes;
+//! day's allowance spent returns `Throttled` until tomorrow.
+//! Spend records per client; the ledger names credential sources,
+//! never secret material. It persists atomically in the
+//! configured `budget_file`, falling back to `budget.json` beside
+//! the queue file; days are UTC and month
+//! rollover is noted, never silent.
 
 use crate::config::{MICROS_PER_MILLION, ModelPrice, ObserverSettings};
 use crate::dry_run::DryRun;

@@ -712,32 +712,42 @@ pub struct Config {
     pub batch_min_size: u32,
     /// The most review actions one run may post, across both
     /// stages: the total bound the per-kind caps sit
-    /// inside. Default: 25; 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
+    /// inside. Default: 25; 0 means unlimited (`None`); `Some(0)` must not be
+    /// constructed — it denies all actions.
     pub max_review_actions_per_run: Option<u32>,
     /// The most review actions one day may post, across all runs.
-    /// Default: 100; 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
+    /// Default: 100; 0 means unlimited (`None`); `Some(0)` must not be constructed — it
+    /// denies all actions.
     pub max_review_actions_per_day: Option<u32>,
-    /// The most comments one run may post. Default: 15; 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
+    /// The most comments one run may post. Default: 15; 0 means unlimited (`None`);
+    /// `Some(0)` must not be constructed — it denies all actions.
     pub max_comment_actions_per_run: Option<u32>,
     /// The most comments one day may post, across all runs.
-    /// Default: 60; 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
+    /// Default: 60; 0 means unlimited (`None`); `Some(0)` must not be constructed — it
+    /// denies all actions.
     pub max_comment_actions_per_day: Option<u32>,
     /// The most request-changes reviews one run may post.
-    /// Default: 10; 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
+    /// Default: 10; 0 means unlimited (`None`); `Some(0)` must not be constructed — it
+    /// denies all actions.
     pub max_request_changes_actions_per_run: Option<u32>,
     /// The most request-changes reviews one day may post, across
-    /// all runs. Default: 40; 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
+    /// all runs. Default: 40; 0 means unlimited (`None`); `Some(0)` must not be
+    /// constructed — it denies all actions.
     pub max_request_changes_actions_per_day: Option<u32>,
     /// The most trivial-fix follow-ups one run may post.
-    /// Default: 5; 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
+    /// Default: 5; 0 means unlimited (`None`); `Some(0)` must not be constructed — it
+    /// denies all actions.
     pub max_follow_up_actions_per_run: Option<u32>,
     /// The most trivial-fix follow-ups one day may post, across
-    /// all runs. Default: 20; 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
+    /// all runs. Default: 20; 0 means unlimited (`None`); `Some(0)` must not be
+    /// constructed — it denies all actions.
     pub max_follow_up_actions_per_day: Option<u32>,
-    /// The most accept-trivial accepts one run may post. Default: 15; 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
+    /// The most accept-trivial accepts one run may post. Default: 15; 0 means unlimited
+    /// (`None`); `Some(0)` must not be constructed — it denies all actions.
     pub max_accept_actions_per_run: Option<u32>,
     /// The most accept-trivial accepts one day may post, across
-    /// all runs. Default: 60; 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
+    /// all runs. Default: 60; 0 means unlimited (`None`); `Some(0)` must not be
+    /// constructed — it denies all actions.
     pub max_accept_actions_per_day: Option<u32>,
     /// The canary size: the first that many actions of a
     /// kind per UTC day are the canary, verified before the kind

@@ -2206,64 +2206,21 @@ pub(crate) fn maintenance_release_project(
     }
 }
 
-/// The pre-filing build judgement for a pending direct
-/// filing: [`CandidateParity::Pass`] when it may file,
-/// `Defer` when it must wait, `Escalate` on a deterministic
-/// gap, `Err` when a matrix or definition cannot be read
-/// (auth stops the run; a candidate read failure defers
-/// through the caller). The filing kind decides the
-/// validation context at the shared layer
-/// ([`ValidationContext::for_filing_kind`]):
-///
-/// * `submit` (devel): parity per cell over the judged
-///   subset, multibuild flavors included. The candidate is
-///   the filing's source project package, the baseline the
-///   target project package of the same name. NoAnswer and an
-///   unread baseline never file: a candidate with no in-scope
-///   cells, or a baseline matrix that cannot be read (auth
-///   aside), defers undetermined — the exact-tree gate stamp
-///   proves the tree, never that the candidate builds where
-///   the previous version did. No repository definition is re-verified
-///   here: a devel branch project carries no specified
-///   repository contract — its judged repositories are
-///   copied shapes with legitimate path variants, and the
-///   devel model is the parity subset over the gate stamp,
-///   not an exact-definition 1:1 comparison.
-/// * Every maintenance kind, `maintenance-obs`,
-///   `maintenance-gitea` and unknown kinds included: 100% 1:1
-///   old/new across every arch, cell
-///   and multibuild flavor of the specified repository, exact
-///   same settled build status, zero regression — no subset
-///   sampling, and equality of unsettled cells is no
-///   evidence. Every source package judges; no source package
-///   at all escalates. The release project names the
-///   specified repository (the project name with `:` folded
-///   to `_`, [`specified_repository`]) and the baseline
-///   project; the candidate is the branch package carrying
-///   the repository suffix in the specified repository, the
-///   baseline the release project's plain package building
-///   in that project's `standard` repository — the two
-///   exact shapes are one maintenance cell at the shared
-///   scope layer, and an alias spelling on either side earns
-///   no credit: its definition was never verified.
-///   Before any cell judges, the candidate project's
-///   specified-repository definition is re-verified at
-///   filing time against the release project's `standard`
-///   ([`verify_specified_repository`], every definition
-///   field): the worker verified it when the run finished,
-///   but a definition drifted since — path repointed, arch
-///   set changed, a download or release target added — with
-///   already-settled equal cells is wrong-baseline evidence,
-///   and a legacy pending filing whose candidate never got
-///   the repository (or carries only `standard`) has no
-///   specified-repository evidence at all. Both escalate
-///   naming the gap instead of filing or deferring
-///   undetermined hourly forever. Auth reading the
-///   definition stops the run; a transient read defers. A
-///   filing naming no candidate source project, and a
-///   maintenance filing naming no release baseline, escalate
-///   the same way. The exact-tree gate stamp alone never
-///   files a maintenance update.
+/// Pre-filing build judgement for a pending direct filing:
+/// `Pass` may file, `Defer` waits, `Escalate` on a deterministic
+/// gap, `Err` when a matrix or definition cannot be read. Filing
+/// kind decides the validation context. Devel `submit` judges
+/// parity per cell over the judged subset; NoAnswer, no in-scope
+/// cells, or an unread baseline defers undetermined, and no
+/// repository definition is re-verified. Maintenance kinds
+/// (unknown included) judge 100% 1:1 across every arch, cell and
+/// flavor of the specified repository, exact settled status, no
+/// sampling; no source package escalates. The candidate
+/// project's specified-repository definition re-verifies at
+/// filing time: drift or a missing repository escalates naming
+/// the gap, auth stops the run, a transient read defers. No
+/// candidate source project or no release baseline escalates.
+/// The gate stamp alone never files a maintenance update.
 pub(crate) fn candidate_parity(
     gateway: &dyn ObsGateway,
     entry: &QueueEntry,

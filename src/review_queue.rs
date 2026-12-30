@@ -1,266 +1,40 @@
-//! Review queue: triage state for OBS submit requests and Gitea pull
-//! requests, read through geectl's unified pull-request surface.
+//! Review queue: triage state for OBS submit requests and Gitea
+//! pull requests, read through geectl's unified pull-request
+//! surface. Records live in the single queue store, one per ref;
+//! `ReviewQueue` is a view over them, not a second file. Watch
+//! scope names whole repositories; an empty watch list is the
+//! broad default. Discovery and signal readers are report-only.
+//! Verdicts bind to reviewed content by sha256 `stamp_key` with
+//! `hold` and `binding`; own-change verdicts are PASS/BLOCK,
+//! contributor verdicts PASS/FIXABLE/BLOCK, never collapsed.
 //!
-//! Discovery: the review records and discovery — a
-//! pull-request search on both arms, scoped to the watch scope,
-//! deduplicated, one record per ref. The records live in the
-//! single queue store (`queue.json`, one record per
-//! pull-request ref — see `crate::queue::Queue`); the review
-//! queue (`ReviewQueue`) is a view over the records in that
-//! store, not a second state file. The watch scope is qualified:
-//! a watch entry names the whole repository (`project/package`
-//! on OBS, `owner/repo` on Gitea), so the same basename in
-//! another project is never in scope; an empty watch list is
-//! the broad default. Discovery itself only reads and records;
-//! classification, the human handoff, and the stage-gated
-//! actions below act on the records it writes.
+//! Classification evaluates `review_ruleset.json` in file
+//! order (signals include bounded `diff.text_checks` and the
+//! validator), first match wins, no match is the human tier;
+//! tier, action and ruleset version record together; a
+//! ruleset that fails to load refuses the run. `decline` normalizes to `comment`:
+//! declining stays human-only. Human-tier records escalate in
+//! place with fingerprint and question, stay parked while the
+//! fingerprint is unchanged, and a human decision moves them
+//! terminal. Acting stages (comment, request-changes,
+//! accept-trivial grace, follow-up write) are stage-gated off by
+//! default, bounded by the shared action budget, and re-read the
+//! request right before acting: only Open with the exact recorded
+//! binding acts, idempotency is fingerprint plus recorded action,
+//! and existing server actions adopt only when provably ours.
+//! Request-changes verifies reviewer authority; the follow-up
+//! write needs a human approval of the exact revision on the
+//! fresh snapshot and writes only the re-derived trivial diff.
+//! Comment bodies never carry the ruleset version or a line
+//! starting with an approval trigger.
 //!
-//! Stamp fields: a recorded review verdict
-//! (`verdict`, bound by the sha256 `stamp_key` over the reviewed
-//! content) and its `hold` live on the queue record, with the
-//! `binding` — the same stamp semantics as the skill's
-//! `incoming-review.sh` verdict record and `gate.sh` pre-submit
-//! stamp (see `obs_stamp_key`, `gitea_stamp_key`,
-//! `record_verdict`, `fixable_holds`, and the gate stamp on
-//! `crate::queue::QueueEntry`). Two reviewer roles, two verdict
-//! shapes, never collapsed: the own-change review is binary
-//! PASS/BLOCK, the contributor-submission review is ternary
-//! PASS/FIXABLE/BLOCK (`verdict_role`).
-//!
-//! Signals: the signal readers — build status, review
-//! state, diff scope (including the bounded diff-text checks),
-//! author trust, package risk, server state, and the validator
-//! registry run — read for every non-terminal record on every
-//! run and recorded on the record as its signal snapshot. The
-//! readers only read and record; the ruleset classifies the
-//! snapshot into a tier and decided action.
-//!
-//! Ruleset: the ruleset file (`review_ruleset.json`,
-//! a separate declarative file in the repo, versioned with the
-//! code — not a section of `config.yaml`) and the evaluator.
-//! A rule names its signal pattern (`when`: conditions over the
-//! signal snapshot) and its action (`comment`,
-//! `request-changes`, `decline`, `escalate-human`, `hold`,
-//! `accept-trivial`). Rules are evaluated in file order; the first
-//! matching rule wins; no rule matching means the human tier.
-//! The tier and the decided action are recorded on the record
-//! together with the ruleset version that produced them; a comment
-//! body never carries the version. Fail-closed: anything the
-//! ruleset does not cover goes to the human tier, and a ruleset
-//! that fails to load refuses the run (classify returns the error;
-//! the run classifies nothing). `decline` is normalized to
-//! `comment` at evaluation: OBS decline is human-only, so the
-//! queue comments in the ruleset cases instead of declining:
-//! a decline match is an auto-tier comment, not a human
-//! escalation.
-//! Classification records the tier and action; the stages
-//! below post, request changes, and run the trivial-fix grace.
-//!
-//! The rule set encodes the clear cases the snapshot
-//! supports: signal statuses (build, review, server), file
-//! names from the diff (risk-flag files), the bumped version
-//! string (pre-release markers), the bounded diff-text checks
-//! (`diff.text_checks`: patch naming, changelog insertion,
-//! `setBadness`, `%check` weakening, conditional declarations,
-//! unmatched changelog claims), and the validator verdict.
-//! Cases no rule covers fall through to the human tier.
-//! `accept-trivial` is yielded by
-//! `trivial-changelog-only`, over the `diff.trivial_only` signal
-//! (changelog-only, derived in `parse_diff`).
-//!
-//! Human handoff: A human-tier verdict
-//! escalates the record in place: `escalation_reason` /
-//! `escalated_at` / `escalation_question` are persisted on the
-//! record (like the update queue's escalation), with the
-//! fingerprint of the snapshot that produced them, so triage never
-//! depends on a captured run log. An escalated item stays parked:
-//! classification skips it while the fingerprint is unchanged,
-//! and re-classifies it only when its server state changes (a
-//! different fingerprint clears the escalation and re-opens the
-//! record). Learning the target pin is not a server-state change:
-//! the parked record stays parked when the pin is first learned
-//! (see `classification_fingerprint_matches`). A human decision
-//! (`approved` | `declined` |
-//! `dismissed`) is recorded on the item and moves it to
-//! `terminal`, so a re-run never re-escalates the same
-//! submission. The run report lists the human-tier items with
-//! ref, tier, signal snapshot, ruleset version, and the exact
-//! question for the human; the human acts through the geectl
-//! `pull-request` CLI or the web UI.
-//!
-//! Comment action (comment-only stage):
-//! Triage comments post on auto-actionable and mid-confidence
-//! items (records whose decided action is `comment`), via
-//! geectl's `PullRequestClient::comment` library call; no
-//! review-state changes. The pull request is re-read right
-//! before acting and must be Open with the exact recorded
-//! binding, so a head or base change or a close between
-//! classify and post produces a stale verdict, never a stale
-//! comment. Idempotency: each posted comment is recorded with
-//! the server-side comment id and the fingerprint of the
-//! snapshot it was raised on; a re-run acts only on change,
-//! never double-posts, and adopts a comment already on the
-//! server instead of posting it again — adoption needs the body
-//! and the actor (the comment must be freshcrab's own, carry
-//! the `freshcrab triage:` marker, and be top-level), so a
-//! participant who posts the deterministic body first does not
-//! suppress ours. A shared per-run/daily action budget with
-//! pacing bounds both acting stages. Stage-gated: the
-//! comment-only stage is off by default and starts only on an
-//! explicit go-ahead (`review_comment_stage` in the config); the
-//! kill switch pauses every stage; dry-run posts nothing and
-//! records planned actions in the shadow preview; `report_only`
-//! suppresses all reviewer
-//! writes — comments, review-state changes, and follow-up writes
-//! — as well as filing. A comment body never carries the ruleset
-//! version, and never carries a line starting with `merge ok` or
-//! `@group : approve` (checked before posting, including any
-//! quoted submission text — the body quotes no submission text,
-//! so the check covers the composed lines; a future step that
-//! quotes text must indent the quote so no quoted line starts
-//! with a trigger).
-//!
-//! Request-changes action (reject stage): Changes are requested on records whose decided action
-//! is `request-changes`, via geectl's
-//! `PullRequestClient::request_changes` library call — a
-//! review-level act, never the PR-level decline (declining the
-//! request itself stays human-only, and a ruleset `decline`
-//! normalizes to a comment). The binding is re-checked right
-//! before acting: the pull request is re-read and its fresh
-//! binding compared with the recorded one; a mismatch, a missing
-//! binding, a failed re-read, or a no-longer-open request fails
-//! closed and the item is skipped. Authority is checked too:
-//! the token owner acts only when a review is outstanding for
-//! the acting identity (the OBS Signature username — OBS
-//! authentication is SSH-only — or the Gitea token owner via
-//! `whoami`); a team or group ask
-//! authorizes
-//! when a membership read proves the acting identity holds it
-//! (`team_member_get` on Gitea, `group_members` on OBS).
-//! The review state is re-read too: changes already requested
-//! (by anyone) mean the item is skipped, never re-requested —
-//! and when the server review is ours, on the pinned head, with
-//! this body, it is adopted into the action history instead
-//! (recovery for a post whose local record was lost). The
-//! durable checkpoint is the reviewer at the pinned head
-//! (`reviewer@commit`); after a successful post the request is
-//! re-read and the review verified visible on the pinned head,
-//! and a definite mismatch escalates the record instead of
-//! recording the action. Idempotency is the fingerprint plus
-//! the recorded action, like the comment stage. On a Gitea
-//! ref the review is pinned to the fresh head commit (geectl
-//! re-checks the head itself); on OBS no pin is passed (geectl
-//! refuses one). Stage-gated like the comment stage: off by default, and
-//! the reject stage needs the comment stage on. `validator-errors`
-//! yields `request-changes` over the `validator.status` signal,
-//! so the stage acts on validator errors and on the
-//! diff-text request-changes rules (`check-weakened`,
-//! `patch-not-in-changes`, `patch-source-in-conditional`). (An OBS source with no pinned rev
-//! carries no
-//! revision in the binding, so the re-check compares
-//! repositories only there; the snapshot fingerprint is the
-//! (An OBS source with no pinned rev carries no revision in the
-//! binding, so the re-check compares repositories only there; the
-//! snapshot fingerprint is the remaining guard.)
-//!
-//! Trivial-fix accept action (accept stage): Grace periods start on records whose decided action
-//! is `accept-trivial`, via geectl's
-//! `PullRequestClient::comment` library call plus a grace record
-//! on the queue record — a comment and a deadline, never a
-//! merge: the owner gets the grace period to fix the trivial
-//! finding. Stage 7b (the follow-up stage, below) consumes
-//! `grace_until`: once the grace expires, and only after a human
-//! approved the exact reviewed revision, the follow-up writes
-//! the submission's trivial diff into the target package through
-//! geectl's working-copy `commit` — freshcrab builds no
-//! working-copy layer and no live executor of its own. The write
-//! applies the submission's own trivial diff (a changelog-only
-//! change, re-derived trivial-only from a fresh read): the
-//! changed files are read whole from the source package at the
-//! reviewed revision and written into a target checkout at the
-//! recorded target revision, then committed. No build-green gate:
-//! the pre-submit gate suite has no Rust runner yet, so the
-//! verification is the rule's already-required
-//! green build plus `commit`'s own service and changelog
-//! gates. An approval authorizes only on the fresh snapshot:
-//! an Approved review by a reviewer other than the acting
-//! identity, on a request still Open with the exact recorded
-//! binding — the binding check is the exact-revision binding,
-//! since the head commit is the binding's source commit. The
-//! approval evidence is recorded on the record (approver,
-//! snapshot, head, review time, and the server-side
-//! review-event id when the backend supplies one); the id is
-//! never invented. Without a verifiable approval the item
-//! waits — skipped, never written. A group or project approval
-//! names the addressee, not the person who accepted — geectl
-//! exposes no acceptor identity for those. The reviewer-role
-//! authority gate is not consulted here (nor in the accept
-//! stage): whether the acting account holds an explicit
-//! reviewer role on the package or project is not read — the
-//! discovery read exists, the stage never uses it. The tier is a
-//! read, not a guess: the maintainers of the target package
-//! (`maintainers(project, package)`, the union of the OBS
-//! `_meta` and git `_maintainership.json` indexes) and of the
-//! target project (`project_maintainers(project)`) — the
-//! package tier (7 days) when the expanded package logins hold
-//! a login the expanded project logins do not; the project tier
-//! (3 days) when every expanded package login is also an
-//! expanded project login and the expanded project logins are
-//! non-empty; the factory tier (1 day) when both expanded
-//! login lists are empty; a failed maintainer read fails closed
-//! and the item is skipped. On Gitea the same tiers resolve from
-//! the target repo's `_maintainership.json` (the package names
-//! against the project names, unexpanded); a repo with no file
-//! proves nothing and the item is skipped. The follow-up write
-//! lands the same way on both arms: the changed files read from
-//! the source at the reviewed revision into a target checkout at
-//! the recorded target revision, committed through geectl's
-//! working-copy `commit` — on Gitea the source read is the head
-//! commit's raw file and the target checkout must prove it is
-//! the scmsync-backed target repo on the pull request's target
-//! branch. The pull request is re-read right
-//! before acting and must be Open with the exact recorded
-//! binding, like the comment stage. Idempotency is the
-//! fingerprint plus the recorded action, like the comment
-//! stage — and the grace itself: a grace already running for
-//! the current content fingerprint is never restarted, and a
-//! content move starts a fresh grace. Learning the target pin is
-//! not a content move: a grace seeded before the pin was learned
-//! keeps its deadline. The comment carries
-//! the grace (tier and days, never the absolute deadline, so
-//! the body stays deterministic across runs); the deadline
-//! lives on the record (`grace_until`, `grace_tier`,
-//! `grace_fingerprint`). Stage-gated like the comment stage: off by
-//! default, and the accept stage needs the comment and
-//! request-changes stages on.
-//!
-//! Discovery runs across ALL configured instances: every OBS
-//! instance and every Gitea instance in the geectl config, not just
-//! the default. Instances come from geectl's config file
-//! (`[instances]` plus the effective `obs_url` / `gitea_url`); an
-//! instance is scannable on a backend when credentials resolve for
-//! it on that backend and pass the SSH-only policy (OBS
-//! username/SSH key; Gitea Bearer token — see `geectl::auth` and
-//! `crate::credential_policy`). An instance with no usable
-//! credentials on either backend is skipped and named in the report,
-//! never silently dropped. A failed search on one instance is
-//! recorded on that instance and the run continues with the rest.
-//!
-//! All OBS and Gitea reads go through the geectl library
-//! (`PullRequestClient` — search and show). freshcrab implements no
-//! OBS or Gitea logic of its own here: no client, no endpoint
-//! construction, no wire parsing. A new need goes to geectl first.
-//!
-//! Credentials for the review queue come from geectl's own model
-//! (`GEECTL_OBS_*` / `GEECTL_GITEA_TOKEN*` variables, resolved
-//! per instance from the geectl config): the instances themselves
-//! are defined in geectl's config, so the credentials that address
-//! them are geectl's.
-//!
-//! Fail-closed: a search or show that fails is never read as green
-//! and never drops a record. A record the search did not return is
-//! re-checked with `show` before it is marked terminal, and a
-//! failed re-check leaves the record as it is.
+//! Discovery runs across all configured instances with usable
+//! credentials; an unusable instance is named in the report, a
+//! failed search is recorded against the affected instance and
+//! the run continues. OBS/Gitea access and credentials are
+//! geectl's.
+//! Fail-closed: a failed search or show is never green and never
+//! drops a record; absence re-checks with `show` before terminal.
 
 use crate::config::{Config, DowngradeOverride, PreparedWatchScope, Priority};
 use crate::credential_policy::{SshObsClient, SshPullRequestClient};

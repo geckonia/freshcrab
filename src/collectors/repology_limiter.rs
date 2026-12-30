@@ -1,50 +1,21 @@
-//! Hard rate limiting for the Repology API client.
+//! Hard rate limiting for the Repology API client (terms:
+//! https://repology.org/api — custom User-Agent, at most one request
+//! per second; the daily cap is our safety margin, not a published
+//! limit). The limiter sits in `RepologyClient::get_project` with
+//! shared state cloned by every per-package collector, so no caller
+//! can pace around it by constructing a fresh collector.
 //!
-//! Repology's terms (https://repology.org/api):
-//! bulk clients must identify with a custom User-Agent and must not
-//! do more than one request per second; miscomplying clients are
-//! blocked. Third-party client configs report a block after ~1000
-//! requests/day; the official terms state no daily number, so the
-//! daily cap here is our own safety margin, not a published limit.
-//!
-//! Per-instance pacing in `RepologyCollector` cannot work: the
-//! sequential collection path builds a fresh collector per
-//! package, so a per-instance `Cell<Instant>` pace would never
-//! engage across packages, and nothing would cap the day or
-//! survive a restart. The limiter
-//! here sits in the client path every Repology request goes through
-//! (`RepologyClient::get_project`), and its state is shared: the
-//! Watcher owns one limiter and every per-package collector clones
-//! the same handle, so no caller can pace around it by constructing
-//! a fresh collector.
-//!
-//! Enforcement, in order, on every request:
-//! 1. Blocked: a 429 marks the API blocked for the rest of the UTC
-//!    day; further calls fail fast without touching the network.
-//! 2. Daily cap: at most `DAILY_CAP` requests per UTC day, counted
-//!    in a file beside the queue file so the count survives restarts.
-//!    The reservation is serialized across processes by an exclusive
-//!    flock on a lock file beside the counter: the counter is re-read
-//!    fresh under the lock, checked, incremented and written back,
-//!    so two processes can never overwrite each other's counts. A
-//!    reservation that cannot be saved fails the request instead of
-//!    counting it in memory only — an unsaved count is a cap that
-//!    fails open. An unreadable counter file is rejected, not reset
-//!    to zero: a corrupt file fails the reservation instead of
-//!    granting a fresh day. A 429 block recorded in memory is
-//!    preserved across reservations even when its disk write
-//!    failed, so a failed block write can never resume traffic
-//!    in this process for the rest of the day.
-//! 3. Spacing and concurrency: at most one request per
-//!    `MIN_INTERVAL`, slept in the caller, and at most one request
-//!    in flight. The mutex is held across the sleep, so no two
-//!    requests start within `MIN_INTERVAL`; the flight permit is
-//!    held across the request itself and its response handling, so
-//!    a request lasting over a second cannot overlap another before
-//!    its 429 is recorded.
-//!
-//! A call that passes all three counts before it is sent: a 429
-//! still burned a request.
+//! Enforcement per request, in order: a 429 blocks the API for the
+//! rest of the UTC day and further calls fail fast offline; the
+//! daily cap is counted in a file beside the queue file, reserved
+//! under an exclusive flock with the counter re-read fresh, so
+//! processes cannot overwrite each other's counts — an unsaved
+//! reservation or unreadable counter fails the request rather than
+//! failing open, and an in-memory 429 block survives a failed disk
+//! write; spacing allows one request per `MIN_INTERVAL` and one in
+//! flight, the permit held across response handling so a 429 is
+//! recorded before another request starts. A call passing all three
+//! counts before it is sent.
 
 use crate::http::HttpError;
 #[cfg(test)]

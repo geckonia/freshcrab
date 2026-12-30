@@ -743,44 +743,21 @@ pub trait ObsGateway {
         submitted: &str,
         dropped_per_project: &[Vec<String>],
     ) -> Result<CheckOutcome, GeectlError>;
-    /// The ABI surface of one package's built binaries in one
-    /// project and repository (geectl `list_binaries` +
-    /// `fileinfo` per cell): binary names, soname provides,
-    /// Obsoletes entries, EVRs. `arches` names exactly the
-    /// cells to read — the candidate side passes its settled
-    /// judged cells, so a locked, excluded or out-of-scope
-    /// arch cell is never listed and its retained stale
-    /// binaries never enter the surface; `None` reads every
-    /// architecture the repository builds (the shipped
-    /// previous side, which has no candidate matrix). A
-    /// named arch the repository does not build is missing
-    /// evidence, an error. The soname-abi gate leg judges
-    /// candidate against previous from this. Confirmed
-    /// absence is distinguished from unread evidence: on
-    /// the previous side (`arches` unnamed) a package
-    /// absent from some declared repository architectures
-    /// simply is not carried on those arches — the surface
-    /// is the binaries the present arches carry, judged
-    /// over the arches both sides share — and absent from
-    /// every read cell of an existing project it is a new
-    /// package (`None`). On the candidate side every named
-    /// cell was judged settled-succeeded, so absence,
-    /// emptiness or an unread listing/fileinfo in a named
-    /// cell is partial evidence: the readable cells'
-    /// surface still returns, and the caller names every
-    /// settled arch it lacks Unknown beside it, so a
-    /// proven loss on a readable arch dominates. On the
-    /// previous side an unread cell is an error, never a
-    /// partial surface that could prove a false loss; an
-    /// auth failure propagates on either side. Source RPMs (`.src.rpm`, `.nosrc.rpm`) are
-    /// never part of the surface: only installed binary
-    /// RPMs carry ABI, and a requested candidate cell whose
-    /// listing is present but carries zero installed
-    /// binaries (empty, or source RPMs only) counts absent
-    /// from that cell, partial evidence like a `NotFound`
-    /// listing. On the previous side such a cell is a
-    /// present package with no binaries to judge against,
-    /// never a new package.
+    /// ABI surface of one package's built binaries in one project and
+    /// repository: binary names, soname provides, Obsoletes, EVRs.
+    /// `arches` names exactly the cells to read (candidate side: its
+    /// settled judged cells); `None` reads every architecture built
+    /// (previous side). A named arch the repository does not build is
+    /// missing evidence, an error. Previous side: absent from some
+    /// arches means not carried there, absent from every cell of an
+    /// existing project means new package (`None`), and an unread cell
+    /// errors rather than proving a false loss. Candidate side:
+    /// absence, emptiness or unread evidence in a named cell is
+    /// partial; the readable surface returns and the caller marks
+    /// lacking arches Unknown. Auth failure propagates either side.
+    /// Source RPMs are never part of the surface; a candidate cell
+    /// with zero installed binaries counts absent, while on the
+    /// previous side it is a present package with no binaries.
     fn binary_abi(
         &self,
         project: &str,

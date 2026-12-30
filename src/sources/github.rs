@@ -23,7 +23,8 @@
 //! counts foreign) and the discovery legs read UNKNOWN from the
 //! missing identity, so a transient user-read failure cannot fail
 //! an ingest-only poll. A rejected token is not transient: the
-//! poll fails on it there and never presents the token again. A team ask is re-verified through the membership read
+//! poll fails on it there and never presents the token again. A team ask is re-verified
+//! through the membership read
 //! (`GET /orgs/{org}/teams/{team}/memberships/{username}`), cached
 //! per team per cycle.
 
@@ -1560,41 +1561,16 @@ impl<'a> GitHubSource<'a> {
         let prepared_identity = identity
             .as_deref()
             .map(|id| ForgeKind::GitHub.normalize_login(id));
-        // The poll asks for one more than the limit per page and
-        // reports truncated when more foreign in-scope items
-        // arrive than the limit takes, so a count of exactly the
-        // limit is a complete list, never a silent truncation.
-        // Pages are fetched per repo until the limit's worth of
-        // foreign in-scope items is found or the repos are
-        // exhausted: the scope filter runs before the page loop,
-        // so an out-of-scope repo is never read — its pages stay
-        // in the shared budget for the repos that are in scope —
-        // and in-scope items past the first window are found
-        // instead of hidden by it. The sweep is capped at a page
-        // budget shared across the repos: MAX_POLL_PAGES, or one
-        // page per in-scope repo when there are more repos than
-        // that (the Redmine rule), so a wide repo list never
-        // starves its tail forever — with a fixed budget the
-        // repos past it got a zero share every cycle, since the
-        // sources are rebuilt each cycle and no rotation state
-        // survives to carry a start offset. Hitting the cap
-        // reports truncated (more may exist). Each repo's cap is
-        // its fair share of that budget plus the unused share of
-        // the repos before it, so a repo with uneven needs may
-        // spend pages earlier repos left behind — but never the
-        // share reserved for the repos after it, so a busy first
-        // repo cannot starve the tail repos. The shares sum
-        // exactly to the budget: the first budget % n in-scope
-        // repos get one page over the floor, the rest get the
-        // floor, so every in-scope repo gets at least one page.
-        // A repo the poll
-        // could not read reports truncated too: a 404 skips the
-        // repo, and a malformed entry is never read, so the list
-        // omits that repo's items and is a prefix, never a
-        // complete list. A skipped in-scope repo consumes one
-        // page of the shared budget (a request was made); a
-        // malformed entry consumes none — it makes no request,
-        // and charging it would starve the in-scope repos.
+        // The poll asks for one more than the limit per page, so exactly
+        // the limit is complete, never silent truncation. Pages fetch per
+        // in-scope repo until the limit of foreign in-scope items or
+        // exhaustion; out-of-scope repos are never read. The shared page
+        // budget is MAX_POLL_PAGES, or one page per repo when repos exceed
+        // it; each repo's cap is its fair share plus unused earlier
+        // shares, never later repos' reserve, shares summing exactly to
+        // the budget. Hitting the cap, an unreadable repo, or a malformed
+        // entry reports truncated; a skipped repo consumes one page, a
+        // malformed entry none.
         let prepared_scope = scope.prepare(ForgeKind::GitHub);
         let mut ledger = PollLedger::new(scope);
         let page_size = ledger.probe_page_size(GITHUB_MAX_PER_PAGE);
@@ -1834,40 +1810,14 @@ impl<'a> GitHubSource<'a> {
                 item.author.as_str(),
             )
         });
-        // A listing-only poll reads no detail: both guards below
-        // fail fast on `!enrich`, so every kept item carries the
-        // listing's head and asks with empty states, and the start
-        // does not advance. Reviewer discovery classifies rows off
-        // the list alone, so it must not spend the detail budget on
-        // enrichment it never reads (see `poll_listing`).
-        // Enrichment runs after listing and filtering, on the kept
-        // items only: the detail reads never run for a row the
-        // limit dropped, and a page of slow or failing detail reads
-        // cannot delay the list or abort the next list request on
-        // quota. Each read is best-effort, like the identity read:
-        // a failed read leaves the state unread (empty) instead of
-        // failing the poll — the record keeps its last-known state
-        // at ingest and the next cycle retries. A failed read never
-        // invents a state. A row without a head has no commit to
-        // read and no head to attribute a verdict to, so both
-        // states stay unread. The two detail reads share one
-        // consecutive-failure budget (see
-        // GITHUB_MAX_ENRICHMENT_FAILURES): once it trips, the
-        // remaining items stay unread this poll — the fast stop for
-        // a dead forge. Total work is bounded separately, by one
-        // shared page budget (see GITHUB_MAX_ENRICHMENT_PAGES):
-        // every detail page charges against it, successful or
-        // failed, so alternating failures and successes — and a
-        // poll full of successful reads — still stop at the same
-        // bound instead of consuming the whole poll. A rate-limit
-        // failure or a spent page budget stops enrichment at once
-        // instead of spending the budget: the quota is gone or the
-        // budget is spent, so no later detail read this poll can
-        // succeed. A forbidden denies only its endpoint (see
-        // `note_enrichment_error`): the other endpoint's reads
-        // continue. An auth rejection stops enrichment at once
-        // instead: the token is dead, so no later detail read
-        // this poll can succeed.
+        // Listing-only polls read no detail. Enrichment runs after
+        // listing and filtering, on kept items only, best-effort: a
+        // failed read leaves state unread, never invented, and a row
+        // without a head stays unread. Detail reads share a
+        // consecutive-failure budget and a page budget charged on every
+        // page; rate-limit or spent budget stops enrichment at once, a
+        // forbidden denies only its endpoint, and an auth rejection
+        // stops it entirely.
         let mut enrichment_failures: u32 = 0;
         let mut enrichment_pages: u32 = 0;
         // A list rate limit already exhausted the quota: the

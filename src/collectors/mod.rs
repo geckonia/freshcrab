@@ -1,44 +1,21 @@
-//! Version collectors, in priority order.
+//! Version collectors, in priority order: Repology (primary),
+//! Anitya/release-monitoring.org, PyPI (Python packages, prefix
+//! stripped), npm and crates.io (name from the `Source0` URL),
+//! Distrowatch (secondary signal only). Beside them, `suse_cve`
+//! corroborates Leap CVEs and discovers known_affected hits; it
+//! discovers no versions.
 //!
-//! 1. Repology (primary) — aggregates package versions across hundreds of
-//!    distros and upstreams, JSON API.
-//! 2. Anitya / release-monitoring.org — tracks upstream releases (GitHub,
-//!    GitLab, PyPI, ...), JSON API.
-//! 3. PyPI JSON API — for Python packages only (name starts with
-//!    `python3-` or `python-`; the prefix is stripped for the PyPI name).
-//! 4. npm registry — where `Source0` serves the package from npm
-//!    (`registry.npmjs.org`), the name comes from the `Source0` URL.
-//! 5. crates.io — where `Source0` serves the package from crates.io,
-//!    the name comes from the `Source0` URL.
-//! 6. Distrowatch — secondary signal only (HTML table).
-//!
-//! Beside the version collectors, `suse_cve` corroborates an
-//! operator-listed public Leap CVE against the SUSE CSAF/VEX
-//! tree (CVE-keyed, exact Leap product/package)
-//! and discovers Leap 16.x known_affected hits from its
-//! changes index: it discovers no versions.
-//!
-//! Freshmeat is defunct and is not used.
-//!
-//! A candidate version is confirmed before queueing when any of these
-//! hold: it came from Repology with status `newest` in at least two
-//! distinct repos (a single `newest` entry is a max, not a consensus,
-//! so it does not confirm on its own), at least two collectors agree on
-//! the same version, or the direct upstream check confirms it. A
-//! Distrowatch-only candidate is never confirmed on its own.
-//! Candidates are tried stable first, then newest first within
-//! each class: a prerelease-shaped candidate never outranks a
-//! stable release, a stale primary collector does not suppress
-//! a newer version the other collectors confirm, and an
-//! unconfirmed newer candidate does not veto a confirmed older
-//! one. An upstream error on a newer candidate rides back with
-//! the confirmed older one, never silently dropped.
-//!
-//! When `Source0` is served by a package registry (PyPI, npm,
-//! crates.io), that registry decides: its latest stable is the
-//! candidate, no second source is needed, and a lost registry leaves
-//! the package undetermined instead of falling back to a forge tag
-//! (see `crate::collectors::source0` and the watcher).
+//! A candidate confirms before queueing when Repology reports
+//! `newest` in at least two distinct repos, at least two collectors
+//! agree, or the direct upstream check confirms it; a
+//! Distrowatch-only candidate never confirms alone. Candidates are
+//! tried stable first, then newest first: a prerelease never outranks
+//! stable, a stale primary does not suppress a newer confirmed
+//! version, and an unconfirmed newer candidate does not veto a
+//! confirmed older one (its upstream error rides back with it). When
+//! `Source0` is served by a registry (PyPI, npm, crates.io), that
+//! registry decides alone; a lost registry leaves the package
+//! undetermined rather than falling back to a forge tag.
 
 use crate::http::HttpError;
 use crate::version::{compare_versions, strip_version_prefix, versions_equal};

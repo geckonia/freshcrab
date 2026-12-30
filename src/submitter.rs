@@ -1,68 +1,23 @@
-//! The submitter queue: the stage that files what the worker planned
-//! and evaluates the forward rules on the review records.
+//! The submitter queue: files what the worker planned and
+//! evaluates forward rules on review records, one queue store.
+//! A pending filing files only while the exact-tree gate stamp
+//! still proves its tree against a fresh branch listing, the
+//! stranded/landed legs still pass live, and candidate build
+//! parity holds: broken in both moves, a candidate regression
+//! defers for determination, no settled previous evidence defers
+//! undetermined. An open request exactly matching the filing is
+//! adopted as filed; a different open request escalates as a
+//! foreign duplicate. Maintenance is stricter: 100% 1:1 across
+//! the specified repository, definition re-verified at filing
+//! time, no matrix defers undetermined. The daily SR cap bounds
+//! the run; a filed SR marks and saves immediately.
 //!
-//! Two halves, one queue store:
-//!
-//! * Pending direct filings: the worker records a
-//!   `PendingFiling` on an entry when its executor completed; the
-//!   submitter files it only while the exact-tree gate stamp still
-//!   proves the filing's tree — a GREEN build and a PASS review for
-//!   HEAD's exact tree, checked again against a fresh branch listing
-//!   so a branch change after the worker recorded the filing drops
-//!   it instead of filing a tree nobody gated — and while the
-//!   stranded and landed gate legs still pass, re-checked live
-//!   before filing: a forward that is DUE now, or a devel already
-//!   at the entry's upstream version, drops the filing instead of
-//!   filing over it. The candidate build is also judged by
-//!   parity against the target (previous-version) build before
-//!   filing: a cell broken in both versions moves, a cell the
-//!   candidate broke — or a previously-green cell that vanished
-//!   from the candidate — is a regression that defers the filing
-//!   for determination, and a broken candidate cell with no
-//!   settled previous-version evidence, a NoAnswer candidate, or
-//!   an unread baseline defers it undetermined: none files. An open
-//!   submit request that is exactly the filing — same source
-//!   project and package pinned to the filing's checked
-//!   revision, same target project and package,
-//!   cleanup on accept with no other accept option, the filing's
-//!   description, and the acting login as creator (no proven
-//!   acting login, no adoption) —
-//!   is adopted as filed instead of duplicate-escalating: the
-//!   filing landed outside the
-//!   submitter (or raced it), and adopting records the sr_id the
-//!   delta watch then tracks. A different open request is a
-//!   foreign duplicate and still escalates. A maintenance
-//!   filing is stricter: 100% 1:1 old/new across
-//!   every arch, cell and multibuild flavor of the specified
-//!   repository, exact same settled build status, zero
-//!   regression — the devel subset sampling never applies
-//!   there: a filing with no candidate
-//!   or baseline build matrix to compare defers undetermined
-//!   instead of filing on the gate stamp alone. The candidate
-//!   project's specified-repository definition is re-verified
-//!   at filing time: drift or a
-//!   missing repository escalates naming the gap, however
-//!   settled the cells read. The daily SR cap
-//!   bounds the run; a filed SR is marked and saved immediately so
-//!   a crash after filing cannot lose the id and file the same change
-//!   twice next cycle.
-//! * Forward evaluation: each own-change review record
-//!   is re-evaluated against live OBS state with the forward rules
-//!   and the autoforward gate, re-discovered every cycle; DUE files
-//!   a forward to Factory, the declined variants ask, and the rest
-//!   wait. A forward that fails transiently retries after an hour;
-//!   a forward that fails fatally (the payload cannot be built) is
-//!   escalated for a human instead of retrying forever.
-//!
-//! The submitter files nothing on an unreadable input: a gate input
-//! that cannot be read is a refusal, never an ELIGIBLE, and a
-//! forward whose state cannot be judged is recorded UNKNOWN and
-//! re-evaluated next cycle. An authentication failure stops the
-//! whole run with an error — every further filing would fail the
-//! same way, and the token needs a human — and a failed queue save
-//! stops it the same way: a lost save loses a filed decision, an
-//! escalation, or a retry, so the run fails loudly instead of
-//! exiting 0 with the mutation in memory only.
+//! Forward evaluation re-judges own-change records against live
+//! state every cycle: DUE files, declined variants ask, the rest
+//! wait; transient failure retries after an hour, fatal failure
+//! escalates. Unreadable input files nothing; unjudgeable forward
+//! state records UNKNOWN. Auth failure or a failed queue save
+//! stops the whole run loudly.
 
 use crate::config::{Config, DowngradeOverride};
 use crate::dispatcher::forge_dispatch_key;

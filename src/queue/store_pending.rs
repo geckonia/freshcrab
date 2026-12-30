@@ -44,50 +44,18 @@ impl Queue {
         .collect()
     }
 
-    /// `pending_matching` with a bound on eligibility
-    /// evaluations: the dispatcher's eligibility check can do
-    /// live OBS reads, so evaluating every pending entry each
-    /// cycle is unbounded work. Evaluation runs in scan order
-    /// (urgent head, rotated Routine tail, urgent tail) and
-    /// stops at `max_evaluated` evaluations or `max_eligible`
-    /// eligible entries. Returns the eligible entries in scan
-    /// order and the end of the contiguous evaluated Routine
-    /// prefix, so the caller can advance the scan cursor
-    /// past an ineligible prefix instead of re-evaluating it
-    /// every cycle. A `PendingScan::Skipped` decision is not
-    /// an evaluation: it spends no bound, so entries the
-    /// caller rejects on classification alone never shut an
-    /// eligible entry behind them out of the scan.
-    ///
-    /// A `beside` entry belongs to one of the caller's
-    /// reserved candidate classes (the dispatch guard
-    /// residue, split so a class that never progresses —
-    /// cancelling residue the guard only skips — cannot
-    /// consume the actionable class's evaluation): beside
-    /// entries keep evaluating past every bound — evaluated,
-    /// urgent cap, and eligible — until one of each class is
-    /// eligible, and those ride beside the bounds instead
-    /// of spending them. A scope-rejected prefix therefore
-    /// cannot spend the evaluated bound and starve a
-    /// reserved candidate behind it, in any scan phase, and
-    /// a scope-rejected or classification-skipped beside
-    /// entry does not spend its class reservation for the
-    /// next entry of that class. Non-beside entries past a
-    /// bound are not evaluated at all: the scan walks them
-    /// in memory only to reach the beside candidates.
-    ///
-    /// The returned prefix end advances only over the
-    /// contiguous evaluated Routine prefix: a Routine entry
-    /// the scan left unevaluated — classification-skipped,
-    /// or walked past with a bound spent ahead of it —
-    /// closes the prefix, and every eligible Routine entry
-    /// behind that gap carries `behind_routine_gap`, beside
-    /// candidate included, so the caller's per-entry cursor
-    /// advance cannot jump the gap either. The empty-batch
-    /// caller saves the prefix end, so a cursor on a
-    /// rejected guard past the bound would keep the gap at
-    /// the tail of every rotation; on the prefix end,
-    /// repeated scans walk the gap instead.
+    /// `pending_matching` with bounded eligibility evaluations, in
+    /// scan order (urgent head, rotated Routine tail, urgent tail),
+    /// stopping at `max_evaluated` or `max_eligible`. Returns eligible
+    /// entries in scan order and the contiguous evaluated Routine
+    /// prefix end for cursor advance. `PendingScan::Skipped` spends
+    /// no bound. `beside` entries (reserved candidate classes)
+    /// evaluate past every bound until one of each class is eligible,
+    /// riding beside the bounds; a skipped beside entry does not
+    /// spend its class reservation. Non-beside entries past a bound
+    /// are walked in memory only. The prefix end advances only over
+    /// the contiguous evaluated prefix; eligible Routine entries
+    /// behind a gap carry `behind_routine_gap`.
     pub(crate) fn pending_matching_bounded(
         &self,
         config: &crate::config::Config,
@@ -856,55 +824,10 @@ impl Queue {
         Ok(())
     }
 
-    /// Record a declined devel filing on the entry: the
-    /// request that was declined, who declined it, and what they
-    /// said. `package` is the SR source package — the name the
-    /// filing went out under (the devel name when renamed, else
-    /// the entry's package). The delta watch calls this when it
-    /// observes the decline of an own filing; a foreign decline
-    /// (no matching entry) records nothing. Returns true when the
-    /// decline was recorded (or was already recorded for the same
-    /// request), false when no done, pending, or blocked entry
-    /// matches the filing — including a second observation after
-    /// the entry escalated, whose decline stays recorded. In
-    /// dry-run the decline records in the shadow preview. The
-    /// entry is matched on the filing evidence
-    /// `mark_filed_for` retained — (OBS instance, request id,
-    /// filed package, filed version) — never guessed from the
-    /// entry's current state: the refresh clears the SR id before
-    /// the delta watch runs in the same cycle, and a newer version
-    /// may already have refreshed the entry. There is no fallback
-    /// match: entries filed before the evidence existed carry no
-    /// evidence, so their declines are not matched — the
-    /// dispatcher re-files once, the new filing carries evidence,
-    /// and a renewed decline matches. That one redundant re-file
-    /// is the upgrade-window cost of never guessing (and of never
-    /// letting equal numeric ids on another instance cross-match).
-    /// The recorded version is the filed one, so a late decline of
-    /// v1 never parks a v2 entry. A pending entry escalates at
-    /// once, but only when its current version is the filed
-    /// one — the dispatcher runs after the delta watch in the
-    /// cycle, so a merely-recorded decline would still re-file
-    /// this cycle, while a newer version files normally. The
-    /// escalation names the entry's own (package, instance)
-    /// identity, never the SR source package — the filed name may
-    /// be the renamed devel name, which names no entry. A done
-    /// or blocked entry is recorded only (a done entry cannot
-    /// escalate through `escalate_for`, and the immediate
-    /// escalation here is for pending entries); the refresh gate
-    /// in `Queue::add` escalates it on the next refresh attempt
-    /// for the same version.
-    /// Whether any entry carries filed evidence for this (instance,
-    /// request id, filed package) on an entry that is in progress —
-    /// the decline of a tracked filing whose entry cannot record it
-    /// right now, so the delta watch retains its handle instead of
-    /// resolving it away. Mirrors `record_declined_filing`'s
-    /// evidence match plus the one status that settles into a
-    /// recordable state: an escalated entry has settled terminally
-    /// (its decline is moot — the human owns the entry, and an
-    /// unpark deliberately overrides the decline), so retaining its
-    /// handle would re-read a decline that can never record, one
-    /// wasted OBS read per poll forever.
+    /// Whether an in-progress entry, or one awaiting cancel
+    /// collection, carries filed evidence for this filing, so the
+    /// delta watch retains its handle; an escalated entry has
+    /// settled and does not retain.
     pub fn has_filed_filing_in_progress(&self, instance: &str, sr_id: &str, package: &str) -> bool {
         self.entries.iter().any(|e| {
             (e.status == "in_progress" || e.needs_cancel_collection())
@@ -914,11 +837,20 @@ impl Queue {
         })
     }
 
-    /// Record a declined filing matched on filed evidence
-    /// alone: the (instance, request id, filed package)
-    /// evidence names one filing, so no target is needed to
-    /// disambiguate — a sibling entry for another target
-    /// carries different evidence and never matches.
+    /// Record a declined devel filing on the entry, matched on
+    /// retained filing evidence (instance, request id, filed
+    /// package) alone, never guessed; entries filed before the
+    /// evidence existed do not match, and a sibling entry for
+    /// another target carries different evidence. `package` is the
+    /// SR source package the filing went out under. Returns true
+    /// when recorded, already recorded for the same request, or
+    /// the state gate refused (dry-run records nothing); false
+    /// when no done/pending/blocked/cancelled entry matches, or
+    /// the match awaits cancel collection. The
+    /// recorded version is the filed one, so a late v1 decline
+    /// never parks a v2 entry. A pending entry at the filed
+    /// version escalates at once, naming its own (package,
+    /// instance); done/blocked/cancelled entries record only.
     pub fn record_declined_filing(
         &mut self,
         package: &str,

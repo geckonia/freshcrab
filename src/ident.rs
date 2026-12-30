@@ -1,45 +1,21 @@
 //! Repository identity: one split, one package read, one
-//! nested-path policy.
+//! nested-path policy. OBS, Gitea and GitHub name
+//! `project/package` with exactly one `/`; a second slash, empty
+//! half, whitespace or no slash names no repository. GitLab names
+//! `group[/subgroup]/project`: package is the last segment, empty
+//! segments or whitespace name nothing. A name fitting neither
+//! shape reads `""` from [`package_of_target`], the fail-closed
+//! encoding scope checks keep, never drop on a guessed segment.
+//! Callers pass the forge they know; sites without one use
+//! [`last_segment_package`], which also serves membership
+//! checks (`watches_indexed`) and scope admission (`in_scope`).
 //!
-//! "Split a repository into project + package" has one
-//! spelling here: several spellings would disagree on nested
-//! paths — the strict split reads `group/sub/project` as
-//! UNKNOWN while the last-segment split reads it as project
-//! `group/sub`, package `project`. The policy, stated once
-//! here:
-//!
-//! - OBS, Gitea, and GitHub name `project/package` with exactly
-//!   one `/`: a second slash, an empty half, whitespace anywhere,
-//!   or no slash at all names no repository — never a silently
-//!   wrong split.
-//! - GitLab names a project path, `group[/subgroup]/project`: the
-//!   package is the last segment, the project is everything
-//!   before it. Empty segments (a leading or trailing slash, a
-//!   `//`) name no repository either, and neither does whitespace
-//!   anywhere in the name.
-//! - A name that fits neither shape names no package:
-//!   [`package_of_target`] reads `""`, the fail-closed encoding
-//!   the scope checks match to every package (an unparsable
-//!   target is kept, never dropped on a guessed segment).
-//!
-//! The forge decides the shape: callers pass the forge they know,
-//! never a guess. A site that genuinely does not know the forge
-//! (the watch-scope exclusion match, which runs over every
-//! forge's names) uses [`last_segment_package`] — the bare last
-//! segment, for exclusion matching only, never as a split.
-//!
-//! Identity case is the forge's rule too, stated once on
-//! `ForgeKind::folds_identity`: GitHub, Gitea, and GitLab
-//! logins and repository names fold case, OBS names are exact,
-//! and every other forge compares exactly. [`identity_name`],
-//! [`identity_equal`], [`identity_reference`],
-//! [`IdentityMembership`], and [`QueuedPackageMembership`] are
-//! the one fold admission, poll scope, search plans, record
-//! keys, and handle lookups read — a site spelling its own
-//! lowercase compare is a second rule waiting to drift. A
-//! membership question asked per row reads a prepared
-//! [`IdentityMembership`]: the invariant side folds once when
-//! the scope is prepared, never once per row.
+//! Identity case is the forge's rule (`ForgeKind::folds_identity`):
+//! GitHub, Gitea and GitLab fold case, OBS and others are exact.
+//! [`identity_name`], [`identity_equal`], [`identity_reference`],
+//! [`IdentityMembership`] and [`QueuedPackageMembership`] are the
+//! one fold every consumer reads; per-row questions use a prepared
+//! membership so the invariant side folds once.
 
 use crate::sources::ForgeKind;
 use std::collections::BTreeSet;
