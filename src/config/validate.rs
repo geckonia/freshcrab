@@ -955,6 +955,32 @@ pub fn upsert_releaser_mode(text: &str, mode: ReleaserMode) -> String {
             lines.push(entry);
         }
     }
+    // A `trust:` section naming the releaser surface moves
+    // with it, so the switch never leaves the two spellings
+    // disagreeing (which the load refuses).
+    let mut in_trust = false;
+    for line in &mut lines {
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            in_trust = match strip_comment(line).split_once(':') {
+                Some((key, value)) => key.trim() == "trust" && value.trim().is_empty(),
+                None => false,
+            };
+            continue;
+        }
+        if in_trust
+            && let Some((key, _)) = strip_comment(line).split_once(':')
+            && key.trim() == "releaser"
+        {
+            let indent_len = line.len() - line.trim_start().len();
+            let indent = line[..indent_len].to_string();
+            let stripped_len = strip_comment(line).len();
+            let comment = line[stripped_len..].to_string();
+            *line = format!(
+                "{indent}releaser: {}{comment}",
+                TrustMode::from_releaser(mode).label()
+            );
+        }
+    }
     join_config_lines(&lines)
 }
 
@@ -1650,6 +1676,75 @@ pub(crate) fn require_planner(map: &serde_yaml::Mapping) -> Result<PlannerSettin
     Ok(PlannerSettings {
         poll_interval_seconds,
     })
+}
+
+/// The `trust:` section's subkeys.
+pub(crate) const TRUST_KEYS: &[&str] = &[
+    "updater",
+    "review",
+    "releaser",
+    "notify",
+    "incoming",
+    "decide",
+    "unknown",
+    "mutations",
+];
+
+/// Validate the `trust:` section. Absent (or empty) is the
+/// default surface modes. Returns the settings and the
+/// explicitly named releaser mode, if any, so the caller
+/// can reconcile it with `releaser_mode`. An unknown
+/// surface or value fails the load; `agent` for the
+/// escalate-only incoming poll or the human-only decide
+/// surface fails with the reason.
+pub(crate) fn require_trust(
+    map: &serde_yaml::Mapping,
+) -> Result<(TrustSettings, Option<TrustMode>), ConfigError> {
+    let mut trust = TrustSettings::default();
+    let Some(section) = map.get("trust") else {
+        return Ok((trust, None));
+    };
+    if matches!(section, serde_yaml::Value::Null) {
+        return Ok((trust, None));
+    }
+    let serde_yaml::Value::Mapping(section) = section else {
+        return Err(ConfigError("trust: expected a section".to_string()));
+    };
+    check_unknown_keys(section, TRUST_KEYS, "trust", &[])?;
+    let mut releaser = None;
+    for name in TRUST_KEYS {
+        if section.get(*name).is_none() {
+            continue;
+        }
+        let value = require_section_string(section, name, "trust")?;
+        let mode = TrustMode::parse(&value)
+            .map_err(|detail| ConfigError(format!("trust {name}: {detail}")))?;
+        if mode == TrustMode::Agent && matches!(*name, "incoming" | "decide") {
+            let why = if *name == "incoming" {
+                "the incoming poll is escalate-only"
+            } else {
+                "decisions are human-only"
+            };
+            return Err(ConfigError(format!(
+                "trust {name}: agent is not available: {why}"
+            )));
+        }
+        match *name {
+            "updater" => trust.updater = mode,
+            "review" => trust.review = mode,
+            "releaser" => {
+                trust.releaser = mode;
+                releaser = Some(mode);
+            }
+            "notify" => trust.notify = mode,
+            "incoming" => trust.incoming = mode,
+            "decide" => trust.decide = mode,
+            "unknown" => trust.unknown = mode,
+            "mutations" => trust.mutations = mode,
+            _ => unreachable!("TRUST_KEYS"),
+        }
+    }
+    Ok((trust, releaser))
 }
 
 /// The `agent:` section's subkeys.
@@ -2602,6 +2697,9 @@ pub struct ModeBoundary {
     pub(crate) review_accept_stage: bool,
     pub(crate) review_follow_up_stage: bool,
     pub(crate) releaser_mode: ReleaserMode,
+    /// The trust surfaces, ratcheted toward human like the
+    /// releaser mode; `trust.releaser` mirrors it.
+    pub(crate) trust: TrustSettings,
     /// Bumped by every successful operator releaser-mode
     /// switch. A reload snapshot carries the generation it
     /// was read under; a mismatch at clamp time means the
@@ -2647,6 +2745,7 @@ impl ModeBoundary {
             review_accept_stage: startup.review_accept_stage,
             review_follow_up_stage: startup.review_follow_up_stage,
             releaser_mode: startup.releaser_mode,
+            trust: startup.trust,
             releaser_switch_generation: 0,
             targets: startup.targets.clone(),
             leap_cves: startup.leap_cves.clone(),
@@ -2758,6 +2857,24 @@ impl ModeBoundary {
             config.releaser_mode = self.releaser_mode;
             refused.push("releaser_mode");
         }
+        // Trust surfaces ratchet toward human the same way;
+        // the releaser surface mirrors the mode above.
+        macro_rules! trust_clamp {
+            ($name:literal, $field:ident) => {
+                if config.trust.$field.rank() > self.trust.$field.rank() {
+                    config.trust.$field = self.trust.$field;
+                    refused.push($name);
+                }
+            };
+        }
+        trust_clamp!("trust.updater", updater);
+        trust_clamp!("trust.review", review);
+        trust_clamp!("trust.notify", notify);
+        trust_clamp!("trust.incoming", incoming);
+        trust_clamp!("trust.decide", decide);
+        trust_clamp!("trust.unknown", unknown);
+        trust_clamp!("trust.mutations", mutations);
+        config.trust.releaser = TrustMode::from_releaser(config.releaser_mode);
         if config.targets != self.targets {
             config.targets = self.targets.clone();
             refused.push("targets");
@@ -2803,6 +2920,8 @@ impl ModeBoundary {
         self.review_accept_stage &= reloaded.review_accept_stage;
         self.review_follow_up_stage &= reloaded.review_follow_up_stage;
         self.releaser_mode = self.releaser_mode.safer(reloaded.releaser_mode);
+        self.trust = self.trust.safer(reloaded.trust);
+        self.trust.releaser = TrustMode::from_releaser(self.releaser_mode);
         refused
     }
 }
@@ -2990,6 +3109,7 @@ impl SharedModeBoundary {
         }
         persist().map_err(|detail| ReleaserModeSwitchError::Persist { current, detail })?;
         boundary.releaser_mode = target;
+        boundary.trust.releaser = TrustMode::from_releaser(target);
         boundary.releaser_switch_generation = boundary.releaser_switch_generation.wrapping_add(1);
         Ok(current)
     }

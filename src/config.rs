@@ -1,6 +1,6 @@
 //! Load and validate freshcrab configuration. Only the documented
 //! YAML subset is supported (see `docs/runbook.md`): top-level
-//! scalars and string lists, the `observer:`/`planner:`/`agent:`
+//! scalars and string lists, the `observer:`/`planner:`/`agent:`/`trust:`
 //! sections, and `package_overrides:` nested maps. A lexical
 //! pre-pass (`check_subset_syntax`) rejects shapes outside the
 //! subset (flow syntax, non-decimal or leading-zero integers, YAML
@@ -61,7 +61,7 @@ pub use types::{
     LeapCve, MICROS_PER_MILLION, ModelPrice, ObserverSettings, OperatingMode, PackageOverride,
     PlannerSettings, PreparedPriorityOverrides,
 };
-pub use types::{PreparedWatchScope, Priority, PriorityOverride, Track};
+pub use types::{PreparedWatchScope, Priority, PriorityOverride, Track, TrustMode, TrustSettings};
 pub use validate::{
     ForgeEntry, MAX_JIRA_BUILT_JQL_BYTES, ModeBoundary, ReleaserModeSwitchError,
     SharedModeBoundary, load_config, load_config_text, set_priority_override, set_releaser_mode,
@@ -69,7 +69,7 @@ pub use validate::{
 };
 pub(crate) use validate::{
     build_jira_jql, read_editable_config, replace_config, require_agent, require_observer,
-    require_planner, valid_exclusion_entry, valid_model_name, valid_package_entry,
+    require_planner, require_trust, valid_exclusion_entry, valid_model_name, valid_package_entry,
     valid_project_name, validate_bugzilla_assignees, validate_downgrade_overrides,
     validate_exclusions, validate_forges, validate_github_queue_orgs,
     validate_github_queue_orgs_by_host, validate_github_queue_repos_by_host, validate_github_repos,

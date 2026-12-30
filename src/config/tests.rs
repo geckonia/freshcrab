@@ -5068,3 +5068,106 @@ fn stale_snapshot_cannot_undo_operator_switch() {
     assert_eq!(boundary.releaser_mode(), ReleaserMode::Disabled);
     assert_eq!(fresh.releaser_mode, ReleaserMode::Disabled);
 }
+
+#[test]
+fn trust_defaults_preserve_current_behaviour() {
+    let config = load_config_text("packages:\n  - vim\n").unwrap();
+    assert_eq!(config.trust, TrustSettings::default());
+    assert_eq!(config.trust.updater, TrustMode::Agent);
+    assert_eq!(config.trust.review, TrustMode::Agent);
+    assert_eq!(config.trust.notify, TrustMode::Agent);
+    assert_eq!(config.trust.unknown, TrustMode::Agent);
+    assert_eq!(config.trust.mutations, TrustMode::Agent);
+    assert_eq!(config.trust.incoming, TrustMode::Human);
+    assert_eq!(config.trust.decide, TrustMode::Human);
+    assert_eq!(config.trust.releaser, TrustMode::Human);
+    assert_eq!(config.releaser_mode, ReleaserMode::Disabled);
+}
+
+#[test]
+fn trust_section_parses_each_surface() {
+    let config = load_config_text(
+        "trust:\n  updater: audit\n  review: human\n  notify: audit\n  incoming: audit\n  decide: audit\n  unknown: human\n  mutations: audit\n",
+    )
+    .unwrap();
+    assert_eq!(config.trust.updater, TrustMode::Audit);
+    assert_eq!(config.trust.review, TrustMode::Human);
+    assert_eq!(config.trust.notify, TrustMode::Audit);
+    assert_eq!(config.trust.incoming, TrustMode::Audit);
+    assert_eq!(config.trust.decide, TrustMode::Audit);
+    assert_eq!(config.trust.unknown, TrustMode::Human);
+    assert_eq!(config.trust.mutations, TrustMode::Audit);
+}
+
+#[test]
+fn trust_unknown_value_surface_and_agent_refusals_fail_load() {
+    for text in [
+        "trust:\n  review: sometimes\n",
+        "trust:\n  bogus: audit\n",
+        "trust:\n  incoming: agent\n",
+        "trust:\n  decide: agent\n",
+        "trust: audit\n",
+        "trust:\n  review:\n",
+    ] {
+        assert!(load_config_text(text).is_err(), "{text}");
+    }
+    let err = load_config_text("trust:\n  incoming: agent\n").unwrap_err();
+    assert!(err.0.contains("escalate-only"), "{err}");
+    let err = load_config_text("trust:\n  decide: agent\n").unwrap_err();
+    assert!(err.0.contains("human-only"), "{err}");
+}
+
+#[test]
+fn trust_releaser_mirrors_releaser_mode() {
+    let config = load_config_text("trust:\n  releaser: audit\n").unwrap();
+    assert_eq!(config.releaser_mode, ReleaserMode::DryRun);
+    assert_eq!(config.trust.releaser, TrustMode::Audit);
+    let config = load_config_text("releaser_mode: live\n").unwrap();
+    assert_eq!(config.trust.releaser, TrustMode::Agent);
+    let config = load_config_text("releaser_mode: dry-run\ntrust:\n  releaser: audit\n").unwrap();
+    assert_eq!(config.releaser_mode, ReleaserMode::DryRun);
+    assert!(load_config_text("releaser_mode: live\ntrust:\n  releaser: human\n").is_err());
+    // The operator switch upsert moves both spellings.
+    let text = upsert_releaser_mode(
+        "trust:\n  releaser: human # keep\n  review: audit\n",
+        ReleaserMode::DryRun,
+    );
+    let config = load_config_text(&text).unwrap();
+    assert_eq!(config.releaser_mode, ReleaserMode::DryRun);
+    assert!(text.contains("releaser: audit # keep"), "{text}");
+}
+
+#[test]
+fn trust_reload_ratchets_toward_human_only() {
+    let startup = Config {
+        trust: TrustSettings {
+            review: TrustMode::Audit,
+            ..TrustSettings::default()
+        },
+        ..Config::default()
+    };
+    let mut boundary = ModeBoundary::new(&startup, None, None);
+    let mut reloaded = Config::default();
+    let refused = boundary.clamp_reload(&mut reloaded);
+    assert_eq!(refused, ["trust.review"]);
+    assert_eq!(reloaded.trust.review, TrustMode::Audit);
+    // Toward human stands and ratchets: audit cannot come
+    // back on a later reload.
+    let mut reloaded = Config {
+        trust: TrustSettings {
+            review: TrustMode::Human,
+            ..TrustSettings::default()
+        },
+        ..Config::default()
+    };
+    assert!(boundary.clamp_reload(&mut reloaded).is_empty());
+    let mut reloaded = Config {
+        trust: TrustSettings {
+            review: TrustMode::Audit,
+            ..TrustSettings::default()
+        },
+        ..Config::default()
+    };
+    assert_eq!(boundary.clamp_reload(&mut reloaded), ["trust.review"]);
+    assert_eq!(reloaded.trust.review, TrustMode::Human);
+}
