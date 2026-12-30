@@ -783,6 +783,145 @@ mod tests {
     }
 
     #[test]
+    fn validated_forge_label_host_requires_shaped_dotted_or_localhost() {
+        // A dotted hostname in real hostname shape, or the
+        // `localhost` literal, either with a numeric port and
+        // an optional trailing root dot, is a forge-label host.
+        for hostport in [
+            "api.example",
+            "api.example:8443",
+            "api.example.",
+            "api.example.:8443",
+            "my-api.example-1",
+            "127.0.0.1",
+            "127.0.0.1:8443",
+            "localhost",
+            "localhost:8443",
+            "localhost.",
+            "LOCALHOST",
+            "LocalHost:8443",
+        ] {
+            assert!(validated_forge_label_host(hostport), "{hostport}");
+        }
+        let label63 = format!("{}.example", "a".repeat(63));
+        assert!(validated_forge_label_host(&label63));
+        // Total length is bounded at the 253-character DNS
+        // limit exactly, trailing root dot excluded: a host
+        // of 253 validates (dot or not), 254 refuses below.
+        let total253 = [
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61),
+        ]
+        .join(".");
+        assert_eq!(total253.len(), 253);
+        assert!(validated_forge_label_host(&total253));
+        assert!(validated_forge_label_host(&format!("{total253}.")));
+        // A single shaped label that is not `localhost` names
+        // no host: shape alone is not enough.
+        for hostport in ["api", "SECRETmarker", "localhostx", "xlocalhost"] {
+            assert!(!validated_forge_label_host(hostport), "{hostport}");
+        }
+        // Dotted but not hostname-shaped is not a host either:
+        // an underscore, a hyphen-edged or empty label, an
+        // over-long label or total, and a bracketed IPv6
+        // literal (dotted in its IPv4-mapped spelling) all
+        // fail the shape half.
+        let label64 = format!("{}.example", "S".repeat(64));
+        let total254 = [
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(62),
+        ]
+        .join(".");
+        assert_eq!(total254.len(), 254);
+        for hostport in [
+            "my_host.example",
+            "-api.example",
+            "api-.example",
+            "api..example",
+            ".api.example",
+            "api.example-",
+            label64.as_str(),
+            total254.as_str(),
+            "[::1]",
+            "[::1]:8443",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:127.0.0.1]:8443",
+        ] {
+            assert!(!validated_forge_label_host(hostport), "{hostport}");
+        }
+        // The port half is numeric-only and the host nonempty:
+        // a secret in the port position, an empty port or
+        // host, and a second colon segment never validate.
+        for hostport in [
+            "api.example:SECRET",
+            "api.example:",
+            "api.example:8443:SECRET",
+            "localhost:SECRET",
+            "localhost:",
+            ":8443",
+            "",
+        ] {
+            assert!(!validated_forge_label_host(hostport), "{hostport}");
+        }
+    }
+
+    #[test]
+    fn redact_label_for_error_names_forge_label_host_only_when_validated() {
+        // An identifier field names its forge-label host as
+        // written, for every known forge kind, with a numeric
+        // port or trailing root dot kept.
+        for kind in crate::sources::ForgeKind::ALL.map(|kind| kind.as_str()) {
+            assert_eq!(
+                redact_label_for_error(&format!("{kind}:api.example")),
+                format!("{kind}:api.example"),
+                "{kind}"
+            );
+        }
+        for raw in [
+            "github:api.example:8443",
+            "github:api.example.",
+            "github:127.0.0.1:8443",
+            "github:localhost",
+            "github:localhost:8443",
+            "github:LOCALHOST",
+        ] {
+            assert_eq!(redact_label_for_error(raw), raw, "{raw}");
+        }
+        // Anything after a forge kind that is not a validated
+        // dotted hostname or `localhost` redacts: a bare
+        // single label (a pasted secret has that shape), an
+        // underscore or hyphen-edged dotted value, an
+        // over-long label, and a secret in the port position.
+        let label64 = format!("github:{}.example", "S".repeat(64));
+        for raw in [
+            "github:api",
+            "github:SECRETmarker",
+            "github:localhostx",
+            "github:my_host.example",
+            "github:-api.example",
+            "github:api..example",
+            "github:api.example:SECRET",
+            "github:api.example:8443:SECRET",
+            "github:localhost:SECRET",
+            label64.as_str(),
+        ] {
+            assert_eq!(redact_label_for_error(raw), "github:<redacted>", "{raw}");
+        }
+        // The host echoes only behind a known forge kind: a
+        // plain label keeps only itself, and a capitalised
+        // kind is not the known spelling and redacts whole.
+        assert_eq!(
+            redact_label_for_error("token:api.example"),
+            "token:<redacted>"
+        );
+        assert_eq!(redact_label_for_error("GitHub:api.example"), "<redacted>");
+    }
+
+    #[test]
     fn validate_https_base_normalizes_and_rejects() {
         assert_eq!(
             validate_https_base("https://example.atlassian.net"),
