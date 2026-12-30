@@ -1937,10 +1937,6 @@ pub(crate) fn list_day_matches_entry(entry: &QueueEntry, query: &ListQuery) -> b
     }
 }
 
-/// Whether a review record passes the list day/activity filters:
-/// an activity filter keeps only records carrying that activity
-/// (on `day` when one is set, any day otherwise); a day filter
-/// alone keeps records last updated on that UTC day.
 /// Whether an incoming escalation passes the list
 /// day/activity filters: it carries no review activity,
 /// so an activity filter excludes it like an entry; a day
@@ -1959,6 +1955,10 @@ pub(crate) fn list_day_matches_incoming(
     }
 }
 
+/// Whether a review record passes the list day/activity filters:
+/// an activity filter keeps only records carrying that activity
+/// (on `day` when one is set, any day otherwise); a day filter
+/// alone keeps records last updated on that UTC day.
 pub(crate) fn list_day_matches_record(record: &ReviewRecord, query: &ListQuery) -> bool {
     match (&query.day, &query.activity) {
         (Some(day), Some(activity)) => record_has_activity_on_day(record, activity, *day),

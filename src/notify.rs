@@ -718,14 +718,20 @@ impl NotifyEvent {
     /// proposed human action, and the fingerprint is the
     /// escalation's dedupe key, so each distinct finding
     /// notifies once and a repeat poll notifies nothing. The
-    /// item carries no UI page path: an incoming item need
-    /// not have a review record, so no dashboard page is
+    /// link resolves through `incoming_external_url`, like
+    /// the dashboard row and the escalated section: the
+    /// exact page the read carried when one is stored (a
+    /// GitHub issue links its issue page, not a derived
+    /// `/pull/` redirect), else the derived page. The item
+    /// carries no UI page path: an incoming item need not
+    /// have a review record, so no dashboard page is
     /// promised.
     #[allow(clippy::too_many_arguments)]
     pub fn incoming_escalation(
         instance: &str,
         instance_url: &str,
         reference: &str,
+        external_url: Option<&str>,
         title: &str,
         author: &str,
         summary: &str,
@@ -739,7 +745,7 @@ impl NotifyEvent {
                 reference: reference.to_string(),
                 title: title.to_string(),
                 author: author.to_string(),
-                url: submission_url(reference, instance, instance_url),
+                url: incoming_external_url(reference, instance, instance_url, external_url),
                 ui_url: None,
                 ui_path: None,
             },
