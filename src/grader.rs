@@ -201,6 +201,61 @@ pub struct GraderRequest<'a> {
     pub changes_entry: &'a str,
 }
 
+/// The `.changes` claim with its header date removed: the
+/// plan rebuilds the entry at build time, so the date is
+/// volatile across a re-collect of the identical claim and
+/// must not bust the evidence digest a recorded verdict is
+/// reused by. Author and body are the claim and stay bound.
+/// Only the exact generated header shape (67-hyphen
+/// separator, generated UTC date) normalizes; anything else
+/// hashes verbatim under its own domain tag, so a malformed
+/// entry never collides with a well-formed one.
+fn changes_entry_claim(entry: &str) -> (bool, String) {
+    let verbatim = || (false, entry.to_string());
+    let Some((separator, rest)) = entry.split_once('\n') else {
+        return verbatim();
+    };
+    if separator.len() != 67 || !separator.bytes().all(|byte| byte == b'-') {
+        return verbatim();
+    }
+    let Some((header, body)) = rest.split_once('\n') else {
+        return verbatim();
+    };
+    let Some((date, author)) = header.split_once(" - ") else {
+        return verbatim();
+    };
+    if !is_changes_header_date(date) {
+        return verbatim();
+    }
+    (true, format!("{separator}\n{author}\n{body}"))
+}
+
+/// The generated `.changes` header date shape, e.g.
+/// `Wed Dec 30 22:51:36 UTC 2026` (see
+/// `worker::format_changes_date`).
+fn is_changes_header_date(date: &str) -> bool {
+    let parts: Vec<&str> = date.split(' ').collect();
+    if parts.len() != 6 {
+        return false;
+    }
+    let weekday = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].contains(&parts[0]);
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .contains(&parts[1]);
+    let day = parts[2]
+        .parse::<u32>()
+        .is_ok_and(|day| (1..=31).contains(&day));
+    let time: Vec<&str> = parts[3].split(':').collect();
+    let clock = time.len() == 3
+        && time.iter().all(|part| part.len() == 2)
+        && time[0].parse::<u32>().is_ok_and(|hour| hour < 24)
+        && time[1].parse::<u32>().is_ok_and(|minute| minute < 60)
+        && time[2].parse::<u32>().is_ok_and(|second| second < 60);
+    let year = parts[5].len() == 4 && parts[5].bytes().all(|byte| byte.is_ascii_digit());
+    weekday && month && day && clock && parts[4] == "UTC" && year
+}
+
 impl GraderRequest<'_> {
     /// The evidence digest binding this exact request.
     pub fn evidence_digest(&self) -> String {
@@ -244,7 +299,13 @@ impl GraderRequest<'_> {
         hasher.update(b"\0");
         hasher.update(self.description.as_bytes());
         hasher.update(b"\0");
-        hasher.update(self.changes_entry.as_bytes());
+        let (normalized, claim) = changes_entry_claim(self.changes_entry);
+        hasher.update(if normalized {
+            b"changes-entry-normalized\0".as_slice()
+        } else {
+            b"changes-entry-verbatim\0".as_slice()
+        });
+        hasher.update(claim.as_bytes());
         hex(&hasher.finalize())
     }
 }
@@ -1260,6 +1321,68 @@ mod tests {
             description: "update foo",
             changes_entry: "- update",
         }
+    }
+
+    #[test]
+    fn evidence_digest_ignores_changes_entry_header_date_only() {
+        // The plan rebuilds its .changes entry at build time,
+        // so a re-collect seconds later carries a new header
+        // date over the identical claim: the digest binding a
+        // recorded verdict for reuse must not bust on that
+        // alone, or reuse never fires and an exhausted budget
+        // replaces the recorded verdict with an error. The
+        // author and body are the claim and still bind.
+        let identity = StampIdentity::default();
+        let files = BTreeMap::new();
+        let local = PackageSnapshot {
+            files: BTreeMap::new(),
+            ..Default::default()
+        };
+        let tree = "a".repeat(64);
+        let entry = |date: &str, author: &str, body: &str| {
+            format!(
+                "-------------------------------------------------------------------\n{date} - {author}\n\n{body}\n"
+            )
+        };
+        let digest = |changes_entry: &str| {
+            let mut req = request(tree.clone(), &identity, &files, &local);
+            req.changes_entry = changes_entry;
+            req.evidence_digest()
+        };
+        let first = entry(
+            "Wed Dec 30 22:51:36 UTC 2026",
+            "Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Backport the upstream fix.",
+        );
+        let later = entry(
+            "Wed Dec 30 22:51:37 UTC 2026",
+            "Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Backport the upstream fix.",
+        );
+        assert_eq!(digest(&first), digest(&later));
+        let other_body = entry(
+            "Wed Dec 30 22:51:36 UTC 2026",
+            "Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Backport a different fix.",
+        );
+        assert_ne!(digest(&first), digest(&other_body));
+        let other_author = entry(
+            "Wed Dec 30 22:51:36 UTC 2026",
+            "Other <other@example.com>",
+            "- Backport the upstream fix.",
+        );
+        assert_ne!(digest(&first), digest(&other_author));
+        // A malformed entry never collides with the
+        // well-formed claim it resembles: no generated date
+        // header, no normalization.
+        let malformed = "-------------------------------------------------------------------\nTomas Chvatal <tomas.chvatal@gmail.com>\n\n- Backport the upstream fix.\n";
+        assert_ne!(digest(&first), digest(malformed));
+        let undated = entry(
+            "not a date",
+            "Tomas Chvatal <tomas.chvatal@gmail.com>",
+            "- Backport the upstream fix.",
+        );
+        assert_ne!(digest(&first), digest(&undated));
     }
 
     #[test]

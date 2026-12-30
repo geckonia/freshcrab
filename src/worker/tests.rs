@@ -8221,6 +8221,10 @@ fn daemon_no_go_is_recorded_with_ocr_review_handoff_and_reused() {
             Some("test/model")
         }
     }
+    // Pin the clock: the plan entry is dated at build time,
+    // and the two runs below must rebuild the identical
+    // filing regardless of wall-clock boundaries.
+    let _clock = pin_collect_round_trip_clock();
     let dry = DryRun::new(false);
     let mut gateway = gateway_for_leap_16_foo();
     can_leap_branch_files(&mut gateway);
