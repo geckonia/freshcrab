@@ -600,6 +600,213 @@ fn scoped_report_only_drain_propagates_each_failure() {
 }
 
 #[test]
+fn fold_submitter_report_sums_and_takes_back_superseded_counts() {
+    // Direct + forward counts sum into the dispatch totals,
+    // and a direct outcome superseding a dispatcher row
+    // takes back that row's count for every counted outcome
+    // kind, zeroing its per-forge cap-stop entry away.
+    let row = |package: &str, outcome: &str| crate::dispatcher::DispatchEntryOutcome {
+        package: package.to_string(),
+        forge: "obs".to_string(),
+        instance: String::new(),
+        outcome: outcome.to_string(),
+        reason: String::new(),
+        sr_id: None,
+        forward: false,
+    };
+    let mut report = DispatchReport {
+        dispatched: 0,
+        filed: 1,
+        planned: 1,
+        skipped: 0,
+        cap_stopped: 1,
+        escalated: 1,
+        save_failed: false,
+        review_classification: None,
+        stuck: 0,
+        parked: 0,
+        held: 1,
+        cap_remaining: None,
+        dispatch_by_forge: [(
+            "obs/".to_string(),
+            crate::dispatcher::ForgeDispatchCounts {
+                dispatched: 0,
+                skipped: 0,
+                cap_stopped: 1,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        outcomes: vec![
+            row("a", "filed"),
+            row("b", "planned"),
+            row("c", "cap-stopped"),
+            row("d", "escalated"),
+            row("e", "held"),
+        ],
+    };
+    let outcome = |package: &str| crate::submitter::SubmitterEntryOutcome {
+        package: package.to_string(),
+        forge: "obs".to_string(),
+        instance: String::new(),
+        outcome: "skipped".to_string(),
+        reason: "backoff".to_string(),
+        sr_id: None,
+        forward: false,
+    };
+    let submitter = crate::submitter::SubmitterReport {
+        direct_filed: 2,
+        forwards_filed: 3,
+        direct_planned: 4,
+        forwards_planned: 5,
+        outcomes: vec![
+            outcome("a"),
+            outcome("b"),
+            outcome("c"),
+            outcome("d"),
+            outcome("e"),
+        ],
+        ..Default::default()
+    };
+    super::stages::fold_submitter_report(&mut report, &submitter, Some(7));
+    // 1 pre-counted + 2 direct + 3 forwards - 1 superseded.
+    assert_eq!(report.filed, 5);
+    // 1 pre-counted + 4 direct + 5 forwards - 1 superseded.
+    assert_eq!(report.planned, 9);
+    assert_eq!(report.cap_stopped, 0);
+    assert_eq!(report.escalated, 0);
+    assert_eq!(report.held, 0);
+    assert!(
+        !report.dispatch_by_forge.contains_key("obs/"),
+        "zeroed per-forge entry removed: {:?}",
+        report.dispatch_by_forge
+    );
+    assert_eq!(report.outcomes.len(), 5);
+    assert!(report.outcomes.iter().all(|o| o.outcome == "skipped"));
+    assert_eq!(report.cap_remaining, Some(7));
+    // A cap-stop entry with a count remaining after the
+    // take-back stays in the per-forge map.
+    let mut report = DispatchReport {
+        dispatched: 0,
+        filed: 0,
+        planned: 0,
+        skipped: 0,
+        cap_stopped: 2,
+        escalated: 0,
+        save_failed: false,
+        review_classification: None,
+        stuck: 0,
+        parked: 0,
+        held: 0,
+        cap_remaining: None,
+        dispatch_by_forge: [(
+            "obs/".to_string(),
+            crate::dispatcher::ForgeDispatchCounts {
+                dispatched: 0,
+                skipped: 0,
+                cap_stopped: 2,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        outcomes: vec![row("c", "cap-stopped")],
+    };
+    let submitter = crate::submitter::SubmitterReport {
+        outcomes: vec![outcome("c")],
+        ..Default::default()
+    };
+    super::stages::fold_submitter_report(&mut report, &submitter, None);
+    assert_eq!(report.cap_stopped, 1);
+    assert_eq!(
+        report.dispatch_by_forge.get("obs/").map(|c| c.cap_stopped),
+        Some(1)
+    );
+}
+
+#[test]
+fn fold_submitter_report_fallback_needs_single_unlegged_row() {
+    // An outcome with no leg key supersedes only the
+    // package's sole non-forward row; with two rows it
+    // appends, and a legged outcome matching no row appends
+    // instead of taking back another leg's row.
+    let row = |forge: &str, instance: &str| crate::dispatcher::DispatchEntryOutcome {
+        package: "foo".to_string(),
+        forge: forge.to_string(),
+        instance: instance.to_string(),
+        outcome: "skipped".to_string(),
+        reason: String::new(),
+        sr_id: None,
+        forward: false,
+    };
+    let blank_report = |outcomes| DispatchReport {
+        dispatched: 0,
+        filed: 0,
+        planned: 0,
+        skipped: 0,
+        cap_stopped: 0,
+        escalated: 0,
+        save_failed: false,
+        review_classification: None,
+        stuck: 0,
+        parked: 0,
+        held: 0,
+        cap_remaining: None,
+        dispatch_by_forge: std::collections::BTreeMap::new(),
+        outcomes,
+    };
+    let outcome = |forge: &str, instance: &str| crate::submitter::SubmitterEntryOutcome {
+        package: "foo".to_string(),
+        forge: forge.to_string(),
+        instance: instance.to_string(),
+        outcome: "filed".to_string(),
+        reason: String::new(),
+        sr_id: None,
+        forward: false,
+    };
+    // Two rows, unlegged outcome: appends.
+    let mut report = blank_report(vec![row("obs", "a"), row("obs", "b")]);
+    let submitter = crate::submitter::SubmitterReport {
+        outcomes: vec![outcome("", "")],
+        ..Default::default()
+    };
+    super::stages::fold_submitter_report(&mut report, &submitter, None);
+    assert_eq!(report.outcomes.len(), 3);
+    // One row, unlegged outcome: supersedes it.
+    let mut report = blank_report(vec![row("obs", "a")]);
+    super::stages::fold_submitter_report(&mut report, &submitter, None);
+    assert_eq!(report.outcomes.len(), 1);
+    assert_eq!(report.outcomes[0].outcome, "filed");
+    // Legged outcome matching no row: appends.
+    let mut report = blank_report(vec![row("obs", "a")]);
+    let submitter = crate::submitter::SubmitterReport {
+        outcomes: vec![outcome("obs", "other")],
+        ..Default::default()
+    };
+    super::stages::fold_submitter_report(&mut report, &submitter, None);
+    assert_eq!(report.outcomes.len(), 2);
+    // Forward row only, unlegged outcome: appends, never
+    // supersedes the forward row.
+    let mut forward_row = row("obs", "a");
+    forward_row.forward = true;
+    let mut report = blank_report(vec![forward_row]);
+    let submitter = crate::submitter::SubmitterReport {
+        outcomes: vec![outcome("", "")],
+        ..Default::default()
+    };
+    super::stages::fold_submitter_report(&mut report, &submitter, None);
+    assert_eq!(report.outcomes.len(), 2);
+    assert!(report.outcomes[0].forward);
+    // Forge-only legged outcome matching no row: appends.
+    let mut report = blank_report(vec![row("obs", "a")]);
+    let submitter = crate::submitter::SubmitterReport {
+        outcomes: vec![outcome("gitea", "")],
+        ..Default::default()
+    };
+    super::stages::fold_submitter_report(&mut report, &submitter, None);
+    assert_eq!(report.outcomes.len(), 2);
+}
+
+#[test]
 fn merge_collect_save_failed_carries_the_flag() {
     // The unscoped report-only return merges the collect
     // flag into the local one before the feed is created:
