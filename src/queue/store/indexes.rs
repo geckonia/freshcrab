@@ -656,6 +656,7 @@ impl Queue {
             lock_file,
             takeover_guard: None,
             notifier: Notifier::disabled(),
+            trust: crate::config::TrustSettings::default(),
         }
     }
 
@@ -680,6 +681,22 @@ impl Queue {
     pub fn set_notifier(&mut self, notifier: Notifier) {
         self.notifier = notifier;
         self.requeue_pending_notifications();
+    }
+
+    pub fn trust(&self) -> crate::config::TrustSettings {
+        self.trust
+    }
+
+    pub fn set_trust(&mut self, trust: crate::config::TrustSettings) {
+        self.trust = trust;
+    }
+
+    pub fn trust_review(&self) -> crate::config::TrustMode {
+        self.trust.review
+    }
+
+    pub fn set_trust_review(&mut self, mode: crate::config::TrustMode) {
+        self.trust.review = mode;
     }
 
     /// Load the queue state file: the store object (`entries` plus

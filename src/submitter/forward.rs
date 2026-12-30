@@ -2514,6 +2514,11 @@ pub(crate) fn forward_released_by_graduation(
     record: &ReviewRecord,
     filing_instance: Option<&str>,
 ) -> bool {
+    // Audit updater: graduation never releases; only the
+    // explicit approval does.
+    if queue.trust().updater == crate::config::TrustMode::Audit {
+        return false;
+    }
     if record.testing_mapping_hold {
         return false;
     }

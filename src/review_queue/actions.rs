@@ -422,6 +422,7 @@ pub fn classify_records(
     freshness: Option<&str>,
 ) -> Result<ClassifyReport, ReviewQueueError> {
     let ruleset = Ruleset::load(ruleset_path)?;
+    queue.set_trust(config.trust);
     let action_scope = PreparedReviewActionScope::new(config, queue.entries());
     let mut queue = ReviewQueue::new(queue);
     let mut report = ClassifyReport::default();
@@ -2908,6 +2909,8 @@ pub struct CommentReport {
     pub skipped_not_refreshed: usize,
     /// Items planned in dry-run; the preview history records them in shadow.
     pub planned: usize,
+    /// Items prepared for a human under audit trust; nothing posted.
+    pub prepared: usize,
     /// Items skipped for another reason (not actionable, a stale
     /// verdict, a body the guard refused, a failed server read):
     /// counted, never posted.
@@ -2936,6 +2939,8 @@ pub struct CommentInstanceReport {
     pub skipped_adopted: usize,
     pub skipped_not_refreshed: usize,
     pub planned: usize,
+    /// Items prepared for a human under audit trust; nothing posted.
+    pub prepared: usize,
     /// Items skipped for another reason (not actionable, a stale
     /// verdict, a body the guard refused, a failed server read):
     /// counted, never posted.
@@ -2965,6 +2970,7 @@ review_stage_reports!(
     skipped_adopted,
     skipped_not_refreshed,
     planned,
+    prepared,
     failed,
     cap_stopped,
     canary_stopped,
@@ -2992,6 +2998,8 @@ pub struct AcceptReport {
     pub skipped_not_refreshed: usize,
     /// Items planned in dry-run; the preview history records them in shadow.
     pub planned: usize,
+    /// Items prepared for a human under audit trust; nothing posted.
+    pub prepared: usize,
     /// Items skipped for another reason (not actionable, a stale
     /// verdict, a body the guard refused, a failed server read,
     /// an unresolvable grace tier): counted, never posted.
@@ -3025,6 +3033,8 @@ pub struct AcceptInstanceReport {
     pub skipped_adopted: usize,
     pub skipped_not_refreshed: usize,
     pub planned: usize,
+    /// Items prepared for a human under audit trust; nothing posted.
+    pub prepared: usize,
     /// Items skipped for another reason (not actionable, a stale
     /// verdict, a body the guard refused, a failed server read,
     /// an unresolvable grace tier): counted, never posted.
@@ -3056,6 +3066,7 @@ review_stage_reports!(
     skipped_adopted,
     skipped_not_refreshed,
     planned,
+    prepared,
     failed,
     cap_stopped,
     canary_stopped,
@@ -3082,6 +3093,8 @@ pub struct FollowUpReport {
     pub skipped_not_refreshed: usize,
     /// Items planned in dry-run; the preview history records them in shadow.
     pub planned: usize,
+    /// Items prepared for a human under audit trust; nothing posted.
+    pub prepared: usize,
     /// Items skipped for another reason (not actionable, a stale
     /// verdict, a fresh diff that is no longer trivial-only, a
     /// failed server read): counted, never written.
@@ -3116,6 +3129,8 @@ pub struct FollowUpInstanceReport {
     pub awaiting_approval: usize,
     pub skipped_not_refreshed: usize,
     pub planned: usize,
+    /// Items prepared for a human under audit trust; nothing posted.
+    pub prepared: usize,
     /// Items skipped for another reason (not actionable, a stale
     /// verdict, a fresh diff that is no longer trivial-only, a
     /// failed server read): counted, never written.
@@ -3145,6 +3160,7 @@ review_stage_reports!(
     awaiting_approval,
     skipped_not_refreshed,
     planned,
+    prepared,
     failed,
     cap_stopped,
     canary_stopped,
@@ -3239,6 +3255,7 @@ where
         return Ok(S::default());
     }
     let ruleset = Ruleset::load(ruleset_path)?;
+    queue.set_trust(config.trust);
     let mut queue = ReviewQueue::new(queue);
     let scan = enumerate_instances()
         .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
@@ -3487,7 +3504,24 @@ pub fn comment_on(
             report.skipped_other += 1;
             continue;
         };
-        let body = triage_comment_body(&snapshot, &verdict);
+        let approved = match approved_prepared(
+            queue,
+            instance_alias,
+            record,
+            "comment",
+            &fingerprint,
+            dry_run,
+        ) {
+            Ok(approved) => approved,
+            Err(()) => {
+                report.skipped_other += 1;
+                continue;
+            }
+        };
+        let body = approved
+            .as_ref()
+            .map(|prepared| prepared.body.clone())
+            .unwrap_or_else(|| triage_comment_body(&snapshot, &verdict));
         if let Err(e) = check_comment_body(&body).and_then(|()| check_body_size(&body)) {
             eprintln!(
                 "warning: refusing to comment on {} on {instance_alias}: {e}",
@@ -3575,6 +3609,9 @@ pub fn comment_on(
                 ocr,
                 dry_run,
             );
+            if approved.is_some() {
+                finish_approved_prepared(queue, instance_alias, record, "comment", &fingerprint);
+            }
             report.skipped_adopted += 1;
             continue;
         }
@@ -3616,6 +3653,39 @@ pub fn comment_on(
                     }
                     return LockFlow::Next;
                 }
+                match trust_checkpoint(
+                    queue,
+                    instance_alias,
+                    record,
+                    "comment",
+                    &body,
+                    &fingerprint,
+                    prepared_evidence(
+                        record,
+                        &snapshot,
+                        &verdict,
+                        ocr,
+                        &format!(
+                            "acting identity {}",
+                            acting.as_deref().unwrap_or("unresolved")
+                        ),
+                        &budget_evidence(budget, ReviewActionKind::Comment, config, queue),
+                    ),
+                    None,
+                    approved.is_some(),
+                    config.trust.review,
+                    dry_run,
+                ) {
+                    TrustCheckpoint::Act => {}
+                    TrustCheckpoint::Prepared => {
+                        report.prepared += 1;
+                        return LockFlow::Next;
+                    }
+                    TrustCheckpoint::Escalated => {
+                        report.skipped_other += 1;
+                        return LockFlow::Next;
+                    }
+                }
                 if !dry_run.allow(&format!(
                     "comment on {} on {instance_alias}",
                     record.reference
@@ -3640,6 +3710,15 @@ pub fn comment_on(
                         ocr,
                         dry_run,
                     );
+                    if approved.is_some() {
+                        finish_approved_prepared(
+                            queue,
+                            instance_alias,
+                            record,
+                            "comment",
+                            &fingerprint,
+                        );
+                    }
                     return LockFlow::Next;
                 }
                 budget.pace();
@@ -3663,6 +3742,23 @@ pub fn comment_on(
                             ocr,
                             dry_run,
                         );
+                        if approved.is_some() {
+                            finish_approved_prepared(
+                                queue,
+                                instance_alias,
+                                record,
+                                "comment",
+                                &fingerprint,
+                            );
+                        } else if config.trust.review == crate::config::TrustMode::Agent {
+                            queue.clear_prepared(
+                                instance_alias,
+                                &record.reference,
+                                "comment",
+                                &fingerprint,
+                                "prepared comment superseded by autonomous act (agent trust)",
+                            );
+                        }
                         budget.spend(ReviewActionKind::Comment);
                         report.posted += 1;
                     }

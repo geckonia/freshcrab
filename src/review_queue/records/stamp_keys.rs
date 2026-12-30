@@ -1,5 +1,22 @@
 use super::*;
 
+/// A human-edited prepared body is validated like a
+/// composed one before it can be approved: non-empty,
+/// inside the size cap, and no approval-shaped line
+/// (the follow-up commit message is size-checked only).
+fn validate_prepared_body(kind: &str, body: &str) -> Result<(), ReviewQueueError> {
+    if body.trim().is_empty() {
+        return Err(ReviewQueueError(
+            "prepared body must not be empty".to_string(),
+        ));
+    }
+    check_body_size(body)?;
+    if kind != "follow-up" {
+        check_comment_body(body)?;
+    }
+    Ok(())
+}
+
 /// The Gitea stamp key (`incoming-review.sh` `derive_gitea`):
 /// sha256 over canonical JSON of kind, id, creator, head, base,
 /// base ref, merge base, files (path to sha and mode, from the
@@ -659,6 +676,7 @@ impl<'a> ReviewQueue<'a> {
                     existing.escalation_question = None;
                     existing.escalation_fingerprint = None;
                     existing.escalation_revision = None;
+                    existing.prepared_action = None;
                     existing.verdict = None;
                     existing.verdict_role = String::new();
                     existing.verdict_grader = String::new();
@@ -1209,11 +1227,301 @@ impl<'a> ReviewQueue<'a> {
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
                 let event = NotifyEvent::blocked_escalated(existing, reason, fingerprint);
+                let recommendation = (self.store.trust_review()
+                    == crate::config::TrustMode::Audit)
+                    .then(|| PreparedReviewAction {
+                        kind: "escalation".to_string(),
+                        body: String::new(),
+                        fingerprint: fingerprint.to_string(),
+                        revision: String::new(),
+                        state: "pending".to_string(),
+                        evidence: vec![
+                            format!("reason: {reason}"),
+                            format!(
+                                "question: {}",
+                                question.unwrap_or("none recorded")
+                            ),
+                            format!(
+                                "tier: {} action: {} rule: {}",
+                                if existing.tier.is_empty() {
+                                    "unclassified"
+                                } else {
+                                    &existing.tier
+                                },
+                                existing.action.as_deref().unwrap_or("none"),
+                                existing.matched_rule.as_deref().unwrap_or("none"),
+                            ),
+                            format!(
+                                "verdict: {} grader: {}",
+                                existing.verdict.as_deref().unwrap_or("none"),
+                                if existing.verdict_grader.is_empty() {
+                                    "none"
+                                } else {
+                                    &existing.verdict_grader
+                                },
+                            ),
+                            format!(
+                                "head: {} binding: {} -> {}",
+                                if existing.head.is_empty() {
+                                    "none"
+                                } else {
+                                    &existing.head
+                                },
+                                existing
+                                    .binding
+                                    .as_ref()
+                                    .map(|b| b.source_repository.as_str())
+                                    .unwrap_or("none"),
+                                existing
+                                    .binding
+                                    .as_ref()
+                                    .map(|b| b.target_repository.as_str())
+                                    .unwrap_or("none"),
+                            ),
+                            "accept, decline, and merge stay human-only;                              decide through the human decision flow"
+                                .to_string(),
+                        ],
+                        created_at: String::new(),
+                        grace_tier: None,
+                        grace_days: None,
+                        edited: false,
+                        approved_at: None,
+                    });
                 self.notifier.notify(&event);
+                if let Some(recommendation) = recommendation {
+                    self.prepare_action(instance, reference, recommendation);
+                }
                 true
             }
             None => false,
         }
+    }
+
+    /// Store one act prepared for a human (audit trust).
+    /// The same kind on the same fingerprint keeps the
+    /// standing preparation — revision, edited body, and
+    /// approval included — so a repeat cycle neither
+    /// re-notifies nor voids the page the human is reading.
+    /// A dismissed kind+fingerprint is not prepared again.
+    /// Returns true when a new preparation landed.
+    pub fn prepare_action(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        mut prepared: PreparedReviewAction,
+    ) -> bool {
+        let Some(i) = self.position(instance, reference) else {
+            return false;
+        };
+        let record = &mut self.records[i];
+        let marker = format!("{}:{}", prepared.kind, prepared.fingerprint);
+        if record.prepared_dismissed.contains(&marker) {
+            return false;
+        }
+        if let Some(existing) = &record.prepared_action
+            && existing.kind == prepared.kind
+            && existing.fingerprint == prepared.fingerprint
+        {
+            return false;
+        }
+        if prepared.revision.is_empty() {
+            prepared.revision = crate::queue::new_decision_revision();
+        }
+        if prepared.state.is_empty() {
+            prepared.state = "pending".to_string();
+        }
+        let now = now_iso();
+        if prepared.created_at.is_empty() {
+            prepared.created_at = now.clone();
+        }
+        record.audit_log.push(format!(
+            "{now}: prepared {} awaiting human approval (audit trust)",
+            prepared.kind
+        ));
+        record.updated_at = now;
+        let event = NotifyEvent::blocked_escalated(
+            record,
+            &format!(
+                "prepared {} awaiting human approval (audit trust)",
+                prepared.kind
+            ),
+            &format!("prepared:{marker}:{}", prepared.revision),
+        );
+        let notify = prepared.kind != "escalation";
+        record.prepared_action = Some(prepared);
+        if notify {
+            self.notifier.notify(&event);
+        }
+        true
+    }
+
+    /// Approve the prepared act the human saw: the revision
+    /// must bind the standing preparation, an edited body
+    /// is validated like a composed one, and approval only
+    /// records — the next stage run executes through the
+    /// same arm after revalidating. Approving an already
+    /// approved preparation is idempotent. `Ok(None)` is
+    /// no such record, `Ok(Some(changed))` the outcome.
+    pub fn approve_prepared(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        revision: &str,
+        body: Option<&str>,
+    ) -> Result<Option<bool>, ReviewQueueError> {
+        let Some(i) = self.position(instance, reference) else {
+            return Ok(None);
+        };
+        let record = &mut self.records[i];
+        let Some(prepared) = &mut record.prepared_action else {
+            return Err(ReviewQueueError(
+                "stale prepared action: none stands".to_string(),
+            ));
+        };
+        if prepared.revision != revision {
+            return Err(ReviewQueueError(
+                "stale prepared action: revision moved".to_string(),
+            ));
+        }
+        if !prepared.is_executable() {
+            return Err(ReviewQueueError(
+                "prepared escalation has no executable action: use the human decision".to_string(),
+            ));
+        }
+        if let Some(body) = body
+            && body != prepared.body
+        {
+            if prepared.is_approved() {
+                return Err(ReviewQueueError(
+                    "stale prepared action: already approved".to_string(),
+                ));
+            }
+            validate_prepared_body(&prepared.kind, body)?;
+            prepared.body = body.to_string();
+            prepared.edited = true;
+        }
+        if prepared.is_approved() {
+            return Ok(Some(false));
+        }
+        let now = now_iso();
+        prepared.state = "approved".to_string();
+        prepared.approved_at = Some(now.clone());
+        let kind = prepared.kind.clone();
+        record.audit_log.push(format!(
+            "{now}: human approved prepared {kind} (audit trust)"
+        ));
+        record.updated_at = now;
+        Ok(Some(true))
+    }
+
+    /// Edit the standing prepared body without approving.
+    pub fn edit_prepared(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        revision: &str,
+        body: &str,
+    ) -> Result<Option<bool>, ReviewQueueError> {
+        let Some(i) = self.position(instance, reference) else {
+            return Ok(None);
+        };
+        let record = &mut self.records[i];
+        let Some(prepared) = &mut record.prepared_action else {
+            return Err(ReviewQueueError(
+                "stale prepared action: none stands".to_string(),
+            ));
+        };
+        if prepared.revision != revision || prepared.is_approved() {
+            return Err(ReviewQueueError(
+                "stale prepared action: revision moved or already approved".to_string(),
+            ));
+        }
+        if !prepared.is_executable() {
+            return Err(ReviewQueueError(
+                "prepared escalation has no editable body".to_string(),
+            ));
+        }
+        validate_prepared_body(&prepared.kind, body)?;
+        if prepared.body == body {
+            return Ok(Some(false));
+        }
+        prepared.body = body.to_string();
+        prepared.edited = true;
+        let now = now_iso();
+        let kind = prepared.kind.clone();
+        record
+            .audit_log
+            .push(format!("{now}: human edited prepared {kind} (audit trust)"));
+        record.updated_at = now;
+        Ok(Some(true))
+    }
+
+    /// Dismiss the standing prepared act: it clears, and
+    /// the same kind on the same fingerprint is not
+    /// prepared again. An escalation beside it stands.
+    pub fn dismiss_prepared(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        revision: &str,
+    ) -> Result<Option<bool>, ReviewQueueError> {
+        let Some(i) = self.position(instance, reference) else {
+            return Ok(None);
+        };
+        let record = &mut self.records[i];
+        let Some(prepared) = &record.prepared_action else {
+            return Err(ReviewQueueError(
+                "stale prepared action: none stands".to_string(),
+            ));
+        };
+        if prepared.revision != revision {
+            return Err(ReviewQueueError(
+                "stale prepared action: revision moved".to_string(),
+            ));
+        }
+        let marker = format!("{}:{}", prepared.kind, prepared.fingerprint);
+        let kind = prepared.kind.clone();
+        record.prepared_action = None;
+        if !record.prepared_dismissed.contains(&marker) {
+            record.prepared_dismissed.push(marker);
+            let excess = record.prepared_dismissed.len().saturating_sub(32);
+            record.prepared_dismissed.drain(..excess);
+        }
+        let now = now_iso();
+        record.audit_log.push(format!(
+            "{now}: human dismissed prepared {kind} (audit trust)"
+        ));
+        record.updated_at = now;
+        Ok(Some(true))
+    }
+
+    /// Clear a prepared act after execution or a stale
+    /// refusal, only while the standing preparation is
+    /// still the kind+fingerprint the arm judged.
+    pub fn clear_prepared(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        kind: &str,
+        fingerprint: &str,
+        audit: &str,
+    ) -> bool {
+        let Some(i) = self.position(instance, reference) else {
+            return false;
+        };
+        let record = &mut self.records[i];
+        if !record
+            .prepared_action
+            .as_ref()
+            .is_some_and(|prepared| prepared.kind == kind && prepared.fingerprint == fingerprint)
+        {
+            return false;
+        }
+        record.prepared_action = None;
+        let now = now_iso();
+        record.audit_log.push(format!("{now}: {audit}"));
+        record.updated_at = now;
+        true
     }
 
     /// Clear the escalation on the record for (`instance`,
@@ -1234,6 +1542,13 @@ impl<'a> ReviewQueue<'a> {
                 existing.escalation_question = None;
                 existing.escalation_fingerprint = None;
                 existing.escalation_revision = None;
+                if existing
+                    .prepared_action
+                    .as_ref()
+                    .is_some_and(|prepared| prepared.kind == "escalation")
+                {
+                    existing.prepared_action = None;
+                }
                 // The escalation is void because the server state
                 // changed, so the reopened record starts a fresh
                 // refusal count: the old streak must never
@@ -2108,6 +2423,7 @@ impl<'a> ReviewQueue<'a> {
                 existing.grace_tier = None;
                 existing.grace_fingerprint = None;
                 existing.grace_started = None;
+                existing.prepared_action = None;
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
                 Ok(true)

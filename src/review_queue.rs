@@ -142,8 +142,9 @@ use actor_identity::{
     review_action_id, review_is_ours, reviewer_names,
 };
 pub use autonomous::{
-    AUTONOMOUS_ACT_CAP, AutonomousGate, apply_autonomous_gate, audit_autonomous_act,
-    autonomous_gate, escalate_autonomous, follow_up_write_gate,
+    AUTONOMOUS_ACT_CAP, AutonomousGate, TrustCheckpoint, apply_autonomous_gate, approved_prepared,
+    audit_autonomous_act, autonomous_gate, budget_evidence, escalate_autonomous,
+    finish_approved_prepared, follow_up_write_gate, prepared_evidence, trust_checkpoint,
 };
 use autonomous::{embargoed_title, ocr_state};
 #[cfg(test)]
@@ -240,8 +241,8 @@ pub(crate) use records::{
     obs_action_endpoints, obs_submit_endpoints, read_validator_signal,
 };
 pub use records::{
-    PendingGrade, REVIEW_STATUSES, ReviewAction, ReviewBinding, ReviewQueue, ReviewRecord,
-    VERDICT_GRADES, VERDICTS,
+    PendingGrade, PreparedReviewAction, REVIEW_STATUSES, ReviewAction, ReviewBinding, ReviewQueue,
+    ReviewRecord, VERDICT_GRADES, VERDICTS,
 };
 pub use records::{
     VERDICT_ROLES, VerdictFinding, credential_ref_for, fixable_holds, gitea_stamp_key,

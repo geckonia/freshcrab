@@ -121,6 +121,11 @@ pub struct IncomingEscalation {
     /// until delivery confirms, so a disabled webhook or a
     /// restart defers the telling instead of dropping it.
     pub notified: bool,
+    /// Audit evidence (`trust.incoming: audit`): kind,
+    /// instance, author, proposed action, and the
+    /// escalate-only authority basis. Empty in human mode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
 }
 
 /// A bucket request whose comment list still needs reading:
@@ -756,10 +761,22 @@ fn stamp_poll_health(
 /// poll.
 fn record_escalation(
     queue: &mut Queue,
-    escalation: IncomingEscalation,
+    mut escalation: IncomingEscalation,
     budget: &mut usize,
     report: &mut IncomingPollReport,
 ) -> bool {
+    if queue.trust().incoming == crate::config::TrustMode::Audit && escalation.evidence.is_empty() {
+        escalation.evidence = vec![
+            format!("kind: {}", escalation.kind),
+            format!(
+                "instance: {} ({})",
+                escalation.instance, escalation.instance_url
+            ),
+            format!("author: {}", escalation.author),
+            format!("proposed action: {}", escalation.proposed_action),
+            "authority: incoming poll is escalate-only; no forge act taken".to_string(),
+        ];
+    }
     let state = queue.incoming_poll_state_mut();
     if state.seen(&escalation.key) {
         return false;
@@ -1013,6 +1030,7 @@ fn poll_github_arm(
                 first_seen_unix: now_unix,
                 external_url: item.html_url.clone(),
                 notified: false,
+                evidence: Vec::new(),
             },
             budget,
             report,
@@ -1416,6 +1434,7 @@ fn escalate_bucket_request(
         first_seen_unix: now_unix,
         external_url: None,
         notified: false,
+        evidence: Vec::new(),
     };
     report.new_escalations.push(escalation.clone());
     state.record(escalation);
@@ -1654,6 +1673,7 @@ fn escalate_comment(
         first_seen_unix: now_unix,
         external_url: None,
         notified: false,
+        evidence: Vec::new(),
     };
     report.new_escalations.push(escalation.clone());
     state.record(escalation);
@@ -1828,6 +1848,7 @@ fn escalate_notification(
         first_seen_unix: now_unix,
         external_url: None,
         notified: false,
+        evidence: Vec::new(),
     };
     report.new_escalations.push(escalation.clone());
     state.record(escalation);

@@ -165,6 +165,7 @@ impl LiveGate {
             gate: self,
             kill_switch: self == LiveGate::KillSwitch,
             report_only: self == LiveGate::ReportOnly,
+            trust_mutations: crate::config::TrustMode::Agent,
         }
     }
 
@@ -240,6 +241,7 @@ pub struct MayAct {
     gate: LiveGate,
     kill_switch: bool,
     report_only: bool,
+    trust_mutations: crate::config::TrustMode,
 }
 
 impl MayAct {
@@ -250,6 +252,7 @@ impl MayAct {
             gate: LiveGate::resolve(config, dry_run, testing),
             kill_switch: config.kill_switch,
             report_only: config.report_only,
+            trust_mutations: config.trust.mutations,
         }
     }
 
@@ -269,6 +272,7 @@ impl MayAct {
             gate: LiveGate::most_restrictive(self.gate, gate),
             kill_switch: self.kill_switch || gate == LiveGate::KillSwitch,
             report_only: self.report_only || gate == LiveGate::ReportOnly,
+            trust_mutations: self.trust_mutations,
         }
     }
 
@@ -286,7 +290,14 @@ impl MayAct {
     /// dry-run and the kill switch all suppress deletions —
     /// testing work is real but nothing irreversible lands.
     pub fn may_enforce_cleanup(self) -> bool {
-        self.gate.may_file()
+        self.gate.may_file() && self.trust_mutations == crate::config::TrustMode::Agent
+    }
+
+    /// The mutations trust this token carries: audit
+    /// plans/reports prepared deletions and rebuilds,
+    /// human refuses enforcement; neither executes.
+    pub fn trust_mutations(self) -> crate::config::TrustMode {
+        self.trust_mutations
     }
 
     /// Leaf rebuild triggering may fire live rebuilds: live
@@ -294,7 +305,7 @@ impl MayAct {
     /// dry-run and the kill switch all keep triggering dry
     /// (would-trigger only) despite an explicit `--live`.
     pub fn may_trigger_rebuilds(self) -> bool {
-        self.gate.may_file()
+        self.gate.may_file() && self.trust_mutations == crate::config::TrustMode::Agent
     }
 
     /// The drain modes: collect routes outcomes but withholds
