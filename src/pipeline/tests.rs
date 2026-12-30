@@ -2753,6 +2753,54 @@ fn collect_exited_zero_valid_files() {
 }
 
 #[test]
+fn park_broker_busy_heartbeats_stale_lock() {
+    // The busy-broker park must heartbeat a stale lock so
+    // reclaim does not clear the spawn beside the mutation
+    // still landing; without the heartbeat the lock stays
+    // stale and reclaimable.
+    let dir = test_dir("park-broker-busy");
+    let mut queue = tmp_queue(&dir);
+    let dry = DryRun::new(false);
+    let now = now_unix();
+    let mut foo = leap_entry();
+    foo.lock = Some(ItemLock::new("worker", now - 100_000));
+    assert!(foo.lock.as_ref().unwrap().is_stale(now));
+    queue
+        .add(foo.clone(), DedupChecks::none(), &dry)
+        .expect("add foo");
+    queue.set_status("foo", "in_progress", &dry).unwrap();
+    let mut report = DispatchReport {
+        dispatched: 0,
+        filed: 0,
+        planned: 0,
+        skipped: 0,
+        cap_stopped: 0,
+        escalated: 0,
+        save_failed: false,
+        review_classification: None,
+        stuck: 0,
+        parked: 0,
+        held: 0,
+        cap_remaining: None,
+        dispatch_by_forge: std::collections::BTreeMap::new(),
+        outcomes: Vec::new(),
+    };
+    super::stages::park_broker_busy(&mut queue, &foo, &mut report, now, &dry);
+    assert!(!report.save_failed);
+    let entry = queue
+        .entries()
+        .iter()
+        .find(|e| e.package == "foo")
+        .expect("foo entry");
+    let lock = entry.lock.as_ref().expect("lock stands");
+    assert!(
+        !lock.is_stale(now),
+        "park heartbeats the stale lock: {lock:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn collect_busy_broker_defers_one_entry_and_routes_the_next() {
     // A broker operation still in flight past the
     // quiesce bound defers its entry: the spawn stands
