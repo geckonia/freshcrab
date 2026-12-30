@@ -144,7 +144,7 @@ use actor_identity::{
 pub use autonomous::{
     AUTONOMOUS_ACT_CAP, AutonomousGate, TrustCheckpoint, adoption_may_record,
     apply_autonomous_gate, approved_prepared, audit_autonomous_act, autonomous_gate,
-    budget_evidence, escalate_autonomous, finish_approved_prepared, follow_up_write_gate,
+    budget_evidence, escalate_autonomous, finish_prepared_after_act, follow_up_write_gate,
     prepared_evidence, trust_checkpoint,
 };
 use autonomous::{embargoed_title, ocr_state};

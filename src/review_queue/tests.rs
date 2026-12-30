@@ -36443,6 +36443,259 @@ fn trust_audit_accept_adoption_prepares_before_grace_seeds() {
 }
 
 #[test]
+fn trust_audit_accept_edited_grace_sentence_is_regenerated() {
+    // An edit may rewrite the prepared body, but the grace
+    // sentence posts from the validated tier/days: editing
+    // "7 days" to "99 days" cannot promise a longer grace
+    // than the deadline seeds.
+    let path = tmp_path("trust-accept-grace-edit");
+    let live_run = live();
+    accept_queue(&path);
+    let ruleset = shipped_ruleset();
+    let source = with_guard_answers(FakeSource::new(vec![]))
+        .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+        .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+        .with_project_maintainers("devel:foo", Ok(vec![]));
+    let mut config = test_config();
+    config.trust.review = crate::config::TrustMode::Audit;
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    let report = accept_trivial_on(
+        &source,
+        PullRequestBackend::Obs,
+        &test_instance(),
+        &mut queue,
+        &config,
+        1000,
+        &live_run,
+        &ruleset,
+        &ActionBudget::for_tests(),
+        None,
+    );
+    assert_eq!(report.prepared, 1);
+    let prepared = queue
+        .find("default", "obs:123")
+        .unwrap()
+        .prepared_action
+        .clone()
+        .expect("prepared");
+    assert!(prepared.body.contains("7 days"), "{}", prepared.body);
+    let edited = prepared.body.replace("7 days", "99 days");
+    assert_eq!(
+        queue
+            .approve_prepared("default", "obs:123", &prepared.revision, Some(&edited))
+            .unwrap(),
+        Some(true)
+    );
+    let report = accept_trivial_on(
+        &source,
+        PullRequestBackend::Obs,
+        &test_instance(),
+        &mut queue,
+        &config,
+        1000,
+        &live_run,
+        &ruleset,
+        &ActionBudget::for_tests(),
+        None,
+    );
+    assert_eq!(report.posted, 1);
+    assert_eq!(report.graces_started, 1);
+    let posted = &source.posted()[0].1.body;
+    assert!(
+        posted.contains("grace: the owner has 7 days (package maintainer)"),
+        "{posted}"
+    );
+    assert!(!posted.contains("99 days"), "{posted}");
+    let record = queue.find("default", "obs:123").unwrap();
+    assert_eq!(record.grace_until.as_deref(), Some("605800"));
+    queue.save(&live_run).unwrap();
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
+fn trust_audit_accept_dismissed_counts_suppressed_not_escalated() {
+    let path = tmp_path("trust-accept-dismissed");
+    let live_run = live();
+    accept_queue(&path);
+    let ruleset = shipped_ruleset();
+    let source = with_guard_answers(FakeSource::new(vec![]))
+        .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+        .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+        .with_project_maintainers("devel:foo", Ok(vec![]));
+    let mut config = test_config();
+    config.trust.review = crate::config::TrustMode::Audit;
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    let report = accept_trivial_on(
+        &source,
+        PullRequestBackend::Obs,
+        &test_instance(),
+        &mut queue,
+        &config,
+        1000,
+        &live_run,
+        &ruleset,
+        &ActionBudget::for_tests(),
+        None,
+    );
+    assert_eq!(report.prepared, 1);
+    let revision = queue
+        .find("default", "obs:123")
+        .unwrap()
+        .prepared_action
+        .as_ref()
+        .unwrap()
+        .revision
+        .clone();
+    assert_eq!(
+        queue
+            .dismiss_prepared("default", "obs:123", &revision)
+            .unwrap(),
+        Some(true)
+    );
+    let report = accept_trivial_on(
+        &source,
+        PullRequestBackend::Obs,
+        &test_instance(),
+        &mut queue,
+        &config,
+        1000,
+        &live_run,
+        &ruleset,
+        &ActionBudget::for_tests(),
+        None,
+    );
+    assert_eq!(report.posted, 0);
+    assert_eq!(report.prepared, 0);
+    assert_eq!(report.escalated, 0, "dismissed is not an escalation");
+    assert_eq!(report.suppressed, 1);
+    assert!(source.posted().is_empty());
+    queue.save(&live_run).unwrap();
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
+fn trust_audit_to_agent_adoption_and_grace_clear_pending_preparation() {
+    // Prepared under audit, then trust switches to agent:
+    // adopting the landed comment and seeding the grace
+    // clears the pending preparation instead of leaving it
+    // visible beside the landed act.
+    let path = tmp_path("trust-accept-agent-clear");
+    let live_run = live();
+    accept_queue(&path);
+    let ruleset = shipped_ruleset();
+    let snapshot = graded_trivial_snapshot();
+    let verdict = classify(&ruleset, &snapshot);
+    let body = format!(
+        "{}\ngrace: the owner has 7 days (package maintainer) to fix the trivial finding.",
+        triage_comment_body(&snapshot, &verdict)
+    );
+    let server_comment = ReviewComment {
+        id: 99,
+        author: "freshcrab".to_string(),
+        created: "0".to_string(),
+        body,
+        parent_id: None,
+        diff_target: None,
+        diff_file: None,
+        diff_line: None,
+    };
+    let source = with_guard_answers(FakeSource::new(vec![]))
+        .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+        .with_comments("obs:123", vec![server_comment])
+        .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+        .with_project_maintainers("devel:foo", Ok(vec![]));
+    let mut config = test_config();
+    config.trust.review = crate::config::TrustMode::Audit;
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    let report = accept_trivial_on(
+        &source,
+        PullRequestBackend::Obs,
+        &test_instance(),
+        &mut queue,
+        &config,
+        1000,
+        &live_run,
+        &ruleset,
+        &ActionBudget::for_tests(),
+        None,
+    );
+    assert_eq!(report.prepared, 1);
+    config.trust.review = crate::config::TrustMode::Agent;
+    let report = accept_trivial_on(
+        &source,
+        PullRequestBackend::Obs,
+        &test_instance(),
+        &mut queue,
+        &config,
+        1000,
+        &live_run,
+        &ruleset,
+        &ActionBudget::for_tests(),
+        None,
+    );
+    assert_eq!(report.skipped_adopted, 1);
+    assert_eq!(report.graces_started, 1);
+    let record = queue.find("default", "obs:123").unwrap();
+    assert!(
+        record.prepared_action.is_none(),
+        "pending preparation cleared under agent trust: {:?}",
+        record.prepared_action
+    );
+    queue.save(&live_run).unwrap();
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
+fn trust_scrubbed_preview_approve_and_edit_keep_original() {
+    // The dashboard preview scrubs private content: handing
+    // the scrubbed text back untouched approves (or leaves)
+    // the original, never stores the redacted edit. An
+    // explicit changed body still stores.
+    let path = tmp_path("trust-scrubbed-preview");
+    let mut store = trust_record_queue(&path);
+    let mut queue = ReviewQueue::new(&mut store);
+    let mut prepared = trust_prepared("comment", "fp-1", "pending");
+    prepared.body = "OCR NO-GO on tree abc: private finding".to_string();
+    assert!(queue.prepare_action("default", "obs:7", prepared));
+    let standing = queue
+        .find("default", "obs:7")
+        .unwrap()
+        .prepared_action
+        .clone()
+        .unwrap();
+    let preview = crate::api::ocr::scrubbed(&standing.body);
+    assert_ne!(preview, standing.body);
+    assert_eq!(
+        queue
+            .edit_prepared("default", "obs:7", &standing.revision, &preview)
+            .unwrap(),
+        Some(false),
+        "untouched preview is not an edit"
+    );
+    assert_eq!(
+        queue
+            .approve_prepared("default", "obs:7", &standing.revision, Some(&preview))
+            .unwrap(),
+        Some(true)
+    );
+    let record = queue.find("default", "obs:7").unwrap();
+    let approved = record.prepared_action.as_ref().unwrap();
+    assert_eq!(
+        approved.body, standing.body,
+        "original posts, not the preview"
+    );
+    assert!(!approved.edited);
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
 fn accept_trivial_on_restarts_grace_when_fingerprint_moves() {
     let path = tmp_path("accept-fingerprint-move");
     let live_run = live();
@@ -42720,6 +42973,7 @@ fn trust_prepare_superseding_approved_is_audited_and_kind_mismatch_is_stale() {
         &record,
         "request-changes",
         "fp-3",
+        "go",
         &live(),
     );
     assert!(outcome.is_none(), "the arm skips this record");

@@ -389,6 +389,7 @@ pub fn request_changes_on(
             record,
             "request-changes",
             &fingerprint,
+            ocr,
             dry_run,
         ) {
             Some(approved) => approved,
@@ -517,15 +518,15 @@ pub fn request_changes_on(
                     ocr,
                     dry_run,
                 );
-                if approved.is_some() {
-                    finish_approved_prepared(
-                        queue,
-                        instance_alias,
-                        record,
-                        "request-changes",
-                        &fingerprint,
-                    );
-                }
+                finish_prepared_after_act(
+                    queue,
+                    instance_alias,
+                    record,
+                    "request-changes",
+                    &fingerprint,
+                    approved.is_some(),
+                    config.trust.review,
+                );
             }
             if adopted && !adoption_may_record(config.trust.review, approved.is_some()) {
                 // Already requested on the server, but audit
@@ -553,6 +554,7 @@ pub fn request_changes_on(
                     None,
                     false,
                     config.trust.review,
+                    ocr,
                     dry_run,
                 ) {
                     TrustCheckpoint::Prepared => report.prepared += 1,
@@ -659,6 +661,7 @@ pub fn request_changes_on(
                     None,
                     approved.is_some(),
                     config.trust.review,
+                    ocr,
                     dry_run,
                 ) {
                     TrustCheckpoint::Act => {}
@@ -695,15 +698,15 @@ pub fn request_changes_on(
                         ocr,
                         dry_run,
                     );
-                    if approved.is_some() {
-                        finish_approved_prepared(
-                            queue,
-                            instance_alias,
-                            record,
-                            "request-changes",
-                            &fingerprint,
-                        );
-                    }
+                    finish_prepared_after_act(
+                        queue,
+                        instance_alias,
+                        record,
+                        "request-changes",
+                        &fingerprint,
+                        approved.is_some(),
+                        config.trust.review,
+                    );
                     return LockFlow::Next;
                 }
                 // On Gitea the review is pinned to the fresh head commit
@@ -757,24 +760,15 @@ pub fn request_changes_on(
                                         ocr,
                                         dry_run,
                                     );
-                                    if approved.is_some() {
-                                        finish_approved_prepared(
-                                            queue,
-                                            instance_alias,
-                                            record,
-                                            "request-changes",
-                                            &fingerprint,
-                                        );
-                                    } else if config.trust.review == crate::config::TrustMode::Agent
-                                    {
-                                        queue.clear_prepared(
-                                            instance_alias,
-                                            &record.reference,
-                                            "request-changes",
-                                            &fingerprint,
-                                            "prepared request-changes superseded by autonomous act (agent trust)",
-                                        );
-                                    }
+                                    finish_prepared_after_act(
+                                        queue,
+                                        instance_alias,
+                                        record,
+                                        "request-changes",
+                                        &fingerprint,
+                                        approved.is_some(),
+                                        config.trust.review,
+                                    );
                                     budget.spend(ReviewActionKind::RequestChanges);
                                     report.requested += 1;
                                 } else {
@@ -1474,6 +1468,91 @@ pub(crate) fn select_fresh_approval<'a>(
         })
 }
 
+/// Replace the grace sentence in an (edited) prepared body
+/// with the canonical one for the validated tier/days, or
+/// append it when the edit dropped it: the posted promise
+/// and the seeded deadline cannot disagree.
+fn with_grace_sentence(body: &str, sentence: &str) -> String {
+    let mut replaced = false;
+    let mut lines: Vec<&str> = Vec::new();
+    for line in body.lines() {
+        if line.trim_start().starts_with("grace: the owner has") {
+            // First grace line becomes the canonical sentence;
+            // any duplicate an edit introduced drops.
+            if !replaced {
+                lines.push(sentence);
+                replaced = true;
+            }
+        } else {
+            lines.push(line);
+        }
+    }
+    if !replaced {
+        lines.push(sentence);
+    }
+    let mut out = lines.join("\n");
+    if body.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// Start trivial-fix grace periods on the records on one
+/// instance arm whose decided action is `accept-trivial`. Each
+/// record's verdict is re-derived from its snapshot and the
+/// ruleset: a record whose stored verdict no longer matches the
+/// re-derived one is stale (the ruleset changed since
+/// classification) and is skipped, never acted on. The pull
+/// request is re-read right before acting: only an Open request
+/// with the exact recorded binding gets a comment, so a head or
+/// base change or a close between classify and post produces a
+/// stale verdict, never a stale comment. The grace tier is
+/// resolved from the authority indexes
+/// (`maintainers(project, package)` and
+/// `project_maintainers(project)`): an expanded package login
+/// missing from the expanded project logins is the package tier
+/// (7 days), every expanded package login also an expanded
+/// project login with non-empty expanded project logins is the
+/// project tier (3 days), and empty expanded login lists are
+/// the factory tier (1 day); a failed maintainer read fails
+/// closed and the item is skipped. On Gitea the tier resolves
+/// from the target repo's `_maintainership.json` (see
+/// `resolve_grace_tier_gitea`). A re-run acts only
+/// on change: a comment already recorded for the current
+/// fingerprint is skipped, and a comment already on the server
+/// is adopted into the action history instead of posted again —
+/// but only when it is ours (posted by the acting identity,
+/// carrying the `freshcrab triage:` marker, top-level). The
+/// adoption match is a prefix match on the full body, grace line
+/// included: the grace line carries the tier and days, resolved
+/// from a live read, so a posted comment carrying an older tier
+/// is not adopted — a fresh comment posts with the current
+/// duration instead of seeding a grace the owner was never told.
+/// A grace already running for the
+/// current content fingerprint is never restarted; a content move
+/// starts a fresh grace. The stage takes the assignment lock on
+/// each record before the server act (`lock_record`, executor
+/// `reviewer`) and releases it once the outcome is recorded,
+/// mirroring the dispatcher's queue-item locking: a record
+/// locked by another executor is skipped, never stolen. Stale
+/// record locks are reclaimed once per pipeline run, before
+/// the stages (`reclaim_for_cycle`). A snapshot this run did not
+/// refresh is stale: the acting stage skips it, like
+/// classification does, so a refresh outage for an instance
+/// never leaves last run's signals driving an action. The stage
+/// dispatches from the actionable list (see
+/// `ReviewQueue::actionable_prioritized`): targets run in
+/// effective-priority order, and a record still in its self-filed
+/// cooldown is never acted on — the cooldown is a timer before
+/// the reviewer acts. Records already actioned still re-scan:
+/// their skip/adopt accounting is re-verification, not a new
+/// action. The shared action budget caps the run and paces the
+/// posts; repeated failures stop the arm.
+//
+// The arm drivers take their inputs flat, like the other drivers
+// here; the budget and the freshness token push this one past
+// clippy's argument count.
+
 /// Start trivial-fix grace periods on records decided
 /// `accept-trivial`. Stale verdicts skip; only an Open request
 /// with the exact recorded binding gets a comment. Grace tier
@@ -1732,6 +1811,7 @@ pub fn accept_trivial_on(
             record,
             "accept-trivial",
             &fingerprint,
+            ocr,
             dry_run,
         ) {
             Some(approved) => approved,
@@ -1770,15 +1850,18 @@ pub fn accept_trivial_on(
             continue;
         }
         let base_body = triage_comment_body(&snapshot, &verdict);
+        // The grace sentence is generated from the validated
+        // tier/days at post time, never carried from an edited
+        // body: an edit may rewrite the rest, but the promise
+        // the owner reads always matches the seeded deadline.
         let day_word = if days == 1 { "day" } else { "days" };
+        let grace_sentence = format!(
+            "grace: the owner has {days} {day_word} ({tier} maintainer) to fix the trivial finding."
+        );
         let body = approved
             .as_ref()
-            .map(|prepared| prepared.body.clone())
-            .unwrap_or_else(|| {
-                format!(
-                    "{base_body}\ngrace: the owner has {days} {day_word} ({tier} maintainer) to fix the trivial finding."
-                )
-            });
+            .map(|prepared| with_grace_sentence(&prepared.body, &grace_sentence))
+            .unwrap_or_else(|| format!("{base_body}\n{grace_sentence}"));
         if let Err(e) = check_comment_body(&body).and_then(|()| check_body_size(&body)) {
             eprintln!(
                 "warning: refusing to accept-trivial on {} on {instance_alias}: {e}",
@@ -1912,6 +1995,7 @@ pub fn accept_trivial_on(
                         Some((tier, days)),
                         approved.is_some(),
                         config.trust.review,
+                        ocr,
                         dry_run,
                     ) {
                         TrustCheckpoint::Act => {}
@@ -1919,8 +2003,12 @@ pub fn accept_trivial_on(
                             report.prepared += 1;
                             return LockFlow::Next;
                         }
-                        TrustCheckpoint::Escalated | TrustCheckpoint::Suppressed => {
+                        TrustCheckpoint::Escalated => {
                             report.escalated += 1;
+                            return LockFlow::Next;
+                        }
+                        TrustCheckpoint::Suppressed => {
+                            report.suppressed += 1;
                             return LockFlow::Next;
                         }
                     }
@@ -1964,15 +2052,15 @@ pub fn accept_trivial_on(
                             );
                             report.graces_started += 1;
                         }
-                        if approved.is_some() {
-                            finish_approved_prepared(
-                                queue,
-                                instance_alias,
-                                record,
-                                "accept-trivial",
-                                &fingerprint,
-                            );
-                        }
+                        finish_prepared_after_act(
+                            queue,
+                            instance_alias,
+                            record,
+                            "accept-trivial",
+                            &fingerprint,
+                            approved.is_some(),
+                            config.trust.review,
+                        );
                         return LockFlow::Next;
                     }
                     budget.pace();
@@ -1995,23 +2083,15 @@ pub fn accept_trivial_on(
                                 ocr,
                                 dry_run,
                             );
-                            if approved.is_some() {
-                                finish_approved_prepared(
-                                    queue,
-                                    instance_alias,
-                                    record,
-                                    "accept-trivial",
-                                    &fingerprint,
-                                );
-                            } else if config.trust.review == crate::config::TrustMode::Agent {
-                                queue.clear_prepared(
-                                    instance_alias,
-                                    &record.reference,
-                                    "accept-trivial",
-                                    &fingerprint,
-                                    "prepared accept-trivial superseded by autonomous act (agent trust)",
-                                );
-                            }
+                            finish_prepared_after_act(
+                                queue,
+                                instance_alias,
+                                record,
+                                "accept-trivial",
+                                &fingerprint,
+                                approved.is_some(),
+                                config.trust.review,
+                            );
                             budget.spend(ReviewActionKind::Accept);
                             report.posted += 1;
                             posted_ok = true;
@@ -2059,15 +2139,15 @@ pub fn accept_trivial_on(
                     // The comment is up (posted this run, adopted from
                     // the server, or recorded earlier); the deadline
                     // keeps running from its original seed.
-                    if approved.is_some() {
-                        finish_approved_prepared(
-                            queue,
-                            instance_alias,
-                            record,
-                            "accept-trivial",
-                            &fingerprint,
-                        );
-                    }
+                    finish_prepared_after_act(
+                        queue,
+                        instance_alias,
+                        record,
+                        "accept-trivial",
+                        &fingerprint,
+                        approved.is_some(),
+                        config.trust.review,
+                    );
                     return LockFlow::Next;
                 }
                 if accept_done && !adoption_may_record(config.trust.review, approved.is_some()) {
@@ -2096,12 +2176,12 @@ pub fn accept_trivial_on(
                         Some((tier, days)),
                         false,
                         config.trust.review,
+                        ocr,
                         dry_run,
                     ) {
                         TrustCheckpoint::Prepared => report.prepared += 1,
-                        TrustCheckpoint::Escalated | TrustCheckpoint::Suppressed => {
-                            report.escalated += 1
-                        }
+                        TrustCheckpoint::Escalated => report.escalated += 1,
+                        TrustCheckpoint::Suppressed => report.suppressed += 1,
                         TrustCheckpoint::Act => {}
                     }
                     return LockFlow::Next;
@@ -2135,15 +2215,15 @@ pub fn accept_trivial_on(
                     &grace_fingerprint,
                     now,
                 );
-                if approved.is_some() {
-                    finish_approved_prepared(
-                        queue,
-                        instance_alias,
-                        record,
-                        "accept-trivial",
-                        &fingerprint,
-                    );
-                }
+                finish_prepared_after_act(
+                    queue,
+                    instance_alias,
+                    record,
+                    "accept-trivial",
+                    &fingerprint,
+                    approved.is_some(),
+                    config.trust.review,
+                );
                 report.graces_started += 1;
                 LockFlow::Next
             },
@@ -2411,6 +2491,7 @@ pub fn follow_up_trivial_on(
             record,
             "follow-up",
             &grace_fingerprint,
+            ocr_state(record, &snapshot),
             dry_run,
         ) {
             Some(approved) => approved,
@@ -2698,6 +2779,7 @@ pub fn follow_up_trivial_on(
                     None,
                     approved.is_some(),
                     config.trust.review,
+                    ocr_state(record, &snapshot),
                     dry_run,
                 ) {
                     TrustCheckpoint::Act => {}
@@ -2705,8 +2787,12 @@ pub fn follow_up_trivial_on(
                         report.prepared += 1;
                         return LockFlow::Next;
                     }
-                    TrustCheckpoint::Escalated | TrustCheckpoint::Suppressed => {
+                    TrustCheckpoint::Escalated => {
                         report.escalated += 1;
+                        return LockFlow::Next;
+                    }
+                    TrustCheckpoint::Suppressed => {
+                        report.suppressed += 1;
                         return LockFlow::Next;
                     }
                 }
@@ -2734,15 +2820,15 @@ pub fn follow_up_trivial_on(
                         ocr_state(record, &snapshot),
                         dry_run,
                     );
-                    if approved.is_some() {
-                        finish_approved_prepared(
-                            queue,
-                            instance_alias,
-                            record,
-                            "follow-up",
-                            &grace_fingerprint,
-                        );
-                    }
+                    finish_prepared_after_act(
+                        queue,
+                        instance_alias,
+                        record,
+                        "follow-up",
+                        &grace_fingerprint,
+                        approved.is_some(),
+                        config.trust.review,
+                    );
                     return LockFlow::Next;
                 }
                 budget.pace();
@@ -2967,23 +3053,15 @@ pub fn follow_up_trivial_on(
                             dry_run,
                         );
                         queue.clear_grace(instance_alias, &record.reference);
-                        if approved.is_some() {
-                            finish_approved_prepared(
-                                queue,
-                                instance_alias,
-                                record,
-                                "follow-up",
-                                &grace_fingerprint,
-                            );
-                        } else if config.trust.review == crate::config::TrustMode::Agent {
-                            queue.clear_prepared(
-                                instance_alias,
-                                &record.reference,
-                                "follow-up",
-                                &grace_fingerprint,
-                                "prepared follow-up superseded by autonomous act (agent trust)",
-                            );
-                        }
+                        finish_prepared_after_act(
+                            queue,
+                            instance_alias,
+                            record,
+                            "follow-up",
+                            &grace_fingerprint,
+                            approved.is_some(),
+                            config.trust.review,
+                        );
                         // Record the approval evidence for the landed
                         // write only: the approval was read from the fresh
                         // snapshot at this fingerprint and head, and the

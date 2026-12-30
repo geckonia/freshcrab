@@ -1656,8 +1656,10 @@ pub(crate) fn handle_prepared_action(
             };
             match outcome {
                 Ok(Some(changed)) => {
-                    records.write_back();
-                    Ok((changed, true))
+                    if changed {
+                        records.write_back();
+                    }
+                    Ok((changed, changed))
                 }
                 Ok(None) => Err(Response::not_found(true)),
                 Err(e) => {

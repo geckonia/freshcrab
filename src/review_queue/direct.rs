@@ -9,7 +9,7 @@ use super::{
     ReviewBinding, ReviewEntry, ReviewQueue, ReviewRecord, ReviewSignal, Ruleset, ServerSignal,
     SignalSnapshot, TrustCheckpoint, ValidatorSignal, adoption_may_record, apply_autonomous_gate,
     approved_prepared, audit_autonomous_act, budget_evidence, check_body_size, check_comment_body,
-    classification_fingerprint, classify, escalate_autonomous, finish_approved_prepared,
+    classification_fingerprint, classify, escalate_autonomous, finish_prepared_after_act,
     prepared_evidence, reference_target_number, triage_comment_body, trust_checkpoint,
     with_record_lock,
 };
@@ -770,6 +770,7 @@ pub fn direct_stage(
                 record,
                 action,
                 &fingerprint,
+                ocr,
                 dry_run,
             ) {
                 Some(approved) => approved,
@@ -910,15 +911,15 @@ pub fn direct_stage(
                             ocr,
                             dry_run,
                         );
-                        if approved.is_some() {
-                            finish_approved_prepared(
-                                queue,
-                                &record.instance,
-                                record,
-                                action,
-                                &fingerprint,
-                            );
-                        }
+                        finish_prepared_after_act(
+                            queue,
+                            &record.instance,
+                            record,
+                            action,
+                            &fingerprint,
+                            approved.is_some(),
+                            config.trust.review,
+                        );
                         skipped += 1;
                         continue;
                     }
@@ -974,6 +975,7 @@ pub fn direct_stage(
                         None,
                         approved.is_some(),
                         config.trust.review,
+                        ocr,
                         dry_run,
                     ) {
                         TrustCheckpoint::Act => {}
@@ -1007,15 +1009,15 @@ pub fn direct_stage(
                             ocr,
                             dry_run,
                         );
-                        if approved.is_some() {
-                            finish_approved_prepared(
-                                queue,
-                                &record.instance,
-                                record,
-                                action,
-                                &fingerprint,
-                            );
-                        }
+                        finish_prepared_after_act(
+                            queue,
+                            &record.instance,
+                            record,
+                            action,
+                            &fingerprint,
+                            approved.is_some(),
+                            config.trust.review,
+                        );
                         return LockFlow::Next;
                     }
                     budget.pace();
@@ -1038,23 +1040,15 @@ pub fn direct_stage(
                                 ocr,
                                 dry_run,
                             );
-                            if approved.is_some() {
-                                finish_approved_prepared(
-                                    queue,
-                                    &record.instance,
-                                    record,
-                                    action,
-                                    &fingerprint,
-                                );
-                            } else if config.trust.review == crate::config::TrustMode::Agent {
-                                queue.clear_prepared(
-                                    &record.instance,
-                                    &record.reference,
-                                    action,
-                                    &fingerprint,
-                                    "prepared action superseded by autonomous act (agent trust)",
-                                );
-                            }
+                            finish_prepared_after_act(
+                                queue,
+                                &record.instance,
+                                record,
+                                action,
+                                &fingerprint,
+                                approved.is_some(),
+                                config.trust.review,
+                            );
                             budget.spend(kind);
                             acted += 1;
                             LockFlow::Next
