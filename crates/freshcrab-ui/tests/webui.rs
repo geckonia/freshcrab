@@ -3494,7 +3494,10 @@ fn cohort_middle_page_orders_only_its_slice_and_keeps_range_totals() {
     assert_eq!(rows.len(), 50);
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(row["id"], (i + 51).to_string());
-        assert_eq!(row["instance"], if i % 2 == 0 { "" } else { "default" });
+        assert_eq!(
+            row["instance"],
+            if i.is_multiple_of(2) { "" } else { "default" }
+        );
     }
 }
 
