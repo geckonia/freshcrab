@@ -145,8 +145,10 @@ publish: the total count and the latest records — at most
 always whole — or a fixed unreadable marker. The
 dashboard's Roles tab (tab id `releaser`) renders all
 three roles with their current state — updater from the
-operating gate, maintainer from the review stages,
-releaser from its mode — plus the same execution wording
+operating gate, maintainer from the review stages and the
+restrictions binding them (dry-run records reviewer
+actions as planned, report-only suppresses reviewer
+writes), releaser from its mode — plus the same execution wording
 and that decision list, newest first; a header strip on
 every tab carries the three states. The Roles tab also
 offers the releaser mode switch to the loopback caller

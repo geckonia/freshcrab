@@ -299,9 +299,13 @@ fn shared_mode_boundary_ratchets_across_holders() {
         testing: true,
         ..live.clone()
     };
-    assert!(daemon_side.clamp_reload(&mut safe).is_empty());
+    assert!(
+        daemon_side
+            .clamp_reload(daemon_side.releaser_switch_generation(), &mut safe)
+            .is_empty()
+    );
     let mut back = live.clone();
-    let refused = api_side.clamp_reload(&mut back);
+    let refused = api_side.clamp_reload(api_side.releaser_switch_generation(), &mut back);
     assert!(back.dry_run && back.report_only);
     assert!(back.kill_switch && back.testing);
     assert_eq!(
@@ -4760,7 +4764,10 @@ fn operator_switch_is_the_only_boundary_lift_and_needs_live_confirm() {
         releaser_mode: ReleaserMode::Live,
         ..Config::default()
     };
-    assert_eq!(boundary.clamp_reload(&mut reloaded), ["releaser_mode"]);
+    assert_eq!(
+        boundary.clamp_reload(boundary.releaser_switch_generation(), &mut reloaded),
+        ["releaser_mode"]
+    );
     assert_eq!(reloaded.releaser_mode, ReleaserMode::Disabled);
     // Stale expected mode refuses before persisting.
     let persisted = std::cell::Cell::new(false);
@@ -4821,6 +4828,41 @@ fn operator_switch_is_the_only_boundary_lift_and_needs_live_confirm() {
         false,
         || Err("disk full".to_string()),
     );
-    assert!(matches!(failed, Err(ReleaserModeSwitchError::Persist(_))));
+    assert!(matches!(
+        failed,
+        Err(ReleaserModeSwitchError::Persist {
+            current: ReleaserMode::Disabled,
+            ..
+        })
+    ));
     assert_eq!(boundary.releaser_mode(), ReleaserMode::Disabled);
+}
+
+#[test]
+fn stale_snapshot_cannot_undo_operator_switch() {
+    // The daemon reads the config file, then the operator
+    // switch persists dry-run and moves the boundary, then
+    // the pending clamp of the pre-switch snapshot lands:
+    // it must not ratchet the boundary back to disabled.
+    let boundary = SharedModeBoundary::new(&Config::default(), None, None);
+    // The generation is captured before the snapshot read,
+    // as every production reload path does.
+    let snapshot_generation = boundary.releaser_switch_generation();
+    let mut snapshot = Config::default();
+    boundary
+        .operator_switch_releaser_mode(ReleaserMode::Disabled, ReleaserMode::DryRun, false, || {
+            Ok(())
+        })
+        .unwrap();
+    boundary.clamp_reload(snapshot_generation, &mut snapshot);
+    assert_eq!(boundary.releaser_mode(), ReleaserMode::DryRun);
+    assert_eq!(snapshot.releaser_mode, ReleaserMode::DryRun);
+    // A fresh snapshot read after the switch still reloads
+    // as written: a file edit toward disabled stands and
+    // ratchets, so re-enabling after it refuses.
+    let fresh_generation = boundary.releaser_switch_generation();
+    let mut fresh = Config::default();
+    boundary.clamp_reload(fresh_generation, &mut fresh);
+    assert_eq!(boundary.releaser_mode(), ReleaserMode::Disabled);
+    assert_eq!(fresh.releaser_mode, ReleaserMode::Disabled);
 }

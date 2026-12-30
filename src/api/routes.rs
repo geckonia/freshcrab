@@ -3222,8 +3222,11 @@ pub(crate) fn handle_connection(
             // the previous gate during scope I/O. The served
             // config and cache stay untouched: a rejected
             // apply must not force a reload.
+            let snapshot_generation = state.mode_boundary.releaser_switch_generation();
             if let Ok(mut on_disk) = load_config(&state.config_path) {
-                state.mode_boundary.clamp_reload(&mut on_disk);
+                state
+                    .mode_boundary
+                    .clamp_reload(snapshot_generation, &mut on_disk);
             }
             state.broker_state.tighten_gate(state.mode_boundary.gate());
             let mut replaced = false;

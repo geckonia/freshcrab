@@ -38,11 +38,7 @@ pub(super) fn handle(
     let (response, identity) = match validate(request, remote, mutation_token) {
         Err(response) => (response, String::new()),
         Ok((target, expected, confirm_live)) => {
-            let identity = format!(" {}->{}", expected.label(), target.label());
-            (
-                apply(target, expected, confirm_live, config_path, mode_boundary),
-                identity,
-            )
+            apply(target, expected, confirm_live, config_path, mode_boundary)
         }
     };
     crate::api::audit_log_outcome(
@@ -105,44 +101,77 @@ fn validate(
     Ok((target, expected, confirm_live))
 }
 
+/// Apply the switch and name it for the audit line. The
+/// transition arrow is reserved for a committed switch and
+/// starts at the mode that actually held; a refusal logs
+/// the caller's expected mode and the actual mode
+/// separately, so a stale request never reads as a
+/// transition out of a mode the boundary was not in.
 fn apply(
     target: ReleaserMode,
     expected: ReleaserMode,
     confirm_live: bool,
     config_path: &str,
     mode_boundary: &SharedModeBoundary,
-) -> Response {
+) -> (Response, String) {
     match mode_boundary.operator_switch_releaser_mode(expected, target, confirm_live, || {
         set_releaser_mode(std::path::Path::new(config_path), target)
             .map(|_| ())
             .map_err(|e| e.to_string())
     }) {
-        Ok(previous_mode) => Response::json(&ReleaserModeResponse {
-            mode: target,
-            previous_mode,
-        }),
-        Err(ReleaserModeSwitchError::Stale { .. }) => Response::error(
-            409,
-            "Conflict",
-            true,
-            &Response::json_error_body("stale releaser mode; reload the Roles tab"),
-            || "stale releaser mode; reload the Roles tab".into(),
+        Ok(previous_mode) => (
+            Response::json(&ReleaserModeResponse {
+                mode: target,
+                previous_mode,
+            }),
+            format!(" {}->{}", previous_mode.label(), target.label()),
         ),
-        Err(ReleaserModeSwitchError::ConfirmRequired { .. }) => Response::error(
-            400,
-            "Bad Request",
-            true,
-            &Response::json_error_body(
-                "switching the releaser to live requires the exact confirm field: live",
+        Err(ReleaserModeSwitchError::Stale { current }) => (
+            Response::error(
+                409,
+                "Conflict",
+                true,
+                &Response::json_error_body("stale releaser mode; reload the Roles tab"),
+                || "stale releaser mode; reload the Roles tab".into(),
             ),
-            || "switching the releaser to live requires the exact confirm field: live".into(),
+            format!(
+                " expected={} actual={} target={} refused=stale",
+                expected.label(),
+                current.label(),
+                target.label()
+            ),
         ),
-        Err(ReleaserModeSwitchError::Persist(detail)) => {
+        Err(ReleaserModeSwitchError::ConfirmRequired { current }) => (
+            Response::error(
+                400,
+                "Bad Request",
+                true,
+                &Response::json_error_body(
+                    "switching the releaser to live requires the exact confirm field: live",
+                ),
+                || "switching the releaser to live requires the exact confirm field: live".into(),
+            ),
+            format!(
+                " expected={} actual={} target={} refused=confirm-required",
+                expected.label(),
+                current.label(),
+                target.label()
+            ),
+        ),
+        Err(ReleaserModeSwitchError::Persist { current, detail }) => {
             crate::api::audit_detail(format!(
                 "releaser mode switch failed: {}",
                 sanitize_for_log(&detail)
             ));
-            Response::internal_error(true)
+            (
+                Response::internal_error(true),
+                format!(
+                    " expected={} actual={} target={} refused=persist-failed",
+                    expected.label(),
+                    current.label(),
+                    target.label()
+                ),
+            )
         }
     }
 }
@@ -336,5 +365,67 @@ mod tests {
             std::fs::read_to_string(&config).unwrap(),
             "releaser_mode: bogus\n"
         );
+    }
+
+    #[test]
+    fn audit_identity_reserves_arrow_for_committed_switch() {
+        let (_dir, config, boundary) = fixture();
+        let path = config.to_str().unwrap();
+        // Stale: expected live, actual disabled. The audit
+        // identity names both separately and carries no
+        // transition arrow.
+        let (response, identity) = apply(
+            ReleaserMode::DryRun,
+            ReleaserMode::Live,
+            false,
+            path,
+            &boundary,
+        );
+        assert_eq!(response.status, 409);
+        assert_eq!(
+            identity,
+            " expected=live actual=disabled target=dry-run refused=stale"
+        );
+        assert!(!identity.contains("->"), "{identity}");
+        // Confirm-required refusal: same separate naming.
+        let (response, identity) = apply(
+            ReleaserMode::Live,
+            ReleaserMode::Disabled,
+            false,
+            path,
+            &boundary,
+        );
+        assert_eq!(response.status, 400);
+        assert_eq!(
+            identity,
+            " expected=disabled actual=disabled target=live refused=confirm-required"
+        );
+        assert!(!identity.contains("->"), "{identity}");
+        // Committed: the arrow, from the mode that held.
+        let (response, identity) = apply(
+            ReleaserMode::DryRun,
+            ReleaserMode::Disabled,
+            false,
+            path,
+            &boundary,
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert_eq!(identity, " disabled->dry-run");
+        // Persist failure: actual is the mode the boundary
+        // still holds, carried by the error itself.
+        std::fs::write(&config, "releaser_mode: bogus\n").unwrap();
+        let (response, identity) = apply(
+            ReleaserMode::Disabled,
+            ReleaserMode::DryRun,
+            false,
+            path,
+            &boundary,
+        );
+        assert_eq!(response.status, 500);
+        assert_eq!(
+            identity,
+            " expected=dry-run actual=dry-run target=disabled refused=persist-failed"
+        );
+        assert!(!identity.contains("->"), "{identity}");
     }
 }
