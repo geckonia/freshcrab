@@ -42167,3 +42167,139 @@ fn action_scope_derives_target_from_reference_pre_binding() {
     // under a packages list until discovery binds it.
     assert!(!scope.in_scope(&unbound("obs:123", "obs")));
 }
+
+#[test]
+fn classify_records_counts_mid_not_open_and_out_of_scope() {
+    // The report counters name each outcome exactly once:
+    // a draft holds at the mid tier, a snapshot whose ref
+    // is no longer open is skipped not-open, and a record
+    // outside the configured package scope is skipped
+    // out-of-scope without classifying.
+    let path = tmp_path("classify-counters");
+    let live_run = live();
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    queue.upsert(ReviewRecord::new(
+        "obs:123", "default", "obs", "bump foo", "someone", None,
+    ));
+    let mut draft = base_snapshot();
+    draft.server.draft = true;
+    queue.set_signal_snapshot("default", "obs:123", serde_json::to_value(draft).unwrap());
+    queue.upsert(ReviewRecord::new(
+        "obs:124", "default", "obs", "bump bar", "someone", None,
+    ));
+    let mut merged = base_snapshot();
+    merged.server.status = "merged".to_string();
+    queue.set_signal_snapshot("default", "obs:124", serde_json::to_value(merged).unwrap());
+    queue.save(&live_run).unwrap();
+    drop(queue);
+    let report = classify_records(
+        &Config::default(),
+        "review_ruleset.json",
+        &mut store,
+        &live_run,
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.mid, 1);
+    assert_eq!(report.skipped_not_open, 1);
+    assert_eq!(report.classified, 1);
+    drop(store);
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+
+    let path = tmp_path("classify-out-of-scope");
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    queue.upsert(ReviewRecord::new(
+        "obs:123", "default", "obs", "bump foo", "someone", None,
+    ));
+    queue.set_signal_snapshot(
+        "default",
+        "obs:123",
+        serde_json::to_value(base_snapshot()).unwrap(),
+    );
+    queue.save(&live_run).unwrap();
+    drop(queue);
+    let config = Config {
+        packages: vec!["devel:bar/bar".to_string()],
+        ..Config::default()
+    };
+    let report =
+        classify_records(&config, "review_ruleset.json", &mut store, &live_run, None).unwrap();
+    assert_eq!(report.skipped_out_of_scope, 1);
+    assert_eq!(report.classified, 0);
+    drop(store);
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
+fn parked_follow_up_intent_requires_both_failed_markers() {
+    // The ambiguous failed write is named by both markers
+    // together: the prefix alone is a plain failure and
+    // the suffix alone is not this park at all.
+    let mut prefix_only =
+        ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+    prefix_only.escalation_reason = Some("follow-up write failed: commit refused".to_string());
+    assert!(parked_follow_up_intent(&prefix_only).is_none());
+    let mut suffix_only =
+        ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+    suffix_only.escalation_reason =
+        Some("commit refused (may have landed; check before retrying)".to_string());
+    assert!(parked_follow_up_intent(&suffix_only).is_none());
+    let mut both = ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+    both.escalation_reason = Some(
+        "follow-up write failed: commit refused (may have landed; check before retrying)"
+            .to_string(),
+    );
+    assert_eq!(
+        parked_follow_up_intent(&both).as_deref(),
+        Some("follow-up write on obs:123")
+    );
+}
+
+#[test]
+fn instance_reports_name_their_alias_and_backend() {
+    // Each arm report names the instance it ran on, even
+    // with no targets: the alias and backend are the
+    // report's identity beside its counters.
+    let path = tmp_path("instance-report-identity");
+    let live_run = live();
+    let source = FakeSource::new(vec![]);
+    let mut instance = test_instance();
+    instance.alias = "production".to_string();
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    let report = reconcile_on(
+        &source,
+        PullRequestBackend::Obs,
+        &instance,
+        &test_config(),
+        &[],
+        &mut queue,
+        &live_run,
+    );
+    assert_eq!(report.alias, "production");
+    assert_eq!(report.backend, "obs");
+    let config = test_config();
+    let ruleset = shipped_ruleset();
+    let report = comment_on(
+        &source,
+        PullRequestBackend::Gitea,
+        &instance,
+        &mut queue,
+        &config,
+        1000,
+        &live_run,
+        &ruleset,
+        &ActionBudget::from_config(&config),
+        None,
+    );
+    assert_eq!(report.alias, "production");
+    assert_eq!(report.backend, "gitea");
+    drop(queue);
+    drop(store);
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
