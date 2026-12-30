@@ -59,7 +59,12 @@
 //! `Origin` that is not the UI's own (loopback UI for a
 //! loopback peer without dashboard auth; same-origin
 //! `Origin`/`Host` under any `Host` with it, the public-Host
-//! reverse-proxy shape); scope, update-check, worker
+//! reverse-proxy shape), except `Sec-Fetch-Site: same-site`
+//! with an `http` `Origin` naming a local alias of a local
+//! `Host` (localhost versus a loopback address) on the same
+//! port, which passes the origin gate without attesting
+//! any peer: handler peer/token/CSRF rules still decide.
+//! Scope, update-check, worker
 //! control and the role switch keep the local-`Host` rules
 //! either way, so the
 //! browser shape cannot use them through that proxy. A

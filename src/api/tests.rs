@@ -3558,6 +3558,139 @@ fn origin_host_comparison_normalizes_case_and_default_port() {
 }
 
 #[test]
+fn loopback_ui_accepts_localhost_and_loopback_origin_aliases() {
+    let peer: Option<SocketAddr> = Some("10.88.0.242:12345".parse().unwrap());
+    let peers = ["10.88.0.242".parse().unwrap()];
+    for head in [
+        "GET /api/queue HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://localhost:8080\r\nSec-Fetch-Site: same-site\r\n\r\n",
+        "GET /api/queue HTTP/1.1\r\nHost: localhost:8080\r\nOrigin: http://127.0.0.1:8080\r\nSec-Fetch-Site: same-site\r\n\r\n",
+        "POST /api/decide HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://[::1]:8080\r\nSec-Fetch-Site: same-site\r\n\r\n",
+        "GET /api/queue HTTP/1.1\r\nHost: [::1]:8080\r\nOrigin: http://localhost:8080\r\nSec-Fetch-Site: same-site\r\n\r\n",
+    ] {
+        assert!(
+            parse_head(
+                head.as_bytes(),
+                RequestBoundary::UiBrowserAuth,
+                peer,
+                &peers
+            )
+            .is_ok(),
+            "{head}"
+        );
+    }
+    for head in [
+        "GET /api/queue HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://localhost:9999\r\nSec-Fetch-Site: same-site\r\n\r\n",
+        "GET /api/queue HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://evil.example:8080\r\nSec-Fetch-Site: cross-site\r\n\r\n",
+        "GET /api/queue HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://evil.example:8080\r\nSec-Fetch-Site: same-site\r\n\r\n",
+    ] {
+        assert!(
+            parse_head(
+                head.as_bytes(),
+                RequestBoundary::UiBrowserAuth,
+                peer,
+                &peers
+            )
+            .is_err(),
+            "{head}"
+        );
+    }
+    // The daemon boundary never attests loopback_trusted,
+    // so its mutation gate reaches the alias through
+    // local_origin; https and a cross-site header refuse.
+    let daemon_head = "POST /api/decide HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://localhost:8080\r\nSec-Fetch-Site: same-site\r\n\r\n";
+    assert!(
+        parse_head(
+            daemon_head.as_bytes(),
+            RequestBoundary::Daemon,
+            peer,
+            &peers
+        )
+        .is_ok(),
+        "{daemon_head}"
+    );
+    assert!(super::server::local_origin(
+        Some("127.0.0.1:8080"),
+        Some("http://localhost:8080"),
+        Some("same-site")
+    ));
+    assert!(!super::server::local_origin(
+        Some("127.0.0.1:8080"),
+        Some("https://localhost:8080"),
+        Some("same-site")
+    ));
+    assert!(!super::server::local_origin(
+        Some("127.0.0.1:8080"),
+        Some("http://localhost:8080"),
+        Some("cross-site")
+    ));
+    assert!(super::server::local_host(Some("[::1]:8080")));
+    assert!(!super::server::local_host(Some("[::1]:99999")));
+    assert!(!super::server::local_host(Some("[::1]junk")));
+    // Scope reads and the cached-Basic ambient gate take
+    // the same alias allowance, not only queue/decide.
+    let scope_head = "GET /api/scope HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://localhost:8080\r\nSec-Fetch-Site: same-site\r\n\r\n";
+    assert!(
+        parse_head(scope_head.as_bytes(), RequestBoundary::Daemon, None, &[]).is_ok(),
+        "{scope_head}"
+    );
+    let remote: Option<SocketAddr> = Some("192.168.1.50:12345".parse().unwrap());
+    let basic_head = "GET /api/queue HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://localhost:8080\r\nSec-Fetch-Site: same-site\r\nAuthorization: Basic eA==\r\n\r\n";
+    assert!(
+        parse_head(
+            basic_head.as_bytes(),
+            RequestBoundary::UiBrowserAuth,
+            remote,
+            &[]
+        )
+        .is_ok(),
+        "{basic_head}"
+    );
+    // Sign-in and logout take no alias exception: a
+    // non-attested same-site alias POST refuses there even
+    // though the ambient-Authorization gate above passes
+    // the same shape on a read.
+    for head in [
+        "POST /login HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://localhost:8080\r\nSec-Fetch-Site: same-site\r\n\r\n",
+        "POST /login/basic HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://localhost:8080\r\nSec-Fetch-Site: same-site\r\n\r\n",
+        "POST /logout HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://localhost:8080\r\nSec-Fetch-Site: same-site\r\n\r\n",
+    ] {
+        assert!(
+            parse_head(head.as_bytes(), RequestBoundary::UiBrowserAuth, remote, &[]).is_err(),
+            "{head}"
+        );
+    }
+    // Default-port normalization in the alias comparison:
+    // a Host naming localhost with no port matches an
+    // Origin naming the loopback address on port 80, and
+    // a non-default Host port does not.
+    assert!(super::server::local_alias_origin(
+        Some("localhost"),
+        "http://127.0.0.1:80"
+    ));
+    assert!(super::server::local_origin(
+        Some("localhost"),
+        Some("http://127.0.0.1:80"),
+        Some("same-site")
+    ));
+    assert!(!super::server::local_origin(
+        Some("localhost:8080"),
+        Some("http://127.0.0.1:80"),
+        Some("same-site")
+    ));
+    let default_port_head = "GET /api/queue HTTP/1.1\r\nHost: localhost\r\nOrigin: http://127.0.0.1:80\r\nSec-Fetch-Site: same-site\r\n\r\n";
+    assert!(
+        parse_head(
+            default_port_head.as_bytes(),
+            RequestBoundary::UiBrowserAuth,
+            None,
+            &[]
+        )
+        .is_ok(),
+        "{default_port_head}"
+    );
+}
+
+#[test]
 fn origin_scheme_is_pinned_to_the_forwarded_proto() {
     // The browser check pins one scheme: the first
     // X-Forwarded-Proto value when a proxy attests it,
