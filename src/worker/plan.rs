@@ -304,7 +304,7 @@ impl CompletedEvidence {
 /// over the built RPMs; every other leg is
 /// daemon-computed from the exact tree, so an unattested or
 /// forged step neither proves nor blocks them.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompletedSteps {
     /// The branch step ran (branched the package).
@@ -326,6 +326,20 @@ pub struct CompletedSteps {
     pub rpmcrab: bool,
     /// The adversarial-audit step ran.
     pub adversarial_audit: bool,
+}
+
+/// Equality over the five real steps only: the legacy
+/// `spec_cleaner` field is discarded evidence, so a
+/// previous-brief completion attests exactly like a current
+/// one at collect and proof.
+impl PartialEq for CompletedSteps {
+    fn eq(&self, other: &Self) -> bool {
+        self.branch == other.branch
+            && self.bump == other.bump
+            && self.obs_build == other.obs_build
+            && self.rpmcrab == other.rpmcrab
+            && self.adversarial_audit == other.adversarial_audit
+    }
 }
 
 impl CompletedSteps {

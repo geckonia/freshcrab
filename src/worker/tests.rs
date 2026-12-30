@@ -552,6 +552,12 @@ fn completed_steps_legacy_spec_cleaner_discarded() {
     )
     .expect("legacy completion parses");
     assert_eq!(steps.spec_cleaner, Some(true));
+    assert_eq!(steps, CompletedSteps::all(), "legacy field never refuses");
+    let legacy_false: CompletedSteps = serde_json::from_str(
+        r#"{"branch":true,"bump":true,"spec_cleaner":false,"obs_build":true,"rpmcrab":true,"adversarial_audit":true}"#,
+    )
+    .expect("legacy false parses");
+    assert_eq!(legacy_false, CompletedSteps::all());
     let written = serde_json::to_string(&steps).expect("serialize");
     assert!(!written.contains("spec_cleaner"), "{written}");
     assert!(

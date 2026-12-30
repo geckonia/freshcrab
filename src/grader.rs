@@ -169,9 +169,14 @@ pub struct GraderRequest<'a> {
     pub tree: String,
     /// The checked pin identity the stamp binds.
     pub identity: &'a StampIdentity,
-    /// The stamped listing (file name to content hash, `_link`
-    /// and `_service:*` already dropped, as the stamp carries).
+    /// The effective listing the grader judges (proven
+    /// expansion when present, `_link`/`_service:*` dropped):
+    /// inherited files are present, never read as deleted.
     pub files: &'a BTreeMap<String, String>,
+    /// The stamped plain listing, as the stamp carries it:
+    /// `tree_digest` recomputes from this alone, so a daemon
+    /// GO over the effective tree still binds to the stamp.
+    pub stamped_files: &'a BTreeMap<String, String>,
     /// The target listing, same filter: the diff base for
     /// additions, changes and deletions. `None` is an absent
     /// base (a new package), stated in the brief.
@@ -261,7 +266,12 @@ impl GraderRequest<'_> {
     pub fn evidence_digest(&self) -> String {
         let mut hasher = Sha256::new();
         hasher.update(b"freshcrab-daemon-grader-evidence\0");
-        hasher.update(evidence_tree_digest(&self.tree, self.identity, self.files).as_bytes());
+        hasher
+            .update(evidence_tree_digest(&self.tree, self.identity, self.stamped_files).as_bytes());
+        hasher.update(b"\0effective-listing\0");
+        for (name, hash) in self.files {
+            hasher.update(format!("{hash}  {name}\n").as_bytes());
+        }
         hasher.update(b"\0");
         hasher.update(snapshot_digest(self.local).as_bytes());
         hasher.update(b"\0");
@@ -1244,7 +1254,7 @@ pub fn bind_daemon_verdict(
     let evidence = DaemonGraderEvidence {
         tree: request.tree.clone(),
         evidence_digest: request.evidence_digest(),
-        tree_digest: evidence_tree_digest(&request.tree, request.identity, request.files),
+        tree_digest: evidence_tree_digest(&request.tree, request.identity, request.stamped_files),
         grader: grader.to_string(),
         tool: format!(
             "{} in {} (freshcrab {})",
@@ -1312,6 +1322,7 @@ mod tests {
             tree,
             identity,
             files,
+            stamped_files: files,
             base_files: None,
             local: Some(local),
             target: None,
@@ -1468,6 +1479,53 @@ mod tests {
         );
         assert!(evidence.tool.contains("opencode"));
         assert_eq!(evidence.model, "test/model");
+    }
+
+    #[test]
+    fn bind_tree_digest_recomputes_from_stamp_over_effective_tree() {
+        // Linked branch: grader judges the effective
+        // (expanded) listing, stamp carries the plain one.
+        // tree_digest must recompute from the stamp alone or
+        // the daemon GO can never bind/file.
+        let identity = StampIdentity::obs("foo", &"c".repeat(32));
+        let stamped = BTreeMap::from([("foo.spec".to_string(), "d".repeat(32))]);
+        let effective = BTreeMap::from([
+            ("foo.spec".to_string(), "d".repeat(32)),
+            ("fix.patch".to_string(), "p".repeat(32)),
+        ]);
+        let local = PackageSnapshot {
+            files: BTreeMap::from([("foo.spec".to_string(), "spec".to_string())]),
+            ..Default::default()
+        };
+        let tree = "a".repeat(64);
+        let mut req = request(tree.clone(), &identity, &effective, &local);
+        req.stamped_files = &stamped;
+        let claimed = OcrVerdict::go(
+            tree.clone(),
+            "daemon-grader:run-1".to_string(),
+            None,
+            "2026-12-23T00:00:00Z".to_string(),
+        )
+        .unwrap();
+        let verdict =
+            bind_daemon_verdict(claimed, &req, "daemon-grader:run-1", &agent()).expect("bound");
+        let evidence = verdict.daemon_evidence().expect("evidence");
+        assert_eq!(
+            evidence.tree_digest,
+            evidence_tree_digest(&tree, &identity, &stamped),
+            "stamp-recomputable"
+        );
+        assert_ne!(
+            evidence.tree_digest,
+            evidence_tree_digest(&tree, &identity, &effective)
+        );
+        assert_eq!(evidence.evidence_digest, req.evidence_digest());
+        // Differential: changing only the effective listing
+        // changes the full evidence digest.
+        let other = BTreeMap::from([("foo.spec".to_string(), "d".repeat(32))]);
+        let mut req2 = request(tree, &identity, &other, &local);
+        req2.stamped_files = &stamped;
+        assert_ne!(req.evidence_digest(), req2.evidence_digest());
     }
 
     #[test]
