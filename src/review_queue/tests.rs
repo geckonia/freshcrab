@@ -37376,6 +37376,120 @@ fn action_budget_canary_zero_size_never_pauses() {
 }
 
 #[test]
+fn review_action_budget_test_constructors_and_kind_limits() {
+    // The test budget carries the default limits with no
+    // pacing delay; the chosen run limit replaces only the
+    // per-run total.
+    let budget = ActionBudget::for_tests();
+    assert_eq!(budget.per_run_limit(), Some(25));
+    assert_eq!(budget.per_day_limit(), Some(100));
+    assert_eq!(
+        budget.per_kind_run_limit(ReviewActionKind::Comment),
+        Some(15)
+    );
+    assert_eq!(
+        budget.per_kind_run_limit(ReviewActionKind::RequestChanges),
+        Some(10)
+    );
+    assert_eq!(
+        budget.per_kind_run_limit(ReviewActionKind::FollowUp),
+        Some(5)
+    );
+    assert_eq!(
+        budget.per_kind_run_limit(ReviewActionKind::Accept),
+        Some(15)
+    );
+    assert_eq!(
+        budget.per_kind_day_limit(ReviewActionKind::Comment),
+        Some(60)
+    );
+    assert_eq!(
+        budget.per_kind_day_limit(ReviewActionKind::RequestChanges),
+        Some(40)
+    );
+    assert_eq!(
+        budget.per_kind_day_limit(ReviewActionKind::FollowUp),
+        Some(20)
+    );
+    assert_eq!(
+        budget.per_kind_day_limit(ReviewActionKind::Accept),
+        Some(60)
+    );
+    let start = std::time::Instant::now();
+    budget.pace();
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(100),
+        "test budget paces: {:?}",
+        start.elapsed()
+    );
+
+    let budget = ActionBudget::for_tests_with_run_limit(7);
+    assert_eq!(budget.per_run_limit(), Some(7));
+    assert_eq!(budget.per_day_limit(), Some(100));
+    let start = std::time::Instant::now();
+    budget.pace();
+    assert!(start.elapsed() < std::time::Duration::from_millis(100));
+
+    // The production budget paces between posts.
+    let budget = ActionBudget::new();
+    let start = std::time::Instant::now();
+    budget.pace();
+    assert!(
+        start.elapsed() >= std::time::Duration::from_millis(200),
+        "production budget does not pace: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn review_action_budget_direct_live_arms_filter_the_canary() {
+    let _clock = crate::observer::PinnedToday::pin();
+    // Registering direct arms installs a live set even with
+    // no geectl enumeration: a canary action on an arm
+    // outside the registered set no longer counts.
+    let budget = ActionBudget::for_tests();
+    let path = tmp_path("budget-direct-live-arms");
+    let live_run = live();
+    let now = crate::queue::now_unix();
+    let mut record = review_record("obs:123");
+    record.action_history.push(ReviewAction {
+        action: "comment".to_string(),
+        id: "c0".to_string(),
+        at: now.to_string(),
+        fingerprint: "fp0".to_string(),
+    });
+    let instance = record.instance.clone();
+    let backend = record.backend.clone();
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    queue.upsert(record);
+    queue.save(&live_run).unwrap();
+    assert_eq!(
+        budget
+            .canary_actions(ReviewActionKind::Comment, &queue)
+            .len(),
+        1
+    );
+    budget.add_live_arms(&[("elsewhere".to_string(), "obs".to_string())]);
+    assert_eq!(
+        budget
+            .canary_actions(ReviewActionKind::Comment, &queue)
+            .len(),
+        0,
+        "direct live arms do not filter the canary"
+    );
+    budget.add_live_arms(&[(instance, backend)]);
+    assert_eq!(
+        budget
+            .canary_actions(ReviewActionKind::Comment, &queue)
+            .len(),
+        1
+    );
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
 fn action_budget_canary_actions_are_the_first_of_the_kind_today() {
     let _clock = crate::observer::PinnedToday::pin();
     // The canary is the first K actions of the kind this UTC
