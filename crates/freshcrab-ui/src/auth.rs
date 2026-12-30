@@ -1606,7 +1606,11 @@ mod tests {
         let now = Instant::now();
         let mut state = AuthState::new(test_auth());
         for index in 0..PER_IP_THRESHOLD {
-            let from = if index % 2 == 0 { mapped } else { plain };
+            let from = if index.is_multiple_of(2) {
+                mapped
+            } else {
+                plain
+            };
             assert_eq!(
                 state.verify("operator", b"wrong password here", from, now),
                 Err(VerifyError::Invalid)
@@ -1645,7 +1649,11 @@ mod tests {
         let mut state = AuthState::new(test_auth());
         let mut ids = Vec::new();
         for index in 0..=MAX_SESSIONS_PER_PEER {
-            let from = if index % 2 == 0 { mapped } else { plain };
+            let from = if index.is_multiple_of(2) {
+                mapped
+            } else {
+                plain
+            };
             ids.push(state.create_session(from, now).unwrap().0);
         }
         assert!(state.session_csrf(&ids[0], mapped, now).is_none());

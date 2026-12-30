@@ -1229,7 +1229,7 @@ fn check_line_weakens(content: &str) -> bool {
         return false;
     }
     let code = match content.find(" #") {
-        Some(idx) if content[..idx].matches('"').count() % 2 == 0 => &content[..idx],
+        Some(idx) if content[..idx].matches('"').count().is_multiple_of(2) => &content[..idx],
         _ => content,
     };
     for segment in code.split([';', '&']) {
