@@ -763,8 +763,8 @@ fn accept_verdict_detail(
     verdict
 }
 
-fn accept_unjudged(detail: String) -> Vec<crate::releaser::GateVerdict> {
-    crate::releaser::ACCEPT_GATES
+fn submit_accept_unjudged(detail: String) -> Vec<crate::releaser::GateVerdict> {
+    crate::releaser::SUBMIT_ACCEPT_GATES
         .iter()
         .map(|gate| crate::releaser::GateVerdict {
             gate: gate.to_string(),
@@ -774,20 +774,32 @@ fn accept_unjudged(detail: String) -> Vec<crate::releaser::GateVerdict> {
         .collect()
 }
 
-/// Pair gate outcomes with [`crate::releaser::ACCEPT_GATES`]
-/// in order. A count mismatch refuses every gate unjudged
-/// rather than dropping the unpaired gate.
-fn accept_verdicts(
+/// The delete accept gate, UNJUDGED with `detail`: a
+/// delete shape or read the gate cannot judge refuses in
+/// its own set, never as a submit shape it is not.
+fn delete_accept_unjudged(detail: String) -> Vec<crate::releaser::GateVerdict> {
+    vec![crate::releaser::GateVerdict {
+        gate: crate::releaser::DELETE_ACCEPT_GATES[0].to_string(),
+        verdict: crate::releaser::GateVerdictKind::Unjudged,
+        detail: crate::releaser::clean_forge_error(&detail),
+    }]
+}
+
+/// Pair gate outcomes with
+/// [`crate::releaser::SUBMIT_ACCEPT_GATES`] in order. A
+/// count mismatch refuses every gate unjudged rather than
+/// dropping the unpaired gate.
+fn submit_accept_verdicts(
     outcomes: Vec<(crate::gates::CheckOutcome, Option<String>)>,
 ) -> Vec<crate::releaser::GateVerdict> {
-    if outcomes.len() != crate::releaser::ACCEPT_GATES.len() {
-        return accept_unjudged(format!(
+    if outcomes.len() != crate::releaser::SUBMIT_ACCEPT_GATES.len() {
+        return submit_accept_unjudged(format!(
             "accept gate producer stated {} outcomes for {} gates",
             outcomes.len(),
-            crate::releaser::ACCEPT_GATES.len()
+            crate::releaser::SUBMIT_ACCEPT_GATES.len()
         ));
     }
-    crate::releaser::ACCEPT_GATES
+    crate::releaser::SUBMIT_ACCEPT_GATES
         .iter()
         .zip(outcomes)
         .map(|(gate, (outcome, pass_detail))| accept_verdict_detail(gate, outcome, pass_detail))
@@ -988,21 +1000,54 @@ fn build_cycles_accept_outcome(
     if fallback_stands { fallback } else { primary }
 }
 
-/// The single submit action an accept judges: source and
-/// target project/package. Any other request shape (no
-/// action, several actions, a non-submit action, a submit
-/// naming no target, updatelink/makeoriginolder, cleanup
-/// of a non-home source) is not judgeable and refuses
-/// unjudged naming the shape.
-fn accept_action(
-    request: &geectl::obs::Request,
-) -> Result<(String, String, Option<String>, String, String), String> {
+/// The single action an accept judges, by shape: a submit
+/// (source and target project/package, pinned revision)
+/// or a package delete (target project/package). Any
+/// other request shape (no action, several actions, a
+/// non-submit non-delete action, a submit naming no
+/// target, updatelink/makeoriginolder, cleanup of a
+/// non-home source, a project or repository delete) is
+/// not judgeable and refuses unjudged naming the shape,
+/// in the gate set of the shape it names.
+#[derive(Debug, PartialEq, Eq)]
+enum AcceptAction {
+    Submit {
+        source_project: String,
+        source_package: String,
+        source_rev: Option<String>,
+        target_project: String,
+        target_package: String,
+    },
+    Delete {
+        target_project: String,
+        target_package: String,
+    },
+}
+
+/// Why an accept shape is not judgeable, and which gate
+/// set states the refusal: a delete shape refuses in the
+/// delete set, every other shape in the submit set.
+#[derive(Debug)]
+struct AcceptShapeRefusal {
+    delete: bool,
+    detail: String,
+}
+
+fn accept_action(request: &geectl::obs::Request) -> Result<AcceptAction, AcceptShapeRefusal> {
+    let submit_refusal = |detail: String| AcceptShapeRefusal {
+        delete: false,
+        detail,
+    };
+    let delete_refusal = |detail: String| AcceptShapeRefusal {
+        delete: true,
+        detail,
+    };
     let [action] = request.actions.as_slice() else {
-        return Err(format!(
-            "request {} carries {} actions; releaser accept judges a single submit action",
+        return Err(submit_refusal(format!(
+            "request {} carries {} actions; releaser accept judges a single submit or delete action",
             request.id,
             request.actions.len()
-        ));
+        )));
     };
     match action {
         geectl::obs::RequestAction::Submit {
@@ -1024,38 +1069,62 @@ fn accept_action(
             // home branch source, the shape cleanup exists
             // for.
             if *updatelink || *makeoriginolder {
-                return Err(format!(
+                return Err(submit_refusal(format!(
                     "request {} carries updatelink/makeoriginolder; releaser accept does not judge those effects",
                     request.id
-                ));
+                )));
             }
             if matches!(sourceupdate, Some(geectl::obs::SourceUpdate::Cleanup))
                 && !source_project.starts_with("home:")
             {
-                return Err(format!(
+                return Err(submit_refusal(format!(
                     "request {} cleanup would delete non-home source {source_project}/{source_package}; releaser accept does not judge that effect",
                     request.id
-                ));
+                )));
             }
-            Ok((
-                source_project.clone(),
-                source_package.clone(),
-                source_rev.clone(),
-                target_project.clone(),
-                target_package
+            Ok(AcceptAction::Submit {
+                source_project: source_project.clone(),
+                source_package: source_package.clone(),
+                source_rev: source_rev.clone(),
+                target_project: target_project.clone(),
+                target_package: target_package
                     .clone()
                     .unwrap_or_else(|| source_package.clone()),
-            ))
+            })
         }
-        geectl::obs::RequestAction::Submit { .. } => Err(format!(
+        geectl::obs::RequestAction::Submit { .. } => Err(submit_refusal(format!(
             "request {} submit action names no target project",
             request.id
-        )),
-        other => Err(format!(
-            "request {} action is {}, not submit; releaser accept judges submit requests",
+        ))),
+        geectl::obs::RequestAction::Delete {
+            target_project,
+            target_package: Some(target_package),
+            target_repository: None,
+        } => Ok(AcceptAction::Delete {
+            target_project: target_project.clone(),
+            target_package: target_package.clone(),
+        }),
+        geectl::obs::RequestAction::Delete {
+            target_project,
+            target_repository: Some(repository),
+            ..
+        } => Err(delete_refusal(format!(
+            "request {} deletes repository {repository} of {target_project}; releaser accept judges package deletes, not repository deletes",
+            request.id
+        ))),
+        geectl::obs::RequestAction::Delete {
+            target_project,
+            target_package: None,
+            ..
+        } => Err(delete_refusal(format!(
+            "request {} deletes project {target_project}; releaser accept judges package deletes, not project deletes",
+            request.id
+        ))),
+        other => Err(submit_refusal(format!(
+            "request {} action is {}, not submit or delete; releaser accept judges submit and delete requests",
             request.id,
             other.type_name()
-        )),
+        ))),
     }
 }
 
@@ -1090,19 +1159,73 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
         let shown = match self.show_request(request) {
             Ok(shown) => shown,
             Err(error) => {
-                return accept_unjudged(format!("request {request} unreadable: {error}"));
+                return submit_accept_unjudged(format!("request {request} unreadable: {error}"));
             }
         };
         let (source_project, source_package, source_rev, target_project, target_package) =
             match accept_action(&shown) {
-                Ok(action) => action,
-                Err(detail) => return accept_unjudged(detail),
+                Ok(AcceptAction::Submit {
+                    source_project,
+                    source_package,
+                    source_rev,
+                    target_project,
+                    target_package,
+                }) => (
+                    source_project,
+                    source_package,
+                    source_rev,
+                    target_project,
+                    target_package,
+                ),
+                Ok(AcceptAction::Delete {
+                    target_project,
+                    target_package,
+                }) => {
+                    // The delete gate is the shared
+                    // reverse-dependency judge every delete
+                    // surface owns: clear only when every
+                    // repository cell of the target project
+                    // on a judged arch was read and none
+                    // names a dependent.
+                    // An auth rejection is the last read
+                    // either way; it records UNJUDGED, never
+                    // a verdict from a refused read.
+                    let outcome = match crate::rdeps::delete_rdeps_outcome(
+                        self,
+                        &target_project,
+                        &target_package,
+                    ) {
+                        Ok(crate::rdeps::DeleteRdepsOutcome::Clear) => CheckOutcome::Pass,
+                        Ok(crate::rdeps::DeleteRdepsOutcome::Dependent { reason }) => {
+                            CheckOutcome::Fail { reason }
+                        }
+                        Ok(crate::rdeps::DeleteRdepsOutcome::Unknown { reason }) => {
+                            CheckOutcome::Unknown { reason }
+                        }
+                        Err(error) => CheckOutcome::Unknown {
+                            reason: format!(
+                                "delete reverse dependencies of {target_project}/{target_package} unreadable: {error}"
+                            ),
+                        },
+                    };
+                    return vec![accept_verdict_detail(
+                        crate::releaser::DELETE_ACCEPT_GATES[0],
+                        outcome,
+                        Some(format!(
+                            "no package in the judged-arch cells of {target_project} build-requires {target_package}"
+                        )),
+                    )];
+                }
+                Err(refusal) if refusal.delete => {
+                    return delete_accept_unjudged(refusal.detail);
+                }
+                Err(refusal) => return submit_accept_unjudged(refusal.detail),
             };
         // The merged-repo evidence reads judge the
         // Factory staging accept; another target's
         // repository resolution is not judged here.
         if target_project != "openSUSE:Factory" {
-            return accept_unjudged(format!(
+            return submit_accept_unjudged(format!(
                 "merged-repo gates judge openSUSE:Factory accepts; target {target_project} is not judged"
             ));
         }
@@ -1113,7 +1236,7 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
             .as_deref()
             .is_none_or(|rev| rev.trim().is_empty())
         {
-            return accept_unjudged(format!(
+            return submit_accept_unjudged(format!(
                 "request {request} names no pinned source revision; the judged tree cannot be bound to the accepted tree"
             ));
         }
@@ -1124,12 +1247,12 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
         ) {
             Ok(true) => {}
             Ok(false) => {
-                return accept_unjudged(format!(
+                return submit_accept_unjudged(format!(
                     "request {request} pins a source revision that no longer carries current {source_project}/{source_package}; the pinned tree is not the judged tree"
                 ));
             }
             Err(error) => {
-                return accept_unjudged(format!(
+                return submit_accept_unjudged(format!(
                     "request {request} source revision unreadable: {error}"
                 ));
             }
@@ -1251,7 +1374,7 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                     let base = match specs(&target_project, &target_package, None) {
                         Ok(files) => files,
                         Err(error) => {
-                            return accept_verdicts(vec![
+                            return submit_accept_verdicts(vec![
                                 (installcheck, None),
                                 (build_cycles, None),
                                 (duplicated, None),
@@ -1307,7 +1430,7 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                 }
             }
         };
-        accept_verdicts(vec![
+        submit_accept_verdicts(vec![
             (installcheck, None),
             (build_cycles, None),
             (duplicated, None),
@@ -1325,7 +1448,7 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
             ReleaserDecision::Accept { request } => crate::error::guarded_geectl(|| {
                 self.inner.accept_request(
                     request,
-                    "releaser accept: merged-repo gates passed",
+                    "releaser accept: required gates passed",
                     false,
                     &live,
                 )
@@ -1875,7 +1998,7 @@ mod tests {
     }
 
     #[test]
-    fn accept_action_judges_only_a_single_submit() {
+    fn accept_action_judges_a_single_submit_or_delete() {
         let submit = |target: Option<&str>| geectl::obs::RequestAction::Submit {
             source_project: "devel:foo".to_string(),
             source_package: "foo".to_string(),
@@ -1910,14 +2033,55 @@ mod tests {
         };
         assert_eq!(
             accept_action(&request(vec![submit(Some("openSUSE:Factory"))])).unwrap(),
-            (
-                "devel:foo".to_string(),
-                "foo".to_string(),
-                None,
-                "openSUSE:Factory".to_string(),
-                "foo".to_string()
-            )
+            AcceptAction::Submit {
+                source_project: "devel:foo".to_string(),
+                source_package: "foo".to_string(),
+                source_rev: None,
+                target_project: "openSUSE:Factory".to_string(),
+                target_package: "foo".to_string(),
+            }
         );
+        // A single package delete judges as the delete
+        // shape, in any target project.
+        let delete =
+            |package: Option<&str>, repository: Option<&str>| geectl::obs::RequestAction::Delete {
+                target_project: "devel:foo".to_string(),
+                target_package: package.map(str::to_string),
+                target_repository: repository.map(str::to_string),
+            };
+        assert_eq!(
+            accept_action(&request(vec![delete(Some("foo"), None)])).unwrap(),
+            AcceptAction::Delete {
+                target_project: "devel:foo".to_string(),
+                target_package: "foo".to_string(),
+            }
+        );
+        // Project and repository deletes refuse in the
+        // delete gate set, naming the shape: a repository
+        // named with no package is a repository delete,
+        // not a project delete.
+        for (action, named) in [
+            (delete(None, None), "deletes project devel:foo"),
+            (
+                delete(None, Some("standard")),
+                "deletes repository standard of devel:foo",
+            ),
+            (
+                delete(Some("foo"), Some("standard")),
+                "deletes repository standard of devel:foo",
+            ),
+        ] {
+            let refusal = accept_action(&request(vec![action])).unwrap_err();
+            assert!(refusal.delete, "{}", refusal.detail);
+            assert!(refusal.detail.contains(named), "{}", refusal.detail);
+            let verdicts = delete_accept_unjudged(refusal.detail);
+            assert_eq!(verdicts.len(), 1);
+            assert_eq!(verdicts[0].gate, "delete-rdeps");
+            assert_eq!(
+                verdicts[0].verdict,
+                crate::releaser::GateVerdictKind::Unjudged
+            );
+        }
         // Accept-effect options refuse: updatelink,
         // makeoriginolder, cleanup of a non-home source.
         // Cleanup of a home branch judges.
@@ -1950,18 +2114,66 @@ mod tests {
                 submit(Some("openSUSE:Factory")),
             ],
             vec![submit(None)],
-            vec![geectl::obs::RequestAction::Delete {
-                target_project: "openSUSE:Factory".to_string(),
-                target_package: Some("foo".to_string()),
-                target_repository: None,
-            }],
+            vec![submit(Some("openSUSE:Factory")), delete(Some("foo"), None)],
         ] {
-            assert!(accept_action(&request(actions)).is_err());
+            let refusal = accept_action(&request(actions)).unwrap_err();
+            assert!(!refusal.delete, "{}", refusal.detail);
         }
         // Gate details record bounded and format-stripped.
-        let verdicts = accept_unjudged(format!("bad\u{202e}detail{}", "x".repeat(600)));
+        let verdicts = submit_accept_unjudged(format!("bad\u{202e}detail{}", "x".repeat(600)));
         assert!(verdicts.iter().all(|verdict| {
             verdict.detail.chars().count() <= 512 && !verdict.detail.contains('\u{202e}')
         }));
+    }
+
+    #[test]
+    fn accept_gates_delete_branch_maps_rdeps_outcomes() {
+        use crate::releaser::ReleaserForge as _;
+        let _ = crate::error::take_auth_rejection();
+        let request_url = "https://api.opensuse.org/request/123?withhistory=1";
+        let request_xml = "<request id=\"123\" creator=\"alice\">\
+            <action type=\"delete\"><target project=\"devel:foo\" package=\"foo\" /></action>\
+            <state name=\"new\" when=\"2010-12-27T01:36:29\" who=\"alice\" /></request>";
+        let meta_url = "https://api.opensuse.org/source/devel:foo/_meta";
+        let meta = "<project name=\"devel:foo\"><repository name=\"standard\">\
+            <arch>x86_64</arch></repository></project>";
+        let cell_url = "https://api.opensuse.org/build/devel:foo/standard/x86_64/\
+            _builddepinfo?view=revpkgnames&package=foo";
+        let base = || {
+            crate::http::FakeHttpClient::new()
+                .with(request_url, request_xml)
+                .with(meta_url, meta)
+        };
+        let judged = |http: &crate::http::FakeHttpClient| {
+            let client = crate::test_support::test_obs_client(http);
+            let verdicts = client.accept_gates("123");
+            assert_eq!(verdicts.len(), 1, "{verdicts:?}");
+            assert_eq!(verdicts[0].gate, "delete-rdeps");
+            verdicts.into_iter().next().unwrap()
+        };
+        // Clear judged-arch cells pass, qualified as such.
+        let verdict = judged(&base().with(cell_url, "<builddepinfo/>"));
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Pass);
+        assert!(
+            verdict.detail.contains("judged-arch cells of devel:foo"),
+            "{}",
+            verdict.detail
+        );
+        // A proven dependent fails, naming it.
+        let verdict = judged(&base().with(
+            cell_url,
+            "<builddepinfo><package name=\"bar\"><pkgdep>foo</pkgdep></package></builddepinfo>",
+        ));
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Fail);
+        assert!(verdict.detail.contains("bar"), "{}", verdict.detail);
+        // An unread cell judges UNJUDGED, never clear.
+        let verdict = judged(&base());
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Unjudged);
+        // An auth rejection on the cell read judges
+        // UNJUDGED from the refused read, never a verdict.
+        let verdict = judged(&base().with_status(cell_url, 401, ""));
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Unjudged);
+        assert!(verdict.detail.contains("unreadable"), "{}", verdict.detail);
+        let _ = crate::error::take_auth_rejection();
     }
 }

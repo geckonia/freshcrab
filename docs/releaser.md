@@ -62,17 +62,25 @@ executed or would-do outcome, 1 for a recorded refusal,
 Every decision carries required gates, all passing, before
 it may would-do or execute:
 
-- accept: `request-state` (new or review) plus the
-  merged-repo inventory — `installcheck`, `build-cycles`,
-  `duplicated-binaries`, `downgrade-guard` — judged from
-  the request's single submit action: the candidate build
-  in its source project against the target project it
-  lands in, with the config `build_cycle_allowlist` and
-  `downgrade_overrides` as the operator policy. A request
-  shape the gates cannot judge (several actions, a
-  non-submit action, no target, a non-Factory target, an
-  unpinned or moved source revision, updatelink or
-  makeoriginolder, cleanup of a non-home source) or an
+- accept: `request-state` (new or review) plus the gate
+  set of the request's single action. A submit carries
+  the merged-repo inventory — `installcheck`,
+  `build-cycles`, `duplicated-binaries`,
+  `downgrade-guard` — judged from the candidate build in
+  its source project against the target project it lands
+  in, with the config `build_cycle_allowlist` and
+  `downgrade_overrides` as the operator policy. A package
+  delete carries `delete-rdeps`: every repository cell
+  of the target project on a judged arch is read through
+  `whatdependson` and none may name a dependent of the
+  deleted package.
+  The gate set stated names the judged shape; verdicts
+  mixing both sets refuse. A request shape the gates
+  cannot judge (several actions, an action that is
+  neither submit nor delete, no target, a non-Factory
+  submit target, an unpinned or moved source revision,
+  updatelink or makeoriginolder, cleanup of a non-home
+  source, a project or repository delete) or an
   unreadable evidence read judges UNJUDGED and refuses
   fail-closed.
 - decline: `request-state` (new or review).
@@ -165,5 +173,6 @@ switch form.
 ## Not wired yet
 
 An autonomous daemon decision source is not wired yet.
-Accept gates judge openSUSE:Factory targets; another
-target refuses UNJUDGED.
+Submit accept gates judge openSUSE:Factory targets;
+another submit target refuses UNJUDGED. Add-role and
+change-devel requests refuse UNJUDGED.
