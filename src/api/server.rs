@@ -2794,8 +2794,12 @@ pub const API_READ_ROUTES: &[&str] = &[
     "/api/worker-log",
     "/api/metrics",
 ];
-pub const GENERIC_MUTATION_ROUTES: &[&str] =
-    &["/api/priority", "/api/decide", "/api/review-decide"];
+pub const GENERIC_MUTATION_ROUTES: &[&str] = &[
+    "/api/priority",
+    "/api/decide",
+    "/api/review-decide",
+    "/api/prepared-action",
+];
 pub const LOOPBACK_ONLY_READ_ROUTES: &[&str] = &["/scope", "/api/scope"];
 pub const SCOPE_ROUTES: &[&str] = &["/api/scope", "/api/scope/preview", "/api/scope/apply"];
 pub const LOOPBACK_ONLY_MUTATION_ROUTES: &[&str] = &[

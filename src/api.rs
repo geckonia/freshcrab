@@ -69,10 +69,10 @@ use crate::api_dto::{
     DecideResponse, DecisionViewDto, EfficiencyMetricsDto, EntryViewDto, ErrorDto,
     GeectlMetricsDto, InstancesDto, ItemResponseDto, ItemReviewResponseDto, ItemUpdaterResponseDto,
     ObsBuildSummaryDto, OcrViewDto, PackageCoverageDto, PackageTotalDto, PackageTotalsDto,
-    PriorityRequest, PriorityResponse, QueueResponseDto, QueueRowDto, ReviewActionCapDto,
-    ReviewActionTotalDto, ReviewDecideRequest, ReviewDecideResponse, ReviewKindDto, SnapshotDto,
-    StateDto, TokensMicrosCapDto, TokensMicrosDto, ToolMetricsDto, UnavailableStatusDto,
-    UpdaterKindDto,
+    PreparedActionRequest, PreparedActionResponse, PriorityRequest, PriorityResponse,
+    QueueResponseDto, QueueRowDto, ReviewActionCapDto, ReviewActionTotalDto, ReviewDecideRequest,
+    ReviewDecideResponse, ReviewKindDto, SnapshotDto, StateDto, TokensMicrosCapDto,
+    TokensMicrosDto, ToolMetricsDto, UnavailableStatusDto, UpdaterKindDto,
 };
 mod update_check;
 pub use crate::api_dto::{ActivityStats, DayActivity};
@@ -139,8 +139,9 @@ pub use routes::{
     duration_text, encode_query_value, escape_html,
 };
 pub(crate) use routes::{
-    bump_day, decision_revision_of, find_subslice, handle_decide, handle_priority,
-    handle_review_decide, parse_mutation_body, requested_activity, spawn_api_server,
+    bump_day, decision_revision_of, find_subslice, handle_decide, handle_prepared_action,
+    handle_priority, handle_review_decide, parse_mutation_body, requested_activity,
+    spawn_api_server,
 };
 pub use routes::{
     filtered_sorted_rows, filtered_sorted_rows_at, forge_link_entry, grouped_tokens,
