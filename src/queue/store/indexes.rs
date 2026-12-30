@@ -699,6 +699,10 @@ impl Queue {
         self.trust.review = mode;
     }
 
+    pub fn trust_decide(&self) -> crate::config::TrustMode {
+        self.trust.decide
+    }
+
     /// Load the queue state file: the store object (`entries` plus
     /// `reviews`), or a legacy bare array of updater entries.
     pub fn load(&mut self) -> Result<(), QueueError> {

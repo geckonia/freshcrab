@@ -17936,6 +17936,67 @@ fn batch_filing_auth_guards_stop_the_run() {
 }
 
 #[test]
+fn trust_updater_human_holds_pending_direct_batch_and_forward() {
+    let dry = live();
+    let mut cfg = config(Some(10));
+    cfg.trust.updater = crate::config::TrustMode::Human;
+
+    // Direct: a filing recorded under an earlier agent cycle
+    // drain-holds instead of filing live.
+    let mut queue = test_queue();
+    let tree = add_stamped_entry(&mut queue);
+    queue
+        .record_pending_filing("foo", submit_filing(tree), &dry)
+        .unwrap();
+    let mut gateway = FakeObsGateway::new();
+    gateway.source_files = Ok(gate_files());
+    gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+    let report = run_submitter(&mut queue, &gateway, &cfg, None, &dry, false).unwrap();
+    assert_eq!(report.direct_filed, 0, "{:?}", report.outcomes);
+    assert!(report.direct_held >= 1, "{:?}", report.outcomes);
+    assert!(gateway.file_submit_payloads.borrow().is_empty());
+    let entry = queue.find("foo").unwrap();
+    assert!(entry.pending_filing.is_some(), "the filing stands held");
+    assert!(entry.testing, "the drain hold marks it testing-held");
+
+    // Batch: a pending coordinated release holds whole.
+    let (mut queue, batch_id) = batch_submit_queue(false);
+    let gateway = batch_gateway();
+    let mut batch_cfg = cfg.clone();
+    batch_cfg.home_project = "home:alice".to_string();
+    let report = run_submitter(&mut queue, &gateway, &batch_cfg, None, &dry, false).unwrap();
+    assert_eq!(report.direct_filed, 0, "{:?}", report.outcomes);
+    assert!(gateway.file_create_request_payloads.borrow().is_empty());
+    let batch = queue.batch(&batch_id).unwrap();
+    assert!(
+        batch.pending_filing.is_some(),
+        "the batch filing stands held"
+    );
+    assert!(batch.testing, "the drain hold marks the batch testing-held");
+
+    // Forward: a due forward holds instead of filing, and
+    // graduation does not release it.
+    let mut queue = test_queue();
+    let mut record = forward_record();
+    record.signal_snapshot = Some(serde_json::json!({}));
+    queue.reviews_mut().push(record);
+    let mut gateway = forward_gateway();
+    forward_source_files(&mut gateway, "foo");
+    gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+    let report = run_submitter(&mut queue, &gateway, &cfg, Some("default"), &dry, false).unwrap();
+    assert_eq!(report.forwards_filed, 0, "{:?}", report.outcomes);
+    assert!(report.forwards_held >= 1, "{:?}", report.outcomes);
+    assert!(gateway.file_forward_payloads().is_empty());
+    let record = queue
+        .reviews()
+        .iter()
+        .find(|record| record.reference == "obs:1001")
+        .expect("record");
+    assert!(record.testing_held, "the drain hold marks the forward held");
+    assert!(!record.self_filed);
+}
+
+#[test]
 fn batch_files_one_multi_action_request_and_mirrors_sr() {
     let dry = live();
     let (mut queue, batch_id) = batch_submit_queue(false);

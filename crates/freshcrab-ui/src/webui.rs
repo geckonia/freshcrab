@@ -2696,6 +2696,7 @@ fn prepared_action_html(record: &freshcrab::review_queue::ReviewRecord) -> Strin
     out.push_str("<form method=\"post\" data-prepared=\"/api/prepared-action\">\n");
     out.push_str(&hidden);
     out.push_str("<input type=\"hidden\" name=\"action\" value=\"dismiss\">\n");
+    out.push_str(&mutation_auth_html("Dismissing a prepared action"));
     out.push_str(
         "<button type=\"submit\" disabled>Dismiss prepared action</button> <span data-result role=\"status\"></span>\n</form>\n",
     );

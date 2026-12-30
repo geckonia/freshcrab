@@ -166,6 +166,7 @@ impl LiveGate {
             kill_switch: self == LiveGate::KillSwitch,
             report_only: self == LiveGate::ReportOnly,
             trust_mutations: crate::config::TrustMode::Agent,
+            trust_updater: crate::config::TrustMode::Agent,
         }
     }
 
@@ -242,6 +243,7 @@ pub struct MayAct {
     kill_switch: bool,
     report_only: bool,
     trust_mutations: crate::config::TrustMode,
+    trust_updater: crate::config::TrustMode,
 }
 
 impl MayAct {
@@ -253,6 +255,7 @@ impl MayAct {
             kill_switch: config.kill_switch,
             report_only: config.report_only,
             trust_mutations: config.trust.mutations,
+            trust_updater: config.trust.updater,
         }
     }
 
@@ -273,6 +276,7 @@ impl MayAct {
             kill_switch: self.kill_switch || gate == LiveGate::KillSwitch,
             report_only: self.report_only || gate == LiveGate::ReportOnly,
             trust_mutations: self.trust_mutations,
+            trust_updater: self.trust_updater,
         }
     }
 
@@ -282,7 +286,14 @@ impl MayAct {
     /// package files in a testing run, so this predicate is
     /// the unheld case, not the submitter's whole decision.
     pub fn may_file(self) -> bool {
-        self.gate.may_file()
+        self.gate.may_file() && self.trust_updater != crate::config::TrustMode::Human
+    }
+
+    /// The updater trust this token carries: audit holds
+    /// every filing for the approval click, human drains
+    /// pending work into the hold and files nothing.
+    pub fn trust_updater(self) -> crate::config::TrustMode {
+        self.trust_updater
     }
 
     /// Cleanup enforcement (package deletes, repository
@@ -309,9 +320,14 @@ impl MayAct {
     }
 
     /// The drain modes: collect routes outcomes but withholds
-    /// filing (see [`LiveGate::drains`]).
+    /// filing (see [`LiveGate::drains`]). A human updater
+    /// drains the same way whatever the gate says: pending
+    /// direct, batch, and forward filings recorded under an
+    /// earlier agent cycle hold instead of filing live, and
+    /// graduation is revoked with the hold so flipping back
+    /// cannot file them unreviewed.
     pub fn drains(self) -> bool {
-        self.gate.drains()
+        self.gate.drains() || self.trust_updater == crate::config::TrustMode::Human
     }
 
     /// A live run for dispatch/collect purposes: dry-run
@@ -371,6 +387,32 @@ mod tests {
         let may_act = MayAct::resolve(&config(false, false), &live, false);
         assert!(may_act.may_enforce_cleanup());
         assert!(may_act.may_trigger_rebuilds());
+    }
+
+    #[test]
+    fn trust_updater_human_drains_and_never_files() {
+        let live = DryRun::new(false);
+        for mode in [
+            crate::config::TrustMode::Agent,
+            crate::config::TrustMode::Audit,
+        ] {
+            let mut config = config(false, false);
+            config.trust.updater = mode;
+            let may_act = MayAct::resolve(&config, &live, false);
+            assert!(!may_act.drains(), "{mode:?} does not drain");
+            assert!(may_act.may_file(), "{mode:?} may file");
+        }
+        let mut config = config(false, false);
+        config.trust.updater = crate::config::TrustMode::Human;
+        let may_act = MayAct::resolve(&config, &live, false);
+        assert_eq!(may_act.gate(), LiveGate::Live);
+        assert!(may_act.drains(), "human updater drain-holds pending work");
+        assert!(!may_act.may_file(), "human updater files nothing");
+        assert!(may_act.live_run(), "review/incoming still run live");
+        assert!(
+            may_act.restrict(LiveGate::Testing).drains(),
+            "a later gate observation never loosens the human drain"
+        );
     }
 
     #[test]

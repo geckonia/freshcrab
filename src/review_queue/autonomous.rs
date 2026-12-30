@@ -535,8 +535,11 @@ pub fn prepared_evidence(
 /// The standing approved preparation for this act, if a
 /// human clicked it and it still binds the current
 /// fingerprint. An approved preparation whose fingerprint
-/// moved is stale: it clears and escalates, never posts.
-/// Outer `None` means skip this record this run.
+/// moved — or whose kind is not the act this arm judged,
+/// so the current classification no longer asks for the
+/// approved act — is stale: it clears and escalates, never
+/// posts and never stands silently. Outer `None` means
+/// skip this record this run.
 pub fn approved_prepared(
     queue: &mut ReviewQueue,
     instance: &str,
@@ -551,18 +554,26 @@ pub fn approved_prepared(
     else {
         return Some(None);
     };
-    if prepared.kind != kind || !prepared.is_approved() {
+    if !prepared.is_approved() || !prepared.is_executable() {
         return Some(None);
     }
-    if prepared.fingerprint == fingerprint {
+    if prepared.kind == kind && prepared.fingerprint == fingerprint {
         return Some(Some(prepared));
     }
+    let stale_kind = prepared.kind.clone();
     queue.clear_prepared(
         instance,
         &record.reference,
-        kind,
+        &stale_kind,
         &prepared.fingerprint,
-        "prepared action refused: fingerprint moved since approval (stale)",
+        &format!(
+            "prepared {stale_kind} refused: {} since approval (stale)",
+            if stale_kind == kind {
+                "fingerprint moved"
+            } else {
+                "the judged act changed"
+            }
+        ),
     );
     escalate_autonomous(
         queue,
@@ -577,6 +588,17 @@ pub fn approved_prepared(
         dry_run,
     );
     None
+}
+
+/// Whether an already-landed act may be adopted into the
+/// action history without a click: agent trust records it
+/// as before, and an approved preparation finishes through
+/// adoption after a crash between post and save. Audit or
+/// human trust without the click prepares/escalates first
+/// instead — adoption recording and any grace seed it
+/// carries wait for the human.
+pub fn adoption_may_record(trust: crate::config::TrustMode, approved: bool) -> bool {
+    trust == crate::config::TrustMode::Agent || approved
 }
 
 /// What the trust checkpoint decided at the transport

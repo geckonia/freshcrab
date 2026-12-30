@@ -36326,6 +36326,94 @@ fn accept_trivial_on_adopts_server_comment() {
 }
 
 #[test]
+fn trust_audit_accept_adoption_prepares_before_grace_seeds() {
+    // The grace comment already landed on the server, but
+    // under audit trust neither the adoption recording nor
+    // the grace seed happens without the human click.
+    let path = tmp_path("trust-accept-adopt");
+    let live_run = live();
+    accept_queue(&path);
+    let ruleset = shipped_ruleset();
+    let snapshot = graded_trivial_snapshot();
+    let verdict = classify(&ruleset, &snapshot);
+    let body = format!(
+        "{}\ngrace: the owner has 7 days (package maintainer) to fix the trivial finding.",
+        triage_comment_body(&snapshot, &verdict)
+    );
+    let server_comment = ReviewComment {
+        id: 99,
+        author: "freshcrab".to_string(),
+        created: "0".to_string(),
+        body,
+        parent_id: None,
+        diff_target: None,
+        diff_file: None,
+        diff_line: None,
+    };
+    let source = with_guard_answers(FakeSource::new(vec![]))
+        .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+        .with_comments("obs:123", vec![server_comment])
+        .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+        .with_project_maintainers("devel:foo", Ok(vec![]));
+    let mut config = test_config();
+    config.trust.review = crate::config::TrustMode::Audit;
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    let report = accept_trivial_on(
+        &source,
+        PullRequestBackend::Obs,
+        &test_instance(),
+        &mut queue,
+        &config,
+        1000,
+        &live_run,
+        &ruleset,
+        &ActionBudget::for_tests(),
+        None,
+    );
+    assert_eq!(report.posted, 0);
+    assert_eq!(report.skipped_adopted, 0, "no adoption recording pre-click");
+    assert_eq!(report.graces_started, 0, "no grace seed pre-click");
+    assert_eq!(report.prepared, 1, "the act prepares for the click");
+    assert!(source.posted().is_empty());
+    let record = queue.find("default", "obs:123").unwrap();
+    assert!(record.action_history.is_empty());
+    assert!(record.grace_until.is_none());
+    let prepared = record.prepared_action.clone().expect("prepared");
+    assert_eq!(prepared.kind, "accept-trivial");
+    // The click releases exactly this: adoption records and
+    // the grace seeds on the next run, posting nothing new.
+    assert_eq!(
+        queue
+            .approve_prepared("default", "obs:123", &prepared.revision, None)
+            .unwrap(),
+        Some(true)
+    );
+    let report = accept_trivial_on(
+        &source,
+        PullRequestBackend::Obs,
+        &test_instance(),
+        &mut queue,
+        &config,
+        1000,
+        &live_run,
+        &ruleset,
+        &ActionBudget::for_tests(),
+        None,
+    );
+    assert_eq!(report.posted, 0);
+    assert_eq!(report.skipped_adopted, 1);
+    assert_eq!(report.graces_started, 1);
+    assert!(source.posted().is_empty());
+    let record = queue.find("default", "obs:123").unwrap();
+    assert_eq!(record.action_history.len(), 1);
+    assert!(record.prepared_action.is_none());
+    queue.save(&live_run).unwrap();
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
 fn accept_trivial_on_restarts_grace_when_fingerprint_moves() {
     let path = tmp_path("accept-fingerprint-move");
     let live_run = live();
@@ -42495,6 +42583,190 @@ fn trust_audit_dismiss_suppresses_reprepare_and_human_escalates() {
     );
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+fn trust_prepared(kind: &str, fingerprint: &str, state: &str) -> PreparedReviewAction {
+    PreparedReviewAction {
+        kind: kind.to_string(),
+        body: format!("prepared {kind} body"),
+        fingerprint: fingerprint.to_string(),
+        revision: String::new(),
+        state: state.to_string(),
+        evidence: vec!["rule: checks-failed".to_string()],
+        created_at: String::new(),
+        grace_tier: None,
+        grace_days: None,
+        edited: false,
+        approved_at: None,
+    }
+}
+
+fn trust_record_queue(path: &str) -> Queue {
+    let mut store = Queue::open(path).unwrap();
+    {
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:7", "default", "obs", "fix foo", "someone", None,
+        ));
+        queue.save(&live()).unwrap();
+    }
+    store
+}
+
+#[test]
+fn trust_prepare_superseding_approved_is_audited_and_kind_mismatch_is_stale() {
+    let path = tmp_path("trust-supersede-approved");
+    let mut store = trust_record_queue(&path);
+    let mut queue = ReviewQueue::new(&mut store);
+    assert!(queue.prepare_action(
+        "default",
+        "obs:7",
+        trust_prepared("comment", "fp-1", "pending"),
+    ));
+    let revision = queue
+        .find("default", "obs:7")
+        .unwrap()
+        .prepared_action
+        .as_ref()
+        .unwrap()
+        .revision
+        .clone();
+    // An edit mints a new revision: a page loaded before the
+    // edit cannot approve over it with the old revision.
+    assert_eq!(
+        queue
+            .edit_prepared("default", "obs:7", &revision, "human edited body")
+            .unwrap(),
+        Some(true)
+    );
+    let edited_revision = queue
+        .find("default", "obs:7")
+        .unwrap()
+        .prepared_action
+        .as_ref()
+        .unwrap()
+        .revision
+        .clone();
+    assert_ne!(edited_revision, revision, "edit moves the revision");
+    assert!(
+        queue
+            .approve_prepared("default", "obs:7", &revision, Some("stale page body"))
+            .is_err(),
+        "the pre-edit revision refuses"
+    );
+    assert_eq!(
+        queue
+            .approve_prepared("default", "obs:7", &edited_revision, None)
+            .unwrap(),
+        Some(true)
+    );
+    // A different act preparing over the approved comment
+    // supersedes it only with an audit line naming the loss.
+    assert!(queue.prepare_action(
+        "default",
+        "obs:7",
+        trust_prepared("escalation", "fp-2", "pending"),
+    ));
+    let record = queue.find("default", "obs:7").unwrap();
+    assert_eq!(record.prepared_action.as_ref().unwrap().kind, "escalation");
+    assert!(
+        record.audit_log.iter().any(|line| {
+            line.contains("approved prepared comment superseded")
+                && line.contains("approval discarded")
+        }),
+        "the superseded approval is audited: {:?}",
+        record.audit_log
+    );
+    // An approved act judged by a different kind's arm is
+    // stale: it clears and escalates, never silently stands.
+    assert!(queue.prepare_action(
+        "default",
+        "obs:7",
+        trust_prepared("comment", "fp-3", "approved"),
+    ));
+    let record = queue.find("default", "obs:7").unwrap().clone();
+    let outcome = approved_prepared(
+        &mut queue,
+        "default",
+        &record,
+        "request-changes",
+        "fp-3",
+        &live(),
+    );
+    assert!(outcome.is_none(), "the arm skips this record");
+    let record = queue.find("default", "obs:7").unwrap();
+    assert!(
+        record
+            .prepared_action
+            .as_ref()
+            .is_none_or(|prepared| prepared.kind == "escalation"),
+        "the approved comment cleared: {:?}",
+        record.prepared_action
+    );
+    assert_eq!(record.status, "escalated");
+    assert!(
+        record
+            .audit_log
+            .iter()
+            .any(|line| line.contains("stale") && line.contains("comment")),
+        "the stale refusal is audited: {:?}",
+        record.audit_log
+    );
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
+fn trust_decide_audit_prepares_escalation_evidence_without_review_audit() {
+    for (review, decide, prepares) in [
+        (
+            crate::config::TrustMode::Agent,
+            crate::config::TrustMode::Audit,
+            true,
+        ),
+        (
+            crate::config::TrustMode::Human,
+            crate::config::TrustMode::Audit,
+            true,
+        ),
+        (
+            crate::config::TrustMode::Audit,
+            crate::config::TrustMode::Human,
+            true,
+        ),
+        (
+            crate::config::TrustMode::Agent,
+            crate::config::TrustMode::Human,
+            false,
+        ),
+    ] {
+        let path = tmp_path("trust-decide-audit");
+        let mut store = trust_record_queue(&path);
+        store.set_trust(crate::config::TrustSettings {
+            review,
+            decide,
+            ..Default::default()
+        });
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.escalate(
+            "default",
+            "obs:7",
+            "needs a human",
+            Some("what does a human decide?"),
+            "fp-1",
+        ));
+        let record = queue.find("default", "obs:7").unwrap();
+        assert_eq!(
+            record.prepared_action.as_ref().is_some_and(
+                |prepared| prepared.kind == "escalation" && !prepared.evidence.is_empty()
+            ),
+            prepares,
+            "review={review:?} decide={decide:?}: {:?}",
+            record.prepared_action
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
 }
 
 #[test]

@@ -4852,4 +4852,8 @@ fn prepared_action_renders_in_escalated_and_item_pages() {
     );
     assert!(html.contains("Approve prepared action"), "got: {html}");
     assert!(html.contains("Dismiss prepared action"), "got: {html}");
+    assert!(
+        html.contains("Dismissing a prepared action needs the loopback dashboard"),
+        "the dismiss form carries the mutation-auth explanation: {html}"
+    );
 }

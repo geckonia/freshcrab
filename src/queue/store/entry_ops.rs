@@ -746,15 +746,16 @@ impl QueueEntry {
         self.testing_hold_applies_with(testing, false)
     }
 
-    /// The hold under an audit updater (`trust.updater:
-    /// audit`): graduation does not release it — only the
-    /// explicit stamp-bound approval does, so every filing
-    /// waits for the human click.
-    pub fn testing_hold_applies_with(&self, testing: bool, audit_hold: bool) -> bool {
+    /// The hold under a non-agent updater (`trust.updater:
+    /// audit` or `human`): graduation does not release it —
+    /// only the explicit stamp-bound approval does, so every
+    /// filing waits for the human click (audit) or drains
+    /// into the hold (human).
+    pub fn testing_hold_applies_with(&self, testing: bool, trust_hold: bool) -> bool {
         testing_hold_withholds(
             testing || self.testing || self.target.is_leap(),
             self.testing_review_approved(),
-            !audit_hold
+            !trust_hold
                 && graduation_releases(self.testing_graduated, self.testing_review_declined()),
         )
     }

@@ -267,12 +267,12 @@ restart. Unknown surfaces and values fail config load.
 
 | Surface | agent | audit | human |
 |---|---|---|---|
-| updater | dispatch and file | dispatch, hold every filing for the approval click; graduation does not release | no dispatch or filing; entries queue and report |
+| updater | dispatch and file | dispatch, hold every filing for the approval click; graduation does not release | no dispatch or filing; pending direct, batch, and forward filings drain into the testing hold, entries queue and report |
 | review | autonomous comment/request-changes/grace/follow-up, escalate the rest | prepare each would-be act and each escalation; no forge mutation before the click | escalate instead of acting |
 | releaser | live | dry-run would-do | disabled (mirrors `releaser_mode`; set one spelling) |
 | notify | send webhooks | send, marked `[audit]` | send nothing; the UI is the surface |
 | incoming | refused at load (escalate-only) | escalate with audit evidence | escalate |
-| decide | refused at load (human-only) | prepared recommendation/evidence beside the decision form | decision form as before |
+| decide | refused at load (human-only) | prepared recommendation/evidence beside the decision form, independent of the review mode | decision form as before |
 | unknown | re-spawn within budget, known-unknown exemption | escalate now, no exemption | escalate now, no exemption |
 | mutations | cleanup deletes and rebuild triggers execute live | plan/report only | enforcement off |
 
@@ -286,7 +286,13 @@ arm after revalidating head, binding, authority, current
 state, and budget. A moved fingerprint or revision refuses as
 stale. Accept, decline, and merge stay human-only with no new
 transport: escalations prepare recommendation evidence beside
-the existing decision flow. Notify `human` also means hygiene
+the existing decision flow when review or decide is `audit`.
+An already-landed act is adopted into the action history only
+under `agent` or after the approval click; audit/human prepare
+or escalate it first, and a grace seeds only after the click.
+Superseding a standing preparation audits the supersession,
+including a discarded approval, and editing a prepared body
+mints a new revision so a stale page cannot approve over it. Notify `human` also means hygiene
 enforcement never reads as told, so it never becomes due.
 
 ## Binding
