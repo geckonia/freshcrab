@@ -98,7 +98,7 @@ jobs:
         run: python3 scripts/check-release-sources.py
       - name: Check the image path lists stay aligned
         run: python3 scripts/check-image-paths.py
-      - uses: geckonia/shared-ci-actions/rust-checks@9b22cc11a7d2415cb2cd02da06db0655519cf201 # v3.5.0
+      - uses: geckonia/shared-ci-actions/rust-checks@d8857a865383511297ed32a3f5f0ddafee56b4f1 # v3.6.0
         with:
           toolchain: stable
           components: rustfmt, clippy
@@ -115,7 +115,7 @@ jobs:
       # mask the policy result.
       - name: rust-deny
         if: ${{ !cancelled() }}
-        uses: geckonia/shared-ci-actions/rust-deny@9b22cc11a7d2415cb2cd02da06db0655519cf201 # v3.5.0
+        uses: geckonia/shared-ci-actions/rust-deny@d8857a865383511297ed32a3f5f0ddafee56b4f1 # v3.6.0
       # The man pages and shell completions are checked in under
       # {man,completions}; regenerate them from the clap Command and
       # fail if the committed assets drifted. Matches geectl's
@@ -124,13 +124,13 @@ jobs:
       # read-rust-version step, which also exports RUSTUP_TOOLCHAIN so
       # the derived version outranks the `stable` channel in
       # rust-toolchain.toml.
-      - uses: geckonia/shared-ci-actions/read-rust-version@9b22cc11a7d2415cb2cd02da06db0655519cf201 # v3.5.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@d8857a865383511297ed32a3f5f0ddafee56b4f1 # v3.6.0
         if: ${{ !cancelled() }}
         id: toolchain
       # The generator tests only exist behind `--features gen`, and no
       # other job enables it: run them here, and lint the bin, so the
       # generator stays covered in CI.
-      - uses: geckonia/shared-ci-actions/rust-checks@9b22cc11a7d2415cb2cd02da06db0655519cf201 # v3.5.0
+      - uses: geckonia/shared-ci-actions/rust-checks@d8857a865383511297ed32a3f5f0ddafee56b4f1 # v3.6.0
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         env:
           RUSTFLAGS: -D warnings
@@ -145,7 +145,7 @@ jobs:
       # assets differ: a clap change must regenerate man/ and
       # completions/ in the same PR. Regenerate locally with
       # `cargo run --features gen --bin freshcrab-gen` and commit the result.
-      - uses: geckonia/shared-ci-actions/assets-drift@9b22cc11a7d2415cb2cd02da06db0655519cf201 # v3.5.0
+      - uses: geckonia/shared-ci-actions/assets-drift@d8857a865383511297ed32a3f5f0ddafee56b4f1 # v3.6.0
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         env:
           RUSTFLAGS: -D warnings
@@ -171,7 +171,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/rust-checks@9b22cc11a7d2415cb2cd02da06db0655519cf201 # v3.5.0
+      - uses: geckonia/shared-ci-actions/rust-checks@d8857a865383511297ed32a3f5f0ddafee56b4f1 # v3.6.0
         with:
           toolchain: beta
           components: rustfmt, clippy
@@ -195,14 +195,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/read-rust-version@9b22cc11a7d2415cb2cd02da06db0655519cf201 # v3.5.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@d8857a865383511297ed32a3f5f0ddafee56b4f1 # v3.6.0
         id: msrv
       # cargo check, not build, over --all-targets: an MSRV break in test
       # code or a dev-dependency otherwise passes here and only bites a
       # contributor. --locked is intentional: the check runs against the
       # exact locked dependency set, so a failure is a real MSRV break
       # (the lockfile is version 4, readable by cargo 1.100.1).
-      - uses: geckonia/shared-ci-actions/rust-checks@9b22cc11a7d2415cb2cd02da06db0655519cf201 # v3.5.0
+      - uses: geckonia/shared-ci-actions/rust-checks@d8857a865383511297ed32a3f5f0ddafee56b4f1 # v3.6.0
         with:
           toolchain: ${{ steps.msrv.outputs.value }}
           checks: check
@@ -230,7 +230,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/rust-checks@9b22cc11a7d2415cb2cd02da06db0655519cf201 # v3.5.0
+      - uses: geckonia/shared-ci-actions/rust-checks@d8857a865383511297ed32a3f5f0ddafee56b4f1 # v3.6.0
         id: checks
         with:
           toolchain: stable
@@ -254,7 +254,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: geckonia/shared-ci-actions/gate@9b22cc11a7d2415cb2cd02da06db0655519cf201 # v3.5.0
+      - uses: geckonia/shared-ci-actions/gate@d8857a865383511297ed32a3f5f0ddafee56b4f1 # v3.6.0
         with:
           results: success
           infra-results: >-
