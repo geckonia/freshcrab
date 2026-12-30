@@ -39,7 +39,7 @@
 //! and payload claims are validated against this leg's
 //! bounds by geectl's bounded RPM reader
 //! (`geectl::rpm::validate_rpm_header_claims` and
-//! `validate_rpm_payload_claims`) before the crate parses
+//! `validate_rpm_payload_claims_by_format`) before the crate parses
 //! or extracts, so no allocation is sized by an unchecked
 //! claim.
 //! Downloads, payload, retained ELF bytes, symbol counts
@@ -1326,14 +1326,15 @@ pub(crate) fn symbols_from_rpm(
         // mixed-format claim scan: geectl's bounded reader
         // sizes hardlink non-content members at zero (ghosts
         // already refused above).
-        let payload_entries = geectl::rpm::rpm_payload_entries(&metadata, &header_entries);
+        let payload_entries =
+            geectl::rpm::rpm_payload_entries_by_format(&metadata, &header_entries);
         (target_paths, target_basenames, payload_entries)
     };
     let compressor = match metadata.get_payload_compressor() {
         Ok(compressor) => compressor,
         Err(e) => return unjudgeable(format!("{binary} RPM payload compressor unreadable: {e}")),
     };
-    let (scanned, payload_claims) = geectl::rpm::validate_rpm_payload_claims(
+    let (scanned, payload_claims) = geectl::rpm::validate_rpm_payload_claims_by_format(
         bytes,
         payload_offset,
         compressor,
