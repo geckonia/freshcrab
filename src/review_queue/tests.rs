@@ -16914,6 +16914,39 @@ fn read_signals_stops_presenting_after_diff_auth_rejection() {
         "{:?}",
         snapshot.read_errors
     );
+    // The maintainer and validator arms record the guard
+    // themselves, not just the build arm: a snapshot whose
+    // only auth reason came from the build read would leave
+    // the maintainer verdict and the validator grade
+    // unexplained.
+    assert_eq!(snapshot.author.is_package_maintainer, None);
+    assert!(
+        snapshot
+            .read_errors
+            .iter()
+            .any(|e| e.starts_with("maintainers:") && e.contains("authentication rejected")),
+        "{:?}",
+        snapshot.read_errors
+    );
+    assert_eq!(snapshot.validator.status, "unknown");
+    assert!(
+        snapshot
+            .validator
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("authentication rejected")
+                && !reason.contains("source listing")),
+        "{:?}",
+        snapshot.validator
+    );
+    assert!(
+        !snapshot
+            .read_errors
+            .iter()
+            .any(|e| e.starts_with("validator:")),
+        "the guard answers before any validator listing read: {:?}",
+        snapshot.read_errors
+    );
     assert!(crate::error::take_auth_rejection().is_some());
 }
 
@@ -17511,6 +17544,228 @@ fn read_signals_multi_submit_binds_every_action_diff() {
     );
     assert_eq!(snapshot.server.status, "open");
     assert!(snapshot.stamp_inputs.is_none());
+}
+
+#[test]
+fn read_signals_multi_submit_aggregates_build_and_validator() {
+    // Two submit actions, the first clean and the second
+    // with a failed build: the snapshot aggregates every
+    // action, never the first alone. The validator grades
+    // each action (both first submissions, clean with
+    // skipped rules) and aggregates clean; a single-action
+    // read of the whole request would be unknown.
+    let green = vec![("foo", "succeeded")];
+    let bar_green = vec![("bar", "succeeded")];
+    let bar_failed = vec![("bar", "failed")];
+    let source = FakeSource::new(vec![])
+        .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+        .with_obs_request(123, Ok(obs_request_two_submits(123)))
+        .with_action_diffs("obs:123", Ok(two_submit_action_diffs()))
+        .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
+        .with_maintainers("devel:foo", "foo", Ok(vec![]))
+        .with_maintainers("devel:bar", "bar", Ok(vec![]))
+        .with_build(
+            "home:alice",
+            "foo",
+            Ok(build_matrix_statuses(vec![(
+                "openSUSE_Tumbleweed",
+                "x86_64",
+                green.clone(),
+            )])),
+        )
+        .with_build(
+            "devel:foo",
+            "foo",
+            Ok(build_matrix_statuses_in(
+                "devel:foo",
+                vec![("openSUSE_Tumbleweed", "x86_64", green)],
+            )),
+        )
+        .with_build(
+            "home:alice",
+            "bar",
+            Ok(build_matrix_statuses(vec![(
+                "openSUSE_Tumbleweed",
+                "x86_64",
+                bar_failed,
+            )])),
+        )
+        .with_build(
+            "devel:bar",
+            "bar",
+            Ok(build_matrix_statuses_in(
+                "devel:bar",
+                vec![("openSUSE_Tumbleweed", "x86_64", bar_green)],
+            )),
+        )
+        .with_list_files(
+            "home:alice",
+            "foo",
+            Some("5"),
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("foo.spec", &"b".repeat(32)),
+                    ("foo.changes", &"c".repeat(32)),
+                    ("foo-1.1.tar.gz", &"t".repeat(32)),
+                ],
+                None,
+            )),
+        )
+        .with_list_files(
+            "devel:foo",
+            "foo",
+            None,
+            Err(GeectlError::new(ErrorKind::NotFound, "no target package")),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "foo.spec",
+            Some(&"a".repeat(32)),
+            Ok(validator_spec("1.1", "foo-1.1.tar.gz", false)),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "foo.changes",
+            Some(&"a".repeat(32)),
+            Ok(validator_changes("1.1")),
+        )
+        .with_list_files(
+            "home:alice",
+            "bar",
+            Some("7"),
+            Ok(test_listing(
+                Some(&"e".repeat(32)),
+                &[
+                    ("bar.spec", &"f".repeat(32)),
+                    ("bar.changes", &"g".repeat(32)),
+                    ("bar-1.1.tar.gz", &"h".repeat(32)),
+                ],
+                None,
+            )),
+        )
+        .with_list_files(
+            "devel:bar",
+            "bar",
+            None,
+            Err(GeectlError::new(ErrorKind::NotFound, "no target package")),
+        )
+        .with_source_file(
+            "home:alice",
+            "bar",
+            "bar.spec",
+            Some(&"e".repeat(32)),
+            Ok(validator_spec("1.1", "foo-1.1.tar.gz", false).replace("foo", "bar")),
+        )
+        .with_source_file(
+            "home:alice",
+            "bar",
+            "bar.changes",
+            Some(&"e".repeat(32)),
+            Ok(validator_changes("1.1")),
+        );
+    let record = signal_record("obs:123", "obs");
+    let snapshot = read_signals(
+        &source,
+        &record,
+        &test_config(),
+        &OwnFilingIdentities::prepare(&[]),
+        "test-token",
+        &mut GroupDirectory::new(&source),
+        &GroupMembershipCache::new(),
+    );
+    assert_eq!(
+        snapshot.build.status, "any_failed",
+        "the second action's failed build must not hide behind the first: {:?}",
+        snapshot.build
+    );
+    assert_eq!(
+        snapshot.validator.status, "clean",
+        "every action graded, worst-of: {:?}",
+        snapshot.validator
+    );
+    assert!(snapshot.validator.rules.is_empty());
+    assert!(snapshot.stamp_inputs.is_none());
+}
+
+/// A two-submit request whose actions target the given
+/// project/package pairs, with matching per-action diffs.
+fn two_submit_request_and_diffs(
+    targets: [(&str, &str); 2],
+) -> (Request, Vec<PullRequestActionDiff>) {
+    let packages = ["foo", "bar"];
+    let revs = ["5", "7"];
+    let mut actions = String::new();
+    for (index, (project, package)) in targets.iter().enumerate() {
+        actions.push_str(&format!(
+            "  <action type=\"submit\">\n<source package=\"{}\" project=\"home:alice\" rev=\"{}\" />\n<target package=\"{package}\" project=\"{project}\" />\n  </action>\n",
+            packages[index], revs[index]
+        ));
+    }
+    let xml = format!(
+        "<request creator=\"someone\" id=\"123\">\n{actions}  <state name=\"review\" when=\"2026-11-28T00:00:00\" who=\"someone\" />\n</request>"
+    );
+    let request = parse_request(&xml).expect("test request XML parses");
+    let mut diffs = two_submit_action_diffs();
+    for (index, (project, package)) in targets.iter().enumerate() {
+        diffs[index].target.repository = format!("{project}/{package}");
+        let old = diffs[index]
+            .diff
+            .as_mut()
+            .expect("diff")
+            .old
+            .as_mut()
+            .expect("old");
+        old.project = project.to_string();
+        old.package = package.to_string();
+    }
+    (request, diffs)
+}
+
+#[test]
+fn read_signals_chosen_target_skips_maintenance_and_excluded() {
+    // No action is in the watched scope (the package list
+    // names neither), so the package signal falls to the
+    // first non-maintenance, non-excluded target — never a
+    // maintenance target, never an excluded package.
+    let config = Config {
+        packages: vec!["watched-elsewhere".to_string()],
+        exclusions: vec!["gcc".to_string()],
+        ..Config::default()
+    };
+    for (targets, why) in [
+        (
+            [("openSUSE:Maintenance:1234", "foo"), ("devel:bar", "bar")],
+            "maintenance target skipped",
+        ),
+        (
+            [("devel:gcc", "gcc"), ("devel:bar", "bar")],
+            "excluded target skipped",
+        ),
+    ] {
+        let (request, diffs) = two_submit_request_and_diffs(targets);
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_obs_request(123, Ok(request))
+            .with_action_diffs("obs:123", Ok(diffs))
+            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
+            .with_maintainers(targets[0].0, targets[0].1, Ok(vec![]))
+            .with_maintainers(targets[1].0, targets[1].1, Ok(vec![]));
+        let record = signal_record("obs:123", "obs");
+        let snapshot = read_signals(
+            &source,
+            &record,
+            &config,
+            &OwnFilingIdentities::prepare(&[]),
+            "test-token",
+            &mut GroupDirectory::new(&source),
+            &GroupMembershipCache::new(),
+        );
+        assert_eq!(snapshot.package.package, "bar", "{why}");
+        assert_eq!(snapshot.target_repository, "devel:bar/bar", "{why}");
+    }
 }
 
 #[test]
