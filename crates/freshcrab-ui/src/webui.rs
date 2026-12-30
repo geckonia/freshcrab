@@ -88,6 +88,7 @@ pub fn config_from_view(view: &ConfigViewDto) -> Config {
         review_follow_up_stage: view.review_follow_up_stage,
         releaser_mode: view.releaser_mode,
         incoming_poll: view.incoming_poll,
+        trust: view.trust,
         ..Config::default()
     };
     config.planner.poll_interval_seconds = view.poll_interval_seconds;
@@ -1659,14 +1660,34 @@ fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
     // everything the acting login owns that the poll found,
     // beside the entries and records.
     let incoming = &snapshot.incoming;
+    // Prepared audit actions wait here too, escalated or
+    // not: the human click is the next act.
+    let prepared: Vec<_> = snapshot
+        .reviews
+        .iter()
+        .filter(|record| record.prepared_action.is_some())
+        .collect();
+    let prepared_only = prepared
+        .iter()
+        .filter(|record| {
+            !records
+                .iter()
+                .any(|r| r.instance == record.instance && r.reference == record.reference)
+        })
+        .count();
     // The header counts the retained incoming total, not
     // the served window; the poll line below discloses the
     // cut when the window is partial.
     let mut out = format!(
         "<h2>Escalated (store-read): {}</h2>\n",
-        entries.len() + records.len() + batches.len() + snapshot.incoming_total
+        entries.len() + records.len() + batches.len() + snapshot.incoming_total + prepared_only
     );
-    if entries.is_empty() && records.is_empty() && batches.is_empty() && incoming.is_empty() {
+    if entries.is_empty()
+        && records.is_empty()
+        && batches.is_empty()
+        && incoming.is_empty()
+        && prepared.is_empty()
+    {
         out.push_str("<p>none escalated</p>\n");
         return out;
     }
@@ -1716,6 +1737,16 @@ fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
             escape_html(reason),
         ));
     }
+    for record in &prepared {
+        let action = record.prepared_action.as_ref().expect("prepared");
+        out.push_str(&format!(
+            "<li><a href=\"{}\">{}</a> prepared {} ({}) awaiting human approval (audit trust)</li>\n",
+            escape_html(&item_href_reviewer(record)),
+            escape_html(&record.location()),
+            escape_html(&action.kind),
+            escape_html(&action.state),
+        ));
+    }
     for escalation in incoming {
         let link = freshcrab::notify::incoming_external_url(
             &escalation.reference,
@@ -1731,8 +1762,21 @@ fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
             ),
             None => escape_html(&escalation.reference),
         };
+        let evidence = if escalation.evidence.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Audit: {}",
+                escalation
+                    .evidence
+                    .iter()
+                    .map(|line| escape_html(line))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        };
         out.push_str(&format!(
-            "<li>{handle} escalated to you &mdash; {} Proposed: {}</li>\n",
+            "<li>{handle} escalated to you &mdash; {} Proposed: {}{evidence}</li>\n",
             escape_html(&escalation.summary),
             escape_html(&escalation.proposed_action),
         ));
@@ -2338,6 +2382,9 @@ pub fn render_item(
             // an empty binding the submit script drops, posting
             // an unbound direct decide. It exposes no decision
             // actions until re-escalated.
+            if record.prepared_action.is_some() {
+                out.push_str(&prepared_action_html(record));
+            }
             if freshcrab::api::review_decision_revision(record).is_some() {
                 out.push_str(&review_decision_html(record));
             }
@@ -2430,7 +2477,7 @@ fn priority_html(handle: &str, current: Priority, overridden: bool) -> String {
 /// page cannot attach duplicate submit handlers.
 const MUTATION_SCRIPT: &str = r#"<script>
 var mutationSection = document.currentScript && document.currentScript.closest("section");
-(mutationSection ? mutationSection.querySelectorAll("form[data-decide], form[data-priority], form[data-role-mode]") : []).forEach(function (form) {
+(mutationSection ? mutationSection.querySelectorAll("form[data-decide], form[data-priority], form[data-role-mode], form[data-prepared]") : []).forEach(function (form) {
   if (form.dataset.mutationBound) return;
   form.dataset.mutationBound = "true";
   form.addEventListener("submit", function (event) {
@@ -2439,8 +2486,9 @@ var mutationSection = document.currentScript && document.currentScript.closest("
     var button = form.querySelector("button[type=submit]");
     var priority = form.dataset.priority;
     var roleMode = form.dataset.roleMode;
+    var prepared = form.dataset.prepared;
     if (!priority && !roleMode) {
-      var revisionInput = form.querySelector("[name=decision_revision]");
+      var revisionInput = form.querySelector(prepared ? "[name=prepared_revision]" : "[name=decision_revision]");
       if (!revisionInput || !revisionInput.value.trim()) {
         result.textContent = "This form carries no decision binding; the decision was not recorded. Reload the page to see the current question.";
         return;
@@ -2455,7 +2503,7 @@ var mutationSection = document.currentScript && document.currentScript.closest("
     result.textContent = priority || roleMode ? "Saving…" : "Recording…";
     button.disabled = true;
     button.setAttribute("aria-busy", "true");
-    fetch(priority || roleMode || form.dataset.decide, {
+    fetch(priority || roleMode || prepared || form.dataset.decide, {
       method: "POST",
       headers: headers,
       body: JSON.stringify(body)
@@ -2582,6 +2630,74 @@ fn updater_decision_html(
     out.push_str(&mutation_auth_html("Recording a decision"));
     out.push_str(
         "<button type=\"submit\" disabled>Record decision</button> <span data-result role=\"status\"></span>\n</form>\n",
+    );
+    out.push_str(MUTATION_SCRIPT);
+    out.push_str("</section>\n");
+    out
+}
+
+/// One prepared audit action: the exact prepared body
+/// (editable for executable kinds), the audit evidence,
+/// and approve/dismiss clicks bound by the prepared
+/// revision. Approval records the click; the next cycle
+/// executes through the same arm after revalidation. A
+/// prepared escalation is evidence beside the human
+/// decision form — dismiss only, no executable act.
+fn prepared_action_html(record: &freshcrab::review_queue::ReviewRecord) -> String {
+    let Some(prepared) = &record.prepared_action else {
+        return String::new();
+    };
+    let mut out = String::from(
+        "<section aria-labelledby=\"prepared-action\"><h2 id=\"prepared-action\">Prepared action (audit trust)</h2>\n",
+    );
+    out.push_str(&format!(
+        "<p>Prepared {} ({}){}: nothing has been posted. {}</p>\n",
+        escape_html(&prepared.kind),
+        escape_html(&prepared.state),
+        if prepared.edited { ", edited" } else { "" },
+        if prepared.is_executable() {
+            "Approving records your click; the next cycle executes the exact body below after revalidating head, binding, authority, and budget."
+        } else {
+            "Recommendation evidence for the human decision below; accept, decline, and merge stay human-only."
+        },
+    ));
+    if !prepared.evidence.is_empty() {
+        out.push_str("<ul>\n");
+        for line in &prepared.evidence {
+            out.push_str(&format!("<li>{}</li>\n", escape_html(line)));
+        }
+        out.push_str("</ul>\n");
+    }
+    let hidden = format!(
+        "<input type=\"hidden\" name=\"instance\" value=\"{}\">\n<input type=\"hidden\" name=\"reference\" value=\"{}\">\n<input type=\"hidden\" name=\"prepared_revision\" value=\"{}\">\n",
+        escape_html(&record.instance),
+        escape_html(&record.reference),
+        escape_html(&prepared.revision),
+    );
+    if prepared.is_executable() && !prepared.is_approved() {
+        out.push_str("<form method=\"post\" data-prepared=\"/api/prepared-action\">\n");
+        out.push_str(&hidden);
+        out.push_str("<input type=\"hidden\" name=\"action\" value=\"approve\">\n");
+        out.push_str(&format!(
+            "<label>Prepared body <textarea name=\"body\" rows=\"10\" cols=\"80\">{}</textarea></label>\n",
+            escape_html(&prepared.body)
+        ));
+        out.push_str(&mutation_auth_html("Approving a prepared action"));
+        out.push_str(
+            "<button type=\"submit\" disabled>Approve prepared action</button> <span data-result role=\"status\"></span>\n</form>\n",
+        );
+        out.push_str(MUTATION_SCRIPT);
+    } else if prepared.is_executable() {
+        out.push_str(&format!(
+            "<pre>{}</pre>\n<p>Approved; execution runs next cycle after revalidation.</p>\n",
+            escape_html(&prepared.body)
+        ));
+    }
+    out.push_str("<form method=\"post\" data-prepared=\"/api/prepared-action\">\n");
+    out.push_str(&hidden);
+    out.push_str("<input type=\"hidden\" name=\"action\" value=\"dismiss\">\n");
+    out.push_str(
+        "<button type=\"submit\" disabled>Dismiss prepared action</button> <span data-result role=\"status\"></span>\n</form>\n",
     );
     out.push_str(MUTATION_SCRIPT);
     out.push_str("</section>\n");

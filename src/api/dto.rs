@@ -171,6 +171,16 @@ pub(crate) fn served_review(record: &ReviewRecord) -> ReviewRecord {
         .iter()
         .map(|line| ocr::scrubbed(line))
         .collect();
+    if let Some(prepared) = &mut served.prepared_action {
+        prepared.body = ocr::scrubbed(&prepared.body);
+        prepared.fingerprint = ocr::scrubbed(&prepared.fingerprint);
+        prepared.evidence = prepared
+            .evidence
+            .iter()
+            .map(|line| ocr::scrubbed(line))
+            .collect();
+    }
+    served.prepared_dismissed.clear();
     for decision in served
         .testing_review_decision
         .iter_mut()
@@ -428,7 +438,19 @@ pub fn state_dto(
             reserved_sr_slots: snapshot.reserved_sr_slots,
             hygiene_watched: snapshot.hygiene_watched.iter().cloned().collect(),
             snapshot_at: snapshot.snapshot_at,
-            incoming: snapshot.incoming.clone(),
+            incoming: snapshot
+                .incoming
+                .iter()
+                .map(|escalation| {
+                    let mut served = escalation.clone();
+                    served.evidence = served
+                        .evidence
+                        .iter()
+                        .map(|line| ocr::scrubbed(line))
+                        .collect();
+                    served
+                })
+                .collect(),
             incoming_total: snapshot.incoming_total,
             incoming_warnings: snapshot.incoming_warnings.clone(),
             incoming_last_poll_unix: snapshot.incoming_last_poll_unix,
@@ -477,6 +499,7 @@ pub fn state_dto(
             review_follow_up_stage: config.review_follow_up_stage,
             incoming_poll: config.incoming_poll,
             watch_warning: config.watch_scope_warning(),
+            trust: config.trust,
         },
         instances,
         tool_metrics: dashboard.tool_metrics.clone(),
@@ -637,6 +660,21 @@ pub fn route_api(
             return Response::method_not_allowed_post(true);
         }
         return handle_review_decide(
+            request,
+            queue,
+            queue_path,
+            published,
+            config,
+            dry_run_override,
+            remote,
+            mutation_token,
+        );
+    }
+    if request.path == "/api/prepared-action" {
+        if request.method != "POST" {
+            return Response::method_not_allowed_post(true);
+        }
+        return handle_prepared_action(
             request,
             queue,
             queue_path,
