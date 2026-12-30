@@ -135,6 +135,7 @@ mod tests {
                 incoming_total: 0,
                 incoming_warnings: Vec::new(),
                 incoming_last_poll_unix: 0,
+                incoming_arms_scanned: 0,
             },
             budget: BudgetDto {
                 snapshot: BudgetSnapshot {

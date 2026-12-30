@@ -432,6 +432,7 @@ pub fn state_dto(
             incoming_total: snapshot.incoming_total,
             incoming_warnings: snapshot.incoming_warnings.clone(),
             incoming_last_poll_unix: snapshot.incoming_last_poll_unix,
+            incoming_arms_scanned: snapshot.incoming_arms_scanned,
         },
         budget: BudgetDto {
             snapshot: dashboard.budget.snapshot.clone(),

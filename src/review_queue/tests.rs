@@ -9392,6 +9392,33 @@ fn enumerate_defaults_only_when_no_aliases() {
 }
 
 #[test]
+fn enumerate_marks_only_configured_aliases_as_configured_unscannable() {
+    // The banner classification: a configured alias with no
+    // credentials is configured-unscannable; the synthesized
+    // OBS/Gitea defaults are unscannable only, so a
+    // single-forge install never banners the other forge.
+    let file_config = geectl_config::Config {
+        instances: vec![("staging".to_string(), "https://api.example.org".to_string())],
+        ..geectl_config::Config::default()
+    };
+    let scan = enumerate_instances_with(
+        &file_config,
+        "https://api.opensuse.org",
+        "https://src.opensuse.org",
+        &|_| Ok(None),
+        &|_| Ok(None),
+    );
+    assert_eq!(scan.unscannable.len(), 3, "{scan:?}");
+    let configured: Vec<&str> = scan
+        .unscannable
+        .iter()
+        .filter(|entry| !entry.is_synthesized_default())
+        .map(|entry| entry.alias.as_str())
+        .collect();
+    assert_eq!(configured, ["staging"], "{scan:?}");
+}
+
+#[test]
 fn enumerate_refuses_non_signature_obs_credentials() {
     // SSH-only policy: a Basic pair or a Bearer API key is
     // never presented to OBS and never forwarded to a

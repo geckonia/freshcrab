@@ -337,6 +337,40 @@ pub fn submission_url(reference: &str, instance: &str, instance_url: &str) -> Op
     None
 }
 
+/// The forge page for one incoming escalation: the exact
+/// URL the read carried when it is a plain https page on
+/// the escalation's own host (a GitHub issue links its
+/// issue page, not a derived `/pull/` redirect), else the
+/// page derived from the reference. `None` when neither
+/// names a page — an `obs-notification:` reference, or an
+/// OBS instance whose web base is unknown — and the row
+/// then renders no link rather than a wrong item page. A
+/// stored URL off the escalation's host, or with a scheme
+/// other than https, never links: the store is not a
+/// trusted link source.
+pub fn incoming_external_url(
+    reference: &str,
+    instance: &str,
+    instance_url: &str,
+    stored: Option<&str>,
+) -> Option<String> {
+    if let Some(url) = stored {
+        let host = url
+            .strip_prefix("https://")
+            .and_then(|rest| rest.split('/').next())
+            .map(|host_port| host_port.split(':').next().unwrap_or_default());
+        if host == Some(instance)
+            && is_http_base(url)
+            && !url.contains(|c: char| {
+                c.is_whitespace() || matches!(c, '?' | '#' | '"' | '<' | '>' | '\\')
+            })
+        {
+            return Some(url.to_string());
+        }
+    }
+    submission_url(reference, instance, instance_url)
+}
+
 /// The web base for a GitHub/GitLab instance: the stored instance
 /// URL when one is present — an API base with its API suffix
 /// stripped (`/api/v3` for GitHub, `/api/v4` for GitLab), the cloud
@@ -1882,6 +1916,54 @@ pub(crate) mod tests {
         assert_eq!(
             submission_url("GitHub:geckonia/freshcrab#42", "", ""),
             Some("https://github.com/geckonia/freshcrab/pull/42".to_string())
+        );
+    }
+
+    #[test]
+    fn incoming_external_url_prefers_exact_stored_page_on_own_host() {
+        // An issue links its issue page, not a derived
+        // /pull/ redirect.
+        assert_eq!(
+            incoming_external_url(
+                "github:geckonia/buildcrab#7",
+                "github.com",
+                "https://github.com",
+                Some("https://github.com/geckonia/buildcrab/issues/7"),
+            ),
+            Some("https://github.com/geckonia/buildcrab/issues/7".to_string())
+        );
+        // Off-host, non-https, and malformed stored URLs
+        // never link; the derived page stands instead.
+        for stored in [
+            "https://evil.example/geckonia/buildcrab/issues/7",
+            "javascript:alert(1)",
+            "http://github.com/geckonia/buildcrab/issues/7",
+            "https://github.com/geckonia/buildcrab/issues/7?x=1",
+        ] {
+            assert_eq!(
+                incoming_external_url(
+                    "github:geckonia/buildcrab#7",
+                    "github.com",
+                    "https://github.com",
+                    Some(stored),
+                ),
+                Some("https://github.com/geckonia/buildcrab/pull/7".to_string()),
+                "{stored}"
+            );
+        }
+        // No page can be named: no link, never a wrong one.
+        assert_eq!(
+            incoming_external_url(
+                "obs-notification:99",
+                "default",
+                "https://api.opensuse.org",
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            incoming_external_url("obs:123", "staging", "https://api.example.org", None),
+            None
         );
     }
 

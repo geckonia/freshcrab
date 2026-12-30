@@ -750,7 +750,8 @@ impl<'a> GitHubSource<'a> {
     /// escalate-only: own pull requests with changes
     /// requested, own open pull requests and issues,
     /// review requests, assignments, and the whole open
-    /// queue of each configured org and repo. The update
+    /// queue of each configured org/user owner and repo.
+    /// The update
     /// watch list never filters this read — queue scope is
     /// ownership. Search is the only enumeration across
     /// repos; index lag delays an escalation, and a
@@ -789,7 +790,14 @@ impl<'a> GitHubSource<'a> {
             ),
         ];
         for org in orgs {
+            // A configured owner may be an organization or a
+            // user login, and each qualifier matches only its
+            // own kind: search both spellings, so naming a
+            // user login watches that user's queue instead of
+            // silently matching nothing. The item dedupe
+            // below keeps one row per item.
             queries.push((GitHubQueueKind::OrgQueue, format!("is:open org:{org}")));
+            queries.push((GitHubQueueKind::OrgQueue, format!("is:open user:{org}")));
         }
         for repo in repos {
             queries.push((GitHubQueueKind::OrgQueue, format!("is:open repo:{repo}")));
@@ -2897,10 +2905,19 @@ mod tests {
                     item("geckonia/freshcrab", 42, true),
                     item("geckonia/buildcrab", 7, false),
                 ]),
+            )
+            .with(&search("is:open user:geckonia"), &page(vec![]))
+            .with(&search("is:open org:scarabeusiv"), &page(vec![]))
+            .with(
+                &search("is:open user:scarabeusiv"),
+                &page(vec![item("scarabeusiv/widgets", 11, false)]),
             );
         let source = new_source(&http, &repos());
+        // A configured owner may be an organization or a user
+        // login: both spellings search, so a user-owned queue
+        // is not silently empty.
         let read = source
-            .queue_items(&["geckonia".to_string()], &[])
+            .queue_items(&["geckonia".to_string(), "scarabeusiv".to_string()], &[])
             .expect("queue read");
         assert_eq!(read.login, "alice");
         assert!(read.truncated.is_empty(), "{read:?}");
@@ -2916,6 +2933,7 @@ mod tests {
                 ("github-authored", 3),
                 ("github-review-requested", 9),
                 ("github-org-queue", 7),
+                ("github-org-queue", 11),
             ]
         );
         assert!(!read.items[1].is_pull_request);

@@ -995,7 +995,8 @@ outside the watch scope escalates exactly like one inside it.
   for the acting login's open queue — own pull requests with
   changes requested, own open pull requests and issues,
   review-requested, assigned — plus the whole open queue of each
-  `github_queue_orgs` org and `github_queue_repos` repo.
+  `github_queue_orgs` owner (an organization or a user login;
+  both search spellings read) and `github_queue_repos` repo.
   Identity-scoped items re-escalate on new activity; org-queue
   items escalate once. Search index lag delays an escalation; a
   truncated or incomplete search is named as a warning.
@@ -1009,10 +1010,17 @@ outside the watch scope escalates exactly like one inside it.
   There is no acknowledge/dismiss surface: the human acts on
   the forge, and retained escalations age out at the store cap.
 - Watching nothing is loud. No OBS instance with credentials,
-  no GitHub forge, a GitHub forge with no token, a skipped
-  instance, a failed read, or `incoming_poll: false` each banner
-  in the UI and name themselves in the queue empty state,
-  instead of reading as an empty queue. A watch list of bare
+  no GitHub forge, a GitHub forge with no token, a skipped or
+  configured-but-unscannable instance, a failed read or
+  enumeration, a never-run or stale poll, or
+  `incoming_poll: false` each banner in the UI and name
+  themselves in the queue empty state, instead of reading as
+  an empty queue. The queue and escalated tabs state when
+  the poll last ran, the arms it scanned, and the retained
+  window served when the snapshot cuts it. A GitHub rate
+  limit or refusal pauses that host for the poll and names
+  the bound; it is not a credential rejection and other
+  hosts still poll. A watch list of bare
   package names admits no repository to the review queue and
   banners the same way; qualify entries as `project/package`
   or `owner/repo`, or clear the list.
@@ -1023,8 +1031,12 @@ outside the watch scope escalates exactly like one inside it.
   only: a comment already read on the web UI escalates from the
   comment leg when its request first appears, not from the
   notification leg. Per-poll caps bound a first poll over a
-  long-standing queue; excess findings stay unseen and escalate
-  on later polls.
+  long-standing queue; excess findings stay unseen — a comment
+  list already read stays pending until every comment on it
+  records, and a bucket finding whose comment check cannot
+  queue defers whole — and escalate on later polls, with the
+  deferral bannered. Deferred work is never dropped or
+  marked seen.
 - `incoming_poll` defaults on: reading is the whole authority,
   so it runs in report-only mode and a reload may toggle it
   either way. The kill switch pauses it.

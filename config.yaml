@@ -165,9 +165,10 @@ bugzilla_search: product:openSUSE Tumbleweed
 # authored, review-requested, and assigned open pull
 # requests and issues always escalate to the human in the
 # UI (escalate-only, like the OBS incoming poll). Naming an
-# organization adds its whole open queue, whoever filed
-# each item; naming a repo adds that repo's whole open
-# queue, for a repo owned outside a named org. The update
+# organization or a user login adds its whole open queue,
+# whoever filed each item; naming a repo adds that repo's
+# whole open queue, for a repo owned outside a named
+# owner. The update
 # watch list never filters the queue.
 # github_queue_orgs:
 #   - geckonia
