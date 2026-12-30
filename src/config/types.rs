@@ -976,25 +976,24 @@ pub struct Config {
     /// host the way the per-host token variables spell it
     /// (`github_repos_GHE_EXAMPLE_COM` for `ghe.example.com`).
     pub github_repos_by_host: BTreeMap<String, Vec<String>>,
-    /// The GitHub owners whose whole open queue the
-    /// incoming poll escalates (`github_queue_orgs:`): every
-    /// open pull request and issue under the owner, whoever
-    /// filed it. An entry may name an organization or a
-    /// user login; the search reads both spellings, so a
-    /// user-owned queue watches like an org's. The queue
-    /// scope is ownership, never the update watch list: the
-    /// acting login's authored, review-requested, and
-    /// assigned items escalate with no owner configured,
-    /// and a named owner adds the rest of that queue. Empty
-    /// (the default) adds no owner.
+    /// Owners whose whole open queue the incoming poll
+    /// escalates on the default host (`github_queue_orgs:`):
+    /// an organization or a user login, whoever filed each
+    /// item. Empty (the default) adds no owner; the acting
+    /// login's own queue escalates regardless.
     pub github_queue_orgs: Vec<String>,
-    /// Extra GitHub repos whose whole open queue the
-    /// incoming poll escalates (`github_queue_repos:`,
-    /// `owner/repo` spellings), for a repo the operator owns
-    /// outside a configured owner. Empty (the default) adds
-    /// no repo; `github_repos` is the update/review poll
-    /// scope and does not name queue scope.
+    /// Per-host `github_queue_orgs_<HOST>` lists, keyed by
+    /// normalized host, like `github_repos_by_host`: a
+    /// non-default host reads only its own key.
+    pub github_queue_orgs_by_host: BTreeMap<String, Vec<String>>,
+    /// Extra repos whose whole open queue the incoming
+    /// poll escalates on the default host
+    /// (`github_queue_repos:`, `owner/repo`). Empty adds
+    /// none; `github_repos` does not name queue scope.
     pub github_queue_repos: Vec<String>,
+    /// Per-host `github_queue_repos_<HOST>` lists, like
+    /// `github_queue_orgs_by_host`.
+    pub github_queue_repos_by_host: BTreeMap<String, Vec<String>>,
     /// The cleanup timer interval in hours (`src/cleanup.rs`): the
     /// planner runs a cleanup when this long has passed since the
     /// last run. 168 (the default) runs it weekly; 0 disables the
@@ -1121,7 +1120,9 @@ impl Default for Config {
             github_repos: Vec::new(),
             github_repos_by_host: BTreeMap::new(),
             github_queue_orgs: Vec::new(),
+            github_queue_orgs_by_host: BTreeMap::new(),
             github_queue_repos: Vec::new(),
+            github_queue_repos_by_host: BTreeMap::new(),
             cleanup_interval_hours: 168,
             cleanup_usage_items_threshold: 0,
             cleanup_usage_bytes_threshold: 0,
@@ -1317,6 +1318,20 @@ impl From<OperatingMode> for crate::live_gate::LiveGate {
             OperatingMode::Live => crate::live_gate::LiveGate::Live,
         }
     }
+}
+
+/// One per-host GitHub list read: the default host reads
+/// the base list, any other host only its suffixed key.
+fn github_list_for_host<'a>(
+    host: &str,
+    base: &'a [String],
+    by_host: &'a BTreeMap<String, Vec<String>>,
+) -> &'a [String] {
+    let host = ForgeKind::GitHub.normalize_host(host);
+    if host == crate::sources::github::DEFAULT_HOST {
+        return base;
+    }
+    by_host.get(&host).map(Vec::as_slice).unwrap_or(&[])
 }
 
 impl Config {
@@ -1587,14 +1602,29 @@ impl Config {
     /// still reads `github_repos` instead of silently returning an
     /// empty list.
     pub fn github_repos_for_host(&self, host: &str) -> &[String] {
-        let host = ForgeKind::GitHub.normalize_host(host);
-        if host == crate::sources::github::DEFAULT_HOST {
-            return &self.github_repos;
-        }
-        self.github_repos_by_host
-            .get(&host)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        github_list_for_host(host, &self.github_repos, &self.github_repos_by_host)
+    }
+
+    /// The queue owners for `host`: the default host reads
+    /// `github_queue_orgs`, any other host only its own
+    /// `github_queue_orgs_<HOST>` key — an owner named for
+    /// one host is never searched on another.
+    pub fn github_queue_orgs_for_host(&self, host: &str) -> &[String] {
+        github_list_for_host(
+            host,
+            &self.github_queue_orgs,
+            &self.github_queue_orgs_by_host,
+        )
+    }
+
+    /// The queue repos for `host`, scoped like
+    /// [`Config::github_queue_orgs_for_host`].
+    pub fn github_queue_repos_for_host(&self, host: &str) -> &[String] {
+        github_list_for_host(
+            host,
+            &self.github_queue_repos,
+            &self.github_queue_repos_by_host,
+        )
     }
 
     /// The watch scope for `forge`, prepared for per-row
@@ -1636,34 +1666,45 @@ impl Config {
     }
 
     /// Why the review queue watches nothing, when it does:
-    /// a non-empty `packages` list with no qualified
-    /// `project/package` or `owner/repo` entry admits no
-    /// repository on any forge — bare names are update
-    /// scope, and the queue matches whole repositories
-    /// only. The warning names the fix; the UI banners it
-    /// instead of showing a silent empty queue. `None`
-    /// when a qualified entry exists, the list is empty
+    /// a non-empty `packages` list whose entries admit no
+    /// repository on any forge — bare names only, or
+    /// qualified entries whose packages are all excluded.
+    /// The warning names the actual cause and fix; `None`
+    /// when a qualified entry admits, the list is empty
     /// (the broad default), or every package is watched.
-    /// The incoming queue is not watch-scoped and is
-    /// unaffected either way.
     pub fn watch_scope_warning(&self) -> Option<String> {
         if self.packages.is_empty() || self.watch_all_packages {
             return None;
         }
-        let qualified = [
+        let forges = [
             ForgeKind::Obs,
             ForgeKind::Gitea,
             ForgeKind::GitHub,
             ForgeKind::GitLab,
-        ]
-        .iter()
-        .any(|forge| !self.qualified_entries_for(*forge).is_empty());
-        if qualified {
+        ];
+        if forges
+            .iter()
+            .any(|forge| !self.qualified_entries_for(*forge).is_empty())
+        {
             return None;
         }
+        let qualified: Vec<&str> = forges
+            .iter()
+            .flat_map(|forge| self.qualified_shaped_entries_for(*forge))
+            .collect();
+        if qualified.is_empty() {
+            return Some(format!(
+                "watch list carries only bare package names ({}): the review queue watches nothing — qualify entries as project/package or owner/repo, or clear the list to watch everything",
+                self.packages.join(", ")
+            ));
+        }
+        let mut qualified: Vec<&str> = qualified;
+        qualified.sort_unstable();
+        qualified.dedup();
         Some(format!(
-            "watch list carries only bare package names ({}): the review queue watches nothing — qualify entries as project/package or owner/repo, or clear the list to watch everything",
-            self.packages.join(", ")
+            "watch list entries are qualified ({}) but every qualified entry is excluded ({}): the review queue watches nothing — clear the exclusion or qualify an entry that is not excluded",
+            qualified.join(", "),
+            self.exclusions.join(", ")
         ))
     }
 
@@ -1734,17 +1775,29 @@ impl Config {
     /// reading as the broad default.
     pub(crate) fn qualified_entries_for(&self, forge: ForgeKind) -> Vec<&str> {
         let scope = self.prepare_scope(forge);
-        self.packages
-            .iter()
-            .map(String::as_str)
+        self.qualified_shaped_entries_for(forge)
+            .into_iter()
             .filter(|entry| {
                 let Some((_, package)) = crate::ident::split_repository(forge, entry) else {
                     return false;
                 };
-                if forge != ForgeKind::Obs && entry.contains(':') {
-                    return false;
-                }
                 !scope.excludes_name(package)
+            })
+            .collect()
+    }
+
+    /// The `packages` entries whose shape names a
+    /// repository on `forge`, excluded or not: the shape
+    /// half of [`Config::qualified_entries_for`], so the
+    /// watch warning can tell a bare-only list from a
+    /// qualified-but-all-excluded one.
+    pub(crate) fn qualified_shaped_entries_for(&self, forge: ForgeKind) -> Vec<&str> {
+        self.packages
+            .iter()
+            .map(String::as_str)
+            .filter(|entry| {
+                crate::ident::split_repository(forge, entry).is_some()
+                    && (forge == ForgeKind::Obs || !entry.contains(':'))
             })
             .collect()
     }
@@ -2334,19 +2387,24 @@ pub(crate) fn is_list_or_section_key(key: &str, indented: bool) -> bool {
                 | "targets"
                 | "leap_cves"
                 | "hygiene_projects"
+                | "build_cycle_allowlist"
                 | "forges"
                 | "bugzilla_assignees"
                 | "jira_assignees"
                 | "jira_projects"
                 | "redmine_assignees"
                 | "github_repos"
+                | "github_queue_orgs"
+                | "github_queue_repos"
                 | "priority_overrides"
                 | "downgrade_overrides"
                 | "package_overrides"
                 | "observer"
                 | "planner"
                 | "agent"
-        )
+        ) || key.starts_with("github_repos_")
+            || key.starts_with("github_queue_orgs_")
+            || key.starts_with("github_queue_repos_")
     }
 }
 
@@ -2853,13 +2911,20 @@ pub(crate) fn require_releaser_mode(
 
 /// Validate a parsed mapping into a Config.
 pub(crate) fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
-    // Per-host `github_repos_<HOST>` keys pass this filter: they
+    // Per-host `github_*_<HOST>` keys pass this filter: they
     // are validated against the configured GitHub hosts below, where
     // a key for an unconfigured host fails.
-    check_unknown_keys(map, KNOWN_KEYS, "config", &["github_repos_"])?;
+    check_unknown_keys(
+        map,
+        KNOWN_KEYS,
+        "config",
+        &["github_repos_", "github_queue_orgs_", "github_queue_repos_"],
+    )?;
 
     let forges = validate_forges(require_list(map, "forges")?)?;
     let github_repos_by_host = validate_github_repos_by_host(map, &forges)?;
+    let github_queue_orgs_by_host = validate_github_queue_orgs_by_host(map, &forges)?;
+    let github_queue_repos_by_host = validate_github_queue_repos_by_host(map, &forges)?;
     let jira_search = validate_jira_search(require_string(map, "jira_search")?)?;
     let jira_assignees = validate_jira_assignees(require_list(map, "jira_assignees")?)?;
     let jira_projects = validate_jira_projects(require_list(map, "jira_projects")?)?;
@@ -2981,11 +3046,16 @@ pub(crate) fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError>
         redmine_base_url,
         github_repos: validate_github_repos("github_repos", require_list(map, "github_repos")?)?,
         github_repos_by_host,
-        github_queue_orgs: validate_github_queue_orgs(require_list(map, "github_queue_orgs")?)?,
+        github_queue_orgs: validate_github_queue_orgs(
+            "github_queue_orgs",
+            require_list(map, "github_queue_orgs")?,
+        )?,
+        github_queue_orgs_by_host,
         github_queue_repos: validate_github_repos(
             "github_queue_repos",
             require_list(map, "github_queue_repos")?,
         )?,
+        github_queue_repos_by_host,
         cleanup_interval_hours: require_int(map, "cleanup_interval_hours", 0, u32::MAX as i64)?
             as u32,
         cleanup_usage_items_threshold: require_int(

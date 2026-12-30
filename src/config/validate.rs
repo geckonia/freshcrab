@@ -2338,14 +2338,14 @@ pub(crate) fn validate_github_repos(
     validate_string_list(repos, shown_key, "owner/repo", true, true, is_owner_repo)
 }
 
-/// Validate a `github_queue_orgs` value at config load:
-/// every entry is one bare owner name (an organization or
-/// user login) the queue search names with `org:`/`user:`.
-/// A qualified `owner/repo` entry belongs in
-/// `github_queue_repos`; anything else can never name an
-/// org queue, so it fails here instead of polling nothing.
-pub(crate) fn validate_github_queue_orgs(orgs: Vec<String>) -> Result<Vec<String>, ConfigError> {
-    validate_string_list(orgs, "github_queue_orgs", "owner name", true, true, |org| {
+/// Validate a `github_queue_orgs` value (`shown_key` as in
+/// [`validate_github_repos`]): every entry is one bare owner
+/// name the queue search names with `org:`/`user:`.
+pub(crate) fn validate_github_queue_orgs(
+    shown_key: &str,
+    orgs: Vec<String>,
+) -> Result<Vec<String>, ConfigError> {
+    validate_string_list(orgs, shown_key, "owner name", true, true, |org| {
         !org.is_empty()
             && org.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
             && !org.starts_with('-')
@@ -2353,20 +2353,44 @@ pub(crate) fn validate_github_queue_orgs(orgs: Vec<String>) -> Result<Vec<String
     })
 }
 
-/// Validate the per-host `github_repos_<HOST>` keys at config load:
-/// one key per configured GitHub host, the host spelled the way the
-/// per-host token variables spell it. The default host reads
-/// `github_repos`, never a suffixed key; a key for a host the
-/// `forges` list does not configure fails here, not as a list that
-/// silently polls nothing; two hosts spelling to one key fail here
-/// too. Two entries for one host spelled differently are one host,
-/// not a collision. Each list validates exactly as
-/// `validate_github_repos` validates the single list.
+/// Validate the per-host `github_repos_<HOST>` keys.
 pub(crate) fn validate_github_repos_by_host(
     map: &serde_yaml::Mapping,
     forges: &[ForgeEntry],
 ) -> Result<BTreeMap<String, Vec<String>>, ConfigError> {
-    // The expected key per configured non-default GitHub host.
+    validate_github_list_by_host(map, forges, "github_repos", validate_github_repos)
+}
+
+/// Validate the per-host `github_queue_orgs_<HOST>` keys.
+pub(crate) fn validate_github_queue_orgs_by_host(
+    map: &serde_yaml::Mapping,
+    forges: &[ForgeEntry],
+) -> Result<BTreeMap<String, Vec<String>>, ConfigError> {
+    validate_github_list_by_host(map, forges, "github_queue_orgs", validate_github_queue_orgs)
+}
+
+/// Validate the per-host `github_queue_repos_<HOST>` keys.
+pub(crate) fn validate_github_queue_repos_by_host(
+    map: &serde_yaml::Mapping,
+    forges: &[ForgeEntry],
+) -> Result<BTreeMap<String, Vec<String>>, ConfigError> {
+    validate_github_list_by_host(map, forges, "github_queue_repos", validate_github_repos)
+}
+
+/// Validate one family's per-host `<prefix>_<HOST>` keys:
+/// one key per configured non-default GitHub host, the host
+/// spelled as the per-host token variables spell it. The
+/// default host reads the base key, never a suffixed one; a
+/// key for an unconfigured host, or two hosts spelling to
+/// one key, fails here instead of silently polling nothing
+/// (or the wrong host). Each list validates as the base
+/// list does.
+fn validate_github_list_by_host(
+    map: &serde_yaml::Mapping,
+    forges: &[ForgeEntry],
+    prefix: &str,
+    validate: fn(&str, Vec<String>) -> Result<Vec<String>, ConfigError>,
+) -> Result<BTreeMap<String, Vec<String>>, ConfigError> {
     let mut expected: BTreeMap<String, String> = BTreeMap::new();
     for entry in forges {
         if entry.kind() != Some(ForgeKind::GitHub) {
@@ -2376,57 +2400,50 @@ pub(crate) fn validate_github_repos_by_host(
         if host == crate::sources::github::DEFAULT_HOST {
             continue;
         }
-        let key = format!("github_repos_{}", crate::sources::host_suffix(&host));
+        let key = format!("{prefix}_{}", crate::sources::host_suffix(&host));
         if let Some(first) = expected.insert(key.clone(), host.clone()) {
-            // Two forges entries normalizing to the same host are
-            // one host spelled twice, not a collision: the second
-            // spelling is dropped, first-seen wins (like `forges`
-            // duplicates). Only genuinely different hosts spelling
-            // to one key fail here.
+            // One host spelled twice is not a collision;
+            // only different hosts spelling to one key fail.
             if first != host {
                 let (shown_first, shown_host, shown_key) =
-                    shown_host_collision(&first, &host, &key, "github_repos");
+                    shown_host_collision(&first, &host, &key, prefix);
                 return Err(ConfigError(format!(
-                    "hosts {shown_first:?} and {shown_host:?} spell the same github_repos key {shown_key:?}"
+                    "hosts {shown_first:?} and {shown_host:?} spell the same {prefix} key {shown_key:?}"
                 )));
             }
         }
     }
-    // A suffixed key for the default host is a mistake: the default
-    // host reads `github_repos`.
     let default_key = format!(
-        "github_repos_{}",
+        "{prefix}_{}",
         crate::sources::host_suffix(crate::sources::github::DEFAULT_HOST)
     );
     if map.get(default_key.as_str()).is_some() {
         return Err(ConfigError(format!(
-            "key {shown:?} is unused: the default host reads github_repos, never a suffixed key",
+            "key {shown:?} is unused: the default host reads {prefix}, never a suffixed key",
             shown = redact_label_for_error(&default_key)
         )));
     }
+    let suffixed = format!("{prefix}_");
     let mut by_host = BTreeMap::new();
     for key in map.keys().map(|k| key_as_str(k)) {
-        if !key.starts_with("github_repos_") {
+        if !key.starts_with(&suffixed) {
             continue;
         }
         let Some(host) = expected.get(&key) else {
             return Err(ConfigError(format!(
                 "key {shown:?} names no configured GitHub host; add a github:<host> forges entry or drop the key",
-                // The suffix is arbitrary operator text (it
-                // matched no configured host): only the known
-                // prefix rides.
-                shown = "github_repos_<redacted>"
+                // The suffix is arbitrary operator text:
+                // only the known prefix rides.
+                shown = format!("{prefix}_<redacted>")
             )));
         };
-        // The key spells the host through `host_suffix`: it
-        // names the list only when the host itself may echo.
         let shown_key = if redact_label_for_error(host).contains("<redacted>") {
-            "github_repos_<redacted>".to_string()
+            format!("{prefix}_<redacted>")
         } else {
             key.clone()
         };
-        let repos = validate_github_repos(&shown_key, require_list_shown(map, &key, &shown_key)?)?;
-        by_host.insert(host.clone(), repos);
+        let entries = validate(&shown_key, require_list_shown(map, &key, &shown_key)?)?;
+        by_host.insert(host.clone(), entries);
     }
     Ok(by_host)
 }

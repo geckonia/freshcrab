@@ -995,11 +995,23 @@ outside the watch scope escalates exactly like one inside it.
   for the acting login's open queue — own pull requests with
   changes requested, own open pull requests and issues,
   review-requested, assigned — plus the whole open queue of each
-  `github_queue_orgs` owner (an organization or a user login;
-  both search spellings read) and `github_queue_repos` repo.
+  configured owner (an organization or a user login; both search
+  spellings read) and repo. Queue scope is per host:
+  `github_queue_orgs` / `github_queue_repos` serve the default
+  host, any other host reads only its
+  `github_queue_orgs_<HOST>` / `github_queue_repos_<HOST>` keys,
+  and an owner named for one host is never searched on another.
   Identity-scoped items re-escalate on new activity; org-queue
-  items escalate once. Search index lag delays an escalation; a
-  truncated or incomplete search is named as a warning.
+  items escalate once. Search index lag delays an escalation. A
+  query that fails (a renamed or inaccessible owner, say) keeps
+  the items the other queries read and names itself in the
+  warning; only an auth rejection, rate limit, or refusal stops
+  the remaining queries on that host. Each query collects at
+  most 200 unseen items per poll and pages past already-seen
+  items within the search window (ten pages of 100), so a queue
+  over the cap drains over later polls; unseen items past the
+  cap or the window wait, and the truncated query is named as a
+  warning.
 - Escalate-only on both forges: the poll accepts, declines,
   comments on, marks read, merges, and reviews nothing. Every
   new finding lands in the UI queue (the `incoming` queue,
