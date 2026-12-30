@@ -632,6 +632,385 @@ fn merge_collect_save_failed_carries_the_flag() {
 }
 
 #[test]
+fn note_ruleset_error_records_the_failure() {
+    // A stage reporting its ruleset load failure as a string
+    // still marks the published classification health failed,
+    // naming the ruleset path and the error.
+    let mut health = None;
+    super::gate::note_ruleset_error(
+        &mut health,
+        "review_ruleset.json",
+        "ruleset unreadable".to_string(),
+    );
+    let health = health.expect("failure recorded");
+    assert!(health.degraded());
+    assert_eq!(health.ruleset_path, "review_ruleset.json");
+    assert_eq!(health.error.as_deref(), Some("ruleset unreadable"));
+}
+
+fn forward_record() -> ReviewRecord {
+    let mut record = ReviewRecord::new(
+        "obs:123",
+        "default",
+        "obs",
+        "bump foo",
+        "someone",
+        Some(crate::review_queue::ReviewBinding {
+            source_repository: "home:alice:branches:devel:foo/foo".to_string(),
+            source_commit: Some("abc".to_string()),
+            target_repository: "devel:foo/foo".to_string(),
+            target_commit: Some("def".to_string()),
+        }),
+    );
+    record.signal_snapshot = Some(
+        serde_json::to_value(crate::review_queue::SignalSnapshot::unknown(vec![]))
+            .expect("snapshot serializes"),
+    );
+    record.ruleset_version = Some("1".to_string());
+    record
+}
+
+fn pending_filing_entry() -> QueueEntry {
+    let mut entry = leap_entry();
+    entry.pending_filing = Some(PendingFiling {
+        kind: "submit".to_string(),
+        source_project: "home:scarabeus_iv:branches:foo".to_string(),
+        source_packages: vec!["foo".to_string()],
+        target_project: "devel:foo".to_string(),
+        target_releaseproject: None,
+        description: "Update foo to 2.0.".to_string(),
+        changes_entry: "- Update to 2.0.\n".to_string(),
+        cves: vec![],
+        tree: "tree-foo".to_string(),
+        identity: crate::queue::StampIdentity {
+            source_revs: [(
+                "foo".to_string(),
+                crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            gitea_head_sha: None,
+        },
+        gitea_owner: None,
+        gitea_repo: None,
+        gitea_head: None,
+        gitea_base: None,
+        gitea_title: None,
+        retry_after: None,
+        validator_refusal_rule: None,
+        validator_refusal_count: 0,
+    });
+    entry
+}
+
+fn break_queue_save(dir: &std::path::Path) {
+    let path = dir.join("queue.json");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+}
+
+#[test]
+fn scoped_report_only_drain_saves_only_when_it_holds() {
+    // The drain save runs exactly when a hold landed: with
+    // no holds a broken save path is never touched and the
+    // drain reads clean; a forward-only hold still saves
+    // (and reports the failure), so the hold cannot be lost
+    // on reload.
+    let config = Config {
+        report_only: true,
+        ..test_config()
+    };
+    let gateway = leap_gateway();
+    let inspector = FakeInspector::new();
+
+    let dir = test_dir("scoped-drain-no-holds");
+    let mut queue = tmp_queue(&dir);
+    let dry = crate::test_support::live();
+    queue.save(&dry).unwrap();
+    break_queue_save(&dir);
+    let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+    assert!(
+        !scoped_report_only_drain(
+            &mut queue, &mut None, &config, &dry, false, &worker, &inspector, None,
+        ),
+        "no holds, no save, no failure"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+
+    let dir = test_dir("scoped-drain-forward-hold");
+    let mut queue = tmp_queue(&dir);
+    let dry = crate::test_support::live();
+    queue.reviews_mut().push(forward_record());
+    queue.save(&dry).unwrap();
+    break_queue_save(&dir);
+    let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+    assert!(
+        scoped_report_only_drain(
+            &mut queue, &mut None, &config, &dry, false, &worker, &inspector, None,
+        ),
+        "forward hold save failure reported"
+    );
+    assert!(queue.reviews()[0].testing_held);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn drain_in_flight_gate_and_save() {
+    // The drain runs only live under a draining gate: dry-run
+    // (even kill-switched) and live-without-brake return
+    // clean holding nothing. Under report-only it holds and
+    // saves exactly when a hold landed, direct or forward.
+    use crate::http::FakeHttpClient;
+    let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+    let fake = FakeHttpClient::new();
+    let obs = crate::test_support::test_obs_client(&fake);
+    let metrics = Metrics::new();
+
+    let run = |tag: &str,
+               config: &Config,
+               dry: &DryRun,
+               entry: Option<QueueEntry>,
+               forward: bool,
+               break_save: bool|
+     -> (Result<bool, String>, Queue, std::path::PathBuf) {
+        let dir = test_dir(tag);
+        let mut queue = tmp_queue(&dir);
+        if let Some(entry) = entry {
+            queue.entries.push(entry);
+        }
+        if forward {
+            queue.reviews_mut().push(forward_record());
+        }
+        queue.save(dry).unwrap();
+        if break_save {
+            break_queue_save(&dir);
+        }
+        let settings = ObserverSettings::default();
+        let store = dir.join("queue.json");
+        let mut observer = Observer::initialize(&settings, store.to_str().unwrap(), dry).unwrap();
+        let result = drain_in_flight(
+            &geectl_http,
+            &obs,
+            config,
+            &mut queue,
+            &mut observer,
+            dry,
+            false,
+            &metrics,
+        );
+        (result, queue, dir)
+    };
+
+    // Dry-run under the kill switch: no drain, no hold.
+    let config = Config {
+        kill_switch: true,
+        ..test_config()
+    };
+    let (result, queue, dir) = run(
+        "drain-dry-kill",
+        &config,
+        &crate::test_support::dry(),
+        Some(pending_filing_entry()),
+        false,
+        false,
+    );
+    assert!(result.unwrap());
+    assert!(!queue.find("foo").unwrap().testing, "dry-run held nothing");
+    let _ = std::fs::remove_dir_all(dir);
+
+    // Live without a brake: no drain, no hold.
+    let config = test_config();
+    let (result, queue, dir) = run(
+        "drain-live-no-brake",
+        &config,
+        &crate::test_support::live(),
+        Some(pending_filing_entry()),
+        false,
+        false,
+    );
+    assert!(result.unwrap());
+    assert!(!queue.find("foo").unwrap().testing, "live held nothing");
+    let _ = std::fs::remove_dir_all(dir);
+
+    // Report-only, no holds, broken save path: clean.
+    let config = Config {
+        report_only: true,
+        ..test_config()
+    };
+    let (result, _queue, dir) = run(
+        "drain-report-no-holds",
+        &config,
+        &crate::test_support::live(),
+        None,
+        false,
+        true,
+    );
+    assert!(result.unwrap(), "no holds, no save");
+    let _ = std::fs::remove_dir_all(dir);
+
+    // Report-only, one direct hold, broken save: error.
+    let (result, queue, dir) = run(
+        "drain-report-direct",
+        &config,
+        &crate::test_support::live(),
+        Some(pending_filing_entry()),
+        false,
+        true,
+    );
+    assert!(result.is_err(), "direct hold save failure surfaces");
+    assert!(queue.find("foo").unwrap().testing);
+    let _ = std::fs::remove_dir_all(dir);
+
+    // Report-only, one forward hold, broken save: error.
+    let (result, queue, dir) = run(
+        "drain-report-forward",
+        &config,
+        &crate::test_support::live(),
+        None,
+        true,
+        true,
+    );
+    assert!(result.is_err(), "forward hold save failure surfaces");
+    assert!(queue.reviews()[0].testing_held);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn reconcile_cancellations_only_early_returns() {
+    // Cancellation collection runs only on a live run with
+    // work: a dry run holding cancellation work returns
+    // clean collecting nothing, and a live run whose gate
+    // flipped safe stands down the same way.
+    use crate::http::FakeHttpClient;
+    let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+    let fake = FakeHttpClient::new();
+    let obs = crate::test_support::test_obs_client(&fake);
+    let config = test_config();
+
+    let dir = test_dir("reconcile-dry");
+    let mut queue = tmp_queue(&dir);
+    let dry = crate::test_support::dry();
+    queue.pending_marks.push(crate::queue::PendingMark {
+        path: dir.join("ack.json").to_str().unwrap().into(),
+        run_id: "run-1".into(),
+    });
+    queue.save(&dry).unwrap();
+    let settings = ObserverSettings::default();
+    let store = dir.join("queue.json");
+    let mut observer = Observer::initialize(&settings, store.to_str().unwrap(), &dry).unwrap();
+    // A broken save path: the early return never touches
+    // it, so clean here proves collection never ran.
+    let _ = std::fs::remove_file(&store);
+    std::fs::create_dir(&store).unwrap();
+    let broker = crate::worker_broker::BrokerState::new(crate::live_gate::LiveGate::Live);
+    let metrics = Metrics::new();
+    let result = reconcile_cancellations_only(
+        &geectl_http,
+        &obs,
+        &config,
+        &mut queue,
+        &mut observer,
+        &dry,
+        false,
+        &metrics,
+        crate::live_gate::LiveGate::Live,
+        &broker,
+    );
+    assert!(result.unwrap());
+    assert!(metrics.stage(STAGE_COLLECT).is_none(), "collect never ran");
+    assert_eq!(queue.pending_marks.len(), 1, "nothing collected");
+    let _ = std::fs::remove_dir_all(dir);
+
+    // Live with work, but the published gate flipped safe:
+    // the cancellation stands for the drain path.
+    let dir = test_dir("reconcile-flipped");
+    let mut queue = tmp_queue(&dir);
+    let dry = crate::test_support::live();
+    queue.pending_marks.push(crate::queue::PendingMark {
+        path: dir.join("ack.json").to_str().unwrap().into(),
+        run_id: "run-1".into(),
+    });
+    queue.save(&dry).unwrap();
+    let store = dir.join("queue.json");
+    let mut observer = Observer::initialize(&settings, store.to_str().unwrap(), &dry).unwrap();
+    let broker = crate::worker_broker::BrokerState::new(crate::live_gate::LiveGate::KillSwitch);
+    let result = reconcile_cancellations_only(
+        &geectl_http,
+        &obs,
+        &config,
+        &mut queue,
+        &mut observer,
+        &dry,
+        false,
+        &metrics,
+        crate::live_gate::LiveGate::Live,
+        &broker,
+    );
+    assert!(result.unwrap());
+    assert!(metrics.stage(STAGE_COLLECT).is_none(), "collect never ran");
+    assert_eq!(queue.pending_marks.len(), 1, "nothing collected");
+    let _ = std::fs::remove_dir_all(dir);
+
+    // Live with no cancellation work: clean without
+    // touching the broken save path.
+    let dir = test_dir("reconcile-no-work");
+    let mut queue = tmp_queue(&dir);
+    let dry = crate::test_support::live();
+    queue.save(&dry).unwrap();
+    let store = dir.join("queue.json");
+    let mut observer = Observer::initialize(&settings, store.to_str().unwrap(), &dry).unwrap();
+    break_queue_save(&dir);
+    let broker = crate::worker_broker::BrokerState::new(crate::live_gate::LiveGate::Live);
+    let metrics = Metrics::new();
+    let result = reconcile_cancellations_only(
+        &geectl_http,
+        &obs,
+        &config,
+        &mut queue,
+        &mut observer,
+        &dry,
+        false,
+        &metrics,
+        crate::live_gate::LiveGate::Live,
+        &broker,
+    );
+    assert!(result.unwrap());
+    assert!(metrics.stage(STAGE_COLLECT).is_none(), "collect never ran");
+    let _ = std::fs::remove_dir_all(dir);
+
+    // Live with work and no safe flip: collection runs and
+    // the broken save surfaces instead of a clean return.
+    let dir = test_dir("reconcile-collects");
+    let mut queue = tmp_queue(&dir);
+    let dry = crate::test_support::live();
+    queue.pending_marks.push(crate::queue::PendingMark {
+        path: dir.join("ack.json").to_str().unwrap().into(),
+        run_id: "run-1".into(),
+    });
+    queue.save(&dry).unwrap();
+    let store = dir.join("queue.json");
+    let mut observer = Observer::initialize(&settings, store.to_str().unwrap(), &dry).unwrap();
+    break_queue_save(&dir);
+    let broker = crate::worker_broker::BrokerState::new(crate::live_gate::LiveGate::Live);
+    let metrics = Metrics::new();
+    let result = reconcile_cancellations_only(
+        &geectl_http,
+        &obs,
+        &config,
+        &mut queue,
+        &mut observer,
+        &dry,
+        false,
+        &metrics,
+        crate::live_gate::LiveGate::Live,
+        &broker,
+    );
+    assert_ne!(result, Ok(true), "collection ran: {result:?}");
+    assert!(metrics.stage(STAGE_COLLECT).is_some(), "collect ran");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn unscoped_report_only_still_runs_review_stages() {
     // The complementary case: packages = None keeps the
     // full review pipeline before the feed return, so the
