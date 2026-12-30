@@ -168,8 +168,7 @@ bugzilla_search: product:openSUSE Tumbleweed
 # organization or a user login adds its whole open queue,
 # whoever filed each item; naming a repo adds that repo's
 # whole open queue, for a repo owned outside a named
-# owner. The update
-# watch list never filters the queue.
+# owner. The update watch list never filters the queue.
 # github_queue_orgs:
 #   - geckonia
 # github_queue_repos:
