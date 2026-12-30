@@ -672,6 +672,7 @@ change, not in the gates:
 - Leap filings hold for human approval in testing mode.
 - A package maintained only on the Backports component
   (pool branch `leap-16.0`) resolves its branch through
-  geectl's component-aware pool resolution; without a
-  resolved branch the maintenance filing escalates
-  fail-closed instead of filing to a guessed branch.
+  geectl's component-aware pool resolution
+  (`pool_resolve`); without a resolved branch the
+  maintenance filing escalates fail-closed instead of
+  filing to a guessed branch.
