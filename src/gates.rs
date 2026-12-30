@@ -1723,8 +1723,8 @@ pub struct DaemonGateEvidence<'a> {
     /// the pin over it proved: the tree a linked or
     /// serviced branch actually submits, where the plain
     /// listing names `_link`/`_service` plus local
-    /// overrides only. The signing delta and the
-    /// source-binaries scan judge these names when present;
+    /// overrides only. Every listing-judged leg judges
+    /// these names when present (the effective listing);
     /// `None` beside a linked plain listing leaves both
     /// unjudged (Unknown), never judged partial. `None`
     /// for a package that does not float, whose plain
