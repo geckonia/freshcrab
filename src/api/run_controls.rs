@@ -250,12 +250,7 @@ fn apply(
     };
     for attempt in 1..=crate::queue::HEARTBEAT_SAVE_ATTEMPTS {
         let stamp = store_stamp(queue_path);
-        let mut queue = match operator_queue(
-            queue,
-            queue_path,
-            config.ui_base_url.clone(),
-            &DryRun::new(false),
-        ) {
+        let mut queue = match operator_queue(queue, queue_path, config, &DryRun::new(false)) {
             Ok(q) => q,
             Err(response) => return response,
         };

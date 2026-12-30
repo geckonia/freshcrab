@@ -707,16 +707,22 @@ fn unknown_status_refusal(unknown: UnknownEntryStatus) -> Response {
     Response::service_unavailable(true, &message)
 }
 
-/// The configured UI base for the disk queue's notifier, like
-/// every other handler passes: never a defaulted config. The
-/// authoritative config read still happens under the guards
-/// in `change`; this read only wires the notifier, and an
-/// unreadable config answers unavailable there either way.
-fn configured_ui_base(path: &Path) -> Option<String> {
+/// The configured config for the disk queue's notifier and
+/// trust, like every other handler passes. The authoritative
+/// config read still happens under the guards in `change`;
+/// this read only wires the disk fork, and an unreadable
+/// config answers unavailable there either way — until then
+/// the fork fails closed with notify human, never a
+/// defaulted agent notifier.
+fn configured_config(path: &Path) -> Config {
     read(path)
         .ok()
         .and_then(|text| load_config_text(&text).ok())
-        .and_then(|config| config.ui_base_url)
+        .unwrap_or_else(|| {
+            let mut config = Config::default();
+            config.trust.notify = crate::config::TrustMode::Human;
+            config
+        })
 }
 
 fn read(path: &Path) -> Result<String, Response> {
@@ -779,7 +785,7 @@ fn change(
             .as_ref()
             .is_some_and(|snapshot| snapshot.shadow),
     );
-    let queue = operator_queue(queue, queue_path, configured_ui_base(path), &daemon_dry)?;
+    let queue = operator_queue(queue, queue_path, &configured_config(path), &daemon_dry)?;
     let _queue_guard = applying
         .then(|| crate::atomic::guard_lock(Path::new(queue.path())))
         .transpose()

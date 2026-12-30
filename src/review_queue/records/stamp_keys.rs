@@ -676,6 +676,14 @@ impl<'a> ReviewQueue<'a> {
                     existing.escalation_question = None;
                     existing.escalation_fingerprint = None;
                     existing.escalation_revision = None;
+                    // A prepared act bound to the old content
+                    // drops with the classification; an approved
+                    // one is named in the audit trail below,
+                    // never discarded silently.
+                    let dropped_prepared = existing
+                        .prepared_action
+                        .as_ref()
+                        .map(|prepared| (prepared.kind.clone(), prepared.is_approved()));
                     existing.prepared_action = None;
                     existing.verdict = None;
                     existing.verdict_role = String::new();
@@ -815,6 +823,12 @@ impl<'a> ReviewQueue<'a> {
                     if had_streak {
                         existing.audit_log.push(format!(
                             "{now}: binding changed; validator refusal streak dropped (refusals belonged to the old content)"
+                        ));
+                    }
+                    if let Some((kind, approved)) = dropped_prepared {
+                        existing.audit_log.push(format!(
+                            "{now}: binding changed; {}prepared {kind} dropped (bound to the old content)",
+                            if approved { "approved " } else { "" }
                         ));
                     }
                 }
@@ -1227,8 +1241,15 @@ impl<'a> ReviewQueue<'a> {
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
                 let event = NotifyEvent::blocked_escalated(existing, reason, fingerprint);
+                // The recommendation evidence beside the
+                // decision form prepares when either surface
+                // asks for audit: review audit prepares each
+                // escalation, decide audit prepares the
+                // recommendation independent of the review
+                // mode.
                 let recommendation = (self.store.trust_review()
-                    == crate::config::TrustMode::Audit)
+                    == crate::config::TrustMode::Audit
+                    || self.store.trust_decide() == crate::config::TrustMode::Audit)
                     .then(|| PreparedReviewAction {
                         kind: "escalation".to_string(),
                         body: String::new(),
@@ -1303,7 +1324,11 @@ impl<'a> ReviewQueue<'a> {
     /// approval included — so a repeat cycle neither
     /// re-notifies nor voids the page the human is reading.
     /// A dismissed kind+fingerprint is not prepared again.
-    /// Returns true when a new preparation landed.
+    /// A different act superseding a standing preparation
+    /// audits the supersession; an approved executable is
+    /// never discarded silently — the audit line names the
+    /// discarded approval. Returns true when a new
+    /// preparation landed.
     pub fn prepare_action(
         &mut self,
         instance: &str,
@@ -1333,6 +1358,19 @@ impl<'a> ReviewQueue<'a> {
         let now = now_iso();
         if prepared.created_at.is_empty() {
             prepared.created_at = now.clone();
+        }
+        if let Some(existing) = &record.prepared_action {
+            if existing.is_approved() && existing.is_executable() {
+                record.audit_log.push(format!(
+                    "{now}: approved prepared {} superseded by {} preparation; approval discarded (audit trust)",
+                    existing.kind, prepared.kind
+                ));
+            } else {
+                record.audit_log.push(format!(
+                    "{now}: prepared {} superseded by {} preparation (audit trust)",
+                    existing.kind, prepared.kind
+                ));
+            }
         }
         record.audit_log.push(format!(
             "{now}: prepared {} awaiting human approval (audit trust)",
@@ -1415,6 +1453,9 @@ impl<'a> ReviewQueue<'a> {
     }
 
     /// Edit the standing prepared body without approving.
+    /// The edit mints a new revision, so a page loaded
+    /// before the edit cannot approve over it with the old
+    /// revision and its stale body.
     pub fn edit_prepared(
         &mut self,
         instance: &str,
@@ -1447,6 +1488,7 @@ impl<'a> ReviewQueue<'a> {
         }
         prepared.body = body.to_string();
         prepared.edited = true;
+        prepared.revision = crate::queue::new_decision_revision();
         let now = now_iso();
         let kind = prepared.kind.clone();
         record

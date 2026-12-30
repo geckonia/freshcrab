@@ -1108,7 +1108,7 @@ impl std::ops::DerefMut for OperatorQueue<'_> {
 pub(crate) fn operator_queue<'a>(
     queue: &'a Mutex<Queue>,
     queue_path: &str,
-    ui_base_url: Option<String>,
+    config: &Config,
     dry_run: &DryRun,
 ) -> Result<OperatorQueue<'a>, Response> {
     if let Some(guard) = try_lock_queue(queue) {
@@ -1119,9 +1119,14 @@ pub(crate) fn operator_queue<'a>(
     match Queue::open_read_for_mode(queue_path, dry_run) {
         Ok(mut disk) => {
             // The disk queue's notifier carries the configured
-            // UI base like every other handler's: the caller
-            // passes it explicitly, never a defaulted config.
-            disk.set_notifier(Notifier::from_env_with_ui_base(ui_base_url));
+            // UI base and notify trust like every other
+            // handler's, and the fork judges under the same
+            // trust settings: the caller passes the config
+            // explicitly, never a defaulted one, so a
+            // notify-bearing act on the fork is marked under
+            // audit and sends nothing under human.
+            disk.set_notifier(Notifier::from_env_with_config(config));
+            disk.set_trust(config.trust);
             Ok(OperatorQueue::Disk(Box::new(disk)))
         }
         Err(e) => {

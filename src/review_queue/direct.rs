@@ -7,8 +7,8 @@ use super::{
     ActionBudget, AuthorSignal, BuildSignal, CanaryAction, CheckEntry, DiffSignal, GateHit,
     LockFlow, LockOutcome, PackageSignal, PreparedReviewActionScope, ReviewActionKind,
     ReviewBinding, ReviewEntry, ReviewQueue, ReviewRecord, ReviewSignal, Ruleset, ServerSignal,
-    SignalSnapshot, TrustCheckpoint, ValidatorSignal, apply_autonomous_gate, approved_prepared,
-    audit_autonomous_act, budget_evidence, check_body_size, check_comment_body,
+    SignalSnapshot, TrustCheckpoint, ValidatorSignal, adoption_may_record, apply_autonomous_gate,
+    approved_prepared, audit_autonomous_act, budget_evidence, check_body_size, check_comment_body,
     classification_fingerprint, classify, escalate_autonomous, finish_approved_prepared,
     prepared_evidence, reference_target_number, triage_comment_body, trust_checkpoint,
     with_record_lock,
@@ -878,8 +878,12 @@ pub fn direct_stage(
                 }
             }
             // Adoption: our own already-landed act with this
-            // body/head, never while the canary is pending.
-            if !budget.canary_pending(kind, queue) {
+            // body/head, never while the canary is pending,
+            // and never recorded pre-click under audit/human
+            // trust (the checkpoint below prepares instead).
+            if adoption_may_record(config.trust.review, approved.is_some())
+                && !budget.canary_pending(kind, queue)
+            {
                 match arm.find_own_act(
                     request_changes,
                     &target,

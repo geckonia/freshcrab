@@ -5,17 +5,30 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 #[test]
-fn configured_ui_base_reads_the_config_not_a_default() {
+fn configured_config_reads_the_config_not_a_default() {
     let dir = crate::test_support::test_tempdir().unwrap();
     let path = dir.path().join("config.yaml");
-    fs::write(&path, "ui_base_url: https://freshcrab.lab.example\n").unwrap();
+    fs::write(
+        &path,
+        "ui_base_url: https://freshcrab.lab.example\ntrust:\n  notify: audit\n",
+    )
+    .unwrap();
+    let config = configured_config(&path);
     assert_eq!(
-        configured_ui_base(&path).as_deref(),
+        config.ui_base_url.as_deref(),
         Some("https://freshcrab.lab.example")
     );
+    assert_eq!(config.trust.notify, crate::config::TrustMode::Audit);
     fs::write(&path, "dry_run: false\n").unwrap();
-    assert_eq!(configured_ui_base(&path), None);
-    assert_eq!(configured_ui_base(&dir.path().join("missing.yaml")), None);
+    assert_eq!(configured_config(&path).ui_base_url, None);
+    // An unreadable config fails closed: notify human, never
+    // a defaulted agent notifier on the disk fork.
+    assert_eq!(
+        configured_config(&dir.path().join("missing.yaml"))
+            .trust
+            .notify,
+        crate::config::TrustMode::Human
+    );
 }
 
 struct Fixture {
