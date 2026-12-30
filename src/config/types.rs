@@ -423,8 +423,18 @@ impl AgentBackend {
 /// refusing (`DryRunExecutor`). The command is config,
 /// not code: the spawner drives whatever `command`
 /// names. `model` is the provider/model form (e.g.
-/// `anthropic/claude-opus-4-1`) and must have a price entry in
-/// `observer:` prices, or the spend cannot be accounted.
+/// `anthropic/claude-opus-4-1`). Which fields a backend may
+/// omit: `container_image` is required on every backend
+/// (the daemon cleans specs with it; see the field), while
+/// the handover backends (`muse`, `external`) may omit
+/// `model`, `workdir_root`, and `egress_allowlist` for a
+/// handover-only section — setting `model` and
+/// `workdir_root` (with a valid model shape) alongside the
+/// always-required image configures the opencode fallback
+/// and then requires a non-empty `egress_allowlist` too.
+/// `opencode` and `auto` require all of them, and their
+/// model must have a price entry in `observer:` prices, or
+/// the spend cannot be accounted.
 /// No `Default` impl on purpose: a default value would carry
 /// empty required fields that `require_agent` itself rejects, so
 /// the only way to build one is through `require_agent` (tests
@@ -434,7 +444,10 @@ pub struct AgentSettings {
     /// The agent command. Default `opencode`.
     pub command: String,
     /// The model the agent runs on, provider/model form. Required
-    /// when the section is present.
+    /// (valid shape, priced) for `opencode` and `auto`; a
+    /// handover backend (`muse`, `external`) may omit it for a
+    /// handover-only section, and setting it (valid shape)
+    /// with `workdir_root` configures the opencode fallback.
     pub model: String,
     /// The container image. Required on every backend:
     /// opencode/auto run the agent in it, and the daemon
@@ -443,7 +456,10 @@ pub struct AgentSettings {
     /// cleans, so muse and external need it too).
     pub container_image: String,
     /// The root the spawner creates per-run workdirs under.
-    /// Required when the section is present.
+    /// Required for `opencode` and `auto`; a handover backend
+    /// (`muse`, `external`) may omit it for a handover-only
+    /// section, and setting it with a valid-shape `model`
+    /// configures the opencode fallback.
     pub workdir_root: String,
     /// The absolute backstop for one agent run, in seconds.
     /// Default 6 hours; must be >= 1.
@@ -514,10 +530,13 @@ impl AgentSettings {
     /// Whether the opencode path can run from this section:
     /// a model, a container image, a workdir root, and a
     /// non-empty egress allowlist all present.
-    /// A handover backend (`muse`, `external`) leaves them blank
-    /// by design, so a handover-configured section usually
-    /// answers false — the fallback to opencode is only
-    /// available when they are set.
+    /// A handover-only section (`muse`, `external`) leaves
+    /// `model`, `workdir_root`, and the egress allowlist
+    /// blank by design — `container_image` is still required
+    /// on every backend for the daemon spec-cleaner step —
+    /// so it answers false; the fallback to opencode is only
+    /// available when those three are set (valid model shape)
+    /// alongside the image.
     /// The price check stays in config validation: `auto`
     /// requires a priced model at load, so a fallback under
     /// `auto` is always priced. Under a handover backend the
@@ -532,8 +551,10 @@ impl AgentSettings {
         // fast there. The model must also have the load-time
         // shape, spelled once in `valid_model_name` (no
         // whitespace, `:`, or `=`): under a handover backend
-        // the three fields pass load unvalidated, so a
-        // handover-configured model like `test model` or `a:b`
+        // `model` and `workdir_root` pass load unvalidated
+        // (`container_image` is required non-blank on every
+        // backend), so a handover-configured model like
+        // `test model` or `a:b`
         // would select the opencode fallback here only to die
         // in the spawner instead of refusing cleanly.
         opencode_fields_configured(&self.model, &self.container_image, &self.workdir_root)

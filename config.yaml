@@ -211,8 +211,15 @@ releaser_mode: disabled
 #   action_unit_estimate_input_tokens: 1000
 #   action_unit_estimate_output_tokens: 500
 
-# The live-executor agent (see docs/runbook.md). The worker
-# container runs with no network: agent.egress_allowlist is
+# The live-executor agent (see docs/runbook.md).
+# container_image is required on every backend: the daemon
+# cleans specs with that image's spec-cleaner in an isolated
+# container, so muse/external need it too; a handover-only
+# muse/external section may omit model, workdir_root, and
+# egress_allowlist (setting model + workdir_root with a
+# valid model shape configures the opencode fallback and
+# then requires the allowlist). The worker container runs
+# with no network: agent.egress_allowlist is
 # required for the opencode/auto backends (and for a
 # muse/external section whose model/image/workdir configure
 # the opencode fallback; a handover-only section needs none)
