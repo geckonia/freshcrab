@@ -4810,3 +4810,49 @@ fn dashboard_shows_unknown_items_and_inconclusive_in_needs_human() {
         "{row:?}"
     );
 }
+
+#[test]
+fn prepared_action_renders_in_escalated_and_item_pages() {
+    let mut snapshot = canned_snapshot();
+    snapshot.reviews[0].prepared_action = Some(freshcrab::review_queue::PreparedReviewAction {
+        kind: "comment".to_string(),
+        body: "prepared exact body".to_string(),
+        fingerprint: "fp".to_string(),
+        revision: "rev-1".to_string(),
+        state: "pending".to_string(),
+        evidence: vec!["rule: checks-failed".to_string()],
+        created_at: String::new(),
+        grace_tier: None,
+        grace_days: None,
+        edited: false,
+        approved_at: None,
+    });
+    let config = canned_config();
+    let html = route_test(&get("/?tab=escalated"), &snapshot, &config);
+    assert!(
+        html.body
+            .contains("prepared comment (pending) awaiting human approval"),
+        "got: {}",
+        html.body
+    );
+    let item = item_from_query(&snapshot, &parse_query("kind=review&ref=obs:1"))
+        .unwrap()
+        .unwrap();
+    let html = freshcrab_ui::webui::render_item(&snapshot, &config, item, None, None, true);
+    assert!(
+        html.contains("Prepared action (audit trust)"),
+        "got: {html}"
+    );
+    assert!(html.contains("prepared exact body"), "got: {html}");
+    assert!(html.contains("rule: checks-failed"), "got: {html}");
+    assert!(
+        html.contains("data-prepared=\"/api/prepared-action\""),
+        "got: {html}"
+    );
+    assert!(
+        html.contains("name=\"prepared_revision\" value=\"rev-1\""),
+        "got: {html}"
+    );
+    assert!(html.contains("Approve prepared action"), "got: {html}");
+    assert!(html.contains("Dismiss prepared action"), "got: {html}");
+}

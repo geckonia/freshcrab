@@ -977,7 +977,7 @@ pub fn direct_stage(
                             prepared += 1;
                             return LockFlow::Next;
                         }
-                        TrustCheckpoint::Escalated => {
+                        TrustCheckpoint::Escalated | TrustCheckpoint::Suppressed => {
                             skipped += 1;
                             return LockFlow::Next;
                         }

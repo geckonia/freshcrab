@@ -253,6 +253,42 @@ every other act:
   holding narrowly scoped forge credentials. Auto comments never
   quote raw submission text.
 
+## Trust modes
+
+One `trust:` section sets how much each surface may do alone:
+`agent` acts autonomously, `audit` prepares the exact act with
+its evidence for a human click, `human` takes no autonomous
+act. Defaults preserve the autonomous behaviour. Global gates
+still win where more restrictive: kill switch, dry-run,
+report-only, testing, stage switches, caps, and canary are
+unchanged. A reload may move a surface only toward `human`
+(`agent` to `audit` to `human`); moving toward `agent` takes a
+restart. Unknown surfaces and values fail config load.
+
+| Surface | agent | audit | human |
+|---|---|---|---|
+| updater | dispatch and file | dispatch, hold every filing for the approval click; graduation does not release | no dispatch or filing; entries queue and report |
+| review | autonomous comment/request-changes/grace/follow-up, escalate the rest | prepare each would-be act and each escalation; no forge mutation before the click | escalate instead of acting |
+| releaser | live | dry-run would-do | disabled (mirrors `releaser_mode`; set one spelling) |
+| notify | send webhooks | send, marked `[audit]` | send nothing; the UI is the surface |
+| incoming | refused at load (escalate-only) | escalate with audit evidence | escalate |
+| decide | refused at load (human-only) | prepared recommendation/evidence beside the decision form | decision form as before |
+| unknown | re-spawn within budget, known-unknown exemption | escalate now, no exemption | escalate now, no exemption |
+| mutations | cleanup deletes and rebuild triggers execute live | plan/report only | enforcement off |
+
+Audit review acts prepare the exact body plus evidence: rule,
+signals, OCR state, head/binding, authority, caps/budget.
+Prepared actions show in the escalated area and on the item
+page; the body is editable, and dismissing suppresses
+re-preparing the same kind on the same fingerprint. Approval
+records the click; the next cycle executes through the same
+arm after revalidating head, binding, authority, current
+state, and budget. A moved fingerprint or revision refuses as
+stale. Accept, decline, and merge stay human-only with no new
+transport: escalations prepare recommendation evidence beside
+the existing decision flow. Notify `human` also means hygiene
+enforcement never reads as told, so it never becomes due.
+
 ## Binding
 
 - Record the request's source srcmd5 at a pinned rev (a `_link`'s
