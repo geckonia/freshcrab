@@ -1406,6 +1406,41 @@ mod tests {
     }
 
     #[test]
+    fn grader_doubles_bind_stamped_not_effective_files() {
+        // Branch with distinct plain (stamped) and effective
+        // manifests: both doubles' tree_digest recomputes
+        // from the stamp, like production binding.
+        let identity = StampIdentity::obs("foo", &"c".repeat(32));
+        let stamped = BTreeMap::from([("foo.spec".to_string(), "d".repeat(32))]);
+        let effective = BTreeMap::from([
+            ("foo.spec".to_string(), "d".repeat(32)),
+            ("fix.patch".to_string(), "p".repeat(32)),
+        ]);
+        let local = PackageSnapshot {
+            files: BTreeMap::from([("foo.spec".to_string(), "spec".to_string())]),
+            ..Default::default()
+        };
+        let tree = "a".repeat(64);
+        let mut req = request(tree.clone(), &identity, &effective, &local);
+        req.stamped_files = &stamped;
+        for verdict in [
+            crate::test_support::CleanGrader.grade(&req).verdict,
+            crate::test_support::NitsGrader.grade(&req).verdict,
+        ] {
+            let verdict = verdict.expect("double verdict");
+            let evidence = verdict.daemon_evidence().expect("evidence");
+            assert_eq!(
+                evidence.tree_digest,
+                evidence_tree_digest(&tree, &identity, &stamped)
+            );
+            assert_ne!(
+                evidence.tree_digest,
+                evidence_tree_digest(&tree, &identity, &effective)
+            );
+        }
+    }
+
+    #[test]
     fn grader_timeout_is_bounded_by_the_worker_backstop() {
         // max_run_secs can be 600: collect never blocks for
         // an independent 30 minutes past the configured

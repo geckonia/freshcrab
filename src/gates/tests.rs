@@ -2346,6 +2346,67 @@ fn download_files_expanded_only_unmatched_generated_is_unknown() {
 }
 
 #[test]
+fn download_files_unresolved_link_is_unknown() {
+    // Unexpanded _link plus a local spec and no local
+    // _service: the effective listing is the plain names,
+    // which cannot prove the linked tree has no download
+    // output. Unknown, never Pass.
+    let spec = "Name:           foo\nVersion:        2.0\nRelease:        0\nSummary:        Foo\nLicense:        MIT\nSource0:        foo-2.0.tar.gz\n\n%description\nFoo.\n";
+    let listing = BTreeMap::from([
+        ("_link".to_string(), "l".repeat(32)),
+        ("foo.spec".to_string(), "a".repeat(32)),
+        ("foo.changes".to_string(), "b".repeat(32)),
+        ("foo-2.0.tar.gz".to_string(), "c".repeat(32)),
+    ]);
+    let local = PackageSnapshot {
+        files: BTreeMap::from([
+            ("foo.spec".to_string(), spec.to_string()),
+            ("foo.changes".to_string(), "entry".to_string()),
+        ]),
+        ..Default::default()
+    };
+    let outcome = download_files_outcome(&daemon_evidence(
+        &listing,
+        Some(&local),
+        CheckOutcome::Pass,
+        CheckOutcome::Pass,
+    ));
+    assert!(
+        matches!(&outcome, CheckOutcome::Unknown { reason }
+            if reason.contains("unresolved _link")),
+        "unresolved link download leg: {outcome:?}"
+    );
+    // Service-generated link namesake, and an expanded
+    // listing still carrying _link: same unjudged class,
+    // judged by the shared listing_metadata predicate.
+    let mut generated = listing.clone();
+    generated.remove("_link");
+    generated.insert("_service:generate:_link".to_string(), "l".repeat(32));
+    let outcome = download_files_outcome(&daemon_evidence(
+        &generated,
+        Some(&local),
+        CheckOutcome::Pass,
+        CheckOutcome::Pass,
+    ));
+    assert!(
+        matches!(outcome, CheckOutcome::Unknown { .. }),
+        "generated _link download leg: {outcome:?}"
+    );
+    let mut evidence = daemon_evidence(
+        &listing,
+        Some(&local),
+        CheckOutcome::Pass,
+        CheckOutcome::Pass,
+    );
+    evidence.expanded_listing = Some(&listing);
+    let outcome = download_files_outcome(&evidence);
+    assert!(
+        matches!(outcome, CheckOutcome::Unknown { .. }),
+        "expanded listing carrying _link: {outcome:?}"
+    );
+}
+
+#[test]
 fn spec_cleaner_diff_name_is_single_line() {
     // A line break in a listing-derived spec name cannot
     // split the diagnostic header.
@@ -2549,6 +2610,14 @@ fn spec_cleaner_fail_reason_names_first_difference_bounded() {
     match &outcome.verdict {
         CheckOutcome::Fail { reason } => {
             assert!(reason.contains("first difference at line 3"), "{reason}");
+            assert!(
+                reason.contains("bounded diagnostic excerpt, not a patch to apply"),
+                "{reason}"
+            );
+            assert!(
+                !reason.contains("apply the daemon cleaned diff"),
+                "{reason}"
+            );
             assert!(reason.contains("# FIXME: use macro"), "{reason}");
             assert!(
                 reason.len() < 1600,

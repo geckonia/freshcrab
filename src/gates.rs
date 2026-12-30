@@ -2819,6 +2819,15 @@ fn download_files_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
                 .map(|(_service, file)| file)
         })
         .collect();
+    if evidence
+        .effective_listing()
+        .keys()
+        .any(|name| listing_metadata(name) == Some(ListingMetadata::Link))
+    {
+        return CheckOutcome::Unknown {
+            reason: "branch listing carries an unresolved _link, so whether the linked tree has download output is unjudged".to_string(),
+        };
+    }
     if generated.is_empty() && !evidence.effective_listing().contains_key("_service") {
         return CheckOutcome::Pass;
     }
@@ -3105,8 +3114,8 @@ pub struct CleanedSpecFile {
 /// and the gate verdict over them. Pass when full-mode
 /// spec-cleaner leaves every spec byte-identical, Fail when
 /// it would rewrite one (the reason names the first
-/// difference and carries the bounded cleaned diff, so a
-/// re-spawned worker applies the daemon's diff whole), and
+/// difference and carries a bounded diagnostic excerpt,
+/// not a patch a re-spawned worker applies), and
 /// Unknown when the step cannot run — no image, no podman,
 /// a container failure — never a host tool or an attested
 /// fallback. `files` is empty on Unknown: no partial cleaned
@@ -3540,7 +3549,7 @@ fn run_container_spec_cleaner_with(
                 .unwrap_or_default();
             CheckOutcome::Fail {
                 reason: format!(
-                    "daemon spec-cleaner container would rewrite {:?} ({}); apply the daemon cleaned diff whole, never hand-pick it:\n{}",
+                    "daemon spec-cleaner container would rewrite {:?} ({}); the diff below is a bounded diagnostic excerpt, not a patch to apply: edit the spec so the daemon cleaner leaves it unchanged, addressing the shown changes, then rebuild and let collect re-clean it:\n{}",
                     file.name,
                     spec_cleaner_first_difference(original, &file.cleaned),
                     bounded_reason_diff(&file.diff),

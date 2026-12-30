@@ -5928,7 +5928,7 @@ impl crate::grader::DaemonGrader for CleanGrader {
             tree_digest: crate::grader::evidence_tree_digest(
                 &request.tree,
                 request.identity,
-                request.files,
+                request.stamped_files,
             ),
             grader: "daemon-grader:test".to_string(),
             tool: "test grader".to_string(),
@@ -5965,7 +5965,7 @@ impl crate::grader::DaemonGrader for NitsGrader {
             tree_digest: crate::grader::evidence_tree_digest(
                 &request.tree,
                 request.identity,
-                request.files,
+                request.stamped_files,
             ),
             grader: "daemon-grader:test".to_string(),
             tool: "test grader".to_string(),

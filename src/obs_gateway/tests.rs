@@ -1425,6 +1425,29 @@ fn source_tree_pin_is_none_when_expansion_moves_during_capture() {
         tree.srcmd5, None,
         "expanded listing naming two identities carries no pin"
     );
+    // Equal expanded identities with differing entry maps:
+    // inconsistent capture, rejected whole — no pin kept
+    // with the entries dropped.
+    let differing = format!(
+        "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{checked}\"><entry name=\"foo.spec\" md5=\"ffffffffffffffffffffffffffffffff\" size=\"100\" mtime=\"1700000000\"/><entry name=\"fix.patch\" md5=\"99999999999999999999999999999999\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"devel:example\" package=\"foo\" xsrcmd5=\"{checked}\" lsrcmd5=\"{plain}\"/></directory>"
+    );
+    let http = FakeHttpClient::new()
+        .with(
+            "https://api.opensuse.org/source/home:alice/foo",
+            &plain_body,
+        )
+        .with_sequence(&expanded_url, &[&expanded_body(checked), &differing]);
+    let obs = crate::test_support::test_obs_client(&http);
+    let gateway = GeectlObsGateway::new(&obs);
+    let tree = gateway.source_tree("home:alice", "foo").unwrap();
+    assert_eq!(
+        tree.srcmd5, None,
+        "equal identities, differing entries: no pin"
+    );
+    assert_eq!(
+        tree.expanded_files, None,
+        "inconsistent capture: no entries"
+    );
     // Expansion stable across capture: the pin is that
     // identity.
     let http = FakeHttpClient::new()
