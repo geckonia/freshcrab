@@ -743,10 +743,19 @@ impl QueueEntry {
     /// the dispatcher's handoff reserve, so the definition of
     /// "held" changes once, in one place.
     pub fn testing_hold_applies(&self, testing: bool) -> bool {
+        self.testing_hold_applies_with(testing, false)
+    }
+
+    /// The hold under an audit updater (`trust.updater:
+    /// audit`): graduation does not release it — only the
+    /// explicit stamp-bound approval does, so every filing
+    /// waits for the human click.
+    pub fn testing_hold_applies_with(&self, testing: bool, audit_hold: bool) -> bool {
         testing_hold_withholds(
             testing || self.testing || self.target.is_leap(),
             self.testing_review_approved(),
-            graduation_releases(self.testing_graduated, self.testing_review_declined()),
+            !audit_hold
+                && graduation_releases(self.testing_graduated, self.testing_review_declined()),
         )
     }
 
@@ -2360,6 +2369,13 @@ pub struct Queue {
     /// webhook URLs) until `set_notifier` attaches one; a store
     /// that never gets one never notifies.
     pub(crate) notifier: Notifier,
+    /// The trust settings for this run, in-memory only:
+    /// escalations prepare their audit recommendation
+    /// under audit wherever they land, the incoming poll
+    /// attaches audit evidence, and graduation does not
+    /// release an audit updater hold. Defaults until the
+    /// pipeline sets them from config.
+    pub(crate) trust: crate::config::TrustSettings,
 }
 
 /// What one stage boundary publishes beside the queue snapshot:
@@ -2498,6 +2514,14 @@ pub(crate) fn record_binding_moved(current: &ReviewRecord, base: &ReviewRecord) 
     current.escalation_revision != base.escalation_revision
         || current.head != base.head
         || current.binding != base.binding
+        || current
+            .prepared_action
+            .as_ref()
+            .map(|prepared| &prepared.revision)
+            != base
+                .prepared_action
+                .as_ref()
+                .map(|prepared| &prepared.revision)
 }
 
 /// Whether a disk-diff field is claim/heartbeat-shaped, so

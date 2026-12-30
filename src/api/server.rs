@@ -1224,7 +1224,7 @@ where
     {
         return Err(Response::namespace_mismatch(true));
     }
-    let notifier = Notifier::from_env_with_ui_base(config.ui_base_url.clone());
+    let notifier = Notifier::from_env_with_config(config);
     match coordinated_disk_action(queue_path, dry_run, notifier, act) {
         Ok((value, before, after)) => Ok((value, Some((before, after)))),
         Err(CoordinatedError::Act(response)) => Err(response),

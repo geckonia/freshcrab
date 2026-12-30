@@ -660,6 +660,8 @@ pub fn run_pipeline_once_with_state(
     review_classification_out: &mut Option<crate::api_dto::ReviewClassificationHealthDto>,
 ) -> Result<PipelineReport, String> {
     queue.clear_stage_coverage();
+    queue.set_trust(config.trust);
+    queue.notifier().set_trust_mode(config.trust.notify);
     // A mid-cycle safe flip: the shared gate no longer
     // mutates while this cycle's config snapshot still does.
     // Acting stages judge by a report-only clone, dispatch
@@ -1689,11 +1691,12 @@ pub fn run_pipeline_once_with_state(
     ) {
         Ok(report) => {
             eprintln!(
-                "review queue: comments posted for {} records, {} already posted, {} adopted from the server, {} planned (dry-run), {} skipped, {} not refreshed, {} cap-stopped, {} canary-stopped, {} failed {})",
+                "review queue: comments posted for {} records, {} already posted, {} adopted from the server, {} planned (dry-run), {} prepared (audit), {} skipped, {} not refreshed, {} cap-stopped, {} canary-stopped, {} failed {})",
                 report.posted,
                 report.skipped_unchanged,
                 report.skipped_adopted,
                 report.planned,
+                report.prepared,
                 report.skipped,
                 report.skipped_not_refreshed,
                 report.cap_stopped,
@@ -1794,11 +1797,12 @@ pub fn run_pipeline_once_with_state(
     ) {
         Ok(report) => {
             eprintln!(
-                "review queue: changes requested for {} records, {} already requested, {} already changes-requested on the server, {} planned (dry-run), {} skipped, {} not refreshed, {} cap-stopped, {} canary-stopped, {} failed {})",
+                "review queue: changes requested for {} records, {} already requested, {} already changes-requested on the server, {} planned (dry-run), {} prepared (audit), {} skipped, {} not refreshed, {} cap-stopped, {} canary-stopped, {} failed {})",
                 report.requested,
                 report.skipped_unchanged,
                 report.skipped_already_requested,
                 report.planned,
+                report.prepared,
                 report.skipped,
                 report.skipped_not_refreshed,
                 report.cap_stopped,
@@ -1918,13 +1922,14 @@ pub fn run_pipeline_once_with_state(
     } {
         Ok(report) => {
             eprintln!(
-                "review queue: grace periods started for {} records, {} comments posted, {} already posted, {} adopted from the server, {} escalated (tier unresolvable), {} planned (dry-run), {} skipped, {} not refreshed, {} cap-stopped, {} canary-stopped, {} failed {})",
+                "review queue: grace periods started for {} records, {} comments posted, {} already posted, {} adopted from the server, {} escalated (tier unresolvable), {} planned (dry-run), {} prepared (audit), {} skipped, {} not refreshed, {} cap-stopped, {} canary-stopped, {} failed {})",
                 report.graces_started,
                 report.posted,
                 report.skipped_unchanged,
                 report.skipped_adopted,
                 report.escalated,
                 report.planned,
+                report.prepared,
                 report.skipped,
                 report.skipped_not_refreshed,
                 report.cap_stopped,
@@ -2023,11 +2028,12 @@ pub fn run_pipeline_once_with_state(
     } {
         Ok(report) => {
             eprintln!(
-                "review queue: follow-up writes landed for {} records, {} already followed up, {} awaiting approval, {} planned (dry-run), {} skipped, {} not refreshed, {} escalated, {} cap-stopped, {} canary-stopped, {} failed {})",
+                "review queue: follow-up writes landed for {} records, {} already followed up, {} awaiting approval, {} planned (dry-run), {} prepared (audit), {} skipped, {} not refreshed, {} escalated, {} cap-stopped, {} canary-stopped, {} failed {})",
                 report.followed_up,
                 report.skipped_unchanged,
                 report.awaiting_approval,
                 report.planned,
+                report.prepared,
                 report.skipped,
                 report.skipped_not_refreshed,
                 report.escalated,
@@ -2177,11 +2183,23 @@ pub fn run_pipeline_once_with_state(
     // boundary diagnostic is lost.
     let cycle_config = config;
     let dispatch_config;
-    let config = if flipped_safe(cycle_config) {
-        eprintln!(
-            "mode flipped safe mid-cycle ({}): dispatch and filing held this cycle",
-            broker_state.gate().as_str()
-        );
+    // Updater trust: human dispatches and files nothing
+    // (entries queue and report; review/incoming already
+    // ran under the real config); audit dispatches and
+    // prepares, holding every filing for the human click
+    // through the testing hold below.
+    let updater_audit = cycle_config.trust.updater == crate::config::TrustMode::Audit;
+    let config = if flipped_safe(cycle_config)
+        || cycle_config.trust.updater == crate::config::TrustMode::Human
+    {
+        if flipped_safe(cycle_config) {
+            eprintln!(
+                "mode flipped safe mid-cycle ({}): dispatch and filing held this cycle",
+                broker_state.gate().as_str()
+            );
+        } else {
+            eprintln!("trust.updater is human: dispatch and filing held");
+        }
         dispatch_config = drain_config(cycle_config, true).into_owned();
         &dispatch_config
     } else {
@@ -2295,7 +2313,11 @@ pub fn run_pipeline_once_with_state(
         gate_instance_obs,
         filing_alias.clone(),
     )
-    .with_listed_unknowns(listed_before)
+    .with_listed_unknowns(if config.trust.unknown == crate::config::TrustMode::Agent {
+        listed_before
+    } else {
+        std::collections::BTreeSet::new()
+    })
     .with_devel_resolutions(devel_resolutions);
     // Batched coordinated-release grouping
     // (docs/batched-updates.md section 1): re-run each cycle
@@ -2419,7 +2441,7 @@ pub fn run_pipeline_once_with_state(
         &worker,
         config,
         dry_run,
-        testing.enabled() || flipped_testing(cycle_config),
+        testing.enabled() || flipped_testing(cycle_config) || updater_audit,
         &gate_source,
     )
     .with_membership(maintained, &gateway)
@@ -2471,7 +2493,7 @@ pub fn run_pipeline_once_with_state(
         crate::live_gate::MayAct::resolve(
             cycle_config,
             dry_run,
-            testing.enabled() || flipped_testing(cycle_config),
+            testing.enabled() || flipped_testing(cycle_config) || updater_audit,
         ),
         maintained,
         Some(broker_state),

@@ -138,6 +138,8 @@ pub struct RequestChangesReport {
     pub skipped_not_refreshed: usize,
     /// Items planned in dry-run; the preview history records them in shadow.
     pub planned: usize,
+    /// Items prepared for a human under audit trust; nothing posted.
+    pub prepared: usize,
     /// Items skipped for another reason (not actionable, a stale
     /// verdict, a body the guard refused, a binding mismatch, a
     /// failed server read): counted, never acted on.
@@ -167,6 +169,8 @@ pub struct RequestChangesInstanceReport {
     pub skipped_already_requested: usize,
     pub skipped_not_refreshed: usize,
     pub planned: usize,
+    /// Items prepared for a human under audit trust; nothing posted.
+    pub prepared: usize,
     /// Items skipped for another reason (not actionable, a stale
     /// verdict, a body the guard refused, a binding mismatch, a
     /// failed server read): counted, never acted on.
@@ -196,6 +200,7 @@ review_stage_reports!(
     skipped_already_requested,
     skipped_not_refreshed,
     planned,
+    prepared,
     failed,
     cap_stopped,
     canary_stopped,
@@ -378,7 +383,24 @@ pub fn request_changes_on(
             report.skipped_other += 1;
             continue;
         };
-        let body = triage_comment_body(&snapshot, &verdict);
+        let approved = match approved_prepared(
+            queue,
+            instance_alias,
+            record,
+            "request-changes",
+            &fingerprint,
+            dry_run,
+        ) {
+            Ok(approved) => approved,
+            Err(()) => {
+                report.skipped_other += 1;
+                continue;
+            }
+        };
+        let body = approved
+            .as_ref()
+            .map(|prepared| prepared.body.clone())
+            .unwrap_or_else(|| triage_comment_body(&snapshot, &verdict));
         if let Err(e) = check_comment_body(&body).and_then(|()| check_body_size(&body)) {
             eprintln!(
                 "warning: refusing to request changes on {} on {instance_alias}: {e}",
@@ -492,6 +514,15 @@ pub fn request_changes_on(
                     ocr,
                     dry_run,
                 );
+                if approved.is_some() {
+                    finish_approved_prepared(
+                        queue,
+                        instance_alias,
+                        record,
+                        "request-changes",
+                        &fingerprint,
+                    );
+                }
             }
             report.skipped_already_requested += 1;
             continue;
@@ -568,6 +599,39 @@ pub fn request_changes_on(
                     }
                     return LockFlow::Next;
                 }
+                match trust_checkpoint(
+                    queue,
+                    instance_alias,
+                    record,
+                    "request-changes",
+                    &body,
+                    &fingerprint,
+                    prepared_evidence(
+                        record,
+                        &snapshot,
+                        &verdict,
+                        ocr,
+                        &format!(
+                            "asked review held by {}",
+                            acting.as_deref().unwrap_or("unresolved")
+                        ),
+                        &budget_evidence(budget, ReviewActionKind::RequestChanges, config, queue),
+                    ),
+                    None,
+                    approved.is_some(),
+                    config.trust.review,
+                    dry_run,
+                ) {
+                    TrustCheckpoint::Act => {}
+                    TrustCheckpoint::Prepared => {
+                        report.prepared += 1;
+                        return LockFlow::Next;
+                    }
+                    TrustCheckpoint::Escalated => {
+                        report.skipped_other += 1;
+                        return LockFlow::Next;
+                    }
+                }
                 if !dry_run.allow(&format!(
                     "request changes on {} on {instance_alias}",
                     record.reference
@@ -592,6 +656,15 @@ pub fn request_changes_on(
                         ocr,
                         dry_run,
                     );
+                    if approved.is_some() {
+                        finish_approved_prepared(
+                            queue,
+                            instance_alias,
+                            record,
+                            "request-changes",
+                            &fingerprint,
+                        );
+                    }
                     return LockFlow::Next;
                 }
                 // On Gitea the review is pinned to the fresh head commit
@@ -645,6 +718,24 @@ pub fn request_changes_on(
                                         ocr,
                                         dry_run,
                                     );
+                                    if approved.is_some() {
+                                        finish_approved_prepared(
+                                            queue,
+                                            instance_alias,
+                                            record,
+                                            "request-changes",
+                                            &fingerprint,
+                                        );
+                                    } else if config.trust.review == crate::config::TrustMode::Agent
+                                    {
+                                        queue.clear_prepared(
+                                            instance_alias,
+                                            &record.reference,
+                                            "request-changes",
+                                            &fingerprint,
+                                            "prepared request-changes superseded by autonomous act (agent trust)",
+                                        );
+                                    }
                                     budget.spend(ReviewActionKind::RequestChanges);
                                     report.requested += 1;
                                 } else {
@@ -1596,11 +1687,59 @@ pub fn accept_trivial_on(
                 continue;
             }
         };
+        let approved = match approved_prepared(
+            queue,
+            instance_alias,
+            record,
+            "accept-trivial",
+            &fingerprint,
+            dry_run,
+        ) {
+            Ok(approved) => approved,
+            Err(()) => {
+                report.skipped_other += 1;
+                continue;
+            }
+        };
+        // The approved body names the grace duration the
+        // human saw; a tier that moved since preparation
+        // would seed a different grace than the comment
+        // states, so the approval is stale.
+        if let Some(prepared) = &approved
+            && (prepared.grace_tier.as_deref() != Some(tier) || prepared.grace_days != Some(days))
+        {
+            queue.clear_prepared(
+                instance_alias,
+                &record.reference,
+                "accept-trivial",
+                &fingerprint,
+                "prepared accept-trivial refused: grace tier moved since approval (stale)",
+            );
+            escalate_autonomous(
+                queue,
+                instance_alias,
+                record,
+                "accept-trivial",
+                verdict.rule.as_deref(),
+                ocr,
+                "approved prepared accept-trivial is stale: the grace tier moved",
+                "The grace duration changed since approval; what does a human decide?",
+                &fingerprint,
+                dry_run,
+            );
+            report.escalated += 1;
+            continue;
+        }
         let base_body = triage_comment_body(&snapshot, &verdict);
         let day_word = if days == 1 { "day" } else { "days" };
-        let body = format!(
-            "{base_body}\ngrace: the owner has {days} {day_word} ({tier} maintainer) to fix the trivial finding."
-        );
+        let body = approved
+            .as_ref()
+            .map(|prepared| prepared.body.clone())
+            .unwrap_or_else(|| {
+                format!(
+                    "{base_body}\ngrace: the owner has {days} {day_word} ({tier} maintainer) to fix the trivial finding."
+                )
+            });
         if let Err(e) = check_comment_body(&body).and_then(|()| check_body_size(&body)) {
             eprintln!(
                 "warning: refusing to accept-trivial on {} on {instance_alias}: {e}",
@@ -1712,6 +1851,39 @@ pub fn accept_trivial_on(
                         }
                         return LockFlow::Next;
                     }
+                    match trust_checkpoint(
+                        queue,
+                        instance_alias,
+                        record,
+                        "accept-trivial",
+                        &body,
+                        &fingerprint,
+                        prepared_evidence(
+                            record,
+                            &snapshot,
+                            &verdict,
+                            ocr,
+                            &format!(
+                                "acting identity {}; grace tier {tier} ({days} days)",
+                                acting.as_deref().unwrap_or("unresolved")
+                            ),
+                            &budget_evidence(budget, ReviewActionKind::Accept, config, queue),
+                        ),
+                        Some((tier, days)),
+                        approved.is_some(),
+                        config.trust.review,
+                        dry_run,
+                    ) {
+                        TrustCheckpoint::Act => {}
+                        TrustCheckpoint::Prepared => {
+                            report.prepared += 1;
+                            return LockFlow::Next;
+                        }
+                        TrustCheckpoint::Escalated => {
+                            report.escalated += 1;
+                            return LockFlow::Next;
+                        }
+                    }
                     if !dry_run.allow(&format!(
                         "comment on {} on {instance_alias}",
                         record.reference
@@ -1752,6 +1924,15 @@ pub fn accept_trivial_on(
                             );
                             report.graces_started += 1;
                         }
+                        if approved.is_some() {
+                            finish_approved_prepared(
+                                queue,
+                                instance_alias,
+                                record,
+                                "accept-trivial",
+                                &fingerprint,
+                            );
+                        }
                         return LockFlow::Next;
                     }
                     budget.pace();
@@ -1774,6 +1955,23 @@ pub fn accept_trivial_on(
                                 ocr,
                                 dry_run,
                             );
+                            if approved.is_some() {
+                                finish_approved_prepared(
+                                    queue,
+                                    instance_alias,
+                                    record,
+                                    "accept-trivial",
+                                    &fingerprint,
+                                );
+                            } else if config.trust.review == crate::config::TrustMode::Agent {
+                                queue.clear_prepared(
+                                    instance_alias,
+                                    &record.reference,
+                                    "accept-trivial",
+                                    &fingerprint,
+                                    "prepared accept-trivial superseded by autonomous act (agent trust)",
+                                );
+                            }
                             budget.spend(ReviewActionKind::Accept);
                             report.posted += 1;
                             posted_ok = true;
@@ -1821,6 +2019,15 @@ pub fn accept_trivial_on(
                     // The comment is up (posted this run, adopted from
                     // the server, or recorded earlier); the deadline
                     // keeps running from its original seed.
+                    if approved.is_some() {
+                        finish_approved_prepared(
+                            queue,
+                            instance_alias,
+                            record,
+                            "accept-trivial",
+                            &fingerprint,
+                        );
+                    }
                     return LockFlow::Next;
                 }
                 let grace_action = format!(
@@ -1852,6 +2059,15 @@ pub fn accept_trivial_on(
                     &grace_fingerprint,
                     now,
                 );
+                if approved.is_some() {
+                    finish_approved_prepared(
+                        queue,
+                        instance_alias,
+                        record,
+                        "accept-trivial",
+                        &fingerprint,
+                    );
+                }
                 report.graces_started += 1;
                 LockFlow::Next
             },
@@ -2113,6 +2329,20 @@ pub fn follow_up_trivial_on(
             report.skipped_unchanged += 1;
             continue;
         }
+        let approved = match approved_prepared(
+            queue,
+            instance_alias,
+            record,
+            "follow-up",
+            &grace_fingerprint,
+            dry_run,
+        ) {
+            Ok(approved) => approved,
+            Err(()) => {
+                report.skipped_other += 1;
+                continue;
+            }
+        };
         // The write gate, re-judged at write time: the grace
         // was seeded under an exact-binding OCR GO, but a
         // BLOCK, an unbound or lost verdict, embargo, or a
@@ -2352,6 +2582,58 @@ pub fn follow_up_trivial_on(
                     }
                     return LockFlow::Next;
                 }
+                let prepared_body = approved
+                    .as_ref()
+                    .map(|prepared| prepared.body.clone())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "Apply the approved trivial fix for {} (approved by {})",
+                            record.reference, approver.reviewer
+                        )
+                    });
+                let mut evidence = prepared_evidence(
+                    record,
+                    &snapshot,
+                    &verdict,
+                    ocr_state(record, &snapshot),
+                    &format!(
+                        "named human approver {}; acting identity {}",
+                        approver.reviewer, acting_login
+                    ),
+                    &budget_evidence(budget, ReviewActionKind::FollowUp, config, queue),
+                );
+                evidence.push(format!(
+                    "files: {}",
+                    fresh_diff
+                        .files
+                        .iter()
+                        .map(|file| file.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                match trust_checkpoint(
+                    queue,
+                    instance_alias,
+                    record,
+                    "follow-up",
+                    &prepared_body,
+                    &grace_fingerprint,
+                    evidence,
+                    None,
+                    approved.is_some(),
+                    config.trust.review,
+                    dry_run,
+                ) {
+                    TrustCheckpoint::Act => {}
+                    TrustCheckpoint::Prepared => {
+                        report.prepared += 1;
+                        return LockFlow::Next;
+                    }
+                    TrustCheckpoint::Escalated => {
+                        report.escalated += 1;
+                        return LockFlow::Next;
+                    }
+                }
                 if !dry_run.allow(&format!(
                     "follow-up write on {} on {instance_alias}",
                     record.reference
@@ -2376,6 +2658,15 @@ pub fn follow_up_trivial_on(
                         ocr_state(record, &snapshot),
                         dry_run,
                     );
+                    if approved.is_some() {
+                        finish_approved_prepared(
+                            queue,
+                            instance_alias,
+                            record,
+                            "follow-up",
+                            &grace_fingerprint,
+                        );
+                    }
                     return LockFlow::Next;
                 }
                 budget.pace();
@@ -2544,10 +2835,15 @@ pub fn follow_up_trivial_on(
                     report.skipped_other += 1;
                     return LockFlow::Next;
                 }
-                let message = format!(
-                    "Apply the approved trivial fix for {} (approved by {})",
-                    record.reference, approver.reviewer
-                );
+                let message = approved
+                    .as_ref()
+                    .map(|prepared| prepared.body.clone())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "Apply the approved trivial fix for {} (approved by {})",
+                            record.reference, approver.reviewer
+                        )
+                    });
                 let write_result = match backend {
                     PullRequestBackend::Obs => follow_up_write_obs(
                         http,
@@ -2595,6 +2891,23 @@ pub fn follow_up_trivial_on(
                             dry_run,
                         );
                         queue.clear_grace(instance_alias, &record.reference);
+                        if approved.is_some() {
+                            finish_approved_prepared(
+                                queue,
+                                instance_alias,
+                                record,
+                                "follow-up",
+                                &grace_fingerprint,
+                            );
+                        } else if config.trust.review == crate::config::TrustMode::Agent {
+                            queue.clear_prepared(
+                                instance_alias,
+                                &record.reference,
+                                "follow-up",
+                                &grace_fingerprint,
+                                "prepared follow-up superseded by autonomous act (agent trust)",
+                            );
+                        }
                         // Record the approval evidence for the landed
                         // write only: the approval was read from the fresh
                         // snapshot at this fingerprint and head, and the

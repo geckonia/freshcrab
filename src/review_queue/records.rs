@@ -13,8 +13,8 @@ pub(crate) use record_types::{
     obs_action_endpoints, obs_submit_endpoints, read_validator_signal, stamp_key,
 };
 pub use record_types::{
-    REVIEW_STATUSES, ReviewAction, ReviewBinding, ReviewRecord, VERDICT_GRADES, VERDICT_ROLES,
-    VERDICTS, VerdictFinding,
+    PreparedReviewAction, REVIEW_STATUSES, ReviewAction, ReviewBinding, ReviewRecord,
+    VERDICT_GRADES, VERDICT_ROLES, VERDICTS, VerdictFinding,
 };
 pub use record_types::{credential_ref_for, obs_stamp_key};
 pub use stamp_keys::{ApprovalEvidence, ReviewQueue, fixable_holds, gitea_stamp_key};
