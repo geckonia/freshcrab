@@ -8029,6 +8029,97 @@ fn notify_cooldown_expired_for_skips_disabled_sink() {
     let _ = fs::remove_file(format!("{path}.lock"));
 }
 
+fn seed_unknown_item(store: &mut Queue, reason: &str) {
+    let fresh = [crate::discovery::UnknownItem {
+        handle: "obs:59129".to_string(),
+        target: "devel:foo/bar".to_string(),
+        reason: reason.to_string(),
+    }];
+    store.merge_unknown_items(
+        "default",
+        &fresh,
+        &std::collections::BTreeSet::new(),
+        false,
+        "2026-12-30T00:00:00Z",
+        &live(),
+    );
+    store.save(&live()).unwrap();
+}
+
+#[test]
+fn notify_unknown_items_sweeps_once_and_renotifies_on_reason_change() {
+    let path = tmp_path("unknown-sweep");
+    let mut store = Queue::open(&path).unwrap();
+    let (notifier, client) = test_notifier();
+    store.set_notifier(notifier);
+    seed_unknown_item(&mut store, "target repository is not project/package");
+    assert_eq!(notify_unknown_items(&mut store, &live()).unwrap(), 1);
+    assert_eq!(client.posted().len(), 2);
+    assert!(client.posted()[0].1.contains("obs:59129"));
+    assert!(client.posted()[0].1.contains("needs human review"));
+    assert!(
+        client.posted()[0]
+            .1
+            .contains("https://build.opensuse.org/request/show/59129")
+    );
+    // Repeat sweep: marker persisted, nothing re-sent.
+    assert_eq!(notify_unknown_items(&mut store, &live()).unwrap(), 0);
+    assert_eq!(client.posted().len(), 2);
+    assert_eq!(
+        store.unknown_items()[0].notified_reason.as_deref(),
+        Some("target repository is not project/package")
+    );
+    // Reason change re-notifies once.
+    seed_unknown_item(&mut store, "unprovable maintainer grant for devel:foo/bar");
+    assert_eq!(notify_unknown_items(&mut store, &live()).unwrap(), 1);
+    assert_eq!(client.posted().len(), 4);
+    assert!(client.posted()[2].1.contains("unprovable maintainer grant"));
+    assert_eq!(notify_unknown_items(&mut store, &live()).unwrap(), 0);
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
+fn notify_unknown_items_skips_disabled_sink_and_failed_save_rolls_back() {
+    let path = tmp_path("unknown-sweep-disabled");
+    let mut store = Queue::open(&path).unwrap();
+    seed_unknown_item(&mut store, "target repository is not project/package");
+    // No sink configured: nothing recorded, marker unset.
+    assert_eq!(notify_unknown_items(&mut store, &live()).unwrap(), 0);
+    assert!(store.unknown_items()[0].pending_reason.is_none());
+    let (notifier, client) = test_notifier();
+    store.set_notifier(notifier);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(notify_unknown_items(&mut store, &live()).is_err());
+    assert!(client.posted().is_empty());
+    assert!(store.unknown_items()[0].pending_reason.is_none());
+    fs::remove_dir(&path).unwrap();
+    assert_eq!(notify_unknown_items(&mut store, &live()).unwrap(), 1);
+    assert_eq!(client.posted().len(), 2);
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
+fn notify_unknown_items_dry_run_on_live_store_persists_nothing() {
+    let path = tmp_path("unknown-sweep-dry");
+    let mut store = Queue::open(&path).unwrap();
+    let (notifier, client) = test_notifier();
+    store.set_notifier(notifier);
+    seed_unknown_item(&mut store, "target repository is not project/package");
+    let dry_run = dry();
+    assert_eq!(notify_unknown_items(&mut store, &dry_run).unwrap(), 1);
+    assert!(client.posted().is_empty());
+    assert!(!dry_run.plan().is_empty());
+    drop(store);
+    let store = Queue::open(&path).unwrap();
+    assert!(store.unknown_items()[0].notified_reason.is_none());
+    assert!(store.unknown_items()[0].pending_reason.is_none());
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
 #[test]
 fn notify_expired_cooldowns_sweeps_once_and_saves() {
     let path = tmp_path("cooldown-sweep");

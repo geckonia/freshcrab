@@ -435,7 +435,7 @@ pub use actions::{
 };
 pub use actions::{
     VerdictStageReport, classify_records, comment_on, dispatch_review_handovers,
-    human_handoff_report, notify_expired_cooldowns, notify_hotfix_arrivals,
+    human_handoff_report, notify_expired_cooldowns, notify_hotfix_arrivals, notify_unknown_items,
     parked_follow_up_intent,
 };
 pub use actions::{

@@ -814,6 +814,20 @@ pub struct UnknownItemRecord {
     pub reason: String,
     pub first_seen: String,
     pub last_seen: String,
+    /// The reason last notified to the human (see
+    /// `NotifyEvent::UnknownItem`): one notification per
+    /// key+reason, re-notified when the reason changes.
+    /// Defaults to none for records written before it existed,
+    /// so a listed item notifies on the next sweep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notified_reason: Option<String>,
+    /// The reason recorded into the notifier but not yet
+    /// confirmed delivered; delivery promotes it onto
+    /// `notified_reason` (see
+    /// `Queue::promote_delivered_notifications`), a failed
+    /// send leaves it pending for the next sweep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_reason: Option<String>,
 }
 
 /// Bytes percent-encoded in an unknown-item key's alias part:
@@ -839,6 +853,18 @@ impl UnknownItemRecord {
     /// `Queue::merge_unknown_items`): it lingers under its
     /// unescaped key until a refresh spells that key and pins
     /// it to its instance.
+    /// The forge handle this record lists: the key minus its
+    /// alias prefix. A record with no stored owner carries a
+    /// legacy key whose handle cannot be split off, so the
+    /// whole key is the handle.
+    pub fn handle(&self) -> &str {
+        if self.alias.is_empty() {
+            return &self.key;
+        }
+        let prefix = Self::key_for(&self.alias, "");
+        self.key.strip_prefix(&prefix).unwrap_or(&self.key)
+    }
+
     pub fn key_for(alias: &str, handle: &str) -> String {
         format!(
             "{}:{}",

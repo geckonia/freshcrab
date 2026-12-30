@@ -3195,6 +3195,12 @@ impl Queue {
         &self.unknown_items
     }
 
+    /// The durable unknown-items list, mutable for the
+    /// notification sweep's markers.
+    pub(crate) fn unknown_items_mut(&mut self) -> &mut [UnknownItemRecord] {
+        &mut self.unknown_items
+    }
+
     /// Merge one discovery run's unknowns for one instance into
     /// the durable list, prune what the run reclassified, and
     /// retire what a complete poll proves closed. Only stably
@@ -3272,6 +3278,12 @@ impl Queue {
                         stored.alias = alias.to_string();
                     }
                     stored.last_seen = now.to_string();
+                    if stored.reason != item.reason {
+                        // A changed reason is a new telling: a
+                        // pending marker for the old reason must
+                        // not suppress or promote wrongly it.
+                        stored.pending_reason = None;
+                    }
                     stored.reason = item.reason.clone();
                     stored.target = item.target.clone();
                 }
@@ -3283,6 +3295,8 @@ impl Queue {
                         reason: item.reason.clone(),
                         first_seen: now.to_string(),
                         last_seen: now.to_string(),
+                        notified_reason: None,
+                        pending_reason: None,
                     });
                     added += 1;
                 }

@@ -2995,6 +2995,20 @@ impl Queue {
                 }
             }
         }
+        for item in self.unknown_items.iter_mut() {
+            let Some(pending) = item.pending_reason.clone() else {
+                continue;
+            };
+            if pending != item.reason {
+                continue;
+            }
+            let event = NotifyEvent::unknown_item(item);
+            if self.notifier.was_told(&event, false) {
+                item.notified_reason = Some(pending);
+                item.pending_reason = None;
+                promoted = true;
+            }
+        }
         promoted
     }
 
@@ -3023,6 +3037,12 @@ impl Queue {
             }
             if let Some(fingerprint) = &record.hotfix_arrival_pending {
                 let event = NotifyEvent::hotfix_arrived_with_fingerprint(record, fingerprint);
+                self.notifier.notify(&event);
+            }
+        }
+        for item in &self.unknown_items {
+            if item.pending_reason.as_deref() == Some(item.reason.as_str()) {
+                let event = NotifyEvent::unknown_item(item);
                 self.notifier.notify(&event);
             }
         }
