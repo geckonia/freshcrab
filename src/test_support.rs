@@ -2904,6 +2904,11 @@ pub struct FakeObsGateway {
     /// pins one fake per alias here. Empty in every other test,
     /// where the gateway routes every label to itself.
     pub by_instance: BTreeMap<String, FakeObsGateway>,
+    /// Error `for_instance` answers for every label: a test
+    /// that needs instance resolution itself to fail (an
+    /// auth rejection versus an unavailable client) pins it
+    /// here instead of routing through a view.
+    pub for_instance_err: Option<GeectlError>,
     /// The alias an empty instance label resolves to, mirroring
     /// the real gateway's `default_alias`: None in most tests,
     /// where an empty label takes the gateway itself.
@@ -3071,6 +3076,7 @@ impl FakeObsGateway {
             acting_login: Some("alice".to_string()),
             gitea_endpoint: None,
             by_instance: BTreeMap::new(),
+            for_instance_err: None,
             default_alias: None,
             default_alias_configured: false,
             resolved: None,
@@ -3196,6 +3202,9 @@ impl FakeObsGateway {
 
 impl ObsGateway for FakeObsGateway {
     fn for_instance(&self, instance: &str) -> Result<&dyn ObsGateway, GeectlError> {
+        if let Some(err) = &self.for_instance_err {
+            return Err(err.clone());
+        }
         // A view answers for the instance it was resolved for,
         // from the same stamped resolution `resolve_instance`
         // answers with: its own alias, plus the empty/default
