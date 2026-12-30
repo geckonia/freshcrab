@@ -20,20 +20,20 @@ pub(crate) fn validate_priority_overrides(
             None => {
                 return Err(ConfigError(format!(
                     "invalid priority_overrides entry {shown:?}: expected 'handle:priority'",
-                    shown = redact_label_for_error(entry)
+                    shown = shown_config_label(entry)
                 )));
             }
         };
         if !valid_override_handle(handle) {
             return Err(ConfigError(format!(
                 "invalid priority_overrides entry {shown:?}: the handle must be non-empty with no whitespace",
-                shown = redact_label_for_error(entry)
+                shown = shown_config_label(entry)
             )));
         }
         let Some(priority) = Priority::parse(word) else {
             return Err(ConfigError(format!(
                 "invalid priority_overrides entry {shown:?}: expected a priority of security, hotfix, or routine",
-                shown = redact_label_for_error(entry)
+                shown = shown_config_label(entry)
             )));
         };
         let override_entry = PriorityOverride {
@@ -63,7 +63,7 @@ pub(crate) fn validate_downgrade_overrides(
 ) -> Result<Vec<DowngradeOverride>, ConfigError> {
     let mut entries: Vec<DowngradeOverride> = Vec::new();
     for entry in &overrides {
-        let shown_entry = redact_label_for_error(entry);
+        let shown_entry = shown_config_label(entry);
         let invalid = |why: &str| {
             ConfigError(format!(
                 "invalid downgrade_overrides entry {shown_entry:?}: {why}; expected 'package@target-project filed-evr over target-evr by who -- reason'"
@@ -287,10 +287,10 @@ pub(crate) fn validate_package_overrides(
         if !valid_bare_package_name(&package) {
             return Err(ConfigError(format!(
                 "package_overrides {shown:?}: expected a valid OBS package name",
-                shown = redact_label_for_error(&package)
+                shown = shown_config_label(&package)
             )));
         }
-        let shown_package = redact_label_for_error(&package);
+        let shown_package = shown_config_label(&package);
         let serde_yaml::Value::Mapping(override_map) = value else {
             return Err(ConfigError(format!(
                 "package_overrides {shown_package}: expected an override mapping"
@@ -314,7 +314,7 @@ pub(crate) fn validate_package_overrides(
                 if !valid_bare_package_name(partner) {
                     return Err(ConfigError(format!(
                         "package_overrides {shown_package} lockstep_with: expected a valid OBS package name, got {shown:?}",
-                        shown = redact_label_for_error(s)
+                        shown = shown_config_label(s)
                     )));
                 }
                 Some(partner.to_string())
@@ -392,7 +392,7 @@ pub(crate) fn validate_package_overrides(
         if excluded.contains(entry.package.as_str()) {
             return Err(ConfigError(format!(
                 "package_overrides {}: package is excluded and can never yield a candidate",
-                redact_label_for_error(&entry.package)
+                shown_config_label(&entry.package)
             )));
         }
         // The overridden package itself must be watched when the
@@ -403,7 +403,7 @@ pub(crate) fn validate_package_overrides(
         if !packages.is_empty() && !watched.contains(entry.package.as_str()) {
             return Err(ConfigError(format!(
                 "package_overrides {}: package is not a watched package",
-                redact_label_for_error(&entry.package)
+                shown_config_label(&entry.package)
             )));
         }
         let Some(partner) = &entry.lockstep_with else {
@@ -412,22 +412,22 @@ pub(crate) fn validate_package_overrides(
         if excluded.contains(partner.as_str()) {
             return Err(ConfigError(format!(
                 "package_overrides {} lockstep_with: partner {shown_partner:?} is excluded and can never yield a candidate",
-                redact_label_for_error(&entry.package),
-                shown_partner = redact_label_for_error(partner)
+                shown_config_label(&entry.package),
+                shown_partner = shown_config_label(partner)
             )));
         }
         if skipped.contains(partner.as_str()) {
             return Err(ConfigError(format!(
                 "package_overrides {} lockstep_with: partner {shown_partner:?} is skipped and can never yield a candidate",
-                redact_label_for_error(&entry.package),
-                shown_partner = redact_label_for_error(partner)
+                shown_config_label(&entry.package),
+                shown_partner = shown_config_label(partner)
             )));
         }
         if !packages.is_empty() && !watched.contains(partner.as_str()) {
             return Err(ConfigError(format!(
                 "package_overrides {} lockstep_with: partner {shown_partner:?} is not a watched package",
-                redact_label_for_error(&entry.package),
-                shown_partner = redact_label_for_error(partner)
+                shown_config_label(&entry.package),
+                shown_partner = shown_config_label(partner)
             )));
         }
     }
@@ -447,7 +447,7 @@ pub(crate) fn require_pin(package: &str, value: &serde_yaml::Value) -> Result<St
         _ => {
             return Err(ConfigError(format!(
                 "package_overrides {shown_package} pin: expected a string",
-                shown_package = redact_label_for_error(package)
+                shown_package = shown_config_label(package)
             )));
         }
     };
@@ -455,8 +455,8 @@ pub(crate) fn require_pin(package: &str, value: &serde_yaml::Value) -> Result<St
     if pin.is_empty() || pin.contains(char::is_whitespace) {
         return Err(ConfigError(format!(
             "package_overrides {shown_package} pin: expected a non-empty version with no whitespace, got {shown:?}",
-            shown_package = redact_label_for_error(package),
-            shown = redact_label_for_error(&raw)
+            shown_package = shown_config_label(package),
+            shown = shown_config_label(&raw)
         )));
     }
     Ok(pin.to_string())
@@ -478,7 +478,7 @@ pub(crate) fn require_source_binaries_allow(
     package: &str,
     value: Option<&serde_yaml::Value>,
 ) -> Result<Vec<String>, ConfigError> {
-    let shown_package = redact_label_for_error(package);
+    let shown_package = shown_config_label(package);
     let Some(value) = value else {
         return Ok(Vec::new());
     };
@@ -499,7 +499,7 @@ pub(crate) fn require_source_binaries_allow(
                 "package_overrides {shown_package} source_binaries_allow: expected a string file name"
             )));
         };
-        let shown_name = redact_label_for_error(name);
+        let shown_name = shown_config_label(name);
         if name.trim() != name
             || name.is_empty()
             || name == "."
@@ -530,7 +530,7 @@ pub(crate) fn require_source_binaries_allow(
                                 || matches!(ch, '*' | '?' | '[' | ']')
                         }) =>
                 {
-                    format!("list the plain file name {:?} instead", redact_label_for_error(plain))
+                    format!("list the plain file name {:?} instead", shown_config_label(plain))
                 }
                 Some(_) => {
                     "the plain name it generates is listing metadata or not a prebuilt binary artifact the scan judges; remove the entry".to_string()
@@ -577,7 +577,7 @@ pub(crate) fn require_soname_removal_allow(
     package: &str,
     value: Option<&serde_yaml::Value>,
 ) -> Result<Vec<String>, ConfigError> {
-    let shown_package = redact_label_for_error(package);
+    let shown_package = shown_config_label(package);
     let Some(value) = value else {
         return Ok(Vec::new());
     };
@@ -598,7 +598,7 @@ pub(crate) fn require_soname_removal_allow(
                 "package_overrides {shown_package} soname_removal_allow: expected a string soname name"
             )));
         };
-        let shown_name = redact_label_for_error(name);
+        let shown_name = shown_config_label(name);
         if crate::gates::judged_soname(name).as_deref() != Some(name.as_str()) {
             return Err(ConfigError(format!(
                 "package_overrides {shown_package} soname_removal_allow: {shown_name:?} is not an exact judged soname name (qualifiers as recorded, no paths, globs, or surrounding whitespace); it would exempt nothing"
@@ -628,7 +628,7 @@ pub(crate) fn parse_track(
     let Some(value) = value else {
         return Ok(None);
     };
-    let shown_package = redact_label_for_error(package);
+    let shown_package = shown_config_label(package);
     let serde_yaml::Value::Mapping(track) = value else {
         return Err(ConfigError(format!(
             "package_overrides {shown_package} track: expected a mapping"
@@ -670,7 +670,7 @@ pub(crate) fn parse_track(
     {
         return Err(ConfigError(format!(
             "package_overrides {shown_package} track registry: unknown collector {shown:?} (expected repology, anitya, pypi, npm, crates, or distrowatch)",
-            shown = redact_label_for_error(registry)
+            shown = shown_config_label(registry)
         )));
     }
     let forge = string_field("forge")?;
@@ -679,7 +679,7 @@ pub(crate) fn parse_track(
     {
         return Err(ConfigError(format!(
             "package_overrides {shown_package} track forge: unknown forge {shown:?} (track forge supports github only; a GitLab checker comes from the spec URL)",
-            shown = redact_label_for_error(forge)
+            shown = shown_config_label(forge)
         )));
     }
     let repo = string_field("repo")?;
@@ -688,7 +688,7 @@ pub(crate) fn parse_track(
     {
         return Err(ConfigError(format!(
             "package_overrides {shown_package} track repo: expected owner/repo, got {shown:?}",
-            shown = redact_label_for_error(repo)
+            shown = shown_config_label(repo)
         )));
     }
     match (&forge, &repo) {
@@ -714,7 +714,7 @@ pub(crate) fn parse_track(
         // pattern and the field name are the diagnostic.
         return Err(ConfigError(format!(
             "package_overrides {shown_package} track tag_regex: invalid regex {shown:?}",
-            shown = redact_url_for_error(pattern)
+            shown = shown_config_line(pattern)
         )));
     }
     if tag_prefix.is_some() && tag_regex.is_some() {
@@ -897,7 +897,7 @@ pub fn set_priority_override(
     if !valid_override_handle(handle) {
         return Err(ConfigError(format!(
             "invalid handle {shown:?}: must be non-empty with no whitespace",
-            shown = redact_label_for_error(handle)
+            shown = shown_config_label(handle)
         )));
     }
     // Read before the guard: a missing config (including a
@@ -916,7 +916,7 @@ pub fn set_priority_override(
     if config.priority_override(handle) != Some(priority) {
         return Err(ConfigError(format!(
             "prioritize would leave {shown} at another priority: refusing to write",
-            shown = redact_label_for_error(handle)
+            shown = shown_config_label(handle)
         )));
     }
     replace_config(path, &text, &updated)
@@ -1162,13 +1162,13 @@ pub(crate) fn validate_home_project(raw: String) -> Result<String, ConfigError> 
     let Some(name) = trimmed.strip_prefix("home:") else {
         return Err(ConfigError(format!(
             "invalid home_project {shown:?}: expected \"home:<username>\" (or empty to derive it from the acting OBS login)",
-            shown = redact_label_for_error(&raw)
+            shown = shown_config_label(&raw)
         )));
     };
     if !valid_bare_package_name(name) {
         return Err(ConfigError(format!(
             "invalid home_project {shown:?}: expected \"home:<username>\" with a valid OBS username",
-            shown = redact_label_for_error(&raw)
+            shown = shown_config_label(&raw)
         )));
     }
     Ok(trimmed.to_string())
@@ -1185,7 +1185,7 @@ pub(crate) fn validate_maintenance_gitea_host(raw: String) -> Result<String, Con
     if !no_whitespace(trimmed) {
         return Err(ConfigError(format!(
             "invalid maintenance_gitea_host {:?}: expected a geectl alias with no whitespace (or empty to leave the pool host unnamed)",
-            redact_label_for_error(&raw)
+            shown_config_label(&raw)
         )));
     }
     Ok(trimmed.to_string())
@@ -1348,7 +1348,7 @@ pub fn validate_build_cycle_allowlist(
         // credential pasted as a member never rides along.
         let shown_entry = entry
             .split(',')
-            .map(|member| redact_label_for_error(member.trim()))
+            .map(|member| shown_config_label(member.trim()))
             .collect::<Vec<_>>()
             .join(", ");
         let mut members: Vec<String> = Vec::new();
@@ -1357,13 +1357,13 @@ pub fn validate_build_cycle_allowlist(
             if !valid_bare_package_name(member) {
                 return Err(ConfigError(format!(
                     "invalid build_cycle_allowlist entry {shown_entry:?}: {shown_member:?} is not an exact package name",
-                    shown_member = redact_label_for_error(member)
+                    shown_member = shown_config_label(member)
                 )));
             }
             if members.iter().any(|seen| seen == member) {
                 return Err(ConfigError(format!(
                     "invalid build_cycle_allowlist entry {shown_entry:?}: duplicate member {shown_member:?}",
-                    shown_member = redact_label_for_error(member)
+                    shown_member = shown_config_label(member)
                 )));
             }
             members.push(member.to_string());
@@ -1386,7 +1386,7 @@ pub fn validate_build_cycle_allowlist(
                 "invalid build_cycle_allowlist entry {:?}: contained in another entry, it would exempt nothing",
                 entry
                     .iter()
-                    .map(|member| redact_label_for_error(member))
+                    .map(|member| shown_config_label(member))
                     .collect::<Vec<_>>()
                     .join(", ")
             )));
@@ -1421,7 +1421,7 @@ pub(crate) fn parse_decimal_micros(raw: &str) -> Result<u64, ConfigError> {
     if whole.is_empty() || !whole.chars().all(|c| c.is_ascii_digit()) {
         return Err(ConfigError(format!(
             "invalid decimal amount {shown:?}",
-            shown = redact_url_for_error(raw)
+            shown = shown_config_line(raw)
         )));
     }
     let mut micros: u64 = whole
@@ -1429,21 +1429,21 @@ pub(crate) fn parse_decimal_micros(raw: &str) -> Result<u64, ConfigError> {
         .map_err(|_| {
             ConfigError(format!(
                 "invalid decimal amount {shown:?}",
-                shown = redact_url_for_error(raw)
+                shown = shown_config_line(raw)
             ))
         })?
         .checked_mul(MICROS_PER_MILLION)
         .ok_or_else(|| {
             ConfigError(format!(
                 "decimal amount {shown:?} is too large",
-                shown = redact_url_for_error(raw)
+                shown = shown_config_line(raw)
             ))
         })?;
     if let Some(frac) = frac {
         if frac.is_empty() || frac.len() > 6 || !frac.chars().all(|c| c.is_ascii_digit()) {
             return Err(ConfigError(format!(
                 "invalid decimal amount {shown:?}",
-                shown = redact_url_for_error(raw)
+                shown = shown_config_line(raw)
             )));
         }
         let mut digits = frac.to_string();
@@ -1453,13 +1453,13 @@ pub(crate) fn parse_decimal_micros(raw: &str) -> Result<u64, ConfigError> {
         let frac_micros: u64 = digits.parse().map_err(|_| {
             ConfigError(format!(
                 "invalid decimal amount {shown:?}",
-                shown = redact_url_for_error(raw)
+                shown = shown_config_line(raw)
             ))
         })?;
         micros = micros.checked_add(frac_micros).ok_or_else(|| {
             ConfigError(format!(
                 "decimal amount {shown:?} is too large",
-                shown = redact_url_for_error(raw)
+                shown = shown_config_line(raw)
             ))
         })?;
     }
@@ -1481,19 +1481,19 @@ pub(crate) fn parse_model_price(raw: &str) -> Result<(String, ModelPrice), Confi
     let (model, prices) = raw.split_once('=').ok_or_else(|| {
         ConfigError(format!(
             "invalid observer price {shown:?}: expected \"model=input:output\"",
-            shown = redact_url_for_error(raw)
+            shown = shown_config_line(raw)
         ))
     })?;
     if model.is_empty() || !valid_model_name(model) {
         return Err(ConfigError(format!(
             "invalid observer price model {shown:?}",
-            shown = redact_label_for_error(model)
+            shown = shown_config_label(model)
         )));
     }
     let (input, output) = prices.split_once(':').ok_or_else(|| {
         ConfigError(format!(
             "invalid observer price {shown:?}: expected \"model=input:output\"",
-            shown = redact_url_for_error(raw)
+            shown = shown_config_line(raw)
         ))
     })?;
     Ok((
@@ -1554,7 +1554,7 @@ pub(crate) fn require_observer(map: &serde_yaml::Mapping) -> Result<ObserverSett
                 if model_prices.insert(model.clone(), price).is_some() {
                     return Err(ConfigError(format!(
                         "observer prices: duplicate model {shown:?}",
-                        shown = redact_label_for_error(&model)
+                        shown = shown_config_label(&model)
                     )));
                 }
             }
@@ -1566,7 +1566,7 @@ pub(crate) fn require_observer(map: &serde_yaml::Mapping) -> Result<ObserverSett
     if !action_unit_model.is_empty() && !valid_model_name(&action_unit_model) {
         return Err(ConfigError(format!(
             "observer action_unit_model: invalid model {shown:?}",
-            shown = redact_label_for_error(&action_unit_model)
+            shown = shown_config_label(&action_unit_model)
         )));
     }
     let count = |name: &str| -> Result<u64, ConfigError> {
@@ -1607,7 +1607,7 @@ pub(crate) fn require_observer(map: &serde_yaml::Mapping) -> Result<ObserverSett
         if !model_prices.contains_key(&action_unit_model) {
             return Err(ConfigError(format!(
                 "observer action_unit_model: no price configured for model {shown:?}",
-                shown = redact_label_for_error(&action_unit_model)
+                shown = shown_config_label(&action_unit_model)
             )));
         }
     }
@@ -1719,7 +1719,7 @@ pub(crate) fn require_agent(
         other => {
             return Err(ConfigError(format!(
                 "agent backend: unknown backend {shown:?} (opencode | muse | external | auto)",
-                shown = redact_label_for_error(other)
+                shown = shown_config_label(other)
             )));
         }
     };
@@ -1734,7 +1734,7 @@ pub(crate) fn require_agent(
         if agent.contains(char::is_whitespace) {
             return Err(ConfigError(format!(
                 "agent agent: invalid agent {shown:?}",
-                shown = redact_label_for_error(&agent)
+                shown = shown_config_label(&agent)
             )));
         }
         Some(agent)
@@ -1763,13 +1763,13 @@ pub(crate) fn require_agent(
         if !valid_model_name(&model) {
             return Err(ConfigError(format!(
                 "agent model: invalid model {shown:?}",
-                shown = redact_label_for_error(&model)
+                shown = shown_config_label(&model)
             )));
         }
         if !model_prices.contains_key(&model) {
             return Err(ConfigError(format!(
                 "agent model: no price configured for model {shown:?}",
-                shown = redact_label_for_error(&model)
+                shown = shown_config_label(&model)
             )));
         }
         if container_image.is_empty() {
@@ -1808,7 +1808,7 @@ pub(crate) fn require_agent(
         if grader_prefix.contains(char::is_whitespace) || grader_prefix.contains(':') {
             return Err(ConfigError(format!(
                 "agent grader_prefix: invalid grader prefix {shown:?}",
-                shown = redact_label_for_error(&grader_prefix)
+                shown = shown_config_label(&grader_prefix)
             )));
         }
         Some(grader_prefix)
@@ -1976,7 +1976,7 @@ pub(crate) fn validate_string_list(
         if !valid(judged) {
             return Err(ConfigError(format!(
                 "invalid {label} entry {shown:?}: expected {expected}",
-                shown = redact_label_for_error(entry),
+                shown = shown_config_label(entry),
                 label = label,
                 expected = expected
             )));
@@ -2124,7 +2124,7 @@ pub(crate) fn validate_jira_search(raw: String) -> Result<String, ConfigError> {
                 '\\' => {
                     return Err(ConfigError(format!(
                         "invalid jira_search {shown:?}: backslash outside a string literal in the base JQL fragment — JQL allows a backslash escape only inside a quoted string, so a bare backslash fails at Jira poll time",
-                        shown = redact_url_for_error(&raw)
+                        shown = shown_config_line(&raw)
                     )));
                 }
                 '\'' | '"' => string = Some(c),
@@ -2134,7 +2134,7 @@ pub(crate) fn validate_jira_search(raw: String) -> Result<String, ConfigError> {
                     if depth < 0 {
                         return Err(ConfigError(format!(
                             "invalid jira_search {shown:?}: unbalanced ')' in the base JQL fragment — the builder wraps the base in parens, so an unbalanced paren breaks out of that containment",
-                            shown = redact_url_for_error(&raw)
+                            shown = shown_config_line(&raw)
                         )));
                     }
                 }
@@ -2146,13 +2146,13 @@ pub(crate) fn validate_jira_search(raw: String) -> Result<String, ConfigError> {
         return Err(ConfigError(format!(
             "invalid jira_search {shown:?}: unterminated {q} string in the base JQL fragment",
             q = q,
-            shown = redact_url_for_error(&raw)
+            shown = shown_config_line(&raw)
         )));
     }
     if depth != 0 {
         return Err(ConfigError(format!(
             "invalid jira_search {shown:?}: unbalanced '(' in the base JQL fragment — the builder wraps the base in parens, so an unbalanced paren breaks out of that containment",
-            shown = redact_url_for_error(&raw)
+            shown = shown_config_line(&raw)
         )));
     }
     Ok(trimmed.to_string())
@@ -2232,7 +2232,7 @@ pub(crate) fn validate_bare_https_base(
     label: &str,
     instance: &str,
 ) -> Result<String, ConfigError> {
-    let shown = redact_url_for_error(raw);
+    let shown = shown_config_line(raw);
     let base = validate_https_base(raw).map_err(|error| {
         let detail = match error {
             HttpsBaseError::HttpRejected => {
@@ -2279,7 +2279,7 @@ pub(crate) fn validate_redmine_assignees(assignees: Vec<String>) -> Result<Vec<u
         let Some(id) = parsed else {
             return Err(ConfigError(format!(
                 "invalid redmine_assignees entry {shown:?}: expected a Redmine user id (a quoted positive integer)",
-                shown = redact_label_for_error(assignee)
+                shown = shown_config_label(assignee)
             )));
         };
         if !entries.contains(&id) {
@@ -2420,7 +2420,7 @@ fn validate_github_list_by_host(
     if map.get(default_key.as_str()).is_some() {
         return Err(ConfigError(format!(
             "key {shown:?} is unused: the default host reads {prefix}, never a suffixed key",
-            shown = redact_label_for_error(&default_key)
+            shown = shown_config_label(&default_key)
         )));
     }
     let suffixed = format!("{prefix}_");
@@ -2437,7 +2437,7 @@ fn validate_github_list_by_host(
                 shown = format!("{prefix}_<redacted>")
             )));
         };
-        let shown_key = if redact_label_for_error(host).contains("<redacted>") {
+        let shown_key = if shown_config_label(host).contains("<redacted>") {
             format!("{prefix}_<redacted>")
         } else {
             key.clone()
@@ -2462,7 +2462,7 @@ fn validate_github_list_by_host(
 pub(crate) fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> {
     let mut entries = Vec::new();
     for forge in &forges {
-        let shown = redact_url_for_error(forge);
+        let shown = shown_config_line(forge);
         let (name, instance) = match forge.split_once(':') {
             Some((name, instance)) => (name, Some(instance)),
             None => (forge.as_str(), None),

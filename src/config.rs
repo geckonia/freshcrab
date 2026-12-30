@@ -55,7 +55,7 @@ pub use types::{
 pub(crate) use types::{
     ForgeScope, check_subset_syntax, check_unknown_keys, key_as_str, opencode_fields_configured,
     require_list, require_list_shown, require_section_int, require_section_string,
-    shown_host_collision, strip_comment, validate,
+    shown_config_label, shown_config_line, shown_host_collision, strip_comment, validate,
 };
 pub use types::{
     LeapCve, MICROS_PER_MILLION, ModelPrice, ObserverSettings, OperatingMode, PackageOverride,
