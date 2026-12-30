@@ -368,14 +368,14 @@ pub use direct::{
 };
 
 use actor_identity::{
-    asked_reviewer_for, comment_is_ours, holds_asked_review, review_action_id, review_is_ours,
-    reviewer_names,
+    asked_reviewer_for, comment_is_ours, holds_asked_review, named_human_approver,
+    review_action_id, review_is_ours, reviewer_names,
 };
-use autonomous::ocr_state;
 pub use autonomous::{
     AUTONOMOUS_ACT_CAP, AutonomousGate, apply_autonomous_gate, audit_autonomous_act,
-    autonomous_gate, escalate_autonomous,
+    autonomous_gate, escalate_autonomous, follow_up_write_gate,
 };
+use autonomous::{embargoed_title, ocr_state};
 #[cfg(test)]
 use build_diff::classify_build;
 use build_diff::{MAX_CVE_IDS, MAX_DIFF_FILES, build_signal, cve_ids_in, parse_diff};

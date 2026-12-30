@@ -2909,14 +2909,18 @@ pub(crate) fn check_validator_freshness(
 /// the re-read before the write accepts only a fresh one.
 pub fn select_approval_for_write<'a>(
     review: &'a ReviewSignal,
+    backend: PullRequestBackend,
     asked: &str,
+    author: &str,
     grace_seed: Option<u64>,
     now: u64,
     fallback: bool,
 ) -> Option<&'a ReviewEntry> {
-    let fresh = select_fresh_approval(review, asked, grace_seed, now);
+    let fresh = select_fresh_approval(review, backend, asked, author, grace_seed, now);
     if fallback {
-        fresh.or(non_self_approvals(review, asked).first().copied())
+        fresh.or(non_self_approvals(review, backend, asked, author)
+            .first()
+            .copied())
     } else {
         fresh
     }
