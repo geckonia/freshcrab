@@ -204,8 +204,9 @@ fn auth_failure_latches_the_broker() {
     );
     assert!(!cell.get());
 
-    let mut ops = GeectlBrokerOps::new(PathBuf::from("/nonexistent"));
-    ops.auth_failed = true;
+    let state = Arc::new(BrokerState::default());
+    state.trip_auth_latch();
+    let mut ops = GeectlBrokerOps::with_state(PathBuf::from("/nonexistent"), state);
     let err = ops
         .execute(&scope(), &BrokerOp::Branch)
         .expect_err("latched broker refuses locally");
@@ -355,7 +356,6 @@ fn broker_rejection_binds_the_resolved_credential_generation() {
         )
         .expect_err("401 refuses");
     assert!(err.contains("401"), "{err}");
-    assert!(ops.auth_failed);
     assert!(
         state.auth_latched(),
         "resolved gen-b rejection does not refuse later presentations"
@@ -376,6 +376,170 @@ fn broker_rejection_binds_the_resolved_credential_generation() {
         "next cycle released the gen-b latch and re-presents gen-b"
     );
     assert!(state.auth_latched());
+}
+
+#[test]
+fn broker_recovers_after_credential_rotation_and_drains_noted_rejection() {
+    // A rejected generation latches the daemon-shared state;
+    // rotating the credential releases it and the same broker
+    // presents the new credential. The thread-local noted
+    // rejection is drained by the operation that noted it:
+    // the broker thread is long-lived, so a stale note must
+    // not refuse every later operation through the guard.
+    let _ = crate::error::take_auth_rejection();
+    let state = Arc::new(BrokerState::default());
+    state.set_credential_generation("gen-a", Some(Arc::new(|| "gen-a".to_string())));
+    let mut ops = GeectlBrokerOps::with_state(PathBuf::from("/nonexistent"), state.clone());
+    let config = geectl::config::Config::default();
+    let http = crate::http::FakeHttpClient::new().with_status(
+        "https://api.opensuse.org/source/home:me:branches:foo-2.0/_config",
+        401,
+        "unauthorized",
+    );
+    let client = crate::test_support::test_obs_client(&http);
+    ops.execute_resolved(
+        &scope(),
+        &BrokerOp::PrjconfShow,
+        &ScopedExecution {
+            http: &http,
+            client: &client,
+            instance_url: "https://api.opensuse.org",
+            file_config: &config,
+            config: &config,
+        },
+    )
+    .expect_err("401 refuses");
+    assert!(state.auth_latched());
+    assert!(
+        !crate::error::auth_rejection_noted(),
+        "noted rejection not drained on the broker thread"
+    );
+    // Same generation: still refused locally, no presentation.
+    let err = ops
+        .execute(&scope(), &BrokerOp::PrjconfShow)
+        .expect_err("latched generation refuses locally");
+    assert!(err.contains("without presenting"), "{err}");
+    // Rotation releases the latch; the broker recovers.
+    state.set_credential_generation("gen-b", Some(Arc::new(|| "gen-b".to_string())));
+    assert!(!state.auth_latched(), "rotation did not release the latch");
+    let http = crate::http::FakeHttpClient::new().with_status(
+        "https://api.opensuse.org/source/home:me:branches:foo-2.0/_config",
+        200,
+        "config-text",
+    );
+    let client = crate::test_support::test_obs_client(&http);
+    let result = ops
+        .execute_resolved(
+            &scope(),
+            &BrokerOp::PrjconfShow,
+            &ScopedExecution {
+                http: &http,
+                client: &client,
+                instance_url: "https://api.opensuse.org",
+                file_config: &config,
+                config: &config,
+            },
+        )
+        .expect("rotated credential is presented and succeeds");
+    assert_eq!(result["config"], "config-text");
+    assert!(!crate::error::auth_rejection_noted());
+}
+
+#[test]
+fn gitea_auth_latch_binds_generation_and_refuses_only_gitea_operations() {
+    // A rejected Gitea token latches like OBS, bound to the
+    // credential generation: Gitea-presenting operations
+    // refuse locally instead of re-presenting it, pure OBS
+    // operations are unaffected, and rotation releases it.
+    let state = Arc::new(BrokerState::default());
+    state.set_credential_generation("gen-a", Some(Arc::new(|| "gen-a".to_string())));
+    let resolved = state.resolve_credential_generation();
+    state.trip_gitea_auth_latch_for_resolved(&resolved);
+    assert!(state.gitea_auth_latched());
+    assert!(!state.auth_latched(), "Gitea rejection latched OBS");
+    let mut ops = GeectlBrokerOps::with_state(PathBuf::from("/nonexistent"), state.clone());
+    let err = ops
+        .execute(&scope(), &BrokerOp::Checkout)
+        .expect_err("latched Gitea token refuses locally");
+    assert!(err.contains("Gitea"), "{err}");
+    assert!(
+        ops.auth_refusal(&scope(), &BrokerOp::PrjconfShow).is_none(),
+        "pure OBS operation refused by the Gitea latch"
+    );
+    for op in [
+        BrokerOp::Commit {
+            message: "m".to_string(),
+        },
+        BrokerOp::GateStampIdentity {
+            tree: "tree".to_string(),
+        },
+    ] {
+        assert!(
+            ops.auth_refusal(&leap_scope(BrokerArm::LeapGitea), &op)
+                .is_some_and(|refusal| refusal.contains("Gitea")),
+            "{op:?} not refused by the Gitea latch"
+        );
+    }
+    // The boundary sync reports a Gitea-only rejection as
+    // current, so the breaker trips and its probe interval
+    // bounds re-presentation; a routine poll clear proved
+    // against a pre-rejection snapshot cannot release it.
+    let stamp = state.set_credential_generation("gen-a", Some(Arc::new(|| "gen-a".to_string())));
+    assert!(
+        matches!(
+            state.sync_auth_latch("gen-a", stamp),
+            AuthLatchSync::CurrentRejected { .. }
+        ),
+        "Gitea-only rejection read unlatched at sync"
+    );
+    state.set_credential_generation("gen-b", Some(Arc::new(|| "gen-b".to_string())));
+    assert!(
+        !state.gitea_auth_latched(),
+        "rotation did not release the Gitea latch"
+    );
+    // A breaker clear after a successful probe also releases
+    // it, so recovery is one bounded re-presentation, never
+    // a retry loop: it re-latches if still rejected.
+    let resolved = state.resolve_credential_generation();
+    state.trip_gitea_auth_latch_for_resolved(&resolved);
+    assert!(state.gitea_auth_latched());
+    let snapshot = state.auth_latch_snapshot();
+    assert!(state.clear_auth_latch_if_unchanged(snapshot).is_some());
+    assert!(
+        !state.gitea_auth_latched(),
+        "breaker clear kept the Gitea latch"
+    );
+}
+
+#[test]
+fn transport_auth_failure_latches_gitea_and_obs() {
+    // Checkout/commit present both credentials; an auth
+    // failure there cannot be attributed to one side, so
+    // both latch (fail closed) instead of neither.
+    let obs = std::cell::Cell::new(false);
+    let gitea = std::cell::Cell::new(false);
+    let _ = note_transport_auth(
+        &obs,
+        &gitea,
+        geectl::error::GeectlError::new(geectl::error::ErrorKind::AuthFailed, "401".to_string()),
+    );
+    assert!(obs.get() && gitea.get());
+    let obs = std::cell::Cell::new(false);
+    let gitea = std::cell::Cell::new(false);
+    let _ = note_gitea_auth(
+        &gitea,
+        geectl::error::GeectlError::new(
+            geectl::error::ErrorKind::MissingCredentials,
+            "no token".to_string(),
+        ),
+    );
+    assert!(gitea.get() && !obs.get());
+    let gitea = std::cell::Cell::new(false);
+    let _ = note_gitea_auth(
+        &gitea,
+        geectl::error::GeectlError::new(geectl::error::ErrorKind::NotFound, "missing".to_string()),
+    );
+    assert!(!gitea.get(), "non-auth failure latched");
 }
 
 #[test]
@@ -1369,6 +1533,7 @@ fn execute_broker(
             file_config: &config,
             config: &config,
         },
+        &std::cell::Cell::new(false),
         &std::cell::Cell::new(false),
     )
 }
