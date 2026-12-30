@@ -2871,10 +2871,9 @@ impl<'a> Worker<'a> {
             }
             _ => Vec::new(),
         };
-        // The stamped listing and tree the evidence binds: the
-        // stamp drops `_link`/`_service:*`, so the grader and
-        // the spec-notices digest judge the same file set the
-        // stamp records.
+        // The stamped plain listing and tree key: the stamp
+        // drops `_link`/`_service:*` and records this set;
+        // tree_digest recomputes from it alone.
         let stamped_files: BTreeMap<String, String> = files
             .iter()
             .filter(|(name, _)| name.as_str() != "_link" && !name.starts_with("_service:"))
@@ -3199,6 +3198,7 @@ impl<'a> Worker<'a> {
                         tree: tree.clone(),
                         identity: &identity,
                         files: &effective_files,
+                        stamped_files: &stamped_files,
                         base_files: staged.base_files.as_ref(),
                         local: local_snapshot.as_ref(),
                         target: target_snapshot.as_ref(),
