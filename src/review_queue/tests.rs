@@ -42303,3 +42303,218 @@ fn instance_reports_name_their_alias_and_backend() {
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(format!("{path}.lock"));
 }
+
+#[test]
+fn search_summaries_refusal_kind_precedence_and_detail_count() {
+    // The refusal kind is the strongest present: auth
+    // outranks a rate limit, and a rate limit outranks a
+    // not-configured arm, whatever order the skipped
+    // items arrive in. Exactly three skipped items are
+    // all named; the "(and N more)" tail starts past
+    // three.
+    let item = |number: u64, kind: ErrorKind| geectl::pull_request::SkippedSearchItem {
+        reference: PullRequestRef::Gitea {
+            owner: "alice".to_string(),
+            repo: "foo".to_string(),
+            number,
+        },
+        kind,
+        error: "gone".to_string(),
+    };
+    let result = |items: Vec<geectl::pull_request::SkippedSearchItem>| PullRequestSearchResult {
+        summaries: vec![],
+        searched: vec![PullRequestBackend::Gitea],
+        skipped: vec![],
+        skipped_items: items,
+    };
+    let _ = crate::error::take_auth_rejection();
+    let error = search_summaries(result(vec![
+        item(1, ErrorKind::RateLimited),
+        item(2, ErrorKind::AuthFailed),
+    ]))
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::AuthFailed);
+    let _ = crate::error::take_auth_rejection();
+    let error = search_summaries(result(vec![
+        item(1, ErrorKind::MissingCredentials),
+        item(2, ErrorKind::RateLimited),
+    ]))
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::RateLimited);
+    let error = search_summaries(result(vec![
+        item(1, ErrorKind::NotFound),
+        item(2, ErrorKind::NotFound),
+        item(3, ErrorKind::NotFound),
+    ]))
+    .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("skipped 3 item(s)"), "{message}");
+    assert!(!message.contains("more)"), "{message}");
+}
+
+#[test]
+fn same_reference_requires_every_gitea_component() {
+    // Owner, repo and number all name the pull request:
+    // a difference in any one is a different reference,
+    // while case folds on owner and repo.
+    use super::discovery::same_reference;
+    let reference = |owner: &str, repo: &str, number: u64| PullRequestRef::Gitea {
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+        number,
+    };
+    let base = reference("Alice", "Foo", 7);
+    assert!(same_reference(&base, &reference("alice", "foo", 7)));
+    assert!(!same_reference(&base, &reference("bob", "foo", 7)));
+    assert!(!same_reference(&base, &reference("alice", "bar", 7)));
+    assert!(!same_reference(&base, &reference("alice", "foo", 8)));
+    assert!(!same_reference(&base, &PullRequestRef::Obs(7)));
+}
+
+#[test]
+fn discovery_search_queries_search_open_only() {
+    // Every planned search is an open-submission search
+    // on its backend: the global query, a target batch
+    // and a per-repo query all carry the open state.
+    let global = discovery_search_queries(PullRequestBackend::Gitea, DiscoverySearchPlan::Global);
+    assert_eq!(global.len(), 1);
+    assert_eq!(global[0].backend, Some(PullRequestBackend::Gitea));
+    assert_eq!(global[0].states, vec![PullRequestStatus::Open]);
+    assert_eq!(global[0].repo, None);
+    let per_repo = discovery_search_queries(
+        PullRequestBackend::Gitea,
+        DiscoverySearchPlan::PerRepo(vec![("alice".to_string(), "foo".to_string())]),
+    );
+    assert_eq!(per_repo.len(), 1);
+    assert_eq!(per_repo[0].states, vec![PullRequestStatus::Open]);
+    assert_eq!(
+        per_repo[0].repo,
+        Some(("alice".to_string(), "foo".to_string()))
+    );
+}
+
+#[test]
+fn arm_reports_name_their_instance_and_failure() {
+    // A failed arm report carries the whole identity it
+    // was built with — alias, url, backend, the error
+    // and the skipped mark — and a discovery, bugwarden
+    // or refresh report names its instance and backend
+    // even when nothing ran.
+    use super::discovery::ArmReport;
+    let report = InstanceReport::failed(
+        "production".to_string(),
+        "https://api.example.org".to_string(),
+        "obs".to_string(),
+        "client build failed".to_string(),
+        true,
+    );
+    assert_eq!(report.alias, "production");
+    assert_eq!(report.url, "https://api.example.org");
+    assert_eq!(report.backend, "obs");
+    assert_eq!(report.error.as_deref(), Some("client build failed"));
+    assert!(report.skipped);
+    let report = SignalInstanceReport::failed(
+        "production".to_string(),
+        "https://api.example.org".to_string(),
+        "gitea".to_string(),
+        "skipped arm".to_string(),
+        true,
+    );
+    assert_eq!(report.alias, "production");
+    assert_eq!(report.url, "https://api.example.org");
+    assert_eq!(report.backend, "gitea");
+    assert_eq!(report.error.as_deref(), Some("skipped arm"));
+    assert!(report.skipped);
+    let report = ReconcileInstanceReport::failed(
+        "production".to_string(),
+        "https://api.example.org".to_string(),
+        "obs".to_string(),
+        "reconcile failed".to_string(),
+        true,
+    );
+    assert_eq!(report.alias, "production");
+    assert_eq!(report.url, "https://api.example.org");
+    assert_eq!(report.backend, "obs");
+    assert_eq!(report.error.as_deref(), Some("reconcile failed"));
+    assert!(report.skipped);
+
+    let path = tmp_path("arm-report-identity");
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    let mut instance = test_instance();
+    instance.alias = "production".to_string();
+    let source = FakeSource::new(vec![]);
+    let report = discover_on(
+        &source,
+        PullRequestBackend::Obs,
+        &instance,
+        &test_config(),
+        &[],
+        &mut queue,
+        &dry(),
+        &BTreeSet::new(),
+    );
+    assert_eq!(report.alias, "production");
+    assert_eq!(report.backend, "obs");
+    let report = refresh_on(
+        &source,
+        PullRequestBackend::Gitea,
+        &instance,
+        &test_config(),
+        &[],
+        "test-token",
+        &mut queue,
+        &live(),
+        1000,
+        &BTreeSet::new(),
+    );
+    assert_eq!(report.alias, "production");
+    assert_eq!(report.backend, "gitea");
+    let http = FakeHttpClient::new();
+    let report = discover_bugwarden(&http, &bugwarden_config(), &mut queue, &dry(), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.alias, "bugzilla.opensuse.org");
+    assert_eq!(report.url, "https://bugzilla.opensuse.org");
+    assert_eq!(report.backend, "bugwarden");
+    drop(queue);
+    drop(store);
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
+fn refresh_on_counts_a_failed_read() {
+    // A record whose fresh read fails still refreshes
+    // (the unknown snapshot is stored) and counts as
+    // failed exactly once.
+    let path = tmp_path("refresh-failed-read");
+    let live_run = live();
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    queue.upsert(ReviewRecord::new(
+        "obs:123", "default", "obs", "bump foo", "someone", None,
+    ));
+    let source = FakeSource::new(vec![]).with_show(
+        "obs:123",
+        Err(GeectlError::new(ErrorKind::NetworkError, "unreachable")),
+    );
+    let report = refresh_on(
+        &source,
+        PullRequestBackend::Obs,
+        &test_instance(),
+        &test_config(),
+        &[],
+        "test-token",
+        &mut queue,
+        &live_run,
+        1000,
+        &BTreeSet::new(),
+    );
+    assert_eq!(report.refreshed, 1);
+    assert_eq!(report.failed, 1);
+    drop(queue);
+    drop(store);
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
