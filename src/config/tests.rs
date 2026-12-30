@@ -2817,8 +2817,13 @@ fn agent_egress_allowlist_required_for_container_backends() {
             load_config_text(&format!("{base}  egress_allowlist:\n    - '{bad}'\n")).unwrap_err();
         assert!(err.to_string().contains("agent egress_allowlist"), "{bad}");
     }
-    assert!(load_config_text("agent:\n  backend: muse\n").is_ok());
-    let err = load_config_text("agent:\n  backend: muse\n  egress_allowlist:\n    - localhost\n")
+    assert!(
+        load_config_text(
+            "agent:\n  backend: muse\n  container_image: localhost/freshcrab-worker:latest\n"
+        )
+        .is_ok()
+    );
+    let err = load_config_text("agent:\n  backend: muse\n  container_image: localhost/freshcrab-worker:latest\n  egress_allowlist:\n    - localhost\n")
         .unwrap_err();
     assert!(err.to_string().contains("agent egress_allowlist"));
     // A non-list value fails as a list error.
@@ -2864,9 +2869,9 @@ fn agent_handover_fallback_fields_require_egress_allowlist() {
     // partial fields, and a model shape that never selected
     // the fallback all load without a list.
     for text in [
-        "agent:\n  backend: muse\n",
-        "agent:\n  backend: external\n  grader_prefix: skill-changes-review\n",
-        "agent:\n  backend: muse\n  model: test-model\n",
+        "agent:\n  backend: muse\n  container_image: localhost/freshcrab-worker:latest\n",
+        "agent:\n  backend: external\n  container_image: localhost/freshcrab-worker:latest\n  grader_prefix: skill-changes-review\n",
+        "agent:\n  backend: muse\n  container_image: localhost/freshcrab-worker:latest\n  model: test-model\n",
         "agent:\n  backend: muse\n  model: 'test model'\n  container_image: img\n  workdir_root: /srv/freshcrab/runs\n",
         "agent:\n  backend: muse\n  model: '   '\n  container_image: img\n  workdir_root: /srv/freshcrab/runs\n",
     ] {
@@ -3072,21 +3077,33 @@ fn agent_backend_auto_requires_opencode_fields() {
     assert_eq!(agent.backend, AgentBackend::Auto);
     assert!(agent.opencode_configured());
     assert!(cfg.require_agent_for_live(true).is_ok());
-    // A Muse section leaves the opencode fields blank, so the
-    // fallback is unavailable there by construction.
-    let cfg = load_config_text("agent:\n  backend: muse\n").unwrap();
+    // A Muse section with only the container image leaves the
+    // fallback unavailable by construction.
+    let cfg = load_config_text(
+        "agent:\n  backend: muse\n  container_image: localhost/freshcrab-worker:latest\n",
+    )
+    .unwrap();
     assert!(!cfg.agent.as_ref().unwrap().opencode_configured());
 }
 
 #[test]
-fn agent_backend_muse_needs_no_model_or_image() {
-    // The Muse backend runs no container and prices nothing:
-    // a bare `backend: muse` section is a complete config.
-    let cfg = load_config_text("agent:\n  backend: muse\n").unwrap();
+fn agent_backend_muse_needs_an_image_but_no_model() {
+    // The Muse backend prices nothing and needs no workdir,
+    // but the daemon cleans specs in the container image:
+    // a bare `backend: muse` section refuses at load, and
+    // image-only is a complete handover-only config (no
+    // opencode fallback, no egress requirement).
+    let err = load_config_text("agent:\n  backend: muse\n").unwrap_err();
+    assert!(err.to_string().contains("agent container_image"), "{err}");
+    let cfg = load_config_text(
+        "agent:\n  backend: muse\n  container_image: localhost/freshcrab-worker:latest\n",
+    )
+    .unwrap();
     let agent = cfg.agent.clone().unwrap();
     assert_eq!(agent.backend, AgentBackend::Muse);
     assert_eq!(agent.model, "");
-    assert_eq!(agent.container_image, "");
+    assert_eq!(agent.container_image, "localhost/freshcrab-worker:latest");
+    assert!(!agent.opencode_configured());
     assert_eq!(agent.workdir_root, "");
     assert_eq!(agent.max_run_secs, 6 * 60 * 60);
     assert!(cfg.require_agent_for_live(true).is_ok());
@@ -3109,21 +3126,28 @@ fn agent_backend_muse_needs_no_model_or_image() {
 }
 
 #[test]
-fn agent_backend_external_needs_a_grader_prefix() {
-    // The external backend runs no container and prices
-    // nothing, like Muse — but it needs the review-agent
-    // identity, so a bare `backend: external` section fails
-    // at load instead of handing over a run no grader is
-    // bound to.
+fn agent_backend_external_needs_a_grader_prefix_and_an_image() {
+    // The external backend spawns no worker container and
+    // prices nothing, like Muse — but the daemon cleans
+    // specs in the container image and it needs the
+    // review-agent identity, so a bare `backend: external`
+    // section fails at load (image first), and image-only
+    // fails naming the grader prefix, instead of handing
+    // over a run no grader is bound to.
     let err = load_config_text("agent:\n  backend: external\n").unwrap_err();
+    assert!(err.to_string().contains("agent container_image"), "{err}");
+    let err = load_config_text(
+        "agent:\n  backend: external\n  container_image: localhost/freshcrab-worker:latest\n",
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("grader_prefix"), "{err}");
     let cfg =
-        load_config_text("agent:\n  backend: external\n  grader_prefix: skill-changes-review\n")
+        load_config_text("agent:\n  backend: external\n  container_image: localhost/freshcrab-worker:latest\n  grader_prefix: skill-changes-review\n")
             .unwrap();
     let agent = cfg.agent.clone().unwrap();
     assert_eq!(agent.backend, AgentBackend::External);
     assert_eq!(agent.model, "");
-    assert_eq!(agent.container_image, "");
+    assert_eq!(agent.container_image, "localhost/freshcrab-worker:latest");
     assert_eq!(agent.workdir_root, "");
     assert_eq!(agent.grader_prefix.as_deref(), Some("skill-changes-review"));
     assert!(!agent.opencode_configured());
@@ -3136,7 +3160,7 @@ fn agent_backend_external_rejects_an_unrenderable_grader_prefix() {
     // fails at load: blank, whitespace, or a `:` in it.
     for prefix in ["", "   ", "has space", "has:colon"] {
         let err = load_config_text(&format!(
-            "agent:\n  backend: external\n  grader_prefix: '{prefix}'\n",
+            "agent:\n  backend: external\n  container_image: localhost/freshcrab-worker:latest\n  grader_prefix: '{prefix}'\n",
         ))
         .unwrap_err();
         assert!(
@@ -3152,7 +3176,7 @@ fn agent_backend_external_spelling() {
     // and `as_str` spells it back.
     assert_eq!(AgentBackend::External.as_str(), "external");
     let cfg =
-        load_config_text("agent:\n  backend: external\n  grader_prefix: skill-changes-review\n")
+        load_config_text("agent:\n  backend: external\n  container_image: localhost/freshcrab-worker:latest\n  grader_prefix: skill-changes-review\n")
             .unwrap();
     assert_eq!(cfg.agent.as_ref().unwrap().backend, AgentBackend::External);
 }

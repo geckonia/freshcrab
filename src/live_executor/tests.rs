@@ -2066,7 +2066,7 @@ fn completion_file_rpmcrab_metrics_parse_strictly() {
 fn completion_file_rejects_unknown_field() {
     let text = r#"{
         "run_id": "run-1", "package": "foo",
-        "steps": {"branch": true, "bump": true, "spec_cleaner": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true},
+        "steps": {"branch": true, "bump": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true},
         "gate_stamp_tree": "tree-abc", "branch_project": "home:user:branches:foo",
         "pending_filing": null, "verdict": null,
         "tokens_input": null, "tokens_cache_read": null, "tokens_cache_write": null, "tokens_out": null,
@@ -2246,7 +2246,7 @@ fn stop_orphan_container_is_backend_agnostic_and_fail_closed() {
 fn completion_file_rejects_go_with_low() {
     let text = r#"{
         "run_id": "run-1", "package": "foo",
-        "steps": {"branch": true, "bump": true, "spec_cleaner": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true},
+        "steps": {"branch": true, "bump": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true},
         "gate_stamp_tree": "tree-abc", "branch_project": "home:user:branches:foo",
         "pending_filing": null,
         "verdict": {"verdict": "Go", "findings": [{"file": "foo.spec", "line": 1, "evidence": "x", "grade": "Low"}], "tree": "tree-abc", "grader": "ocr", "model": null, "at": "2026-12-12T00:00:00Z"},
@@ -2423,7 +2423,7 @@ fn completion_file_refuses_symlink_out_of_workdir() {
     let outside = crate::test_support::test_tmp_fixture_dir("freshcrab-symlink-outside").unwrap();
     std::fs::write(
         outside.join("completion.json"),
-        r#"{"run_id": "run-1", "package": "foo", "steps": {"branch": true, "bump": true, "spec_cleaner": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true}, "gate_stamp_tree": "tree-abc", "branch_project": "home:user:branches:foo", "started_at": 1000, "finished_at": 2000, "log_tail": []}"#,
+        r#"{"run_id": "run-1", "package": "foo", "steps": {"branch": true, "bump": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true}, "gate_stamp_tree": "tree-abc", "branch_project": "home:user:branches:foo", "started_at": 1000, "finished_at": 2000, "log_tail": []}"#,
     )
     .unwrap();
     std::os::unix::fs::symlink(outside.join("completion.json"), dir.join("completion.json"))
@@ -2456,7 +2456,7 @@ fn completion_file_rejects_unknown_nested_fields() {
     // filing, or the verdict must fail the read.
     let steps_typo = r#"{
         "run_id": "run-1", "package": "foo",
-        "steps": {"branch": true, "bump": true, "spec_cleaner": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true, "branchh": true},
+        "steps": {"branch": true, "bump": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true, "branchh": true},
         "gate_stamp_tree": "tree-abc", "branch_project": "home:user:branches:foo",
         "pending_filing": null, "verdict": null,
         "tokens_input": null, "tokens_cache_read": null, "tokens_cache_write": null, "tokens_out": null,
@@ -2470,7 +2470,7 @@ fn completion_file_rejects_unknown_nested_fields() {
     );
     let filing_typo = r#"{
         "run_id": "run-1", "package": "foo",
-        "steps": {"branch": true, "bump": true, "spec_cleaner": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true},
+        "steps": {"branch": true, "bump": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true},
         "gate_stamp_tree": "tree-abc", "branch_project": "home:user:branches:foo",
         "pending_filing": {"kind": "submit", "source_project": "home:user:branches:foo", "source_packages": ["foo"], "target_project": "devel:foo", "description": "x", "tree": "tree-abc", "bogus": 1},
         "verdict": null,
@@ -2487,7 +2487,7 @@ fn completion_file_rejects_unknown_nested_fields() {
     // failure here is the unknown field in the finding.
     let verdict_typo = r#"{
         "run_id": "run-1", "package": "foo",
-        "steps": {"branch": true, "bump": true, "spec_cleaner": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true},
+        "steps": {"branch": true, "bump": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true},
         "gate_stamp_tree": "tree-abc", "branch_project": "home:user:branches:foo",
         "pending_filing": null,
         "verdict": {"verdict": "NoGo", "findings": [{"file": "foo.spec", "line": 1, "evidence": "x", "grade": "Low", "fil": "typo"}], "tree": "tree-abc", "grader": "ocr", "model": null, "at": "2026-12-12T00:00:00Z"},
@@ -2505,7 +2505,7 @@ fn completion_file_rejects_unknown_nested_fields() {
     // OcrVerdictShape's deny_unknown_fields goes unnoticed.
     let verdict_object_typo = r#"{
         "run_id": "run-1", "package": "foo",
-        "steps": {"branch": true, "bump": true, "spec_cleaner": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true},
+        "steps": {"branch": true, "bump": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true},
         "gate_stamp_tree": "tree-abc", "branch_project": "home:user:branches:foo",
         "pending_filing": null,
         "verdict": {"verdict": "Go", "findings": [], "tree": "tree-abc", "grader": "ocr", "model": null, "at": "2026-12-12T00:00:00Z", "bogus": 1},

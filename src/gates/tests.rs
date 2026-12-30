@@ -150,7 +150,7 @@ fn daemon_gate_agreement_is_green_with_only_residual_attested() {
 fn daemon_gate_parse_surface_is_a_note_never_a_proven_pass() {
     // No daemon parse scan judges every spec in the listing:
     // the build cell parses the package spec on OBS and the
-    // pinned spec-cleaner formats every snapshot spec, and
+    // daemon spec-cleaner container formats every snapshot spec, and
     // neither is a parse of every spec. The leg therefore
     // records a note with unknown provenance — never a
     // proven Pass — and the note neither reddens nor proves
@@ -1268,7 +1268,7 @@ fn daemon_gate_missing_snapshot_is_unjudged_never_attested_pass() {
     // snapshot legs read Unknown proven — a full worker claim
     // cannot stamp them.
     let (listing, _local) = clean_listing_and_snapshot();
-    let spec = spec_cleaner_outcome(&SystemSpecCleaner, None);
+    let spec = spec_cleaner_outcome(&UNAVAILABLE_SPEC_CLEANER, None);
     let run = evaluate_gate(daemon_gate_outcomes(
         daemon_evidence(&listing, None, CheckOutcome::Pass, spec),
         &daemon_go_leg(),
@@ -2303,18 +2303,182 @@ fn download_files_matched_output_with_unresolved_second_source_is_unknown() {
     );
 }
 
+#[test]
+fn spec_cleaner_container_argv_is_isolated_and_spec_only() {
+    // The daemon step's container shape is pinned: no
+    // network, no proxy env, no capabilities, no new
+    // privileges, read-only root with tmpfs scratch, only
+    // the spec staging dir mounted, the image spec-cleaner
+    // by absolute path in full mode over the typed spec
+    // names. No checkout mount, no host tool.
+    let argv = spec_cleaner_container_argv(
+        "localhost/freshcrab-worker:latest",
+        std::path::Path::new("/tmp/staging"),
+        "1000:1000",
+        "freshcrab-spec-cleaner-test",
+        &["foo.spec".to_string(), "Bar.SPEC".to_string()],
+    );
+    for flag in [
+        "--network=none",
+        "--http-proxy=false",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--read-only",
+        "--userns=keep-id",
+        "--pull=never",
+        "freshcrab-spec-cleaner-test",
+    ] {
+        assert!(argv.iter().any(|a| a == flag), "{flag} in {argv:?}");
+    }
+    assert!(
+        argv.iter().any(|a| a.starts_with("--tmpfs=/tmp")),
+        "tmpfs scratch in {argv:?}"
+    );
+    let mounts: Vec<&String> = argv.iter().filter(|a| a.contains(":/specs:")).collect();
+    assert_eq!(mounts.len(), 1, "one spec-only mount: {argv:?}");
+    assert_eq!(mounts[0], "/tmp/staging:/specs:rw,Z");
+    assert!(
+        !argv.iter().any(|a| a.contains(":/work")),
+        "no checkout mount: {argv:?}"
+    );
+    let tail: Vec<&str> = argv[argv.len() - 8..].iter().map(String::as_str).collect();
+    assert_eq!(
+        tail,
+        [
+            "--entrypoint",
+            "/usr/local/bin/spec-cleaner",
+            "localhost/freshcrab-worker:latest",
+            "-i",
+            "--remove-groups",
+            "--suse-copyright",
+            "./foo.spec",
+            "./Bar.SPEC",
+        ],
+        "argv tail names entrypoint, image, full mode, specs: {argv:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_spec_cleaner_step_fake_container_spec_in_cleaned_out() {
+    // E2E with a fake container runtime: typed spec files
+    // go in, the staged specs alone are visible to the
+    // container command, cleaned text plus diff and verdict
+    // come back. A rewrite is Fail naming the first
+    // difference; an unchanged spec is Pass with no diff.
+    let dir = crate::test_support::test_tempdir().expect("tempdir");
+    let argv_dump = dir.path().join("argv-dump");
+    let staged_dump = dir.path().join("staged-dump");
+    let body = format!(
+        "printf '%s\\n' \"$@\" > {argv}\nfor a in \"$@\"; do case \"$a\" in *:/specs:*) staging=${{a%%:/specs:*}};; esac; done\nls \"$staging\" > {staged}\nprintf '# FIXME: use macro %%{{name}}\\n' >> \"$staging/foo.spec\"\nexit 0",
+        argv = argv_dump.display(),
+        staged = staged_dump.display(),
+    );
+    let (_script_dir, program) = scripted_tool(&body);
+    let runner =
+        ContainerSpecCleaner::with_program("localhost/freshcrab-worker:latest", program.clone());
+    let outcome = runner.clean(&[
+        SpecFileInput {
+            name: "foo.spec".to_string(),
+            text: "Name: foo\nSource0: foo.tar.gz\n".to_string(),
+        },
+        SpecFileInput {
+            name: "bar.spec".to_string(),
+            text: "Name: bar\n".to_string(),
+        },
+    ]);
+    assert_eq!(outcome.files.len(), 2, "{outcome:?}");
+    let foo = &outcome.files[0];
+    assert_eq!(foo.name, "foo.spec");
+    assert!(foo.changed, "{foo:?}");
+    assert!(
+        foo.cleaned.contains("# FIXME: use macro %{name}"),
+        "cleaned spec returned: {foo:?}"
+    );
+    assert!(
+        foo.diff.contains("+# FIXME: use macro %{name}"),
+        "diff returned: {foo:?}"
+    );
+    let bar = &outcome.files[1];
+    assert!(!bar.changed, "{bar:?}");
+    assert_eq!(bar.cleaned, "Name: bar\n");
+    assert!(bar.diff.is_empty(), "{bar:?}");
+    assert!(
+        matches!(&outcome.verdict, CheckOutcome::Fail { reason }
+            if reason.contains("foo.spec")
+                && reason.contains("first difference at line 3")),
+        "verdict: {:?}",
+        outcome.verdict
+    );
+    let argv = std::fs::read_to_string(&argv_dump).expect("argv dump");
+    for flag in [
+        "--network=none",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--read-only",
+        "--entrypoint",
+        "/usr/local/bin/spec-cleaner",
+        "localhost/freshcrab-worker:latest",
+    ] {
+        assert!(argv.contains(flag), "{flag} in argv:\n{argv}");
+    }
+    let staged = std::fs::read_to_string(&staged_dump).expect("staged dump");
+    assert_eq!(
+        staged.lines().collect::<Vec<_>>(),
+        ["bar.spec", "foo.spec"],
+        "only the typed spec files are staged"
+    );
+    // Unchanged input passes with the cleaned text equal.
+    let (_dir2, program2) = scripted_tool("exit 0");
+    let runner2 = ContainerSpecCleaner::with_program("localhost/freshcrab-worker:latest", program2);
+    let outcome2 = runner2.clean(&[SpecFileInput {
+        name: "foo.spec".to_string(),
+        text: "Name: foo\n".to_string(),
+    }]);
+    assert_eq!(outcome2.verdict, CheckOutcome::Pass);
+    assert_eq!(outcome2.files[0].cleaned, "Name: foo\n");
+    // No image configured: Unknown, never a host tool.
+    let outcome3 = ContainerSpecCleaner::new("").clean(&[SpecFileInput {
+        name: "foo.spec".to_string(),
+        text: "Name: foo\n".to_string(),
+    }]);
+    assert!(
+        matches!(outcome3.verdict, CheckOutcome::Unknown { .. }),
+        "{:?}",
+        outcome3.verdict
+    );
+    assert!(outcome3.files.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_spec_cleaner_step_refuses_symlinked_output() {
+    // The staging mount is container-writable: a cleaned
+    // spec swapped for a symlink is Unknown, never read
+    // through to a host path.
+    let (_dir, program) = fake_podman(
+        "rm \"$staging/foo.spec\" && ln -s /etc/hostname \"$staging/foo.spec\"\nexit 0",
+    );
+    let outcome = clean_one(program, "foo.spec", "Name: foo\n");
+    assert!(
+        matches!(outcome.verdict, CheckOutcome::Unknown { .. }),
+        "{outcome:?}"
+    );
+    assert!(outcome.files.is_empty());
+}
+
 #[cfg(unix)]
 #[test]
 fn spec_cleaner_exec_runs_in_the_staging_dir() {
-    // The tool runs with the staging dir as its working
-    // directory, never the daemon's: a scripted tool that
-    // rewrites only when the staged spec is in its cwd
-    // proves the pin.
+    // The container command runs with the staging dir as
+    // its working directory, never the daemon's: a fake
+    // runtime that rewrites only when the staged spec is in
+    // its cwd proves the pin.
     let (_dir, program) =
-        scripted_spec_cleaner("test -f foo.spec && echo rewritten >> \"$4\"\nexit 0");
-    let outcome = run_spec_cleaner(&program, "foo.spec", "Name: foo\n");
+        fake_podman("test -f foo.spec && echo rewritten >> \"$staging/foo.spec\"\nexit 0");
+    let outcome = clean_one(program, "foo.spec", "Name: foo\n");
     assert!(
-        matches!(outcome, CheckOutcome::Fail { .. }),
+        matches!(outcome.verdict, CheckOutcome::Fail { .. }),
         "cwd is the staging dir, so the tool saw foo.spec: {outcome:?}"
     );
 }
@@ -2323,27 +2487,31 @@ fn spec_cleaner_exec_runs_in_the_staging_dir() {
 #[test]
 fn spec_cleaner_fail_reason_names_first_difference_bounded() {
     // The refusal is actionable: the reason names the first
-    // line the pinned cleaner would add or change (the
-    // FIXME macro-Source lines a worker on another version
-    // never sees), bounded so a long line cannot mint a
-    // reason as large as the spec.
-    let (_dir, program) = scripted_spec_cleaner(
-        "printf '# FIXME: use macro %%s\\n' \"$(printf 'x%.0s' $(seq 1 300))\" >> \"$4\"\nexit 0",
+    // line the daemon cleaner would add or change (the
+    // FIXME macro-Source lines) and carries the bounded
+    // cleaned diff, so a long line cannot mint a reason as
+    // large as the spec.
+    let (_dir, program) = fake_podman(
+        "printf '# FIXME: use macro %%s\\n' \"$(printf 'x%.0s' $(seq 1 300))\" >> \"$staging/foo.spec\"\nexit 0",
     );
-    let outcome = run_spec_cleaner(&program, "foo.spec", "Name: foo\nSource0: foo.tar.gz\n");
-    match &outcome {
+    let outcome = clean_one(program, "foo.spec", "Name: foo\nSource0: foo.tar.gz\n");
+    match &outcome.verdict {
         CheckOutcome::Fail { reason } => {
             assert!(reason.contains("first difference at line 3"), "{reason}");
             assert!(reason.contains("# FIXME: use macro"), "{reason}");
-            assert!(reason.len() < 400, "bounded reason: {} chars", reason.len());
+            assert!(
+                reason.len() < 1600,
+                "bounded reason: {} chars",
+                reason.len()
+            );
             assert!(!reason.contains(&"x".repeat(200)), "{reason}");
         }
         other => panic!("expected Fail, got {other:?}"),
     }
-    let (_dir, program) = scripted_spec_cleaner("printf 'Name: bar\\n' > \"$4\"\nexit 0");
-    let outcome = run_spec_cleaner(&program, "foo.spec", "Name: foo\n");
+    let (_dir, program) = fake_podman("printf 'Name: bar\\n' > \"$staging/foo.spec\"\nexit 0");
+    let outcome = clean_one(program, "foo.spec", "Name: foo\n");
     assert!(
-        matches!(&outcome, CheckOutcome::Fail { reason }
+        matches!(&outcome.verdict, CheckOutcome::Fail { reason }
             if reason.contains("first difference at line 1")
                 && reason.contains("- \"Name: foo\"")
                 && reason.contains("+ \"Name: bar\"")),
@@ -2680,13 +2848,18 @@ fn spec_cleaner_outcome_judges_every_spec() {
     // when the stem spec is clean.
     struct BarRewriter;
     impl SpecCleanerRunner for BarRewriter {
-        fn check(&self, spec_name: &str, _spec_text: &str) -> CheckOutcome {
-            if spec_name == "bar.spec" {
-                CheckOutcome::Fail {
+        fn clean(&self, specs: &[SpecFileInput]) -> SpecCleanerOutcome {
+            // The typed run carries every snapshot spec at
+            // once: the second spec rides the same step.
+            assert!(
+                specs.iter().any(|spec| spec.name == "bar.spec"),
+                "{specs:?}"
+            );
+            SpecCleanerOutcome {
+                files: Vec::new(),
+                verdict: CheckOutcome::Fail {
                     reason: "would rewrite bar".to_string(),
-                }
-            } else {
-                CheckOutcome::Pass
+                },
             }
         }
     }
@@ -2709,13 +2882,18 @@ fn spec_cleaner_outcome_judges_case_variant_second_spec() {
     // the daemon read but never cleaned.
     struct BarRewriter;
     impl SpecCleanerRunner for BarRewriter {
-        fn check(&self, spec_name: &str, _spec_text: &str) -> CheckOutcome {
-            if spec_name == "Bar.SPEC" {
-                CheckOutcome::Fail {
+        fn clean(&self, specs: &[SpecFileInput]) -> SpecCleanerOutcome {
+            // The typed run carries every snapshot spec at
+            // once: the second spec rides the same step.
+            assert!(
+                specs.iter().any(|spec| spec.name == "Bar.SPEC"),
+                "{specs:?}"
+            );
+            SpecCleanerOutcome {
+                files: Vec::new(),
+                verdict: CheckOutcome::Fail {
                     reason: "would rewrite Bar.SPEC".to_string(),
-                }
-            } else {
-                CheckOutcome::Pass
+                },
             }
         }
     }
@@ -2770,9 +2948,9 @@ fn spec_cleaner_exec_accepts_case_variant_spec_name() {
     // The exec staging guard uses the same predicate: a
     // case-variant name stages and judges instead of
     // reading Unknown for its spelling alone.
-    let (_dir, program) = scripted_spec_cleaner("exit 0");
-    let outcome = run_spec_cleaner(&program, "Bar.SPEC", "Name: bar\n");
-    assert_eq!(outcome, CheckOutcome::Pass);
+    let (_dir, program) = fake_podman("exit 0");
+    let outcome = clean_one(program, "Bar.SPEC", "Name: bar\n");
+    assert_eq!(outcome.verdict, CheckOutcome::Pass);
 }
 
 #[test]
@@ -2842,7 +3020,7 @@ fn source_validator_without_base_snapshot_is_unknown_never_pass() {
 }
 
 #[cfg(unix)]
-fn scripted_spec_cleaner(body: &str) -> (crate::test_support::TestTempDir, std::path::PathBuf) {
+fn scripted_tool(body: &str) -> (crate::test_support::TestTempDir, std::path::PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let dir = crate::test_support::test_tempdir().expect("tempdir");
     let program = dir.path().join("spec-cleaner");
@@ -2852,48 +3030,95 @@ fn scripted_spec_cleaner(body: &str) -> (crate::test_support::TestTempDir, std::
     (dir, program)
 }
 
+/// A fake container runtime for the daemon spec-cleaner
+/// step: the script body runs with `$staging` naming the
+/// spec staging dir parsed from the `-v` mount argument,
+/// exactly where a real container would see the typed spec
+/// files (and nothing else).
+#[cfg(unix)]
+fn fake_podman(body: &str) -> (crate::test_support::TestTempDir, std::path::PathBuf) {
+    scripted_tool(&format!(
+        "for a in \"$@\"; do case \"$a\" in *:/specs:*) staging=${{a%%:/specs:*}};; esac; done\n{body}"
+    ))
+}
+
+/// One spec through the daemon step over a fake runtime.
+#[cfg(unix)]
+fn clean_one(program: std::path::PathBuf, name: &str, text: &str) -> SpecCleanerOutcome {
+    ContainerSpecCleaner::with_program("localhost/freshcrab-worker:latest", program).clean(&[
+        SpecFileInput {
+            name: name.to_string(),
+            text: text.to_string(),
+        },
+    ])
+}
+
 #[cfg(unix)]
 #[test]
 fn spec_cleaner_exec_discards_stderr_instead_of_stalling() {
-    // A tool emitting far more than a pipe buffer of stderr
-    // completes: stderr is discarded, never piped unread to
-    // block the tool until the 120s bound.
-    let (_dir, program) = scripted_spec_cleaner("yes x | head -c 300000 >&2\nexit 0");
-    let outcome = run_spec_cleaner(&program, "foo.spec", "Name: foo\n");
-    assert_eq!(outcome, CheckOutcome::Pass);
+    // A container emitting far more than a pipe buffer of
+    // stderr completes: stderr is discarded, never piped
+    // unread to block it until the bound.
+    let (_dir, program) = fake_podman("yes x | head -c 300000 >&2\nexit 0");
+    let outcome = clean_one(program, "foo.spec", "Name: foo\n");
+    assert_eq!(outcome.verdict, CheckOutcome::Pass);
 }
 
 #[cfg(unix)]
 #[test]
 fn spec_cleaner_exec_scrubs_the_environment() {
-    // The tool sees a fixed PATH and a temp-dir HOME, and
-    // none of the daemon's inherited environment (credentials
-    // included): env is cleared except those two.
+    // The podman client sees only the scrubbed runtime
+    // selectors (PATH, HOME/XDG/proxy/config locations it
+    // resolves its own state through) and none of the
+    // daemon's credentials; the container environment is
+    // the argv's explicit HOME=/tmp alone, with host proxy
+    // values kept out by --http-proxy=false (pinned in the
+    // argv test).
     let dir = crate::test_support::test_tempdir().expect("tempdir");
     let dump = dir.path().join("env-dump");
-    let (_script_dir, program) =
-        scripted_spec_cleaner(&format!("env > {}\nexit 0", dump.display()));
-    let outcome = run_spec_cleaner(&program, "foo.spec", "Name: foo\n");
-    assert_eq!(outcome, CheckOutcome::Pass);
+    let (_script_dir, program) = fake_podman(&format!("env > {}\nexit 0", dump.display()));
+    let outcome = clean_one(program, "foo.spec", "Name: foo\n");
+    assert_eq!(outcome.verdict, CheckOutcome::Pass);
     let dumped = std::fs::read_to_string(&dump).expect("env dump");
-    let keys: Vec<&str> = dumped
-        .lines()
-        .filter_map(|line| line.split_once('=').map(|(key, _)| key))
-        .collect();
-    assert!(
-        dumped.contains(&format!("PATH={SPEC_CLEANER_PATH}")),
-        "fixed PATH: {dumped}"
-    );
-    for key in &keys {
+    for line in dumped.lines() {
+        let key = line.split('=').next().unwrap_or_default();
         assert!(
-            matches!(*key, "PATH" | "HOME" | "PWD" | "SHLVL" | "_"),
-            "inherited variable {key} reached spec-cleaner: {dumped}"
-        );
-    }
-    if let Ok(parent_home) = std::env::var("HOME") {
-        assert!(
-            !dumped.contains(&format!("HOME={parent_home}\n")),
-            "daemon HOME reached spec-cleaner: {dumped}"
+            matches!(
+                key,
+                "PATH"
+                    | "HOME"
+                    | "PWD"
+                    | "SHLVL"
+                    | "_"
+                    | "XDG_RUNTIME_DIR"
+                    | "XDG_CONFIG_HOME"
+                    | "XDG_DATA_HOME"
+                    | "HTTP_PROXY"
+                    | "HTTPS_PROXY"
+                    | "NO_PROXY"
+                    | "http_proxy"
+                    | "https_proxy"
+                    | "no_proxy"
+                    | "REGISTRY_AUTH_FILE"
+                    | "DOCKER_CONFIG"
+                    | "DBUS_SESSION_BUS_ADDRESS"
+                    | "CONTAINERS_CONF"
+                    | "CONTAINERS_CONF_OVERRIDE"
+                    | "CONTAINERS_STORAGE_CONF"
+                    | "CONTAINERS_REGISTRIES_CONF"
+                    | "CONTAINERS_POLICY_JSON"
+                    | "PODMAN_CONNECTIONS_CONF"
+                    | "CONTAINER_CONNECTION"
+                    | "CONTAINER_HOST"
+                    | "CONTAINER_SSHKEY"
+                    | "SSH_AUTH_SOCK"
+                    | "STORAGE_DRIVER"
+                    | "STORAGE_OPTS"
+                    | "TMPDIR"
+                    | "SSL_CERT_FILE"
+                    | "SSL_CERT_DIR"
+            ),
+            "inherited variable {key} reached the spec-cleaner container client: {dumped}"
         );
     }
 }
@@ -2915,7 +3140,7 @@ fn rpmcrab_exec_judges_the_json_report_and_scrubs_the_environment() {
     };
     let dir = crate::test_support::test_tempdir().expect("tempdir");
     let dump = dir.path().join("env-dump");
-    let (_script_dir, program) = scripted_spec_cleaner(&format!(
+    let (_script_dir, program) = scripted_tool(&format!(
         "env > {}\nprintf '%s' '{}'\nexit 0",
         dump.display(),
         report(0, 0, 0)
@@ -2936,14 +3161,14 @@ fn rpmcrab_exec_judges_the_json_report_and_scrubs_the_environment() {
         );
     }
     let (_script_dir, program) =
-        scripted_spec_cleaner(&format!("printf '%s' '{}'\nexit 64", report(1, 0, 64)));
+        scripted_tool(&format!("printf '%s' '{}'\nexit 64", report(1, 0, 64)));
     let run = run_rpmcrab(&program, &[]).expect("findings report");
     assert_eq!(run.metrics.findings_error, 1);
     // A fatal per-package error exits 3, dominating the
     // findings exit: parse failures are the leg's Fail
     // verdict, not a tool failure reading Unknown.
     for (errors, parse_failures) in [(0, 1), (2, 1)] {
-        let (_script_dir, program) = scripted_spec_cleaner(&format!(
+        let (_script_dir, program) = scripted_tool(&format!(
             "printf '%s' '{}'\nexit 3",
             report(errors, parse_failures, 3)
         ));
@@ -2965,7 +3190,7 @@ fn rpmcrab_exec_judges_the_json_report_and_scrubs_the_environment() {
         format!("printf '%s' '{}'\nexit 0", report(0, 1, 0)),
         format!("printf '%s' '{}'\nexit 64", report(1, 1, 64)),
     ] {
-        let (_script_dir, program) = scripted_spec_cleaner(&body);
+        let (_script_dir, program) = scripted_tool(&body);
         assert!(run_rpmcrab(&program, &[]).is_err(), "{body}");
     }
 }
@@ -2977,7 +3202,7 @@ fn rpmcrab_exec_drains_an_oversized_report() {
     // drains the rest of stdout: stopping at the bound
     // leaves the tool blocked on a full pipe until the
     // wait bound kills it.
-    let (_script_dir, program) = scripted_spec_cleaner("head -c 70000000 /dev/zero\nexit 0");
+    let (_script_dir, program) = scripted_tool("head -c 70000000 /dev/zero\nexit 0");
     let err = run_rpmcrab(&program, &[]).expect_err("oversized report");
     assert!(err.contains("exceeds"), "{err}");
 }

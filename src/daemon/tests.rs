@@ -576,14 +576,21 @@ fn daemon_startup_budget_check_rejects_only_live_unlimited() {
 }
 
 #[test]
-fn daemon_startup_podman_check_refuses_only_live_container_backends() {
+fn daemon_startup_podman_check_refuses_every_live_agent_backend() {
     let live_dry = DryRun::new(false);
     let testing = Testing::new(false);
     let agent_config = |backend: &str, fallback: bool| {
         let fallback_fields = if fallback {
             "  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  egress_allowlist:\n    - api.example.com\n"
+        } else if backend == "external" {
+            // Handover-only external: image for the daemon
+            // spec-cleaner container plus its grader prefix,
+            // no fallback fields.
+            "  container_image: localhost/freshcrab-worker:latest\n  grader_prefix: skill-changes-review\n"
         } else {
-            ""
+            // Handover-only muse: image for the daemon
+            // spec-cleaner container, no fallback fields.
+            "  container_image: localhost/freshcrab-worker:latest\n"
         };
         load_config_text(&format!(
             "report_only: false\nobserver:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  backend: {backend}\n{fallback_fields}"
@@ -605,10 +612,16 @@ fn daemon_startup_podman_check_refuses_only_live_container_backends() {
     assert!(daemon_startup_podman_check(&reported, &live_dry, &testing, false).is_ok());
     // Testing spawns: live for this check.
     assert!(daemon_startup_podman_check(&opencode, &live_dry, &Testing::new(true), false).is_err());
-    // A handover-only section never spawns; the same
-    // backend with the opencode fallback configured can.
-    let handover = agent_config("muse", false);
-    assert!(daemon_startup_podman_check(&handover, &live_dry, &testing, false).is_ok());
+    // A handover-only section still spawns the daemon
+    // spec-cleaner container at collect: muse and external
+    // refuse without podman exactly like opencode, with or
+    // without the opencode fallback configured.
+    for backend in ["muse", "external"] {
+        let handover = agent_config(backend, false);
+        let err = daemon_startup_podman_check(&handover, &live_dry, &testing, false).unwrap_err();
+        assert!(err.contains("spec-cleaner"), "{backend}: {err}");
+        assert!(daemon_startup_podman_check(&handover, &live_dry, &testing, true).is_ok());
+    }
     let fallback = agent_config("muse", true);
     assert!(daemon_startup_podman_check(&fallback, &live_dry, &testing, false).is_err());
     // No agent section: live mode already refuses dispatch.

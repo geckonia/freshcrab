@@ -116,7 +116,7 @@
 //! or Unknown when no scope was supplied.
 //! `parse-surface` records a note with unknown provenance: the parse evidence
 //! the stamp carries is the `rpmspec` build-cell leg and the
-//! pinned spec-cleaner over every spec in the snapshot, and the
+//! daemon spec-cleaner container over every spec in the snapshot, and the
 //! note claims no parse of every spec in the listing beyond
 //! The `ownership` leg judges a filing that would introduce a
 //! package to Factory: each of the devel package's effective
@@ -1707,7 +1707,7 @@ fn local_spec_version(local: &PackageSnapshot, spec_name: &str) -> Option<String
 /// snapshot read from that listing, the filing target's snapshot
 /// when one exists, and the outcomes the daemon already computed
 /// itself (changelog validation, the OBS build-state read, the
-/// pinned spec-cleaner run). The worker's claimed steps are not
+/// daemon spec-cleaner container run). The worker's claimed steps are not
 /// evidence here: the adversarial leg reads the daemon
 /// grader's bound verdict and the spec-notices leg reads
 /// the daemon rpmcrab run's evidence, both passed as
@@ -1783,7 +1783,7 @@ pub struct DaemonGateEvidence<'a> {
     /// ([`build_gate_outcome`] over the gateway read, or Unknown
     /// when the read failed).
     pub build: CheckOutcome,
-    /// The daemon-run pinned spec-cleaner outcome
+    /// The daemon-run daemon spec-cleaner container outcome
     /// ([`spec_cleaner_outcome`]).
     pub spec_cleaner: CheckOutcome,
     /// The daemon-judged build-cycle outcome
@@ -3070,102 +3070,321 @@ pub fn ownership_outcome(read: &OwnershipRead) -> CheckOutcome {
     }
 }
 
-/// Runs the pinned spec-cleaner over one spec's exact bytes and
-/// judges whether full mode would change it. The daemon image
-/// carries the pinned tool beside the worker tooling; a host
-/// without it reads Unknown, never an attested fallback.
-pub trait SpecCleanerRunner {
-    /// Pass when full-mode spec-cleaner leaves `spec_text`
-    /// byte-identical, Fail when it would rewrite it, Unknown
-    /// when the tool cannot run or errors.
-    fn check(&self, spec_name: &str, spec_text: &str) -> CheckOutcome;
+/// One spec file handed to the daemon spec-cleaner step:
+/// the exact snapshot name and bytes. Typed input is the
+/// whole surface — the step stages only these files, never
+/// a checkout, and no worker variant runs spec-cleaner
+/// itself (container, Muse SSH, and external briefs all
+/// leave cleaning to the daemon).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecFileInput {
+    pub name: String,
+    pub text: String,
 }
 
-/// The system spec-cleaner: `spec-cleaner -i --remove-groups
-/// --suse-copyright` over a temp copy of the exact snapshot spec,
-/// byte-compared after. The spec name is reduced to its file name
-/// inside a fresh temp dir, so a crafted name cannot escape it.
-/// The exec is pinned and scrubbed: only the daemon image's
-/// `/usr/local/bin/spec-cleaner` symlink (the pinned version,
-/// verified in the image build) ever runs — off-image, with
-/// the symlink absent, the leg reads Unknown, never an
-/// unpinned tool resolved through PATH stamping proven. The
-/// environment is cleared except a fixed PATH and a HOME
-/// inside the temp dir, the working directory is the staging
-/// dir, and stdin/stdout/stderr are null, so no
-/// credential-bearing variable, user config, `PYTHON*`
-/// injection, or daemon working directory reaches the tool.
-/// Stderr is discarded, never piped unread: a tool filling an
-/// unread pipe would block until the bound kills it, and the
-/// reason string never uses stderr.
-#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
-pub struct SystemSpecCleaner;
-
-/// The shared system spec-cleaner runner.
-#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
-pub static SYSTEM_SPEC_CLEANER: SystemSpecCleaner = SystemSpecCleaner;
-
-/// The fixed PATH the pinned spec-cleaner resolves and runs
-/// with: the image symlink's directory first, then the system
-/// directories. Never the daemon's inherited PATH.
-#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
-const SPEC_CLEANER_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
-
-/// The pinned spec-cleaner program: the daemon image's
-/// symlink by absolute path, or `None` off-image. There is
-/// no PATH fallback: an unpinned tool's verdict must never
-/// stamp proven.
-#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
-fn spec_cleaner_program() -> Option<std::path::PathBuf> {
-    let pinned = std::path::Path::new("/usr/local/bin/spec-cleaner");
-    pinned.is_file().then(|| pinned.to_path_buf())
+/// One spec file back from the daemon spec-cleaner step:
+/// the cleaned bytes, whether they differ from the input,
+/// and the bounded diff between them (empty when unchanged).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanedSpecFile {
+    pub name: String,
+    pub cleaned: String,
+    pub diff: String,
+    pub changed: bool,
 }
 
-impl SpecCleanerRunner for SystemSpecCleaner {
-    fn check(&self, spec_name: &str, spec_text: &str) -> CheckOutcome {
-        match spec_cleaner_program() {
-            Some(program) => run_spec_cleaner(&program, spec_name, spec_text),
-            None => CheckOutcome::Unknown {
-                reason: "pinned spec-cleaner (/usr/local/bin/spec-cleaner) is absent on this host; off-image the leg is unjudged, never judged by an unpinned tool".to_string(),
-            },
+/// The daemon spec-cleaner step's result: the cleaned files
+/// and the gate verdict over them. Pass when full-mode
+/// spec-cleaner leaves every spec byte-identical, Fail when
+/// it would rewrite one (the reason names the first
+/// difference and carries the bounded cleaned diff, so a
+/// re-spawned worker applies the daemon's diff whole), and
+/// Unknown when the step cannot run — no image, no podman,
+/// a container failure — never a host tool or an attested
+/// fallback. `files` is empty on Unknown: no partial cleaned
+/// claim rides beside an unjudged verdict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecCleanerOutcome {
+    pub files: Vec<CleanedSpecFile>,
+    pub verdict: CheckOutcome,
+}
+
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+impl SpecCleanerOutcome {
+    fn unknown(reason: String) -> Self {
+        SpecCleanerOutcome {
+            files: Vec::new(),
+            verdict: CheckOutcome::Unknown { reason },
         }
     }
 }
 
-/// One spec-cleaner run over `spec_text` staged under
-/// `spec_name`'s file name in a fresh temp dir, judged by byte
-/// comparison. Split from [`SystemSpecCleaner`] so tests drive
-/// the exec shape (stderr, environment) with a scripted tool.
+/// The daemon spec-cleaner step: typed spec files in,
+/// cleaned files plus diff and verdict out.
+pub trait SpecCleanerRunner {
+    fn clean(&self, specs: &[SpecFileInput]) -> SpecCleanerOutcome;
+}
+
+/// No daemon spec-cleaner step configured: Unknown, never a
+/// host spec-cleaner, a version check, or a worker claim.
 #[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
-fn run_spec_cleaner(program: &std::path::Path, spec_name: &str, spec_text: &str) -> CheckOutcome {
-    let Some(file_name) = std::path::Path::new(spec_name)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| is_spec_file(name))
-    else {
-        return CheckOutcome::Unknown {
-            reason: format!("spec name {spec_name:?} names no spec file"),
+pub struct UnavailableSpecCleaner {
+    pub reason: std::borrow::Cow<'static, str>,
+}
+
+impl SpecCleanerRunner for UnavailableSpecCleaner {
+    fn clean(&self, _specs: &[SpecFileInput]) -> SpecCleanerOutcome {
+        SpecCleanerOutcome::unknown(self.reason.clone().into_owned())
+    }
+}
+
+/// The shared unavailable spec-cleaner runner: production
+/// starts here until the pipeline wires the container step
+/// from the agent config, like the daemon grader.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+pub static UNAVAILABLE_SPEC_CLEANER: UnavailableSpecCleaner = UnavailableSpecCleaner {
+    reason: std::borrow::Cow::Borrowed(
+        "daemon spec-cleaner step unavailable: no container image is configured for it, so the leg is unjudged, never judged by a host tool",
+    ),
+};
+
+/// The fixed PATH the daemon's container runtime resolves
+/// and runs with. Never the daemon's inherited PATH.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+const SPEC_CLEANER_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+
+/// The mount point of the spec staging dir inside the
+/// spec-cleaner container: the typed spec files are the
+/// only writable path and the only mount.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+const SPEC_CLEANER_MOUNT: &str = "/specs";
+
+/// How long one daemon spec-cleaner container run may take:
+/// a hung container is Unknown, never a wedged gate.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+const SPEC_CLEANER_TIMEOUT_SECS: u64 = 120;
+
+/// The largest cleaned spec the step reads back: generous
+/// beside any real spec, bounded against a container
+/// filling the staging mount.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+const SPEC_CLEANER_MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The `podman run` argv for one daemon spec-cleaner step,
+/// as a pure function so the isolation shape is pinned by a
+/// unit test: removed on exit, named (so a timeout can
+/// force-remove it), `--pull=never` (the configured image
+/// must already exist daemon-side; the step never reaches a
+/// registry), no network, no host proxy environment copied
+/// in, no capabilities, no new privileges, bounded pids and
+/// memory, a read-only root filesystem with tmpfs scratch,
+/// one read-write mount holding only the typed spec files,
+/// `HOME` on the tmpfs, then the image spec-cleaner by
+/// absolute path in full mode over the spec names. No
+/// checkout mount, no credential, config, or socket mount,
+/// and no host spec-cleaner or version check anywhere in
+/// the shape.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+pub fn spec_cleaner_container_argv(
+    image: &str,
+    staging: &std::path::Path,
+    run_as: &str,
+    container_name: &str,
+    spec_names: &[String],
+) -> Vec<String> {
+    let mut argv: Vec<String> = [
+        "run",
+        "--rm",
+        "--pull=never",
+        "--name",
+        container_name,
+        "--user",
+        run_as,
+        // Rootless mapping: keep-id makes the container uid
+        // the staging owner, so the cleaned specs stay
+        // writable and daemon-owned.
+        "--userns=keep-id",
+        "--network=none",
+        // Podman copies host proxy variables into the
+        // container by default; they can carry credentials
+        // and must never cross into the cleaner.
+        "--http-proxy=false",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--pids-limit=256",
+        "--memory=2g",
+        "--read-only",
+        "--tmpfs=/tmp:rw,nosuid,nodev,size=256m",
+        "--tmpfs=/var/tmp:rw,nosuid,nodev,size=64m",
+        "-v",
+    ]
+    .iter()
+    .map(|arg| arg.to_string())
+    .collect();
+    argv.push(format!("{}:{SPEC_CLEANER_MOUNT}:rw,Z", staging.display()));
+    argv.extend(
+        [
+            "-w",
+            SPEC_CLEANER_MOUNT,
+            "-e",
+            "HOME=/tmp",
+            "--entrypoint",
+            "/usr/local/bin/spec-cleaner",
+            image,
+            "-i",
+            "--remove-groups",
+            "--suse-copyright",
+        ]
+        .iter()
+        .map(|arg| arg.to_string()),
+    );
+    // `./` prefix: a spec name spelling an option
+    // (`-foo.spec`) is a file argument, never a flag.
+    argv.extend(spec_names.iter().map(|name| format!("./{name}")));
+    argv
+}
+
+/// The daemon spec-cleaner step in the configured container
+/// image: the daemon stages the typed spec files alone in a
+/// fresh temp dir, runs the image's daemon spec-cleaner container
+/// over them in the isolated container
+/// ([`spec_cleaner_container_argv`]), and reads the cleaned
+/// files back. The worker never runs spec-cleaner — not in
+/// its container, not over SSH, not in a watcher container —
+/// and no host tool or version check stands in for the
+/// image: an empty image, a missing podman, or a failed
+/// container reads Unknown.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+pub struct ContainerSpecCleaner {
+    image: String,
+    program: std::path::PathBuf,
+}
+
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+impl ContainerSpecCleaner {
+    pub fn new(image: impl Into<String>) -> Self {
+        ContainerSpecCleaner {
+            image: image.into(),
+            program: std::path::PathBuf::from("podman"),
+        }
+    }
+
+    /// The same step over a scripted container runtime, so
+    /// tests drive the exec shape (staging, argv, cleaned
+    /// output) without a real image.
+    #[cfg(test)]
+    pub(crate) fn with_program(image: impl Into<String>, program: std::path::PathBuf) -> Self {
+        ContainerSpecCleaner {
+            image: image.into(),
+            program,
+        }
+    }
+}
+
+impl SpecCleanerRunner for ContainerSpecCleaner {
+    fn clean(&self, specs: &[SpecFileInput]) -> SpecCleanerOutcome {
+        run_container_spec_cleaner(&self.program, &self.image, specs)
+    }
+}
+
+/// A process-unique spec-cleaner container name, so a
+/// timeout force-removes exactly the container it started.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+fn spec_cleaner_container_name() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("freshcrab-spec-cleaner-{}-{n}", std::process::id())
+}
+
+/// One daemon spec-cleaner container run over `specs`,
+/// judged by byte comparison. Split from
+/// [`ContainerSpecCleaner`] so tests drive it with a fake
+/// container runtime.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+fn run_container_spec_cleaner(
+    program: &std::path::Path,
+    image: &str,
+    specs: &[SpecFileInput],
+) -> SpecCleanerOutcome {
+    if image.trim().is_empty() {
+        return SpecCleanerOutcome::unknown(
+            "daemon spec-cleaner step unavailable: no container image is configured for it, so the leg is unjudged, never judged by a host tool"
+                .to_string(),
+        );
+    }
+    if image.starts_with('-') || image.chars().any(char::is_whitespace) {
+        return SpecCleanerOutcome::unknown(format!(
+            "daemon spec-cleaner container image {image:?} is not a plain image name; the leg is unjudged"
+        ));
+    }
+    if specs.is_empty() {
+        return SpecCleanerOutcome::unknown(
+            "no spec files handed to the daemon spec-cleaner step".to_string(),
+        );
+    }
+    // Every input names one plain spec file: a path, a
+    // non-spec name, or a duplicate refuses the whole step
+    // Unknown rather than staging a crafted name outside
+    // the staging dir or silently dropping a spec.
+    let mut names: Vec<String> = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let plain = std::path::Path::new(&spec.name)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| *name == spec.name && is_spec_file(name));
+        let Some(name) = plain else {
+            return SpecCleanerOutcome::unknown(format!(
+                "spec name {:?} names no plain spec file",
+                spec.name
+            ));
         };
-    };
-    let dir = match tempfile::tempdir().map_err(|e| CheckOutcome::Unknown {
-        reason: format!("cannot stage spec for spec-cleaner: {e}"),
+        if names.iter().any(|seen| seen == name) {
+            return SpecCleanerOutcome::unknown(format!(
+                "duplicate spec file {name:?} handed to the daemon spec-cleaner step"
+            ));
+        }
+        names.push(name.to_string());
+    }
+    let dir = match tempfile::tempdir().map_err(|e| {
+        SpecCleanerOutcome::unknown(format!(
+            "cannot stage specs for the daemon spec-cleaner step: {e}"
+        ))
     }) {
         Ok(dir) => dir,
         Err(outcome) => return outcome,
     };
-    let path = dir.path().join(file_name);
-    if let Err(err) = std::fs::write(&path, spec_text) {
-        return CheckOutcome::Unknown {
-            reason: format!("cannot stage spec for spec-cleaner: {err}"),
-        };
+    for spec in specs {
+        if let Err(err) = std::fs::write(dir.path().join(&spec.name), &spec.text) {
+            return SpecCleanerOutcome::unknown(format!(
+                "cannot stage specs for the daemon spec-cleaner step: {err}"
+            ));
+        }
     }
-    let mut child = match std::process::Command::new(program)
-        .args(["-i", "--remove-groups", "--suse-copyright"])
-        .arg(&path)
+    #[cfg(unix)]
+    let run_as = {
+        use std::os::unix::fs::MetadataExt as _;
+        match std::fs::metadata(dir.path()) {
+            Ok(meta) => format!("{}:{}", meta.uid(), meta.gid()),
+            Err(_) => "1000:1000".to_string(),
+        }
+    };
+    #[cfg(not(unix))]
+    let run_as = "1000:1000".to_string();
+    let container_name = spec_cleaner_container_name();
+    let argv = spec_cleaner_container_argv(image, dir.path(), &run_as, &container_name, &names);
+    let mut command = std::process::Command::new(program);
+    // The podman client keeps only the runtime/config
+    // selectors it resolves its own state through; daemon
+    // credentials never ride into the child, and the
+    // container environment is the argv's explicit HOME
+    // alone (`--http-proxy=false` keeps host proxy values
+    // out). Stdin/stdout/stderr are null: stderr is
+    // discarded, never piped unread to stall the container
+    // on a full pipe, and no reason string uses it.
+    crate::live_executor::scrub_child_env(&mut command);
+    let mut child = match command
+        .args(&argv)
         .current_dir(dir.path())
-        .env_clear()
-        .env("PATH", SPEC_CLEANER_PATH)
-        .env("HOME", dir.path())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -3173,13 +3392,13 @@ fn run_spec_cleaner(program: &std::path::Path, spec_name: &str, spec_text: &str)
     {
         Ok(child) => child,
         Err(err) => {
-            return CheckOutcome::Unknown {
-                reason: format!("pinned spec-cleaner cannot run on this host: {err}"),
-            };
+            return SpecCleanerOutcome::unknown(format!(
+                "daemon spec-cleaner container cannot start (podman unavailable?): {err}"
+            ));
         }
     };
-    // Bounded wait: a hung tool is Unknown, never a wedged gate.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(SPEC_CLEANER_TIMEOUT_SECS);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -3187,45 +3406,201 @@ fn run_spec_cleaner(program: &std::path::Path, spec_name: &str, spec_text: &str)
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             Ok(None) => {
+                // Kill the client and force-remove the named
+                // container: killing podman alone can leave
+                // the cleaner running past the bound.
                 let _ = child.kill();
                 let _ = child.wait();
-                return CheckOutcome::Unknown {
-                    reason: "pinned spec-cleaner did not finish within 120s".to_string(),
-                };
+                let mut remove = std::process::Command::new(program);
+                crate::live_executor::scrub_child_env(&mut remove);
+                if let Ok(mut remove_child) = remove
+                    .args(["rm", "--force", &container_name])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    // Bounded like the run itself: a wedged
+                    // runtime must not wedge the gate on the
+                    // cleanup either.
+                    let remove_deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    loop {
+                        match remove_child.try_wait() {
+                            Ok(Some(_)) => break,
+                            Ok(None) if std::time::Instant::now() < remove_deadline => {
+                                std::thread::sleep(std::time::Duration::from_millis(50));
+                            }
+                            _ => {
+                                let _ = remove_child.kill();
+                                let _ = remove_child.wait();
+                                break;
+                            }
+                        }
+                    }
+                }
+                return SpecCleanerOutcome::unknown(format!(
+                    "daemon spec-cleaner container did not finish within {SPEC_CLEANER_TIMEOUT_SECS}s"
+                ));
             }
             Err(err) => {
-                return CheckOutcome::Unknown {
-                    reason: format!("pinned spec-cleaner wait failed: {err}"),
-                };
+                return SpecCleanerOutcome::unknown(format!(
+                    "daemon spec-cleaner container wait failed: {err}"
+                ));
             }
         }
     };
     if !status.success() {
-        return CheckOutcome::Unknown {
-            reason: format!("pinned spec-cleaner exited {status} on the branch spec"),
-        };
+        return SpecCleanerOutcome::unknown(format!(
+            "daemon spec-cleaner container exited {status} on the branch specs (image {image:?} absent or the cleaner failed; the leg is unjudged, never judged by a host tool)"
+        ));
     }
-    match std::fs::read_to_string(&path) {
-        Ok(cleaned) if cleaned == spec_text => CheckOutcome::Pass,
-        Ok(cleaned) => CheckOutcome::Fail {
-            reason: format!(
-                "daemon-run spec-cleaner full mode would rewrite the branch spec ({})",
-                spec_cleaner_first_difference(spec_text, &cleaned)
-            ),
-        },
-        Err(err) => CheckOutcome::Unknown {
-            reason: format!("cannot read spec-cleaner output: {err}"),
-        },
+    let mut files = Vec::with_capacity(specs.len());
+    for spec in specs {
+        // The staging mount is container-writable: a cleaned
+        // spec swapped for a symlink (or grown without
+        // bound) is refused Unknown, never read through to a
+        // host path or into an unbounded allocation.
+        let staged = dir.path().join(&spec.name);
+        match std::fs::symlink_metadata(&staged) {
+            Ok(meta)
+                if meta.file_type().is_file() && meta.len() <= SPEC_CLEANER_MAX_OUTPUT_BYTES => {}
+            Ok(_) => {
+                return SpecCleanerOutcome::unknown(format!(
+                    "daemon spec-cleaner output for {:?} is not a bounded regular file; the leg is unjudged",
+                    spec.name
+                ));
+            }
+            Err(err) => {
+                return SpecCleanerOutcome::unknown(format!(
+                    "cannot read daemon spec-cleaner output for {:?}: {err}",
+                    spec.name
+                ));
+            }
+        }
+        match std::fs::read_to_string(&staged) {
+            Ok(cleaned) => {
+                let changed = cleaned != spec.text;
+                let diff = if changed {
+                    spec_cleaner_diff(&spec.name, &spec.text, &cleaned)
+                } else {
+                    String::new()
+                };
+                files.push(CleanedSpecFile {
+                    name: spec.name.clone(),
+                    cleaned,
+                    diff,
+                    changed,
+                });
+            }
+            Err(err) => {
+                return SpecCleanerOutcome::unknown(format!(
+                    "cannot read daemon spec-cleaner output for {:?}: {err}",
+                    spec.name
+                ));
+            }
+        }
     }
+    let verdict = match files.iter().find(|file| file.changed) {
+        None => CheckOutcome::Pass,
+        Some(file) => {
+            let original = specs
+                .iter()
+                .find(|spec| spec.name == file.name)
+                .map(|spec| spec.text.as_str())
+                .unwrap_or_default();
+            CheckOutcome::Fail {
+                reason: format!(
+                    "daemon spec-cleaner container would rewrite {} ({}); apply the daemon cleaned diff whole, never hand-pick it:\n{}",
+                    file.name,
+                    spec_cleaner_first_difference(original, &file.cleaned),
+                    bounded_reason_diff(&file.diff),
+                ),
+            }
+        }
+    };
+    SpecCleanerOutcome { files, verdict }
 }
 
-/// The first line the pinned spec-cleaner would add, drop,
-/// or change, for the Fail reason: a refusal naming only
-/// "would rewrite" leaves the worker unable to see the
-/// lines its own tool version never inserted. Each side is
+/// The bounded diff between a spec and its cleaned form:
+/// common leading/trailing lines trimmed, the changed block
+/// as `-`/`+` lines under a unified header. Bounded so one
+/// rewritten spec cannot mint an outcome as large as the
+/// spec; the cleaned text itself rides beside it in
+/// [`CleanedSpecFile::cleaned`].
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+fn spec_cleaner_diff(name: &str, original: &str, cleaned: &str) -> String {
+    const MAX_DIFF_CHARS: usize = 16_384;
+    let before: Vec<&str> = original.lines().collect();
+    let after: Vec<&str> = cleaned.lines().collect();
+    let mut start = 0;
+    while start < before.len() && start < after.len() && before[start] == after[start] {
+        start += 1;
+    }
+    let mut before_end = before.len();
+    let mut after_end = after.len();
+    while before_end > start && after_end > start && before[before_end - 1] == after[after_end - 1]
+    {
+        before_end -= 1;
+        after_end -= 1;
+    }
+    let mut diff = format!(
+        "--- a/{name}\n+++ b/{name}\n@@ -{},{} +{},{} @@\n",
+        start + 1,
+        before_end - start,
+        start + 1,
+        after_end - start,
+    );
+    for line in &before[start..before_end] {
+        diff.push('-');
+        diff.push_str(line);
+        diff.push('\n');
+    }
+    for line in &after[start..after_end] {
+        diff.push('+');
+        diff.push_str(line);
+        diff.push('\n');
+    }
+    if before[start..before_end].is_empty() && after[start..after_end].is_empty() {
+        diff.push_str("(trailing newline or line endings only)\n");
+    }
+    if diff.chars().count() > MAX_DIFF_CHARS {
+        let head: String = diff.chars().take(MAX_DIFF_CHARS).collect();
+        return format!("{head}... (diff truncated)\n");
+    }
+    diff
+}
+
+/// The cleaned diff as it rides in a Fail reason: bounded
+/// tighter than the typed diff (the reason flows into the
+/// handoff record a re-spawned worker reads) and control
+/// characters escaped, never raw into the reason.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+fn bounded_reason_diff(diff: &str) -> String {
+    const MAX_REASON_DIFF_CHARS: usize = 1_200;
+    let mut out = String::new();
+    for ch in diff.chars() {
+        match ch {
+            '\n' | '\t' => out.push(ch),
+            ch if ch.is_control() => out.extend(ch.escape_debug()),
+            ch => out.push(ch),
+        }
+        if out.chars().count() > MAX_REASON_DIFF_CHARS {
+            let head: String = out.chars().take(MAX_REASON_DIFF_CHARS).collect();
+            return format!("{head}... (diff truncated)");
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// The first line spec-cleaner would add, drop, or change,
+/// for the Fail reason: a refusal naming only "would
+/// rewrite" leaves the worker unable to see the lines at
+/// issue. Each side is
 /// bounded, so one long line cannot mint a reason as large
 /// as the spec; control characters ride escaped, never raw
 /// into the reason.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 fn spec_cleaner_first_difference(original: &str, cleaned: &str) -> String {
     fn bounded(line: &str) -> String {
         const MAX_LINE_CHARS: usize = 120;
@@ -3268,12 +3643,13 @@ fn spec_cleaner_first_difference(original: &str, cleaned: &str) -> String {
     }
 }
 
-/// The spec-cleaner family outcome over the verified snapshot:
-/// every spec in the snapshot judged by `runner` — a multi-spec
-/// package's second spec is cleaned or the family does not
-/// pass. Fail when any spec would be rewritten (a proven red
-/// on exact bytes), else Unknown when any spec cannot be
-/// judged, else Pass. No snapshot or no spec is Unknown.
+/// The spec-cleaner family outcome over the verified
+/// snapshot: every spec in the snapshot handed to the
+/// daemon step in one typed run — a multi-spec package's
+/// second spec is cleaned or the family does not pass.
+/// Fail when any spec would be rewritten (a proven red on
+/// exact bytes), else Unknown when the step cannot judge,
+/// else Pass. No snapshot or no spec is Unknown.
 pub fn spec_cleaner_outcome(
     runner: &dyn SpecCleanerRunner,
     local: Option<&PackageSnapshot>,
@@ -3283,29 +3659,21 @@ pub fn spec_cleaner_outcome(
             reason: "no verified branch snapshot to clean".to_string(),
         };
     };
-    let mut specs = local
+    let specs: Vec<SpecFileInput> = local
         .files
         .iter()
         .filter(|(name, _)| is_spec_file(name))
-        .peekable();
-    if specs.peek().is_none() {
+        .map(|(name, text)| SpecFileInput {
+            name: name.clone(),
+            text: text.clone(),
+        })
+        .collect();
+    if specs.is_empty() {
         return CheckOutcome::Unknown {
             reason: "branch snapshot carries no spec to clean".to_string(),
         };
     }
-    let mut unknown: Option<CheckOutcome> = None;
-    for (name, text) in specs {
-        match runner.check(name, text) {
-            CheckOutcome::Pass => {}
-            fail @ CheckOutcome::Fail { .. } => return fail,
-            other => {
-                if unknown.is_none() {
-                    unknown = Some(other);
-                }
-            }
-        }
-    }
-    unknown.unwrap_or(CheckOutcome::Pass)
+    runner.clean(&specs).verdict
 }
 
 /// One built binary's ABI surface: its package name, the
@@ -4004,7 +4372,7 @@ pub fn daemon_gate_outcomes(
     // no daemon parse scan judges every spec in the listing,
     // so the leg claims no proof however whole the verified
     // snapshot read was. The parse evidence is the rpmspec
-    // build-cell leg and the pinned spec-cleaner leg.
+    // build-cell leg and the daemon spec-cleaner container leg.
     let parse_surface = GateOutcome::unknown(
         GateCheck::ParseSurface,
         CheckOutcome::Note {

@@ -227,7 +227,7 @@ pub struct CompletionFile {
     pub run_id: String,
     /// The package name.
     pub package: String,
-    /// The six steps the agent attests it ran.
+    /// The five steps the agent attests it ran.
     pub steps: CompletedSteps,
     /// The tree key from step 7 (gate.sh `key()`).
     pub gate_stamp_tree: String,

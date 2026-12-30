@@ -3418,9 +3418,15 @@ fn run_forged_claim_rewriting_spec_cleaner_escalates() {
     // test-support clean default never decides here.
     struct RewritingCleaner;
     impl SpecCleanerRunner for RewritingCleaner {
-        fn check(&self, _spec_name: &str, _spec_text: &str) -> CheckOutcome {
-            CheckOutcome::Fail {
-                reason: "would rewrite".to_string(),
+        fn clean(
+            &self,
+            _specs: &[crate::gates::SpecFileInput],
+        ) -> crate::gates::SpecCleanerOutcome {
+            crate::gates::SpecCleanerOutcome {
+                files: Vec::new(),
+                verdict: CheckOutcome::Fail {
+                    reason: "would rewrite".to_string(),
+                },
             }
         }
     }
@@ -11137,7 +11143,7 @@ fn collect_rejects_incomplete_steps() {
             // identifier, not a secret; the contains() check
             // already proves the point.
             assert!(
-                reason.contains("all six steps"),
+                reason.contains("all five steps"),
                 "collect must escalate on incomplete steps"
             );
         }
@@ -12366,7 +12372,7 @@ fn muse_completion_json() -> serde_json::Value {
     serde_json::json!({
         "run_id": "muse-run-1",
         "package": "foo",
-        "steps": {"branch": true, "bump": true, "spec_cleaner": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true},
+        "steps": {"branch": true, "bump": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true},
         "gate_stamp_tree": "abc123",
         "gate_stamp_source_revs": {},
         "gate_stamp_gitea_head_sha": null,
@@ -12524,7 +12530,7 @@ fn muse_proof_failure_and_merge_agree_across_cases() {
     assert!(!muse_completion_proven(&partial, Some(&go)));
     match merge_muse_verdict(&partial, Some(&go)) {
         MuseVerdictMerge::Escalated { reason, verdict } => {
-            assert_eq!(reason, "completion does not attest all six steps");
+            assert_eq!(reason, "completion does not attest all five steps");
             assert_eq!(verdict, None);
         }
         other => panic!("expected Escalated, got {other:?}"),
@@ -12604,6 +12610,12 @@ fn stable_merge_escalation_reason_strips_worker_controlled_values() {
     assert_eq!(
         stable_merge_escalation_reason("completion carries its own verdict"),
         "completion carries its own verdict"
+    );
+    // The five-step reason (cleaning is daemon-side now)
+    // keeps the pre-existing six-step fingerprint class.
+    assert_eq!(
+        stable_merge_escalation_reason("completion does not attest all five steps"),
+        "completion does not attest all six steps"
     );
     assert_eq!(
         stable_merge_escalation_reason("completion does not attest all six steps"),

@@ -1075,21 +1075,23 @@ pub(crate) fn daemon_startup_budget_check(
     observer.require_finite_for_live(live)
 }
 
-/// The daemon startup podman check: a live run whose agent
-/// section can spawn containers (a container-bearing backend,
-/// or a handover backend with the opencode fallback/grader
-/// configured) refuses startup when no `podman` binary
-/// resolves, naming the prerequisite. The quadlet deployment
-/// is the shape this refuses: its image ships no Podman
-/// binary and its units provide no runtime endpoint, and
-/// mounting the host runtime socket into the daemon would
-/// hand a daemon compromise host container control, so live
-/// opencode workers are explicitly unsupported there — a
-/// handover backend, report-only/dry-run, or a daemon where
-/// Podman is available to the daemon process are the
-/// supported shapes. Kill switch, dry-run and report-only
-/// never spawn and are exempt, like the budget check;
-/// testing spawns and is live here. Extracted from
+/// The daemon startup podman check: a live run with an
+/// agent section refuses startup when no `podman` binary
+/// resolves, naming the prerequisite. Every backend spawns
+/// containers daemon-side — opencode/auto the worker, and
+/// every backend the isolated spec-cleaner container at
+/// collect (no worker variant cleans, and no host tool
+/// stands in) — so a handover-only section is no exemption.
+/// The quadlet deployment is the shape this refuses: its
+/// image ships no Podman binary and its units provide no
+/// runtime endpoint, and mounting the host runtime socket
+/// into the daemon would hand a daemon compromise host
+/// container control, so live agent work is explicitly
+/// unsupported there — report-only/dry-run, or a daemon
+/// where Podman is available to the daemon process, are
+/// the supported shapes. Kill switch, dry-run and
+/// report-only never spawn and are exempt, like the budget
+/// check; testing spawns and is live here. Extracted from
 /// `run_daemon` so the mode/backend split is testable
 /// without starting the daemon.
 pub(crate) fn daemon_startup_podman_check(
@@ -1104,11 +1106,8 @@ pub(crate) fn daemon_startup_podman_check(
     let Some(agent) = &config.agent else {
         return Ok(());
     };
-    if !(agent.backend.container_bearing() || agent.opencode_configured()) {
-        return Ok(());
-    }
     Err(format!(
-        "agent backend {} spawns worker containers with podman, but no podman binary resolves on PATH: live opencode workers are unsupported in this deployment (the quadlet image ships no Podman binary and no runtime endpoint, and the host runtime socket is not mounted into the daemon); use a handover backend (muse/external), report-only or dry-run, or run the daemon where Podman is available to the daemon process",
+        "agent backend {} spawns daemon containers with podman (the isolated spec-cleaner container on every backend, the worker container on opencode/auto), but no podman binary resolves on PATH: live agent work is unsupported in this deployment (the quadlet image ships no Podman binary and no runtime endpoint, and the host runtime socket is not mounted into the daemon); use report-only or dry-run, or run the daemon where Podman is available to the daemon process",
         agent.backend.as_str()
     ))
 }

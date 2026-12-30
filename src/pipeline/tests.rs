@@ -1852,14 +1852,13 @@ fn muse_backend_down_ignores_claimed_handover() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A valid `backend: muse` section: blank model, image
-/// and workdir by design — the Muse backend runs no container
-/// and prices nothing.
+/// A valid `backend: muse` section: blank model and workdir,
+/// container image set for the daemon spec-cleaner step.
 fn muse_agent() -> AgentSettings {
     AgentSettings {
         command: "fake-agent".to_string(),
         model: String::new(),
-        container_image: String::new(),
+        container_image: "localhost/freshcrab-worker:latest".to_string(),
         workdir_root: String::new(),
         max_run_secs: 6 * 60 * 60,
         backend: AgentBackend::Muse,

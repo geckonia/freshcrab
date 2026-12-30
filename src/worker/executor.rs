@@ -309,10 +309,11 @@ pub struct Worker<'a> {
     /// metric-free, so the existing `Worker::new` call sites
     /// don't change.
     pub(crate) metrics: Option<&'a Metrics>,
-    /// The daemon spec-cleaner runner for the gate's spec legs:
-    /// the pinned system tool in production, a clean test double
-    /// under test support, an injected runner in forged-claim
-    /// probes. Never the worker's attested step.
+    /// The daemon spec-cleaner step for the gate's spec legs:
+    /// the isolated container step the pipeline wires from the
+    /// agent config in production, a clean test double under
+    /// test support, an injected runner in forged-claim
+    /// probes. Never a worker step or attestation.
     pub(crate) spec_cleaner: &'a dyn SpecCleanerRunner,
     /// The daemon rpmcrab runner for the spec-notices leg:
     /// the pinned system tool in production, a clean test
@@ -447,7 +448,7 @@ impl<'a> Worker<'a> {
             #[cfg(any(test, feature = "test-support"))]
             spec_cleaner: &crate::test_support::CLEAN_SPEC_CLEANER,
             #[cfg(not(any(test, feature = "test-support")))]
-            spec_cleaner: &crate::gates::SYSTEM_SPEC_CLEANER,
+            spec_cleaner: &crate::gates::UNAVAILABLE_SPEC_CLEANER,
             #[cfg(any(test, feature = "test-support"))]
             rpmcrab: &crate::test_support::CLEAN_RPMCRAB,
             #[cfg(not(any(test, feature = "test-support")))]
@@ -487,8 +488,10 @@ impl<'a> Worker<'a> {
         self
     }
 
-    /// Attach the daemon spec-cleaner runner: a builder, so the
-    /// existing `Worker::new` call sites don't change.
+    /// Attach the daemon spec-cleaner step: a builder, so the
+    /// existing `Worker::new` call sites don't change. The
+    /// pipeline wires the container step from the agent
+    /// config; forged-claim probes inject a rewriting runner.
     pub fn with_spec_cleaner_runner(mut self, runner: &'a dyn SpecCleanerRunner) -> Self {
         self.spec_cleaner = runner;
         self
@@ -885,7 +888,7 @@ impl<'a> Worker<'a> {
             return self.escalate(
                 entry,
                 "collect",
-                "completion does not attest all six steps".to_string(),
+                "completion does not attest all five steps".to_string(),
                 Some(completion.branch_project.as_str()),
             );
         }
@@ -2416,7 +2419,7 @@ impl<'a> Worker<'a> {
     /// [`daemon_gate_outcomes`]: a check reads Pass only on
     /// evidence the daemon computed itself from the exact tree —
     /// the expanded listing view, the hash-verified snapshot of
-    /// every spec/changes in it, the pinned spec-cleaner, the
+    /// every spec/changes in it, the daemon spec-cleaner container, the
     /// OBS build-state read. The adversarial leg is the
     /// daemon-run grader's bound verdict over the exact tree
     /// (unavailable reads Unknown, never an attested fallback);
@@ -2760,7 +2763,7 @@ impl<'a> Worker<'a> {
         // with the shared evidence discipline — the devel
         // subset for a Factory submission, the specified
         // repository only for a maintenance filing — the
-        // spec legs run the pinned spec-cleaner over the
+        // spec legs run the daemon spec-cleaner container over the
         // verified snapshot, and the typed validators judge
         // the exact listing. The spec-notices leg is the
         // daemon's own rpmcrab run over the built RPMs it

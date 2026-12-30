@@ -295,8 +295,8 @@ impl CompletedEvidence {
 }
 
 /// The update steps an executor attests it performed (see
-/// [`Execution::Completed`]): branch, bump, spec-cleaner, OBS
-/// build, rpmcrab, and the adversarial audit — the step list the
+/// [`Execution::Completed`]): branch, bump, OBS build,
+/// rpmcrab, and the adversarial audit — the step list the
 /// [`UpdateExecutor`] trait promises. The claim decides only
 /// the attested skill-scripts leg (branch+bump steps): the
 /// adversarial leg is the daemon-run grader's bound verdict
@@ -311,9 +311,10 @@ pub struct CompletedSteps {
     pub branch: bool,
     /// The bump step ran (version bump + sources + services).
     pub bump: bool,
-    /// The spec-cleaner step ran (full-mode clean + header,
-    /// comments, patch tags).
-    pub spec_cleaner: bool,
+    // No spec-cleaner attestation: cleaning is a daemon step
+    // in an isolated container, never a worker step, so a
+    // completion attesting it would be a false claim. The
+    // gate leg reads the daemon step's verdict alone.
     /// The OBS build ran (`%prep` + the build itself).
     pub obs_build: bool,
     /// The rpmcrab step ran (spec notices).
@@ -329,7 +330,6 @@ impl CompletedSteps {
         Self {
             branch: true,
             bump: true,
-            spec_cleaner: true,
             obs_build: true,
             rpmcrab: true,
             adversarial_audit: true,
@@ -1174,7 +1174,7 @@ pub enum MuseProofFailure {
     /// The completion carries its own verdict — the worker never
     /// writes its own.
     OwnVerdict,
-    /// The completion does not attest all six steps.
+    /// The completion does not attest all five steps.
     UnattestedSteps,
     /// No verdict sidecar yet — the run stays parked until the
     /// delegate grades it.
@@ -1501,7 +1501,7 @@ pub fn merge_handover_verdict(
                 verdict: None,
             },
             MuseProofFailure::UnattestedSteps => MuseVerdictMerge::Escalated {
-                reason: "completion does not attest all six steps".to_string(),
+                reason: "completion does not attest all five steps".to_string(),
                 verdict: None,
             },
             MuseProofFailure::MissingSidecar => MuseVerdictMerge::Parked,
@@ -1597,6 +1597,10 @@ pub fn merge_muse_verdict(
 /// deliberately given a class. The no-binding reason maps to
 /// one class for every backend: the backend is bounded, and
 /// the fingerprint must not mint one class per backend name.
+/// The unattested-steps reason maps to its pre-existing
+/// six-step class: cleaning left the attested set (it is a
+/// daemon step), so the reason now says five, but in-flight
+/// retry fingerprints keep matching the old class.
 pub(crate) fn stable_merge_escalation_reason(reason: &str) -> String {
     if let Some(rest) = reason.strip_prefix("verdict grader ") {
         if rest.ends_with(" is not the OCR delegate for this run") {
@@ -1609,6 +1613,9 @@ pub(crate) fn stable_merge_escalation_reason(reason: &str) -> String {
     }
     if reason.starts_with("verdict grades tree ") {
         return "verdict grades a different tree than the completion".to_string();
+    }
+    if reason == "completion does not attest all five steps" {
+        return "completion does not attest all six steps".to_string();
     }
     if reason
         .strip_prefix("backend ")
@@ -1709,7 +1716,7 @@ pub(crate) fn ocr_no_go_evidence(verdict: &OcrVerdict) -> String {
     out
 }
 
-/// Executes the update steps for a plan (branch, bump, spec-cleaner,
+/// Executes the update steps for a plan (branch, bump,
 /// OBS build, rpmcrab, adversarial audit). The SR is filed only after
 /// the executor reports [`Execution::Completed`], with the steps it
 /// performed and the OCR verdict it reported for the exact final diff
@@ -3556,7 +3563,7 @@ pub(crate) fn ensure_specified_repository(
 }
 
 /// The shipped executor: in dry-run it logs the would-do
-/// steps (branch, bump, spec-cleaner, build, rpmcrab, audit) and returns
+/// steps (branch, bump, build, rpmcrab, audit) and returns
 /// [`Execution::Planned`]; in live mode it refuses, because the live
 /// executor is the agent/CI step and is the remaining work. Refusing is
 /// the safe answer: a live SR is filed only for an update that was
@@ -3730,7 +3737,7 @@ impl UpdateExecutor for DryRunExecutor {
             }
         }
         dry_run.note(&format!(
-            "would run spec-cleaner -i --remove-groups --suse-copyright on {}",
+            "daemon would clean the {} spec in its isolated spec-cleaner container at collect",
             plan.package
         ));
         dry_run.note(&format!("would build {} in OBS ({})", plan.package, branch));

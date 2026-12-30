@@ -354,7 +354,10 @@ pub const DEFAULT_CLAIM_WINDOW_SECS: u64 = 20 * 60;
 /// The live-executor backend an `agent:` section selects: which
 /// agent runs a dispatched item. `opencode` (the default) spawns
 /// the worker container; `muse` hands the item to the Muse
-/// backend through a handover file and no container is involved;
+/// backend through a handover file — the daemon spawns no
+/// worker container, and cleans specs itself in the
+/// configured container image's isolated spec-cleaner
+/// container (no worker variant cleans);
 /// `external` hands the item to a generic external watcher
 /// through a handover file — the watcher is out of band (an
 /// `opencode serve` container, or any third-party watcher written
@@ -433,8 +436,11 @@ pub struct AgentSettings {
     /// The model the agent runs on, provider/model form. Required
     /// when the section is present.
     pub model: String,
-    /// The worker container image the agent runs in. Required when
-    /// the section is present.
+    /// The container image. Required on every backend:
+    /// opencode/auto run the agent in it, and the daemon
+    /// cleans specs with its spec-cleaner in an isolated
+    /// container for every backend (no worker variant
+    /// cleans, so muse and external need it too).
     pub container_image: String,
     /// The root the spawner creates per-run workdirs under.
     /// Required when the section is present.
