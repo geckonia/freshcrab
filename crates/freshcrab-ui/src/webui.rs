@@ -1418,27 +1418,44 @@ fn render_queue(
             escape_html(&remaining_text(row.grace_remaining_secs)),
         ));
     }
+    // An empty queue while part of it is unwatched must
+    // not read as "nothing to do": the full warning set
+    // names itself in the empty state, as in the banner.
+    // It renders independently of the initial row state
+    // (a template beside the table), so a refresh that
+    // drains rows — or a past-end page — to empty names
+    // the same causes instead of a bare no-items.
+    let empty_warnings = if queue_warnings.is_empty() {
+        String::new()
+    } else {
+        let mut html = String::from(
+            "<p>No items match these filters, and part of the queue is not being watched:</p>\n<ul>\n",
+        );
+        for warning in queue_warnings {
+            html.push_str(&format!("<li>{}</li>\n", escape_html(warning)));
+        }
+        html.push_str("</ul>\n");
+        html
+    };
     out.push_str("</tbody></table></div>\n<div id=\"queue-empty\">");
     if page_rows.is_empty() {
         if total > 0 {
             out.push_str(&format!(
                 "<p>Page {page} is past the end of the list &mdash; {total} items in total.</p>\n"
             ));
-        } else if !queue_warnings.is_empty() {
-            // An empty queue while part of it is unwatched
-            // must not read as "nothing to do": the full
-            // warning set names itself here, as in the
-            // banner.
-            out.push_str("<p>No items match these filters, and part of the queue is not being watched:</p>\n<ul>\n");
-            for warning in queue_warnings {
-                out.push_str(&format!("<li>{}</li>\n", escape_html(warning)));
-            }
-            out.push_str("</ul>\n");
+        } else if !empty_warnings.is_empty() {
+            out.push_str(&empty_warnings);
         } else {
             out.push_str("<p>No items match these filters.</p>\n");
         }
     }
-    out.push_str("</div><p id=\"queue-pages\">");
+    out.push_str("</div>");
+    if !empty_warnings.is_empty() {
+        out.push_str("<template id=\"queue-empty-warnings\">");
+        out.push_str(&empty_warnings);
+        out.push_str("</template>");
+    }
+    out.push_str("<p id=\"queue-pages\">");
     if page > 1 {
         out.push_str(&format!(
             "<a href=\"/{}\">Previous</a> ",

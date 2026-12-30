@@ -2074,6 +2074,36 @@ fn queue_empty_state_names_why_nothing_is_watched() {
         empty.contains("incoming queue poll is off"),
         "empty state: {empty}"
     );
+    // Rows first, warnings present: the warning list still
+    // renders independently of the initial row state, so a
+    // refresh draining the queue to empty names the same
+    // causes instead of falling back to a bare no-items.
+    let mut snapshot = canned_snapshot();
+    snapshot.snapshot_at = now_unix();
+    let config = canned_config();
+    let state = state_dto(
+        &dashboard_for(&snapshot, &canned_budget()),
+        &config,
+        None,
+        &mut ScanCache::default(),
+        None,
+        None,
+        false,
+    );
+    let response = freshcrab_ui::webui::route_html(&get("/"), &state, None, None, true);
+    let template = response
+        .body
+        .split("id=\"queue-empty-warnings\"")
+        .nth(1)
+        .expect("empty warnings render beside rows");
+    assert!(
+        template.contains("incoming queue has never polled"),
+        "template: {template}"
+    );
+    assert!(
+        response.body.contains("queue-empty-warnings"),
+        "refresh script captures the independent warning list"
+    );
 }
 
 #[test]

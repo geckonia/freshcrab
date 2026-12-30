@@ -187,14 +187,31 @@ impl IncomingPollState {
             self.seen_keys.push(key);
         }
         if self.seen_keys.len() > MAX_SEEN_KEYS {
-            let excess = self.seen_keys.len() - MAX_SEEN_KEYS;
-            self.seen_keys.drain(..excess);
+            // The cap drains the oldest keys, never a key a
+            // retained escalation still holds: dropping that
+            // key would re-escalate (and re-notify) a finding
+            // still listed.
+            let protected: std::collections::HashSet<&str> = self
+                .escalations
+                .iter()
+                .map(|escalation| escalation.key.as_str())
+                .collect();
+            let mut excess = self.seen_keys.len() - MAX_SEEN_KEYS;
+            self.seen_keys.retain(|key| {
+                if excess > 0 && !protected.contains(key.as_str()) {
+                    excess -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
         }
     }
 
     fn record(&mut self, escalation: IncomingEscalation) {
-        self.mark_seen(escalation.key.clone());
+        let key = escalation.key.clone();
         self.escalations.push(escalation);
+        self.mark_seen(key);
         if self.escalations.len() > MAX_RETAINED_ESCALATIONS {
             let excess = self.escalations.len() - MAX_RETAINED_ESCALATIONS;
             let dropped: Vec<String> = self
@@ -202,7 +219,16 @@ impl IncomingPollState {
                 .drain(..excess)
                 .map(|escalation| escalation.key)
                 .collect();
-            self.seen_keys.retain(|key| !dropped.contains(key));
+            // A dropped copy sharing its key with a retained
+            // escalation keeps the shared seen key: the
+            // retained finding must not re-escalate.
+            self.seen_keys.retain(|key| {
+                !dropped.contains(key)
+                    || self
+                        .escalations
+                        .iter()
+                        .any(|escalation| &escalation.key == key)
+            });
         }
     }
 
@@ -683,47 +709,64 @@ fn record_escalation(
     escalation: IncomingEscalation,
     budget: &mut usize,
     report: &mut IncomingPollReport,
-) {
+) -> bool {
     let state = queue.incoming_poll_state_mut();
     if state.seen(&escalation.key) {
-        return;
+        return false;
     }
     if *budget == 0 {
         report.note_deferred(escalation.key.clone());
-        return;
+        return false;
     }
     *budget -= 1;
     report.new_escalations.push(escalation.clone());
     state.record(escalation);
+    true
 }
 
 /// The dedupe key one GitHub queue item escalates under:
-/// identity-scoped kinds key on activity (new activity
-/// re-escalates), org-queue items on identity alone.
+/// kind, identity, and the activity stamp it escalated at.
+/// The org-queue kind carries the stamp too, even though
+/// an org row itself escalates once: the stamp is what
+/// lets a later authored row at the same activity read as
+/// the same finding while new activity still escalates.
 fn github_item_key(host: &str, item: &crate::sources::github::GitHubQueueItem) -> String {
-    use crate::sources::github::GitHubQueueKind;
-    match item.kind {
-        GitHubQueueKind::OrgQueue => format!(
-            "{host}|github:{}:{}#{}",
-            item.kind.as_str(),
-            item.repo,
-            item.number
-        ),
-        _ => format!(
-            "{host}|github:{}:{}#{}:{}",
-            item.kind.as_str(),
-            item.repo,
-            item.number,
-            item.updated_at
-        ),
-    }
+    format!(
+        "{host}|github:{}:{}#{}:{}",
+        item.kind.as_str(),
+        item.repo,
+        item.number,
+        item.updated_at
+    )
 }
 
-/// True when the watermark already holds this item: its
-/// exact key, or — for an org-queue row — any kind's key
-/// for the same item, so an own item already escalated
-/// under its identity kind does not escalate again as an
-/// org row once it pages past as seen.
+fn github_kind_strength_of(kind: &str) -> Option<u8> {
+    use crate::sources::github::GitHubQueueKind;
+    [
+        GitHubQueueKind::ChangesRequested,
+        GitHubQueueKind::ReviewRequested,
+        GitHubQueueKind::Assigned,
+        GitHubQueueKind::Authored,
+        GitHubQueueKind::OrgQueue,
+    ]
+    .into_iter()
+    .find(|candidate| candidate.as_str() == kind)
+    .map(|candidate| candidate.strength())
+}
+
+/// True when the watermark already holds this item at a
+/// relation no weaker than this row's: the exact key, any
+/// kind's key for an org-queue row (org rows escalate
+/// once, whatever relation named the item first), or a
+/// stronger-or-equal relation escalated at the same or
+/// newer activity — an own item the org queue escalated
+/// while the identity query failed does not escalate
+/// again as authored, and an assigned item does not
+/// escalate again as authored. A genuinely stronger
+/// relation, or any relation at new activity, is a new
+/// finding. A legacy org key carries no activity stamp,
+/// so it cannot prove new activity and suppresses the
+/// weak relations outright rather than duplicating.
 fn github_item_seen(
     seen_keys: &std::collections::HashSet<String>,
     host: &str,
@@ -733,26 +776,36 @@ fn github_item_seen(
     if seen_keys.contains(&github_item_key(host, item)) {
         return true;
     }
-    if item.kind != GitHubQueueKind::OrgQueue {
-        return false;
-    }
     let prefix = format!("{host}|github:");
+    let strength = item.kind.strength();
     seen_keys.iter().any(|key| {
         let Some(rest) = key.strip_prefix(&prefix) else {
             return false;
         };
-        let Some((_, tail)) = rest.split_once(':') else {
+        let Some((kind, tail)) = rest.split_once(':') else {
             return false;
         };
-        let Some((repo, number)) = tail.rsplit_once('#') else {
+        let Some(seen_strength) = github_kind_strength_of(kind) else {
             return false;
         };
-        repo == item.repo
-            && number
-                .split(':')
-                .next()
-                .and_then(|number| number.parse::<u64>().ok())
-                == Some(item.number)
+        let Some((repo, number_activity)) = tail.rsplit_once('#') else {
+            return false;
+        };
+        if repo != item.repo {
+            return false;
+        }
+        let (number, activity) = match number_activity.split_once(':') {
+            Some((number, activity)) => (number, Some(activity)),
+            None => (number_activity, None),
+        };
+        if number.parse::<u64>().ok() != Some(item.number) {
+            return false;
+        }
+        if item.kind == GitHubQueueKind::OrgQueue {
+            return true;
+        }
+        seen_strength >= strength
+            && activity.is_none_or(|activity| activity >= item.updated_at.as_str())
     })
 }
 
@@ -771,7 +824,7 @@ fn poll_github_arm(
 ) -> bool {
     use crate::sources::SourceError;
     use crate::sources::github::GitHubQueueKind;
-    let seen_keys: std::collections::HashSet<String> = queue
+    let mut seen_keys: std::collections::HashSet<String> = queue
         .incoming_poll_state()
         .seen_keys
         .iter()
@@ -841,12 +894,33 @@ fn poll_github_arm(
             format!("queue search {query}: {error}"),
         ));
     }
-    for query in &read.truncated {
-        report.warnings.push(format!(
-            "GitHub queue search truncated ({query}): unseen items wait past this poll's read and escalate on later polls"
-        ));
+    for (query, truncation) in &read.truncated {
+        use crate::sources::github::GitHubQueueTruncation;
+        // Only the unseen cap drains: seen items page past
+        // it on later polls. Past the search window nothing
+        // drains while the queue stays over the window, and
+        // an incomplete index promises nothing either.
+        report.warnings.push(match truncation {
+            GitHubQueueTruncation::UnseenCap => format!(
+                "GitHub queue search truncated ({query}): unseen items past this poll's cap escalate on later polls as seen items page past"
+            ),
+            GitHubQueueTruncation::SearchWindow => format!(
+                "GitHub queue search truncated ({query}): unseen items past the search window do not escalate while the queue stays over the window"
+            ),
+            GitHubQueueTruncation::Incomplete => format!(
+                "GitHub queue search truncated ({query}): the search index was incomplete or a row could not be named, so unseen items may be missing from this poll"
+            ),
+        });
     }
     for item in &read.items {
+        // The read pages past seen items, but the record
+        // path judges again against the live watermark: a
+        // weaker relation the read still returned (a second
+        // arm, a relation recorded earlier in this read)
+        // never escalates twice.
+        if github_item_seen(&seen_keys, &arm.host, item) {
+            continue;
+        }
         let key = github_item_key(&arm.host, item);
         let noun = if item.is_pull_request {
             "pull request"
@@ -870,10 +944,10 @@ fn poll_github_arm(
             GitHubQueueKind::OrgQueue => "triage it or leave it to its author",
         };
         let draft = if item.draft { " (draft)" } else { "" };
-        record_escalation(
+        let recorded = record_escalation(
             queue,
             IncomingEscalation {
-                key,
+                key: key.clone(),
                 instance: arm.host.clone(),
                 instance_url: format!("https://{}", arm.host),
                 kind: item.kind.as_str().to_string(),
@@ -893,6 +967,9 @@ fn poll_github_arm(
             budget,
             report,
         );
+        if recorded {
+            seen_keys.insert(key);
+        }
     }
     stop_host
 }
@@ -1094,10 +1171,30 @@ fn canonicalize_stored_state(state: &mut IncomingPollState) {
         }
     }
     state.seen_keys = seen;
-    for escalation in &mut state.escalations {
+    // Duplicates recorded under a respelled identity
+    // collapse under the canonical key: the earliest copy
+    // stands, notified if any copy was, so the duplicate
+    // neither lists twice nor notifies a second time.
+    let mut escalations: Vec<IncomingEscalation> = Vec::with_capacity(state.escalations.len());
+    for mut escalation in state.escalations.drain(..) {
         escalation.key = canonical_key(&escalation.key);
         escalation.instance_url = canonical_instance_url(&escalation.instance_url);
+        match escalations
+            .iter_mut()
+            .find(|kept| kept.key == escalation.key)
+        {
+            Some(kept) => {
+                kept.notified |= escalation.notified;
+                if escalation.first_seen_unix < kept.first_seen_unix {
+                    let notified = kept.notified;
+                    *kept = escalation;
+                    kept.notified = notified;
+                }
+            }
+            None => escalations.push(escalation),
+        }
     }
+    state.escalations = escalations;
     let mut checks: Vec<PendingCommentCheck> = Vec::new();
     for mut check in state.pending_comment_checks.drain(..) {
         check.instance_url = canonical_instance_url(&check.instance_url);
@@ -2447,6 +2544,271 @@ mod tests {
         let mut authored = github_item(GitHubQueueKind::Authored, "alice/widgets", 3);
         authored.updated_at = "2026-12-30T11:00:00Z".to_string();
         assert!(!github_item_seen(&seen_keys, "github.com", &authored));
+    }
+
+    #[test]
+    fn github_weaker_relation_seen_under_stronger_does_not_re_escalate() {
+        use crate::sources::github::GitHubQueueKind;
+        let seen = |keys: &[&str]| -> std::collections::HashSet<String> {
+            keys.iter().map(|key| key.to_string()).collect()
+        };
+        let at = |kind: GitHubQueueKind, updated_at: &str| {
+            let mut item = github_item(kind, "alice/widgets", 3);
+            item.updated_at = updated_at.to_string();
+            item
+        };
+        let t1 = "2026-12-30T10:00:00Z";
+        let t2 = "2026-12-30T11:00:00Z";
+        // The org key carries the activity it escalated at,
+        // so the same activity under the authored relation
+        // is the same finding, and new activity is not.
+        assert_eq!(
+            github_item_key("github.com", &at(GitHubQueueKind::OrgQueue, t1)),
+            format!("github.com|github:github-org-queue:alice/widgets#3:{t1}")
+        );
+        let org_seen = seen(&[&format!(
+            "github.com|github:github-org-queue:alice/widgets#3:{t1}"
+        )]);
+        assert!(github_item_seen(
+            &org_seen,
+            "github.com",
+            &at(GitHubQueueKind::Authored, t1)
+        ));
+        assert!(!github_item_seen(
+            &org_seen,
+            "github.com",
+            &at(GitHubQueueKind::Authored, t2)
+        ));
+        // A legacy org key carries no activity: it cannot
+        // prove new activity, so the authored relation
+        // stays suppressed rather than duplicating.
+        let legacy = seen(&["github.com|github:github-org-queue:alice/widgets#3"]);
+        assert!(github_item_seen(
+            &legacy,
+            "github.com",
+            &at(GitHubQueueKind::Authored, t2)
+        ));
+        // A stronger relation after org/authored still
+        // escalates at the same activity.
+        for kind in [
+            GitHubQueueKind::ChangesRequested,
+            GitHubQueueKind::ReviewRequested,
+            GitHubQueueKind::Assigned,
+        ] {
+            assert!(
+                !github_item_seen(&org_seen, "github.com", &at(kind, t1)),
+                "{kind:?} after org"
+            );
+        }
+        let authored_seen = seen(&[&format!(
+            "github.com|github:github-authored:alice/widgets#3:{t1}"
+        )]);
+        for kind in [
+            GitHubQueueKind::ChangesRequested,
+            GitHubQueueKind::ReviewRequested,
+            GitHubQueueKind::Assigned,
+        ] {
+            assert!(
+                !github_item_seen(&authored_seen, "github.com", &at(kind, t1)),
+                "{kind:?} after authored"
+            );
+        }
+        // The converse duplicates nothing: a weaker or
+        // equal relation at the same activity is seen, a
+        // weaker relation at new activity is a new finding.
+        let assigned_seen = seen(&[&format!(
+            "github.com|github:github-assigned:alice/widgets#3:{t1}"
+        )]);
+        assert!(github_item_seen(
+            &assigned_seen,
+            "github.com",
+            &at(GitHubQueueKind::Authored, t1)
+        ));
+        assert!(!github_item_seen(
+            &assigned_seen,
+            "github.com",
+            &at(GitHubQueueKind::Authored, t2)
+        ));
+        assert!(!github_item_seen(
+            &assigned_seen,
+            "github.com",
+            &at(GitHubQueueKind::ReviewRequested, t1)
+        ));
+        let review_seen = seen(&[&format!(
+            "github.com|github:github-review-requested:alice/widgets#3:{t1}"
+        )]);
+        assert!(github_item_seen(
+            &review_seen,
+            "github.com",
+            &at(GitHubQueueKind::Assigned, t1)
+        ));
+        let changes_seen = seen(&[&format!(
+            "github.com|github:github-changes-requested:alice/widgets#3:{t1}"
+        )]);
+        for kind in [
+            GitHubQueueKind::Authored,
+            GitHubQueueKind::Assigned,
+            GitHubQueueKind::OrgQueue,
+        ] {
+            assert!(
+                github_item_seen(&changes_seen, "github.com", &at(kind, t1)),
+                "{kind:?} after changes-requested"
+            );
+        }
+    }
+
+    fn stored_escalation(key: &str, first_seen_unix: u64, notified: bool) -> IncomingEscalation {
+        IncomingEscalation {
+            key: key.to_string(),
+            instance: "default".to_string(),
+            instance_url: "https://api.opensuse.org".to_string(),
+            kind: "incoming".to_string(),
+            request_id: Some(31),
+            reference: "obs:31".to_string(),
+            title: "t".to_string(),
+            author: "bob".to_string(),
+            summary: "s".to_string(),
+            proposed_action: "a".to_string(),
+            first_seen_unix,
+            external_url: None,
+            notified,
+        }
+    }
+
+    #[test]
+    fn canonical_migration_dedupes_escalations_keeping_earliest_notified() {
+        // Duplicates recorded under a respelled instance URL
+        // collapse to one row under the canonical key: the
+        // earliest copy, notified if any copy was, so the
+        // duplicate neither lists twice nor notifies again.
+        let mut later = stored_escalation(
+            "https://API.OpenSUSE.org:443/|bucket:incoming:31:new:2026-12-30T09:00:00",
+            200,
+            false,
+        );
+        later.instance_url = "https://API.OpenSUSE.org:443/".to_string();
+        let earlier = stored_escalation(
+            "https://api.opensuse.org|bucket:incoming:31:new:2026-12-30T09:00:00",
+            100,
+            true,
+        );
+        let mut state = IncomingPollState {
+            escalations: vec![later, earlier],
+            seen_keys: vec![
+                "https://API.OpenSUSE.org:443/|bucket:incoming:31:new:2026-12-30T09:00:00"
+                    .to_string(),
+                "https://api.opensuse.org|bucket:incoming:31:new:2026-12-30T09:00:00".to_string(),
+            ],
+            ..Default::default()
+        };
+        canonicalize_stored_state(&mut state);
+        assert_eq!(state.escalations.len(), 1, "{state:?}");
+        assert_eq!(state.escalations[0].first_seen_unix, 100);
+        assert!(state.escalations[0].notified);
+        assert_eq!(
+            state.escalations[0].key,
+            "https://api.opensuse.org|bucket:incoming:31:new:2026-12-30T09:00:00"
+        );
+        assert_eq!(state.seen_keys.len(), 1, "{state:?}");
+    }
+
+    #[test]
+    fn retention_never_drops_a_seen_key_a_retained_escalation_holds() {
+        // Retention dropping the older of two escalations
+        // sharing a key keeps the shared seen key while the
+        // retained copy stands, so it cannot re-escalate.
+        let mut state = IncomingPollState::default();
+        for index in 0..MAX_RETAINED_ESCALATIONS {
+            let key = if index == 0 || index == MAX_RETAINED_ESCALATIONS - 1 {
+                "shared".to_string()
+            } else {
+                format!("key-{index}")
+            };
+            if !state.seen_keys.contains(&key) {
+                state.seen_keys.push(key.clone());
+            }
+            state
+                .escalations
+                .push(stored_escalation(&key, index as u64, true));
+        }
+        state.record(stored_escalation("new", 9_999, false));
+        assert_eq!(state.escalations.len(), MAX_RETAINED_ESCALATIONS);
+        assert!(state.seen("shared"), "{:?}", state.seen_keys.len());
+        assert!(state.seen("new"));
+        // The seen-key cap likewise never drains a retained
+        // escalation's key.
+        let mut state = IncomingPollState {
+            escalations: vec![stored_escalation("kept", 1, true)],
+            seen_keys: std::iter::once("kept".to_string())
+                .chain((0..MAX_SEEN_KEYS - 1).map(|index| format!("seen-{index}")))
+                .collect(),
+            ..Default::default()
+        };
+        state.mark_seen("fresh".to_string());
+        assert_eq!(state.seen_keys.len(), MAX_SEEN_KEYS);
+        assert!(state.seen("kept"));
+        assert!(state.seen("fresh"));
+        assert!(!state.seen("seen-0"));
+    }
+
+    #[test]
+    fn github_truncated_warning_distinguishes_cap_from_window() {
+        use crate::sources::github::{GitHubQueueRead, GitHubQueueTruncation};
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, _http) = open_queue();
+        let github = FakeGitHub {
+            read: GitHubQueueRead {
+                login: "alice".to_string(),
+                items: Vec::new(),
+                truncated: vec![
+                    (
+                        "is:open author:alice".to_string(),
+                        GitHubQueueTruncation::UnseenCap,
+                    ),
+                    (
+                        "is:open org:geckonia".to_string(),
+                        GitHubQueueTruncation::SearchWindow,
+                    ),
+                    (
+                        "is:open assignee:alice".to_string(),
+                        GitHubQueueTruncation::Incomplete,
+                    ),
+                ],
+                failures: Vec::new(),
+            },
+            auth_fails: false,
+            rate_limited: false,
+            forbidden: false,
+            calls: RefCell::new(0),
+        };
+        let arm = GitHubIncomingArm {
+            host: "github.com".to_string(),
+            has_token: true,
+            orgs: vec!["geckonia".to_string()],
+            repos: Vec::new(),
+            source: &github,
+        };
+        poll_incoming_on(&mut queue, &live(), &[], &[arm], 1_700_000_000).expect("poll runs");
+        let warnings = &queue.incoming_poll_state().warnings;
+        let cap = warnings
+            .iter()
+            .find(|w| w.contains("is:open author:alice"))
+            .expect("cap warning");
+        assert!(cap.contains("later polls"), "{cap}");
+        let window = warnings
+            .iter()
+            .find(|w| w.contains("is:open org:geckonia"))
+            .expect("window warning");
+        assert!(window.contains("search window"), "{window}");
+        assert!(!window.contains("escalate on later polls"), "{window}");
+        let incomplete = warnings
+            .iter()
+            .find(|w| w.contains("is:open assignee:alice"))
+            .expect("incomplete warning");
+        assert!(
+            !incomplete.contains("escalate on later polls"),
+            "{incomplete}"
+        );
     }
 
     #[test]

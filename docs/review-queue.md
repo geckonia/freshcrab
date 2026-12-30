@@ -1002,16 +1002,22 @@ outside the watch scope escalates exactly like one inside it.
   `github_queue_orgs_<HOST>` / `github_queue_repos_<HOST>` keys,
   and an owner named for one host is never searched on another.
   Identity-scoped items re-escalate on new activity; org-queue
-  items escalate once. Search index lag delays an escalation. A
+  items escalate once. An item escalates under its strongest
+  relation (changes-requested, then review-requested, then
+  assigned, then authored/org-queue): a weaker relation at the
+  same activity does not escalate again, a stronger relation
+  does. Search index lag delays an escalation. A
   query that fails (a renamed or inaccessible owner, say) keeps
   the items the other queries read and names itself in the
   warning; only an auth rejection, rate limit, or refusal stops
   the remaining queries on that host. Each query collects at
   most 200 unseen items per poll and pages past already-seen
   items within the search window (ten pages of 100), so a queue
-  over the cap drains over later polls; unseen items past the
-  cap or the window wait, and the truncated query is named as a
-  warning.
+  over the cap drains over later polls, and the cap warning
+  says so; unseen items past the search window do not escalate
+  while the queue stays over the window, and an incomplete
+  index promises nothing — each truncated query is named as a
+  warning with its reason.
 - Escalate-only on both forges: the poll accepts, declines,
   comments on, marks read, merges, and reviews nothing. Every
   new finding lands in the UI queue (the `incoming` queue,
@@ -1026,7 +1032,8 @@ outside the watch scope escalates exactly like one inside it.
   configured-but-unscannable instance, a failed read or
   enumeration, a never-run or stale poll, or
   `incoming_poll: false` each banner in the UI and name
-  themselves in the queue empty state, instead of reading as
+  themselves in the queue empty state — including when a
+  refresh drains the queue to empty — instead of reading as
   an empty queue. The queue and escalated tabs state when
   the poll last ran, the arms it scanned, and the retained
   window served when the snapshot cuts it. A GitHub rate
