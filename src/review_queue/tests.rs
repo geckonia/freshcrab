@@ -8057,11 +8057,7 @@ fn notify_unknown_items_sweeps_once_and_renotifies_on_reason_change() {
     assert_eq!(client.posted().len(), 2);
     assert!(client.posted()[0].1.contains("obs:59129"));
     assert!(client.posted()[0].1.contains("needs human review"));
-    assert!(
-        client.posted()[0]
-            .1
-            .contains("https://build.opensuse.org/request/show/59129")
-    );
+    assert!(!client.posted()[0].1.contains("build.opensuse.org"));
     // Repeat sweep: marker persisted, nothing re-sent.
     assert_eq!(notify_unknown_items(&mut store, &live()).unwrap(), 0);
     assert_eq!(client.posted().len(), 2);
