@@ -12488,6 +12488,238 @@ fn batch_queue() -> (Queue, String) {
 }
 
 #[test]
+fn dispatch_batch_failure_routing_counters_and_budget() {
+    let live = DryRun::new(false);
+    // Transient within budget: the batch retries whole and
+    // the stuck counter counts the one routed failure.
+    let (mut queue, _path) = batch_queue();
+    let batch_id = queue.batches()[0].id.clone();
+    let cfg = config(4, Some(20));
+    let mut report = empty_report();
+    route_batch_failure(
+        &mut queue,
+        &cfg,
+        &live,
+        false,
+        &batch_id,
+        "pkg1",
+        "network transport error",
+        None,
+        false,
+        None,
+        &mut report,
+    )
+    .unwrap();
+    assert_eq!(report.stuck, 1);
+    assert_eq!(report.escalated, 0);
+    assert_eq!(report.outcomes.len(), 3);
+    assert!(queue.batches()[0].escalation_reason.is_none());
+
+    // OCR NO-GO within budget: scoped re-run, stuck counts.
+    let (mut queue, _path) = batch_queue();
+    let batch_id = queue.batches()[0].id.clone();
+    let mut report = empty_report();
+    route_batch_failure(
+        &mut queue,
+        &cfg,
+        &live,
+        false,
+        &batch_id,
+        "pkg1",
+        "OCR NO-GO on the member tree",
+        None,
+        false,
+        None,
+        &mut report,
+    )
+    .unwrap();
+    assert_eq!(report.stuck, 1);
+    assert_eq!(report.escalated, 0);
+
+    // Either class with the attempt budget spent escalates
+    // whole and counts one escalation.
+    for reason in ["network transport error", "OCR NO-GO on the member tree"] {
+        let (mut queue, _path) = batch_queue();
+        let batch_id = queue.batches()[0].id.clone();
+        let mut spent = config(4, Some(20));
+        spent.handoff_max_respawns = 0;
+        let mut report = empty_report();
+        route_batch_failure(
+            &mut queue,
+            &spent,
+            &live,
+            false,
+            &batch_id,
+            "pkg1",
+            reason,
+            None,
+            false,
+            None,
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(report.escalated, 1, "{reason}");
+        assert_eq!(report.stuck, 0, "{reason}");
+        assert_eq!(queue.batches()[0].status, "escalated", "{reason}");
+    }
+
+    // Deterministic with no readable graph holds whole and
+    // counts one escalation.
+    let (mut queue, _path) = batch_queue();
+    let batch_id = queue.batches()[0].id.clone();
+    let mut report = empty_report();
+    route_batch_failure(
+        &mut queue,
+        &cfg,
+        &live,
+        false,
+        &batch_id,
+        "pkg1",
+        "build failed: spec error",
+        None,
+        false,
+        None,
+        &mut report,
+    )
+    .unwrap();
+    assert_eq!(report.escalated, 1);
+    assert_eq!(queue.batches()[0].status, "escalated");
+    assert_eq!(queue.batches()[0].members.len(), 3);
+}
+
+#[test]
+fn dispatch_batch_split_continuation_outcomes() {
+    let live = DryRun::new(false);
+    let cfg = config(4, Some(20));
+    // Already-landed member leaves; the unproven rest read
+    // stuck, not silently dropped from the report.
+    let (mut queue, _path) = batch_queue();
+    let batch_id = queue.batches()[0].id.clone();
+    let mut report = empty_report();
+    route_batch_failure(
+        &mut queue,
+        &cfg,
+        &live,
+        false,
+        &batch_id,
+        "pkg1",
+        "devel already has the new version",
+        None,
+        false,
+        None,
+        &mut report,
+    )
+    .unwrap();
+    let stuck: Vec<&str> = report
+        .outcomes
+        .iter()
+        .filter(|o| o.outcome == "stuck")
+        .map(|o| o.package.as_str())
+        .collect();
+    assert_eq!(stuck, vec!["pkg0", "pkg2"]);
+
+    // Deterministic safe split: same continuation rows for
+    // the remaining members.
+    let (mut queue, _path) = batch_queue();
+    let batch_id = queue.batches()[0].id.clone();
+    let graph: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        ["pkg0".to_string(), "pkg1".to_string(), "pkg2".to_string()]
+            .into_iter()
+            .map(|m| (m, std::collections::BTreeSet::new()))
+            .collect();
+    let mut report = empty_report();
+    route_batch_failure(
+        &mut queue,
+        &cfg,
+        &live,
+        false,
+        &batch_id,
+        "pkg1",
+        "build failed: spec error",
+        None,
+        false,
+        Some(&graph),
+        &mut report,
+    )
+    .unwrap();
+    assert_eq!(report.escalated, 1);
+    let stuck: Vec<&str> = report
+        .outcomes
+        .iter()
+        .filter(|o| o.outcome == "stuck")
+        .map(|o| o.package.as_str())
+        .collect();
+    assert_eq!(stuck, vec!["pkg0", "pkg2"]);
+}
+
+#[test]
+fn dispatch_batch_finish_filing_escalation_and_testing_hold() {
+    let live = DryRun::new(false);
+    // A filing that cannot record escalates and counts.
+    let (mut queue, _path) = batch_queue();
+    let batch_id = queue.batches()[0].id.clone();
+    let cfg = config(4, Some(20));
+    let mut report = empty_report();
+    finish_batch_filing(&mut queue, &cfg, &live, false, &batch_id, &mut report).unwrap();
+    assert_eq!(report.escalated, 1);
+    assert_eq!(report.outcomes.len(), 3);
+    assert!(report.outcomes.iter().all(|o| o.outcome == "escalated"));
+
+    // A testing-held batch reserves no SR slot: with the cap
+    // already spent, the filing still reads pending-filing,
+    // whether testing comes from the caller or the batch.
+    for (testing, batch_testing) in [(true, false), (false, true)] {
+        let (mut queue, _path) = batch_queue();
+        let worker = BatchStubWorker::new();
+        let cfg = config(4, Some(1));
+        let gate = allow_gate();
+        // A batch-testing stamp comes from dispatching in
+        // testing mode: members carry it into the filing.
+        Dispatcher::new(&worker, &cfg, &live, true, &gate)
+            .dispatch(&mut queue, None)
+            .unwrap();
+        let batch_id = queue.batches()[0].id.clone();
+        // No SR slot is available at finish time: a testing
+        // hold must not need one.
+        let spent = config(4, Some(0));
+        let mut report = empty_report();
+        finish_batch_filing(&mut queue, &spent, &live, testing, &batch_id, &mut report).unwrap();
+        assert!(
+            report
+                .outcomes
+                .iter()
+                .all(|o| o.outcome == "pending-filing"),
+            "testing={testing} batch_testing={batch_testing}: {:?}",
+            report.outcomes
+        );
+    }
+}
+
+#[test]
+fn dispatch_batch_finish_filing_cap_stopped_without_testing() {
+    // No testing hold and no SR slot: the filing waits
+    // whole as cap-stopped, never pending-filing.
+    let live = DryRun::new(false);
+    let (mut queue, _path) = batch_queue();
+    let worker = BatchStubWorker::new();
+    let cfg = config(4, Some(1));
+    let gate = allow_gate();
+    Dispatcher::new(&worker, &cfg, &live, false, &gate)
+        .dispatch(&mut queue, None)
+        .unwrap();
+    let batch_id = queue.batches()[0].id.clone();
+    queue.release_sr_slot_batch(&batch_id);
+    let spent = config(4, Some(0));
+    let mut report = empty_report();
+    finish_batch_filing(&mut queue, &spent, &live, false, &batch_id, &mut report).unwrap();
+    assert!(
+        report.outcomes.iter().all(|o| o.outcome == "cap-stopped"),
+        "{:?}",
+        report.outcomes
+    );
+}
+
+#[test]
 fn batch_dispatches_exclusively_and_files_one_pending_filing() {
     let (mut queue, _path) = batch_queue();
     let live = DryRun::new(false);
