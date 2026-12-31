@@ -1,48 +1,72 @@
 /* freshcrab design tokens + classless base.
    One vendored sheet for every HTML surface (dashboard, item,
    activity, scope, spend, 404, daemon-unreachable): no CDN,
-   no webfont, system-ui only, so the UI renders identically
-   offline. Colours are the
-   openSUSE brand palette: Geeko Green #42cd42 and Turquoise
-   Teal #20caa3 as the dark accents, Bagel Beige #fff8ee /
-   Maple Maroon #301a14 as the light background/text pair, and
-   darkened accent variants in light mode so every text pair
-   clears WCAG AA 4.5:1 in both themes (asserted by the
-   contrast tests in theme.rs). */
+   no webfont, so the UI renders identically offline. Neutral
+   ops console on the openSUSE brand palette: Geeko Green
+   #42cd42 as signal on dark chrome and dark success,
+   Turquoise Teal #20caa3 as dark link/focus and as the
+   focus ring on chrome in both themes, Yarrow Yellow
+   #d4cb1b as dark warning. Tokens are split by the ground
+   they render on: light mode darkens the same hues for
+   light grounds (text, current-tab edge, focus), so every
+   asserted pair clears WCAG AA in both themes (contrast
+   tests in theme.rs). Brand faces
+   are named first in the stacks and fall back to system-ui:
+   no font is vendored or fetched. */
 :root {
   color-scheme: light dark;
-  --bg: #fff8ee;
+  --bg: #f7f8f7;
   --panel: #ffffff;
-  --inset: #f3e7d3;
-  --line: #e3d3bd;
-  --line-strong: #8a6f5f;
-  --text: #301a14;
-  --muted: #6b554b;
+  --inset: #eef1ee;
+  --line: #e2e6e0;
+  --line-strong: #6f7a6f;
+  --text: #171a17;
+  --muted: #5c665c;
   --accent: #1c721c;
   --on-accent: #ffffff;
   --link: #0b6e57;
+  --focus: #0b6e57;
+  --focus-chrome: #20caa3;
+  --signal: #42cd42;
+  --signal-edge: #1c721c;
   --success: #1c721c;
   --warning: #7a5b00;
   --danger: #b42318;
-  --mark-bg: #f7e8b0;
-  --radius: 12px;
+  --chrome: #101410;
+  --chrome-text: #e8ece8;
+  --chrome-muted: #a7b3a7;
+  --chrome-panel: #232a23;
+  --pill-grey-bg: #ecefec;
+  --pill-grey-text: #4c554c;
+  --mark-bg: #fdf3d7;
+  --radius: 10px;
   --radius-s: 8px;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #141210;
-    --panel: #1f1b18;
-    --inset: #100e0c;
-    --line: #3a332c;
-    --line-strong: #9a887a;
-    --text: #f5f1e8;
-    --muted: #c9bcb2;
+    --bg: #141816;
+    --panel: #1c211c;
+    --inset: #101410;
+    --line: #2c332c;
+    --line-strong: #8fa08c;
+    --text: #e8ece8;
+    --muted: #a7b3a7;
     --accent: #42cd42;
     --on-accent: #10240f;
     --link: #20caa3;
+    --focus: #20caa3;
+    --focus-chrome: #20caa3;
+    --signal: #42cd42;
+    --signal-edge: #42cd42;
     --success: #42cd42;
     --warning: #d4cb1b;
     --danger: #ff8a75;
+    --chrome: #0c100c;
+    --chrome-text: #e8ece8;
+    --chrome-muted: #a7b3a7;
+    --chrome-panel: #232a23;
+    --pill-grey-bg: #2c332c;
+    --pill-grey-text: #c9d1c7;
     --mark-bg: #4a3f10;
   }
 }
@@ -53,24 +77,30 @@
 html { -webkit-text-size-adjust: 100%; }
 body {
   margin: 0 auto;
-  padding: 24px 16px 48px;
+  padding: 16px 16px 48px;
   max-width: 72rem;
   background: var(--bg);
   color: var(--text);
-  font: 1rem/1.5 system-ui, sans-serif;
+  font: .875rem/1.5 "Source Sans Pro", "Open Sans", system-ui, sans-serif;
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
-h1, h2, h3 { line-height: 1.2; text-wrap: balance; margin: 24px 0 8px; }
+h1, h2, h3 {
+  line-height: 1.2; text-wrap: balance; margin: 20px 0 8px;
+  letter-spacing: -.02em; font-weight: 650;
+}
 h1 { font-size: 1.75rem; }
 h2 { font-size: 1.25rem; }
-h3 { font-size: 1.0625rem; }
+h3 { font-size: 1rem; }
 p { margin: 8px 0; }
 small { color: var(--muted); }
 a { color: var(--link); text-underline-offset: 4px; touch-action: manipulation; }
 a:hover { color: var(--text); }
 strong { font-weight: 650; }
-code, pre { font-family: ui-monospace, monospace; font-size: .9375em; }
+code, pre {
+  font-family: "Source Code Pro", ui-monospace, monospace;
+  font-size: .9375em;
+}
 pre {
   background: var(--inset);
   border: 1px solid var(--line);
@@ -86,46 +116,72 @@ mark {
   padding: 0 6px;
   font-weight: 650;
 }
-:focus-visible { outline: 3px solid var(--link); outline-offset: 2px; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
 ::selection { background: var(--accent); color: var(--on-accent); }
 .skip:not(:focus) {
   position: absolute; clip-path: inset(50%);
   width: 1px; height: 1px; overflow: hidden;
 }
+/* Dark chrome bar for the webui site header (the only
+   surface with a header element). Geeko Green is signal on
+   this dark ground (brand mark); the current-tab edge on
+   the navs below the header sits on panel/bg and uses
+   --signal-edge, darkened in light theme. The light-theme
+   focus token cannot clear 3:1 on chrome, so focus inside
+   the header takes --focus-chrome. */
+header#top {
+  background: var(--chrome); color: var(--chrome-text);
+  border-radius: var(--radius);
+  padding: 10px 16px; margin-bottom: 20px;
+}
+header#top a { color: var(--chrome-muted); text-decoration: none; }
+header#top a:hover { color: var(--chrome-text); }
+header#top strong { color: var(--chrome-text); letter-spacing: -.01em; }
+header#top svg { color: var(--signal); vertical-align: -6px; }
+/* The mark's eyes are cut out in the ground it sits on:
+   chrome, not the page bg the markup names. */
+header#top svg circle { fill: var(--chrome); }
+header#top :focus-visible { outline-color: var(--focus-chrome); }
 header nav, nav[aria-label="Dashboard"] ol, #summary ol {
-  display: flex; flex-wrap: wrap; gap: 8px 16px;
+  display: flex; flex-wrap: wrap; gap: 4px 8px;
   align-items: center; list-style: none; margin: 0; padding: 0;
 }
 header nav a, nav[aria-label="Dashboard"] a, #summary a {
   display: inline-flex; align-items: center; gap: 8px;
-  min-height: 44px; padding: 8px 12px;
-  border: 1px solid var(--line); border-radius: var(--radius-s);
-  background: var(--panel); text-decoration: none;
+  min-height: 38px; padding: 6px 10px;
+  border: 1px solid transparent; border-radius: 6px;
+  background: transparent; text-decoration: none;
 }
+nav[aria-label="Dashboard"] a, #summary a { color: var(--muted); }
 header nav a:hover, nav[aria-label="Dashboard"] a:hover, #summary a:hover {
-  border-color: var(--line-strong);
+  color: var(--text); border-color: var(--line);
 }
+header#top nav a:hover { color: var(--chrome-text); border-color: transparent; background: var(--chrome-panel); }
 /* Named at the specificity of the nav/summary link rules
-   above, which a bare [aria-current] selector loses to:
-   border and underline must survive on the current link. */
-header nav a[aria-current="page"], header nav a[aria-current="true"],
+   above, which a bare [aria-current] selector loses to.
+   Current reads as bold text on panel with a signal edge;
+   the header nav carries no aria-current, so it has no
+   rule here. */
 nav[aria-label="Dashboard"] a[aria-current="page"],
 nav[aria-label="Dashboard"] a[aria-current="true"],
 #summary a[aria-current="page"], #summary a[aria-current="true"],
 a[aria-current="page"], a[aria-current="true"] {
-  color: var(--success); font-weight: 700;
-  border-color: var(--success);
-  text-decoration: underline; text-decoration-thickness: 3px;
+  color: var(--text); font-weight: 700;
+  background: var(--panel); border-color: var(--line);
+  box-shadow: inset 0 -2px 0 var(--signal-edge);
+  text-decoration: none;
 }
-#summary strong { font-size: 1.125rem; }
+#summary strong { font-size: 1rem; font-variant-numeric: tabular-nums; }
 section, article, fieldset {
-  min-width: 0; margin: 16px 0; padding: 16px;
+  min-width: 0; margin: 8px 0; padding: 14px 16px;
   border: 1px solid var(--line); border-radius: var(--radius);
   background: var(--panel);
+  box-shadow: 0 1px 2px rgb(20 30 20 / .04);
 }
+section:hover, article:hover { border-color: var(--line-strong); }
 section > h2:first-child, article > h3:first-child { margin-top: 0; }
 .grid, .pair {
-  display: grid; gap: 12px 16px;
+  display: grid; gap: 8px 16px;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
 }
 label { display: block; margin: 8px 0; }
@@ -134,7 +190,7 @@ label { display: block; margin: 8px 0; }
 ::placeholder { color: var(--muted); opacity: 1; }
 input, select, button, textarea {
   font: inherit; color: inherit; background: var(--panel);
-  min-height: 44px; border: 1px solid var(--line-strong);
+  min-height: 38px; border: 1px solid var(--line-strong);
   border-radius: var(--radius-s); padding: 8px 12px;
   max-width: 100%; touch-action: manipulation;
 }
@@ -145,10 +201,25 @@ input[type="checkbox"], input[type="radio"] {
   width: 20px; height: 20px; min-height: 0; padding: 0;
   vertical-align: middle; accent-color: var(--accent);
 }
+/* Button hierarchy from existing semantics, no new hooks:
+   submit is the primary action (a typeless button is an
+   implicit submit, e.g. scope Preview), plain buttons are
+   ghost, decline/dismiss bulk decisions and the prepared
+   action dismiss form are danger-outline. */
 button {
+  background: var(--panel); color: var(--text);
+  border-color: var(--line-strong); font-weight: 650; cursor: pointer;
+  padding: 8px 14px;
+}
+button[type="submit"], button:not([type]) {
   background: var(--accent); color: var(--on-accent);
-  border-color: var(--accent); font-weight: 650; cursor: pointer;
-  padding: 8px 16px;
+  border-color: var(--accent);
+}
+button[data-bulk-decision="declined"],
+button[data-bulk-decision="dismissed"],
+form:has(> input[name="action"][value="dismiss"]) button[type="submit"] {
+  background: var(--panel); color: var(--danger);
+  border-color: var(--danger);
 }
 button:hover:not(:disabled) { filter: brightness(1.08); }
 button:active:not(:disabled) { filter: brightness(.95); }
@@ -183,27 +254,39 @@ li { margin: 4px 0; }
 table {
   border-collapse: collapse; width: 100%;
   background: var(--panel);
-  border: 1px solid var(--line); border-radius: var(--radius-s);
+  border: 1px solid var(--line); border-radius: var(--radius);
+  overflow: hidden;
 }
 th, td {
-  padding: 8px 12px; text-align: left; vertical-align: top;
+  padding: 10px 14px; text-align: left; vertical-align: top;
   border-top: 1px solid var(--line);
 }
-thead th { color: var(--muted); border-top: 0; }
+thead th {
+  color: var(--muted); border-top: 0; background: var(--inset);
+  font-family: "Source Code Pro", ui-monospace, monospace;
+  font-size: .6875rem; font-weight: 600;
+  letter-spacing: .1em; text-transform: uppercase;
+}
 tbody tr:hover { background: var(--inset); }
 .striped tbody tr:nth-child(even) { background: var(--inset); }
 progress { width: min(24rem, 100%); height: 1rem; accent-color: var(--accent); }
 svg { max-width: 100%; height: auto; }
-footer { margin-top: 32px; }
+footer { margin-top: 32px; color: var(--muted); }
+/* Neutral status pill: the state text carries the meaning.
+   No colour variants are wired, so no variant tokens. */
 .badge {
-  display: inline-block; padding: 0 8px;
-  border: 1px solid currentColor; border-radius: 999px;
-  font-size: .875rem; font-weight: 650; white-space: nowrap;
+  display: inline-block; padding: 3px 8px;
+  border: 1px solid transparent; border-radius: 999px;
+  background: var(--pill-grey-bg); color: var(--pill-grey-text);
+  font-family: "Source Code Pro", ui-monospace, monospace;
+  font-size: .6875rem; font-weight: 600;
+  letter-spacing: .06em; text-transform: uppercase;
+  white-space: nowrap;
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
-header nav div { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
+header nav div { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
 /* Wide tables scroll inside their region instead of
    squishing columns to single characters on narrow
    viewports; two-column tables opt out as narrow. */

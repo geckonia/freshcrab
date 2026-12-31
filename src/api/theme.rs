@@ -12,10 +12,10 @@ pub const THEME_CSS: &str = include_str!("theme.css");
 /// The light `--bg` token, for the `theme-color` meta every
 /// page carries. Pinned to the sheet's token by test, so the
 /// browser chrome colour cannot drift from the page ground.
-pub const THEME_COLOR_LIGHT: &str = "#fff8ee";
+pub const THEME_COLOR_LIGHT: &str = "#f7f8f7";
 
 /// The dark `--bg` token; see [`THEME_COLOR_LIGHT`].
-pub const THEME_COLOR_DARK: &str = "#141210";
+pub const THEME_COLOR_DARK: &str = "#141816";
 
 /// The `theme-color` meta pair every HTML surface carries,
 /// built from the one pair of constants above: no renderer
@@ -201,7 +201,7 @@ pub(crate) fn css_normalized(css: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{THEME_COLOR_DARK, THEME_COLOR_LIGHT, THEME_CSS, css_normalized, theme_color_meta};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     /// Assert the sheet carries `rule`, ignoring formatting
     /// whitespace on both sides.
@@ -212,15 +212,12 @@ mod tests {
         );
     }
 
-    /// The `--name: #rrggbb` tokens of one `:root` block of
-    /// `css`: the light block is the plain one, the dark
-    /// block the one inside the `prefers-color-scheme: dark`
-    /// media query. Parsing ignores formatting whitespace
-    /// like the CSS assertions do: joined declarations and
-    /// compact selectors parse the same as the laid-out sheet.
-    fn tokens_from(css: &str, dark: bool) -> BTreeMap<String, String> {
-        // Comments carry no tokens and must not classify a
-        // block: strip them before scanning.
+    /// `css` with every `/* ... */` comment removed (an
+    /// unterminated comment drops the rest of the sheet).
+    /// Comments carry no tokens, classify no block and
+    /// consume nothing, so every scan below runs on the
+    /// stripped sheet, never the raw one.
+    fn strip_comments(css: &str) -> String {
         let mut stripped = String::with_capacity(css.len());
         let mut rest = css;
         while let Some(start) = rest.find("/*") {
@@ -232,6 +229,17 @@ mod tests {
             rest = &rest[start + end + 2..];
         }
         stripped.push_str(rest);
+        stripped
+    }
+
+    /// The `--name: #rrggbb` tokens of one `:root` block of
+    /// `css`: the light block is the plain one, the dark
+    /// block the one inside the `prefers-color-scheme: dark`
+    /// media query. Parsing ignores formatting whitespace
+    /// like the CSS assertions do: joined declarations and
+    /// compact selectors parse the same as the laid-out sheet.
+    fn tokens_from(css: &str, dark: bool) -> BTreeMap<String, String> {
+        let stripped = strip_comments(css);
         let mut rest = stripped.as_str();
         loop {
             let root = rest.find(":root").expect("root block");
@@ -297,16 +305,70 @@ mod tests {
         (hi + 0.05) / (lo + 0.05)
     }
 
+    /// The only non-colour tokens, by exact name: a colour
+    /// token named e.g. `--radius-foo` stays a colour token
+    /// and cannot escape the luminance or dead-token checks
+    /// behind a name prefix.
+    const NON_COLOUR_TOKENS: [&str; 2] = ["radius", "radius-s"];
+
+    fn is_colour_token(name: &str) -> bool {
+        !NON_COLOUR_TOKENS.contains(&name)
+    }
+
+    /// No dead colour tokens: each one is named by an
+    /// asserted contrast pair and consumed as `var(--name)`
+    /// by a rule in `css`, so a token with a pair but no
+    /// consumer (or a consumer but no pair) fails. Named
+    /// exemptions: `--line`, the decorative hairline whose
+    /// neighbouring text and `--line-strong` control borders
+    /// carry the structure, is exempt from both checks;
+    /// `--success` and `--warning` are pair-asserted but
+    /// consumed outside this sheet (`--success` by the
+    /// run-controls sheet and the chart series in
+    /// cohorts.rs/webui.rs, `--warning` by the scope sheet,
+    /// the builds.rs stale marker and the item-log sheet),
+    /// so they are exempt from the consumption check only.
+    /// An exemption whose consumers go must go with them.
+    fn assert_no_dead_colour_tokens(
+        theme: &str,
+        tokens: &BTreeMap<String, String>,
+        asserted: &BTreeSet<&str>,
+        css: &str,
+    ) {
+        // A `var(--name)` mention inside a comment is not
+        // consumption.
+        let css = strip_comments(css);
+        for name in tokens.keys() {
+            if !is_colour_token(name) {
+                continue;
+            }
+            if name != "line" {
+                assert!(
+                    asserted.contains(name.as_str()),
+                    "{theme}: --{name} renders in no asserted pair; wire it or drop it"
+                );
+            }
+            if !matches!(name.as_str(), "line" | "success" | "warning") {
+                assert!(
+                    css.contains(&format!("var(--{name})")),
+                    "{theme}: --{name} is consumed by no rule in theme.css; \
+                     wire it or drop it"
+                );
+            }
+        }
+    }
+
     #[test]
     fn text_token_pairs_clear_wcag_aa_in_both_themes() {
         for dark in [false, true] {
             let theme = if dark { "dark" } else { "light" };
             let tokens = tokens(dark);
-            // Every token but the radii is a colour: a
-            // malformed one fails here naming itself, even
-            // when no contrast pair uses it (e.g. --line).
+            // Every token but --radius/--radius-s is a
+            // colour: a malformed one fails here naming
+            // itself, even when no contrast pair uses it
+            // (e.g. --line).
             for (name, value) in &tokens {
-                if !name.starts_with("radius") {
+                if is_colour_token(name) {
                     luminance(theme, name, value);
                 }
             }
@@ -316,14 +378,21 @@ mod tests {
                     .unwrap_or_else(|| panic!("{theme} theme lacks --{name}"))
                     .as_str()
             };
-            // Every foreground that carries text, on every
-            // surface it can sit on. Placeholder text is
-            // --muted at opacity 1 (pinned below), so the
-            // muted/panel pair here is its contrast pair.
-            for foreground in [
-                "text", "muted", "accent", "link", "success", "warning", "danger",
-            ] {
-                for background in ["bg", "panel", "inset"] {
+            // Every pair the sheet renders, on every ground
+            // it renders on: a token serving opposite
+            // grounds (signal, focus) is split by ground
+            // above, and each half is asserted on its own
+            // ground here. `asserted` collects every token
+            // a pair names; the guard below fails a colour
+            // token no pair names or no rule consumes.
+            let mut asserted: BTreeSet<&str> = BTreeSet::new();
+            let assert_pair =
+                |foreground: &'static str,
+                 background: &'static str,
+                 minimum: f64,
+                 asserted: &mut BTreeSet<&'static str>| {
+                    asserted.insert(foreground);
+                    asserted.insert(background);
                     let ratio = contrast(
                         theme,
                         foreground,
@@ -332,50 +401,159 @@ mod tests {
                         token(background),
                     );
                     assert!(
-                        ratio >= 4.5,
-                        "{theme}: --{foreground} ({}) on --{background} ({}) is {ratio:.2}:1, below 4.5:1",
+                        ratio >= minimum,
+                        "{theme}: --{foreground} ({}) on --{background} ({}) is {ratio:.2}:1, below {minimum}:1",
                         token(foreground),
                         token(background)
                     );
+                };
+            // Every foreground that carries text, on every
+            // surface it can sit on. Placeholder text is
+            // --muted at opacity 1 (pinned below), so the
+            // muted/panel pair here is its contrast pair.
+            // The same pairs at 4.5:1 also cover these
+            // tokens as chart series and button borders
+            // (accent, danger, link, success), whose
+            // non-text floor is 3:1.
+            for foreground in [
+                "text", "muted", "accent", "link", "success", "warning", "danger",
+            ] {
+                for background in ["bg", "panel", "inset"] {
+                    assert_pair(foreground, background, 4.5, &mut asserted);
                 }
             }
-            // Filled-button text and highlighted warning text.
+            // Filled-button text, highlighted warning text,
+            // the dark chrome header (both themes), the
+            // Geeko Green signal mark on chrome with its
+            // chrome cut-out eyes, and the neutral status
+            // pill.
             for (foreground, background) in [
                 ("on-accent", "accent"),
                 ("text", "mark-bg"),
                 ("warning", "mark-bg"),
+                ("chrome-text", "chrome"),
+                ("chrome-muted", "chrome"),
+                ("chrome-text", "chrome-panel"),
+                ("chrome-muted", "chrome-panel"),
+                ("signal", "chrome"),
+                ("chrome", "signal"),
+                ("pill-grey-text", "pill-grey-bg"),
             ] {
-                let ratio = contrast(
-                    theme,
-                    foreground,
-                    token(foreground),
-                    background,
-                    token(background),
-                );
-                assert!(
-                    ratio >= 4.5,
-                    "{theme}: --{foreground} ({}) on --{background} ({}) is {ratio:.2}:1, below 4.5:1",
-                    token(foreground),
-                    token(background)
-                );
+                assert_pair(foreground, background, 4.5, &mut asserted);
             }
-            // Control borders are non-text UI: WCAG 3:1.
-            for background in ["bg", "panel"] {
-                let ratio = contrast(
-                    theme,
-                    "line-strong",
-                    token("line-strong"),
-                    background,
-                    token(background),
-                );
-                assert!(
-                    ratio >= 3.0,
-                    "{theme}: --line-strong ({}) on --{background} ({}) is {ratio:.2}:1, below 3:1",
-                    token("line-strong"),
-                    token(background)
-                );
+            // Non-text UI at WCAG 3:1, each token on the
+            // grounds it actually renders on: control
+            // borders and the focus ring on light/dark
+            // surfaces, the chrome focus ring on chrome
+            // and its hover panel, and the current-tab
+            // signal edge on the panel it insets into and
+            // the grounds around it.
+            for foreground in ["line-strong", "focus", "signal-edge"] {
+                for background in ["bg", "panel", "inset"] {
+                    assert_pair(foreground, background, 3.0, &mut asserted);
+                }
             }
+            for background in ["chrome", "chrome-panel"] {
+                assert_pair("focus-chrome", background, 3.0, &mut asserted);
+            }
+            assert_no_dead_colour_tokens(theme, &tokens, &asserted, THEME_CSS);
         }
+    }
+
+    fn synthetic_tokens(names: &[&str]) -> BTreeMap<String, String> {
+        names
+            .iter()
+            .map(|name| (name.to_string(), "#000000".to_string()))
+            .collect()
+    }
+
+    /// A token named by an asserted pair but consumed by no
+    /// rule is dead design surface and fails: pair-list
+    /// membership alone does not prove rendering.
+    #[test]
+    #[should_panic(
+        expected = "light: --dead-probe is consumed by no rule in theme.css; wire it or drop it"
+    )]
+    fn dead_token_with_asserted_pair_fails() {
+        let tokens = synthetic_tokens(&["bg", "dead-probe"]);
+        let asserted: BTreeSet<&str> = ["bg", "dead-probe"].into_iter().collect();
+        assert_no_dead_colour_tokens(
+            "light",
+            &tokens,
+            &asserted,
+            "body { background: var(--bg); }",
+        );
+    }
+
+    /// A `var(--name)` mention inside a comment consumes
+    /// nothing: comments are stripped before the
+    /// consumption check, so a dead token named only there
+    /// still fails.
+    #[test]
+    #[should_panic(
+        expected = "light: --dead-probe is consumed by no rule in theme.css; wire it or drop it"
+    )]
+    fn comment_only_consumption_is_dead() {
+        let tokens = synthetic_tokens(&["bg", "dead-probe"]);
+        let asserted: BTreeSet<&str> = ["bg", "dead-probe"].into_iter().collect();
+        assert_no_dead_colour_tokens(
+            "light",
+            &tokens,
+            &asserted,
+            "/* var(--dead-probe) */ body { background: var(--bg); }",
+        );
+    }
+
+    /// The radius exemption is by exact name: `--radius-foo`
+    /// is a colour token, so an unconsumed one fails like
+    /// any other dead token.
+    #[test]
+    #[should_panic(
+        expected = "light: --radius-foo is consumed by no rule in theme.css; wire it or drop it"
+    )]
+    fn radius_prefixed_colour_token_is_not_exempt() {
+        assert!(!is_colour_token("radius"));
+        assert!(!is_colour_token("radius-s"));
+        assert!(is_colour_token("radius-foo"));
+        let tokens = synthetic_tokens(&["bg", "radius-foo"]);
+        let asserted: BTreeSet<&str> = ["bg", "radius-foo"].into_iter().collect();
+        assert_no_dead_colour_tokens(
+            "light",
+            &tokens,
+            &asserted,
+            "body { background: var(--bg); }",
+        );
+    }
+
+    /// A consumed token no pair names fails the pair half of
+    /// the guard.
+    #[test]
+    #[should_panic(expected = "light: --accent renders in no asserted pair; wire it or drop it")]
+    fn consumed_token_without_asserted_pair_fails() {
+        let tokens = synthetic_tokens(&["accent", "bg"]);
+        let asserted: BTreeSet<&str> = ["bg"].into_iter().collect();
+        assert_no_dead_colour_tokens(
+            "light",
+            &tokens,
+            &asserted,
+            "body { background: var(--bg); } a { color: var(--accent); }",
+        );
+    }
+
+    /// The named exemptions pass unconsumed in this sheet:
+    /// `--line` (no pair either), `--success`/`--warning`
+    /// (pair-asserted, consumed by sibling sheets), and the
+    /// exact `--radius`/`--radius-s` non-colour tokens.
+    #[test]
+    fn named_exemptions_pass_unconsumed() {
+        let tokens = synthetic_tokens(&["bg", "line", "radius", "radius-s", "success", "warning"]);
+        let asserted: BTreeSet<&str> = ["bg", "success", "warning"].into_iter().collect();
+        assert_no_dead_colour_tokens(
+            "light",
+            &tokens,
+            &asserted,
+            "body { background: var(--bg); }",
+        );
     }
 
     #[test]
@@ -385,32 +563,43 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "light theme token --bg is not a #rrggbb colour: \"fff8ee\"")]
+    #[should_panic(expected = "light theme token --bg is not a #rrggbb colour: \"f7f8f7\"")]
     fn colour_without_hash_names_its_token() {
-        luminance("light", "bg", "fff8ee");
+        luminance("light", "bg", "f7f8f7");
     }
 
     #[test]
-    #[should_panic(expected = "light theme token --text is not a #rrggbb colour: \"#301a1400\"")]
+    #[should_panic(expected = "light theme token --text is not a #rrggbb colour: \"#171a1700\"")]
     fn eight_digit_colour_names_its_token() {
-        luminance("light", "text", "#301a1400");
+        luminance("light", "text", "#171a1700");
     }
 
     #[test]
     fn theme_is_self_contained_system_ui() {
-        assert!(THEME_CSS.contains("system-ui"));
+        assert!(strip_comments(THEME_CSS).contains("system-ui"));
         for external in ["http://", "https://", "@import", "url(", "@font-face"] {
             assert!(
                 !THEME_CSS.contains(external),
                 "theme sheet must not reference {external}"
             );
         }
-        // Brand anchors: Geeko Green dark accent, Bagel Beige
-        // light background, Maple Maroon light text.
+        // Brand anchors: Geeko Green is the signal on
+        // chrome in both themes and the dark accent and
+        // current-tab edge, darkened for the light-theme
+        // edge; Turquoise Teal is the dark link and the
+        // focus ring on chrome in both themes, on a
+        // neutral ground with dark chrome.
         assert_eq!(tokens(true)["accent"], "#42cd42");
         assert_eq!(tokens(true)["link"], "#20caa3");
-        assert_eq!(tokens(false)["bg"], "#fff8ee");
-        assert_eq!(tokens(false)["text"], "#301a14");
+        assert_eq!(tokens(false)["signal"], "#42cd42");
+        assert_eq!(tokens(true)["signal"], "#42cd42");
+        assert_eq!(tokens(false)["signal-edge"], "#1c721c");
+        assert_eq!(tokens(true)["signal-edge"], "#42cd42");
+        assert_eq!(tokens(false)["focus-chrome"], "#20caa3");
+        assert_eq!(tokens(true)["focus-chrome"], "#20caa3");
+        assert_eq!(tokens(false)["chrome"], "#101410");
+        assert_eq!(tokens(false)["bg"], "#f7f8f7");
+        assert_eq!(tokens(false)["text"], "#171a17");
         // The theme-color constants are the two --bg tokens,
         // and the shared meta pair carries exactly them.
         assert_eq!(tokens(false)["bg"], THEME_COLOR_LIGHT);
@@ -532,18 +721,18 @@ mod tests {
     fn token_parsing_ignores_formatting_whitespace() {
         // Compact sheet: joined declarations, no spaces in
         // the media query or around the root selectors.
-        let compact = ":root{color-scheme:light dark;--bg:#fff8ee;--text:#301a14}                       @media(prefers-color-scheme:dark){:root{--bg:#141210;--text:#f5f1e8}}";
-        assert_eq!(tokens_from(compact, false)["bg"], "#fff8ee");
-        assert_eq!(tokens_from(compact, false)["text"], "#301a14");
-        assert_eq!(tokens_from(compact, true)["bg"], "#141210");
-        assert_eq!(tokens_from(compact, true)["text"], "#f5f1e8");
+        let compact = ":root{color-scheme:light dark;--bg:#f7f8f7;--text:#171a17}                       @media(prefers-color-scheme:dark){:root{--bg:#141816;--text:#e8ece8}}";
+        assert_eq!(tokens_from(compact, false)["bg"], "#f7f8f7");
+        assert_eq!(tokens_from(compact, false)["text"], "#171a17");
+        assert_eq!(tokens_from(compact, true)["bg"], "#141816");
+        assert_eq!(tokens_from(compact, true)["text"], "#e8ece8");
         // The laid-out sheet parses to the same tokens.
         assert_eq!(tokens(false)["bg"], tokens_from(compact, false)["bg"]);
         assert_eq!(tokens(true)["bg"], tokens_from(compact, true)["bg"]);
         // A comment naming the dark query classifies nothing.
         let commented = format!("/* prefers-color-scheme: dark */ {compact}");
-        assert_eq!(tokens_from(&commented, false)["bg"], "#fff8ee");
-        assert_eq!(tokens_from(&commented, true)["bg"], "#141210");
+        assert_eq!(tokens_from(&commented, false)["bg"], "#f7f8f7");
+        assert_eq!(tokens_from(&commented, true)["bg"], "#141816");
     }
 
     #[test]
@@ -615,7 +804,6 @@ mod tests {
         // names those contexts (and the plain spend-period
         // link) at matching-or-higher specificity.
         for selector in [
-            "header nav a[aria-current=\"page\"]",
             "nav[aria-label=\"Dashboard\"] a[aria-current=\"page\"]",
             "#summary a[aria-current=\"true\"]",
             "a[aria-current=\"true\"]",
@@ -687,5 +875,65 @@ mod tests {
             1,
             "wait cursor only under aria-busy"
         );
+    }
+
+    #[test]
+    fn chrome_buttons_and_badge_rules_are_pinned() {
+        // The chrome header, its focus ring on the chrome
+        // ground, and the mark cut-out in chrome.
+        assert_rule(
+            "header#top { background: var(--chrome); color: var(--chrome-text);",
+            "site header must sit on the chrome ground",
+        );
+        assert_rule(
+            "header#top :focus-visible { outline-color: var(--focus-chrome); }",
+            "focus inside the header needs the chrome-ground ring",
+        );
+        assert_rule(
+            "header#top svg circle { fill: var(--chrome); }",
+            "brand mark eyes are cut out in chrome, not page bg",
+        );
+        assert_rule(
+            "box-shadow: inset 0 -2px 0 var(--signal-edge);",
+            "current-tab edge uses the ground-split signal token",
+        );
+        // Button hierarchy: submit (incl. typeless implicit
+        // submit) primary, plain ghost, bulk decline/dismiss
+        // and the prepared dismiss form danger-outline.
+        assert_rule(
+            "button[type=\"submit\"], button:not([type]) { background: var(--accent); color: var(--on-accent);",
+            "submit and implicit-submit buttons are primary",
+        );
+        assert_rule(
+            "button { background: var(--panel); color: var(--text);",
+            "plain buttons are ghost",
+        );
+        assert_rule(
+            "button[data-bulk-decision=\"declined\"], button[data-bulk-decision=\"dismissed\"], form:has(> input[name=\"action\"][value=\"dismiss\"]) button[type=\"submit\"] { background: var(--panel); color: var(--danger); border-color: var(--danger); }",
+            "decline/dismiss decisions are danger-outline",
+        );
+        // The neutral status pill, and no dead variant
+        // tokens or dead header selectors beside it.
+        assert_rule(
+            ".badge { display: inline-block;",
+            "status pill rule must exist",
+        );
+        assert_rule(
+            "background: var(--pill-grey-bg); color: var(--pill-grey-text);",
+            "status pill uses the neutral pair",
+        );
+        for dead in [
+            "--pill-green",
+            "--pill-amber",
+            "--pill-red",
+            "header#top small",
+            "header#top nav a[aria-current",
+            "header nav a[aria-current",
+        ] {
+            assert!(
+                !THEME_CSS.contains(dead),
+                "dead token/selector must stay dropped: {dead}"
+            );
+        }
     }
 }
