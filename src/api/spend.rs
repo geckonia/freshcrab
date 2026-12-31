@@ -461,4 +461,15 @@ mod tests {
             "spend scroller keeps only its radius over the theme section rule"
         );
     }
+
+    #[test]
+    fn spend_nav_links_keep_touch_target_minimum() {
+        let sheet = css_normalized(include_str!("spend.css"));
+        assert!(
+            sheet.contains(&css_normalized(
+                "nav[aria-label=\"Spend period\"] a, nav[aria-label=\"Spend pages\"] a { display: inline-flex; align-items: center; min-height: 44px;"
+            )),
+            "spend nav links must keep the 44px touch-target minimum"
+        );
+    }
 }
