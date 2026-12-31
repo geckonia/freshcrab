@@ -3094,6 +3094,46 @@ fn matching_pair_identity_unions_into_reclaimable_spawn_and_clear() {
 }
 
 #[test]
+fn duplicate_clear_keeps_earliest_revoked_anchor() {
+    // The matching intent attestation anchor folds into the
+    // entry anchor earliest-wins: clearing the duplicate
+    // never restarts the revocation clock, and an earlier
+    // intent anchor replaces a later entry one.
+    for (entry_anchor, expected) in [
+        (None, "2000"),
+        (Some("1000"), "1000"),
+        (Some("2000"), "2000"),
+        (Some("3000"), "2000"),
+    ] {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        entry.revoked_at = entry_anchor.map(str::to_string);
+        entry.spawn_record = Some(SpawnRecord::new_muse(
+            "run-a",
+            "/srv/handover/spawn-a.json",
+            "/srv/work/run-a",
+        ));
+        let mut intent = DispatchIntent::new("run-a", "1000");
+        intent.revoked_at = Some("2000".to_string());
+        entry.dispatch_intent = Some(intent);
+        entry.clear_dispatch_intent_duplicate_of_spawn();
+        assert_eq!(
+            entry.revoked_at.as_deref(),
+            Some(expected),
+            "entry anchor {entry_anchor:?} folded wrong"
+        );
+        assert!(!entry.has_dispatch_intent(), "matching duplicate clears");
+        assert!(entry.spawn_record.is_some(), "spawn record stands");
+    }
+}
+
+#[test]
 fn unnamed_claim_refuses_muse_spawn_with_matching_intent_container() {
     // A muse spawn alone is handover-only, but its matching
     // intent carries container identity: the pair is
