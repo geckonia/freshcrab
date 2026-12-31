@@ -28,7 +28,7 @@ use freshcrab::queue::{
 use freshcrab::review_queue::{ReviewAction, ReviewRecord, format_cap};
 use freshcrab::target::Target;
 use freshcrab_ui::webui::{cohorts, render_activity};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -42,7 +42,29 @@ fn route_test_with_budget(
     budget: &BudgetTake,
     config: &Config,
 ) -> Response {
-    let dashboard = dashboard_for(snapshot, budget);
+    route_test_full(request, snapshot, budget, config, None, None, None)
+}
+
+/// The full route harness: the efficiency metrics, the
+/// daemon-computed entry view, and the present-instance
+/// set are the seams a caller seeds when the page under
+/// test renders from them (the accessibility dump seeds
+/// all three so no section renders behind an empty
+/// fixture). `present` replaces the instance scan the
+/// canned harness cannot run, warning included.
+fn route_test_full(
+    request: &HttpRequest,
+    snapshot: &QueueSnapshot,
+    budget: &BudgetTake,
+    config: &Config,
+    efficiency: Option<&freshcrab::api_dto::EfficiencyMetricsDto>,
+    entry_view: Option<&freshcrab_api::EntryViewDto>,
+    present: Option<&BTreeSet<String>>,
+) -> Response {
+    let mut dashboard = dashboard_for(snapshot, budget);
+    if let Some(efficiency) = efficiency {
+        dashboard.efficiency_metrics = efficiency.clone();
+    }
     let panel = BudgetPanel::from_snapshots(&dashboard, config, None);
     if request.path.starts_with("/api/") {
         let dir = freshcrab::test_support::test_tempdir().unwrap();
@@ -68,7 +90,7 @@ fn route_test_with_budget(
             &SharedModeBoundary::default(),
         );
     }
-    let state = if request.path == "/activity" {
+    let mut state = if request.path == "/activity" {
         let mut projection = get("/api/state?include=activity");
         projection.query.extend_from_slice(&request.query);
         let response = route_test_with_budget(&projection, snapshot, budget, config);
@@ -84,6 +106,10 @@ fn route_test_with_budget(
             false,
         )
     };
+    if let Some(present) = present {
+        state.instances.present = Some(present.clone());
+        state.instances.warning = None;
+    }
     let worker_log = snapshot
         .entries
         .iter()
@@ -94,7 +120,7 @@ fn route_test_with_budget(
                 .any(|(key, value)| key == "package" && value == &entry.package)
         })
         .and_then(item_log::initial_page);
-    freshcrab_ui::webui::route_html(request, &state, worker_log.as_ref(), None, true)
+    freshcrab_ui::webui::route_html(request, &state, worker_log.as_ref(), entry_view, true)
 }
 
 fn route_decide_published_test(
@@ -6453,18 +6479,28 @@ fn flow_hygiene_persisted_extremes_neither_overflow_nor_read_clean() {
     );
 }
 
-/// Dump every operator page as rendered HTML for the
+/// Dump the operator pages as rendered HTML for the
 /// static accessibility and standards gate
-/// (`scripts/ui-a11y.sh`): the canned snapshot renders the
-/// same markup production serves, so the validator judges
-/// real pages, not templates. The hygiene findings are
-/// seeded here because the canned snapshot carries none;
-/// the System tab carries the releaser decision surface
-/// and mode switch from the canned config alone. The
-/// sign-in page dumps from the auth suite, which owns the
-/// login harness. Ignored in the normal suite: it writes
-/// files and needs `FRESHCRAB_A11Y_DUMP_DIR` naming the
-/// output directory.
+/// (`scripts/ui-a11y.sh`): every dashboard tab and queue
+/// section, the activity and spend tables, the three item
+/// kinds, scope, and the 404 page. The sign-in pages and
+/// the daemon-unreachable page dump from the auth suite,
+/// which owns that harness; the script asserts the exact
+/// file set across both suites, so a renamed dump test
+/// drops no page silently.
+///
+/// The fixture seeds what the canned snapshot lacks —
+/// hygiene findings, an incoming escalation, build
+/// observations, an available filing comparison,
+/// efficiency stages, spend rows, activity history, and
+/// the present-instance set — and every page asserts its
+/// sections are present, so no table or section renders
+/// behind an empty fixture unjudged. All seeded times
+/// hang off one captured `now` and the snapshot stamp
+/// matches it, so relative ages and section membership
+/// do not flip as wall time passes. Ignored in the normal
+/// suite: it writes files and needs
+/// `FRESHCRAB_A11Y_DUMP_DIR` naming the output directory.
 #[test]
 #[ignore = "writes rendered pages to FRESHCRAB_A11Y_DUMP_DIR for scripts/ui-a11y.sh"]
 fn a11y_dump_rendered_pages() {
@@ -6472,8 +6508,19 @@ fn a11y_dump_rendered_pages() {
         .expect("FRESHCRAB_A11Y_DUMP_DIR names the dump directory");
     let dir = std::path::Path::new(&dir);
     std::fs::create_dir_all(dir).unwrap();
-    let mut snapshot = canned_snapshot();
     let now = now_unix();
+    let mut snapshot = canned_snapshot();
+    snapshot.snapshot_at = now;
+    // The canned stamps are small offsets; rebase them
+    // onto the captured instant, order preserved.
+    for entry in &mut snapshot.entries {
+        let offset = entry.updated_at.parse::<u64>().unwrap_or(0);
+        entry.updated_at = (now - 10_000 + offset).to_string();
+    }
+    for record in &mut snapshot.reviews {
+        let offset = record.updated_at.parse::<u64>().unwrap_or(0);
+        record.updated_at = (now - 10_000 + offset).to_string();
+    }
     snapshot.hygiene.last_run_unix = Some(now - 3600);
     snapshot.hygiene.findings = vec![
         hygiene_finding(
@@ -6491,51 +6538,324 @@ fn a11y_dump_rendered_pages() {
             "obsolete repository",
         ),
     ];
+    let mut incoming = flow_incoming("k-incoming", "obs:1407906", now - 3600);
+    incoming.evidence = vec!["trust.incoming: human".to_string()];
+    snapshot.incoming = vec![incoming];
+    snapshot.incoming_total = 1;
+    snapshot.incoming_last_poll_unix = now - 60;
+    snapshot.incoming_arms_scanned = 3;
+    // Locked entries render in progress with their build
+    // observation beside them: gamma carries a failed
+    // count, zeta the empty-count stale arm.
+    for package in ["gamma", "zeta"] {
+        let entry = snapshot
+            .entries
+            .iter_mut()
+            .find(|entry| entry.package == package)
+            .unwrap();
+        entry.lock = Some(ItemLock::new("worker-1", now));
+    }
+    let seed_build = |snapshot: &mut QueueSnapshot,
+                      package: &str,
+                      counts: serde_json::Value,
+                      rows: serde_json::Value,
+                      observed_at: u64| {
+        let index = snapshot
+            .entries
+            .iter()
+            .position(|entry| entry.package == package)
+            .unwrap();
+        let mut record = serde_json::to_value(&snapshot.entries[index]).unwrap();
+        record["obs_build"] = serde_json::json!({
+            "run_id": "run-1", "instance": "default",
+            "project": "home:me:branch", "package": package,
+            "revision": "abcd".repeat(8), "observed_at": observed_at,
+            "rows": rows, "omitted": 0, "incomplete": false,
+            "url": "https://build.opensuse.org/package/show/home:me:branch/gamma",
+            "counts": counts, "checked_at": now, "submitted_at": now - 7200
+        });
+        snapshot.entries[index] = serde_json::from_value(record).unwrap();
+    };
+    seed_build(
+        &mut snapshot,
+        "gamma",
+        serde_json::json!({"failed": 1, "running": 0, "succeeded": 2, "unknown": 0, "pending": 0}),
+        serde_json::json!([
+            {"repository": "openSUSE_Tumbleweed", "arch": "x86_64", "state": "failed", "revision_bound": true},
+            {"repository": "openSUSE_Tumbleweed", "arch": "aarch64", "state": "succeeded", "revision_bound": true}
+        ]),
+        now - 60,
+    );
+    seed_build(
+        &mut snapshot,
+        "zeta",
+        serde_json::json!({"failed": 0, "running": 0, "succeeded": 0, "unknown": 0, "pending": 0}),
+        serde_json::json!([]),
+        now - 601,
+    );
     let config = canned_config();
-    let pages: &[(&str, &str)] = &[
-        ("needs-you", "/?tab=needs-you"),
-        ("queue", "/?tab=queue"),
-        ("held", "/?tab=held"),
-        ("hygiene", "/?tab=hygiene"),
-        ("activity-tab", "/?tab=activity"),
-        ("system", "/?tab=system"),
-        ("releaser", "/?tab=releaser"),
-        ("activity", "/activity"),
-        ("item-updater", "/item?kind=updater&package=gamma"),
-        ("item-review", "/item?kind=review&ref=obs:1"),
-        ("scope", "/scope"),
+    let present = BTreeSet::from(["default".to_string()]);
+    let efficiency = freshcrab::api_dto::EfficiencyMetricsDto {
+        cycle: 3,
+        started_unix: now - 3600,
+        cycle_started_unix: now - 600,
+        stages: BTreeMap::from([(
+            "poll".to_string(),
+            freshcrab::api_dto::StageStatsDto {
+                count: 3,
+                total_ms: 900,
+                avg_ms: 300,
+                max_ms: 500,
+                min_ms: 100,
+                last_ms: 300,
+                last_unix: now - 600,
+                cycle_max_ms: 300,
+            },
+        )]),
+    };
+    // The daemon-computed entry view for gamma: an
+    // available filing comparison, so the compared
+    // revisions and the unified diff render.
+    let entry_view = freshcrab_api::EntryViewDto {
+        package: "gamma".to_string(),
+        instance: String::new(),
+        worker_control: None,
+        ocr: freshcrab_api::OcrViewDto {
+            verdict: "GO".to_string(),
+            binding: "bound".to_string(),
+            grader: None,
+            tree: None,
+            findings: Vec::new(),
+            truncated: false,
+        },
+        comparison: freshcrab_api::ComparisonViewDto::Current(Box::new(
+            freshcrab::filing_diff::Record {
+                version: 1,
+                instance: String::new(),
+                package: "gamma".to_string(),
+                upstream: "1.1".to_string(),
+                factory: "1.0".to_string(),
+                devel: "devel:example".to_string(),
+                branch: "home:alice".to_string(),
+                source_package: "delta".to_string(),
+                tree: "abc123".to_string(),
+                evidence: freshcrab::filing_diff::Evidence::Available {
+                    baseline: "a".repeat(32),
+                    revision: "b".repeat(32),
+                    patch: "--- a/gamma.spec\n+++ b/gamma.spec\n@@ -1 +1 @@\n-Version: 1.0\n+Version: 1.1\n"
+                        .to_string(),
+                    truncated: false,
+                },
+            },
+        )),
+        decision: None,
+    };
+    let budget = {
+        let mut budget = canned_budget();
+        budget.snapshot.attribution_month = vec![spend_row("alpha", 1_500_000)];
+        budget.snapshot.attribution_today = vec![spend_row("alpha", 500_000)];
+        budget
+    };
+    let activity_snapshot = canned_activity_snapshot(now);
+    // (file stem, path, status, section markers that must
+    // render) for the pages the seeded snapshot serves.
+    let pages: &[(&str, &str, u16, &[&str])] = &[
+        (
+            "needs-you",
+            "/?tab=needs-you",
+            200,
+            &["Needs you (", "obs:1407906", "Reply on the request."],
+        ),
+        (
+            "queue",
+            "/?tab=queue",
+            200,
+            &["aria-label=\"Queue items\"", "gamma", "obs:1407906"],
+        ),
+        (
+            "held",
+            "/?tab=held",
+            200,
+            &[
+                "Held items (",
+                "Held filings (",
+                "aria-label=\"Pending filing for delta\"",
+            ],
+        ),
+        (
+            "escalated",
+            "/?tab=escalated",
+            200,
+            &["Escalated (", "epsilon", "escalated to you", "obs:1407906"],
+        ),
+        (
+            "in-progress",
+            "/?tab=in-progress",
+            200,
+            &[
+                "In progress (",
+                "gamma",
+                "1 failed",
+                "stale · unknown · incomplete read",
+            ],
+        ),
+        (
+            "parked",
+            "/?tab=parked",
+            200,
+            &["Parked (", "parked &mdash;"],
+        ),
+        (
+            "orphaned",
+            "/?tab=orphaned",
+            200,
+            &["Orphaned (", "orphaned instance gone:", "obs:7"],
+        ),
+        (
+            "hygiene",
+            "/?tab=hygiene",
+            200,
+            &["data-hygiene-finding", "stale-pkg"],
+        ),
+        (
+            "activity-tab",
+            "/?tab=activity",
+            200,
+            &["Activity &amp; budget", "id=\"budget-spend\""],
+        ),
+        (
+            "system",
+            "/?tab=system",
+            200,
+            &[
+                "Releaser decisions",
+                "aria-label=\"Efficiency metrics\"",
+                ">poll</th>",
+                "aria-label=\"Tool metrics\"",
+            ],
+        ),
+        (
+            "releaser",
+            "/?tab=releaser",
+            200,
+            &["Trust &amp; roles", "Releaser decisions"],
+        ),
+        (
+            "item-review",
+            "/item?kind=review&ref=obs:1",
+            200,
+            &["obs:1", "Evidence"],
+        ),
+        (
+            "item-incoming",
+            "/item?kind=incoming&ref=obs:1407906",
+            200,
+            &[
+                "Reply on the request.",
+                "trust.incoming: human",
+                "Act on the forge",
+            ],
+        ),
+        ("scope", "/scope", 200, &["Updater Scope", "Preview Change"]),
+        ("not-found", "/nope", 404, &["404 no such route"]),
     ];
-    for (name, path) in pages {
-        let response = route_test(&get(path), &snapshot, &config);
-        assert_eq!(response.status, 200, "{path}: {}", response.body);
-        assert!(
-            response
-                .body
-                .to_ascii_lowercase()
-                .contains("<!doctype html>"),
-            "{path} did not render a full page"
+    for (name, path, status, markers) in pages {
+        let response = route_test_full(
+            &get(path),
+            &snapshot,
+            &budget,
+            &config,
+            Some(&efficiency),
+            None,
+            Some(&present),
         );
+        assert_eq!(response.status, *status, "{path}: {}", response.body);
+        for marker in *markers {
+            assert!(
+                response.body.contains(marker),
+                "{name} missing {marker:?}: {}",
+                response.body
+            );
+        }
         std::fs::write(dir.join(format!("{name}.html")), &response.body).unwrap();
     }
-    // The spend page renders its tables only with
-    // attribution rows, which the canned budget lacks.
-    let mut budget = canned_budget();
-    budget.snapshot.attribution_month = vec![spend_row("alpha", 1_500_000)];
-    budget.snapshot.attribution_today = vec![spend_row("alpha", 500_000)];
-    let response = route_test_with_budget(&get("/budget"), &snapshot, &budget, &config);
-    assert_eq!(response.status, 200, "{}", response.body);
-    assert!(
-        response.body.contains("Package totals"),
-        "{}",
-        response.body
+    // The updater item page renders from the entry view.
+    let response = route_test_full(
+        &get("/item?kind=updater&package=gamma"),
+        &snapshot,
+        &budget,
+        &config,
+        Some(&efficiency),
+        Some(&entry_view),
+        Some(&present),
     );
+    assert_eq!(response.status, 200, "{}", response.body);
+    for marker in [
+        "OCR Findings",
+        "Spec and changelog",
+        "aria-label=\"Compared revisions\"",
+        "aria-label=\"Unified diff\"",
+        "+Version: 1.1",
+        "OBS Branch Build",
+        "1 failed",
+        "class=\"text-danger\"",
+    ] {
+        assert!(
+            response.body.contains(marker),
+            "item-updater missing {marker:?}: {}",
+            response.body
+        );
+    }
+    std::fs::write(dir.join("item-updater.html"), &response.body).unwrap();
+    // Activity detail renders its breakdowns and cohorts
+    // from recorded history, which the activity fixture
+    // carries and the queue fixture does not.
+    let response = route_test_full(
+        &get("/activity"),
+        &activity_snapshot,
+        &budget,
+        &config,
+        Some(&efficiency),
+        None,
+        Some(&present),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    for marker in [
+        "aria-label=\"Reviewed by tier\"",
+        "aria-label=\"Actions by kind\"",
+        "aria-label=\"Daily activity and percentages\"",
+        "Updater &amp; Outgoing Devel Outcomes",
+        "Daily Counts (UTC)",
+    ] {
+        assert!(
+            response.body.contains(marker),
+            "activity missing {marker:?}: {}",
+            response.body
+        );
+    }
+    std::fs::write(dir.join("activity.html"), &response.body).unwrap();
+    // The spend page for one package renders the package
+    // totals and the metered rows under them.
+    let response = route_test_full(
+        &get("/budget?package=alpha"),
+        &snapshot,
+        &budget,
+        &config,
+        Some(&efficiency),
+        None,
+        Some(&present),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    for marker in [
+        "aria-label=\"Package totals\"",
+        "Metered Usage",
+        "aria-label=\"Metered usage\"",
+    ] {
+        assert!(
+            response.body.contains(marker),
+            "budget missing {marker:?}: {}",
+            response.body
+        );
+    }
     std::fs::write(dir.join("budget.html"), &response.body).unwrap();
-    // The sections the gate exists to cover must be in the
-    // dump, not silently absent behind an empty fixture.
-    let system = std::fs::read_to_string(dir.join("system.html")).unwrap();
-    assert!(system.contains("Releaser decisions"), "{system}");
-    let hygiene = std::fs::read_to_string(dir.join("hygiene.html")).unwrap();
-    assert!(hygiene.contains("data-hygiene-finding"), "{hygiene}");
-    let held = std::fs::read_to_string(dir.join("held.html")).unwrap();
-    assert!(held.contains("delta"), "{held}");
 }

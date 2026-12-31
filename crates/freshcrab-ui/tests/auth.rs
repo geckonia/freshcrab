@@ -2301,26 +2301,55 @@ fn basic_logout_with_null_origin_clears_nothing() {
     assert_eq!(header(&response, "location"), Some("/login"));
 }
 
-/// Dump the sign-in page as rendered HTML for the static
-/// accessibility and standards gate
-/// (`scripts/ui-a11y.sh`), through the same login harness
-/// the auth tests drive. Ignored in the normal suite: it
-/// writes a file and needs `FRESHCRAB_A11Y_DUMP_DIR`
+/// Dump the pre-auth and daemon-unreachable pages as
+/// rendered HTML for the static accessibility and
+/// standards gate (`scripts/ui-a11y.sh`), through the
+/// same login harness the auth tests drive: the sign-in
+/// form, the Basic prompt page, and the 503 an
+/// authenticated request reaches while the daemon is
+/// dead. The script asserts the exact file set across
+/// both dump suites. Ignored in the normal suite: it
+/// writes files and needs `FRESHCRAB_A11Y_DUMP_DIR`
 /// naming the output directory.
 #[test]
-#[ignore = "writes the sign-in page to FRESHCRAB_A11Y_DUMP_DIR for scripts/ui-a11y.sh"]
-fn a11y_dump_sign_in_page() {
+#[ignore = "writes rendered pages to FRESHCRAB_A11Y_DUMP_DIR for scripts/ui-a11y.sh"]
+fn a11y_dump_auth_pages() {
     let dir = std::env::var("FRESHCRAB_A11Y_DUMP_DIR")
         .expect("FRESHCRAB_A11Y_DUMP_DIR names the dump directory");
     let dir = std::path::Path::new(&dir);
     std::fs::create_dir_all(dir).unwrap();
     let mut server = auth_server();
-    let response = server.handle(&request("GET", "/login"), remote());
-    assert_eq!(response.status, 200, "{}", body(&response));
+    let pages: &[(&str, &str, u16, &[&str])] = &[
+        (
+            "sign-in",
+            "/login",
+            200,
+            &["Sign in", "name=\"username\"", "name=\"password\""],
+        ),
+        (
+            "sign-in-basic",
+            "/login/basic",
+            200,
+            &["Sign in with the browser Basic prompt"],
+        ),
+    ];
+    for (name, path, status, markers) in pages {
+        let response = server.handle(&request("GET", path), remote());
+        assert_eq!(response.status, *status, "{path}: {}", body(&response));
+        let html = body(&response);
+        for marker in *markers {
+            assert!(html.contains(marker), "{name} missing {marker:?}: {html}");
+        }
+        std::fs::write(dir.join(format!("{name}.html")), html).unwrap();
+    }
+    // Authenticated, the dead daemon answers the
+    // unreachable page instead of dashboard state.
+    let (session, _csrf) = login(&mut server, remote());
+    let mut page = request("GET", "/");
+    page.cookie = Some(session);
+    let response = server.handle(&page, remote());
+    assert_eq!(response.status, 503, "{}", body(&response));
     let html = body(&response);
-    assert!(
-        html.to_ascii_lowercase().contains("<!doctype html>"),
-        "{html}"
-    );
-    std::fs::write(dir.join("sign-in.html"), html).unwrap();
+    assert!(html.contains("Daemon unreachable"), "{html}");
+    std::fs::write(dir.join("daemon-unreachable.html"), html).unwrap();
 }
