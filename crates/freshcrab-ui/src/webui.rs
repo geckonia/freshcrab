@@ -940,10 +940,7 @@ fn releaser_cap(config: &Config) -> Option<&'static str> {
 /// surface (updater, maintainer, releaser), what it is
 /// currently allowed to do, and a holding marker on every
 /// surface that is not acting live, so a held surface
-/// never hides behind the System tab. The data source is
-/// the role state main exposes today; when the incoming/
-/// trust work (#1393) lands its per-surface trust config,
-/// this component keeps its shape and swaps the source.
+/// never hides behind the System tab.
 fn trust_strip(config: &Config) -> String {
     let updater = updater_state(config);
     let maintainer = maintainer_state(config);
@@ -1541,12 +1538,10 @@ fn held_forward(record: &freshcrab::review_queue::ReviewRecord) -> bool {
     record.status != "terminal" && record.forward_withheld()
 }
 
-/// Integration seam for the incoming/prepared queue
-/// (#1393): that work owns the incoming data plumbing and
-/// appends its awaiting-decision items here, in this same
-/// shape, when it rebases onto this layout. Main carries
-/// no incoming records, so this contributes nothing and
-/// the home never claims incoming data it does not have.
+/// Incoming awaiting-decision items in the same shape as
+/// every other needs-you source. The queue snapshot carries
+/// no incoming records, so this contributes nothing and the
+/// home never claims incoming data it does not have.
 fn incoming_needs_you_items(_snapshot: &QueueSnapshot) -> Vec<NeedsYouItem> {
     Vec::new()
 }
@@ -3181,9 +3176,7 @@ fn reviewer_evidence_html(record: &freshcrab::review_queue::ReviewRecord) -> Str
 /// The item page, decision-first for every kind: the ask
 /// as headline, the evidence, the decision form, then
 /// everything else (fields, priority, log, spend, raw
-/// record) collapsed. Incoming items (#1393) render
-/// through this same shape when that work lands; main
-/// has no incoming kind to render yet.
+/// record) collapsed.
 pub fn render_item(
     snapshot: &QueueSnapshot,
     config: &Config,
