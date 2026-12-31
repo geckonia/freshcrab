@@ -1293,7 +1293,7 @@ impl UiServer {
              <form method=\"post\" action=\"/login\">\n\
              <input type=\"hidden\" name=\"csrf_token\" value=\"{csrf_token}\">\n\
              <input type=\"hidden\" name=\"next\" value=\"{}\">\n\
-             <label>Username <input name=\"username\" autocomplete=\"username\" required></label>\n\
+             <label>Username <input type=\"text\" name=\"username\" autocomplete=\"username\" required></label>\n\
              <label>Password <input type=\"password\" name=\"password\" \
              autocomplete=\"current-password\" required></label>\n\
              <button type=\"submit\">Sign in</button>\n</form>\n\

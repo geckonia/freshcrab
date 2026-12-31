@@ -239,8 +239,8 @@ fn dollars(micros: u64) -> String {
     format!("${}.{:06}", micros / 1_000_000, micros % 1_000_000)
 }
 
-const COLUMNS: &str = "<th>Cost (USD)</th><th>Input</th><th>Output</th>\
-    <th>Cache read</th><th>Cache write</th></tr></thead><tbody>";
+const COLUMNS: &str = "<th scope=\"col\">Cost (USD)</th><th scope=\"col\">Input</th><th scope=\"col\">Output</th>\
+    <th scope=\"col\">Cache read</th><th scope=\"col\">Cache write</th></tr></thead><tbody>";
 
 pub fn render(panel: &BudgetPanel, params: &[(String, String)]) -> String {
     let query = Query::parse(params);
@@ -251,7 +251,7 @@ pub fn render(panel: &BudgetPanel, params: &[(String, String)]) -> String {
         &snapshot.attribution_month
     });
     let mut html = format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <meta name=\"color-scheme\" content=\"light dark\">{}\
          <title>Package Spend · freshcrab</title>\
@@ -310,8 +310,8 @@ pub fn render(panel: &BudgetPanel, params: &[(String, String)]) -> String {
     {
         write!(
             html,
-            "<div tabindex=\"0\" role=\"region\" aria-label=\"Package totals\">\
-                <table><thead><tr><th>Package</th>{COLUMNS}"
+            "<section class=\"overflow-auto\" tabindex=\"0\" aria-label=\"Package totals\">\
+                <table><thead><tr><th scope=\"col\">Package</th>{COLUMNS}"
         )
         .unwrap();
         let packages = data
@@ -357,11 +357,11 @@ pub fn render(panel: &BudgetPanel, params: &[(String, String)]) -> String {
             )
             .unwrap();
         }
-        html.push_str("</tbody></table></div>");
+        html.push_str("</tbody></table></section>");
     }
     if query.package.is_some() && !data.rows.is_empty() {
-        write!(html, "<h2>Metered Usage</h2><div tabindex=\"0\" role=\"region\" aria-label=\"Metered usage\">\
-            <table><thead><tr><th>Step</th><th>Model</th><th>Backend</th>{COLUMNS}").unwrap();
+        write!(html, "<h2>Metered Usage</h2><section class=\"overflow-auto\" tabindex=\"0\" aria-label=\"Metered usage\">\
+            <table><thead><tr><th scope=\"col\">Step</th><th scope=\"col\">Model</th><th scope=\"col\">Backend</th>{COLUMNS}").unwrap();
         for row in data.rows {
             let (note, cost) = match row.overflow_status() {
                 Some(true) if row.overflow_unknown => (
@@ -386,7 +386,7 @@ pub fn render(panel: &BudgetPanel, params: &[(String, String)]) -> String {
             )
             .unwrap();
         }
-        html.push_str("</tbody></table></div>");
+        html.push_str("</tbody></table></section>");
     }
     let count = if query.package.is_some() {
         data.meta.rows
