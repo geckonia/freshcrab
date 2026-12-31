@@ -126,8 +126,8 @@ run_case() {
             # install: exit status alone would pass a script
             # that skipped validation entirely.
             if [ "$rc" -ne 0 ] \
-                || ! grep -q \
-                    "^validator --config $tmp/tools/ui-a11y/.htmlvalidate.json " \
+                || ! grep -Fq \
+                    "validator --config $tmp/tools/ui-a11y/.htmlvalidate.json " \
                     "$tmp/log" \
                 || [ "$(tr ' ' '\n' <"$tmp/log" | grep -c '\.html$')" \
                     -ne "$(wc -l <"$tmp/expected")" ] \
@@ -136,7 +136,7 @@ run_case() {
                 fail=1
             fi
             while IFS= read -r page; do
-                if ! grep -q "/$page" "$tmp/log"; then
+                if ! grep -Fq -e "/$page" "$tmp/log"; then
                     echo "FAIL node $1: validator missed dumped page $page" >&2
                     fail=1
                 fi
@@ -182,8 +182,8 @@ run_keep() {
 }
 run_keep
 if [ "$rc" -ne 0 ] || grep -q '^npm ' "$tmp/log" \
-    || ! grep -q \
-        "^validator --config $tmp/tools/ui-a11y/.htmlvalidate.json " \
+    || ! grep -Fq \
+        "validator --config $tmp/tools/ui-a11y/.htmlvalidate.json " \
         "$tmp/log" \
     || [ "$(tr ' ' '\n' <"$tmp/log" | grep -c '\.html$')" \
         -ne "$(wc -l <"$tmp/expected")" ]; then
@@ -193,8 +193,8 @@ fi
 printf '%s\n' '{"changed":true}' >"$tmp/tools/ui-a11y/package-lock.json"
 run_keep
 if [ "$rc" -ne 0 ] || ! grep -q '^npm ci' "$tmp/log" \
-    || ! grep -q \
-        "^validator --config $tmp/tools/ui-a11y/.htmlvalidate.json " \
+    || ! grep -Fq \
+        "validator --config $tmp/tools/ui-a11y/.htmlvalidate.json " \
         "$tmp/log" \
     || [ "$(tr ' ' '\n' <"$tmp/log" | grep -c '\.html$')" \
         -ne "$(wc -l <"$tmp/expected")" ]; then
@@ -203,17 +203,22 @@ if [ "$rc" -ne 0 ] || ! grep -q '^npm ci' "$tmp/log" \
 fi
 printf '%s\n' '{}' >"$tmp/tools/ui-a11y/package-lock.json"
 
+seed_stamp() {
+    mkdir -p "$tmp/tools/ui-a11y/node_modules"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$tmp/tools/ui-a11y/package-lock.json"
+    else
+        shasum -a 256 "$tmp/tools/ui-a11y/package-lock.json"
+    fi | cut -d' ' -f1 \
+        >"$tmp/tools/ui-a11y/node_modules/.freshcrab-ui-a11y-lock.sha256"
+}
+
 # Version half of the reuse condition: stamp matches the
 # restored lockfile only after a reinstall, so seed it and
 # present a mismatched installed validator: the version
 # mismatch alone must trigger the reinstall, whose probe
 # then names the mismatch.
-if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$tmp/tools/ui-a11y/package-lock.json"
-else
-    shasum -a 256 "$tmp/tools/ui-a11y/package-lock.json"
-fi | cut -d' ' -f1 \
-    >"$tmp/tools/ui-a11y/node_modules/.freshcrab-ui-a11y-lock.sha256"
+seed_stamp
 printf '%s\n' '#!/usr/bin/env bash' 'echo html-validate-1.2.3' \
     >"$tmp/tools/ui-a11y/node_modules/.bin/html-validate"
 chmod +x "$tmp/tools/ui-a11y/node_modules/.bin/html-validate"
@@ -233,13 +238,7 @@ run_case 22.21.0 good podman-ok
 # stamp skips the install but still validates; a changed
 # lockfile reinstalls. Same stamp condition as the native
 # branch, pinned in both.
-mkdir -p "$tmp/tools/ui-a11y/node_modules"
-if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$tmp/tools/ui-a11y/package-lock.json"
-else
-    shasum -a 256 "$tmp/tools/ui-a11y/package-lock.json"
-fi | cut -d' ' -f1 \
-    >"$tmp/tools/ui-a11y/node_modules/.freshcrab-ui-a11y-lock.sha256"
+seed_stamp
 run_keep 22.21.0
 if [ "$rc" -ne 0 ] || grep -q 'npm ci' "$tmp/log" \
     || ! grep -qF -e '--config .htmlvalidate.json /dump/*.html' \
@@ -259,12 +258,7 @@ printf '%s\n' '{}' >"$tmp/tools/ui-a11y/package-lock.json"
 
 # Podman version half, same shape: matching stamp, mismatched
 # installed validator, reinstall must trigger and name it.
-if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$tmp/tools/ui-a11y/package-lock.json"
-else
-    shasum -a 256 "$tmp/tools/ui-a11y/package-lock.json"
-fi | cut -d' ' -f1 \
-    >"$tmp/tools/ui-a11y/node_modules/.freshcrab-ui-a11y-lock.sha256"
+seed_stamp
 run_keep 22.21.0 mismatch
 if [ "$rc" -eq 0 ] || ! grep -q 'npm ci' "$tmp/log" \
     || ! grep -q 'installed html-validate 1.2.3' <<<"$out"; then
