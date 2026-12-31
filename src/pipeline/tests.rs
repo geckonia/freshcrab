@@ -2929,7 +2929,7 @@ fn held_filing_payloads() -> serde_json::Value {
     serde_json::from_str(include_str!(
         "../../tests/fixtures/flow/held-filing-boundaries.json"
     ))
-    .expect("recorded boundary payloads parse")
+    .expect("canned boundary payloads parse")
 }
 
 struct UnreadGateSource;
@@ -2987,7 +2987,7 @@ impl crate::dispatcher::GateSource for ProceedGateSource {
 
 #[test]
 fn flow_validation_collect_held_decide_file_readback() {
-    // Whole operator flow over recorded boundary payloads:
+    // Whole operator flow over canned boundary payloads:
     // worker completion -> collect into the testing hold ->
     // same-cycle dispatch must not re-run the worker ->
     // decide approve -> submitter files -> OBS readback id
@@ -3040,7 +3040,7 @@ fn flow_validation_collect_held_decide_file_readback() {
                 .to_string(),
             Vec::new(),
         )));
-        // Production wiring: the daemon grader runs only on
+        // Grader wiring mirrors production: it runs only on
         // a live/testing collect; a report-only drain
         // collect stamps deferred/attested evidence.
         let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry)
@@ -3112,7 +3112,7 @@ fn flow_validation_collect_held_decide_file_readback() {
         assert_eq!(queue.find("foo").unwrap().status, "pending");
 
         // Decide approve on the held tree, then the submitter
-        // files it and the recorded OBS readback lands.
+        // files it and the canned OBS readback lands.
         let fingerprint = queue
             .find("foo")
             .unwrap()
