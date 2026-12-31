@@ -349,6 +349,8 @@ impl std::fmt::Display for ArmBuildError {
     }
 }
 
+impl std::error::Error for ArmBuildError {}
+
 /// Build one arm's client exactly as the daemon polls with
 /// it: credentials, base-URL and credential-form validation,
 /// and the devel Gitea credential attach on the OBS arm.

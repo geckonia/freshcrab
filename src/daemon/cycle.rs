@@ -30,6 +30,8 @@ impl std::fmt::Display for PollError {
     }
 }
 
+impl std::error::Error for PollError {}
+
 /// Circuit breaker for rejected credentials. Tripped by an auth
 /// rejection, it blocks every forge-touching stage (poll,
 /// pipeline, cleanup) while the credential fingerprint is

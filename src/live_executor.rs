@@ -319,6 +319,8 @@ impl std::fmt::Display for WorkdirReadError {
     }
 }
 
+impl std::error::Error for WorkdirReadError {}
+
 impl From<WorkdirReadError> for String {
     fn from(error: WorkdirReadError) -> String {
         error.to_string()
