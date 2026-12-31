@@ -243,7 +243,9 @@ def digest_pins(text):
 # `image`: plain/append/subscript/array assignment anywhere
 # on a line (chained, conditional, env-prefix, subshell),
 # declare/typeset/local/readonly/export naming it,
-# for/select naming it, parameter-expansion assignment,
+# for/select naming it (a line continuation between the
+# keyword and the name counts), parameter-expansion
+# assignment,
 # arithmetic ++/-- and fd allocation.
 # The name-taking and indirection constructs that could
 # reach `image` without naming it are banned anywhere in
@@ -257,8 +259,10 @@ def digest_pins(text):
 # or quoting spelling is judged: the construct word alone
 # counts. A hyphenated or dotted word (read-only,
 # source.sh) is not the construct, and a standalone `.`
-# is the source command only as its own token, never a
-# glob, path or decimal point.
+# is the source command only as its own token -- directly
+# after a case arm's `)` counts (`x). ./lib.sh`,
+# `x)"." ./lib.sh`) -- never a glob, path or decimal
+# point.
 # Full-line comments are excluded; a form named in a string
 # or inline comment counts, fail-closed. Comparisons and
 # expansions (`"$image" = x`, `[[ $image == x ]]`), a
@@ -273,12 +277,12 @@ _IMAGE_ASSIGNMENT_PATTERNS = (
     r"\bprintf(?![-\w])(?:[^;|&\n]|\\\n)*[ \t][\"']?-v"
     r"(?:[\"']|[A-Za-z_$]|[ \t\n]|$)",
     r"\b(?:read|mapfile|readarray|getopts|unset)(?![-./\w])",
-    r"\b(?:for|select)[ \t]+image\b",
+    r"\b(?:for|select)(?:[ \t]|\\\n)+image\b",
     r"(?<![\w$])image[ \t]*(?:\+\+|--)",
     r"(?:\(\(|\blet\b)[^;|&\n]*(?:\+\+|--)[ \t]*image\b",
     r"\{[ \t]*image[ \t]*\}[<>]",
     r"\b(?:eval|source)(?![-./\w])",
-    r"(?<![^\s;|&({!])[\"']?\.[\"']?(?=[\s;|&)}]|$)",
+    r"(?<![^\s;|&({!)])[\"']?\.[\"']?(?=[\s;|&)}]|$)",
 )
 
 
