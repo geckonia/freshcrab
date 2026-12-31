@@ -29263,6 +29263,30 @@ fn repair_backfills_grace_seeds_from_audit_log() {
 }
 
 #[test]
+fn repair_keeps_hand_added_grace_seeds_the_audit_does_not_name() {
+    // A stored seed the audit trail does not name is hand-added
+    // proof: it survives load repair behind the audit seeds, and
+    // a seed the audit already named is not duplicated. A stored
+    // list that repeats a hand-added seed collapses to one.
+    let mut record = ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+    record.action = Some("accept-trivial".to_string());
+    record.grace_seeds = vec!["fp-hand".to_string(), "fp-old".to_string()];
+    record.audit_log =
+        vec!["2026-01-01T00:00:00Z: grace started (fp-old, until 606800, package)".to_string()];
+    let repaired = repair_review_records(vec![record]);
+    assert_eq!(
+        repaired[0].grace_seeds,
+        vec!["fp-old".to_string(), "fp-hand".to_string()]
+    );
+
+    let mut record = ReviewRecord::new("obs:124", "default", "obs", "bump foo", "someone", None);
+    record.action = Some("accept-trivial".to_string());
+    record.grace_seeds = vec!["fp-hand".to_string(), "fp-hand".to_string()];
+    let repaired = repair_review_records(vec![record]);
+    assert_eq!(repaired[0].grace_seeds, vec!["fp-hand".to_string()]);
+}
+
+#[test]
 fn repair_backfill_caps_the_seed_list() {
     // Forty audit seed lines backfill to the cap, oldest
     // first out: the list stays bounded wherever seeds are
