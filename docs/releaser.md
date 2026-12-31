@@ -73,16 +73,28 @@ it may would-do or execute:
   delete carries `delete-rdeps`: every repository cell
   of the target project on a judged arch is read through
   `whatdependson` and none may name a dependent of the
-  deleted package.
+  deleted package. An add-role carries `add-role` and a
+  set-bugowner carries `set-bugowner`: the target
+  project or package exists, exactly one grantee is
+  named, the role is a known OBS role, the grantee is
+  live (a confirmed person, or a group with members),
+  and the grantee does not already hold the role there.
+  A change-devel carries `change-devel`: the source and
+  target packages exist, the source is not the target
+  itself, and the source is not already the target's
+  recorded devel package.
   The gate set stated names the judged shape; verdicts
-  mixing both sets refuse. A request shape the gates
-  cannot judge (several actions, an action that is
-  neither submit nor delete, no target, a non-Factory
-  submit target, an unpinned or moved source revision,
-  updatelink or makeoriginolder, cleanup of a non-home
-  source, a project or repository delete) or an
+  mixing sets refuse. A request shape the gates cannot
+  judge (several actions, an action outside those
+  shapes, no target, a non-Factory submit target, an
+  unpinned or moved source revision, updatelink or
+  makeoriginolder, cleanup of a non-home source, a
+  project or repository delete, a role grant naming no
+  or several grantees or an unknown role) or an
   unreadable evidence read judges UNJUDGED and refuses
-  fail-closed.
+  fail-closed. A proven-absent target, grantee, or
+  source, a grantee already holding the role, and a
+  source already recorded as devel fail their gate.
 - decline: `request-state` (new or review).
 - supersede: `request-state` (new, review, or declined)
   and `superseding-request-state` (new, review, or

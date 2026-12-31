@@ -12,10 +12,16 @@
 //! (installcheck, build cycles, duplicated binaries,
 //! downgrade guard), a package delete requires the
 //! delete-rdeps gate (no package in the target project
-//! build-requires the deleted package); a request shape or
-//! read the gates cannot judge refuses UNJUDGED. The gate
-//! set stated names the judged shape, and a verdict set
-//! mixing both shapes refuses. Decline, supersede,
+//! build-requires the deleted package), an add-role or
+//! set-bugowner requires its role gate (target exists,
+//! exactly one grantee, a known role, a live grantee not
+//! already holding it), and a change-devel requires its
+//! gate (source and target exist, source is neither
+//! the target itself nor its current devel); a request
+//! shape or read the gates
+//! cannot judge refuses UNJUDGED. The gate set stated
+//! names the judged shape, and a verdict set mixing
+//! shapes refuses. Decline, supersede,
 //! and rebuild judge from forge state reads and execute live
 //! when their gates pass. Disabled refuses without forge
 //! contact; dry-run records a would-do line and writes
@@ -359,11 +365,13 @@ impl ReleaserDecision {
 
     /// The gate sets a decision may carry, one of which
     /// must stand complete and all passing before it may
-    /// would-do or execute. Accept has two sets, one per
+    /// would-do or execute. Accept has one set per
     /// judged request shape: a single submit carries the
-    /// merged-repo inventory, a single package delete
-    /// carries delete-rdeps; the set stated names the
-    /// shape, and verdicts mixing both sets refuse. The
+    /// merged-repo inventory, and a single package
+    /// delete, add-role, set-bugowner, or change-devel
+    /// carries its one shape gate beside request-state;
+    /// the set stated names the shape, and verdicts
+    /// mixing sets refuse. The
     /// other decisions carry one set each and judge from
     /// forge state. A missing required gate refuses as
     /// unjudged, never as judged.
@@ -663,9 +671,52 @@ pub(crate) const DELETE_ACCEPT_REQUIRED_GATES: [&str; 2] = ["request-state", "de
 /// [`DELETE_ACCEPT_REQUIRED_GATES`] after request-state.
 pub(crate) const DELETE_ACCEPT_GATES: &[&str] = DELETE_ACCEPT_REQUIRED_GATES.split_at(1).1;
 
+/// Every gate an add-role accept must carry, in audit
+/// order.
+pub(crate) const ADD_ROLE_ACCEPT_REQUIRED_GATES: [&str; 2] = ["request-state", "add-role"];
+
+/// The add-role accept gate: the tail of
+/// [`ADD_ROLE_ACCEPT_REQUIRED_GATES`] after request-state.
+pub(crate) const ADD_ROLE_ACCEPT_GATES: &[&str] = ADD_ROLE_ACCEPT_REQUIRED_GATES.split_at(1).1;
+
+/// Every gate a set-bugowner accept must carry, in audit
+/// order.
+pub(crate) const SET_BUGOWNER_ACCEPT_REQUIRED_GATES: [&str; 2] = ["request-state", "set-bugowner"];
+
+/// The set-bugowner accept gate: the tail of
+/// [`SET_BUGOWNER_ACCEPT_REQUIRED_GATES`] after
+/// request-state.
+pub(crate) const SET_BUGOWNER_ACCEPT_GATES: &[&str] =
+    SET_BUGOWNER_ACCEPT_REQUIRED_GATES.split_at(1).1;
+
+/// Every gate a change-devel accept must carry, in audit
+/// order.
+pub(crate) const CHANGE_DEVEL_ACCEPT_REQUIRED_GATES: [&str; 2] = ["request-state", "change-devel"];
+
+/// The change-devel accept gate: the tail of
+/// [`CHANGE_DEVEL_ACCEPT_REQUIRED_GATES`] after
+/// request-state.
+pub(crate) const CHANGE_DEVEL_ACCEPT_GATES: &[&str] =
+    CHANGE_DEVEL_ACCEPT_REQUIRED_GATES.split_at(1).1;
+
+/// The single shape gates: an accept stating exactly one
+/// of these beside request-state states that shape, and
+/// stating one beside any other shape gate refuses.
+pub(crate) const SINGLE_GATE_ACCEPT_GATES: [&str; 4] = [
+    DELETE_ACCEPT_GATES[0],
+    ADD_ROLE_ACCEPT_GATES[0],
+    SET_BUGOWNER_ACCEPT_GATES[0],
+    CHANGE_DEVEL_ACCEPT_GATES[0],
+];
+
 /// The accept gate sets, one per judged request shape.
-const ACCEPT_REQUIRED_GATE_SETS: [&[&str]; 2] =
-    [&SUBMIT_ACCEPT_REQUIRED_GATES, &DELETE_ACCEPT_REQUIRED_GATES];
+const ACCEPT_REQUIRED_GATE_SETS: [&[&str]; 5] = [
+    &SUBMIT_ACCEPT_REQUIRED_GATES,
+    &DELETE_ACCEPT_REQUIRED_GATES,
+    &ADD_ROLE_ACCEPT_REQUIRED_GATES,
+    &SET_BUGOWNER_ACCEPT_REQUIRED_GATES,
+    &CHANGE_DEVEL_ACCEPT_REQUIRED_GATES,
+];
 
 const DECLINE_REQUIRED_GATES: [&str; 1] = ["request-state"];
 const DECLINE_REQUIRED_GATE_SETS: [&[&str]; 1] = [&DECLINE_REQUIRED_GATES];
@@ -1193,13 +1244,14 @@ pub trait ReleaserForge {
     /// judged from forge evidence: the four merged-repo
     /// gates (`installcheck`, `build-cycles`,
     /// `duplicated-binaries`, `downgrade-guard`) for a
-    /// single submit action, or the one `delete-rdeps`
-    /// gate for a single package-delete action. A shape
-    /// the gates cannot judge states its shape's gates
-    /// UNJUDGED. [`judge_gates`] normalizes the set: a
-    /// missing, duplicated, unknown, or mixed-shape gate
-    /// judges UNJUDGED, never a pass the forge did not
-    /// state.
+    /// single submit action, or the one shape gate
+    /// (`delete-rdeps`, `add-role`, `set-bugowner`,
+    /// `change-devel`) for a single action of that shape.
+    /// A shape the gates cannot judge states its shape's
+    /// gates UNJUDGED. [`judge_gates`] normalizes the
+    /// set: a missing, duplicated, unknown, or
+    /// mixed-shape gate judges UNJUDGED, never a pass the
+    /// forge did not state.
     fn accept_gates(&self, request: &str) -> Vec<GateVerdict>;
     /// Execute a gate-passing decision on the forge.
     fn execute_decision(&self, decision: &ReleaserDecision) -> Result<(), String>;
@@ -1240,8 +1292,8 @@ fn verdict(gate: &str, kind: GateVerdictKind, detail: String) -> GateVerdict {
 /// decision may act on; an unreadable request judges
 /// unjudged and a settled one fails. The accept gates are
 /// the forge's request-scoped verdicts, normalized to
-/// exactly one required set: the delete set when the
-/// forge states exactly the delete-rdeps verdict, the
+/// exactly one required set: that shape's set when the
+/// forge states exactly one single shape gate, the
 /// submit set otherwise, with a mixed or unknown stated
 /// gate poisoning the submit set UNJUDGED. A `None`
 /// forge judges every gate unjudged
@@ -1292,11 +1344,11 @@ pub fn judge_gates(
             } else {
                 forge.map(|forge| forge.accept_gates(request))
             };
-            // Exactly the delete-rdeps verdict states the
-            // delete shape; anything beside it is a mixed
-            // or unknown stated set and poisons below.
+            // Exactly one single shape gate states that
+            // shape; anything beside it is a mixed or
+            // unknown stated set and poisons below.
             if let Some([only]) = stated.as_deref()
-                && only.gate == DELETE_ACCEPT_GATES[0]
+                && SINGLE_GATE_ACCEPT_GATES.contains(&only.gate.as_str())
             {
                 gates.push(only.clone());
                 return gates;
@@ -2808,6 +2860,39 @@ mod tests {
             run_decision(&path, 160, ReleaserMode::Live, None, accept, Some(&forge)).unwrap();
         assert!(matches!(record.outcome, DecisionOutcome::Refused { .. }));
         assert_eq!(forge.executed.borrow().len(), 1);
+    }
+
+    #[test]
+    fn single_gate_accept_shapes_judge_by_their_own_gate_set() {
+        let accept = sample_decisions().remove(0);
+        for gate in ["add-role", "set-bugowner", "change-devel"] {
+            let gates = vec![
+                GateVerdict {
+                    gate: "request-state".to_string(),
+                    verdict: GateVerdictKind::Pass,
+                    detail: "request 123 is review".to_string(),
+                },
+                GateVerdict {
+                    gate: gate.to_string(),
+                    verdict: GateVerdictKind::Pass,
+                    detail: "judged clean".to_string(),
+                },
+            ];
+            assert!(
+                execute(ReleaserMode::Live, &accept, &gates).is_ok(),
+                "{gate} set must permit live accept"
+            );
+            let mut mixed = gates.clone();
+            mixed.push(GateVerdict {
+                gate: "delete-rdeps".to_string(),
+                verdict: GateVerdictKind::Pass,
+                detail: "clean".to_string(),
+            });
+            assert!(
+                execute(ReleaserMode::Live, &accept, &mixed).is_err(),
+                "{gate} beside delete-rdeps must refuse as mixed"
+            );
+        }
     }
 
     #[test]
