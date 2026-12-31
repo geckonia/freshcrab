@@ -2362,6 +2362,17 @@ fn escalated_record_row_names_why_an_inconclusive_record_needs_a_human() {
         "row was: {row}"
     );
     assert!(row.contains("manual handling required"), "row was: {row}");
+    // The parked section renders the same record: it names the
+    // same reason, not "no reason recorded".
+    let parked = parked_row(&record);
+    assert!(
+        parked.contains("manual handling required"),
+        "parked row was: {parked}"
+    );
+    assert!(
+        !parked.contains("no reason recorded"),
+        "parked row was: {parked}"
+    );
 }
 
 #[test]
@@ -5680,6 +5691,7 @@ fn status_surfaces_scrub_ocr_excerpts_like_the_api() {
     assert!(doc.contains("retry the build"));
     assert!(!escalated_row(&entry).contains("SECRET-REASON"));
     let mut record = ReviewRecord::new("obs:9", "default", "obs", "bump foo", "alice", None);
+    record.status = "escalated".to_string();
     record.escalation_reason = Some("OCR NO-GO SECRET-RECORD-REASON".to_string());
     assert!(!escalated_record_row(&record).contains("SECRET-RECORD-REASON"));
     assert!(!parked_row(&record).contains("SECRET-RECORD-REASON"));

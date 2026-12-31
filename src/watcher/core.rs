@@ -277,8 +277,10 @@ pub struct PackageCheck {
 #[derive(Debug, Clone)]
 pub struct WatchCoverage {
     pub checked: usize,
-    /// Packages in the resolved sweep scope handed to the
-    /// sweep, before probing: zero is an empty resolved
+    /// Packages in the effective sweep scope, before
+    /// probing: the resolved list plus, on the maintained
+    /// bound, the listed and discovered Leap packages
+    /// augmented into the sweep. Zero is an empty effective
     /// scope, distinct from packages skipped while probing.
     pub scope_packages: usize,
     pub packages: Vec<PackageCoverage>,
@@ -2822,7 +2824,7 @@ impl<'a> Watcher<'a> {
             entries,
             WatchCoverage {
                 checked,
-                scope_packages: packages.len(),
+                scope_packages: effective.len(),
                 packages: covered,
                 warnings,
                 failed,

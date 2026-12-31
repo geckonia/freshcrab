@@ -314,21 +314,59 @@ pub enum ArmClient<'a> {
     Gitea(geectl::gitea::GiteaClient<'a>),
 }
 
+/// Why one arm's client did not build, as a typed outcome:
+/// callers distinguish missing credentials, an unavailable
+/// health-check HTTP client, and a construction refusal by
+/// variant, never by matching the message text — a wording
+/// change cannot change watch health or arm handling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArmBuildError {
+    /// The instance carries no credentials for the arm.
+    MissingCredentials,
+    /// The throwaway HTTP client a health check builds over
+    /// could not construct; it judges nothing about the leg,
+    /// because the daemon polls with its own client.
+    HttpUnavailable(String),
+    /// Credentials were present but client construction
+    /// refused (base URL, credential form, devel attach).
+    Construction(String),
+    /// The forge has no geectl arm client.
+    UnsupportedForge(ForgeKind),
+}
+
+impl std::fmt::Display for ArmBuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ArmBuildError::MissingCredentials => write!(f, "no credentials"),
+            ArmBuildError::HttpUnavailable(error) => {
+                write!(f, "health-check HTTP client unavailable: {error}")
+            }
+            ArmBuildError::Construction(error) => write!(f, "{error}"),
+            ArmBuildError::UnsupportedForge(forge) => {
+                write!(f, "not a geectl forge: {}", forge.as_str())
+            }
+        }
+    }
+}
+
 /// Build one arm's client exactly as the daemon polls with
 /// it: credentials, base-URL and credential-form validation,
 /// and the devel Gitea credential attach on the OBS arm.
-/// One builder: the daemon's poll and the watch-health check
-/// both read it, so a construction step added here cannot
-/// drift from health. Construction presents nothing.
+/// One builder for every instance-arm construction — the
+/// daemon poll, discovery and signal refresh, the canary and
+/// status client sets, follow-up writes, and the watch-health
+/// check all read it, so a construction step added here
+/// cannot drift between polling and health. Construction
+/// presents nothing.
 pub fn build_arm_client<'a>(
     instance: &Instance,
     forge: ForgeKind,
     http: &'a dyn geectl::http::HttpClient,
-) -> Result<ArmClient<'a>, String> {
+) -> Result<ArmClient<'a>, ArmBuildError> {
     match forge {
         ForgeKind::Obs => {
             let Some(creds) = &instance.obs_credentials else {
-                return Err("no OBS credentials".to_string());
+                return Err(ArmBuildError::MissingCredentials);
             };
             crate::credential_policy::SshObsClient::with_base_and_credentials(
                 http,
@@ -342,17 +380,17 @@ pub fn build_arm_client<'a>(
                 )
             })
             .map(ArmClient::Obs)
-            .map_err(|error| error.to_string())
+            .map_err(|error| ArmBuildError::Construction(error.to_string()))
         }
         ForgeKind::Gitea => {
             let Some(creds) = &instance.gitea_credentials else {
-                return Err("no Gitea credentials".to_string());
+                return Err(ArmBuildError::MissingCredentials);
             };
             geectl::gitea::GiteaClient::with_base(http, &instance.url, creds.clone())
                 .map(ArmClient::Gitea)
-                .map_err(|error| error.to_string())
+                .map_err(|error| ArmBuildError::Construction(error.to_string()))
         }
-        _ => Err("not a geectl forge".to_string()),
+        other => Err(ArmBuildError::UnsupportedForge(other)),
     }
 }
 
@@ -360,11 +398,12 @@ pub fn build_arm_client<'a>(
 /// the shared builder over a throwaway HTTP client, dropped
 /// unpresented. A health-check HTTP client that itself
 /// cannot construct proves nothing about the leg — the
-/// daemon polls with its own — so that failure is named
-/// distinctly and health treats the leg as unjudged.
-pub fn arm_buildable(instance: &Instance, forge: ForgeKind) -> Result<(), String> {
+/// daemon polls with its own — so that failure is the typed
+/// `HttpUnavailable` outcome and health treats the leg as
+/// unjudged.
+pub fn arm_buildable(instance: &Instance, forge: ForgeKind) -> Result<(), ArmBuildError> {
     let http = geectl::http::UreqClient::new(geectl::http::Timeout::default())
-        .map_err(|error| format!("health-check HTTP client unavailable: {error}"))?;
+        .map_err(|error| ArmBuildError::HttpUnavailable(error.to_string()))?;
     build_arm_client(instance, forge, &http).map(|_| ())
 }
 

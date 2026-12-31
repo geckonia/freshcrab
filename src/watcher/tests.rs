@@ -1567,9 +1567,14 @@ fn leap_maintained_bound_augments_listed_package() {
         .with_testing_mode(true)
         .with_leap_scope_bound(LeapScopeBound::Maintained { exclusions: vec![] })
         .with_leap_gitea_client(Some(leap_gitea(http)));
-    let (entries, _coverage) = watcher.check_packages(&[], &[]);
+    let (entries, coverage) = watcher.check_packages(&[], &[]);
     assert_eq!(entries.len(), 1, "{entries:?}");
     assert_eq!(entries[0].package, "foo");
+    // The effective scope counts the listed Leap package the
+    // sweep augmented in: an empty resolved list that checked
+    // it is not watching nothing.
+    assert_eq!(coverage.scope_packages, 1, "{coverage:?}");
+    assert_eq!(coverage.checked, 1, "{coverage:?}");
     assert_eq!(
         entries[0].target,
         Target::Leap {

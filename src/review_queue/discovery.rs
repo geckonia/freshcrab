@@ -2233,51 +2233,28 @@ pub(crate) struct InstanceClients<'a> {
     pub gitea_error: Option<String>,
 }
 
-/// One arm's built forge client: the OBS or the Gitea client.
-/// Owned, so the caller can hold it while the `SshPullRequestClient`
-/// borrowing it runs the arm's work.
-pub(crate) enum ArmClient<'a> {
-    Obs(SshObsClient<'a>),
-    Gitea(GiteaClient<'a>),
-}
-
-/// Build the forge client for one arm: the OBS client or the
-/// Gitea client for the instance's credentials. One construction
-/// for both paths — `run_arms` built the same two clients inline
-/// while the canary pass went through `instance_clients`, with
-/// different failure handling (reported in the arm's report vs
-/// silently skipped modulo an `eprintln!`). The build is now
-/// shared; only the failure handling differs, and it differs at
-/// the call site: this function logs nothing. Ok(None) means the
-/// instance carries no credentials for the arm; Err means
-/// credentials were present but the client failed to build.
+/// Build the forge client for one arm through the shared
+/// instance-arm builder (`instances::build_arm_client`, the
+/// same construction the daemon poll and watch health read):
+/// only the missing-credentials adaptation differs here —
+/// `Ok(None)` means the instance carries no credentials for
+/// the arm, and its leg reads UNKNOWN from the search error,
+/// never "nothing pending". Err means credentials were
+/// present but the client failed to build. This function
+/// logs nothing; failure handling differs at the call site.
 pub(crate) fn build_arm_client<'a>(
     http: &'a dyn geectl::http::HttpClient,
     instance: &Instance,
     backend: PullRequestBackend,
 ) -> Result<Option<ArmClient<'a>>, String> {
-    let creds = match backend {
-        PullRequestBackend::Obs => instance.obs_credentials.clone(),
-        PullRequestBackend::Gitea => instance.gitea_credentials.clone(),
+    let forge = match backend {
+        PullRequestBackend::Obs => ForgeKind::Obs,
+        PullRequestBackend::Gitea => ForgeKind::Gitea,
     };
-    let Some(creds) = creds else {
-        return Ok(None);
-    };
-    match backend {
-        PullRequestBackend::Obs => {
-            SshObsClient::with_base_and_credentials(http, &instance.url, creds)
-                .and_then(|obs| {
-                    crate::obs_gateway::with_devel_gitea_credentials(
-                        obs,
-                        instance.devel_gitea_credentials.as_ref(),
-                    )
-                })
-                .map(|obs| Some(ArmClient::Obs(obs)))
-                .map_err(|e| e.to_string())
-        }
-        PullRequestBackend::Gitea => GiteaClient::with_base(http, &instance.url, creds)
-            .map(|gitea| Some(ArmClient::Gitea(gitea)))
-            .map_err(|e| e.to_string()),
+    match super::instances::build_arm_client(instance, forge, http) {
+        Ok(client) => Ok(Some(client)),
+        Err(ArmBuildError::MissingCredentials) => Ok(None),
+        Err(error) => Err(error.to_string()),
     }
 }
 
@@ -2286,8 +2263,9 @@ pub(crate) fn build_arm_client<'a>(
 /// (not just logged): the status view warns in the view itself when
 /// credentials are present but no client could be built, so a bad
 /// instance URL never renders as a bare `0 row(s)` with no warning.
-/// Both arms build through `build_arm_client`, shared with
-/// `run_arms`, so the two constructions cannot drift.
+/// Both arms build through the shared instance-arm builder,
+/// so this construction cannot drift from the daemon poll
+/// or watch health.
 pub(crate) fn instance_clients<'a>(
     http: &'a dyn geectl::http::HttpClient,
     instance: &Instance,

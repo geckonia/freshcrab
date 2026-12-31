@@ -3857,11 +3857,14 @@ fn in_progress_section(data: &StatusData, packages: Option<&[String]>) -> String
 
 /// One parked review record, one line: the record's location and
 /// its reconciliation state. A reconcile candidate names its
-/// intent; any other parked record names its escalation reason
-/// (or that none was recorded), so the human sees why it stays
-/// parked instead of a bare ref. Store-controlled fields render
-/// stripped, like the held-filings rows: a newline in a reason
-/// would forge rows in the operator view.
+/// intent; any other parked record names its manual-handling
+/// reason — the shared `manual_handling_reason` the escalated
+/// section renders, so an inconclusive record names the
+/// reconciliation failure here too, scrubbed the same way —
+/// so the human sees why it stays parked instead of a bare
+/// ref. Store-controlled fields render stripped, like the
+/// held-filings rows: a newline in a reason would forge rows
+/// in the operator view.
 fn parked_row(record: &ReviewRecord) -> String {
     let location = strip_newlines(&record.location());
     match parked_follow_up_intent(record) {
@@ -3870,8 +3873,8 @@ fn parked_row(record: &ReviewRecord) -> String {
             strip_newlines(public_escalation_reason(&intent))
         ),
         None => {
-            let reason = record
-                .escalation_reason
+            let manual_reason = record.manual_handling_reason();
+            let reason = manual_reason
                 .as_deref()
                 .map(public_escalation_reason)
                 .map(strip_newlines)
@@ -3892,7 +3895,7 @@ fn parked_row(record: &ReviewRecord) -> String {
 /// carrying a follow-up intent the reconcile pass can name reads
 /// as a reconcile candidate with the intent, so the human sees
 /// what the pass will re-read the server for; any other parked
-/// record reads with its escalation reason. The reconcile pass
+/// record reads with its manual-handling reason. The reconcile pass
 /// itself reports per cycle; this section is the durable state it
 /// works from. The section renders whenever the store reads, with
 /// its count, so an empty store reads as "none parked" instead of

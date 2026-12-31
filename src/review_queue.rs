@@ -344,7 +344,7 @@ pub use signal_types::{
 mod instances;
 mod record_repair;
 pub use instances::{
-    ArmClient, Instance, InstanceScan, OwnFiling, PairedResolver, PullRequestSource,
+    ArmBuildError, ArmClient, Instance, InstanceScan, OwnFiling, PairedResolver, PullRequestSource,
     UnscannableInstance, arm_buildable, build_arm_client, client_labels,
     effective_obs_url_and_instances, enumerate_instances, enumerate_instances_with, own_filings,
 };
