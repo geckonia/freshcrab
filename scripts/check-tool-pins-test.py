@@ -493,6 +493,10 @@ for label, ui in (
         "extra digest in ui-a11y",
         UI_A11Y + 'other="docker.io/library/node:22@sha256:' + "e" * 64 + '"\n',
     ),
+    (
+        "extra bare digest in ui-a11y",
+        UI_A11Y + 'digest="sha256:' + "e" * 64 + '"\n',
+    ),
 ):
     rc, docker, quad, compose, ui_a11y = run_fix(LATEST, ui_a11y=ui)
     check(f"{label} fails", rc == 1, f"rc={rc}")
@@ -509,7 +513,14 @@ for label, ui in (
 # read/for/unset, parameter-expansion assignment, eval and
 # nameref indirection all count as assignments and fail
 # closed, even carrying no digest of their own (the digest
-# count alone would pass every line below).
+# count alone would pass every line below). The name-taking
+# and indirection constructs are banned anywhere, in any
+# command position and with any argument, quoted or
+# dynamic -- source/. behind a brace group, else or case
+# arm or builtin, a quoted printf -v name, a local nameref,
+# read/declare/unset/getopts/mapfile naming a dynamic
+# "$name" -- because the script needs none of them and no
+# spelling is judged safe.
 for label, override in (
     ("chained image override", 'true && image="docker.io/library/node:22"\n'),
     ("semicolon image override", 'true; image="docker.io/library/node:22"\n'),
@@ -547,6 +558,42 @@ for label, override in (
     ("dynamic printf -v override", 'printf -v "$name" %s docker.io/library/node:22\n'),
     ("sourced image override", ". ./lib.sh\n"),
     ("source image override", "source ./lib.sh\n"),
+    ("quoted printf -v image", 'printf -v "image" %s docker.io/library/node:22\n'),
+    ("single-quoted printf -v image", "printf -v 'image' %s docker.io/library/node:22\n"),
+    ("quoted printf -v flag", 'printf "-v" image %s docker.io/library/node:22\n'),
+    ("printf -v other name", "printf -v other %s docker.io/library/node:22\n"),
+    ("local nameref image override", "local -n ref=image; ref=docker.io/library/node:22\n"),
+    ("typeset nameref image override", "typeset -n ref=image; ref=docker.io/library/node:22\n"),
+    ("readonly nameref", "readonly -n ref=image\n"),
+    ("export nameref", "export -n ref=image\n"),
+    ("attached local nameref", "local -nref=image\n"),
+    ("brace-group sourced override", "{ . ./lib.sh; }\n"),
+    ("else source override", "if true; then :; else source ./lib.sh; fi\n"),
+    ("else dot override", "if true; then :; else . ./lib.sh; fi\n"),
+    ("case source override", "case $x in y) source ./lib.sh;; esac\n"),
+    ("case dot override", "case $x in y) . ./lib.sh;; esac\n"),
+    ("builtin source override", "builtin source ./lib.sh\n"),
+    ("builtin dot override", "builtin . ./lib.sh\n"),
+    ("command source override", "command source ./lib.sh\n"),
+    ("quoted source override", '"source" ./lib.sh\n'),
+    ("quoted dot override", "'.' ./lib.sh\n"),
+    ("dynamic read override", 'read -r "$name" <<<docker.io/library/node:22\n'),
+    ("dynamic declare override", 'declare "$name=docker.io/library/node:22"\n'),
+    ("dynamic local override", 'local "$name"\n'),
+    ("dynamic export override", 'export "$name=docker.io/library/node:22"\n'),
+    ("dynamic readonly override", 'readonly "$name"\n'),
+    ("dynamic typeset override", 'typeset "$name"\n'),
+    ("dynamic unset", 'unset "$name"\n'),
+    ("dynamic getopts override", 'getopts "ab" "$name"\n'),
+    ("dynamic mapfile override", 'mapfile -t "$name" <file\n'),
+    ("dynamic readarray override", 'readarray -t "$name" <file\n'),
+    ("read other name", "read -r other <<<docker.io/library/node:22\n"),
+    ("unset other name", "unset other\n"),
+    ("getopts other name", 'getopts "ab" other\n'),
+    ("mapfile other name", "mapfile -t other <file\n"),
+    ("continued dynamic declare", 'declare \\\n "$name"\n'),
+    ("continued local nameref", "local \\\n -n ref=image\n"),
+    ("continued printf -v", 'printf \\\n -v "image" %s x\n'),
 ):
     ui = UI_A11Y + override
     rc, docker, quad, compose, ui_a11y = run_fix(LATEST, ui_a11y=ui)
@@ -569,7 +616,13 @@ rc, docker, quad, compose, ui_a11y = run_fix(
     + "[[ $image == docker.io/* ]]\n"
     + 'echo "$image"\n'
     + "true --image=docker.io/library/node:22 ximage=other\n"
-    + '# image="docker.io/library/node:22"\n',
+    + '# image="docker.io/library/node:22"\n'
+    + "printf '%s\\n' \"$image\"\n"
+    + 'local version="$(node --version)"\n'
+    + "export OTHER=1\n"
+    + "declare -r other=1\n"
+    + 'echo "read-only source.sh" ./lib.sh *.html\n'
+    + "case $x in *.) echo dot;; esac\n",
 )
 check("non-assignment image mentions pass", rc == 0, f"rc={rc}")
 
@@ -595,6 +648,7 @@ rc, docker, quad, compose, ui_a11y = run_fix(
     extra_files={
         "scripts/notes.sh": "# see node@sha256:" + "e" * 64 + "\n",
         ".github/workflows/ci.yml": "# see node@sha256:" + "e" * 64 + "\n",
+        "docs/notes.md": "# retired sha256:" + "e" * 64 + "\n",
     },
 )
 check("comment-only digests pass", rc == 0, f"rc={rc}")
@@ -602,9 +656,11 @@ check("comment-only digests pass", rc == 0, f"rc={rc}")
 # A digest pin in any other home has no registry check and
 # fails closed: nested/extensionless/.bash scripts, workflow
 # scripts and YAML (container:/docker://), compose and
-# quadlet units, production source and docs alike. Only
-# test fixtures and generated/vendor trees are excluded,
-# pinned below.
+# quadlet units, production source and docs alike. The bare
+# sha256:<digest> spelling without `@` is the same pin
+# interpolated into an image reference and fails the same
+# way. Only test fixtures and generated/vendor trees are
+# excluded, pinned below.
 digest_ref = "docker.io/library/node:22@sha256:" + "e" * 64
 for name, content in (
     ("scripts/other.sh", f'image="{digest_ref}"\n'),
@@ -637,6 +693,14 @@ for name, content in (
         "scripts/other-sha512.sh",
         'image="docker.io/library/node:22@sha512:' + "e" * 128 + '"\n',
     ),
+    ("scripts/bare-digest.sh", 'digest="sha256:' + "e" * 64 + '"\n'),
+    ("docs/bare-digest.md", "pin sha256:" + "e" * 64 + "\n"),
+    (
+        ".github/workflows/bare.yml",
+        "env:\n  NODE_DIGEST: sha256:" + "e" * 64 + "\n",
+    ),
+    ("src/bare.rs", 'const DIGEST: &str = "sha256:' + "e" * 64 + '";\n'),
+    ("scripts/bare-sha512.sh", 'digest="sha512:' + "e" * 128 + '"\n'),
 ):
     rc, docker, quad, compose, ui_a11y = run_fix(
         LATEST, extra_files={name: content}
@@ -656,6 +720,17 @@ rc, docker, quad, compose, ui_a11y = run_fix(
     LATEST, compose=COMPOSE_ENV + f"NODE_IMAGE={digest_ref}\n"
 )
 check("unchecked digest in compose env fails", rc == 1, f"rc={rc}")
+rc, docker, quad, compose, ui_a11y = run_fix(
+    LATEST, compose=COMPOSE_ENV + "NODE_DIGEST=sha256:" + "e" * 64 + "\n"
+)
+check("bare digest in compose env fails", rc == 1, f"rc={rc}")
+check(
+    "bare digest in compose env write-free",
+    docker == DOCKERFILE
+    and quad == QUADLET
+    and compose == COMPOSE_ENV + "NODE_DIGEST=sha256:" + "e" * 64 + "\n"
+    and ui_a11y == UI_A11Y,
+)
 for label, dockerfile, quadlet in (
     (
         "dockerfile non-FROM digest",
@@ -666,6 +741,16 @@ for label, dockerfile, quadlet in (
         "quadlet non-FROM digest",
         DOCKERFILE,
         QUADLET + f"ARG NODE_IMAGE={digest_ref}\n",
+    ),
+    (
+        "dockerfile bare digest",
+        DOCKERFILE + "ARG NODE_DIGEST=sha256:" + "e" * 64 + "\n",
+        QUADLET,
+    ),
+    (
+        "quadlet bare digest",
+        DOCKERFILE,
+        QUADLET + "ARG NODE_DIGEST=sha256:" + "e" * 64 + "\n",
     ),
 ):
     rc, docker, quad, compose, ui_a11y = run_fix(
@@ -693,6 +778,10 @@ rc, docker, quad, compose, ui_a11y = run_fix(
         "target/debug/build/output.txt": f"{digest_ref}\n",
         "tools/ui-a11y/node_modules/pkg/index.js": f'"{digest_ref}"\n',
         "scripts/__pycache__/other.cpython-315.pyc": f"{digest_ref}\n",
+        "tests/bare-digest.sh": 'digest="sha256:' + "e" * 64 + '"\n',
+        "scripts/bare-test.sh": 'digest="sha256:' + "e" * 64 + '"\n',
+        "target/bare.txt": "sha256:" + "e" * 64 + "\n",
+        "tools/ui-a11y/node_modules/pkg/bare.js": '"sha256:' + "e" * 64 + '"\n',
     },
 )
 check("synthetic digests in test/generated homes pass", rc == 0, f"rc={rc}")

@@ -6,7 +6,9 @@ image pins (contrib/compose/.env.example), fixed-release base
 digests and the ui-a11y gate's node image digest
 (scripts/ui-a11y.sh, outside any FROM line) must match
 registry/upstream latest; the rolling Tumbleweed base must
-carry no digest. A digest pin anywhere else in the tree --
+carry no digest. A digest pin anywhere else in the tree, in
+@sha256: form or as a bare sha256:<digest> that could be
+interpolated into an image reference --
 nested or extensionless scripts, workflow YAML container:/
 docker:// references, compose or quadlet units, production
 source, docs -- has no registry check here and fails closed;
@@ -222,25 +224,41 @@ def digest_pins(text):
 
     A comment naming a digest pins nothing; a digest in code
     (assignment, argument, string, YAML value) is a pin
-    whether or not this script checks it.
+    whether or not this script checks it. The bare spelling
+    without `@` counts too: ``digest="sha256:<digest>"``
+    interpolated into an image reference is the same pin
+    with the `@` spelled elsewhere.
     """
     code = "\n".join(
         line
         for line in text.splitlines()
         if not line.lstrip().startswith(("#", "//"))
     )
-    return re.findall(r"@sha(?:256:[0-9a-f]{64}|512:[0-9a-f]{128})\b", code)
+    return re.findall(
+        r"@?sha(?:256:[0-9a-f]{64}|512:[0-9a-f]{128})\b", code
+    )
 
 
 # Every direct assignment form for the shell variable
 # `image`: plain/append/subscript/array assignment anywhere
 # on a line (chained, conditional, env-prefix, subshell),
-# declare/typeset/local/readonly/export with or without
-# flags or a value, printf -v, read/mapfile/readarray/
-# getopts/unset/for/select naming it, parameter-expansion
-# assignment, arithmetic ++/--, fd allocation, and the
-# indirect forms that defeat a name scan (eval, nameref,
-# source, a dynamic printf -v name).
+# declare/typeset/local/readonly/export naming it,
+# for/select naming it, parameter-expansion assignment,
+# arithmetic ++/-- and fd allocation.
+# The name-taking and indirection constructs that could
+# reach `image` without naming it are banned anywhere in
+# the script, in any command position (brace group, else
+# or case arm, behind builtin/command, quoted) and with
+# any argument, quoted or dynamic: source and the `.`
+# command, eval, printf -v, read/mapfile/readarray/
+# getopts/unset, and declare/typeset/local/readonly/
+# export with a nameref (-n) flag or a dynamic "$name"
+# argument. The script needs none of them, so no position
+# or quoting spelling is judged: the construct word alone
+# counts. A hyphenated or dotted word (read-only,
+# source.sh) is not the construct, and a standalone `.`
+# is the source command only as its own token, never a
+# glob, path or decimal point.
 # Full-line comments are excluded; a form named in a string
 # or inline comment counts, fail-closed. Comparisons and
 # expansions (`"$image" = x`, `[[ $image == x ]]`), a
@@ -249,25 +267,29 @@ def digest_pins(text):
 _IMAGE_ASSIGNMENT_PATTERNS = (
     r"(?<![\w$./:-])image(?:\[[^\]]*\])?[ \t]*\+?=(?!=)",
     r"\$\{[ \t]*image(?:\[[^\]]*\])?[ \t]*[:+]?=",
-    r"\b(?:declare|typeset|local|readonly|export)"
-    r"(?:[ \t]+(?:-[A-Za-z]+|--))*[ \t]+image\b",
-    r"\bprintf\b[^;|&\n]*[ \t]-v[ \t]*(?:image\b|[\"']?\$)",
-    r"\b(?:read|mapfile|readarray|getopts|unset)\b[^;|&\n]*\bimage\b",
+    r"\b(?:declare|typeset|local|readonly|export)(?![-\w])"
+    r"(?:[^;|&\n]|\\\n)*(?:\bimage\b|[ \t][-+][A-Za-z]*n[A-Za-z]*\b"
+    r"|[ \t][\"']*\$)",
+    r"\bprintf(?![-\w])(?:[^;|&\n]|\\\n)*[ \t][\"']?-v"
+    r"(?:[\"']|[A-Za-z_$]|[ \t\n]|$)",
+    r"\b(?:read|mapfile|readarray|getopts|unset)(?![-./\w])",
     r"\b(?:for|select)[ \t]+image\b",
     r"(?<![\w$])image[ \t]*(?:\+\+|--)",
     r"(?:\(\(|\blet\b)[^;|&\n]*(?:\+\+|--)[ \t]*image\b",
     r"\{[ \t]*image[ \t]*\}[<>]",
-    r"\beval\b",
-    r"(?m)(?:^|[;|&]|\bthen\b|\bdo\b)[ \t]*(?:source|\.)[ \t]",
-    r"\b(?:declare|typeset)\b[^;|&\n]*[ \t]-[A-Za-z]*n[A-Za-z]*\b",
+    r"\b(?:eval|source)(?![-./\w])",
+    r"(?<![^\s;|&({!])[\"']?\.[\"']?(?=[\s;|&)}]|$)",
 )
 
 
 def image_assignments(text):
     """One line per assignment to `image` in a shell script.
 
-    Overlapping forms on one assignment (``declare -r
-    image=...`` matches two patterns) count once.
+    Banned name-taking/indirection constructs (see the
+    patterns above) count as assignments: each could set
+    `image` without naming it. Overlapping forms on one
+    assignment (``declare -r image=...`` matches two
+    patterns) count once.
     """
     code = "\n".join(
         line for line in text.splitlines() if not line.lstrip().startswith("#")
@@ -698,7 +720,8 @@ def main(argv=None):
     # The ui-a11y podman fallback pins its node image by
     # digest in an `image="..."` assignment, outside any FROM
     # line: same freshness check, same --fix rewrite. Exactly
-    # one assignment to `image` in any form (see
+    # one assignment to `image` in any form and no banned
+    # name-taking/indirection construct anywhere (see
     # image_assignments), spelled as the one canonical line;
     # a missing, duplicate, override or unparsable spelling
     # (no digest, short digest, unquoted, interpolated)
@@ -721,7 +744,7 @@ def main(argv=None):
             failures.append(
                 "ui-a11y.sh: expected exactly one canonical"
                 ' image="<image>:<tag>@sha256:<digest>" line,'
-                f" found {len(assignments)} assignment(s)"
+                f" found {len(assignments)} assignment/banned line(s)"
                 + (
                     f": {assignments[0].strip()}"
                     if len(assignments) == 1
