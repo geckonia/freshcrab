@@ -2133,13 +2133,14 @@ impl<'a> Worker<'a> {
         // so without this the re-drive brief never sees why
         // the batch stopped.
         let batch_handoff = batch.and_then(|b| b.context.handoff.as_ref());
+        let effective_handoff = entry.handoff.as_ref().or(batch_handoff);
         let execution = self.executor.execute(
             &plan,
             gateway,
             self.dry_run,
             &mut report,
-            entry.handoff.as_ref().or(batch_handoff),
-            entry.handoff_decision.as_ref(),
+            effective_handoff,
+            entry.decision_for_handoff(effective_handoff),
         );
         drop(report);
         let execution = match execution {
@@ -2250,7 +2251,7 @@ impl<'a> Worker<'a> {
             self.dry_run,
             &mut report,
             entry.handoff.as_ref(),
-            entry.handoff_decision.as_ref(),
+            entry.decision_for_handoff(entry.handoff.as_ref()),
         );
         drop(report);
         let execution = match execution {

@@ -34,6 +34,27 @@ impl Queue {
         true
     }
 
+    /// Record an answer to an ocr-review handoff in the
+    /// waiver slot, whichever state the entry answers
+    /// from — pending park or escalation. A waiver
+    /// recorded before its own slot existed stands in
+    /// `handoff_decision` under this same fingerprint:
+    /// the new answer supersedes it, so a non-approve
+    /// answer never leaves a stale approve reading as
+    /// waived. One assignment for both arms, so the
+    /// escalated path cannot write the old slot beside
+    /// a stale waiver.
+    fn assign_ocr_waiver(entry: &mut QueueEntry, decision: HandoffDecision) {
+        if entry
+            .handoff_decision
+            .as_ref()
+            .is_some_and(|previous| previous.fingerprint == decision.fingerprint)
+        {
+            entry.handoff_decision = None;
+        }
+        entry.ocr_waiver_decision = Some(decision);
+    }
+
     /// The entry a decision may be recorded on: the lookup plus
     /// the Hotfix guard, one refusal spelling for both decide
     /// functions. `record_handoff_decision` calls it only
@@ -392,6 +413,16 @@ impl Queue {
             let instance = self.entries[at].instance.clone();
             let decided_by = decision.decided_by.clone();
             let decision_text = decision.decision.clone();
+            // An escalated ocr-review handoff answers in
+            // the waiver slot, like the pending park: the
+            // escalation kept the handoff and any waiver
+            // beside it, so writing `handoff_decision`
+            // would leave a stale approve waiving a tree
+            // the new answer refused.
+            let ocr_answer = self.entries[at]
+                .handoff
+                .as_ref()
+                .is_some_and(|handoff| handoff.step == OCR_REVIEW_STEP);
             if !Self::record_decision_tail(
                 self.shadow,
                 &mut self.entries[at],
@@ -399,7 +430,13 @@ impl Queue {
                 package,
                 decision,
                 dry_run,
-                |entry, decision| entry.handoff_decision = Some(decision),
+                |entry, decision| {
+                    if ocr_answer {
+                        Self::assign_ocr_waiver(entry, decision);
+                    } else {
+                        entry.handoff_decision = Some(decision);
+                    }
+                },
             ) {
                 return Ok(HandoffDecisionOutcome::Unparked);
             }
@@ -456,22 +493,7 @@ impl Queue {
                 package,
                 decision,
                 dry_run,
-                |entry, decision| {
-                    // A waiver recorded before its own slot
-                    // existed stands in `handoff_decision`
-                    // under this same fingerprint: the new
-                    // answer supersedes it, so a non-approve
-                    // waiver answer never leaves a stale
-                    // approve reading as waived.
-                    if entry
-                        .handoff_decision
-                        .as_ref()
-                        .is_some_and(|previous| previous.fingerprint == decision.fingerprint)
-                    {
-                        entry.handoff_decision = None;
-                    }
-                    entry.ocr_waiver_decision = Some(decision);
-                },
+                Self::assign_ocr_waiver,
             );
             if recorded {
                 let to = Self::board_phase(&self.entries[at]);
