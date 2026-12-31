@@ -2746,7 +2746,8 @@ impl ReviewerDiscoveryRun {
 /// record the outcome. Legs are scoped to queued packages, decided
 /// on the fetched detail target; an out-of-scope row still costs
 /// its detail read. Budgets derive from queued-set size (ten rows
-/// per name, at least 50; eight detail reads per kept row), never
+/// per name, at least 50; detail reads capped at eight times the
+/// row cap, shared across all four legs), never
 /// uncapped. The set is always built, so the pipeline never runs
 /// unscoped; an unresolved devel name is recorded and that package
 /// fails closed. A leg dropping an in-scope row at its cap reads
@@ -2940,9 +2941,9 @@ pub(crate) fn devel_project_lookup(
 
 /// The discovery budgets for a scoped run over `set_len` queued
 /// package names: the row cap allows ten rows per name (at least
-/// the unscoped 50), and the detail budget allows eight reads per
-/// kept row in total, shared across all four legs (two per row per
-/// leg on average; the GitHub/GitLab legs spend 0-1 reads per row).
+/// the unscoped 50), and the detail budget is eight times the row
+/// cap in total, shared across all four legs (the GitHub/GitLab
+/// legs spend 0-1 reads per row).
 /// The budgets are derived from the queued set size, never
 /// uncapped: the reviewer-filtered list can still hold many rows
 /// per name, and fetching the detail for each of them would
@@ -3335,8 +3336,8 @@ pub(crate) fn run_reviewer_discovery_with(
     // exhaust rate limits and stall dispatch. Each queued name can
     // draw several open
     // requests, so the row cap allows ten rows per name (at
-    // least the unscoped 50); the detail budget allows eight
-    // reads per kept row in total, shared across all four legs.
+    // least the unscoped 50); the detail budget is eight times
+    // the row cap in total, shared across all four legs.
     // A leg dropping
     // any row at its cap still reads Truncated and warns loudly,
     // never silently drops rows: a dropped tail row is unproven,

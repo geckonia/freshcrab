@@ -364,9 +364,11 @@ pub fn autoforward_gate(input: &AutoforwardInput) -> AutoforwardVerdict {
 /// holders are stripped by the wiring before this call; unread
 /// holders still count. Identity matches person entries only; a
 /// group id never grants leg 1, but a group maintainer counts for
-/// has-any-maintainer. The git `_maintainership.json` package entry
-/// feeds leg 1 like an OBS package-scoped entry; no entry
-/// contributes nothing, a failed read fails the gate. Git lists
+/// has-any-maintainer. The git `_maintainership.json` package
+/// entry feeds leg 1 like an OBS package-scoped entry and
+/// likewise sets has-any-maintainer, blocking the project
+/// fallback; an absent package entry contributes nothing, a
+/// failed read fails the gate. Git lists
 /// arrive group-expanded by the wiring via
 /// `ObsClient::group_members`; this function cannot resolve
 /// memberships itself.

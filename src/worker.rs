@@ -6,12 +6,15 @@
 //! fail-closed at dispatch, while maintenance skips both and
 //! relies on geectl dedup at filing time. It builds the validated
 //! [`UpdatePlan`] with changelog rules enforced, and executes
-//! through the [`UpdateExecutor`]. A Leap entry routes by release:
-//! Gitea pull request for git-maintained releases, SLE-base
-//! packages to the SLE OBS incident arm with its proof chain
-//! judged live and filing escalated while unproven, anything else
-//! refused before any forge read. SLFO packages refuse with the
-//! feature-request redirect; unjudgeable membership escalates.
+//! through the [`UpdateExecutor`]. A Leap entry passes the
+//! release check first: an unsupported release (not
+//! git-maintained) is refused before any membership read.
+//! Package routing follows only for a supported release:
+//! community packages file a Gitea pull request, SLE-base
+//! packages take the SLE OBS incident arm with its proof chain
+//! judged live and filing escalated while unproven. SLFO
+//! packages refuse with the feature-request redirect;
+//! unjudgeable membership escalates.
 //!
 //! In dry-run the worker logs the plan and exact payload and
 //! files nothing. Live, it records the gate run and hands the
