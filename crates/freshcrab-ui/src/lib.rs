@@ -17,18 +17,20 @@
 //! presented credential and rotate the session. Login failures
 //! rate-limit per peer and globally. Without a password the
 //! dashboard is loopback-only: non-loopback bind refuses to
-//! start, local Host required, presented `Authorization` fails
-//! closed.
+//! start and a local Host is required.
 //!
 //! The daemon token is held server-side, forwarded only on
 //! authorized mutations and loopback attestation to a daemon
 //! advertising token validation, never sent to the browser; a
-//! browser-presented token is never forwarded, and is refused
-//! only where authentication must decide on it (no password
-//! configured, or no attested loopback caller or live session):
-//! an attested loopback caller or live session returns before
-//! parsing `Authorization`, so the header is ignored there,
-//! neither verified nor counted toward lockout.
+//! browser-presented token is never forwarded. A presented
+//! `Authorization` header is ignored only in the
+//! password-enabled branch of `authenticate`, beside an attested
+//! loopback caller or a live session, which return before
+//! parsing it (neither verified nor counted toward lockout) —
+//! and only if it reaches there: with browser auth the parser's
+//! `authorization_allowed` can refuse a foreign-origin request
+//! carrying it first, live session or not. Without a password a
+//! presented header is refused even on loopback.
 //! Update-check, worker-control, scope and releaser switch stay
 //! loopback-caller-only. No `X-Forwarded-For` trust;
 //! `X-Forwarded-Proto` alone pins the Origin scheme and cookie

@@ -1,41 +1,43 @@
-//! Wire contract between daemon and freshcrab-ui: DTOs for
-//! published state, config, worker log, queue/budget/item,
-//! scope and mutations, plus [`API_VERSION`]. Types and
-//! serialization only; served entries are the daemon's
-//! redacted, spawn-scrubbed copy, not the raw store form.
-//! Definitions live in the root lib, re-exported by
-//! `freshcrab-api` (a root -> api -> root cycle is not
-//! expressible).
+//! Wire contract between daemon and freshcrab-ui: DTOs for published
+//! state, config, worker log, queue/budget/item, scope and mutations,
+//! plus [`API_VERSION`]. Types/serialization only; served entries are
+//! the daemon's redacted, spawn-scrubbed copy, not the raw store form.
+//! Definitions live in the root lib, re-exported by `freshcrab-api`
+//! (root -> api -> root cycle inexpressible).
 //!
-//! Mutation authorization is part of the contract: loopback peer or
-//! bearer token (`FRESHCRAB_API_TOKEN[_FILE]`; unset is loopback-only,
-//! unknown peer is non-loopback) for priority/decide/review-decide;
-//! update-check, worker-control, scope and releaser switch are
-//! loopback-only: across the bridge the UI attests with token
-//! plus route protocol header, while a direct loopback caller
-//! needs no Authorization (the POST protocol check still
-//! applies). The UI enforces its edge half before proxying,
-//! holds the daemon credential server-side, forwarding it only
-//! on authorized mutations and attestations; the daemon
+//! Mutation authorization: loopback peer
+//! or bearer <redacted> (`FRESHCRAB_API_TOKEN[_FILE]`; unset is
+//! loopback-only, unknown peer is non-loopback) for
+//! priority/decide/review-decide; update-check, worker-control,
+//! scope and releaser switch are loopback-only: across the bridge
+//! the UI attests with token plus route protocol header; direct
+//! loopback needs no Authorization (POST protocol check
+//! applies). The UI enforces its edge half before proxying
+//! and holds the daemon credential server-side, forwarding it
+//! only on authorized mutations and attestations; the daemon
 //! validates a presented credential even on loopback. No
-//! `X-Forwarded-For` trust. Audit lines log peer and
-//! auth method, never the token; the state DTO carries only whether a
-//! token is configured. Both hops reject `Sec-Fetch-Site` other
-//! than `same-origin`/`none` and foreign browser `Origin` on
-//! the checked request types, except `same-site`
-//! with an `http` `Origin` naming a local alias of a local `Host` on
-//! the same port, which attests no peer; scope, update-check,
-//! worker control and the role switch keep local-`Host` rules either
-//! way. Exactly one protocol header is required where applicable, so a
-//! proxy omitting it fails closed.
+//! `X-Forwarded-For` trust; audit never logs the token; state
+//! DTO carries only whether one is configured. Both
+//! hops reject foreign `Origin` and cross-site `Sec-Fetch-Site` on
+//! checked types; `none` is route-scoped: loopback reads accept it
+//! only with no `Origin` and a local `Host` (scope reads: `Origin`
+//! absent or matching that `Host`), as do `same_origin` and
+//! loopback-trusted branches, while outside the latter
+//! `local_origin` routes (scope mutations, worker control,
+//! update-check, role switch; generic absent browser auth) reject
+//! it even with a local `Host`. Exception: `same-site` with an
+//! `http` `Origin` naming a local alias of a local `Host` on the
+//! same port, attesting no peer; scope, update-check, worker
+//! control and the role switch keep local-`Host` rules either way.
+//! Exactly one protocol header where applicable; omission fails
+//! closed.
 //!
 //! Deserialization is not validation: mutation handlers use strict
-//! structs (`deny_unknown_fields`; unknown and duplicate fields refuse,
-//! positional arrays refuse) then apply their own rules, answering 400
-//! on violation. `application/json` is enforced at both hops (415);
-//! status and body pass through the proxy unchanged. Pure rendering
-//! helpers the UI reads are public in the root lib; helpers needing
-//! `&Config` re-derive from DTO caps and priority overrides instead.
+//! structs (`deny_unknown_fields`; unknown, duplicate and positional
+//! fields refuse), then their own rules, answering 400 on violation.
+//! `application/json` is enforced at both hops (415); status/body
+//! pass through the proxy unchanged. Rendering helpers public in root
+//! lib; `&Config` ones re-derive from DTO caps/priority overrides.
 
 use crate::api::CycleStatus;
 pub use crate::config::OperatingMode;

@@ -9,28 +9,28 @@
 //! review-decide; loopback-caller-only for update-check,
 //! worker-control, scope and the releaser switch (token plus
 //! protocol header across a bridge). Mutations require
-//! `application/json`, write audit lines, and land through the CLI
-//! guarded-save path, binding re-validated per attempt, so a cycle
-//! holding the queue lock does not refuse them. For the request
-//! types the origin gate checks (mutations, auth POSTs, browser
-//! reads, `Authorization`-carrying requests under browser auth),
-//! cross-site fetch metadata, `Sec-Fetch-Site` other than
-//! `same-origin` (or the `none` cases below), or a foreign
-//! browser `Origin` is rejected, except `same-site` with an `http`
-//! `Origin` naming a local alias of a local `Host` on the same port
-//! (localhost vs loopback), which attests no peer by itself;
-//! sign-in/logout POSTs from a non-attested peer take no such
-//! exception. Loopback browser reads take `read_origin_allowed`:
-//! with an `Origin`, the local-origin rule; with none,
-//! `Sec-Fetch-Site: none`/`same-origin` plus a local `Host`
-//! passes. `local_origin` itself rejects `none`, but that is no
-//! route-wide rule: `same_origin` branches (auth POSTs,
-//! browser-auth mutations/reads) and the loopback-trusted branch
-//! accept it. A non-loopback peer's read returns early from
-//! `read_origin_allowed`, keeping LAN/bridge behaviour.
-//! No-`Origin` clients still face the peer rule. `freshcrab-ui`
-//! renders from `/api/state`, proxies `/api/*`, holds the daemon
-//! token server-side, and holds no queue or config file.
+//! `application/json`, audit, and land through the CLI guarded-save
+//! path, binding re-validated per attempt, so a cycle holding the
+//! queue lock does not refuse them. Checked types (mutations, auth
+//! POSTs, browser reads, `Authorization`-carrying under browser
+//! auth) reject cross-site fetch metadata, `Sec-Fetch-Site` other
+//! than `same-origin` (`none` cases below), or foreign `Origin`,
+//! except `same-site` with an `http` `Origin` naming a local alias
+//! of a local `Host` on the same port, which attests no peer;
+//! non-attested sign-in/logout POSTs take no exception. Loopback
+//! browser reads take `read_origin_allowed`: with an `Origin`, the
+//! local-origin rule; with no `Origin`, `Sec-Fetch-Site:
+//! none`/`same-origin` plus a local `Host` passes, and with
+//! neither header it passes with no `Host` check. Outside the
+//! loopback-trusted branch, `local_origin` routes reject `none`
+//! even with a local `Host` (scope mutations, worker control,
+//! update-check, role switch; generic mutations absent browser
+//! auth); `same_origin` branches, scope reads (local `Host`)
+//! and that branch accept it. A non-loopback peer's read returns
+//! early from `read_origin_allowed`, keeping LAN/bridge
+//! behaviour. `freshcrab-ui` renders from `/api/state`,
+//! proxies `/api/*`, holds the daemon token server-side, and holds
+//! no queue or config file.
 //!
 //! Reads render from the published snapshot, refreshed at cycle
 //! stage boundaries and cycle end, never the live queue. Before
