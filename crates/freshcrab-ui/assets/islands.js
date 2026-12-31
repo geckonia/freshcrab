@@ -361,8 +361,14 @@ document.addEventListener("click", async function (event) {
     });
   }
   function connect() {
+    errors = 0;
     var source = new EventSource("/events/liveness");
-    source.addEventListener("open", function () { errors = 0; });
+    // Open alone never resets the error count: a
+    // capacity retry stream opens and closes with no
+    // data, and resetting on open would auto-retry it
+    // every few seconds forever, never marking stale
+    // and bypassing the bounded reconnect. Only a
+    // liveness event proves the stream is live.
     source.addEventListener("liveness", function (event) {
       errors = 0;
       reconnects = 0;
