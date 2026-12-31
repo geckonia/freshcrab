@@ -2952,6 +2952,39 @@ impl crate::dispatcher::GateSource for UnreadGateSource {
     }
 }
 
+struct ProceedGateSource;
+
+impl crate::dispatcher::GateSource for ProceedGateSource {
+    fn gate_input(
+        &self,
+        _queue: &Queue,
+        package: &str,
+        _entry: &QueueEntry,
+    ) -> Result<GateInput, GateError> {
+        Ok(GateInput {
+            package: package.to_string(),
+            devel_scmsync: Some(false),
+            ..GateInput::default()
+        })
+    }
+
+    fn build_results(
+        &self,
+        _entry: &QueueEntry,
+    ) -> Result<(crate::waits::BuildMatrix, String), GeectlError> {
+        Ok((
+            crate::waits::BuildMatrix::new(
+                "devel:languages:python",
+                geectl::obs::BuildResults {
+                    state: None,
+                    results: Vec::new(),
+                },
+            ),
+            "foo".to_string(),
+        ))
+    }
+}
+
 #[test]
 fn flow_validation_collect_held_decide_file_readback() {
     // Whole operator flow over recorded boundary payloads:
@@ -3007,7 +3040,11 @@ fn flow_validation_collect_held_decide_file_readback() {
                 .to_string(),
             Vec::new(),
         )));
-        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        // Production wiring: the daemon grader runs only on
+        // a live/testing collect; a report-only drain
+        // collect stamps deferred/attested evidence.
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry)
+            .with_daemon_grader_enabled(!report_only);
         let inspector = FakeInspector::new();
         inspector.state("c1", ContainerState::Exited { exit_code: 0 });
         let config = Config {
@@ -3030,16 +3067,35 @@ fn flow_validation_collect_held_decide_file_readback() {
         let held = queue.find("foo").unwrap();
         assert_eq!(held.status, "pending");
         assert!(held.testing && held.pending_filing.is_some(), "held filing");
-        let stamp_provenance = held
-            .gate_stamp
-            .as_ref()
-            .map(|stamp| stamp.provenance)
-            .expect("gate stamp stands beside the held filing");
-        assert_ne!(
-            stamp_provenance,
-            crate::provenance::EvidenceProvenance::Unknown,
-            "collect must not drop gate provenance"
-        );
+        let held_filing = held.pending_filing.clone().expect("held filing");
+        if report_only {
+            // Drain collect deferred the grader: evidence
+            // reads attested/inconsistent, never proven.
+            assert_eq!(
+                held.evidence_provenance(),
+                crate::provenance::EvidenceProvenance::Unknown,
+                "{tag}: deferred evidence must not read proven"
+            );
+            assert!(
+                matches!(
+                    held.ocr_verdict_proof(&held_filing),
+                    crate::queue::VerdictProof::AttestedGo { .. }
+                ),
+                "{tag}: drain verdict is the attested claim"
+            );
+        } else {
+            assert!(
+                held.gate_stamp
+                    .as_ref()
+                    .is_some_and(|stamp| stamp.provenance_consistent()),
+                "{tag}: testing collect stamps consistent provenance"
+            );
+            assert_eq!(
+                held.ocr_verdict_proof(&held_filing),
+                crate::queue::VerdictProof::CleanGo,
+                "{tag}: daemon GO bound to the stamp"
+            );
+        }
 
         // Same cycle, the dispatcher must not redispatch the
         // held entry (the gate source panics if reached).
@@ -3069,6 +3125,38 @@ fn flow_validation_collect_held_decide_file_readback() {
                 &dry,
             )
             .unwrap();
+        if report_only {
+            // Approved but deferred evidence re-dispatches
+            // for the grading re-run instead of stale-
+            // dropping at the submitter and forcing a
+            // second decide.
+            let regrade_worker =
+                Worker::new(&gateway, &CompletedExecutor, "home:scarabeus_iv", &dry);
+            let dispatcher = crate::dispatcher::Dispatcher::new(
+                &regrade_worker,
+                &live_config,
+                &dry,
+                true,
+                &ProceedGateSource,
+            );
+            let report = dispatcher.dispatch(&mut queue, None).unwrap();
+            assert_eq!(
+                report.outcomes[0].outcome, "pending-filing",
+                "{tag}: approved deferred filing re-grades: {:?}",
+                report.outcomes
+            );
+            let regraded = queue.find("foo").unwrap();
+            assert!(
+                regraded.testing_review_approved(),
+                "{tag}: approval stands on the re-graded tree"
+            );
+            let filing = regraded.pending_filing.clone().expect("re-graded filing");
+            assert_eq!(
+                regraded.ocr_verdict_proof(&filing),
+                crate::queue::VerdictProof::CleanGo,
+                "{tag}: re-grade binds a daemon GO"
+            );
+        }
         let submitter =
             crate::submitter::run_submitter(&mut queue, &gateway, &live_config, None, &dry, true)
                 .expect("submitter run");

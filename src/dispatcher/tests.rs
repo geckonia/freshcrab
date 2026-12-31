@@ -4547,9 +4547,7 @@ fn dispatch_skips_undecided_held_filing_and_decide_still_records() {
     assert!(found.pending_filing.is_some());
     // The operator flow the proof could not complete without
     // freezing the daemon: decide records on the held tree.
-    let fingerprint = found
-        .testing_review_fingerprint()
-        .expect("filing present");
+    let fingerprint = found.testing_review_fingerprint().expect("filing present");
     queue
         .record_handoff_decision(
             "foo",

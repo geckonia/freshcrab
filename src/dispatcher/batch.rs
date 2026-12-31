@@ -894,7 +894,28 @@ impl<'a> Dispatcher<'a> {
                     gate.is_testing(),
                     self.config.trust.updater != crate::config::TrustMode::Agent,
                 );
-            if self.dry_run.live() && (entry.testing_review_approved() || held_undecided) {
+            // An approved held filing whose evidence is
+            // deferred (report-only drain collect stamps
+            // attested, grader off) cannot file as-is: the
+            // submitter would stale-drop it and the operator
+            // would have to decide again. It re-dispatches
+            // for the grading re-run instead; the approval
+            // stands if the tree stands, and a moved tree
+            // re-holds for a fresh decision. Undecided held
+            // filings still wait above, whatever their
+            // evidence, so decide is never refused.
+            let evidence_deferred = entry.pending_filing.as_ref().is_some_and(|filing| {
+                entry
+                    .gate_stamp
+                    .as_ref()
+                    .is_some_and(|stamp| !stamp.provenance_consistent())
+                    || matches!(
+                        entry.ocr_verdict_proof(filing),
+                        crate::queue::VerdictProof::AttestedGo { .. }
+                    )
+            });
+            let approved_proven = entry.testing_review_approved() && !evidence_deferred;
+            if self.dry_run.live() && (approved_proven || held_undecided) {
                 let reason = if entry.testing_review_approved() {
                     "approved testing filing: the submitter files it"
                 } else {
