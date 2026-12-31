@@ -1291,8 +1291,8 @@ impl<'a> Worker<'a> {
         // and refuses the community Leap route. An SLE-base
         // package takes the SLE OBS incident arm — SLE 12/15
         // are supported and still use OBS Maintenance
-        // workflows, so the arm stands even though no Leap
-        // release routes to it. The arm judges its proof
+        // workflows, so the arm stands as the SLE-base exception
+        // to the community Leap route. The arm judges its proof
         // chain live (recorded update project, then exactly
         // one maintained instance) and escalates while the
         // maintenance target is unproven; it never falls back
@@ -2212,10 +2212,11 @@ impl<'a> Worker<'a> {
     /// the gate run, hand the filing to the submitter. The worker
     /// never files inline. Git-maintained releases (16.0/16.1) file a
     /// Gitea pull request from a fix branch in the token owner's
-    /// fork; anything else is refused before any forge read, and no
-    /// Leap release routes to an OBS incident. SLE-base packages take
-    /// the SLE OBS incident arm, filing escalated while the target
-    /// is unproven. The caller names the forge; no silent fallback.
+    /// fork; anything else is refused before any forge read. No
+    /// community Leap package routes to an OBS incident; the
+    /// exception is an SLE-base package, which takes the SLE OBS
+    /// incident arm, filing escalated while the target is
+    /// unproven. The caller names the forge; no silent fallback.
     /// No devel lookup or worker-side open-submission check applies:
     /// geectl's filing-time dedup refuses duplicates, escalating with
     /// the blocking reference. Branch creation is an executor step on
