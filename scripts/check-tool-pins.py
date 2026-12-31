@@ -36,6 +36,7 @@ Run from the repository root: python3 scripts/check-tool-pins.py [--fix]
 import json
 import os
 import re
+import stat
 import sys
 import urllib.request
 from pathlib import Path
@@ -850,6 +851,11 @@ def main(argv=None):
                 staged.append((tmp, path))
                 originals[path] = path.read_text()
                 tmp.write_text(content)
+                # The rename replaces the target wholesale:
+                # carry its mode over, or an executable pin
+                # file (scripts/ui-a11y.sh) loses its bit on
+                # any bump and the lint job cannot run it.
+                tmp.chmod(stat.S_IMODE(path.stat().st_mode))
             for tmp, path in staged:
                 tmp.replace(path)
         except OSError as error:

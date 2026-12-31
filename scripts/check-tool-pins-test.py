@@ -9,6 +9,7 @@ Run: python3 scripts/check-tool-pins-test.py
 """
 
 import importlib.util
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -118,6 +119,10 @@ def run_fix(
         compose_path.write_text(compose)
         if ui_a11y is not None:
             ui_a11y_path.write_text(ui_a11y)
+            # Committed executable, executed directly by lint:
+            # a bump must not strip the bit (see below).
+            ui_a11y_path.chmod(0o755)
+        docker_path.chmod(0o640)
         for name, content in (extra_files or {}).items():
             extra_path = root / name
             extra_path.parent.mkdir(parents=True, exist_ok=True)
@@ -170,6 +175,15 @@ def run_fix(
                 pins.base_digest_latest,
                 pins.docker_hub_tag_latest,
             ) = saved
+        global LAST_MODES
+        LAST_MODES = {
+            "docker": stat.S_IMODE(docker_path.stat().st_mode),
+            "ui_a11y": (
+                stat.S_IMODE(ui_a11y_path.stat().st_mode)
+                if ui_a11y_path.exists()
+                else None
+            ),
+        }
         return (
             rc,
             docker_path.read_text(),
@@ -229,6 +243,24 @@ current = dict(
 current["@alibaba-group/open-code-review"] = "1.14.15"
 rc, docker, quad, compose, ui_a11y = run_fix(current)
 check("no-op rc", rc == 0 and docker == DOCKERFILE and quad == QUADLET and compose == COMPOSE_ENV and ui_a11y == UI_A11Y)
+
+# An unrelated bump stages and replaces every pin file, the
+# executable ui-a11y.sh included: modes survive the replace,
+# or the bump commit breaks the lint job that runs it.
+unrelated = dict(current, geectl="0.4.2")
+rc, docker, quad, compose, ui_a11y = run_fix(unrelated)
+check("unrelated bump rc", rc == 0, f"rc={rc}")
+check("unrelated bump leaves ui-a11y content", ui_a11y == UI_A11Y)
+check(
+    "unrelated bump keeps ui-a11y executable",
+    LAST_MODES["ui_a11y"] == 0o755,
+    f"mode={oct(LAST_MODES['ui_a11y'])}",
+)
+check(
+    "unrelated bump keeps dockerfile mode",
+    LAST_MODES["docker"] == 0o640,
+    f"mode={oct(LAST_MODES['docker'])}",
+)
 
 # A hard failure (unorderable version) writes nothing at all, even
 # though another pin was bumpable: no partial bump reaches a PR.

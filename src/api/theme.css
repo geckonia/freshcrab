@@ -327,7 +327,7 @@ th, td {
    is the thead rule below. Own selector list, like the
    corner rules, so a browser without :has() keeps the
    rest of the sheet. */
-table:not(:has(> thead, > caption)) > tbody:first-of-type > tr:first-child > *,
+table:not(:has(> thead)) > tbody:first-of-type > tr:first-child > *,
 table:not(:has(> thead, > tbody)) > tfoot:first-of-type > tr:first-child > * {
   border-top: 0;
 }

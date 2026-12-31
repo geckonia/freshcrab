@@ -498,12 +498,12 @@ stdout stays machine-readable JSON. See `docs/runbook.md`.
 
 ## Keeping dependencies fresh
 
-Dependabot is on (`.github/dependabot.yml`), weekly, for two
-ecosystems: Rust dependencies (`cargo`) and GitHub Actions
-(`github-actions`). The Tumbleweed base floats on `latest` (rolling
-distro), so there is no container base pin for Dependabot to bump.
-The setup
-is strict:
+Dependabot is on (`.github/dependabot.yml`), weekly, for three
+ecosystems: Rust dependencies (`cargo`), GitHub Actions
+(`github-actions`) and the ui-a11y gate's html-validate
+(`npm`, in `tools/ui-a11y`). The Tumbleweed base floats on
+`latest` (rolling distro), so there is no container base pin
+for Dependabot to bump. The setup is strict:
 
 - **No grouping** — each dependency update gets its own PR, so nothing
   hides in a group.
@@ -600,7 +600,7 @@ Dockerfile             multi-stage: build the static binary and the pinned
                        worker tools, then a minimal image with them
 deny.toml              cargo-deny policy: allowed licenses, advisories, sources
 .github/
-  dependabot.yml       Dependabot: cargo + github-actions, weekly,
+  dependabot.yml       Dependabot: cargo + github-actions + npm, weekly,
                        no grouping, no suppressing PR limit
   workflows/
     test.yml           cargo test on every PR

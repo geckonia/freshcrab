@@ -37,10 +37,11 @@ echo "v$STUB_NODE_VERSION"
 EOF
 cat >"$tmp/bin/npm" <<'EOF'
 #!/usr/bin/env bash
+printf 'npm %s\n' "$*" >>"$STUB_LOG"
 mkdir -p node_modules/.bin
 if [ "${STUB_VALIDATOR:-broken}" = good ]; then
     printf '%s\n' '#!/usr/bin/env bash' \
-        'echo html-validate-9.9.9' \
+        'if [ "${1:-}" = --version ]; then echo html-validate-9.9.9; else printf "validator %s\n" "$*" >>"$STUB_LOG"; fi' \
         >node_modules/.bin/html-validate
 elif [ "${STUB_VALIDATOR:-broken}" = mismatch ]; then
     printf '%s\n' '#!/usr/bin/env bash' \
@@ -54,7 +55,7 @@ chmod +x node_modules/.bin/html-validate
 EOF
 cat >"$tmp/bin/podman" <<'EOF'
 #!/usr/bin/env bash
-echo podman >>"$STUB_LOG"
+printf 'podman %s\n' "$*" >>"$STUB_LOG"
 case " $* " in
     *" npm "*)
         exit 0
@@ -73,7 +74,7 @@ chmod +x "$tmp/bin/"*
 
 fail=0
 run_case() {
-    # $1 node version, $2 validator, $3 want: diagnostic|podman|ok
+    # $1 node version, $2 validator, $3 want: diagnostic|podman|mismatch|podman-diagnostic|ok|podman-ok
     : >"$tmp/log"
     rm -rf "$tmp/tools/ui-a11y/node_modules"
     set +e
@@ -120,8 +121,34 @@ run_case() {
             fi
             ;;
         ok)
-            if [ "$rc" -ne 0 ]; then
-                echo "FAIL node $1: want success, rc=$rc out=$out" >&2
+            # Success means the validator actually ran over
+            # the config and every dumped page, after one
+            # install: exit status alone would pass a script
+            # that skipped validation entirely.
+            if [ "$rc" -ne 0 ] \
+                || ! grep -q \
+                    "^validator --config $tmp/tools/ui-a11y/.htmlvalidate.json " \
+                    "$tmp/log" \
+                || [ "$(tr ' ' '\n' <"$tmp/log" | grep -c '\.html$')" \
+                    -ne "$(wc -l <"$tmp/expected")" ] \
+                || [ "$(grep -c '^npm ci' "$tmp/log")" -ne 1 ]; then
+                echo "FAIL node $1: want validator over config+every dumped page after one install, rc=$rc out=$out log=$(cat "$tmp/log")" >&2
+                fail=1
+            fi
+            while IFS= read -r page; do
+                if ! grep -q "/$page" "$tmp/log"; then
+                    echo "FAIL node $1: validator missed dumped page $page" >&2
+                    fail=1
+                fi
+            done <"$tmp/expected"
+            ;;
+        podman-ok)
+            if [ "$rc" -ne 0 ] \
+                || ! grep -qF -e \
+                    '--config .htmlvalidate.json /dump/*.html' \
+                    "$tmp/log" \
+                || ! grep -q 'npm ci' "$tmp/log"; then
+                echo "FAIL node $1: want podman install+validate, rc=$rc out=$out log=$(cat "$tmp/log")" >&2
                 fail=1
             fi
             ;;
@@ -136,8 +163,113 @@ run_case 24.7.0 broken podman
 run_case 24.8.0 broken diagnostic
 run_case 25.0.0 broken diagnostic
 run_case 22.22.0 good ok
+
+# Reuse: the installed tree and its lockfile stamp survive
+# from the ok case. A matching stamp skips the install but
+# still validates; a changed lockfile reinstalls.
+run_keep() {
+    : >"$tmp/log"
+    set +e
+    out="$(
+        STUB_EXPECTED="$tmp/expected" STUB_LOG="$tmp/log" \
+        STUB_NODE_VERSION="${1:-22.22.0}" \
+        STUB_VALIDATOR="${2:-good}" \
+        PATH="$tmp/bin:$PATH" \
+        bash "$tmp/scripts/ui-a11y.sh" 2>&1
+    )"
+    rc=$?
+    set -e
+}
+run_keep
+if [ "$rc" -ne 0 ] || grep -q '^npm ' "$tmp/log" \
+    || ! grep -q \
+        "^validator --config $tmp/tools/ui-a11y/.htmlvalidate.json " \
+        "$tmp/log" \
+    || [ "$(tr ' ' '\n' <"$tmp/log" | grep -c '\.html$')" \
+        -ne "$(wc -l <"$tmp/expected")" ]; then
+    echo "FAIL reuse: want no install, validator runs, rc=$rc out=$out log=$(cat "$tmp/log")" >&2
+    fail=1
+fi
+printf '%s\n' '{"changed":true}' >"$tmp/tools/ui-a11y/package-lock.json"
+run_keep
+if [ "$rc" -ne 0 ] || ! grep -q '^npm ci' "$tmp/log" \
+    || ! grep -q \
+        "^validator --config $tmp/tools/ui-a11y/.htmlvalidate.json " \
+        "$tmp/log" \
+    || [ "$(tr ' ' '\n' <"$tmp/log" | grep -c '\.html$')" \
+        -ne "$(wc -l <"$tmp/expected")" ]; then
+    echo "FAIL lockfile change: want reinstall+validate, rc=$rc out=$out log=$(cat "$tmp/log")" >&2
+    fail=1
+fi
+printf '%s\n' '{}' >"$tmp/tools/ui-a11y/package-lock.json"
+
+# Version half of the reuse condition: stamp matches the
+# restored lockfile only after a reinstall, so seed it and
+# present a mismatched installed validator: the version
+# mismatch alone must trigger the reinstall, whose probe
+# then names the mismatch.
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$tmp/tools/ui-a11y/package-lock.json"
+else
+    shasum -a 256 "$tmp/tools/ui-a11y/package-lock.json"
+fi | cut -d' ' -f1 \
+    >"$tmp/tools/ui-a11y/node_modules/.freshcrab-ui-a11y-lock.sha256"
+printf '%s\n' '#!/usr/bin/env bash' 'echo html-validate-1.2.3' \
+    >"$tmp/tools/ui-a11y/node_modules/.bin/html-validate"
+chmod +x "$tmp/tools/ui-a11y/node_modules/.bin/html-validate"
+run_keep 22.22.0 mismatch
+if [ "$rc" -eq 0 ] || ! grep -q '^npm ci' "$tmp/log" \
+    || ! grep -q 'installed html-validate 1.2.3' <<<"$out"; then
+    echo "FAIL version mismatch with matching stamp: want reinstall+mismatch diagnostic, rc=$rc out=$out log=$(cat "$tmp/log")" >&2
+    fail=1
+fi
 run_case 22.22.0 mismatch mismatch
 run_case 22.21.0 broken podman-diagnostic
 run_case 22.21.0 mismatch mismatch
+run_case 22.21.0 good podman-ok
+
+# Podman reuse: the install runs inside the container, so
+# seed the stamp the install would have written. A matching
+# stamp skips the install but still validates; a changed
+# lockfile reinstalls. Same stamp condition as the native
+# branch, pinned in both.
+mkdir -p "$tmp/tools/ui-a11y/node_modules"
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$tmp/tools/ui-a11y/package-lock.json"
+else
+    shasum -a 256 "$tmp/tools/ui-a11y/package-lock.json"
+fi | cut -d' ' -f1 \
+    >"$tmp/tools/ui-a11y/node_modules/.freshcrab-ui-a11y-lock.sha256"
+run_keep 22.21.0
+if [ "$rc" -ne 0 ] || grep -q 'npm ci' "$tmp/log" \
+    || ! grep -qF -e '--config .htmlvalidate.json /dump/*.html' \
+        "$tmp/log"; then
+    echo "FAIL podman reuse: want no install, validator runs, rc=$rc out=$out log=$(cat "$tmp/log")" >&2
+    fail=1
+fi
+printf '%s\n' '{"changed":true}' >"$tmp/tools/ui-a11y/package-lock.json"
+run_keep 22.21.0
+if [ "$rc" -ne 0 ] || ! grep -q 'npm ci' "$tmp/log" \
+    || ! grep -qF -e '--config .htmlvalidate.json /dump/*.html' \
+        "$tmp/log"; then
+    echo "FAIL podman lockfile change: want reinstall+validate, rc=$rc out=$out log=$(cat "$tmp/log")" >&2
+    fail=1
+fi
+printf '%s\n' '{}' >"$tmp/tools/ui-a11y/package-lock.json"
+
+# Podman version half, same shape: matching stamp, mismatched
+# installed validator, reinstall must trigger and name it.
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$tmp/tools/ui-a11y/package-lock.json"
+else
+    shasum -a 256 "$tmp/tools/ui-a11y/package-lock.json"
+fi | cut -d' ' -f1 \
+    >"$tmp/tools/ui-a11y/node_modules/.freshcrab-ui-a11y-lock.sha256"
+run_keep 22.21.0 mismatch
+if [ "$rc" -eq 0 ] || ! grep -q 'npm ci' "$tmp/log" \
+    || ! grep -q 'installed html-validate 1.2.3' <<<"$out"; then
+    echo "FAIL podman version mismatch with matching stamp: want reinstall+mismatch diagnostic, rc=$rc out=$out log=$(cat "$tmp/log")" >&2
+    fail=1
+fi
 
 exit "$fail"
