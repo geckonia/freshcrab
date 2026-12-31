@@ -5839,6 +5839,10 @@ fn flow_needs_you_liveness_fragments_and_js_off() {
         .map(|at| bulk_confirm + at)
         .expect("bulk clear after confirm");
     assert!(bulk_confirm < bulk_clear, "clear must follow confirm");
+    assert!(
+        !islands.contains("addEventListener(\"open\""),
+        "open must not reset the liveness error count"
+    );
     // A dead liveness stream marks the page stale instead
     // of leaving the count and rows looking live: the
     // terminal CLOSED state and five consecutive errors
@@ -5855,6 +5859,7 @@ fn flow_needs_you_liveness_fragments_and_js_off() {
         "response.status === 401 || response.status === 403",
         "MAX_RECONNECTS = 6",
         "window.fetch(\"/fragments/needs-you\"",
+        "Open alone never resets the error count",
     ] {
         assert!(islands.contains(needle), "islands missing {needle}");
     }
