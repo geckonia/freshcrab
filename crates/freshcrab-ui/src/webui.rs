@@ -618,13 +618,19 @@ pub fn liveness_payload(state: &StateDto) -> (usize, String) {
         trust_strip(&context.config),
     );
     for item in &items {
+        // Every rendered field fingerprints, waiting_since
+        // included: it renders the "since" timestamp and
+        // starts the duration, so a stored-timestamp change
+        // alone must swap the fragment. The stored value,
+        // not the ticking duration, keeps polls quiet.
         fingerprint.push_str(&format!(
-            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{:?}\n",
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{:?}\n",
             item.identity,
             item.kind,
             item.ask,
             item.reference,
             item.instance,
+            item.waiting_since,
             item.evidence,
             item.href,
             item.bulk,

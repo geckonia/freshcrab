@@ -69,14 +69,18 @@ document.addEventListener("click", async function (event) {
   var selected = Array.from(document.querySelectorAll("[data-bulk-item]:checked"));
   var results = document.querySelector("[data-bulk-results]");
   if (!results) return;
-  results.replaceChildren();
   if (!selected.length) {
+    results.replaceChildren();
     var empty = document.createElement("li");
     empty.textContent = "Nothing selected.";
     results.append(empty);
     return;
   }
+  // Clear the previous outcomes only after confirmation:
+  // cancelling a new bulk decision posts nothing and must
+  // not erase a partial failure's per-item results.
   if (!window.confirm(button.textContent.trim() + " — " + selected.length + " item(s)?")) return;
+  results.replaceChildren();
   var headers = { "Content-Type": "application/json" };
   var csrf = document.querySelector('meta[name="csrf-token"]');
   if (csrf) headers["X-CSRF-Token"] = csrf.content;
@@ -280,23 +284,109 @@ document.addEventListener("click", async function (event) {
       if (match) match.focus({ preventScroll: true });
     }
   });
-  var source = new EventSource("/events/liveness");
+  // A dead stream must never leave the count and rows
+  // looking live. Terminal closure (an HTTP error such
+  // as the general connection cap's 503, which
+  // EventSource will not retry) and five consecutive
+  // errors both mark the page stale in the status line,
+  // made visible, with a reload action. Recovery is
+  // bounded: an authenticated fragment probe separates
+  // an authorization refusal (never retried; reload to
+  // sign in again) from a capacity or network failure
+  // (a bounded number of reconnects with backoff, so a
+  // freed connection slot restores updates). Only a
+  // liveness event clears the stale mark: a capacity
+  // retry stream opens and closes without data and must
+  // not claim the page is live again.
   var errors = 0;
-  source.addEventListener("open", function () { errors = 0; });
-  source.addEventListener("liveness", function (event) {
-    errors = 0;
-    if (/^[0-9]+$/.test(event.data)) {
-      var status = document.querySelector("[data-liveness-status]");
-      if (status) status.textContent = "Needs you: " + event.data;
+  var reconnects = 0;
+  var recovering = false;
+  var MAX_RECONNECTS = 6;
+  function statusEl() {
+    return document.querySelector("[data-liveness-status]");
+  }
+  function markStale(message) {
+    var status = statusEl();
+    if (!status) return;
+    status.classList.remove("visually-hidden");
+    status.textContent = message + " ";
+    var reload = document.createElement("button");
+    reload.type = "button";
+    reload.textContent = "Reload now";
+    reload.addEventListener("click", function () {
+      window.location.reload();
+    });
+    status.append(reload);
+  }
+  function clearStale(count) {
+    var status = statusEl();
+    if (!status) return;
+    status.classList.add("visually-hidden");
+    status.textContent = "Needs you: " + count;
+  }
+  function scheduleReconnect() {
+    if (reconnects >= MAX_RECONNECTS) {
+      recovering = false;
+      return;
     }
-    document.body.dispatchEvent(new Event("liveness"));
-  });
-  source.addEventListener("error", function () {
-    // The stream is bounded server-side and reconnects on
-    // its own; repeated failures mean the session or the
-    // UI is gone, so stop retrying until the next reload
-    // instead of polling a refusal forever.
-    errors++;
-    if (errors >= 5) source.close();
-  });
+    reconnects++;
+    var delay = Math.min(5000 * Math.pow(2, reconnects - 1), 60000);
+    window.setTimeout(function () {
+      recovering = false;
+      connect();
+    }, delay);
+  }
+  function recover() {
+    if (recovering) return;
+    recovering = true;
+    markStale("Live updates disconnected — this page may be stale." +
+      " Reload to resume.");
+    if (!window.fetch) { scheduleReconnect(); return; }
+    window.fetch("/fragments/needs-you", {
+      headers: { "Accept": "text/html" },
+      credentials: "same-origin"
+    }).then(function (response) {
+      if (response.body && response.body.cancel) response.body.cancel();
+      if (response.status === 401 || response.status === 403) {
+        // Authorization refusal: retrying the stream
+        // would only repeat it. Stay stale until reload.
+        recovering = false;
+        markStale("Live updates disconnected — sign in again." +
+          " This page may be stale. Reload to resume.");
+        return;
+      }
+      scheduleReconnect();
+    }).catch(function () {
+      scheduleReconnect();
+    });
+  }
+  function connect() {
+    var source = new EventSource("/events/liveness");
+    source.addEventListener("open", function () { errors = 0; });
+    source.addEventListener("liveness", function (event) {
+      errors = 0;
+      reconnects = 0;
+      if (/^[0-9]+$/.test(event.data)) clearStale(event.data);
+      document.body.dispatchEvent(new Event("liveness"));
+    });
+    source.addEventListener("error", function () {
+      // CLOSED is terminal: EventSource stops on an HTTP
+      // error status, so waiting for its own reconnect
+      // would leave the tab stale after a slot frees.
+      if (source.readyState === EventSource.CLOSED) {
+        recover();
+        return;
+      }
+      // The stream is bounded server-side and reconnects
+      // on its own; repeated failures mean the session
+      // or the UI is gone, so stop and recover boundedly
+      // instead of polling a refusal forever.
+      errors++;
+      if (errors >= 5) {
+        source.close();
+        recover();
+      }
+    });
+  }
+  connect();
 })();

@@ -2602,7 +2602,12 @@ pub fn serve(
         // the connection path releases it on unwind, not
         // only on the normal return.
         let _connection_slot = CounterSlot(Arc::clone(&connections));
-        std::thread::spawn(move || {
+        // Builder::spawn, never thread::spawn: an OS thread
+        // creation failure must not panic in the accept
+        // loop and end the server. The failed spawn drops
+        // the closure, releasing the connection slot and
+        // the stream, and accepting continues.
+        if let Err(e) = spawn_connection(move || {
             let _connection_slot = _connection_slot;
             let result = catch_unwind(AssertUnwindSafe(|| {
                 handle_connection(&mut stream, &server, &streams)
@@ -2612,9 +2617,40 @@ pub fn serve(
                     "freshcrab-ui: handler panic, connection dropped".to_string(),
                 );
             }
-        });
+        }) {
+            if last_accept_log.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                eprintln!(
+                    "freshcrab-ui: connection thread spawn failed ({}), connection dropped",
+                    sanitize_for_log(&e.to_string())
+                );
+                last_accept_log = Some(Instant::now());
+            }
+            continue;
+        }
     }
     Ok(())
+}
+
+/// Spawn one connection thread, reporting OS thread
+/// creation failure instead of panicking like
+/// `thread::spawn`: the accept loop drops that connection
+/// and keeps accepting.
+fn spawn_connection<F>(job: F) -> std::io::Result<()>
+where
+    F: FnOnce() + Send + 'static,
+{
+    spawn_with(|job| std::thread::Builder::new().spawn(job).map(drop), job)
+}
+
+/// The spawn seam, so a failed spawn is testable: on
+/// error the job (and the connection slot and stream it
+/// owns) is dropped, never leaked or run.
+fn spawn_with<F, S>(spawn: S, job: F) -> std::io::Result<()>
+where
+    F: FnOnce() + Send + 'static,
+    S: FnOnce(F) -> std::io::Result<()>,
+{
+    spawn(job)
 }
 
 /// One held counter slot (a connection thread, a
@@ -3231,6 +3267,42 @@ mod tests {
         assert_eq!(response.status, 200);
         assert_eq!(response.content_type, "text/event-stream");
         assert_eq!(response.body, b"retry: 5000\n\n");
+    }
+
+    #[test]
+    fn failed_connection_spawn_releases_the_slot() {
+        // An OS thread creation failure in the accept loop
+        // drops the connection instead of panicking the
+        // server down: the job never runs and the slot it
+        // owns is released on drop.
+        let connections = Arc::new(AtomicUsize::new(1));
+        let slot = CounterSlot(Arc::clone(&connections));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let job_ran = Arc::clone(&ran);
+        let result = spawn_with(
+            |_job: Box<dyn FnOnce() + Send>| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "thread creation refused",
+                ))
+            },
+            Box::new(move || {
+                let _slot = slot;
+                job_ran.fetch_add(1, Ordering::SeqCst);
+            }) as Box<dyn FnOnce() + Send>,
+        );
+        assert!(result.is_err());
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        assert_eq!(connections.load(Ordering::SeqCst), 0);
+        // The production spawner runs the job.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        spawn_connection(move || {
+            let _ = done_tx.send(());
+        })
+        .expect("spawn connection thread");
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("connection job ran");
     }
 
     #[test]
