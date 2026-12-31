@@ -153,6 +153,7 @@ impl Queue {
         key: String,
         now: u64,
         reason: String,
+        held_never_enforce: bool,
         dry_run: &DryRun,
     ) -> Option<HygieneFirstSeen> {
         // The standing record re-set verbatim mutates nothing:
@@ -162,6 +163,7 @@ impl Queue {
         if let Some(standing) = self.cleanup_hygiene_first_seen.get(&key)
             && standing.first_seen == now
             && standing.notified_reason == reason
+            && standing.held_never_enforce == held_never_enforce
         {
             return Some(standing.clone());
         }
@@ -175,8 +177,31 @@ impl Queue {
             HygieneFirstSeen {
                 first_seen: now,
                 notified_reason: reason,
+                held_never_enforce,
             },
         )
+    }
+
+    /// Qualified-but-unrecorded counts from the last
+    /// completed sweep (see `HygieneUnrecorded`): entries
+    /// still qualifying whose notification was not recorded,
+    /// standing outside the first-seen findings.
+    pub fn hygiene_unrecorded(&self) -> HygieneUnrecorded {
+        self.cleanup_hygiene_unrecorded
+    }
+
+    /// Record the qualified-but-unrecorded counts a
+    /// completed sweep judged, replacing the previous
+    /// sweep's whole. The store persists it on the next
+    /// save (the shadow store in dry-run).
+    pub fn set_hygiene_unrecorded(&mut self, unrecorded: HygieneUnrecorded, dry_run: &DryRun) {
+        if self.cleanup_hygiene_unrecorded == unrecorded {
+            return;
+        }
+        if !self.state_allowed(dry_run, "record hygiene unrecorded counts") {
+            return;
+        }
+        self.cleanup_hygiene_unrecorded = unrecorded;
     }
 
     /// Forget a hygiene entry's first-qualified time: it stopped

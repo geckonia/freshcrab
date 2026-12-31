@@ -301,7 +301,41 @@ impl MayAct {
     /// dry-run and the kill switch all suppress deletions —
     /// testing work is real but nothing irreversible lands.
     pub fn may_enforce_cleanup(self) -> bool {
-        self.gate.may_file() && self.trust_mutations == crate::config::TrustMode::Agent
+        self.cleanup_enforcement_holding().is_none()
+    }
+
+    /// Why cleanup enforcement is held, naming every holding
+    /// cause — the operating gate when it is not live, and
+    /// the mutations trust when it is not agent — or `None`
+    /// when enforcement may execute. The one predicate every
+    /// enforcement surface reads (the executor, the hygiene
+    /// section, the trust strip), so no surface can read
+    /// live while another leg holds deletions.
+    pub fn cleanup_enforcement_holding(self) -> Option<String> {
+        let mut causes: Vec<String> = Vec::new();
+        if self.gate != LiveGate::Live {
+            causes.push(
+                match self.gate {
+                    LiveGate::KillSwitch => "kill switch",
+                    LiveGate::DryRun => "dry-run",
+                    LiveGate::ReportOnly => "report-only",
+                    LiveGate::Testing => "testing",
+                    LiveGate::Live => unreachable!("live gate holds nothing"),
+                }
+                .to_string(),
+            );
+        }
+        if self.trust_mutations != crate::config::TrustMode::Agent {
+            causes.push(format!(
+                "mutations trust is {}",
+                self.trust_mutations.label()
+            ));
+        }
+        if causes.is_empty() {
+            None
+        } else {
+            Some(causes.join(" and "))
+        }
     }
 
     /// The mutations trust this token carries: audit
@@ -387,6 +421,65 @@ mod tests {
         let may_act = MayAct::resolve(&config(false, false), &live, false);
         assert!(may_act.may_enforce_cleanup());
         assert!(may_act.may_trigger_rebuilds());
+    }
+
+    #[test]
+    fn cleanup_enforcement_holding_names_gate_and_mutations_causes() {
+        let live = DryRun::new(false);
+        let dry = DryRun::new(true);
+        // Live gate, agent mutations: nothing holds.
+        let may_act = MayAct::resolve(&config(false, false), &live, false);
+        assert_eq!(may_act.cleanup_enforcement_holding(), None);
+        // Live gate, audit/human mutations: the trust leg
+        // holds, named — enforcement never reads live.
+        for mode in [
+            crate::config::TrustMode::Audit,
+            crate::config::TrustMode::Human,
+        ] {
+            let mut config = config(false, false);
+            config.trust.mutations = mode;
+            let may_act = MayAct::resolve(&config, &live, false);
+            assert_eq!(may_act.gate(), LiveGate::Live);
+            assert_eq!(
+                may_act.cleanup_enforcement_holding().as_deref(),
+                Some(format!("mutations trust is {}", mode.label()).as_str())
+            );
+            assert!(!may_act.may_enforce_cleanup());
+        }
+        // Agent mutations under a held gate: the gate leg
+        // holds, named.
+        for (may_act, cause) in [
+            (
+                MayAct::resolve(&config(true, false), &live, false),
+                "kill switch",
+            ),
+            (
+                MayAct::resolve(&config(false, false), &dry, false),
+                "dry-run",
+            ),
+            (
+                MayAct::resolve(&config(false, true), &live, false),
+                "report-only",
+            ),
+            (
+                MayAct::resolve(&config(false, false), &live, true),
+                "testing",
+            ),
+        ] {
+            assert_eq!(
+                may_act.cleanup_enforcement_holding().as_deref(),
+                Some(cause)
+            );
+            assert!(!may_act.may_enforce_cleanup());
+        }
+        // Both legs holding: both causes named.
+        let mut config = config(false, false);
+        config.trust.mutations = crate::config::TrustMode::Human;
+        let may_act = MayAct::resolve(&config, &dry, false);
+        assert_eq!(
+            may_act.cleanup_enforcement_holding().as_deref(),
+            Some("dry-run and mutations trust is human")
+        );
     }
 
     #[test]

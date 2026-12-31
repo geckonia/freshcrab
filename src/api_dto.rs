@@ -562,6 +562,14 @@ pub struct HygieneFindingDto {
     /// every other served reason.
     #[serde(default)]
     pub reason: String,
+    /// True when the finding is notified but never
+    /// enforced — an obsolete repository whose target
+    /// project 404'd ambiguously. Held however old it
+    /// gets: it never becomes due and no auto-fix is
+    /// queued for it. Defaulted so a state from a daemon
+    /// that predates the field decodes as not held.
+    #[serde(default)]
+    pub held_never_enforce: bool,
 }
 
 /// The hygiene sweep state as published: the checks are
@@ -584,6 +592,31 @@ pub struct HygieneStateDto {
     /// Findings still qualifying, oldest first-seen first.
     #[serde(default)]
     pub findings: Vec<HygieneFindingDto>,
+    /// Qualified entries at the last completed sweep whose
+    /// notification was not recorded because the notifier
+    /// is disabled (no webhook): they never entered grace
+    /// and stand outside `findings`, so an empty findings
+    /// list beside a nonzero count is not clean.
+    #[serde(default)]
+    pub unrecorded_notifier_disabled: usize,
+    /// Qualified-but-unrecorded entries whose notice was
+    /// suppressed by notify trust human.
+    #[serde(default)]
+    pub unrecorded_notify_suppressed: usize,
+    /// Qualified-but-unrecorded entries whose notice was a
+    /// duplicate of one already recorded.
+    #[serde(default)]
+    pub unrecorded_duplicate: usize,
+}
+
+impl HygieneStateDto {
+    /// Every qualified-but-unrecorded entry at the last
+    /// completed sweep, all causes.
+    pub fn unrecorded_total(&self) -> usize {
+        self.unrecorded_notifier_disabled
+            + self.unrecorded_notify_suppressed
+            + self.unrecorded_duplicate
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -113,7 +113,7 @@ pub use store::{
 };
 pub use store::{
     DevelPackageCheck, DevelVersionCheck, DiskRows, GuardedSave, HEARTBEAT_SAVE_ATTEMPTS,
-    HEARTBEAT_SAVE_RETRY_DELAY, HandoffDecisionOutcome, HygieneFirstSeen,
+    HEARTBEAT_SAVE_RETRY_DELAY, HandoffDecisionOutcome, HygieneFirstSeen, HygieneUnrecorded,
 };
 pub use store::{
     LastCycleDispatch, LlmBackendOutage, OpenSrCheck, Queue, QueueError, StageProgress,

@@ -19,7 +19,7 @@ pub use entry_ops::{
 };
 pub use entry_ops::{
     DevelPackageCheck, DevelVersionCheck, DiskRows, GuardedSave, HEARTBEAT_SAVE_ATTEMPTS,
-    HEARTBEAT_SAVE_RETRY_DELAY, HandoffDecisionOutcome, HygieneFirstSeen,
+    HEARTBEAT_SAVE_RETRY_DELAY, HandoffDecisionOutcome, HygieneFirstSeen, HygieneUnrecorded,
 };
 pub use entry_ops::{
     LastCycleDispatch, LlmBackendOutage, OpenSrCheck, Queue, QueueError, StageProgress,

@@ -16,19 +16,39 @@ evidence line, and links to its decision page. Incoming
 rows read the real incoming escalations (proposed action
 as the ask, summary and author as evidence); prepared
 rows read the real prepared action awaiting its click.
-The header count, the Queue tab's Needs-you preset count,
-and the escalated section count name the same set.
+Counts are per surface. The header count and the Queue
+tab's Needs-you preset count name the same set: the rows
+the home lists, incoming rows limited to the served
+window (the newest 200, disclosed in the poll line beside
+the rows). The escalated section count is its own set:
+escalated entries, records, and batches, the full
+retained incoming total (not only the served window),
+and prepared actions not already counted as escalated
+records, approved ones included. Held filings and
+forwards, blocked, unknown, cooldown-expired, and
+orphaned rows count on the home, not in the escalated
+section, so the two counts differ whenever those kinds
+stand or the incoming window cuts.
 
 Every tab carries the trust strip: each surface's trust
 mode, with a holding marker on every surface not acting
 autonomously, including a surface whose operating gate
-holds it while its mode reads agent.
+holds it while its mode reads agent. The mutations leg
+reads the one cleanup-enforcement predicate (operating
+gate and mutations trust together) and names the holding
+cause; the releaser leg names its caps, the
+per-invocation `--live` cap included, so a live releaser
+never reads as acting on config alone.
 
 ## States and decision points
 
 Opening a row lands on the item page: the evidence, the
 decision form where a local decision endpoint exists, and
-a next-item link to the following row. Decision buttons
+a next-item link to the following row in home order —
+from any row, not back to the first. The last row has no
+next link, and neither does a page whose row is no longer
+listed; navigation returns home instead of looping to an
+already-decided row. Decision buttons
 name their outcome, including that recording a reviewer
 decision is local and writes nothing to a forge. Kinds
 with no local endpoint (incoming, unknown, held) offer
@@ -51,7 +71,8 @@ reloads.
 A recorded decision removes the item from the home and
 the count drops; the next row becomes the first. The
 item page's next link advances through the list in the
-same order the home rendered.
+same order the home rendered, and the post-decision
+navigation follows that same following-row link.
 
 ## Empty and unhealthy
 
@@ -65,10 +86,16 @@ empty home is not an all-clear and never claims it is.
 
 ## Flow tests
 
-`flow_needs_you_open_item_decide_and_next_advances`,
-`flow_empty_needs_you_state`,
+`flow_needs_you_open_item_decide_and_next_advances`
+(including opening a non-first row and the last row),
+`flow_empty_needs_you_state` (healthy all-clear and
+empty-under-warning not-all-clear),
 `flow_held_escalated_sections_and_counts_agree`,
 `flow_trust_strip_holding_matches_blocked_item_action`,
 `flow_bulk_partial_failure_surfaces_per_item`, and
 `flow_legacy_tab_ids_land_on_sane_pages` in
-`crates/freshcrab-ui/tests/webui.rs`.
+`crates/freshcrab-ui/tests/webui.rs`. The bulk flow test
+pins the bulk script's per-item outcome lines and its
+reload-only-on-full-success conditional as rendered text;
+it does not execute the script in a browser, so script
+execution itself is substring-pinned, not driven.

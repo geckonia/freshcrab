@@ -187,6 +187,7 @@ pub(crate) fn finish_cycle(
     if run.newly_recorded.is_empty()
         && queue.cleanup_last_run() == run.prev_last_run
         && queue.cleanup_backoff() == run.prev_backoff
+        && queue.hygiene_unrecorded() == run.prev_unrecorded
         && queue_clean
         && !mid_cycle_failed
         && !last_cycle_changed

@@ -964,6 +964,21 @@ fn releaser_cap(config: &Config) -> Option<&'static str> {
     }
 }
 
+/// Why hygiene enforcement is held under this config,
+/// naming the holding cause, or `None` when due findings
+/// enforce: the daemon's one enforcement predicate (the
+/// operating gate and the mutations trust together), so
+/// the hygiene section and the trust strip can never read
+/// live while either leg holds deletions.
+fn cleanup_enforcement_holding(config: &Config) -> Option<String> {
+    freshcrab::live_gate::MayAct::resolve(
+        config,
+        &freshcrab::dry_run::DryRun::new(config.dry_run),
+        config.testing,
+    )
+    .cleanup_enforcement_holding()
+}
+
 /// The trust posture strip on every tab: each surface's
 /// trust mode from the per-surface trust config, with a
 /// holding marker on every surface that is not acting
@@ -988,9 +1003,23 @@ fn trust_strip(config: &Config) -> String {
         || maintainer.starts_with("misordered");
     let releaser_trust = TrustMode::from_releaser(config.releaser_mode);
     let cap = releaser_cap(config);
+    // Live with no operating-gate cap still executes
+    // nothing on config alone: each decision needs its
+    // explicit per-invocation --live, so the strip names
+    // that cap and marks the leg holding like every other
+    // capped surface.
     let releaser_label = match (config.releaser_mode.label(), cap) {
         ("live", Some(cap)) => format!("{} (live, capped: {cap})", releaser_trust.label()),
+        ("live", None) => format!(
+            "{} (live, --live required per invocation)",
+            releaser_trust.label()
+        ),
         (label, _) => format!("{} ({label})", releaser_trust.label()),
+    };
+    let mutations_holding = cleanup_enforcement_holding(config);
+    let mutations_label = match &mutations_holding {
+        Some(cause) => format!("{} (held: {cause})", trust.mutations.label()),
+        None => trust.mutations.label().to_string(),
     };
     let surfaces: [(&str, String, bool); 8] = [
         (
@@ -1023,15 +1052,13 @@ fn trust_strip(config: &Config) -> String {
             trust.unknown.label().to_string(),
             trust.unknown != TrustMode::Agent,
         ),
-        (
-            "mutations",
-            trust.mutations.label().to_string(),
-            trust.mutations != TrustMode::Agent,
-        ),
+        ("mutations", mutations_label, mutations_holding.is_some()),
         (
             "releaser",
             releaser_label,
-            config.releaser_mode.label() != "live" || cap.is_some(),
+            // Live uncapped still holds on the
+            // per-invocation --live cap named in the label.
+            true,
         ),
     ];
     let mut out = String::from("<p id=\"trust-strip\">Trust:");
@@ -1125,21 +1152,35 @@ fn system_section_nav(active: Option<&str>) -> String {
 /// A finding inside its grace period is the needs-you
 /// window (fix it or object before enforcement); a due
 /// finding is the auto-fix queue (delete the package or
-/// remove the repository at the next sweep, when the live
-/// gate is open and the notification was delivered). A
-/// finding the recheck no longer qualifies is absent:
-/// absence after a sweep is the cleared state. No sweep
-/// yet is unknown, never clean, and a failed sweep's
-/// backoff is stated beside the findings it froze.
+/// remove the repository at the next sweep, when
+/// enforcement is live and the notification was delivered);
+/// a held finding — an obsolete repository whose target
+/// project 404'd ambiguously — is notified but never
+/// enforced, however old it gets, so it never reads due.
+/// Qualified entries whose notification was not recorded
+/// stand outside the findings and are named with their
+/// count and cause, so an empty list never reads clean
+/// over them. A finding the recheck no longer qualifies
+/// is absent: absence after a sweep is the cleared state.
+/// No sweep yet is unknown, never clean, and a failed
+/// sweep's backoff is stated beside the findings it froze.
 fn render_hygiene_section(snapshot: &QueueSnapshot, config: &Config, now: u64) -> String {
     let hygiene = &snapshot.hygiene;
     let grace = freshcrab::cleanup::CLEANUP_GRACE_SECS;
+    let held = hygiene
+        .findings
+        .iter()
+        .filter(|finding| finding.held_never_enforce)
+        .count();
     let due = hygiene
         .findings
         .iter()
-        .filter(|finding| now.saturating_sub(finding.first_seen_unix) >= grace)
+        .filter(|finding| {
+            !finding.held_never_enforce && now.saturating_sub(finding.first_seen_unix) >= grace
+        })
         .count();
-    let in_grace = hygiene.findings.len() - due;
+    let in_grace = hygiene.findings.len() - due - held;
+    let unrecorded = hygiene.unrecorded_total();
     let mut out = format!("<h2>Hygiene ({})</h2>\n", hygiene.findings.len());
     out.push_str(
         "<p>Checks: obsolete repositories in the maintained devel and home \
@@ -1170,36 +1211,67 @@ fn render_hygiene_section(snapshot: &QueueSnapshot, config: &Config, now: u64) -
             hygiene.failure_count
         ));
     }
+    if unrecorded > 0 {
+        let mut causes: Vec<String> = Vec::new();
+        if hygiene.unrecorded_notifier_disabled > 0 {
+            causes.push(format!(
+                "{} with the notifier disabled (no webhook configured)",
+                hygiene.unrecorded_notifier_disabled
+            ));
+        }
+        if hygiene.unrecorded_notify_suppressed > 0 {
+            causes.push(format!(
+                "{} suppressed by notify trust human",
+                hygiene.unrecorded_notify_suppressed
+            ));
+        }
+        if hygiene.unrecorded_duplicate > 0 {
+            causes.push(format!(
+                "{} duplicate notice(s)",
+                hygiene.unrecorded_duplicate
+            ));
+        }
+        out.push_str(&format!(
+            "<p><mark>Warning</mark> {} qualified finding(s) at the last \
+             completed sweep were not recorded — {} — so they never entered \
+             grace and are not listed below. This is not an all-clear: fix \
+             the notification path and the next sweep records them.</p>\n",
+            unrecorded,
+            causes.join(", ")
+        ));
+    }
     out.push_str(&format!(
         "<p>Flow: a finding is notified, then holds for a {}-day grace \
          period — that window needs you: fix the package or object before \
          it ends. A finding still qualifying after grace is due and \
          auto-fixed at the next sweep (package deleted, repository \
-         removed) when the live gate is open and its notification was \
+         removed) when enforcement is live and its notification was \
          delivered; a failed enforcement keeps the finding for retry. \
-         Each sweep rechecks every finding: one that no longer qualifies \
-         clears and leaves this list, and changed evidence re-qualifies \
-         with a fresh notice and grace period.</p>\n",
+         An obsolete repository whose target project is not found or not \
+         visible to these credentials is ambiguous: it is notified and \
+         held, never auto-fixed, however long it stands. Each sweep \
+         rechecks every finding: one that no longer qualifies clears and \
+         leaves this list, and changed evidence re-qualifies with a fresh \
+         notice and grace period.</p>\n",
         freshcrab::cleanup::CLEANUP_GRACE_DAYS
     ));
-    let enforcement = if config.kill_switch {
-        "held (kill switch)"
-    } else if config.dry_run {
-        "held (dry-run)"
-    } else if config.report_only {
-        "held (report-only)"
-    } else if config.testing {
-        "held (testing)"
-    } else {
-        "live (due findings are enforced at the next sweep)"
+    let enforcement = match cleanup_enforcement_holding(config) {
+        Some(cause) => format!("held ({cause})"),
+        None => "live (due findings are enforced at the next sweep)".to_string(),
     };
     out.push_str(&format!(
         "<p>Enforcement: {enforcement}. {} finding(s) in grace (needs you), \
-         {} due (auto-fix queued).</p>\n",
-        in_grace, due
+         {} due (auto-fix queued), {} held (never auto-fixed), \
+         {} qualified but unrecorded.</p>\n",
+        in_grace, due, held, unrecorded
     ));
     if hygiene.findings.is_empty() {
-        if hygiene.last_run_unix.is_some() && hygiene.failure_count == 0 {
+        if unrecorded > 0 {
+            out.push_str(
+                "<p>No findings recorded. Qualified findings stand unrecorded \
+                 above, so this is not an all-clear.</p>\n",
+            );
+        } else if hygiene.last_run_unix.is_some() && hygiene.failure_count == 0 {
             out.push_str("<p>No findings. The last sweep found nothing still qualifying.</p>\n");
         } else {
             out.push_str(
@@ -1211,7 +1283,9 @@ fn render_hygiene_section(snapshot: &QueueSnapshot, config: &Config, now: u64) -
     }
     out.push_str("<ol>\n");
     for finding in &hygiene.findings {
-        let state = if now.saturating_sub(finding.first_seen_unix) >= grace {
+        let state = if finding.held_never_enforce {
+            "held — ambiguous target, never auto-fixed; needs you to resolve it".to_string()
+        } else if now.saturating_sub(finding.first_seen_unix) >= grace {
             "due — auto-fix queued for the next sweep".to_string()
         } else {
             format!(
@@ -1422,12 +1496,14 @@ fn render_releaser_decision_surface(config: &Config) -> String {
          never forces past open reviews)</li>\n\
          <li><strong>decline</strong> a request in new or review, with a \
          required reason</li>\n\
-         <li><strong>supersede</strong> a request with a newer one that is \
-         not settled against it</li>\n\
+         <li><strong>supersede</strong> a request in new, review, or \
+         declined with a newer one in new, review, or accepted</li>\n\
          <li><strong>rebuild</strong> a package cell with a known build \
-         status in its repository and arch</li>\n</ul>\n\
-         <p>Flow: the request stands in new or review, its required gates \
-         are judged, the mode judges the outcome — disabled refuses, \
+         status in its repository and arch (no request is involved)</li>\n</ul>\n\
+         <p>Flow: the decision's required gates are judged — accept and \
+         decline judge a request in new or review, supersede judges both \
+         requests' states, rebuild judges the package cell — the mode \
+         judges the outcome — disabled refuses, \
          dry-run records a would-do line, live executes only a \
          gate-passing decision — and every judged decision lands in the \
          audit trail below. A failed, unproven, or missing gate refuses \
@@ -3428,18 +3504,22 @@ fn comparison_html(view: &EntryViewDto) -> String {
 
 /// The next awaiting item after this one, for the
 /// next-item link and the post-decision navigation: the
-/// first Needs-you item that is not this page, judged
+/// row following this page in the home's order, judged
 /// against the same present set as the home — orphaned
-/// records included. Batch and unknown items link to
-/// their section, the page that carries them.
+/// records included. The last row has no next, and a
+/// page whose row is no longer listed (already decided)
+/// has none either: navigation returns home instead of
+/// looping back to an earlier, already-decided row.
+/// Batch and unknown items link to their section, the
+/// page that carries them.
 fn next_needs_you(
     snapshot: &QueueSnapshot,
     present: Option<&HashSet<String>>,
     current_href: &str,
 ) -> Option<NeedsYouItem> {
-    needs_you_items(snapshot, present, now_unix())
-        .into_iter()
-        .find(|item| item.href != current_href)
+    let items = needs_you_items(snapshot, present, now_unix());
+    let position = items.iter().position(|item| item.href == current_href)?;
+    items.into_iter().nth(position + 1)
 }
 
 /// Reviewer evidence parity from the record fields:

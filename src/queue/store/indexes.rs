@@ -643,6 +643,7 @@ impl Queue {
             pending_marks: Vec::new(),
             pending_receipts: Vec::new(),
             cleanup_hygiene_first_seen: BTreeMap::new(),
+            cleanup_hygiene_unrecorded: HygieneUnrecorded::default(),
             llm_backend_outage: None,
             llm_outage_packages: std::collections::HashSet::new(),
             last_cycle_dispatch: None,
@@ -788,6 +789,7 @@ impl Queue {
                 pending_marks: Vec::new(),
                 pending_receipts: Vec::new(),
                 cleanup_hygiene_first_seen: BTreeMap::new(),
+                cleanup_hygiene_unrecorded: HygieneUnrecorded::default(),
                 llm_backend_outage: None,
                 llm_outage_packages: std::collections::HashSet::new(),
                 last_cycle_dispatch: None,
@@ -891,6 +893,7 @@ impl Queue {
         self.pending_marks = store.pending_marks;
         self.pending_receipts = store.pending_receipts;
         self.cleanup_hygiene_first_seen = store.cleanup_hygiene_first_seen;
+        self.cleanup_hygiene_unrecorded = store.cleanup_hygiene_unrecorded;
         self.llm_backend_outage = store.llm_backend_outage;
         self.llm_outage_packages = store.llm_outage_packages;
         self.last_cycle_dispatch = store.last_cycle_dispatch;
@@ -2784,6 +2787,7 @@ impl Queue {
             pending_marks: self.pending_marks.clone(),
             pending_receipts: self.pending_receipts.clone(),
             cleanup_hygiene_first_seen: self.cleanup_hygiene_first_seen.clone(),
+            cleanup_hygiene_unrecorded: self.cleanup_hygiene_unrecorded,
             llm_backend_outage: self.llm_backend_outage.clone(),
             llm_outage_packages: self.llm_outage_packages.clone(),
             last_cycle_dispatch: self.last_cycle_dispatch.clone(),
