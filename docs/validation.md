@@ -132,9 +132,12 @@ trail of every action taken or refused.
 ## Releaser
 
 Input: one typed decision from the operator: accept, decline with
-a reason, supersede, or rebuild a named project, package,
-repository, and arch cell. There is no autonomous decision source;
-the role judges and executes operator decisions only.
+a reason, supersede, rebuild a named project, package,
+repository, and arch cell, or a staging-workflow decision —
+stage or unstage a request, accept a staging project, exclude
+or unexclude a request, or register a staging project in a
+workflow. There is no autonomous decision source; the role
+judges and executes operator decisions only.
 
 Steps, in order:
 
@@ -150,16 +153,29 @@ Steps, in order:
    testing each cap `live`, and the capped record names its cap.
 3. Every decision carries required gates, all passing, before it
    may would-do or execute: request state for accept, decline,
-   and supersede; the superseding request's state for supersede;
-   the cell's known build status for rebuild; and, for accept,
-   the gate set of the request's single action (merged-repo
-   inventory for a submit, delete reverse-dependencies for a
-   package delete, existence and grantee checks for add-role and
-   set-bugowner, source and target checks for change-devel).
+   supersede, stage, and exclude; the superseding request's
+   state for supersede; the cell's known build status for
+   rebuild; for accept, the gate set of the request's single
+   action (merged-repo inventory for a submit, delete
+   reverse-dependencies for a package delete, existence and
+   grantee checks for add-role and set-bugowner, source and
+   target checks for change-devel); and, for the staging
+   decisions, the staging target for stage (the staging project
+   exists in the workflow, the request is not already staged
+   there and not excluded), staging membership for unstage,
+   the staging project's status sections for accept-staging
+   (state acceptable, staged requests present, no missing
+   review, building repository, broken package, or missing
+   check, every reported check successful; an absent section
+   is UNJUDGED, never empty), the exclusion state for exclude
+   and unexclude, and the registration state for
+   register-staging (the project exists and is not already a
+   staging project of the workflow).
 4. A request shape the gates cannot judge, or an unreadable
    evidence read, judges UNJUDGED and refuses fail-closed. A
    proven-absent target or a settled request fails its gate.
-   Accept never forces past open reviews.
+   Accept never forces past open reviews and accept-staging
+   never forces past the staging checks.
 5. The outcome — executed, would-do, or refused, with each gate
    verdict — is printed as JSON and recorded in the audit trail.
    Exit 0 is executed or would-do, 1 a recorded refusal, 2 usage.

@@ -213,9 +213,11 @@ incoming_poll: true
 # The releaser role mode: disabled (the default) refuses every
 # release decision, dry-run turns gate-passing typed decisions
 # into would-do lines and writes nothing to the forge, and live
-# executes gate-passing accept, decline, supersede, and
-# rebuild decisions. A config reload may move only toward disabled;
-# enabling a less-safe mode takes a restart.
+# executes gate-passing accept, decline, supersede, rebuild,
+# and staging-workflow (stage, unstage, accept-staging,
+# exclude, unexclude, register-staging) decisions. A config
+# reload may move only toward disabled; enabling a
+# less-safe mode takes a restart.
 # See docs/releaser.md.
 releaser_mode: disabled
 

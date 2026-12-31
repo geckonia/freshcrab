@@ -257,7 +257,7 @@ pub enum Commands {
         package: String,
     },
 
-    /// run one releaser decision (accept, decline, supersede, or rebuild) through its gates and record the outcome in the audit trail beside the queue store; the config releaser_mode governs (disabled refuses, dry-run would-does, live executes gate-passing accept, decline, supersede, and rebuild), and the global dry-run default caps live at dry-run with the shadow audit trail — pass --live before releaser for live execution (--live is a top-level flag, not a releaser flag)
+    /// run one releaser decision (accept, decline, supersede, rebuild, stage, unstage, accept-staging, exclude, unexclude, or register-staging) through its gates and record the outcome in the audit trail beside the queue store; the config releaser_mode governs (disabled refuses, dry-run would-does, live executes a gate-passing decision), and the global dry-run default caps live at dry-run with the shadow audit trail — pass --live before releaser for live execution (--live is a top-level flag, not a releaser flag)
     #[command(args_override_self = true)]
     Releaser {
         /// path to config.yaml (default: config.yaml, or the top-level --config when given before releaser)
@@ -268,15 +268,15 @@ pub enum Commands {
         #[arg(long, value_name = "instance")]
         instance: Option<String>,
 
-        /// the decision: accept, decline, supersede, or rebuild
+        /// the decision: accept, decline, supersede, rebuild, stage, unstage, accept-staging, exclude, unexclude, or register-staging
         #[arg(value_name = "decision")]
         decision: String,
 
-        /// the submit request id (accept, decline, supersede)
+        /// the request id (accept, decline, supersede, stage, unstage, exclude, unexclude)
         #[arg(long, value_name = "id")]
         request: Option<String>,
 
-        /// why the request is declined (decline, required)
+        /// why the request is declined or excluded (decline, exclude; required)
         #[arg(long, value_name = "reason")]
         reason: Option<String>,
 
@@ -299,6 +299,14 @@ pub enum Commands {
         /// the architecture of the cell to rebuild (rebuild)
         #[arg(long, value_name = "arch")]
         arch: Option<String>,
+
+        /// the staging workflow project (stage, unstage, accept-staging, exclude, unexclude, register-staging)
+        #[arg(long = "workflow-project", value_name = "project")]
+        workflow_project: Option<String>,
+
+        /// the staging project (stage, unstage, accept-staging, register-staging)
+        #[arg(long, value_name = "project")]
+        staging: Option<String>,
     },
 
     /// record a human decision on an escalated update-queue item and unpark it: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step; dry-run by default records in the shadow preview, pass --live before decide to write live (--live is a top-level flag, not a decide flag)

@@ -1,6 +1,8 @@
-//! The releaser role: staging accept, decline, supersede, and
-//! rebuild decisions as typed data, judged by named gates and
-//! recorded in an audit trail.
+//! The releaser role: staging accept, decline, supersede,
+//! rebuild, and staging-workflow decisions (stage, unstage,
+//! accept-staging, exclude, unexclude, register-staging) as
+//! typed data, judged by named gates and recorded in an
+//! audit trail.
 //!
 //! The initial version: an operator decision producer
 //! ([`run_decision`], driven by the `releaser` subcommand)
@@ -201,6 +203,60 @@ pub enum ReleaserDecision {
         /// The architecture of the cell to rebuild.
         arch: String,
     },
+    /// Stage a request into a staging project of a staging
+    /// workflow (the select step).
+    Stage {
+        /// The workflow project (`openSUSE:Factory`).
+        workflow_project: String,
+        /// The staging project (`openSUSE:Factory:Staging:A`).
+        staging: String,
+        /// The request id to stage.
+        request: String,
+    },
+    /// Remove a request from a staging project, returning
+    /// it to the workflow backlog (the unselect step).
+    Unstage {
+        /// The workflow project.
+        workflow_project: String,
+        /// The staging project.
+        staging: String,
+        /// The request id to unstage.
+        request: String,
+    },
+    /// Accept a staging project into its workflow project:
+    /// every staged request the server judges acceptable
+    /// lands. Never forced past the staging checks.
+    AcceptStaging {
+        /// The workflow project.
+        workflow_project: String,
+        /// The staging project to accept.
+        staging: String,
+    },
+    /// Exclude a request from a staging workflow backlog,
+    /// with the recorded reason.
+    Exclude {
+        /// The workflow project.
+        workflow_project: String,
+        /// The request id to exclude.
+        request: String,
+        /// Why it is excluded; required, like a decline.
+        reason: String,
+    },
+    /// Return an excluded request to the workflow backlog.
+    Unexclude {
+        /// The workflow project.
+        workflow_project: String,
+        /// The request id to unexclude.
+        request: String,
+    },
+    /// Register an existing project as a staging project
+    /// of a staging workflow.
+    RegisterStaging {
+        /// The workflow project.
+        workflow_project: String,
+        /// The project to register as staging.
+        staging: String,
+    },
 }
 
 /// Shape bounds for decision and gate fields: generous for
@@ -230,13 +286,20 @@ impl ReleaserDecision {
             ReleaserDecision::Decline { .. } => "decline",
             ReleaserDecision::Supersede { .. } => "supersede",
             ReleaserDecision::Rebuild { .. } => "rebuild",
+            ReleaserDecision::Stage { .. } => "stage",
+            ReleaserDecision::Unstage { .. } => "unstage",
+            ReleaserDecision::AcceptStaging { .. } => "accept-staging",
+            ReleaserDecision::Exclude { .. } => "exclude",
+            ReleaserDecision::Unexclude { .. } => "unexclude",
+            ReleaserDecision::RegisterStaging { .. } => "register-staging",
         }
     }
 
     /// Refuse decision data no forge could act on: an
     /// empty or whitespace-bearing id, a self-supersede,
-    /// or a decline with no reason. Control and format
-    /// characters (Unicode Cf — bidi overrides, zero-width)
+    /// a staging decision naming its workflow project as
+    /// the staging project, or a decline with no reason.
+    /// Control and format characters (Unicode Cf — bidi overrides, zero-width)
     /// refuse everywhere, so a decision can never forge
     /// lines in a log or status view or visually spoof its
     /// target, and field lengths are bounded so a would-do
@@ -300,6 +363,72 @@ impl ReleaserDecision {
                 id("repository", repository)?;
                 id("arch", arch)
             }
+            ReleaserDecision::Stage {
+                workflow_project,
+                staging,
+                request,
+            }
+            | ReleaserDecision::Unstage {
+                workflow_project,
+                staging,
+                request,
+            } => {
+                id("workflow_project", workflow_project)?;
+                id("staging", staging)?;
+                id("request", request)?;
+                if workflow_project == staging {
+                    return invalid(
+                        "the staging project must not be the workflow project itself".to_string(),
+                    );
+                }
+                Ok(())
+            }
+            ReleaserDecision::AcceptStaging {
+                workflow_project,
+                staging,
+            }
+            | ReleaserDecision::RegisterStaging {
+                workflow_project,
+                staging,
+            } => {
+                id("workflow_project", workflow_project)?;
+                id("staging", staging)?;
+                if workflow_project == staging {
+                    return invalid(
+                        "the staging project must not be the workflow project itself".to_string(),
+                    );
+                }
+                Ok(())
+            }
+            ReleaserDecision::Exclude {
+                workflow_project,
+                request,
+                reason,
+            } => {
+                id("workflow_project", workflow_project)?;
+                id("request", request)?;
+                if reason.trim().is_empty() {
+                    return invalid("exclude reason must not be empty".to_string());
+                }
+                if reason.chars().count() > MAX_TEXT_CHARS {
+                    return invalid(format!(
+                        "exclude reason must be at most {MAX_TEXT_CHARS} characters"
+                    ));
+                }
+                if has_control_or_format(reason) {
+                    return invalid(
+                        "exclude reason must not contain control or format characters".to_string(),
+                    );
+                }
+                Ok(())
+            }
+            ReleaserDecision::Unexclude {
+                workflow_project,
+                request,
+            } => {
+                id("workflow_project", workflow_project)?;
+                id("request", request)
+            }
         }
     }
 
@@ -332,6 +461,44 @@ impl ReleaserDecision {
             } => {
                 format!("releaser would rebuild {package} in {project} ({repository}/{arch})")
             }
+            ReleaserDecision::Stage {
+                workflow_project,
+                staging,
+                request,
+            } => format!(
+                "releaser would stage request {request} into {staging} of {workflow_project}"
+            ),
+            ReleaserDecision::Unstage {
+                workflow_project,
+                staging,
+                request,
+            } => format!(
+                "releaser would remove request {request} from staging {staging} of {workflow_project}"
+            ),
+            ReleaserDecision::AcceptStaging {
+                workflow_project,
+                staging,
+            } => format!("releaser would accept staging {staging} into {workflow_project}"),
+            ReleaserDecision::Exclude {
+                workflow_project,
+                request,
+                reason,
+            } => format!(
+                "releaser would exclude request {request} from the {workflow_project} staging backlog: {}",
+                reason.trim()
+            ),
+            ReleaserDecision::Unexclude {
+                workflow_project,
+                request,
+            } => format!(
+                "releaser would return excluded request {request} to the {workflow_project} staging backlog"
+            ),
+            ReleaserDecision::RegisterStaging {
+                workflow_project,
+                staging,
+            } => format!(
+                "releaser would register {staging} as a staging project of {workflow_project}"
+            ),
         }
     }
 }
@@ -361,6 +528,42 @@ impl ReleaserDecision {
             } => {
                 format!("releaser rebuilt {package} in {project} ({repository}/{arch})")
             }
+            ReleaserDecision::Stage {
+                workflow_project,
+                staging,
+                request,
+            } => format!("releaser staged request {request} into {staging} of {workflow_project}"),
+            ReleaserDecision::Unstage {
+                workflow_project,
+                staging,
+                request,
+            } => format!(
+                "releaser removed request {request} from staging {staging} of {workflow_project}"
+            ),
+            ReleaserDecision::AcceptStaging {
+                workflow_project,
+                staging,
+            } => format!("releaser accepted staging {staging} into {workflow_project}"),
+            ReleaserDecision::Exclude {
+                workflow_project,
+                request,
+                reason,
+            } => format!(
+                "releaser excluded request {request} from the {workflow_project} staging backlog: {}",
+                reason.trim()
+            ),
+            ReleaserDecision::Unexclude {
+                workflow_project,
+                request,
+            } => format!(
+                "releaser returned excluded request {request} to the {workflow_project} staging backlog"
+            ),
+            ReleaserDecision::RegisterStaging {
+                workflow_project,
+                staging,
+            } => {
+                format!("releaser registered {staging} as a staging project of {workflow_project}")
+            }
         }
     }
 
@@ -382,6 +585,12 @@ impl ReleaserDecision {
             ReleaserDecision::Decline { .. } => &DECLINE_REQUIRED_GATE_SETS,
             ReleaserDecision::Supersede { .. } => &SUPERSEDE_REQUIRED_GATE_SETS,
             ReleaserDecision::Rebuild { .. } => &REBUILD_REQUIRED_GATE_SETS,
+            ReleaserDecision::Stage { .. } => &STAGE_REQUIRED_GATE_SETS,
+            ReleaserDecision::Unstage { .. } => &UNSTAGE_REQUIRED_GATE_SETS,
+            ReleaserDecision::AcceptStaging { .. } => &ACCEPT_STAGING_REQUIRED_GATE_SETS,
+            ReleaserDecision::Exclude { .. } => &EXCLUDE_REQUIRED_GATE_SETS,
+            ReleaserDecision::Unexclude { .. } => &UNEXCLUDE_REQUIRED_GATE_SETS,
+            ReleaserDecision::RegisterStaging { .. } => &REGISTER_STAGING_REQUIRED_GATE_SETS,
         }
     }
 }
@@ -403,8 +612,10 @@ pub fn operator_decision(
     package: Option<&str>,
     repository: Option<&str>,
     arch: Option<&str>,
+    workflow_project: Option<&str>,
+    staging: Option<&str>,
 ) -> Result<ReleaserDecision, String> {
-    let fields: [(&str, Option<&str>); 7] = [
+    let fields: [(&str, Option<&str>); 9] = [
         ("--request", request),
         ("--reason", reason),
         ("--by", superseded_by),
@@ -412,15 +623,21 @@ pub fn operator_decision(
         ("--package", package),
         ("--repository", repository),
         ("--arch", arch),
+        ("--workflow-project", workflow_project),
+        ("--staging", staging),
     ];
     let required: &[&str] = match kind {
         "accept" => &["--request"],
         "decline" => &["--request", "--reason"],
         "supersede" => &["--request", "--by"],
         "rebuild" => &["--project", "--package", "--repository", "--arch"],
+        "stage" | "unstage" => &["--workflow-project", "--staging", "--request"],
+        "accept-staging" | "register-staging" => &["--workflow-project", "--staging"],
+        "exclude" => &["--workflow-project", "--request", "--reason"],
+        "unexclude" => &["--workflow-project", "--request"],
         other => {
             return Err(format!(
-                "unknown releaser decision {other:?}: expected accept, decline, supersede, or rebuild"
+                "unknown releaser decision {other:?}: expected accept, decline, supersede, rebuild, stage, unstage, accept-staging, exclude, unexclude, or register-staging"
             ));
         }
     };
@@ -444,11 +661,38 @@ pub fn operator_decision(
             request: request.expect("required checked").to_string(),
             superseded_by: superseded_by.expect("required checked").to_string(),
         },
-        _ => ReleaserDecision::Rebuild {
+        "rebuild" => ReleaserDecision::Rebuild {
             project: project.expect("required checked").to_string(),
             package: package.expect("required checked").to_string(),
             repository: repository.expect("required checked").to_string(),
             arch: arch.expect("required checked").to_string(),
+        },
+        "stage" => ReleaserDecision::Stage {
+            workflow_project: workflow_project.expect("required checked").to_string(),
+            staging: staging.expect("required checked").to_string(),
+            request: request.expect("required checked").to_string(),
+        },
+        "unstage" => ReleaserDecision::Unstage {
+            workflow_project: workflow_project.expect("required checked").to_string(),
+            staging: staging.expect("required checked").to_string(),
+            request: request.expect("required checked").to_string(),
+        },
+        "accept-staging" => ReleaserDecision::AcceptStaging {
+            workflow_project: workflow_project.expect("required checked").to_string(),
+            staging: staging.expect("required checked").to_string(),
+        },
+        "exclude" => ReleaserDecision::Exclude {
+            workflow_project: workflow_project.expect("required checked").to_string(),
+            request: request.expect("required checked").to_string(),
+            reason: reason.expect("required checked").to_string(),
+        },
+        "unexclude" => ReleaserDecision::Unexclude {
+            workflow_project: workflow_project.expect("required checked").to_string(),
+            request: request.expect("required checked").to_string(),
+        },
+        _ => ReleaserDecision::RegisterStaging {
+            workflow_project: workflow_project.expect("required checked").to_string(),
+            staging: staging.expect("required checked").to_string(),
         },
     };
     decision.validate().map_err(|refusal| refusal.to_string())?;
@@ -725,6 +969,22 @@ const SUPERSEDE_REQUIRED_GATES: [&str; 2] = ["request-state", "superseding-reque
 const SUPERSEDE_REQUIRED_GATE_SETS: [&[&str]; 1] = [&SUPERSEDE_REQUIRED_GATES];
 const REBUILD_REQUIRED_GATES: [&str; 1] = ["rebuild-target"];
 const REBUILD_REQUIRED_GATE_SETS: [&[&str]; 1] = [&REBUILD_REQUIRED_GATES];
+/// Staging-workflow gate sets: the forge states each
+/// verdict from the typed staging reads (request state,
+/// staging status sections, exclusion list), normalized
+/// to exactly the required set like the accept gates.
+pub(crate) const STAGE_REQUIRED_GATES: [&str; 2] = ["request-state", "staging-target"];
+const STAGE_REQUIRED_GATE_SETS: [&[&str]; 1] = [&STAGE_REQUIRED_GATES];
+pub(crate) const UNSTAGE_REQUIRED_GATES: [&str; 1] = ["staging-membership"];
+const UNSTAGE_REQUIRED_GATE_SETS: [&[&str]; 1] = [&UNSTAGE_REQUIRED_GATES];
+pub(crate) const ACCEPT_STAGING_REQUIRED_GATES: [&str; 1] = ["staging-acceptable"];
+const ACCEPT_STAGING_REQUIRED_GATE_SETS: [&[&str]; 1] = [&ACCEPT_STAGING_REQUIRED_GATES];
+pub(crate) const EXCLUDE_REQUIRED_GATES: [&str; 2] = ["request-state", "staging-exclusion"];
+const EXCLUDE_REQUIRED_GATE_SETS: [&[&str]; 1] = [&EXCLUDE_REQUIRED_GATES];
+pub(crate) const UNEXCLUDE_REQUIRED_GATES: [&str; 1] = ["staging-exclusion"];
+const UNEXCLUDE_REQUIRED_GATE_SETS: [&[&str]; 1] = [&UNEXCLUDE_REQUIRED_GATES];
+pub(crate) const REGISTER_STAGING_REQUIRED_GATES: [&str; 1] = ["staging-registration"];
+const REGISTER_STAGING_REQUIRED_GATE_SETS: [&[&str]; 1] = [&REGISTER_STAGING_REQUIRED_GATES];
 
 /// One gate's verdict on a decision, as recorded in the
 /// audit trail. [`judge_gates`] produces the verdicts for
@@ -1254,6 +1514,16 @@ pub trait ReleaserForge {
     /// mixed-shape gate judges UNJUDGED, never a pass the
     /// forge did not state.
     fn accept_gates(&self, request: &str) -> Vec<GateVerdict>;
+    /// The staging-workflow gate verdicts for a staging
+    /// decision (stage, unstage, accept-staging, exclude,
+    /// unexclude, register-staging), judged from the typed
+    /// staging reads: request state, the staging project's
+    /// status sections, and the exclusion list. A read the
+    /// gates cannot judge states its gates UNJUDGED;
+    /// [`judge_gates`] normalizes to exactly the required
+    /// set, so a missing, duplicated, or unknown gate
+    /// judges UNJUDGED, never a pass.
+    fn staging_gates(&self, decision: &ReleaserDecision) -> Vec<GateVerdict>;
     /// Execute a gate-passing decision on the forge.
     fn execute_decision(&self, decision: &ReleaserDecision) -> Result<(), String>;
 }
@@ -1446,6 +1716,54 @@ pub fn judge_gates(
             };
             vec![gate]
         }
+        ReleaserDecision::Stage { .. }
+        | ReleaserDecision::Unstage { .. }
+        | ReleaserDecision::AcceptStaging { .. }
+        | ReleaserDecision::Exclude { .. }
+        | ReleaserDecision::Unexclude { .. }
+        | ReleaserDecision::RegisterStaging { .. } => {
+            let required = decision.required_gate_sets()[0];
+            let stated = forge.map(|forge| forge.staging_gates(decision));
+            let unknown_stated = stated
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|verdict| !required.contains(&verdict.gate.as_str()));
+            required
+                .iter()
+                .copied()
+                .map(|gate| {
+                    let matches: Vec<&GateVerdict> = stated
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .filter(|verdict| verdict.gate == gate)
+                        .collect();
+                    match matches.as_slice() {
+                        _ if unknown_stated => verdict(
+                            gate,
+                            GateVerdictKind::Unjudged,
+                            "forge stated an unknown staging gate verdict".to_string(),
+                        ),
+                        [only] => (*only).clone(),
+                        [] => verdict(
+                            gate,
+                            GateVerdictKind::Unjudged,
+                            if forge.is_none() {
+                                "staging evidence not read: no forge contact".to_string()
+                            } else {
+                                "forge stated no verdict for this gate".to_string()
+                            },
+                        ),
+                        _ => verdict(
+                            gate,
+                            GateVerdictKind::Unjudged,
+                            "forge stated duplicate verdicts for this gate".to_string(),
+                        ),
+                    }
+                })
+                .collect()
+        }
     }
 }
 
@@ -1618,9 +1936,10 @@ pub fn execution_wording(mode: ReleaserMode) -> &'static str {
         ReleaserMode::Disabled => "refused (role disabled)",
         ReleaserMode::DryRun => "dry-run only (would-do, no writes)",
         ReleaserMode::Live => {
-            "live (gate-passing accept, decline, supersede, rebuild execute \
-             unless capped: kill switch refuses; global dry-run or missing \
-             `--live`, report-only, and testing cap at dry-run)"
+            "live (gate-passing accept, decline, supersede, rebuild, stage, \
+             unstage, accept-staging, exclude, unexclude, register-staging \
+             execute unless capped: kill switch refuses; global dry-run or \
+             missing `--live`, report-only, and testing cap at dry-run)"
         }
     }
 }
@@ -1632,7 +1951,7 @@ pub fn execution_wording(mode: ReleaserMode) -> &'static str {
 pub fn status_section(mode: ReleaserMode) -> String {
     let execution = execution_wording(mode);
     format!(
-        "== releaser ==\nrole: {}\nmode: {}\nexecution: {execution}\ndecisions: accept, decline, supersede, rebuild (typed, gate-bound, audited)\n",
+        "== releaser ==\nrole: {}\nmode: {}\nexecution: {execution}\ndecisions: accept, decline, supersede, rebuild, stage, unstage, accept-staging, exclude, unexclude, register-staging (typed, gate-bound, audited)\n",
         Role::Releaser.label(),
         mode.label(),
     )
@@ -1811,6 +2130,59 @@ mod tests {
                     mode.label()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn staging_decisions_refuse_the_workflow_project_itself() {
+        // Every staging shape naming the workflow project as
+        // its own staging project refuses in validate, before
+        // any gate or forge read: a self-registration would
+        // otherwise pass its gate (the project exists and is
+        // not listed) and reach the forge malformed.
+        let self_staging = vec![
+            ReleaserDecision::Stage {
+                workflow_project: "openSUSE:Factory".to_string(),
+                staging: "openSUSE:Factory".to_string(),
+                request: "123".to_string(),
+            },
+            ReleaserDecision::Unstage {
+                workflow_project: "openSUSE:Factory".to_string(),
+                staging: "openSUSE:Factory".to_string(),
+                request: "123".to_string(),
+            },
+            ReleaserDecision::AcceptStaging {
+                workflow_project: "openSUSE:Factory".to_string(),
+                staging: "openSUSE:Factory".to_string(),
+            },
+            ReleaserDecision::RegisterStaging {
+                workflow_project: "openSUSE:Factory".to_string(),
+                staging: "openSUSE:Factory".to_string(),
+            },
+        ];
+        for decision in &self_staging {
+            assert!(
+                matches!(
+                    decision.validate(),
+                    Err(ReleaserRefusal::Invalid(detail))
+                        if detail.contains("must not be the workflow project itself")
+                ),
+                "{decision:?} must refuse as self-staging"
+            );
+        }
+        // Distinct workflow and staging projects validate.
+        for decision in [
+            ReleaserDecision::Stage {
+                workflow_project: "openSUSE:Factory".to_string(),
+                staging: "openSUSE:Factory:Staging:A".to_string(),
+                request: "123".to_string(),
+            },
+            ReleaserDecision::RegisterStaging {
+                workflow_project: "openSUSE:Factory".to_string(),
+                staging: "openSUSE:Factory:Staging:A".to_string(),
+            },
+        ] {
+            assert!(decision.validate().is_ok(), "{decision:?} must validate");
         }
     }
 
@@ -2484,6 +2856,7 @@ mod tests {
         executed: std::cell::RefCell<Vec<String>>,
         execute_error: Option<String>,
         accept: Vec<GateVerdict>,
+        staging: Vec<GateVerdict>,
         reads: std::cell::Cell<usize>,
     }
 
@@ -2508,6 +2881,10 @@ mod tests {
         fn accept_gates(&self, _request: &str) -> Vec<GateVerdict> {
             self.reads.set(self.reads.get() + 1);
             self.accept.clone()
+        }
+        fn staging_gates(&self, _decision: &ReleaserDecision) -> Vec<GateVerdict> {
+            self.reads.set(self.reads.get() + 1);
+            self.staging.clone()
         }
         fn execute_decision(&self, decision: &ReleaserDecision) -> Result<(), String> {
             if let Some(error) = &self.execute_error {
@@ -3001,17 +3378,44 @@ mod tests {
 
     #[test]
     fn operator_decision_requires_exactly_its_fields() {
-        assert!(operator_decision("accept", Some("1"), None, None, None, None, None, None).is_ok());
         assert!(
-            operator_decision("decline", Some("1"), None, None, None, None, None, None)
-                .unwrap_err()
-                .contains("--reason")
+            operator_decision(
+                "accept",
+                Some("1"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            )
+            .is_ok()
+        );
+        assert!(
+            operator_decision(
+                "decline",
+                Some("1"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            )
+            .unwrap_err()
+            .contains("--reason")
         );
         assert!(
             operator_decision(
                 "accept",
                 Some("1"),
                 Some("why"),
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -3030,15 +3434,76 @@ mod tests {
                 Some("p"),
                 Some("foo"),
                 None,
+                None,
+                None,
                 None
             )
             .unwrap_err()
             .contains("--repository")
         );
         assert!(
-            operator_decision("merge", Some("1"), None, None, None, None, None, None)
-                .unwrap_err()
-                .contains("unknown releaser decision")
+            operator_decision(
+                "merge",
+                Some("1"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            )
+            .unwrap_err()
+            .contains("unknown releaser decision")
+        );
+        // Staging decisions require exactly their fields.
+        assert!(matches!(
+            operator_decision(
+                "accept-staging",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("openSUSE:Factory"),
+                Some("openSUSE:Factory:Staging:A")
+            ),
+            Ok(ReleaserDecision::AcceptStaging { .. })
+        ));
+        assert!(
+            operator_decision(
+                "stage",
+                Some("1"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("openSUSE:Factory"),
+                None
+            )
+            .unwrap_err()
+            .contains("--staging")
+        );
+        assert!(
+            operator_decision(
+                "exclude",
+                Some("1"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("openSUSE:Factory"),
+                None
+            )
+            .unwrap_err()
+            .contains("--reason")
         );
         // The global dry-run boundary caps live only.
         assert_eq!(ReleaserMode::Live.effective(true), ReleaserMode::DryRun);

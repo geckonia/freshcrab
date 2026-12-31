@@ -969,11 +969,13 @@ pub struct Config {
     /// by default, dry-run turns gate-passing typed
     /// decisions into would-do lines and writes nothing to
     /// the forge, and live executes gate-passing accept,
-    /// decline, supersede, and rebuild decisions (see
-    /// `crate::releaser` and `docs/releaser.md`). A config
-    /// reload may move only toward disabled; enabling a
-    /// less-safe mode takes a restart or the audited
-    /// loopback operator switch (see `ModeBoundary`).
+    /// decline, supersede, rebuild, and staging-workflow
+    /// (stage, unstage, accept-staging, exclude, unexclude,
+    /// register-staging) decisions (see `crate::releaser`
+    /// and `docs/releaser.md`). A config reload may move
+    /// only toward disabled; enabling a less-safe mode
+    /// takes a restart or the audited loopback operator
+    /// switch (see `ModeBoundary`).
     pub releaser_mode: ReleaserMode,
     /// The `trust:` section: per-surface agent/audit/human
     /// (see `docs/review-queue.md`). `trust.releaser`

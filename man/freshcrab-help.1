@@ -22,7 +22,7 @@ freshcrab\-help\-clear\-backoff(1)
 clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry\-run by default writes the shadow preview; pass \-\-live before clear\-backoff to write live (\-\-live is a top\-level flag, not a clear\-backoff flag)
 .TP
 freshcrab\-help\-releaser(1)
-run one releaser decision (accept, decline, supersede, or rebuild) through its gates and record the outcome in the audit trail beside the queue store; the config releaser_mode governs (disabled refuses, dry\-run would\-does, live executes gate\-passing accept, decline, supersede, and rebuild), and the global dry\-run default caps live at dry\-run with the shadow audit trail — pass \-\-live before releaser for live execution (\-\-live is a top\-level flag, not a releaser flag)
+run one releaser decision (accept, decline, supersede, rebuild, stage, unstage, accept\-staging, exclude, unexclude, or register\-staging) through its gates and record the outcome in the audit trail beside the queue store; the config releaser_mode governs (disabled refuses, dry\-run would\-does, live executes a gate\-passing decision), and the global dry\-run default caps live at dry\-run with the shadow audit trail — pass \-\-live before releaser for live execution (\-\-live is a top\-level flag, not a releaser flag)
 .TP
 freshcrab\-help\-decide(1)
 record a human decision on an escalated update\-queue item and unpark it: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step; dry\-run by default records in the shadow preview, pass \-\-live before decide to write live (\-\-live is a top\-level flag, not a decide flag)

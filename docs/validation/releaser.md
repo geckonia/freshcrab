@@ -28,12 +28,30 @@ gates judge it under the configured mode:
 - supersede a request in new, review, or declined with a
   newer one in new, review, or accepted;
 - rebuild a package cell with a known build status in
-  its repository and arch; no request is involved.
+  its repository and arch; no request is involved;
+- stage a request in new or review into a staging project
+  that exists in the workflow, where it is not already
+  staged and not excluded from the backlog;
+- unstage a request staged in the named staging project;
+- accept-staging a staging project whose status sections
+  judge it acceptable: state acceptable, staged requests
+  present, no missing review, building repository, broken
+  package, or missing check, and every reported check
+  successful; an absent section is UNJUDGED, never empty,
+  and the accept is never forced past the staging checks;
+- exclude a request in new or review that is not already
+  excluded, with a required recorded reason;
+- unexclude a currently excluded request;
+- register-staging a project that exists and is not
+  already a staging project of the workflow.
 
 Flow: the decision's required gates are judged — accept
 and decline judge a request in new or review, supersede
 judges both requests' states, rebuild judges the package
-cell — the mode judges the outcome — disabled
+cell, and the staging decisions judge request state,
+staging target and membership, the staging project's
+status sections, exclusion state, and registration state
+as listed above — the mode judges the outcome — disabled
 refuses with no forge contact, dry-run records a would-do
 line and writes nothing, live executes only a
 gate-passing decision — and every judged decision lands
@@ -44,12 +62,14 @@ only write on the page is the loopback-only mode switch,
 which persists the mode and is audit-logged; a remote
 caller sees the state and the reason, never the form.
 
-Submit accept judges openSUSE:Factory targets. A submit
-to another target refuses UNJUDGED: target-repository
-derivation is not wired, so non-Factory staging is not
-judged and no accept is offered for it.
-The section states this refusal honestly instead of
-presenting a staging surface that cannot judge. No
+Submit accept judges the derived landing cell: a
+Factory target keeps its staging derivation, another
+target derives its landing repository from its project
+meta (judged-arch repositories, download-only ones
+excluded, grouped by repository identity: exactly one
+identity, or the single `standard` among several
+identities), and an ambiguous or
+unreadable derivation refuses UNJUDGED naming why. No
 external staging normalisation is assumed — the dimstar
 staging shape is not a precondition; the gates judge the
 request as served.

@@ -205,6 +205,110 @@ impl<'a> SshObsClient<'a> {
     ) -> Result<geectl::obs::ProjectMeta, geectl::error::GeectlError> {
         crate::error::guarded_geectl(|| self.inner.project_meta(project))
     }
+    /// Guarded staging-workflow wrappers over geectl's
+    /// typed staging surface: the releaser staging
+    /// decisions judge and execute through these, never
+    /// the raw client.
+    pub fn staging_project(
+        &self,
+        workflow_project: &str,
+        staging: &str,
+    ) -> Result<geectl::obs::StagingProject, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner.staging_project(
+                workflow_project,
+                staging,
+                geectl::obs::StagingReadOptions::default(),
+            )
+        })
+    }
+    pub fn list_staging_projects(
+        &self,
+        workflow_project: &str,
+    ) -> Result<Vec<geectl::obs::StagingProject>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner
+                .list_staging_projects(workflow_project, geectl::obs::StagingReadOptions::default())
+        })
+    }
+    pub fn excluded_requests(
+        &self,
+        workflow_project: &str,
+    ) -> Result<Vec<geectl::obs::ExcludedRequest>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.excluded_requests(workflow_project))
+    }
+    pub fn stage_request(
+        &self,
+        workflow_project: &str,
+        staging: &str,
+        request: u64,
+        dry_run: &geectl::obs::DryRun,
+    ) -> Result<(), geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner
+                .stage_request(workflow_project, staging, request, false, dry_run)
+        })
+    }
+    pub fn unstage_request(
+        &self,
+        workflow_project: &str,
+        staging: &str,
+        request: u64,
+        dry_run: &geectl::obs::DryRun,
+    ) -> Result<(), geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner
+                .unstage_request(workflow_project, staging, request, dry_run)
+        })
+    }
+    pub fn accept_staging_project(
+        &self,
+        workflow_project: &str,
+        staging: &str,
+        dry_run: &geectl::obs::DryRun,
+    ) -> Result<(), geectl::error::GeectlError> {
+        // Never forced: the staging gates judge
+        // acceptability, and the server refuses a staging
+        // it does not judge acceptable.
+        crate::error::guarded_geectl(|| {
+            self.inner
+                .accept_staging_project(workflow_project, staging, false, dry_run)
+        })
+    }
+    pub fn register_staging_project(
+        &self,
+        workflow_project: &str,
+        staging: &str,
+        dry_run: &geectl::obs::DryRun,
+    ) -> Result<(), geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner
+                .register_staging_project(workflow_project, staging, dry_run)
+        })
+    }
+    pub fn exclude_request(
+        &self,
+        workflow_project: &str,
+        request: u64,
+        description: &str,
+        dry_run: &geectl::obs::DryRun,
+    ) -> Result<(), geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner
+                .exclude_request(workflow_project, request, description, dry_run)
+        })
+    }
+    pub fn unexclude_request(
+        &self,
+        workflow_project: &str,
+        request: u64,
+        dry_run: &geectl::obs::DryRun,
+    ) -> Result<(), geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.inner
+                .unexclude_request(workflow_project, request, dry_run)
+        })
+    }
     pub fn list_files(
         &self,
         project: &str,
@@ -1064,6 +1168,7 @@ fn submit_accept_verdicts(
 fn duplicated_accept_outcome(
     candidate: &crate::duplicated_binaries::CandidateBinaries,
     target_project: &str,
+    target_repository: &str,
     target_package: &str,
     mut search: impl FnMut(
         &str,
@@ -1092,7 +1197,7 @@ fn duplicated_accept_outcome(
             Err(error) => {
                 partial = true;
                 failures.push(format!(
-                    "published-binary search for {name} in {target_project}/standard failed ({error})"
+                    "published-binary search for {name} in {target_project}/{target_repository} failed ({error})"
                 ));
                 if error.kind() == ErrorKind::AuthFailed {
                     break;
@@ -1122,7 +1227,8 @@ fn duplicated_accept_outcome(
 
 /// Judge build cycles for an accept: the target graph with
 /// the candidate entry substituted, on one arch, never
-/// pooled. The judged cell is `standard`/`x86_64` where a
+/// pooled. The judged cell is the derived landing
+/// repository on `x86_64` where a
 /// non-empty target graph is readable there — that graph
 /// stands even when the candidate entry cannot be read, so
 /// the failure stays Unknown. Only when no non-empty
@@ -1138,6 +1244,7 @@ fn build_cycles_accept_outcome(
     source_project: &str,
     source_package: &str,
     target_project: &str,
+    target_repository: &str,
     target_package: &str,
     allowlist: &[Vec<String>],
     mut read: impl FnMut(
@@ -1149,13 +1256,13 @@ fn build_cycles_accept_outcome(
 ) -> crate::gates::CheckOutcome {
     use crate::gates::CheckOutcome;
     let judge_arch = |arch: &str, read: &mut BuildDepsRead<'_>| -> (CheckOutcome, bool) {
-        let graph = match read(target_project, "standard", arch, None) {
+        let graph = match read(target_project, target_repository, arch, None) {
             Ok(graph) if !graph.is_empty() => graph,
             Ok(_) => {
                 return (
                     CheckOutcome::Unknown {
                         reason: format!(
-                            "target build graph unreadable: {target_project}/standard/{arch} graph is empty"
+                            "target build graph unreadable: {target_project}/{target_repository}/{arch} graph is empty"
                         ),
                     },
                     false,
@@ -1173,7 +1280,48 @@ fn build_cycles_accept_outcome(
         };
         let mut entry = None;
         let mut last_error = None;
-        for repository in ["openSUSE_Factory", "openSUSE_Tumbleweed", "standard"] {
+        // Candidate evidence binds to the landing identity:
+        // identity-matching spellings first, then the
+        // unscoped same-name shape a branch copy carries.
+        // A wrong-arm parity entry never substitutes for
+        // the landing cell, so a Leap target reads the
+        // candidate's Leap entry even when its Factory
+        // entry answers first.
+        let specified = crate::scope::specified_repository(target_project);
+        let mut spellings: Vec<&str> = vec![
+            target_repository,
+            "openSUSE_Factory",
+            "openSUSE_Tumbleweed",
+            "16.0",
+            "openSUSE_Leap_16.0",
+            "standard",
+        ];
+        if !spellings.contains(&specified.as_str()) {
+            spellings.push(&specified);
+        }
+        let mut candidate_repositories: Vec<(u8, &str)> = Vec::new();
+        for repository in spellings {
+            if candidate_repositories
+                .iter()
+                .any(|(_, seen)| *seen == repository)
+            {
+                continue;
+            }
+            if let Some(rank) = candidate_evidence_rank(
+                source_project,
+                repository,
+                target_project,
+                target_repository,
+            ) {
+                candidate_repositories.push((rank, repository));
+            }
+        }
+        candidate_repositories.sort_by_key(|(rank, _)| *rank);
+        let candidate_repositories: Vec<&str> = candidate_repositories
+            .into_iter()
+            .map(|(_, repository)| repository)
+            .collect();
+        for repository in candidate_repositories {
             match read(source_project, repository, arch, Some(source_package)) {
                 Ok(entries) => {
                     let mut matching = entries
@@ -1246,6 +1394,180 @@ fn build_cycles_accept_outcome(
     }
     let (fallback, fallback_stands) = judge_arch("aarch64", &mut read);
     if fallback_stands { fallback } else { primary }
+}
+
+/// How candidate evidence in `candidate_repository` of
+/// `source_project` binds to the landing cell
+/// `target_project`/`target_repository`: `Some(0)` when
+/// the repository identities match (every spelling of one
+/// judged arm, a specified repository beside its release
+/// project's `standard`, a custom name beside itself),
+/// `Some(1)` for the unscoped same-name shape a branch
+/// copy carries (the candidate repository is named as the
+/// landing repository and belongs to no judged arm), and
+/// `None` otherwise. A wrong-arm parity cell and a
+/// differently-named unscoped cell never substitute for
+/// landing-cell evidence: judging them against the
+/// landing repository could pass a cell that never built
+/// there. The one binding rule the build-cycle candidate
+/// entry and the installcheck mappings share.
+fn candidate_evidence_rank(
+    source_project: &str,
+    candidate_repository: &str,
+    target_project: &str,
+    target_repository: &str,
+) -> Option<u8> {
+    if crate::scope::repository_identity(source_project, candidate_repository)
+        == crate::scope::repository_identity(target_project, target_repository)
+    {
+        return Some(0);
+    }
+    if crate::scope::repository_arm(source_project, candidate_repository).is_none()
+        && candidate_repository.eq_ignore_ascii_case(target_repository)
+    {
+        return Some(1);
+    }
+    None
+}
+
+/// Derive the landing repository of a non-Factory submit
+/// target from its project meta: the repositories carrying
+/// a judged arch (x86_64/aarch64) are the candidates,
+/// download-only repositories (downloads with no rebuild
+/// paths) excluded — they mirror another cell and build
+/// nothing here. Candidates group by
+/// [`crate::scope::repository_identity`], so every spelling
+/// of one repository (`openSUSE_Tumbleweed` beside
+/// `openSUSE_Factory`, `Standard` beside `standard`) is one
+/// candidate, read under the exact `standard` spelling when
+/// the group carries it, else its first spelling. Exactly
+/// one identity is the landing repository; among several,
+/// a single `standard` is (a release project's own repo
+/// beside its download-on-demand and port repositories).
+/// No candidate, or several identities with no single
+/// `standard`, is ambiguous: the caller refuses UNJUDGED
+/// naming the candidates, never a guessed cell.
+fn landing_repository(
+    target_project: &str,
+    meta: &geectl::obs::ProjectMeta,
+) -> Result<String, String> {
+    if meta.name != target_project {
+        return Err(format!(
+            "project meta read for {target_project} answered {}; the landing repository is unjudged",
+            meta.name
+        ));
+    }
+    let mut candidates: Vec<&str> = Vec::new();
+    for repository in &meta.repositories {
+        let download_only = !repository.downloads.is_empty() && repository.paths.is_empty();
+        if !download_only
+            && repository
+                .arch
+                .iter()
+                .any(|arch| crate::scope::is_default_arch(arch))
+            && !candidates.contains(&repository.name.as_str())
+        {
+            candidates.push(repository.name.as_str());
+        }
+    }
+    // Group spellings by identity, keeping candidate order;
+    // a group's read name is its exact `standard` spelling
+    // when it carries one, else its first spelling.
+    let mut groups: Vec<(String, Vec<&str>)> = Vec::new();
+    for name in &candidates {
+        let identity = crate::scope::repository_identity(target_project, name);
+        match groups.iter_mut().find(|(group, _)| *group == identity) {
+            Some((_, names)) => names.push(name),
+            None => groups.push((identity, vec![name])),
+        }
+    }
+    fn read_name<'a>(names: &[&'a str]) -> &'a str {
+        names
+            .iter()
+            .find(|name| **name == "standard")
+            .copied()
+            .unwrap_or(names[0])
+    }
+    match groups.as_slice() {
+        [(_, names)] => Ok(read_name(names).to_string()),
+        [] => Err(format!(
+            "target {target_project} carries no repository on a judged arch; the landing repository is unjudged"
+        )),
+        several => {
+            let standard: Vec<&Vec<&str>> = several
+                .iter()
+                .map(|(_, names)| names)
+                .filter(|names| read_name(names) == "standard")
+                .collect();
+            match standard.as_slice() {
+                [_] => Ok("standard".to_string()),
+                _ => Err(format!(
+                    "target {target_project} carries several judged-arch repositories ({}) with no single standard; the landing repository is ambiguous and unjudged",
+                    candidates.join(", ")
+                )),
+            }
+        }
+    }
+}
+
+/// The installcheck mappings for a non-Factory submit:
+/// succeeded judged-arch candidate cells landing in the
+/// derived target cell, bound by
+/// [`candidate_evidence_rank`]. Identity-matching cells
+/// (a Leap `16.0` candidate into the release project's
+/// `standard`, a Tumbleweed candidate into a devel
+/// Tumbleweed repository) are the landing cells; when no
+/// succeeded cell carries that identity, only the
+/// unscoped same-name branch shape maps. A wrong-arm
+/// parity cell maps nothing: installcheck never passes
+/// on evidence from a cell that does not land here. No
+/// mapped cell reads Unknown in the leg.
+fn derived_installcheck_mappings(
+    matrix: &crate::waits::BuildMatrix,
+    source_package: &str,
+    target_project: &str,
+    target_repository: &str,
+) -> Vec<crate::installcheck::RepoCellMapping> {
+    let mut identity_mappings = std::collections::BTreeSet::new();
+    let mut fallback_mappings = std::collections::BTreeSet::new();
+    for cell in &matrix.results.results {
+        if cell.project != matrix.project
+            || cell.dirty
+            || !crate::scope::is_default_arch(&cell.arch)
+            || !crate::scope::repository_is_settled_evidence(&cell.code)
+            || !cell.statuses.iter().any(|status| {
+                status.code == "succeeded"
+                    && crate::scope::flavor_suffix(&status.package, source_package).is_some()
+            })
+        {
+            continue;
+        }
+        let mapping = crate::installcheck::RepoCellMapping {
+            candidate_repository: cell.repository.clone(),
+            arch: cell.arch.clone(),
+            target_project: target_project.to_string(),
+            target_repository: target_repository.to_string(),
+        };
+        match candidate_evidence_rank(
+            &cell.project,
+            &cell.repository,
+            target_project,
+            target_repository,
+        ) {
+            Some(0) => {
+                identity_mappings.insert(mapping);
+            }
+            Some(_) => {
+                fallback_mappings.insert(mapping);
+            }
+            None => {}
+        }
+    }
+    if identity_mappings.is_empty() {
+        fallback_mappings.into_iter().collect()
+    } else {
+        identity_mappings.into_iter().collect()
+    }
 }
 
 /// The single action an accept judges, by shape: a submit
@@ -1531,6 +1853,128 @@ fn accept_action(request: &geectl::obs::Request) -> Result<AcceptAction, AcceptS
     }
 }
 
+/// One staging gate verdict from a check outcome, in the
+/// accept gates' shape.
+fn staging_verdict(
+    gate: &str,
+    outcome: crate::gates::CheckOutcome,
+    pass_detail: String,
+) -> crate::releaser::GateVerdict {
+    accept_verdict_detail(gate, outcome, Some(pass_detail))
+}
+
+/// Parse a staging decision's request id: the typed
+/// staging leaves take the numeric id, so a non-numeric
+/// id judges unjudged, never a guessed request.
+fn staging_request_id(request: &str) -> Result<u64, String> {
+    request
+        .parse::<u64>()
+        .map_err(|_| format!("request {request} is not a numeric request id"))
+}
+
+/// Judge an accept-staging decision from the staging
+/// project's status sections: acceptable state, staged
+/// requests present, and no missing review, building
+/// repository, broken package, or missing check, with
+/// every reported check successful. An absent section
+/// (`None`) is unjudged, never an empty one.
+fn staging_acceptable_outcome(
+    project: &geectl::obs::StagingProject,
+    staging: &str,
+) -> crate::gates::CheckOutcome {
+    use crate::gates::CheckOutcome;
+    if project.name != staging {
+        return CheckOutcome::Unknown {
+            reason: format!(
+                "staging read answered {} for {staging}; the staging is unjudged",
+                project.name
+            ),
+        };
+    }
+    let sections = [
+        ("staged requests", project.staged_requests.is_some()),
+        ("missing reviews", project.missing_reviews.is_some()),
+        (
+            "building repositories",
+            project.building_repositories.is_some(),
+        ),
+        ("broken packages", project.broken_packages.is_some()),
+        ("missing checks", project.missing_checks.is_some()),
+        ("checks", project.checks.is_some()),
+    ];
+    if let Some((name, _)) = sections.iter().find(|(_, present)| !present) {
+        return CheckOutcome::Unknown {
+            reason: format!("staging {staging} read carries no {name} section; unjudged"),
+        };
+    }
+    let mut blockers: Vec<String> = Vec::new();
+    match project.state.as_deref() {
+        Some("acceptable") => {}
+        Some(state) => blockers.push(format!("state is {state}, not acceptable")),
+        None => {
+            return CheckOutcome::Unknown {
+                reason: format!("staging {staging} read carries no state; unjudged"),
+            };
+        }
+    }
+    if project
+        .staged_requests
+        .as_ref()
+        .is_some_and(|requests| requests.is_empty())
+    {
+        blockers.push("no staged requests".to_string());
+    }
+    let count = |name: &str, len: usize, blockers: &mut Vec<String>| {
+        if len > 0 {
+            blockers.push(format!("{len} {name}"));
+        }
+    };
+    count(
+        "missing reviews",
+        project.missing_reviews.as_ref().map_or(0, Vec::len),
+        &mut blockers,
+    );
+    count(
+        "building repositories",
+        project.building_repositories.as_ref().map_or(0, Vec::len),
+        &mut blockers,
+    );
+    count(
+        "broken packages",
+        project.broken_packages.as_ref().map_or(0, Vec::len),
+        &mut blockers,
+    );
+    count(
+        "missing checks",
+        project.missing_checks.as_ref().map_or(0, Vec::len),
+        &mut blockers,
+    );
+    for check in project.checks.as_ref().map_or(&[][..], Vec::as_slice) {
+        match check.state.as_deref() {
+            Some("success") => {}
+            Some(state) => blockers.push(format!("check {} is {state}", check.name)),
+            None => {
+                return CheckOutcome::Unknown {
+                    reason: format!(
+                        "staging {staging} check {} carries no state; unjudged",
+                        check.name
+                    ),
+                };
+            }
+        }
+    }
+    if blockers.is_empty() {
+        CheckOutcome::Pass
+    } else {
+        CheckOutcome::Fail {
+            reason: format!(
+                "staging {staging} is not acceptable: {}",
+                blockers.join("; ")
+            ),
+        }
+    }
+}
+
 /// The releaser forge over OBS: state reads, merged-repo
 /// accept evidence, and decision writes through the
 /// guarded geectl leaves and the gateway evidence reads.
@@ -1683,14 +2127,33 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                 }
                 Err(refusal) => return submit_accept_unjudged(refusal.detail),
             };
-        // The merged-repo evidence reads judge the
-        // Factory staging accept; another target's
-        // repository resolution is not judged here.
-        if target_project != "openSUSE:Factory" {
-            return submit_accept_unjudged(format!(
-                "merged-repo gates judge openSUSE:Factory accepts; target {target_project} is not judged"
-            ));
-        }
+        // The merged-repo evidence reads judge the derived
+        // landing cell. A Factory target keeps its staging
+        // derivation (`standard`, with the ARM project for
+        // aarch64 installcheck cells) and reads no meta;
+        // another target derives its landing repository
+        // from its project meta, and an ambiguous or
+        // unreadable derivation refuses UNJUDGED.
+        let factory_target = target_project == "openSUSE:Factory";
+        let landing_repository = if factory_target {
+            "standard".to_string()
+        } else {
+            match self.project_meta(&target_project) {
+                Ok(meta) => match landing_repository(&target_project, &meta) {
+                    Ok(repository) => repository,
+                    Err(detail) => return submit_accept_unjudged(detail),
+                },
+                Err(error) => {
+                    return submit_accept_unjudged(format!(
+                        "target {target_project} project meta unreadable: {error}; the landing repository is unjudged"
+                    ));
+                }
+            }
+        };
+        // A non-Factory pass names the derived cell it was
+        // judged against; a Factory pass keeps its detail.
+        let landing_detail = (!factory_target)
+            .then(|| format!("judged against {target_project}/{landing_repository}"));
         // Evidence reads address the current source tree;
         // accept lands the pinned revision. A pin that no
         // longer carries current refuses UNJUDGED.
@@ -1722,22 +2185,33 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
         let gateway = crate::obs_gateway::GeectlObsGateway::new(self);
         // Installcheck over the merged repo the candidate
         // lands in, mapped per cell from the candidate's
-        // own build matrix: branch/devel repository names
-        // land in the target project/repository the
-        // shared derivation names, never a shared-name
-        // guess. An unread matrix, a succeeded cell with
-        // no landing mapping, or no succeeded judged cell
+        // own build matrix: a Factory target keeps the
+        // shared staging derivation, another target maps
+        // only candidate cells bound to the derived
+        // landing identity (the unscoped same-name branch
+        // shape beside it), never a wrong-arm parity cell.
+        // An unread matrix or no mapped succeeded cell
         // reads Unknown, like a failed merged read.
         let installcheck = match gateway.build_results(&source_project, &source_package) {
             Ok(results) => {
                 let matrix = crate::waits::BuildMatrix::new(source_project.clone(), results);
-                match crate::worker::installcheck_mappings(
-                    &crate::target::Target::Factory,
-                    None,
-                    None,
-                    Some(&matrix),
-                    &source_package,
-                ) {
+                let mappings = if factory_target {
+                    crate::worker::installcheck_mappings(
+                        &crate::target::Target::Factory,
+                        None,
+                        None,
+                        Some(&matrix),
+                        &source_package,
+                    )
+                } else {
+                    Ok(derived_installcheck_mappings(
+                        &matrix,
+                        &source_package,
+                        &target_project,
+                        &landing_repository,
+                    ))
+                };
+                match mappings {
                     Ok(mappings) if !mappings.is_empty() => {
                         match gateway.merged_repo_cells(&source_project, &source_package, &mappings)
                         {
@@ -1781,11 +2255,13 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
             crate::scope::ValidationContext::Devel,
             None,
         ) {
-            Ok(candidate) => {
-                duplicated_accept_outcome(&candidate, &target_project, &target_package, |name| {
-                    gateway.published_binary_sources(&target_project, "standard", name)
-                })
-            }
+            Ok(candidate) => duplicated_accept_outcome(
+                &candidate,
+                &target_project,
+                &landing_repository,
+                &target_package,
+                |name| gateway.published_binary_sources(&target_project, &landing_repository, name),
+            ),
             Err(error) => CheckOutcome::Unknown {
                 reason: format!("candidate binaries unreadable: {error}"),
             },
@@ -1796,6 +2272,7 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
             &source_project,
             &source_package,
             &target_project,
+            &landing_repository,
             &target_package,
             &self.releaser_build_cycle_allowlist,
             |project, repository, arch, package| {
@@ -1864,9 +2341,9 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                         Ok(files) => files,
                         Err(error) => {
                             return submit_accept_verdicts(vec![
-                                (installcheck, None),
-                                (build_cycles, None),
-                                (duplicated, None),
+                                (installcheck, landing_detail.clone()),
+                                (build_cycles, landing_detail.clone()),
+                                (duplicated, landing_detail.clone()),
                                 (
                                     CheckOutcome::Unknown {
                                         reason: format!("target specs unreadable: {error}"),
@@ -1919,12 +2396,283 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                 }
             }
         };
+        // A non-Factory pass names the derived cell on
+        // every gate, downgrade-guard included: its own
+        // authorized-downgrade detail stands beside the
+        // cell, never instead of it.
+        let downgrade_detail = match (downgrade_pass_detail, landing_detail.clone()) {
+            (Some(detail), Some(cell)) => Some(format!("{detail}; {cell}")),
+            (detail, cell) => detail.or(cell),
+        };
         submit_accept_verdicts(vec![
-            (installcheck, None),
-            (build_cycles, None),
-            (duplicated, None),
-            (downgrade, downgrade_pass_detail),
+            (installcheck, landing_detail.clone()),
+            (build_cycles, landing_detail.clone()),
+            (duplicated, landing_detail),
+            (downgrade, downgrade_detail),
         ])
+    }
+
+    fn staging_gates(
+        &self,
+        decision: &crate::releaser::ReleaserDecision,
+    ) -> Vec<crate::releaser::GateVerdict> {
+        use crate::gates::CheckOutcome;
+        use crate::releaser::ReleaserDecision;
+        let unjudged = |gates: &[&str], detail: String| -> Vec<crate::releaser::GateVerdict> {
+            gates
+                .iter()
+                .map(|gate| {
+                    staging_verdict(
+                        gate,
+                        CheckOutcome::Unknown {
+                            reason: detail.clone(),
+                        },
+                        String::new(),
+                    )
+                })
+                .collect()
+        };
+        let request_state_gate = |request: &str| -> crate::releaser::GateVerdict {
+            let outcome = match self.show_request(request) {
+                Ok(shown) if matches!(shown.state.name.as_str(), "new" | "review") => {
+                    CheckOutcome::Pass
+                }
+                Ok(shown) => CheckOutcome::Fail {
+                    reason: format!(
+                        "request {request} is {}, not new/review",
+                        shown.state.name.as_str()
+                    ),
+                },
+                Err(error) => CheckOutcome::Unknown {
+                    reason: format!("request {request} unreadable: {error}"),
+                },
+            };
+            staging_verdict(
+                "request-state",
+                outcome,
+                format!("request {request} is open for staging"),
+            )
+        };
+        match decision {
+            ReleaserDecision::Stage {
+                workflow_project,
+                staging,
+                request,
+            } => {
+                let id = match staging_request_id(request) {
+                    Ok(id) => id,
+                    Err(detail) => {
+                        return unjudged(&crate::releaser::STAGE_REQUIRED_GATES, detail);
+                    }
+                };
+                let target = match self.staging_project(workflow_project, staging) {
+                    Ok(project) if project.name != *staging => CheckOutcome::Unknown {
+                        reason: format!(
+                            "staging read answered {} for {staging}; unjudged",
+                            project.name
+                        ),
+                    },
+                    Ok(project) => match project.staged_requests.as_ref() {
+                        None => CheckOutcome::Unknown {
+                            reason: format!(
+                                "staging {staging} read carries no staged requests; unjudged"
+                            ),
+                        },
+                        Some(staged) if staged.iter().any(|entry| entry.id == id) => {
+                            CheckOutcome::Fail {
+                                reason: format!("request {request} is already staged in {staging}"),
+                            }
+                        }
+                        Some(_) => match self.excluded_requests(workflow_project) {
+                            Ok(excluded) if excluded.iter().any(|entry| entry.id == id) => {
+                                CheckOutcome::Fail {
+                                    reason: format!(
+                                        "request {request} is excluded from the {workflow_project} backlog; unexclude it first"
+                                    ),
+                                }
+                            }
+                            Ok(_) => CheckOutcome::Pass,
+                            Err(error) => CheckOutcome::Unknown {
+                                reason: format!(
+                                    "excluded requests of {workflow_project} unreadable: {error}"
+                                ),
+                            },
+                        },
+                    },
+                    Err(error) => CheckOutcome::Unknown {
+                        reason: format!("staging {staging} unreadable: {error}"),
+                    },
+                };
+                vec![
+                    request_state_gate(request),
+                    staging_verdict(
+                        "staging-target",
+                        target,
+                        format!("{staging} stages request {request} for {workflow_project}"),
+                    ),
+                ]
+            }
+            ReleaserDecision::Unstage {
+                workflow_project,
+                staging,
+                request,
+            } => {
+                let id = match staging_request_id(request) {
+                    Ok(id) => id,
+                    Err(detail) => {
+                        return unjudged(&crate::releaser::UNSTAGE_REQUIRED_GATES, detail);
+                    }
+                };
+                let outcome = match self.staging_project(workflow_project, staging) {
+                    Ok(project) if project.name != *staging => CheckOutcome::Unknown {
+                        reason: format!(
+                            "staging read answered {} for {staging}; unjudged",
+                            project.name
+                        ),
+                    },
+                    Ok(project) => match project.staged_requests.as_ref() {
+                        None => CheckOutcome::Unknown {
+                            reason: format!(
+                                "staging {staging} read carries no staged requests; unjudged"
+                            ),
+                        },
+                        Some(staged) if staged.iter().any(|entry| entry.id == id) => {
+                            CheckOutcome::Pass
+                        }
+                        Some(_) => CheckOutcome::Fail {
+                            reason: format!("request {request} is not staged in {staging}"),
+                        },
+                    },
+                    Err(error) => CheckOutcome::Unknown {
+                        reason: format!("staging {staging} unreadable: {error}"),
+                    },
+                };
+                vec![staging_verdict(
+                    "staging-membership",
+                    outcome,
+                    format!("request {request} is staged in {staging}"),
+                )]
+            }
+            ReleaserDecision::AcceptStaging {
+                workflow_project,
+                staging,
+            } => {
+                let outcome = match self.staging_project(workflow_project, staging) {
+                    Ok(project) => staging_acceptable_outcome(&project, staging),
+                    Err(error) => CheckOutcome::Unknown {
+                        reason: format!("staging {staging} unreadable: {error}"),
+                    },
+                };
+                vec![staging_verdict(
+                    "staging-acceptable",
+                    outcome,
+                    format!("staging {staging} is acceptable into {workflow_project}"),
+                )]
+            }
+            ReleaserDecision::Exclude {
+                workflow_project,
+                request,
+                ..
+            } => {
+                let id = match staging_request_id(request) {
+                    Ok(id) => id,
+                    Err(detail) => {
+                        return unjudged(&crate::releaser::EXCLUDE_REQUIRED_GATES, detail);
+                    }
+                };
+                let outcome = match self.excluded_requests(workflow_project) {
+                    Ok(excluded) if excluded.iter().any(|entry| entry.id == id) => {
+                        CheckOutcome::Fail {
+                            reason: format!(
+                                "request {request} is already excluded from {workflow_project}"
+                            ),
+                        }
+                    }
+                    Ok(_) => CheckOutcome::Pass,
+                    Err(error) => CheckOutcome::Unknown {
+                        reason: format!(
+                            "excluded requests of {workflow_project} unreadable: {error}"
+                        ),
+                    },
+                };
+                vec![
+                    request_state_gate(request),
+                    staging_verdict(
+                        "staging-exclusion",
+                        outcome,
+                        format!("request {request} is in the {workflow_project} backlog"),
+                    ),
+                ]
+            }
+            ReleaserDecision::Unexclude {
+                workflow_project,
+                request,
+            } => {
+                let id = match staging_request_id(request) {
+                    Ok(id) => id,
+                    Err(detail) => {
+                        return unjudged(&crate::releaser::UNEXCLUDE_REQUIRED_GATES, detail);
+                    }
+                };
+                let outcome = match self.excluded_requests(workflow_project) {
+                    Ok(excluded) if excluded.iter().any(|entry| entry.id == id) => {
+                        CheckOutcome::Pass
+                    }
+                    Ok(_) => CheckOutcome::Fail {
+                        reason: format!(
+                            "request {request} is not excluded from {workflow_project}"
+                        ),
+                    },
+                    Err(error) => CheckOutcome::Unknown {
+                        reason: format!(
+                            "excluded requests of {workflow_project} unreadable: {error}"
+                        ),
+                    },
+                };
+                vec![staging_verdict(
+                    "staging-exclusion",
+                    outcome,
+                    format!("request {request} is excluded from {workflow_project}"),
+                )]
+            }
+            ReleaserDecision::RegisterStaging {
+                workflow_project,
+                staging,
+            } => {
+                let outcome = match self.list_staging_projects(workflow_project) {
+                    Ok(projects) if projects.iter().any(|project| project.name == *staging) => {
+                        CheckOutcome::Fail {
+                            reason: format!(
+                                "{staging} is already a staging project of {workflow_project}"
+                            ),
+                        }
+                    }
+                    Ok(_) => match self.project_meta(staging) {
+                        Ok(meta) if meta.name == *staging => CheckOutcome::Pass,
+                        Ok(meta) => CheckOutcome::Unknown {
+                            reason: format!(
+                                "project meta read answered {} for {staging}; unjudged",
+                                meta.name
+                            ),
+                        },
+                        Err(error) => CheckOutcome::Unknown {
+                            reason: format!("project {staging} unreadable: {error}"),
+                        },
+                    },
+                    Err(error) => CheckOutcome::Unknown {
+                        reason: format!(
+                            "staging projects of {workflow_project} unreadable: {error}"
+                        ),
+                    },
+                };
+                vec![staging_verdict(
+                    "staging-registration",
+                    outcome,
+                    format!("{staging} exists and is not yet staging for {workflow_project}"),
+                )]
+            }
+            _ => Vec::new(),
+        }
     }
 
     fn execute_decision(&self, decision: &crate::releaser::ReleaserDecision) -> Result<(), String> {
@@ -1957,6 +2705,49 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                 repository,
                 arch,
             } => self.rebuild_package(project, repository, arch, package, &live),
+            ReleaserDecision::Stage {
+                workflow_project,
+                staging,
+                request,
+            } => staging_request_id(request)
+                .map_err(|detail| {
+                    geectl::error::GeectlError::new(geectl::error::ErrorKind::InvalidInput, detail)
+                })
+                .and_then(|id| self.stage_request(workflow_project, staging, id, &live)),
+            ReleaserDecision::Unstage {
+                workflow_project,
+                staging,
+                request,
+            } => staging_request_id(request)
+                .map_err(|detail| {
+                    geectl::error::GeectlError::new(geectl::error::ErrorKind::InvalidInput, detail)
+                })
+                .and_then(|id| self.unstage_request(workflow_project, staging, id, &live)),
+            ReleaserDecision::AcceptStaging {
+                workflow_project,
+                staging,
+            } => self.accept_staging_project(workflow_project, staging, &live),
+            ReleaserDecision::Exclude {
+                workflow_project,
+                request,
+                reason,
+            } => staging_request_id(request)
+                .map_err(|detail| {
+                    geectl::error::GeectlError::new(geectl::error::ErrorKind::InvalidInput, detail)
+                })
+                .and_then(|id| self.exclude_request(workflow_project, id, reason.trim(), &live)),
+            ReleaserDecision::Unexclude {
+                workflow_project,
+                request,
+            } => staging_request_id(request)
+                .map_err(|detail| {
+                    geectl::error::GeectlError::new(geectl::error::ErrorKind::InvalidInput, detail)
+                })
+                .and_then(|id| self.unexclude_request(workflow_project, id, &live)),
+            ReleaserDecision::RegisterStaging {
+                workflow_project,
+                staging,
+            } => self.register_staging_project(workflow_project, staging, &live),
         };
         result.map_err(|error| error.to_string())
     }
@@ -2083,10 +2874,11 @@ mod tests {
             complete: true,
         };
         let mut calls = Vec::new();
-        let outcome = duplicated_accept_outcome(&candidate, "openSUSE:Factory", "foo", |name| {
-            calls.push(name.to_string());
-            Err(GeectlError::new(ErrorKind::AuthFailed, "x".repeat(600)))
-        });
+        let outcome =
+            duplicated_accept_outcome(&candidate, "openSUSE:Factory", "standard", "foo", |name| {
+                calls.push(name.to_string());
+                Err(GeectlError::new(ErrorKind::AuthFailed, "x".repeat(600)))
+            });
         assert_eq!(calls, ["aaa"], "auth failure stops the search");
         let verdict = accept_verdict("duplicated-binaries", outcome);
         assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Unjudged);
@@ -2119,6 +2911,7 @@ mod tests {
             "devel:foo",
             "foo",
             "openSUSE:Factory",
+            "standard",
             "foo",
             &[],
             |project, _repository, arch, package| {
@@ -2149,6 +2942,7 @@ mod tests {
             "devel:foo",
             "foo",
             "openSUSE:Factory",
+            "standard",
             "foo",
             &[],
             |_project, _repository, arch, package| {
@@ -2177,6 +2971,7 @@ mod tests {
             "devel:foo",
             "foo",
             "openSUSE:Factory",
+            "standard",
             "foo",
             &[],
             |_project, _repository, _arch, _package| {
@@ -2198,6 +2993,7 @@ mod tests {
             "devel:foo",
             "foo",
             "openSUSE:Factory",
+            "standard",
             "foo",
             &[],
             |_project, _repository, arch, package| {
@@ -2223,6 +3019,7 @@ mod tests {
             "devel:foo",
             "foo",
             "openSUSE:Factory",
+            "standard",
             "foo",
             &[],
             |_project, _repository, arch, _package| {
@@ -3013,6 +3810,892 @@ mod tests {
             verdict.detail.contains("already holds"),
             "{}",
             verdict.detail
+        );
+        let _ = crate::error::take_auth_rejection();
+    }
+    #[test]
+    fn landing_repository_derivation_shapes() {
+        let meta = |repositories: &[(&str, &[&str])]| geectl::obs::ProjectMeta {
+            name: "devel:foo".to_string(),
+            kind: None,
+            title: None,
+            description: None,
+            url: None,
+            scmsync: None,
+            devel: None,
+            persons: Vec::new(),
+            groups: Vec::new(),
+            repositories: repositories
+                .iter()
+                .map(|(name, arches)| geectl::obs::Repository {
+                    name: (*name).to_string(),
+                    arch: arches.iter().map(|arch| (*arch).to_string()).collect(),
+                    paths: Vec::new(),
+                    rebuild: None,
+                    block: None,
+                    linkedbuild: None,
+                    downloads: Vec::new(),
+                    release_targets: Vec::new(),
+                    hostsystem: Vec::new(),
+                })
+                .collect(),
+            maintenance: Vec::new(),
+        };
+        // Exactly one judged-arch repository is the landing
+        // repository; unjudged-arch repositories do not
+        // make it ambiguous.
+        assert_eq!(
+            landing_repository(
+                "devel:foo",
+                &meta(&[
+                    ("openSUSE_Tumbleweed", &["x86_64"]),
+                    ("images", &["ppc64le"]),
+                ])
+            )
+            .unwrap(),
+            "openSUSE_Tumbleweed"
+        );
+        // Among several, the single standard is.
+        assert_eq!(
+            landing_repository(
+                "devel:foo",
+                &meta(&[("standard", &["x86_64"]), ("dod", &["x86_64"])])
+            )
+            .unwrap(),
+            "standard"
+        );
+        // Several with no standard, and none judged, refuse.
+        let ambiguous = landing_repository(
+            "devel:foo",
+            &meta(&[("openSUSE_Tumbleweed", &["x86_64"]), ("16.0", &["aarch64"])]),
+        )
+        .unwrap_err();
+        assert!(ambiguous.contains("ambiguous"), "{ambiguous}");
+        assert!(ambiguous.contains("16.0"), "{ambiguous}");
+        let none = landing_repository("devel:foo", &meta(&[("images", &["s390x"])])).unwrap_err();
+        assert!(none.contains("no repository"), "{none}");
+        // Spellings of one identity are one candidate, read
+        // under the first spelling; two spellings of
+        // `standard` read under the exact spelling.
+        assert_eq!(
+            landing_repository(
+                "devel:foo",
+                &meta(&[
+                    ("openSUSE_Tumbleweed", &["x86_64"]),
+                    ("openSUSE_Factory", &["x86_64"]),
+                ])
+            )
+            .unwrap(),
+            "openSUSE_Tumbleweed"
+        );
+        assert_eq!(
+            landing_repository(
+                "devel:foo",
+                &meta(&[("Standard", &["x86_64"]), ("standard", &["x86_64"])])
+            )
+            .unwrap(),
+            "standard"
+        );
+        // A download-only repository (downloads, no rebuild
+        // paths) is no candidate: beside `standard` it does
+        // not make the derivation ambiguous, and alone it
+        // leaves no repository. Downloads beside rebuild
+        // paths still build here and stay a candidate.
+        let download = || geectl::obs::RepositoryDownload {
+            arch: Some("x86_64".to_string()),
+            url: "https://example.com/repo".to_string(),
+            repotype: Some("rpmmd".to_string()),
+            archfilter: None,
+            pubkey: None,
+            master: None,
+        };
+        let mut beside = meta(&[("standard", &["x86_64"]), ("dod", &["x86_64"])]);
+        beside.repositories[1].downloads.push(download());
+        assert_eq!(
+            landing_repository("devel:foo", &beside).unwrap(),
+            "standard"
+        );
+        // Beside a non-standard candidate the exclusion is
+        // what keeps the derivation unambiguous, and a
+        // grouped `standard` still wins among identities.
+        let mut beside_tumbleweed =
+            meta(&[("openSUSE_Tumbleweed", &["x86_64"]), ("dod", &["x86_64"])]);
+        beside_tumbleweed.repositories[1].downloads.push(download());
+        assert_eq!(
+            landing_repository("devel:foo", &beside_tumbleweed).unwrap(),
+            "openSUSE_Tumbleweed"
+        );
+        assert_eq!(
+            landing_repository(
+                "devel:foo",
+                &meta(&[
+                    ("Standard", &["x86_64"]),
+                    ("standard", &["x86_64"]),
+                    ("dod", &["x86_64"]),
+                ])
+            )
+            .unwrap(),
+            "standard"
+        );
+        let mut alone = meta(&[("dod", &["x86_64"])]);
+        alone.repositories[0].downloads.push(download());
+        let none = landing_repository("devel:foo", &alone).unwrap_err();
+        assert!(none.contains("no repository"), "{none}");
+        let mut building = meta(&[("dod", &["x86_64"])]);
+        building.repositories[0].downloads.push(download());
+        building.repositories[0]
+            .paths
+            .push(("openSUSE:Factory".to_string(), "standard".to_string()));
+        assert_eq!(landing_repository("devel:foo", &building).unwrap(), "dod");
+        // A meta answering another project refuses.
+        let mut wrong = meta(&[("standard", &["x86_64"])]);
+        wrong.name = "devel:bar".to_string();
+        assert!(
+            landing_repository("devel:foo", &wrong)
+                .unwrap_err()
+                .contains("answered devel:bar")
+        );
+    }
+
+    /// A minimal RPM header fixture: identity, provides and
+    /// one owned file, the shape the merged-repo read
+    /// verifies co-owner identity from.
+    fn libfoo_rpm(version: &str) -> Vec<u8> {
+        let mut store: Vec<u8> = Vec::new();
+        let mut entries: Vec<(u32, u32, u32, u32)> = Vec::new();
+        fn put_string(
+            store: &mut Vec<u8>,
+            entries: &mut Vec<(u32, u32, u32, u32)>,
+            tag: u32,
+            value: &str,
+        ) {
+            let offset = store.len() as u32;
+            store.extend_from_slice(value.as_bytes());
+            store.push(0);
+            entries.push((tag, 6, offset, 1));
+        }
+        fn put_array(
+            store: &mut Vec<u8>,
+            entries: &mut Vec<(u32, u32, u32, u32)>,
+            tag: u32,
+            values: &[&str],
+        ) {
+            let offset = store.len() as u32;
+            for value in values {
+                store.extend_from_slice(value.as_bytes());
+                store.push(0);
+            }
+            entries.push((tag, 8, offset, values.len() as u32));
+        }
+        put_string(&mut store, &mut entries, 1000, "libfoo1");
+        put_string(&mut store, &mut entries, 1001, version);
+        put_string(&mut store, &mut entries, 1002, "1");
+        put_string(&mut store, &mut entries, 1022, "x86_64");
+        put_array(
+            &mut store,
+            &mut entries,
+            1047,
+            &["libfoo1", "libfoo.so.1()(64bit)"],
+        );
+        put_array(&mut store, &mut entries, 1117, &["libfoo.so.1"]);
+        put_array(&mut store, &mut entries, 1118, &["/usr/lib64/"]);
+        while !store.len().is_multiple_of(4) {
+            store.push(0);
+        }
+        let offset = store.len() as u32;
+        store.extend_from_slice(&0i32.to_be_bytes());
+        entries.push((1116, 4, offset, 1));
+        let offset = store.len() as u32;
+        store.extend_from_slice(&(0o100644u16 as i16).to_be_bytes());
+        entries.push((1030, 3, offset, 1));
+        while !store.len().is_multiple_of(4) {
+            store.push(0);
+        }
+        let offset = store.len() as u32;
+        store.extend_from_slice(&0i32.to_be_bytes());
+        entries.push((1037, 4, offset, 1));
+        put_array(&mut store, &mut entries, 1036, &[""]);
+        put_array(&mut store, &mut entries, 1039, &["root"]);
+        put_array(&mut store, &mut entries, 1040, &["root"]);
+        put_array(&mut store, &mut entries, 1035, &["aaa111"]);
+        let write_header = |out: &mut Vec<u8>, entries: &[(u32, u32, u32, u32)], store: &[u8]| {
+            out.extend_from_slice(&[0x8e, 0xad, 0xe8, 0x01, 0, 0, 0, 0]);
+            out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+            out.extend_from_slice(&(store.len() as u32).to_be_bytes());
+            for (tag, typ, offset, count) in entries {
+                out.extend_from_slice(&tag.to_be_bytes());
+                out.extend_from_slice(&typ.to_be_bytes());
+                out.extend_from_slice(&offset.to_be_bytes());
+                out.extend_from_slice(&count.to_be_bytes());
+            }
+            out.extend_from_slice(store);
+        };
+        let mut out = vec![0xed, 0xab, 0xee, 0xdb];
+        out.resize(96, 0);
+        write_header(&mut out, &[], &[]);
+        write_header(&mut out, &entries, &store);
+        out.extend_from_slice(&[0u8; 8]);
+        out
+    }
+
+    /// One synthetic non-Factory submit accept over fake
+    /// HTTP: request, target meta, candidate build matrix
+    /// and binaries, merged-repo repodata, published-binary
+    /// search, build graphs, and both spec trees.
+    struct SubmitFixture {
+        source: &'static str,
+        candidate_repository: &'static str,
+        target: &'static str,
+        target_meta: String,
+        landing: &'static str,
+        target_version: &'static str,
+        published_package: &'static str,
+        candidate_dependency: &'static str,
+    }
+
+    fn submit_accept_verdicts(fixture: &SubmitFixture) -> Vec<crate::releaser::GateVerdict> {
+        use crate::releaser::ReleaserForge as _;
+        use sha2::Digest as _;
+        let _ = crate::error::take_auth_rejection();
+        let rev = "a".repeat(32);
+        let request = format!(
+            "<request id=\"123\" creator=\"alice\">\
+             <action type=\"submit\">\
+             <source project=\"{}\" package=\"foo\" rev=\"{rev}\" />\
+             <target project=\"{}\" package=\"foo\" /></action>\
+             <state name=\"new\" when=\"2010-12-27T01:36:29\" who=\"alice\" /></request>",
+            fixture.source, fixture.target
+        );
+        let results = format!(
+            "<resultlist state=\"abc\"><result project=\"{}\" repository=\"{}\" \
+             arch=\"x86_64\" code=\"published\" state=\"published\">\
+             <status package=\"foo\" code=\"succeeded\"/></result></resultlist>",
+            fixture.source, fixture.candidate_repository
+        );
+        let target_rpm = libfoo_rpm("0.9");
+        let target_pkgid = sha2::Sha256::digest(&target_rpm)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let primary = format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+                "<metadata xmlns=\"http://linux.duke.edu/metadata/common\" ",
+                "xmlns:rpm=\"http://linux.duke.edu/metadata/rpm\" packages=\"2\">",
+                "<package type=\"rpm\"><name>libfoo1</name><arch>x86_64</arch>",
+                "<version epoch=\"0\" ver=\"0.9\" rel=\"1\"/>",
+                "<checksum type=\"sha256\" pkgid=\"YES\">{}</checksum>",
+                "<location href=\"x86_64/libfoo1-0.9-1.x86_64.rpm\"/>",
+                "<format><rpm:provides>",
+                "<rpm:entry name=\"libfoo1\" flags=\"EQ\" epoch=\"0\" ver=\"0.9\" rel=\"1\"/>",
+                "<rpm:entry name=\"libfoo.so.1()(64bit)\"/></rpm:provides>",
+                "<file>/usr/lib64/libfoo.so.1</file></format></package>",
+                "<package type=\"rpm\"><name>glibc</name><arch>x86_64</arch>",
+                "<version epoch=\"0\" ver=\"2.40\" rel=\"1\"/>",
+                "<checksum type=\"sha256\" pkgid=\"YES\">bbb</checksum>",
+                "<location href=\"x86_64/glibc-2.40-1.x86_64.rpm\"/>",
+                "<format><rpm:provides>",
+                "<rpm:entry name=\"glibc\" flags=\"EQ\" epoch=\"0\" ver=\"2.40\" rel=\"1\"/>",
+                "<rpm:entry name=\"libc.so.6()(64bit)\"/></rpm:provides>",
+                "</format></package></metadata>"
+            ),
+            target_pkgid
+        );
+        let filelists = format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+                "<filelists xmlns=\"http://linux.duke.edu/metadata/filelists\" packages=\"2\">",
+                "<package pkgid=\"{}\" name=\"libfoo1\" arch=\"x86_64\">",
+                "<version epoch=\"0\" ver=\"0.9\" rel=\"1\"/>",
+                "<file>/usr/lib64/libfoo.so.1</file></package>",
+                "<package pkgid=\"bbb\" name=\"glibc\" arch=\"x86_64\">",
+                "<version epoch=\"0\" ver=\"2.40\" rel=\"1\"/>",
+                "<file>/usr/lib64/libc.so.6</file></package></filelists>"
+            ),
+            target_pkgid
+        );
+        let primary_zst = zstd::stream::encode_all(primary.as_bytes(), 3).unwrap();
+        let sha512 = |bytes: &[u8]| {
+            sha2::Sha512::digest(bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        let repomd = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <repomd xmlns=\"http://linux.duke.edu/metadata/repo\">\
+             <revision>1700000000</revision>\
+             <data type=\"primary\"><checksum type=\"sha512\">{}</checksum>\
+             <location href=\"repodata/abc-primary.xml.zst\"/><size>{}</size></data>\
+             <data type=\"filelists\"><checksum type=\"sha512\">{}</checksum>\
+             <location href=\"repodata/abc-filelists.xml\"/><size>{}</size></data></repomd>",
+            sha512(&primary_zst),
+            primary_zst.len(),
+            sha512(filelists.as_bytes()),
+            filelists.len()
+        );
+        let base = "https://download.example.com/repo";
+        let spec = |version: &str| {
+            format!(
+                "Name: foo\nVersion: {version}\nRelease: 1\nSummary: Foo\n\
+                 License: MIT\n\n%description\nFoo.\n"
+            )
+        };
+        let listing = |srcmd5: &str| {
+            format!(
+                "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{srcmd5}\">\
+                 <entry name=\"foo.spec\" md5=\"{}\" size=\"100\" mtime=\"1700000000\"/>\
+                 </directory>",
+                "b".repeat(32)
+            )
+        };
+        let encoded_target = fixture.target.replace(':', "%3A");
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/request/123?withhistory=1",
+                &request,
+            )
+            .with(
+                &format!("https://api.opensuse.org/source/{}/_meta", fixture.target),
+                &fixture.target_meta,
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/_meta",
+                &format!(
+                    "<project name=\"openSUSE:Factory\">\
+                     <repository name=\"standard\">\
+                     <path project=\"openSUSE:Factory\" repository=\"dod\"/>\
+                     <arch>x86_64</arch></repository>\
+                     <repository name=\"dod\">\
+                     <download arch=\"x86_64\" url=\"{base}\" repotype=\"rpmmd\"/>\
+                     <arch>x86_64</arch></repository></project>"
+                ),
+            )
+            .with(
+                &format!(
+                    "https://api.opensuse.org/build/{}/_result?package=foo&multibuild=1",
+                    fixture.source
+                ),
+                &results,
+            )
+            .with(
+                &format!(
+                    "https://api.opensuse.org/build/{}/_result?package=foo&multibuild=1&locallink=1",
+                    fixture.source
+                ),
+                &results,
+            )
+            .with(
+                &format!(
+                    "https://api.opensuse.org/build/{}/{}/x86_64/foo",
+                    fixture.source, fixture.candidate_repository
+                ),
+                "<binarylist><binary filename=\"libfoo1-1.0-1.x86_64.rpm\" \
+                 size=\"1000\" mtime=\"1\"/><binary filename=\"foo-1.0-1.src.rpm\" \
+                 size=\"100\" mtime=\"1\"/></binarylist>",
+            )
+            .with(
+                &format!(
+                    "https://api.opensuse.org/build/{}/{}/x86_64/foo/\
+                     libfoo1-1.0-1.x86_64.rpm?view=fileinfo&withfilelist=1",
+                    fixture.source, fixture.candidate_repository
+                ),
+                "<fileinfo filename=\"libfoo1-1.0-1.x86_64.rpm\">\
+                 <name>libfoo1</name><version>1.0</version><release>1</release>\
+                 <arch>x86_64</arch><provides>libfoo1 = 1.0-1</provides>\
+                 <provides>libfoo.so.1()(64bit)</provides>\
+                 <requires>libc.so.6()(64bit)</requires>\
+                 <filelist>/usr/lib64/libfoo.so.1</filelist></fileinfo>",
+            )
+            .with_bytes(
+                &format!(
+                    "https://api.opensuse.org/build/{}/{}/x86_64/foo/libfoo1-1.0-1.x86_64.rpm",
+                    fixture.source, fixture.candidate_repository
+                ),
+                200,
+                libfoo_rpm("1.0"),
+            )
+            .with_bytes(&format!("{base}/repodata/repomd.xml"), 200, repomd.into_bytes())
+            .with_bytes(
+                &format!("{base}/repodata/abc-primary.xml.zst"),
+                200,
+                primary_zst,
+            )
+            .with_bytes(
+                &format!("{base}/repodata/abc-filelists.xml"),
+                200,
+                filelists.into_bytes(),
+            )
+            .with_bytes(
+                &format!("{base}/x86_64/libfoo1-0.9-1.x86_64.rpm"),
+                200,
+                target_rpm,
+            )
+            .with(
+                &format!(
+                    "https://api.opensuse.org/search/published/binary/id?match=\
+                     %40name%3D%27libfoo1%27%20and%20%40project%3D%27{encoded_target}%27\
+                     %20and%20%40repository%3D%27{}%27",
+                    fixture.landing
+                ),
+                &format!(
+                    "<collection matches=\"1\"><binary name=\"libfoo1\" project=\"{}\" \
+                     repository=\"{}\" arch=\"x86_64\" package=\"{}\"/></collection>",
+                    fixture.target, fixture.landing, fixture.published_package
+                ),
+            )
+            .with(
+                &format!(
+                    "https://api.opensuse.org/build/{}/{}/x86_64/_builddepinfo?view=pkgnames",
+                    fixture.target, fixture.landing
+                ),
+                "<builddepinfo><package name=\"foo\"/>\
+                 <package name=\"bar\"><pkgdep>foo</pkgdep></package>\
+                 <package name=\"glibc\"/></builddepinfo>",
+            )
+            .with(
+                &format!(
+                    "https://api.opensuse.org/build/{}/{}/x86_64/_builddepinfo?view=pkgnames&package=foo",
+                    fixture.source, fixture.candidate_repository
+                ),
+                &format!(
+                    "<builddepinfo><package name=\"foo\"><pkgdep>{}</pkgdep>\
+                     </package></builddepinfo>",
+                    fixture.candidate_dependency
+                ),
+            )
+            .with(
+                &format!("https://api.opensuse.org/source/{}/foo", fixture.source),
+                &listing(&rev),
+            )
+            .with(
+                &format!(
+                    "https://api.opensuse.org/source/{}/foo?expand=1",
+                    fixture.source
+                ),
+                &listing(&rev),
+            )
+            .with(
+                &format!(
+                    "https://api.opensuse.org/source/{}/foo?rev={rev}",
+                    fixture.source
+                ),
+                &listing(&rev),
+            )
+            .with(
+                &format!(
+                    "https://api.opensuse.org/source/{}/foo/foo.spec?rev={rev}",
+                    fixture.source
+                ),
+                &spec("1.0"),
+            )
+            .with(
+                &format!(
+                    "https://api.opensuse.org/source/{}/foo/foo.spec",
+                    fixture.source
+                ),
+                &spec("1.0"),
+            )
+            .with(
+                &format!("https://api.opensuse.org/source/{}/foo", fixture.target),
+                &listing(&"c".repeat(32)),
+            )
+            .with(
+                &format!(
+                    "https://api.opensuse.org/source/{}/foo/foo.spec",
+                    fixture.target
+                ),
+                &spec(fixture.target_version),
+            );
+        let client = crate::test_support::test_obs_client(&http);
+        let verdicts = client.accept_gates("123");
+        assert_eq!(
+            verdicts.len(),
+            4,
+            "{verdicts:?}\ngets: {:?}\nauthed: {:?}",
+            http.gets(),
+            http.authed_gets()
+        );
+        verdicts
+    }
+
+    fn devel_fixture() -> SubmitFixture {
+        SubmitFixture {
+            source: "home:alice:branches:devel:foo",
+            candidate_repository: "openSUSE_Tumbleweed",
+            target: "devel:foo",
+            target_meta: "<project name=\"devel:foo\">\
+                <repository name=\"openSUSE_Tumbleweed\">\
+                <path project=\"openSUSE:Factory\" repository=\"dod\"/>\
+                <arch>x86_64</arch></repository>\
+                <repository name=\"images\"><arch>ppc64le</arch></repository>\
+                </project>"
+                .to_string(),
+            landing: "openSUSE_Tumbleweed",
+            target_version: "0.9",
+            published_package: "foo",
+            candidate_dependency: "glibc",
+        }
+    }
+
+    fn leap_fixture() -> SubmitFixture {
+        SubmitFixture {
+            source: "devel:foo",
+            candidate_repository: "16.0",
+            target: "openSUSE:Leap:16.0",
+            target_meta: "<project name=\"openSUSE:Leap:16.0\">\
+                <repository name=\"standard\">\
+                <path project=\"openSUSE:Leap:16.0\" repository=\"dod\"/>\
+                <arch>x86_64</arch><arch>aarch64</arch></repository>\
+                <repository name=\"dod\">\
+                <download arch=\"x86_64\" url=\"https://download.example.com/repo\" \
+                repotype=\"rpmmd\"/><arch>x86_64</arch></repository></project>"
+                .to_string(),
+            landing: "standard",
+            target_version: "0.9",
+            published_package: "foo",
+            candidate_dependency: "glibc",
+        }
+    }
+
+    #[test]
+    fn accept_gates_non_factory_submit_judges_derived_cell() {
+        use crate::releaser::GateVerdictKind;
+        // Devel target: the one judged-arch repository is
+        // the landing cell; all four gates pass against it
+        // and name it.
+        let verdicts = submit_accept_verdicts(&devel_fixture());
+        assert!(
+            verdicts.iter().all(|v| v.verdict == GateVerdictKind::Pass),
+            "{verdicts:?}"
+        );
+        assert!(
+            verdicts
+                .iter()
+                .all(|v| v.detail.contains("devel:foo/openSUSE_Tumbleweed")),
+            "{verdicts:?}"
+        );
+        // Leap target: standard among several judged-arch
+        // repositories is the landing cell.
+        let verdicts = submit_accept_verdicts(&leap_fixture());
+        assert!(
+            verdicts.iter().all(|v| v.verdict == GateVerdictKind::Pass),
+            "{verdicts:?}"
+        );
+        assert!(
+            verdicts
+                .iter()
+                .all(|v| v.detail.contains("openSUSE:Leap:16.0/standard")),
+            "{verdicts:?}"
+        );
+        // A downgrade into the devel target fails its gate
+        // while the derived-cell gates still pass.
+        let mut downgrade = devel_fixture();
+        downgrade.target_version = "2.0";
+        let verdicts = submit_accept_verdicts(&downgrade);
+        assert_eq!(verdicts[3].gate, "downgrade-guard");
+        assert_eq!(verdicts[3].verdict, GateVerdictKind::Fail, "{verdicts:?}");
+        assert!(
+            verdicts[..3]
+                .iter()
+                .all(|v| v.verdict == GateVerdictKind::Pass),
+            "{verdicts:?}"
+        );
+        // A foreign producer of the candidate binary in the
+        // Leap landing repository fails duplicated-binaries.
+        let mut duplicated = leap_fixture();
+        duplicated.published_package = "bar";
+        let verdicts = submit_accept_verdicts(&duplicated);
+        let gate = verdicts
+            .iter()
+            .find(|v| v.gate == "duplicated-binaries")
+            .unwrap();
+        assert_eq!(gate.verdict, GateVerdictKind::Fail, "{verdicts:?}");
+        // A candidate dependency closing a cycle in the
+        // devel target graph fails build-cycles.
+        let mut cycle = devel_fixture();
+        cycle.candidate_dependency = "bar";
+        let verdicts = submit_accept_verdicts(&cycle);
+        let gate = verdicts.iter().find(|v| v.gate == "build-cycles").unwrap();
+        assert_eq!(gate.verdict, GateVerdictKind::Fail, "{verdicts:?}");
+        // The same cycle in the Leap candidate's own
+        // `16.0` entry fails build-cycles: the entry binds
+        // to the landing identity, never the source's
+        // Factory or `standard` entry.
+        let mut leap_cycle = leap_fixture();
+        leap_cycle.candidate_dependency = "bar";
+        let verdicts = submit_accept_verdicts(&leap_cycle);
+        let gate = verdicts.iter().find(|v| v.gate == "build-cycles").unwrap();
+        assert_eq!(gate.verdict, GateVerdictKind::Fail, "{verdicts:?}");
+        // A Leap submit whose only succeeded candidate cell
+        // is the Factory parity cell maps no installcheck
+        // cell: wrong-arm evidence never passes the gate.
+        let mut wrong_arm = leap_fixture();
+        wrong_arm.candidate_repository = "openSUSE_Factory";
+        let verdicts = submit_accept_verdicts(&wrong_arm);
+        let gate = verdicts.iter().find(|v| v.gate == "installcheck").unwrap();
+        assert_eq!(gate.verdict, GateVerdictKind::Unjudged, "{verdicts:?}");
+    }
+
+    #[test]
+    fn candidate_evidence_binds_landing_identity_not_parity_arm() {
+        // Leap landing: Leap spellings bind first, the
+        // unscoped same-name shape beside them, Factory
+        // spellings never.
+        assert_eq!(
+            candidate_evidence_rank("devel:foo", "16.0", "openSUSE:Leap:16.0", "standard"),
+            Some(0)
+        );
+        assert_eq!(
+            candidate_evidence_rank(
+                "devel:foo",
+                "openSUSE_Leap_16.0",
+                "openSUSE:Leap:16.0",
+                "standard"
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            candidate_evidence_rank("devel:foo", "standard", "openSUSE:Leap:16.0", "standard"),
+            Some(1)
+        );
+        for parity in ["openSUSE_Factory", "openSUSE_Tumbleweed"] {
+            assert_eq!(
+                candidate_evidence_rank("devel:foo", parity, "openSUSE:Leap:16.0", "standard"),
+                None,
+                "{parity} must not bind a Leap landing"
+            );
+        }
+        // Devel Tumbleweed landing: Factory spellings bind,
+        // Leap and a differently-named unscoped cell do not.
+        assert_eq!(
+            candidate_evidence_rank(
+                "home:alice:branches:devel:foo",
+                "openSUSE_Tumbleweed",
+                "devel:foo",
+                "openSUSE_Tumbleweed"
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            candidate_evidence_rank(
+                "home:alice:branches:devel:foo",
+                "16.0",
+                "devel:foo",
+                "openSUSE_Tumbleweed"
+            ),
+            None
+        );
+        assert_eq!(
+            candidate_evidence_rank(
+                "home:alice:branches:devel:foo",
+                "standard",
+                "devel:foo",
+                "openSUSE_Tumbleweed"
+            ),
+            None
+        );
+        // Build cycles read the Leap entry before the
+        // Factory and `standard` entries: differing deps
+        // judge the Leap graph, not the parity graph.
+        use crate::gates::CheckOutcome;
+        let outcome = build_cycles_accept_outcome(
+            "devel:foo",
+            "foo",
+            "openSUSE:Leap:16.0",
+            "standard",
+            "foo",
+            &[],
+            |project, repository, _arch, package| match package {
+                None => Ok(vec![cycle_pkg("foo", &[]), cycle_pkg("bar", &["foo"])]),
+                Some(_) if project == "devel:foo" && repository == "16.0" => {
+                    Ok(vec![cycle_pkg("foo", &["bar"])])
+                }
+                Some(_) => Ok(vec![cycle_pkg("foo", &["glibc"])]),
+            },
+        );
+        assert!(
+            matches!(outcome, CheckOutcome::Fail { .. }),
+            "Leap entry closes the cycle: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn staging_decisions_judge_and_execute_through_typed_surface() {
+        use crate::releaser::{GateVerdictKind, ReleaserDecision, ReleaserForge as _};
+        let _ = crate::error::take_auth_rejection();
+        let workflow = "openSUSE:Factory";
+        let staging = "openSUSE:Factory:Staging:A";
+        let staging_url = "https://api.opensuse.org/staging/openSUSE:Factory/\
+            staging_projects/openSUSE:Factory:Staging:A?requests=1&status=1";
+        let acceptable = "<staging_project name=\"openSUSE:Factory:Staging:A\" \
+            state=\"acceptable\"><staged_requests count=\"1\">\
+            <request id=\"123\" type=\"submit\" creator=\"alice\" state=\"new\" \
+            package=\"foo\"/></staged_requests><untracked_requests count=\"0\"/>\
+            <obsolete_requests count=\"0\"/><missing_reviews/>\
+            <building_repositories/><broken_packages/><missing_checks/>\
+            <checks><check name=\"installcheck\"><state>success</state></check></checks>\
+            </staging_project>";
+        let request = "<request id=\"123\" creator=\"alice\">\
+            <action type=\"submit\"><source project=\"devel:foo\" package=\"foo\" \
+            rev=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/><target \
+            project=\"openSUSE:Factory\" package=\"foo\"/></action>\
+            <state name=\"new\" when=\"2010-12-27T01:36:29\" who=\"alice\"/></request>";
+        let http = crate::http::FakeHttpClient::new()
+            .with(staging_url, acceptable)
+            .with(
+                "https://api.opensuse.org/staging/openSUSE:Factory/staging_projects/openSUSE:Factory:Staging:A?requests=1",
+                acceptable,
+            )
+            .with(
+                "https://api.opensuse.org/request/123?withhistory=1",
+                request,
+            )
+            .with(
+                "https://api.opensuse.org/staging/openSUSE:Factory/excluded_requests",
+                "<excluded_requests><request id=\"124\" description=\"broken\"/></excluded_requests>",
+            )
+            .with_post(
+                "https://api.opensuse.org/staging/openSUSE:Factory/staging_projects/openSUSE:Factory:Staging:A/accept",
+                "<status code=\"ok\"/>",
+            )
+            .with_post(
+                "https://api.opensuse.org/staging/openSUSE:Factory/staging_projects/openSUSE:Factory:Staging:A/staged_requests",
+                "<status code=\"ok\"/>",
+            )
+            .with_delete(
+                "https://api.opensuse.org/staging/openSUSE:Factory/staging_projects/openSUSE:Factory:Staging:A/staged_requests",
+                "<status code=\"ok\"/>",
+            )
+            .with_delete(
+                "https://api.opensuse.org/staging/openSUSE:Factory/excluded_requests",
+                "<status code=\"ok\"/>",
+            );
+        let client = crate::test_support::test_obs_client(&http);
+        let accept = ReleaserDecision::AcceptStaging {
+            workflow_project: workflow.to_string(),
+            staging: staging.to_string(),
+        };
+        let gates = client.staging_gates(&accept);
+        assert!(
+            gates.iter().all(|v| v.verdict == GateVerdictKind::Pass),
+            "{gates:?}"
+        );
+        client.execute_decision(&accept).unwrap();
+        // Already staged: stage fails its target gate,
+        // unstage passes membership and executes the
+        // body-carrying DELETE.
+        let stage = ReleaserDecision::Stage {
+            workflow_project: workflow.to_string(),
+            staging: staging.to_string(),
+            request: "123".to_string(),
+        };
+        let gates = client.staging_gates(&stage);
+        assert_eq!(gates[1].gate, "staging-target");
+        assert_eq!(gates[1].verdict, GateVerdictKind::Fail, "{gates:?}");
+        let unstage = ReleaserDecision::Unstage {
+            workflow_project: workflow.to_string(),
+            staging: staging.to_string(),
+            request: "123".to_string(),
+        };
+        let gates = client.staging_gates(&unstage);
+        assert!(
+            gates.iter().all(|v| v.verdict == GateVerdictKind::Pass),
+            "{gates:?}"
+        );
+        client.execute_decision(&unstage).unwrap();
+        // Excluded request: exclude fails, unexclude passes
+        // and executes.
+        let unexclude = ReleaserDecision::Unexclude {
+            workflow_project: workflow.to_string(),
+            request: "124".to_string(),
+        };
+        let gates = client.staging_gates(&unexclude);
+        assert!(
+            gates.iter().all(|v| v.verdict == GateVerdictKind::Pass),
+            "{gates:?}"
+        );
+        client.execute_decision(&unexclude).unwrap();
+        let posted: Vec<String> = http.posted().into_iter().map(|(url, _)| url).collect();
+        assert!(
+            posted.iter().any(|url| url.ends_with("/accept")),
+            "{posted:?}"
+        );
+        assert_eq!(http.deletes().len(), 2, "{:?}", http.deletes());
+        assert_eq!(http.deleted_bodies().len(), 2);
+        // A staging still testing with a broken package
+        // fails accept-staging naming the blockers; an
+        // absent status section is unjudged, never empty.
+        let testing = acceptable
+            .replace("acceptable", "testing")
+            .replace(
+                "<broken_packages/>",
+                "<broken_packages><package package=\"foo\" repository=\"standard\" state=\"failed\"/></broken_packages>",
+            );
+        let http = crate::http::FakeHttpClient::new().with(staging_url, &testing);
+        let client = crate::test_support::test_obs_client(&http);
+        let gates = client.staging_gates(&accept);
+        assert_eq!(gates[0].verdict, GateVerdictKind::Fail, "{gates:?}");
+        assert!(gates[0].detail.contains("broken"), "{gates:?}");
+        let bare = "<staging_project name=\"openSUSE:Factory:Staging:A\" \
+            state=\"acceptable\"><staged_requests count=\"0\"/></staging_project>";
+        let http = crate::http::FakeHttpClient::new().with(staging_url, bare);
+        let client = crate::test_support::test_obs_client(&http);
+        let gates = client.staging_gates(&accept);
+        assert_eq!(gates[0].verdict, GateVerdictKind::Unjudged, "{gates:?}");
+        let _ = crate::error::take_auth_rejection();
+    }
+
+    #[test]
+    fn accept_gates_ambiguous_landing_repository_refuses_unjudged() {
+        use crate::releaser::{GateVerdictKind, ReleaserForge as _};
+        let _ = crate::error::take_auth_rejection();
+        let request = "<request id=\"123\" creator=\"alice\">\
+            <action type=\"submit\">\
+            <source project=\"home:alice:branches:devel:foo\" package=\"foo\" \
+            rev=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" />\
+            <target project=\"devel:foo\" package=\"foo\" /></action>\
+            <state name=\"new\" when=\"2010-12-27T01:36:29\" who=\"alice\" /></request>";
+        let judged = |http: &crate::http::FakeHttpClient| {
+            let client = crate::test_support::test_obs_client(http);
+            client.accept_gates("123")
+        };
+        // Several judged-arch repositories, no standard:
+        // every gate UNJUDGED naming the ambiguity, before
+        // any evidence read.
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/request/123?withhistory=1",
+                request,
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:foo/_meta",
+                "<project name=\"devel:foo\">\
+                 <repository name=\"openSUSE_Tumbleweed\"><arch>x86_64</arch></repository>\
+                 <repository name=\"16.0\"><arch>x86_64</arch></repository></project>",
+            );
+        let verdicts = judged(&http);
+        assert_eq!(verdicts.len(), 4, "{verdicts:?}");
+        assert!(
+            verdicts
+                .iter()
+                .all(|v| v.verdict == GateVerdictKind::Unjudged && v.detail.contains("ambiguous")),
+            "{verdicts:?}"
+        );
+        // An unread target meta is UNJUDGED, never a guess.
+        let verdicts = judged(
+            &crate::http::FakeHttpClient::new()
+                .with(
+                    "https://api.opensuse.org/request/123?withhistory=1",
+                    request,
+                )
+                .with_status("https://api.opensuse.org/source/devel:foo/_meta", 500, ""),
+        );
+        assert!(
+            verdicts
+                .iter()
+                .all(|v| v.verdict == GateVerdictKind::Unjudged && v.detail.contains("unreadable")),
+            "{verdicts:?}"
         );
         let _ = crate::error::take_auth_rejection();
     }

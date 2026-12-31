@@ -1672,6 +1672,10 @@ pub struct FakeHttpClient {
     gets: Mutex<Vec<String>>,
     puts: Mutex<Vec<(String, String)>>,
     deletes: Mutex<Vec<String>>,
+    /// (url, body) pairs of body-carrying DELETE requests, in
+    /// order: the staging workflow names the requests it
+    /// removes in the body, so tests assert on it.
+    deleted_bodies: Mutex<Vec<(String, String)>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1740,9 +1744,10 @@ impl FakeHttpClient {
         this
     }
 
-    /// Add a canned byte response for `get_stream` to `url`: the
-    /// dump download serves bytes, and a zstd fixture is not valid
-    /// UTF-8, so it cannot be canned with `with` / `with_status`.
+    /// Add a canned byte response for `url`: the dump download
+    /// and geectl's byte/file reads serve bytes, and a zstd or
+    /// RPM fixture is not valid UTF-8, so it cannot be canned
+    /// with `with` / `with_status`.
     pub fn with_bytes(mut self, url: &str, status: u16, body: Vec<u8>) -> Self {
         self.bytes_responses.insert(url.to_string(), (status, body));
         self
@@ -2022,6 +2027,12 @@ impl FakeHttpClient {
         self.deletes.lock().unwrap().clone()
     }
 
+    /// The body-carrying DELETE requests made through this
+    /// client, as (url, body) pairs, in order.
+    pub fn deleted_bodies(&self) -> Vec<(String, String)> {
+        self.deleted_bodies.lock().unwrap().clone()
+    }
+
     /// Serve one unauthenticated canned GET:
     /// `freshcrab_403_rule` decides whether a corroborated
     /// quota 403 reads rate-limited — freshcrab's own reads
@@ -2112,6 +2123,99 @@ impl FakeHttpClient {
     /// value. Tests assert on this; production never calls it.
     pub fn header_gets(&self) -> Vec<(String, String)> {
         self.header_gets.lock().unwrap().clone()
+    }
+
+    /// Serve one canned byte body for geectl's byte/file
+    /// reads with `get_with`'s fidelity whole: the stall
+    /// fixture, the recorded read, the bearer/header
+    /// requirements, sequenced bodies, and the canned
+    /// status mapping through `http_to_geectl` (429 reads
+    /// rate-limited with its status, 400 a network error
+    /// with its status, a credentialed 401/403 an auth
+    /// failure with its status). No byte body falls back
+    /// to the canned text body, the shape the `.changes`
+    /// byte reads already rely on.
+    fn canned_bytes_geectl(
+        &self,
+        url: &str,
+        credentials: &geectl::auth::Credentials,
+    ) -> Result<Vec<u8>, geectl::error::GeectlError> {
+        let Some((status, body)) = self.bytes_responses.get(url) else {
+            return <Self as geectl::http::HttpClient>::get_with(self, url, credentials)
+                .map(|body| body.into_bytes());
+        };
+        let credentialed = geectl_credentialed(credentials)?;
+        self.stall_if_stalled(url);
+        let presented = match credentials {
+            geectl::auth::Credentials::Bearer { token } => {
+                self.bearer_gets.lock().unwrap().push(url.to_string());
+                Some(token.expose())
+            }
+            geectl::auth::Credentials::None => {
+                self.gets.lock().unwrap().push(url.to_string());
+                None
+            }
+            _ => {
+                self.authed_gets.lock().unwrap().push(url.to_string());
+                None
+            }
+        };
+        self.check_header_required(url, None)
+            .map_err(|e| crate::error::http_to_geectl(&e))?;
+        self.check_bearer_required(url, presented, credentialed)
+            .map_err(|e| crate::error::http_to_geectl(&e))?;
+        if credentialed && let Some(sequenced) = self.sequenced_body(url) {
+            return Ok(sequenced.into_bytes());
+        }
+        match canned_status_error(*status, url, credentialed, false, &[], "") {
+            None => Ok(body.clone()),
+            Some(error) => Err(crate::error::http_to_geectl(&error)),
+        }
+    }
+
+    /// Write one canned byte body to `path` exclusively,
+    /// refusing past `max_bytes` with `over_cap` before the
+    /// file is created: the shared write path of geectl's
+    /// capped and mirror downloads (the caller names the
+    /// kind each transport raises over the cap).
+    fn canned_bytes_to_file(
+        &self,
+        url: &str,
+        credentials: &geectl::auth::Credentials,
+        path: &std::path::Path,
+        max_bytes: u64,
+        over_cap: geectl::error::ErrorKind,
+    ) -> Result<u64, geectl::error::GeectlError> {
+        let body = self.canned_bytes_geectl(url, credentials)?;
+        if body.len() as u64 > max_bytes {
+            return Err(geectl::error::GeectlError::new(
+                over_cap,
+                format!("response body exceeds the {max_bytes}-byte cap"),
+            ));
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| {
+                let kind = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    geectl::error::ErrorKind::AlreadyExists
+                } else {
+                    geectl::error::ErrorKind::InternalError
+                };
+                geectl::error::GeectlError::new(
+                    kind,
+                    format!("cannot create {}: {e}", path.display()),
+                )
+            })?;
+        use std::io::Write;
+        file.write_all(&body).map_err(|e| {
+            geectl::error::GeectlError::new(
+                geectl::error::ErrorKind::InternalError,
+                format!("cannot write {}: {e}", path.display()),
+            )
+        })?;
+        Ok(body.len() as u64)
     }
 
     /// The URLs fetched with plain GETs, in order. Tests assert on
@@ -2216,12 +2320,35 @@ fn canned(
     let Some((status, body)) = responses.get(url) else {
         return Err(HttpError::Other(format!("{missing} for {url}")));
     };
-    match *status {
-        200..=299 => Ok(body.clone()),
-        400 => Err(HttpError::BadRequest(format!(
+    let canned_headers: &[(String, String)] = headers
+        .and_then(|headers| headers.get(url))
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    match canned_status_error(*status, url, auth, freshcrab_403_rule, canned_headers, body) {
+        None => Ok(body.clone()),
+        Some(error) => Err(error),
+    }
+}
+
+/// The canned status mapping, shared by the text and
+/// byte canned reads so the two cannot drift: `None`
+/// for a 2xx body, else the error production reads for
+/// the status under the presenting path.
+#[cfg(any(test, feature = "test-support"))]
+fn canned_status_error(
+    status: u16,
+    url: &str,
+    auth: bool,
+    freshcrab_403_rule: bool,
+    headers: &[(String, String)],
+    body: &str,
+) -> Option<HttpError> {
+    match status {
+        200..=299 => None,
+        400 => Some(HttpError::BadRequest(format!(
             "http status: {status} for {url}"
         ))),
-        401 if auth => Err(HttpError::AuthRejected(format!(
+        401 if auth => Some(HttpError::AuthRejected(format!(
             "http status: {status} for {url}"
         ))),
         403 => {
@@ -2229,34 +2356,30 @@ fn canned(
             // corroborated throttle signal (headers or the
             // error message) reads rate-limited, a bare
             // Retry-After or a plain denial reads forbidden.
-            let canned_headers: &[(String, String)] = headers
-                .and_then(|headers| headers.get(url))
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
             if freshcrab_403_rule
                 && forbidden_403_is_rate_limited(
-                    canned_headers
+                    headers
                         .iter()
                         .map(|(name, value)| (name.as_str(), Some(value.as_str()))),
                     body,
                 )
             {
-                Err(HttpError::RateLimited(format!(
+                Some(HttpError::RateLimited(format!(
                     "http status: {status} (rate limited) for {url}"
                 )))
             } else {
-                Err(HttpError::Forbidden(format!(
+                Some(HttpError::Forbidden(format!(
                     "http status: {status} for {url}"
                 )))
             }
         }
-        404 => Err(HttpError::NotFound(format!(
+        404 => Some(HttpError::NotFound(format!(
             "http status: {status} for {url}"
         ))),
-        429 => Err(HttpError::RateLimited(format!(
+        429 => Some(HttpError::RateLimited(format!(
             "http status: {status} for {url}"
         ))),
-        _ => Err(HttpError::Other(format!("http status: {status} for {url}"))),
+        _ => Some(HttpError::Other(format!("http status: {status} for {url}"))),
     }
 }
 
@@ -2547,8 +2670,7 @@ impl geectl::http::HttpClient for FakeHttpClient {
         // `get_with` above: a canned 401/403 on a credentialed
         // call is an auth failure, matching production — a plain
         // `get` would read it as a network error instead.
-        <Self as geectl::http::HttpClient>::get_with(self, url, credentials)
-            .map(|body| body.into_bytes())
+        self.canned_bytes_geectl(url, credentials)
     }
 
     fn get_with_headers(
@@ -2594,8 +2716,7 @@ impl geectl::http::HttpClient for FakeHttpClient {
         // raises when the ranged body proves the file over the
         // cap. Credentials decide the status mapping, like
         // `get_with`.
-        let body =
-            <Self as geectl::http::HttpClient>::get_with(self, url, credentials)?.into_bytes();
+        let body = self.canned_bytes_geectl(url, credentials)?;
         if body.len() > max_bytes {
             return Err(geectl::error::GeectlError::new(
                 geectl::error::ErrorKind::ContentTooLarge,
@@ -2728,49 +2849,41 @@ impl geectl::http::HttpClient for FakeHttpClient {
         max_bytes: u64,
     ) -> Result<u64, geectl::error::GeectlError> {
         // The shared fake download write path (`get_to_file`
-        // delegates here with `u64::MAX`), net effect: a canned
-        // body over the cap refuses with `ContentTooLarge`
-        // before the file is created, like a declared length
-        // over the cap in the real transport, so an oversized
-        // response leaves no file; at or under the cap the
-        // body is created exclusively like the real transport,
-        // so a pre-existing destination refuses instead of
-        // being overwritten.
-        let body =
-            <Self as geectl::http::HttpClient>::get_with(self, url, credentials)?.into_bytes();
-        if body.len() as u64 > max_bytes {
-            return Err(geectl::error::GeectlError::new(
-                geectl::error::ErrorKind::ContentTooLarge,
-                format!("response body exceeds the {max_bytes}-byte cap"),
-            ));
-        }
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|e| {
-                // An existing destination is `AlreadyExists`,
-                // like the real transport's exclusive create —
-                // capped and uncapped alike, since both ride
-                // this path.
-                let kind = if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    geectl::error::ErrorKind::AlreadyExists
-                } else {
-                    geectl::error::ErrorKind::InternalError
-                };
-                geectl::error::GeectlError::new(
-                    kind,
-                    format!("cannot create {}: {e}", path.display()),
-                )
-            })?;
-        use std::io::Write;
-        file.write_all(&body).map_err(|e| {
-            geectl::error::GeectlError::new(
-                geectl::error::ErrorKind::InternalError,
-                format!("cannot write {}: {e}", path.display()),
-            )
-        })?;
-        Ok(body.len() as u64)
+        // delegates here with `u64::MAX`): a canned body over
+        // the cap refuses with `ContentTooLarge` before the
+        // file is created, like a declared length over the cap
+        // in the real transport, so an oversized response
+        // leaves no file; at or under the cap the body is
+        // created exclusively like the real transport, so a
+        // pre-existing destination refuses instead of being
+        // overwritten.
+        self.canned_bytes_to_file(
+            url,
+            credentials,
+            path,
+            max_bytes,
+            geectl::error::ErrorKind::ContentTooLarge,
+        )
+    }
+
+    fn get_to_file_mirror(
+        &self,
+        url: &str,
+        credentials: &geectl::auth::Credentials,
+        path: &std::path::Path,
+        max_bytes: u64,
+    ) -> Result<u64, geectl::error::GeectlError> {
+        // The mirror download (target repodata and RPM
+        // headers) rides the same canned write path; over
+        // the cap it refuses `ServerError`, the kind the
+        // real mirror transport raises there.
+        self.canned_bytes_to_file(
+            url,
+            credentials,
+            path,
+            max_bytes,
+            geectl::error::ErrorKind::ServerError,
+        )
     }
 
     fn put_file(
@@ -2806,6 +2919,33 @@ impl geectl::http::HttpClient for FakeHttpClient {
     ) -> Result<String, geectl::error::GeectlError> {
         let credentialed = geectl_credentialed(credentials)?;
         self.deletes.lock().unwrap().push(url.to_string());
+        canned(
+            &self.delete_responses,
+            None,
+            url,
+            "no canned delete response",
+            credentialed,
+            false,
+        )
+        .map_err(|e| crate::error::http_to_geectl(&e))
+    }
+
+    fn delete_xml_with_body(
+        &self,
+        url: &str,
+        body: &str,
+        credentials: &geectl::auth::Credentials,
+    ) -> Result<String, geectl::error::GeectlError> {
+        // The staging workflow's body-carrying DELETE:
+        // recorded with its body and served the canned
+        // DELETE response under the credentialed mapping,
+        // like `delete`.
+        let credentialed = geectl_credentialed(credentials)?;
+        self.deletes.lock().unwrap().push(url.to_string());
+        self.deleted_bodies
+            .lock()
+            .unwrap()
+            .push((url.to_string(), body.to_string()));
         canned(
             &self.delete_responses,
             None,

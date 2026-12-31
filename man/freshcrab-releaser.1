@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH freshcrab-releaser 1  "freshcrab-releaser 0.2.3" 
 .SH NAME
-freshcrab\-releaser \- run one releaser decision (accept, decline, supersede, or rebuild) through its gates and record the outcome in the audit trail beside the queue store; the config releaser_mode governs (disabled refuses, dry\-run would\-does, live executes gate\-passing accept, decline, supersede, and rebuild), and the global dry\-run default caps live at dry\-run with the shadow audit trail — pass \-\-live before releaser for live execution (\-\-live is a top\-level flag, not a releaser flag)
+freshcrab\-releaser \- run one releaser decision (accept, decline, supersede, rebuild, stage, unstage, accept\-staging, exclude, unexclude, or register\-staging) through its gates and record the outcome in the audit trail beside the queue store; the config releaser_mode governs (disabled refuses, dry\-run would\-does, live executes a gate\-passing decision), and the global dry\-run default caps live at dry\-run with the shadow audit trail — pass \-\-live before releaser for live execution (\-\-live is a top\-level flag, not a releaser flag)
 .SH SYNOPSIS
-\fBfreshcrab releaser\fR [\fB\-\-config\fR] [\fB\-\-instance\fR] [\fB\-\-packages\fR] [\fB\-\-packages\-file\fR] [\fB\-\-request\fR] [\fB\-\-maintainer\fR] [\fB\-\-reason\fR] [\fB\-\-by\fR] [\fB\-\-project\fR] [\fB\-\-package\fR] [\fB\-\-repository\fR] [\fB\-\-arch\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIdecision\fR> 
+\fBfreshcrab releaser\fR [\fB\-\-config\fR] [\fB\-\-instance\fR] [\fB\-\-packages\fR] [\fB\-\-packages\-file\fR] [\fB\-\-request\fR] [\fB\-\-maintainer\fR] [\fB\-\-reason\fR] [\fB\-\-by\fR] [\fB\-\-project\fR] [\fB\-\-package\fR] [\fB\-\-repository\fR] [\fB\-\-arch\fR] [\fB\-\-workflow\-project\fR] [\fB\-\-staging\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIdecision\fR> 
 .SH DESCRIPTION
-run one releaser decision (accept, decline, supersede, or rebuild) through its gates and record the outcome in the audit trail beside the queue store; the config releaser_mode governs (disabled refuses, dry\-run would\-does, live executes gate\-passing accept, decline, supersede, and rebuild), and the global dry\-run default caps live at dry\-run with the shadow audit trail — pass \-\-live before releaser for live execution (\-\-live is a top\-level flag, not a releaser flag)
+run one releaser decision (accept, decline, supersede, rebuild, stage, unstage, accept\-staging, exclude, unexclude, or register\-staging) through its gates and record the outcome in the audit trail beside the queue store; the config releaser_mode governs (disabled refuses, dry\-run would\-does, live executes a gate\-passing decision), and the global dry\-run default caps live at dry\-run with the shadow audit trail — pass \-\-live before releaser for live execution (\-\-live is a top\-level flag, not a releaser flag)
 .SH OPTIONS
 .TP
 \fB\-\-config\fR \fI<path>\fR
@@ -22,13 +22,13 @@ check only these packages (overrides the config list). Repeatable; each use take
 check only the packages listed in the file (one per line, `#` comments, blank lines skipped). Combines with \-\-packages; conflicts with \-\-maintainer. Global: available after a subcommand too
 .TP
 \fB\-\-request\fR \fI<id>\fR
-the submit request id (accept, decline, supersede)
+the request id (accept, decline, supersede, stage, unstage, exclude, unexclude)
 .TP
 \fB\-\-maintainer\fR \fI<login>\fR
 check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with \-\-packages and \-\-packages\-file. Global: available after a subcommand too
 .TP
 \fB\-\-reason\fR \fI<reason>\fR
-why the request is declined (decline, required)
+why the request is declined or excluded (decline, exclude; required)
 .TP
 \fB\-\-by\fR \fI<id>\fR
 the newer request that replaces it (supersede, required)
@@ -45,8 +45,14 @@ the repository of the cell to rebuild (rebuild)
 \fB\-\-arch\fR \fI<arch>\fR
 the architecture of the cell to rebuild (rebuild)
 .TP
+\fB\-\-workflow\-project\fR \fI<project>\fR
+the staging workflow project (stage, unstage, accept\-staging, exclude, unexclude, register\-staging)
+.TP
+\fB\-\-staging\fR \fI<project>\fR
+the staging project (stage, unstage, accept\-staging, register\-staging)
+.TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help
 .TP
 <\fIdecision\fR>
-the decision: accept, decline, supersede, or rebuild
+the decision: accept, decline, supersede, rebuild, stage, unstage, accept\-staging, exclude, unexclude, or register\-staging

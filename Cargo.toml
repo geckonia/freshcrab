@@ -136,9 +136,14 @@ regex = "1"
 # tree, so this adds no new crate to the lock.
 arc-swap = "1"
 # The OBS library: the Factory reads, the devel lookup, the open-SR
-# check, and SR filing all come from geectl, including the changelog
-# validator inputs API (ChangelogInputs through ValidationCtx).
-geectl = "0.6.0"
+# check, SR filing, and the releaser staging-workflow surface
+# (typed stage/unstage/accept/exclude/register leaves and the
+# staging status sections) all come from geectl, including the
+# changelog validator inputs API (ChangelogInputs through
+# ValidationCtx). The staging surface lands in 0.6.1; the
+# requirement names it so an older registry geectl cannot
+# silently stand in for it.
+geectl = "0.6.1"
 # RPM payload extraction for the abi-symbols gate leg
 # (src/abi_symbols.rs): the candidate and previous RPMs the
 # gateway downloads are parsed with the rpm crate, never by
@@ -159,7 +164,7 @@ rpm = { version = "0.30.2", default-features = false, features = [
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
 # The validator traits freshcrab implements (CommittedFiles,
 # UrlDownloader) name this crate error type in their signatures.
-opensuse-source-validator = "0.6.0"
+opensuse-source-validator = "0.6.1"
 # CLI parsing (derive): the flags, --help and --version.
 clap = { version = "4", features = ["derive"] }
 # Generator-only: man pages and shell completions (feature gen).

@@ -6216,9 +6216,9 @@ fn flow_releaser_decision_surface_is_audit_read_only() {
     // Entry: the section id lands on System with its section
     // nav; the surface names all four staging decisions,
     // states audit/read-only and human-only accept/decline,
-    // and offers no decision form. Non-Factory staging
-    // refuses UNJUDGED, stated, and no external staging
-    // normalisation is assumed.
+    // and offers no decision form. An ambiguous landing
+    // derivation refuses UNJUDGED, stated, and no external
+    // staging normalisation is assumed.
     let snapshot = flow_snapshot();
     let config = canned_config();
     let html = route_test(&get("/?tab=releaser"), &snapshot, &config).body;
@@ -6241,8 +6241,8 @@ fn flow_releaser_decision_surface_is_audit_read_only() {
         "dry-run records a would-do line",
         "live executes only a gate-passing decision",
         "refuses UNJUDGED",
-        "target-repository derivation is not wired",
-        "non-Factory staging is not judged here",
+        "derived landing cell",
+        "ambiguous or unreadable derivation refuses",
         "No external staging normalisation is assumed",
         "gates judge the request as served",
     ] {

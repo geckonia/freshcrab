@@ -2,7 +2,9 @@
 
 Freshcrab has three roles: the updater files updates, the
 maintainer reviews them, and the releaser owns release
-decisions — accept, decline, supersede, and rebuild.
+decisions — accept, decline, supersede, rebuild, and the
+staging-workflow decisions stage, unstage, accept-staging,
+exclude, unexclude, and register-staging.
 
 The initial version is an operator decision producer:
 `freshcrab releaser <decision>` judges one typed decision
@@ -19,11 +21,11 @@ is no autonomous daemon decision source yet.
 - `dry-run`: a decision every required gate passed becomes a
   would-do line. A failed, unproven, or missing required
   gate refuses instead, fail first when several stand.
-  Nothing is accepted, declined, superseded, or rebuilt on
-  a forge.
-- `live`: a gate-passing accept, decline, supersede, or
-  rebuild executes through the geectl typed surface.
-  Accept never forces past open reviews.
+  Nothing is written on a forge.
+- `live`: a gate-passing decision executes through the
+  geectl typed surface. Accept never forces past open
+  reviews and accept-staging never forces past the
+  staging checks.
 
 An absent `releaser_mode` key is `disabled`; a present
 empty or unknown value refuses at load like any config typo.
@@ -49,6 +51,11 @@ freshcrab --live releaser supersede --request 123 --by 124
 freshcrab --live releaser rebuild --project openSUSE:Factory \
     --package foo --repository standard --arch x86_64
 freshcrab --live releaser accept --request 123
+freshcrab --live releaser stage --workflow-project openSUSE:Factory \
+    --staging openSUSE:Factory:Staging:A --request 123
+freshcrab --live releaser accept-staging \
+    --workflow-project openSUSE:Factory \
+    --staging openSUSE:Factory:Staging:A
 ```
 
 Each kind requires exactly its own fields; a missing or
@@ -67,9 +74,19 @@ it may would-do or execute:
   the merged-repo inventory — `installcheck`,
   `build-cycles`, `duplicated-binaries`,
   `downgrade-guard` — judged from the candidate build in
-  its source project against the target project it lands
-  in, with the config `build_cycle_allowlist` and
-  `downgrade_overrides` as the operator policy. A package
+  its source project against the landing cell of the
+  target project it lands in, with the config
+  `build_cycle_allowlist` and `downgrade_overrides` as
+  the operator policy. A Factory target keeps its staging
+  derivation; another target derives its landing
+  repository from its project meta: judged-arch
+  (x86_64/aarch64) repositories, download-only ones
+  (downloads, no rebuild paths) excluded, grouped by
+  repository identity so spellings of one repository
+  count once — exactly one identity, or the single
+  `standard` among several identities — and an ambiguous or
+  unreadable derivation refuses UNJUDGED, never a guessed
+  cell. A non-Factory pass names the derived cell. A package
   delete carries `delete-rdeps`: every repository cell
   of the target project on a judged arch is read through
   `whatdependson` and none may name a dependent of the
@@ -86,8 +103,8 @@ it may would-do or execute:
   The gate set stated names the judged shape; verdicts
   mixing sets refuse. A request shape the gates cannot
   judge (several actions, an action outside those
-  shapes, no target, a non-Factory submit target, an
-  unpinned or moved source revision, updatelink or
+  shapes, no target, an ambiguous landing repository,
+  an unpinned or moved source revision, updatelink or
   makeoriginolder, cleanup of a non-home source, a
   project or repository delete, a role grant naming no
   or several grantees or an unknown role) or an
@@ -102,6 +119,31 @@ it may would-do or execute:
   against it).
 - rebuild: `rebuild-target` (the project/package cell has
   a known build status in the named repository/arch).
+- stage: `request-state` (new or review) and
+  `staging-target` (the staging project exists in the
+  workflow, the request is not already staged there, and
+  it is not excluded from the backlog).
+- unstage: `staging-membership` (the request is staged
+  in the named staging project).
+- accept-staging: `staging-acceptable` (the staging
+  project's status sections judge it acceptable: state
+  acceptable, staged requests present, no missing
+  review, building repository, broken package, or
+  missing check, and every reported check successful; an
+  absent section is UNJUDGED, never empty).
+- exclude: `request-state` (new or review) and
+  `staging-exclusion` (not already excluded); the reason
+  is required and recorded.
+- unexclude: `staging-exclusion` (currently excluded).
+- register-staging: `staging-registration` (the project
+  exists and is not already a staging project of the
+  workflow).
+
+Staging decisions judge and execute through geectl's
+typed staging surface; candidate evidence for a submit
+accept binds to the derived landing identity, so a
+wrong-arm parity cell never substitutes for the landing
+cell in installcheck or build-cycles.
 
 An unreadable request or cell judges UNJUDGED; a settled
 one fails. A missing required verdict refuses as
@@ -112,8 +154,12 @@ reviews.
 
 Decisions are typed data (`src/releaser.rs`): accept a
 request, decline a request with a required reason,
-supersede a request with a newer one, or rebuild a package
-in a named project/repository/arch cell. Invalid data — an
+supersede a request with a newer one, rebuild a package
+in a named project/repository/arch cell, or a
+staging-workflow decision — stage or unstage a request,
+accept a staging project, exclude a request with a
+required reason or unexclude it, or register a staging
+project in a workflow. Invalid data — an
 empty id, a decline without a reason, a request
 superseding itself, control or format characters (bidi
 overrides, zero-width) in any field, an overlong id or
@@ -169,9 +215,10 @@ operating gate, maintainer from the review stages and the
 restrictions binding them (dry-run records reviewer
 actions as planned, report-only suppresses reviewer
 writes), releaser from its mode — plus the same execution wording,
-the audit/read-only decision surface (staging accept,
-decline, supersede, rebuild; no decision form and no
-forge write from the page, accept and decline human-only),
+the audit/read-only decision surface (accept, decline,
+supersede, rebuild, and the staging-workflow decisions;
+no decision form and no forge write from the page,
+accept and decline human-only),
 and that decision list, newest first, with shown outcome
 counts; the trust strip on every tab carries each
 surface's mode and holding state. Section id `releaser`
@@ -191,6 +238,3 @@ switch form.
 ## Not wired yet
 
 An autonomous daemon decision source is not wired yet.
-Submit accept gates judge openSUSE:Factory targets;
-another submit target refuses UNJUDGED. Add-role and
-change-devel requests refuse UNJUDGED.

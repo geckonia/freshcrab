@@ -3284,6 +3284,82 @@ fn geectl_impl_get_bytes_uses_credentials_for_auth_mapping() {
 }
 
 #[test]
+fn geectl_impl_get_bytes_canned_body_keeps_get_with_fidelity() {
+    // A `with_bytes` body answers under the same fake
+    // fidelity as `get_with`: status mapping through
+    // `http_to_geectl` (kind and recorded status),
+    // bearer/header requirements, and sequenced bodies.
+    // A byte-path credential or throttle regression must
+    // fail here exactly as production would fail it.
+    use geectl::auth::Credentials;
+    use geectl::error::ErrorKind;
+    use geectl::http::HttpClient as GeectlHttpClient;
+    let creds = Credentials::Basic {
+        username: "u".to_string(),
+        password: crate::test_support::fake_password().into(),
+    };
+    for (status, kind, recorded) in [
+        (429, ErrorKind::RateLimited, Some(429)),
+        (400, ErrorKind::NetworkError, Some(400)),
+        (403, ErrorKind::AuthFailed, Some(403)),
+        (401, ErrorKind::AuthFailed, Some(401)),
+        (404, ErrorKind::NotFound, Some(404)),
+        (500, ErrorKind::NetworkError, None),
+    ] {
+        let url = "https://example.invalid/bytes";
+        let http = FakeHttpClient::new().with_bytes(url, status, b"body".to_vec());
+        let err = GeectlHttpClient::get_bytes(&http, url, &creds).unwrap_err();
+        assert_eq!(err.kind(), kind, "status {status}");
+        assert_eq!(err.status(), recorded, "status {status}");
+    }
+    // Uncredentialed 401 is a network error, like get_with.
+    let url = "https://example.invalid/bytes";
+    let http = FakeHttpClient::new().with_bytes(url, 401, b"body".to_vec());
+    let err = GeectlHttpClient::get_bytes(&http, url, &Credentials::None).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NetworkError);
+    // Bearer-required and header-required fixtures bind
+    // the byte path too.
+    let http = FakeHttpClient::new()
+        .with_bearer(url, "instance-token", "text")
+        .with_bytes(url, 200, b"bytes".to_vec());
+    assert_eq!(
+        GeectlHttpClient::get_bytes(&http, url, &creds)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AuthFailed
+    );
+    let bearer = Credentials::Bearer {
+        token: "instance-token".into(),
+    };
+    assert_eq!(
+        GeectlHttpClient::get_bytes(&http, url, &bearer).unwrap(),
+        b"bytes".to_vec()
+    );
+    let http = FakeHttpClient::new()
+        .with_header(url, "X-Key", "value", "text")
+        .with_bytes(url, 200, b"bytes".to_vec());
+    assert_eq!(
+        GeectlHttpClient::get_bytes(&http, url, &creds)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AuthFailed
+    );
+    // Sequenced bodies serve successive credentialed
+    // byte reads, like get_with.
+    let http = FakeHttpClient::new()
+        .with_sequence(url, &["one", "two"])
+        .with_bytes(url, 200, b"bytes".to_vec());
+    assert_eq!(
+        GeectlHttpClient::get_bytes(&http, url, &creds).unwrap(),
+        b"one".to_vec()
+    );
+    assert_eq!(
+        GeectlHttpClient::get_bytes(&http, url, &creds).unwrap(),
+        b"two".to_vec()
+    );
+}
+
+#[test]
 fn fake_bearer_required_serves_only_the_required_token() {
     // `with_bearer` serves only the required token, on every
     // GET path: a wrong Bearer token, Basic credentials, and
