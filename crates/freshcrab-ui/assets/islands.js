@@ -100,7 +100,8 @@ document.addEventListener("click", async function (event) {
           })
         });
         var data = await response.json().catch(function () { return null; });
-        if (response.status === 503 || (response.ok && !data)) {
+        if (response.status === 503 ||
+            (response.ok && (!data || typeof data.recorded !== "boolean"))) {
           // The proxy can answer 503 after sending the
           // decision but timing out on the reply, and a
           // successful response with unreadable JSON is

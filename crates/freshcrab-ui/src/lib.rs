@@ -2855,6 +2855,7 @@ fn liveness_capacity_response() -> RawResponse {
         body: b"retry: 5000\n\n".to_vec(),
         headers: vec![
             ("Cache-Control".to_string(), "no-store".to_string()),
+            ("Referrer-Policy".to_string(), "no-referrer".to_string()),
             ("X-Accel-Buffering".to_string(), "no".to_string()),
         ],
     }
