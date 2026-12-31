@@ -708,9 +708,19 @@ impl Default for ServerSignal {
     }
 }
 
+/// What kind of review-queue failure an error is, where a
+/// caller must branch on it: a stale prepared action is a
+/// conflict (409), everything else a bad request. Typed,
+/// so editing the message text cannot change the status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewQueueErrorKind {
+    Other,
+    StalePrepared,
+}
+
 /// Error from review-queue operations.
 #[derive(Debug)]
-pub struct ReviewQueueError(pub String);
+pub struct ReviewQueueError(pub String, pub ReviewQueueErrorKind);
 
 impl std::fmt::Display for ReviewQueueError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -721,6 +731,20 @@ impl std::fmt::Display for ReviewQueueError {
 impl std::error::Error for ReviewQueueError {}
 
 impl ReviewQueueError {
+    pub fn new(message: String) -> Self {
+        ReviewQueueError(message, ReviewQueueErrorKind::Other)
+    }
+
+    /// A stale prepared action: the revision no longer
+    /// binds the standing preparation.
+    pub fn stale_prepared(message: String) -> Self {
+        ReviewQueueError(message, ReviewQueueErrorKind::StalePrepared)
+    }
+
+    pub fn is_stale_prepared(&self) -> bool {
+        self.1 == ReviewQueueErrorKind::StalePrepared
+    }
+
     /// True when this error is a ruleset load failure: the
     /// only errors `Ruleset::load` / `Ruleset::load_text`
     /// produce carry one of these two prefixes, and no other

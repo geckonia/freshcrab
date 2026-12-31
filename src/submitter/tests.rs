@@ -17997,6 +17997,188 @@ fn trust_updater_human_holds_pending_direct_batch_and_forward() {
 }
 
 #[test]
+fn trust_unknown_non_agent_holds_wait_nits_and_batch_no_go_for_human() {
+    // The dispatcher trust rule in the submitter: under
+    // audit/human unknown trust, a GO-with-nits handoff and
+    // a batch member NO-GO escalate for a human with
+    // attempts remaining instead of scheduling the automatic
+    // retry/re-run.
+    let dry = live();
+    for mode in [
+        crate::config::TrustMode::Audit,
+        crate::config::TrustMode::Human,
+    ] {
+        let (mut queue, _tree) = go_with_nits_queue(&dry);
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        let mut cfg = config(Some(10));
+        cfg.trust.unknown = mode;
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, None, &dry, false).expect("submitter run");
+        assert_eq!(report.direct_waiting_nits, 0, "{mode:?} parks no re-spawn");
+        assert_eq!(report.escalated, 1, "{mode:?} escalates");
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(
+            entry.handoff.as_ref().unwrap().attempt,
+            1,
+            "attempts remain; trust, not budget, holds it"
+        );
+    }
+
+    let (mut queue, batch_id) = batch_submit_queue(false);
+    let tree = queue
+        .find("pkg1")
+        .unwrap()
+        .gate_stamp
+        .as_ref()
+        .unwrap()
+        .tree
+        .clone();
+    let verdict = OcrVerdict::no_go(
+        tree.clone(),
+        "ocr-run-1".to_string(),
+        None,
+        "2026-12-09T17:30:00Z".to_string(),
+        vec![OcrFinding {
+            file: "pkg1.spec".to_string(),
+            line: 10,
+            evidence: "unresolved macro".to_string(),
+            grade: OcrGrade::Low,
+        }],
+    )
+    .expect("a Low builds a NO-GO");
+    record_verdict(&mut queue, "pkg1", verdict, &tree, &dry);
+    let gateway = batch_gateway();
+    let mut cfg = config(Some(10));
+    cfg.home_project = "home:alice".to_string();
+    cfg.trust.unknown = crate::config::TrustMode::Human;
+    let report =
+        run_submitter(&mut queue, &gateway, &cfg, None, &dry, false).expect("submitter run");
+    assert_eq!(report.direct_filed, 0);
+    assert!(report.escalated >= 1, "{:?}", report.outcomes);
+    assert!(
+        report.outcomes.iter().all(|o| o.outcome != "stuck"),
+        "no automatic member re-run: {:?}",
+        report.outcomes
+    );
+    // The member proof stands for the human decision.
+    assert!(queue.find("pkg1").unwrap().gate_stamp.is_some());
+    assert!(
+        queue
+            .batch(&batch_id)
+            .unwrap()
+            .member_filings
+            .iter()
+            .any(|f| f.package == "pkg1"),
+        "member filing not cleared"
+    );
+}
+
+#[test]
+fn trust_updater_audit_graduated_direct_batch_and_forward_hold_until_approved() {
+    // Audit updater: graduation alone releases nothing —
+    // direct, batch, and forward filings hold in a testing
+    // run, and the explicit approval releases the matching
+    // filing.
+    let dry = live();
+    let mut cfg = config(Some(10));
+    cfg.trust.updater = crate::config::TrustMode::Audit;
+
+    // Direct.
+    let mut queue = test_queue();
+    let mut entry = stamped_entry();
+    entry.testing_graduated = true;
+    let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+    queue.add(entry, DedupChecks::none(), &dry).expect("add");
+    record_go_verdict(&mut queue, "foo", &tree, &dry);
+    queue
+        .record_pending_filing("foo", submit_filing(tree), &dry)
+        .expect("record filing");
+    queue.mark_testing_for("foo", "", &dry).expect("mark");
+    let mut gateway = FakeObsGateway::new();
+    gateway.source_files = Ok(gate_files());
+    gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+    let report =
+        run_submitter(&mut queue, &gateway, &cfg, None, &dry, true).expect("submitter run");
+    assert_eq!(report.direct_filed, 0, "graduation alone holds");
+    assert_eq!(report.direct_held, 1);
+    assert!(gateway.file_submit_payloads.borrow().is_empty());
+    let fingerprint = queue
+        .find("foo")
+        .unwrap()
+        .testing_review_fingerprint()
+        .expect("filing present");
+    queue
+        .record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+            &dry,
+        )
+        .expect("approve records");
+    let report =
+        run_submitter(&mut queue, &gateway, &cfg, None, &dry, true).expect("submitter run");
+    assert_eq!(report.direct_filed, 1, "approval releases the filing");
+
+    // Batch.
+    let (mut queue, batch_id) = batch_submit_queue(true);
+    for entry in queue.entries.iter_mut() {
+        entry.testing_graduated = true;
+    }
+    let gateway = batch_gateway();
+    let mut batch_cfg = cfg.clone();
+    batch_cfg.home_project = "home:alice".to_string();
+    let report =
+        run_submitter(&mut queue, &gateway, &batch_cfg, None, &dry, true).expect("submitter run");
+    assert_eq!(report.direct_filed, 0, "graduated batch holds");
+    assert_eq!(report.direct_held, 1);
+    assert!(gateway.file_create_request_payloads.borrow().is_empty());
+    assert_eq!(
+        queue.sr_slots_remaining(Some(10)),
+        Some(10),
+        "a held batch spends no cap slot"
+    );
+    queue
+        .record_batch_decision(&batch_id, "approve-testing", "tom", &dry)
+        .expect("approve records");
+    let report =
+        run_submitter(&mut queue, &gateway, &batch_cfg, None, &dry, true).expect("submitter run");
+    assert_eq!(report.direct_filed, 1, "approval releases the batch");
+
+    // Forward.
+    let mut queue = test_queue();
+    let mut entry = stamped_entry();
+    entry.testing_graduated = true;
+    queue.add(entry, DedupChecks::none(), &dry).expect("add");
+    let mut record = forward_record();
+    record.signal_snapshot = Some(serde_json::json!({}));
+    queue.reviews_mut().push(record);
+    let mut gateway = forward_gateway();
+    forward_source_files(&mut gateway, "foo");
+    gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+    let report = run_submitter(&mut queue, &gateway, &cfg, Some("default"), &dry, true)
+        .expect("submitter run");
+    assert_eq!(report.forwards_filed, 0, "graduated forward holds");
+    assert!(report.forwards_held >= 1, "{:?}", report.outcomes);
+    assert!(gateway.file_forward_payloads().is_empty());
+    let fingerprint = queue.reviews()[0]
+        .testing_review_fingerprint()
+        .expect("forward fingerprint");
+    queue.reviews_mut()[0].testing_review_decision = Some(HandoffDecision::new(
+        &fingerprint,
+        "approve",
+        "tom",
+        None,
+        None,
+    ));
+    // The approval releases on the next live run: a testing
+    // run re-holds the forward for review by design.
+    let report = run_submitter(&mut queue, &gateway, &cfg, Some("default"), &dry, false)
+        .expect("submitter run");
+    assert_eq!(report.forwards_filed, 1, "approval releases the forward");
+}
+
+#[test]
 fn batch_files_one_multi_action_request_and_mirrors_sr() {
     let dry = live();
     let (mut queue, batch_id) = batch_submit_queue(false);

@@ -1,18 +1,29 @@
 use super::*;
 
-/// A human-edited prepared body is validated like a
-/// composed one before it can be approved: non-empty,
-/// inside the size cap, and no approval-shaped line
-/// (the follow-up commit message is size-checked only).
-fn validate_prepared_body(kind: &str, body: &str) -> Result<(), ReviewQueueError> {
+/// A human-edited prepared body is validated like the
+/// composed body that will post before it can be approved:
+/// non-empty, inside the size cap once the generated
+/// grace sentence stands in it, and no approval-shaped
+/// line (the follow-up commit message is size-checked
+/// only). Validating the edit alone would approve an
+/// at-cap body the mandatory sentence then pushes over.
+fn validate_prepared_body(
+    kind: &str,
+    grace: Option<(&str, u64)>,
+    body: &str,
+) -> Result<(), ReviewQueueError> {
     if body.trim().is_empty() {
-        return Err(ReviewQueueError(
+        return Err(ReviewQueueError::new(
             "prepared body must not be empty".to_string(),
         ));
     }
-    check_body_size(body)?;
+    let composed = match grace {
+        Some((tier, days)) => compose_grace_body(body, &grace_sentence(tier, days)),
+        None => body.to_string(),
+    };
+    check_body_size(&composed)?;
     if kind != "follow-up" {
-        check_comment_body(body)?;
+        check_comment_body(&composed)?;
     }
     Ok(())
 }
@@ -1412,17 +1423,17 @@ impl<'a> ReviewQueue<'a> {
         };
         let record = &mut self.records[i];
         let Some(prepared) = &mut record.prepared_action else {
-            return Err(ReviewQueueError(
+            return Err(ReviewQueueError::stale_prepared(
                 "stale prepared action: none stands".to_string(),
             ));
         };
         if prepared.revision != revision {
-            return Err(ReviewQueueError(
+            return Err(ReviewQueueError::stale_prepared(
                 "stale prepared action: revision moved".to_string(),
             ));
         }
         if !prepared.is_executable() {
-            return Err(ReviewQueueError(
+            return Err(ReviewQueueError::new(
                 "prepared escalation has no executable action: use the human decision".to_string(),
             ));
         }
@@ -1437,11 +1448,15 @@ impl<'a> ReviewQueue<'a> {
                 != crate::api::ocr::scrubbed(&prepared.body).replace("\r\n", "\n")
         {
             if prepared.is_approved() {
-                return Err(ReviewQueueError(
+                return Err(ReviewQueueError::stale_prepared(
                     "stale prepared action: already approved".to_string(),
                 ));
             }
-            validate_prepared_body(&prepared.kind, body)?;
+            validate_prepared_body(
+                &prepared.kind,
+                prepared.grace_tier.as_deref().zip(prepared.grace_days),
+                body,
+            )?;
             prepared.body = body.to_string();
             prepared.edited = true;
         }
@@ -1475,17 +1490,17 @@ impl<'a> ReviewQueue<'a> {
         };
         let record = &mut self.records[i];
         let Some(prepared) = &mut record.prepared_action else {
-            return Err(ReviewQueueError(
+            return Err(ReviewQueueError::stale_prepared(
                 "stale prepared action: none stands".to_string(),
             ));
         };
         if prepared.revision != revision || prepared.is_approved() {
-            return Err(ReviewQueueError(
+            return Err(ReviewQueueError::stale_prepared(
                 "stale prepared action: revision moved or already approved".to_string(),
             ));
         }
         if !prepared.is_executable() {
-            return Err(ReviewQueueError(
+            return Err(ReviewQueueError::new(
                 "prepared escalation has no editable body".to_string(),
             ));
         }
@@ -1495,7 +1510,11 @@ impl<'a> ReviewQueue<'a> {
         {
             return Ok(Some(false));
         }
-        validate_prepared_body(&prepared.kind, body)?;
+        validate_prepared_body(
+            &prepared.kind,
+            prepared.grace_tier.as_deref().zip(prepared.grace_days),
+            body,
+        )?;
         prepared.body = body.to_string();
         prepared.edited = true;
         prepared.revision = crate::queue::new_decision_revision();
@@ -1522,17 +1541,21 @@ impl<'a> ReviewQueue<'a> {
         };
         let record = &mut self.records[i];
         let Some(prepared) = &record.prepared_action else {
-            return Err(ReviewQueueError(
+            return Err(ReviewQueueError::stale_prepared(
                 "stale prepared action: none stands".to_string(),
             ));
         };
         if prepared.revision != revision {
-            return Err(ReviewQueueError(
+            return Err(ReviewQueueError::stale_prepared(
                 "stale prepared action: revision moved".to_string(),
             ));
         }
         let marker = format!("{}:{}", prepared.kind, prepared.fingerprint);
         let kind = prepared.kind.clone();
+        // Capture before clearing: dismissing an approved
+        // act cancels a human-approved action, and the
+        // audit record must say so.
+        let was_approved = prepared.is_approved();
         record.prepared_action = None;
         if !record.prepared_dismissed.contains(&marker) {
             record.prepared_dismissed.push(marker);
@@ -1540,9 +1563,13 @@ impl<'a> ReviewQueue<'a> {
             record.prepared_dismissed.drain(..excess);
         }
         let now = now_iso();
-        record.audit_log.push(format!(
-            "{now}: human dismissed prepared {kind} (audit trust)"
-        ));
+        record.audit_log.push(if was_approved {
+            format!(
+                "{now}: human dismissed approved prepared {kind}, cancelling the approved action (audit trust)"
+            )
+        } else {
+            format!("{now}: human dismissed prepared {kind} (audit trust)")
+        });
         record.updated_at = now;
         Ok(Some(true))
     }
@@ -1978,7 +2005,7 @@ impl<'a> ReviewQueue<'a> {
             return Ok(false);
         };
         if self.records[i].status == "terminal" {
-            return Err(ReviewQueueError(format!(
+            return Err(ReviewQueueError::new(format!(
                 "cannot lock {reference}: record is terminal"
             )));
         }
@@ -1988,7 +2015,7 @@ impl<'a> ReviewQueue<'a> {
                 lock.heartbeat(now);
             }
             Some(lock) => {
-                return Err(ReviewQueueError(format!(
+                return Err(ReviewQueueError::new(format!(
                     "{reference} is already locked by {}",
                     lock.locked_by
                 )));
@@ -2071,14 +2098,14 @@ impl<'a> ReviewQueue<'a> {
                     return Ok(false);
                 };
                 if self.records[i].lock.is_none() {
-                    return Err(ReviewQueueError(format!(
+                    return Err(ReviewQueueError::new(format!(
                         "cannot heartbeat {reference} on {instance}: record is not locked"
                     )));
                 }
                 self.heartbeat_record(&instance, reference, step, progress, now, dry_run);
                 Ok(true)
             }
-            _ => Err(ReviewQueueError(format!(
+            _ => Err(ReviewQueueError::new(format!(
                 "cannot heartbeat {reference}: the reference exists on several instances ({}); name the instance",
                 instances.join(", ")
             ))),
@@ -2458,7 +2485,7 @@ impl<'a> ReviewQueue<'a> {
         decision: &str,
     ) -> Result<bool, ReviewQueueError> {
         if !HUMAN_DECISIONS.contains(&decision) {
-            return Err(ReviewQueueError(format!(
+            return Err(ReviewQueueError::new(format!(
                 "invalid human decision {decision:?} (expected one of {})",
                 HUMAN_DECISIONS.join(", ")
             )));
@@ -2597,13 +2624,13 @@ impl<'a> ReviewQueue<'a> {
     ) -> Result<bool, ReviewQueueError> {
         Self::validate_verdict_role(role)?;
         if !VERDICTS.contains(&verdict) {
-            return Err(ReviewQueueError(format!(
+            return Err(ReviewQueueError::new(format!(
                 "invalid verdict {verdict:?} (expected one of {})",
                 VERDICTS.join(", ")
             )));
         }
         if role == "own-change" && verdict == "FIXABLE" {
-            return Err(ReviewQueueError(
+            return Err(ReviewQueueError::new(
                 "an own-change verdict is binary PASS/BLOCK: FIXABLE is a contributor verdict"
                     .to_string(),
             ));
@@ -2629,7 +2656,7 @@ impl<'a> ReviewQueue<'a> {
                     Err(_) => grader == existing.author,
                 };
                 if verdict == "FIXABLE" && self_graded {
-                    return Err(ReviewQueueError(format!(
+                    return Err(ReviewQueueError::new(format!(
                         "self-graded FIXABLE refused for {reference} ({instance}): the grader {grader:?} is the submission's author; the grade comes from the independent OCR or review"
                     )));
                 }
@@ -2640,7 +2667,7 @@ impl<'a> ReviewQueue<'a> {
                             &now,
                             "stamp key moved; verdict dropped",
                         );
-                        return Err(ReviewQueueError(format!(
+                        return Err(ReviewQueueError::new(format!(
                             "stamp key moved for {reference} ({instance}): the review named a key the content no longer has; re-review what changed"
                         )));
                     }
@@ -2656,7 +2683,7 @@ impl<'a> ReviewQueue<'a> {
                         &now,
                         "live verdict without a stamp key; verdict dropped",
                     );
-                    return Err(ReviewQueueError(format!(
+                    return Err(ReviewQueueError::new(format!(
                         "live verdict without a stamp key for {reference} ({instance}): the verdict was recorded without a key the new grade cannot be checked against; re-review what changed"
                     )));
                 }
@@ -2740,13 +2767,13 @@ impl<'a> ReviewQueue<'a> {
         stamp_key: &str,
     ) -> Result<(), ReviewQueueError> {
         if grader.is_empty() {
-            return Err(ReviewQueueError(
+            return Err(ReviewQueueError::new(
                 "grader is required: the grade comes from the independent OCR or review"
                     .to_string(),
             ));
         }
         if !crate::digest::is_stamp_key(stamp_key) {
-            return Err(ReviewQueueError(
+            return Err(ReviewQueueError::new(
                 "invalid stamp key: expected 64 lowercase hex characters".to_string(),
             ));
         }
@@ -2759,7 +2786,7 @@ impl<'a> ReviewQueue<'a> {
     /// is refused on the same terms at every entry point.
     pub(crate) fn validate_verdict_role(role: &str) -> Result<(), ReviewQueueError> {
         if !VERDICT_ROLES.contains(&role) {
-            return Err(ReviewQueueError(format!(
+            return Err(ReviewQueueError::new(format!(
                 "invalid verdict role {role:?} (expected one of {})",
                 VERDICT_ROLES.join(", ")
             )));
@@ -2813,24 +2840,24 @@ impl<'a> ReviewQueue<'a> {
         Self::validate_verdict_role(&grade.role)?;
         if grade.verdict == "FIXABLE" {
             if !VERDICT_GRADES.contains(&grade.finding.grade.as_str()) {
-                return Err(ReviewQueueError(format!(
+                return Err(ReviewQueueError::new(format!(
                     "FIXABLE needs a grade (expected one of {}); got {:?}",
                     VERDICT_GRADES.join(", "),
                     grade.finding.grade
                 )));
             }
             if grade.finding.touches_secrets {
-                return Err(ReviewQueueError(format!(
+                return Err(ReviewQueueError::new(format!(
                     "FIXABLE refused for {reference} ({instance}): the finding touches secrets; anything touching secrets, auth, or the secrecy rule is never a hotfix"
                 )));
             }
             if grade.finding.touches_auth {
-                return Err(ReviewQueueError(format!(
+                return Err(ReviewQueueError::new(format!(
                     "FIXABLE refused for {reference} ({instance}): the finding touches auth; anything touching secrets, auth, or the secrecy rule is never a hotfix"
                 )));
             }
             if grade.finding.touches_secrecy {
-                return Err(ReviewQueueError(format!(
+                return Err(ReviewQueueError::new(format!(
                     "FIXABLE refused for {reference} ({instance}): the finding touches the secrecy rule; anything touching secrets, auth, or the secrecy rule is never a hotfix"
                 )));
             }
@@ -2845,14 +2872,14 @@ impl<'a> ReviewQueue<'a> {
                 // to retry every cycle until pruning and counts
                 // it as not-found.
                 if self.records[i].status == "terminal" {
-                    return Err(ReviewQueueError(format!(
+                    return Err(ReviewQueueError::new(format!(
                         "record is terminal for {reference} ({instance}): the submission is gone; the grade has nothing to grade"
                     )));
                 }
                 // An own-change FIXABLE is refused like the direct
                 // shape: the own-change review is binary.
                 if grade.role == "own-change" {
-                    return Err(ReviewQueueError(
+                    return Err(ReviewQueueError::new(
                         "an own-change verdict is binary PASS/BLOCK: FIXABLE is a contributor verdict"
                             .to_string(),
                     ));
@@ -2873,7 +2900,7 @@ impl<'a> ReviewQueue<'a> {
                         &now,
                         "stamp key moved; verdict dropped",
                     );
-                    return Err(ReviewQueueError(format!(
+                    return Err(ReviewQueueError::new(format!(
                         "stamp key moved for {reference} ({instance}): the review named a key the content no longer has; re-review what changed"
                     )));
                 }
@@ -2890,7 +2917,7 @@ impl<'a> ReviewQueue<'a> {
                         &now,
                         "live verdict without a stamp key; verdict dropped",
                     );
-                    return Err(ReviewQueueError(format!(
+                    return Err(ReviewQueueError::new(format!(
                         "live verdict without a stamp key for {reference} ({instance}): the verdict was recorded without a key the new grade cannot be checked against; re-review what changed"
                     )));
                 }
@@ -2918,7 +2945,7 @@ impl<'a> ReviewQueue<'a> {
                 return Ok(GradedVerdictOutcome::BorderlineEscalated);
             }
         } else if grade.finding.borderline {
-            return Err(ReviewQueueError(
+            return Err(ReviewQueueError::new(
                 "borderline applies to a FIXABLE grade only".to_string(),
             ));
         }
@@ -2952,7 +2979,7 @@ impl<'a> ReviewQueue<'a> {
     ) -> Result<bool, ReviewQueueError> {
         Self::validate_verdict_role(&grade.role)?;
         if !VERDICTS.contains(&grade.verdict.as_str()) {
-            return Err(ReviewQueueError(format!(
+            return Err(ReviewQueueError::new(format!(
                 "invalid verdict {:?} (expected one of {})",
                 grade.verdict,
                 VERDICTS.join(", ")
@@ -2961,7 +2988,7 @@ impl<'a> ReviewQueue<'a> {
         Self::validate_grade_shape(&grade.grader, &grade.stamp_key)?;
         if grade.verdict == "FIXABLE" {
             if !VERDICT_GRADES.contains(&grade.finding.grade.as_str()) {
-                return Err(ReviewQueueError(format!(
+                return Err(ReviewQueueError::new(format!(
                     "FIXABLE needs a grade (expected one of {}); got {:?}",
                     VERDICT_GRADES.join(", "),
                     grade.finding.grade
@@ -2969,7 +2996,7 @@ impl<'a> ReviewQueue<'a> {
             }
         } else {
             if !grade.finding.grade.is_empty() {
-                return Err(ReviewQueueError(
+                return Err(ReviewQueueError::new(
                     "grade applies to a FIXABLE verdict only".to_string(),
                 ));
             }
@@ -2977,12 +3004,12 @@ impl<'a> ReviewQueue<'a> {
                 || grade.finding.touches_auth
                 || grade.finding.touches_secrecy
             {
-                return Err(ReviewQueueError(
+                return Err(ReviewQueueError::new(
                     "exclusion flags apply to a FIXABLE finding only".to_string(),
                 ));
             }
             if grade.finding.borderline {
-                return Err(ReviewQueueError(
+                return Err(ReviewQueueError::new(
                     "borderline applies to a FIXABLE grade only".to_string(),
                 ));
             }

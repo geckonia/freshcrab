@@ -11157,6 +11157,10 @@ fn testing_hold_applies_follows_graduation() {
     // Audit updater: graduation does not release the hold;
     // only the explicit approval does.
     assert!(entry.testing_hold_applies_with(true, true));
+    // Dispatched live before the flip (no testing mark, no
+    // testing run): the trust hold alone still holds it, so
+    // cap accounting never reserves a slot for it.
+    assert!(entry.testing_hold_applies_with(false, true));
     let _ = fs::remove_file(&path);
 }
 

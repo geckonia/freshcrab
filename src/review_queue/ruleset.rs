@@ -189,7 +189,7 @@ impl Ruleset {
     /// never a default-allow fallback.
     pub fn load(path: &str) -> Result<Self, ReviewQueueError> {
         let text = fs::read_to_string(path)
-            .map_err(|e| ReviewQueueError(format!("cannot read ruleset file {path}: {e}")))?;
+            .map_err(|e| ReviewQueueError::new(format!("cannot read ruleset file {path}: {e}")))?;
         Self::load_text(&text)
     }
 
@@ -197,7 +197,7 @@ impl Ruleset {
     /// tests; `load` is the file entry point).
     pub fn load_text(text: &str) -> Result<Self, ReviewQueueError> {
         let file: RulesetFile = serde_json::from_str(text)
-            .map_err(|e| ReviewQueueError(format!("invalid ruleset file: {e}")))?;
+            .map_err(|e| ReviewQueueError::new(format!("invalid ruleset file: {e}")))?;
         Self::validate(file)
     }
 
@@ -207,25 +207,25 @@ impl Ruleset {
     /// value of the shape the operator needs).
     fn validate(file: RulesetFile) -> Result<Self, ReviewQueueError> {
         if file.version.trim().is_empty() {
-            return Err(ReviewQueueError(
+            return Err(ReviewQueueError::new(
                 "invalid ruleset file: version must be a non-empty string".to_string(),
             ));
         }
         let mut names: HashSet<&str> = HashSet::new();
         for rule in &file.rules {
             if rule.name.trim().is_empty() {
-                return Err(ReviewQueueError(
+                return Err(ReviewQueueError::new(
                     "invalid ruleset file: every rule needs a non-empty name".to_string(),
                 ));
             }
             if !names.insert(rule.name.as_str()) {
-                return Err(ReviewQueueError(format!(
+                return Err(ReviewQueueError::new(format!(
                     "invalid ruleset file: duplicate rule name {:?}",
                     rule.name
                 )));
             }
             if !RULESET_ACTIONS.contains(&rule.action.as_str()) {
-                return Err(ReviewQueueError(format!(
+                return Err(ReviewQueueError::new(format!(
                     "invalid ruleset file: rule {:?} has unknown action {:?} (expected one of {})",
                     rule.name,
                     rule.action,
@@ -233,7 +233,7 @@ impl Ruleset {
                 )));
             }
             if rule.message.trim().is_empty() {
-                return Err(ReviewQueueError(format!(
+                return Err(ReviewQueueError::new(format!(
                     "invalid ruleset file: rule {:?} needs a non-empty message",
                     rule.name
                 )));
@@ -255,7 +255,7 @@ impl Ruleset {
     /// non-empty array of strings for the rest).
     fn validate_condition(rule: &str, condition: &RuleCondition) -> Result<(), ReviewQueueError> {
         let invalid = |what: &str| {
-            ReviewQueueError(format!(
+            ReviewQueueError::new(format!(
                 "invalid ruleset file: rule {rule:?} condition {:?} {}: {what}",
                 condition.path, condition.op
             ))

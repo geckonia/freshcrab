@@ -297,7 +297,7 @@ use geectl::error::GeectlError;
 /// save, so the conversion is the message, not a rewording.
 impl From<QueueError> for ReviewQueueError {
     fn from(error: QueueError) -> Self {
-        ReviewQueueError(error.0)
+        ReviewQueueError::new(error.0)
     }
 }
 

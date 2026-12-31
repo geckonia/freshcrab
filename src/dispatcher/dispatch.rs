@@ -859,7 +859,12 @@ pub(crate) fn route_ready_to_file(
     // would understate the remaining cap. A graduated filing files
     // live, so it reserves like any other filing.
     let mut reserved = false;
-    if !drain && !entry.testing_hold_applies(testing) {
+    if !drain
+        && !entry.testing_hold_applies_with(
+            testing,
+            config.trust.updater != crate::config::TrustMode::Agent,
+        )
+    {
         // Reserve the filing's cap slot in the store gate: the
         // submitter releases it as it decides the filing, so a
         // stale or duplicate drop never spends the cap. For a

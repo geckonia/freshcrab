@@ -12922,6 +12922,108 @@ fn prepared_action_body_parse_is_strict() {
 }
 
 #[test]
+fn prepared_action_route_approve_edit_dismiss_and_stale_409() {
+    // The handler through the real route: a stale revision
+    // is a 409 with no store change, then edit, approve,
+    // and dismiss land in order.
+    let (queue, _dir, path) = decide_test_queue();
+    {
+        let mut locked = queue.lock().unwrap();
+        let record = locked
+            .reviews_mut()
+            .iter_mut()
+            .find(|record| record.reference == "obs:9")
+            .unwrap();
+        record.prepared_action = Some(crate::review_queue::PreparedReviewAction {
+            kind: "comment".to_string(),
+            body: "prepared body".to_string(),
+            fingerprint: "fp".to_string(),
+            revision: "rev-1".to_string(),
+            state: "pending".to_string(),
+            evidence: vec!["rule: checks-failed".to_string()],
+            created_at: String::new(),
+            grace_tier: None,
+            grace_days: None,
+            edited: false,
+            approved_at: None,
+        });
+        locked.save(&DryRun::new(false)).unwrap();
+    }
+    let post = |body: &str| {
+        route_decide_test(
+            &post_decide("/api/prepared-action", body),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        )
+    };
+    let stale = post(
+        r#"{"instance":"default","reference":"obs:9","action":"approve","prepared_revision":"stale"}"#,
+    );
+    assert_eq!(stale.status, 409, "{}", stale.body);
+    let disk = Queue::open_read(path.to_str().unwrap()).unwrap();
+    let prepared = disk
+        .find_review("default", "obs:9")
+        .unwrap()
+        .prepared_action
+        .as_ref()
+        .expect("prepared stands");
+    assert_eq!(prepared.revision, "rev-1", "stale wrote nothing");
+    assert_eq!(prepared.state, "pending");
+    assert_eq!(prepared.body, "prepared body");
+
+    let edited = post(
+        r#"{"instance":"default","reference":"obs:9","action":"edit","prepared_revision":"rev-1","body":"edited by the human"}"#,
+    );
+    assert_eq!(edited.status, 200, "{}", edited.body);
+    let revision = {
+        let locked = queue.lock().unwrap();
+        let prepared = locked
+            .find_review("default", "obs:9")
+            .unwrap()
+            .prepared_action
+            .as_ref()
+            .expect("prepared stands");
+        assert_eq!(prepared.body, "edited by the human");
+        assert!(prepared.edited);
+        prepared.revision.clone()
+    };
+    assert_ne!(revision, "rev-1", "edit mints a new revision");
+
+    let approved = post(&format!(
+        r#"{{"instance":"default","reference":"obs:9","action":"approve","prepared_revision":"{revision}"}}"#
+    ));
+    assert_eq!(approved.status, 200, "{}", approved.body);
+    {
+        let locked = queue.lock().unwrap();
+        let prepared = locked
+            .find_review("default", "obs:9")
+            .unwrap()
+            .prepared_action
+            .as_ref()
+            .expect("prepared stands");
+        assert_eq!(prepared.state, "approved");
+    }
+
+    let dismissed = post(&format!(
+        r#"{{"instance":"default","reference":"obs:9","action":"dismiss","prepared_revision":"{revision}"}}"#
+    ));
+    assert_eq!(dismissed.status, 200, "{}", dismissed.body);
+    let disk = Queue::open_read(path.to_str().unwrap()).unwrap();
+    let record = disk.find_review("default", "obs:9").unwrap();
+    assert!(record.prepared_action.is_none(), "dismissed on disk");
+    assert!(
+        record
+            .audit_log
+            .iter()
+            .any(|line| line.contains("cancelling the approved action")),
+        "dismissal of the approved act is audited: {:?}",
+        record.audit_log
+    );
+}
+
+#[test]
 fn served_review_scrubs_prepared_body_and_dismissed() {
     let mut record = crate::review_queue::ReviewRecord::new(
         "obs:7",
