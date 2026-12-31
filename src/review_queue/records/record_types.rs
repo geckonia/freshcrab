@@ -259,6 +259,14 @@ pub struct PreparedReviewAction {
     pub edited: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_at: Option<String>,
+    /// The named human approver whose approval authorized
+    /// preparing this act (the follow-up commit message
+    /// names them): execution revalidates that the same
+    /// approver still authorizes, so a preparation naming
+    /// approver A never executes on approver B's authority.
+    /// `None` for acts no approver authorized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approver: Option<String>,
 }
 
 impl PreparedReviewAction {

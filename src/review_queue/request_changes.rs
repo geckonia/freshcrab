@@ -155,6 +155,12 @@ pub struct RequestChangesReport {
     /// from `skipped` and `cap_stopped` so a canary pause is
     /// never read as cap exhaustion.
     pub canary_stopped: usize,
+    /// Items escalated for a human: human trust, or a stale
+    /// approved preparation that cleared and escalated.
+    pub escalated: usize,
+    /// Items whose dismissed preparation suppressed the act:
+    /// nothing prepared, nothing escalated.
+    pub suppressed: usize,
 }
 
 /// The outcome of requesting changes on one instance on one
@@ -184,6 +190,10 @@ pub struct RequestChangesInstanceReport {
     /// skipped until a run verifies the kind's canary, counted
     /// apart from `skipped_other` and `cap_stopped`.
     pub canary_stopped: usize,
+    pub escalated: usize,
+    /// Items whose dismissed preparation suppressed the act:
+    /// nothing prepared, nothing escalated.
+    pub suppressed: usize,
     /// The request-changes run itself failed (no records acted
     /// on this arm).
     pub error: Option<String>,
@@ -204,6 +214,8 @@ review_stage_reports!(
     failed,
     cap_stopped,
     canary_stopped,
+    escalated,
+    suppressed,
 );
 
 /// Request changes: records whose decided
@@ -389,12 +401,13 @@ pub fn request_changes_on(
             record,
             "request-changes",
             &fingerprint,
+            &fingerprint,
             ocr,
             dry_run,
         ) {
-            Some(approved) => approved,
-            None => {
-                report.skipped_other += 1;
+            ApprovedPrepared::Standing(approved) => approved,
+            ApprovedPrepared::Escalated => {
+                report.escalated += 1;
                 continue;
             }
         };
@@ -540,6 +553,7 @@ pub fn request_changes_on(
                     "request-changes",
                     &body,
                     &fingerprint,
+                    &fingerprint,
                     prepared_evidence(
                         record,
                         &snapshot,
@@ -552,15 +566,15 @@ pub fn request_changes_on(
                         &budget_evidence(budget, ReviewActionKind::RequestChanges, config, queue),
                     ),
                     None,
+                    None,
                     false,
                     config.trust.review,
                     ocr,
                     dry_run,
                 ) {
                     TrustCheckpoint::Prepared => report.prepared += 1,
-                    TrustCheckpoint::Escalated | TrustCheckpoint::Suppressed => {
-                        report.skipped_other += 1
-                    }
+                    TrustCheckpoint::Escalated => report.escalated += 1,
+                    TrustCheckpoint::Suppressed => report.suppressed += 1,
                     TrustCheckpoint::Act => {}
                 }
                 continue;
@@ -647,6 +661,7 @@ pub fn request_changes_on(
                     "request-changes",
                     &body,
                     &fingerprint,
+                    &fingerprint,
                     prepared_evidence(
                         record,
                         &snapshot,
@@ -659,6 +674,7 @@ pub fn request_changes_on(
                         &budget_evidence(budget, ReviewActionKind::RequestChanges, config, queue),
                     ),
                     None,
+                    None,
                     approved.is_some(),
                     config.trust.review,
                     ocr,
@@ -669,8 +685,12 @@ pub fn request_changes_on(
                         report.prepared += 1;
                         return LockFlow::Next;
                     }
-                    TrustCheckpoint::Escalated | TrustCheckpoint::Suppressed => {
-                        report.skipped_other += 1;
+                    TrustCheckpoint::Escalated => {
+                        report.escalated += 1;
+                        return LockFlow::Next;
+                    }
+                    TrustCheckpoint::Suppressed => {
+                        report.suppressed += 1;
                         return LockFlow::Next;
                     }
                 }
@@ -1726,12 +1746,13 @@ pub fn accept_trivial_on(
             record,
             "accept-trivial",
             &fingerprint,
+            &fingerprint,
             ocr,
             dry_run,
         ) {
-            Some(approved) => approved,
-            None => {
-                report.skipped_other += 1;
+            ApprovedPrepared::Standing(approved) => approved,
+            ApprovedPrepared::Escalated => {
+                report.escalated += 1;
                 continue;
             }
         };
@@ -1921,6 +1942,7 @@ pub fn accept_trivial_on(
                         "accept-trivial",
                         &body,
                         &fingerprint,
+                        &fingerprint,
                         prepared_evidence(
                             record,
                             &snapshot,
@@ -1933,6 +1955,7 @@ pub fn accept_trivial_on(
                             &budget_evidence(budget, ReviewActionKind::Accept, config, queue),
                         ),
                         Some((tier, days)),
+                        None,
                         approved.is_some(),
                         config.trust.review,
                         ocr,
@@ -2102,6 +2125,7 @@ pub fn accept_trivial_on(
                         "accept-trivial",
                         &body,
                         &fingerprint,
+                        &fingerprint,
                         prepared_evidence(
                             record,
                             &snapshot,
@@ -2114,6 +2138,7 @@ pub fn accept_trivial_on(
                             &budget_evidence(budget, ReviewActionKind::Accept, config, queue),
                         ),
                         Some((tier, days)),
+                        None,
                         false,
                         config.trust.review,
                         ocr,
@@ -2431,12 +2456,13 @@ pub fn follow_up_trivial_on(
             record,
             "follow-up",
             &grace_fingerprint,
+            &fingerprint,
             ocr_state(record, &snapshot),
             dry_run,
         ) {
-            Some(approved) => approved,
-            None => {
-                report.skipped_other += 1;
+            ApprovedPrepared::Standing(approved) => approved,
+            ApprovedPrepared::Escalated => {
+                report.escalated += 1;
                 continue;
             }
         };
@@ -2601,6 +2627,61 @@ pub fn follow_up_trivial_on(
             report.awaiting_approval += 1;
             continue;
         }
+        // The preparation binds the approver it names: the
+        // content fingerprint does not move when approver A
+        // is replaced by B, so without this check an approved
+        // body naming A would execute on B's authority while
+        // the approval evidence records B. A replaced
+        // approver makes the approval stale — it clears and
+        // escalates like a moved fingerprint. A pending
+        // preparation naming a replaced approver clears too,
+        // so the checkpoint below prepares a fresh body and
+        // evidence naming the approver who actually
+        // authorizes, instead of standing the stale one for
+        // the human to click.
+        if let Some(prepared) = &approved
+            && prepared.approver.as_deref() != Some(approver.reviewer.as_str())
+        {
+            queue.clear_prepared(
+                instance_alias,
+                &record.reference,
+                "follow-up",
+                &grace_fingerprint,
+                "prepared follow-up refused: approver changed since approval (stale)",
+            );
+            escalate_autonomous(
+                queue,
+                instance_alias,
+                record,
+                "follow-up",
+                verdict.rule.as_deref(),
+                ocr_state(record, &snapshot),
+                "approved prepared follow-up is stale: the approver changed since approval",
+                "The approver changed since the preparation was approved; what does a human decide?",
+                &fingerprint,
+                dry_run,
+            );
+            report.escalated += 1;
+            continue;
+        }
+        if approved.is_none()
+            && queue
+                .find(instance_alias, &record.reference)
+                .and_then(|current| current.prepared_action.as_ref())
+                .is_some_and(|prepared| {
+                    prepared.kind == "follow-up"
+                        && prepared.fingerprint == grace_fingerprint
+                        && prepared.approver.as_deref() != Some(approver.reviewer.as_str())
+                })
+        {
+            queue.clear_prepared(
+                instance_alias,
+                &record.reference,
+                "follow-up",
+                &grace_fingerprint,
+                "prepared follow-up refused: approver changed since preparation (stale)",
+            );
+        }
         // The fresh diff is re-derived trivial-only: a diff that
         // is no longer a changelog-only change is skipped, never
         // written — the submission moved past the trivial fix the
@@ -2715,8 +2796,10 @@ pub fn follow_up_trivial_on(
                     "follow-up",
                     &prepared_body,
                     &grace_fingerprint,
+                    &fingerprint,
                     evidence,
                     None,
+                    Some(&approver.reviewer),
                     approved.is_some(),
                     config.trust.review,
                     ocr_state(record, &snapshot),
@@ -2846,6 +2929,37 @@ pub fn follow_up_trivial_on(
                     report.awaiting_approval += 1;
                     return LockFlow::Next;
                 };
+                // An approved body names the first read's
+                // approver: if the re-read authorizes through a
+                // different approver, the approved body no
+                // longer matches the authority the approval
+                // evidence would record, so it clears and
+                // escalates instead of writing. An unapproved
+                // write regenerates its message from the
+                // re-read approver below and needs no check.
+                if approved.is_some() && approver_again.reviewer != approver.reviewer {
+                    queue.clear_prepared(
+                        instance_alias,
+                        &record.reference,
+                        "follow-up",
+                        &grace_fingerprint,
+                        "prepared follow-up refused: approver changed since approval (stale)",
+                    );
+                    escalate_autonomous(
+                        queue,
+                        instance_alias,
+                        record,
+                        "follow-up",
+                        verdict.rule.as_deref(),
+                        ocr_state(record, &snapshot),
+                        "approved prepared follow-up is stale: the approver changed since approval",
+                        "The approver changed since the preparation was approved; what does a human decide?",
+                        &fingerprint,
+                        dry_run,
+                    );
+                    report.escalated += 1;
+                    return LockFlow::Next;
+                }
                 // The write is authorized by the re-read approval, not the
                 // first read's: the evidence records the head and approver
                 // the write actually relied on.

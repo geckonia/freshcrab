@@ -2926,6 +2926,12 @@ pub struct CommentReport {
     /// from `skipped` and `cap_stopped` so a canary pause is
     /// never read as cap exhaustion.
     pub canary_stopped: usize,
+    /// Items escalated for a human: human trust, or a stale
+    /// approved preparation that cleared and escalated.
+    pub escalated: usize,
+    /// Items whose dismissed preparation suppressed the act:
+    /// nothing prepared, nothing escalated.
+    pub suppressed: usize,
 }
 
 /// The outcome of commenting on one instance on one backend.
@@ -2954,6 +2960,10 @@ pub struct CommentInstanceReport {
     /// skipped until a run verifies the kind's canary, counted
     /// apart from `skipped_other` and `cap_stopped`.
     pub canary_stopped: usize,
+    pub escalated: usize,
+    /// Items whose dismissed preparation suppressed the act:
+    /// nothing prepared, nothing escalated.
+    pub suppressed: usize,
     /// The comment run itself failed (no records commented on
     /// this arm).
     pub error: Option<String>,
@@ -2974,6 +2984,8 @@ review_stage_reports!(
     failed,
     cap_stopped,
     canary_stopped,
+    escalated,
+    suppressed,
 );
 
 /// The outcome of the trivial-fix grace stage (accept
@@ -3524,12 +3536,13 @@ pub fn comment_on(
             record,
             "comment",
             &fingerprint,
+            &fingerprint,
             ocr,
             dry_run,
         ) {
-            Some(approved) => approved,
-            None => {
-                report.skipped_other += 1;
+            ApprovedPrepared::Standing(approved) => approved,
+            ApprovedPrepared::Escalated => {
+                report.escalated += 1;
                 continue;
             }
         };
@@ -3682,6 +3695,7 @@ pub fn comment_on(
                     "comment",
                     &body,
                     &fingerprint,
+                    &fingerprint,
                     prepared_evidence(
                         record,
                         &snapshot,
@@ -3694,6 +3708,7 @@ pub fn comment_on(
                         &budget_evidence(budget, ReviewActionKind::Comment, config, queue),
                     ),
                     None,
+                    None,
                     approved.is_some(),
                     config.trust.review,
                     ocr,
@@ -3704,8 +3719,12 @@ pub fn comment_on(
                         report.prepared += 1;
                         return LockFlow::Next;
                     }
-                    TrustCheckpoint::Escalated | TrustCheckpoint::Suppressed => {
-                        report.skipped_other += 1;
+                    TrustCheckpoint::Escalated => {
+                        report.escalated += 1;
+                        return LockFlow::Next;
+                    }
+                    TrustCheckpoint::Suppressed => {
+                        report.suppressed += 1;
                         return LockFlow::Next;
                     }
                 }

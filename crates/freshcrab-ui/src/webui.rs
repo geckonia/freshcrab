@@ -1667,20 +1667,31 @@ fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
         .iter()
         .filter(|record| record.prepared_action.is_some())
         .collect();
-    let prepared_only = prepared
+    // Index the escalated (instance, reference) pairs once:
+    // the header count and the rendering loop below share
+    // the one filtered collection instead of each scanning
+    // every escalated record per prepared record.
+    let escalated_keys: HashSet<(&str, &str)> = records
         .iter()
+        .map(|r| (r.instance.as_str(), r.reference.as_str()))
+        .collect();
+    let prepared_only: Vec<_> = prepared
+        .iter()
+        .copied()
         .filter(|record| {
-            !records
-                .iter()
-                .any(|r| r.instance == record.instance && r.reference == record.reference)
+            !escalated_keys.contains(&(record.instance.as_str(), record.reference.as_str()))
         })
-        .count();
+        .collect();
     // The header counts the retained incoming total, not
     // the served window; the poll line below discloses the
     // cut when the window is partial.
     let mut out = format!(
         "<h2>Escalated (store-read): {}</h2>\n",
-        entries.len() + records.len() + batches.len() + snapshot.incoming_total + prepared_only
+        entries.len()
+            + records.len()
+            + batches.len()
+            + snapshot.incoming_total
+            + prepared_only.len()
     );
     if entries.is_empty()
         && records.is_empty()
@@ -1740,11 +1751,7 @@ fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
     // Only preparations not already listed as escalations
     // render here, matching the header count: an audit
     // escalation with a prepared action appears once.
-    for record in prepared.iter().filter(|record| {
-        !records
-            .iter()
-            .any(|r| r.instance == record.instance && r.reference == record.reference)
-    }) {
+    for record in &prepared_only {
         let action = record.prepared_action.as_ref().expect("prepared");
         out.push_str(&format!(
             "<li><a href=\"{}\">{}</a> prepared {} ({}) {} (audit trust)</li>\n",

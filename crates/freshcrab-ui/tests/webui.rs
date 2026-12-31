@@ -2428,6 +2428,7 @@ fn dashboard_browser() {
             grace_days: None,
             edited: false,
             approved_at: None,
+            approver: None,
         });
     let prepared_item = item_from_query(&prepared_snapshot, &parse_query("kind=review&ref=obs:1"))
         .unwrap()
@@ -4853,9 +4854,18 @@ fn prepared_action_renders_in_escalated_and_item_pages() {
         grace_days: None,
         edited: false,
         approved_at: None,
+        approver: None,
     });
     let config = canned_config();
     let html = route_test(&get("/?tab=escalated"), &snapshot, &config);
+    // Header count and rows read one filtered collection:
+    // the escalated entry, the escalated record, and the
+    // prepared-only record.
+    assert!(
+        html.body.contains("Escalated (store-read): 3"),
+        "prepared-only record counts in the header: {}",
+        html.body
+    );
     assert!(
         html.body
             .contains("prepared comment (pending) awaiting human approval"),
@@ -4912,12 +4922,18 @@ fn prepared_action_renders_in_escalated_and_item_pages() {
         grace_days: None,
         edited: false,
         approved_at: Some("1000".to_string()),
+        approver: None,
     });
     let html = route_test(&get("/?tab=escalated"), &snapshot, &config);
     assert_eq!(
         html.body.matches("obs:2").count(),
         1,
         "escalated+prepared lists once: {}",
+        html.body
+    );
+    assert!(
+        html.body.contains("Escalated (store-read): 2"),
+        "escalated+prepared counts once in the header too: {}",
         html.body
     );
     // A prepared-only approved record labels execution, not
@@ -4935,6 +4951,7 @@ fn prepared_action_renders_in_escalated_and_item_pages() {
         grace_days: None,
         edited: false,
         approved_at: Some("1000".to_string()),
+        approver: None,
     });
     let html = route_test(&get("/?tab=escalated"), &snapshot, &config);
     assert!(

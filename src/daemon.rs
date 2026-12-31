@@ -58,7 +58,7 @@ use crate::live_gate::MayAct;
 use crate::metrics::{
     Metrics, STAGE_CLEANUP, STAGE_CYCLE, STAGE_PIPELINE, STAGE_POLL, STAGE_RECLAIM, STAGE_SAVE,
 };
-use crate::notify::{Notifier, NotifyEvent};
+use crate::notify::{Notifier, NotifyEvent, NotifyOutcome};
 use crate::observer::{BudgetClient, BudgetDecision, BudgetError, Observer, TokenUsage};
 use crate::pipeline::reclaim_for_cycle;
 use crate::queue::{

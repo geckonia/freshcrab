@@ -2680,24 +2680,34 @@ pub(crate) fn run_cleanup_triggered(
                 // maintainer was already told (or is about to be),
                 // so the entry is re-notified with a fresh
                 // fingerprint at the next trigger instead.
-                if queue.notifier().notify(&event) {
-                    let replaced = queue.set_hygiene_first_seen(
-                        entry.key.clone(),
-                        now,
-                        entry.reason.clone(),
-                        dry_run,
-                    );
-                    newly_recorded.push((entry.key.clone(), replaced));
-                } else if !queue.notifier().enabled() {
-                    eprintln!(
-                        "cleanup: notifier disabled, cannot notify about {} — first-seen not recorded, entry will not be enforced",
-                        entry.key
-                    );
-                } else {
-                    eprintln!(
-                        "cleanup: {} already notified, first-seen not recorded",
-                        entry.key
-                    );
+                match queue.notifier().notify_outcome(&event) {
+                    NotifyOutcome::Recorded => {
+                        let replaced = queue.set_hygiene_first_seen(
+                            entry.key.clone(),
+                            now,
+                            entry.reason.clone(),
+                            dry_run,
+                        );
+                        newly_recorded.push((entry.key.clone(), replaced));
+                    }
+                    NotifyOutcome::Disabled => {
+                        eprintln!(
+                            "cleanup: notifier disabled, cannot notify about {} — first-seen not recorded, entry will not be enforced",
+                            entry.key
+                        );
+                    }
+                    NotifyOutcome::SuppressedByTrust => {
+                        eprintln!(
+                            "cleanup: notify trust is human, notification about {} suppressed — first-seen not recorded, entry will not be enforced",
+                            entry.key
+                        );
+                    }
+                    NotifyOutcome::Duplicate => {
+                        eprintln!(
+                            "cleanup: {} already notified, first-seen not recorded",
+                            entry.key
+                        );
+                    }
                 }
             }
             for key in &partition.stale_keys {

@@ -408,6 +408,30 @@ pub fn batch_description(batch: &BatchRecord, filed: &[String]) -> String {
     description
 }
 
+/// The escalation cause for a batch held whole when the
+/// automatic retry may not run: either the attempt budget
+/// is spent, or `trust.unknown` holds the retry for a
+/// human with attempts remaining. The one distinction
+/// every hold site names — a message promising attempts
+/// remaining past the budget misstates what a human
+/// retry can still do.
+pub fn batch_hold_cause(
+    reason: &str,
+    attempts: u32,
+    handoff_max_respawns: u32,
+    trust_unknown_label: &str,
+) -> String {
+    if attempts <= handoff_max_respawns {
+        format!(
+            "{reason}; trust.unknown is {trust_unknown_label} so the automatic retry is held for a human with attempts remaining (decide: hold, retry, or file-partial)"
+        )
+    } else {
+        format!(
+            "{reason}; the batch attempt budget is spent (decide: hold, retry, or file-partial)"
+        )
+    }
+}
+
 /// Classify one member failure for the batch failure rules,
 /// by the outcome kind and the failure reason/step — never by
 /// the handoff kind alone: the worker attaches an LLM-kind
@@ -2852,5 +2876,18 @@ mod tests {
             }
         }
         assert!(description.lines().next().unwrap().chars().count() <= 160);
+    }
+
+    #[test]
+    fn batch_hold_cause_names_spent_budget_past_the_cap() {
+        // Attempts remaining: the trust hold is named. Past
+        // the cap the message must not promise attempts
+        // remaining.
+        let held = batch_hold_cause("member failed", 1, 1, "human");
+        assert!(held.contains("trust.unknown is human"), "{held}");
+        assert!(held.contains("attempts remaining"), "{held}");
+        let spent = batch_hold_cause("member failed", 2, 1, "human");
+        assert!(spent.contains("attempt budget is spent"), "{spent}");
+        assert!(!spent.contains("attempts remaining"), "{spent}");
     }
 }
