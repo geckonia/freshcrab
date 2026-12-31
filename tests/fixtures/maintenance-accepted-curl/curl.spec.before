@@ -1,0 +1,3 @@
+Name:           curl%{?psuffix}
+Version:        8.14.1
+Release:        0

@@ -1,0 +1,10 @@
+Name:           curl%{?psuffix}
+Version:        8.14.1
+Release:        0
+Patch37:        curl-CVE-2026-5773.patch
+Patch38:        curl-CVE-2026-7168.patch
+Patch39:        curl-CVE-2026-8926.patch
+# PATCH-FIX-UPSTREAM CVE-2026-13608: OpenLDAP SASL authentication bypass (bsc#1277476)
+Patch40:        curl-CVE-2026-13608.patch
+Patch41:        curl-CVE-2026-80229.patch
+Patch42:        curl-CVE-2026-80230.patch

@@ -1,0 +1,29 @@
+-------------------------------------------------------------------
+Tue Sep  1 14:39:00 UTC 2026 - Pedro Monreal <pmonreal@suse.com>
+
+- Security fixes:
+  * CVE-2026-13608: OpenLDAP SASL authentication bypass (bsc#1277476)
+  * CVE-2026-80229: OpenSSL provider use-after-free (bsc#1277479)
+  * CVE-2026-80230: OpenSSL pinning bypass (bsc#1277480)
+  * Add patches:
+    - curl-CVE-2026-13608.patch
+    - curl-CVE-2026-80229.patch
+    - curl-CVE-2026-80230.patch
+
+-------------------------------------------------------------------
+Tue Aug 18 21:20:27 UTC 2026 - Pedro Monreal <pmonreal@suse.com>
+
+- Security fixes:
+  * CVE-2026-7168: cross-proxy Digest auth state leak (bsc#1263440)
+  * CVE-2026-8926: password leak with netrc and user in URL (bsc#1268412)
+  * Add patches:
+    - curl-CVE-2026-7168.patch
+    - curl-CVE-2026-8926.patch
+
+-------------------------------------------------------------------
+Tue Aug 18 13:57:03 UTC 2026 - Pedro Monreal <pmonreal@suse.com>
+
+- Security fix:
+  * CVE-2026-5773: wrong reuse of SMB connection (bsc#1262633)
+  * Add curl-CVE-2026-5773.patch
+

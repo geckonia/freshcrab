@@ -2660,6 +2660,118 @@ fn leap_csaf_discovery_maintained_bound_augments() {
     assert_eq!(discovery.hits[0].package, "foo");
 }
 
+#[test]
+fn leap_accepted_maintenance_update_fixture_admits_then_closes() {
+    // Synthetic maintenance e2e on the assets of an
+    // accepted pool update (tests/fixtures/
+    // maintenance-accepted-curl): the CSAF document in
+    // its live shape (plain-package known_affected beside
+    // recommended NEVRA ids) admits the hit inside the
+    // maintained set, the pre-update changelog queues a
+    // Leap security entry at the shipped version, and
+    // the accepted changelog naming the CVE closes it.
+    // The manifest patches are the spec Patch lines and
+    // the changelog patch list of the accepted update;
+    // none of its CVEs is named before it.
+    const MANIFEST: &str =
+        include_str!("../../tests/fixtures/maintenance-accepted-curl/accepted-update.json");
+    const SPEC_BEFORE: &str =
+        include_str!("../../tests/fixtures/maintenance-accepted-curl/curl.spec.before");
+    const SPEC_AFTER: &str =
+        include_str!("../../tests/fixtures/maintenance-accepted-curl/curl.spec.after");
+    const CHANGES_BEFORE: &str =
+        include_str!("../../tests/fixtures/maintenance-accepted-curl/curl.changes.before");
+    const CHANGES_AFTER: &str =
+        include_str!("../../tests/fixtures/maintenance-accepted-curl/curl.changes.after");
+    const CSAF_INDEX: &str =
+        include_str!("../../tests/fixtures/maintenance-accepted-curl/csaf-changes.csv");
+    const CSAF_DOC: &str =
+        include_str!("../../tests/fixtures/maintenance-accepted-curl/csaf-cve-2026-13608.json");
+    for cve in [
+        "CVE-2026-5773",
+        "CVE-2026-7168",
+        "CVE-2026-8926",
+        "CVE-2026-13608",
+        "CVE-2026-80229",
+        "CVE-2026-80230",
+    ] {
+        assert!(MANIFEST.contains(cve), "{cve} in manifest");
+        assert!(!CHANGES_BEFORE.contains(cve), "{cve} unnamed before");
+        assert!(CHANGES_AFTER.contains(cve), "{cve} named after");
+        let patch = format!("curl-{cve}.patch");
+        assert!(MANIFEST.contains(&patch), "{patch} in manifest");
+        assert!(!SPEC_BEFORE.contains(&patch), "{patch} absent before");
+        assert!(SPEC_AFTER.contains(&patch), "{patch} in spec after");
+        assert!(CHANGES_AFTER.contains(&patch), "{patch} in changelog after");
+    }
+    let http_for = |changes: &str| {
+        with_maintained_set(
+            FakeHttpClient::new()
+                .with(
+                    "https://repology.org/api/v1/project/curl",
+                    r#"[{"repo": "fedora_41", "version": "8.14.1", "status": "newest"}, {"repo": "debian_12", "version": "8.14.1", "status": "newest"}]"#,
+                )
+                .with(
+                    "https://release-monitoring.org/api/v2/projects/?name=curl&items_per_page=250",
+                    r#"{"items": []}"#,
+                )
+                .with(
+                    "https://distrowatch.com/table.php?distribution=opensuse",
+                    "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Leap:16.0/curl/curl.spec",
+                    SPEC_BEFORE,
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Leap:16.0/curl/curl.changes",
+                    changes,
+                )
+                .with(
+                    "https://ftp.suse.com/pub/projects/security/csaf-vex/changes.csv",
+                    CSAF_INDEX,
+                )
+                .with(
+                    "https://ftp.suse.com/pub/projects/security/csaf-vex/2026/cve-2026-13608.json",
+                    CSAF_DOC,
+                ),
+            &["curl"],
+            &["bar"],
+        )
+    };
+    let run = |changes: &str| {
+        let http: &FakeHttpClient = Box::leak(Box::new(http_for(changes)));
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let watcher = watcher_with_http(http, live())
+            .with_target(Target::Leap {
+                version: "16.0".to_string(),
+            })
+            .with_testing_mode(true)
+            .with_leap_scope_bound(LeapScopeBound::Maintained { exclusions: vec![] })
+            .with_leap_gitea_client(Some(leap_gitea(http)))
+            .with_csaf_discovery_state(dir.path().join("csaf.json"), false);
+        watcher.check_packages(&[], &[])
+    };
+    let (entries, coverage) = run(CHANGES_BEFORE);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0].package, "curl");
+    assert_eq!(entries[0].kind, UpdateKind::Security);
+    assert_eq!(entries[0].cves, vec!["CVE-2026-13608".to_string()]);
+    assert_eq!(entries[0].factory_version, "8.14.1");
+    assert_eq!(entries[0].upstream_version, "8.14.1");
+    assert_eq!(
+        entries[0].target,
+        Target::Leap {
+            version: "16.0".to_string()
+        }
+    );
+    let discovery = coverage.csaf_discovery.expect("discovery report");
+    assert_eq!(discovery.hits.len(), 1, "{discovery:?}");
+    assert_eq!(discovery.hits[0].package, "curl");
+    let (entries, _coverage) = run(CHANGES_AFTER);
+    assert!(entries.is_empty(), "{entries:?}");
+}
+
 fn leap_watcher_embargoed(http: &'static FakeHttpClient) -> Watcher<'static> {
     watcher_with_http(http, live())
         .with_target(Target::Leap {
