@@ -16,6 +16,8 @@ pub fn render(out: &mut String, item: &Item<'_>, page: Option<&WorkerLogPageDto>
         let lock = match item {
             Item::Updater(e) => e.lock.as_ref(),
             Item::Reviewer(r) => r.lock.as_ref(),
+            // Incoming work is not freshcrab-owned: no lock.
+            Item::Incoming(_) => None,
         };
         if let Some(lock) = lock {
             let time = lock

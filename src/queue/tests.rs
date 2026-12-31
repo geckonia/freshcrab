@@ -9241,6 +9241,32 @@ fn day_start_and_day_key_and_parse_day_round_trip() {
 }
 
 #[test]
+fn parse_instant_reads_epoch_and_utc_iso_only() {
+    assert_eq!(parse_instant("1700000000"), Some(1_700_000_000));
+    assert_eq!(parse_instant("2023-11-14T22:13:20Z"), Some(1_700_000_000));
+    assert_eq!(
+        parse_instant("2023-11-14T22:13:20.500Z"),
+        Some(1_700_000_000)
+    );
+    // Impossible calendar/clock, offsets, week dates, leap
+    // seconds and pre-1970 are corrupt stored shapes, not
+    // second spellings.
+    for bad in [
+        "2026-02-31T00:00:00Z",
+        "2023-11-14T24:00:00Z",
+        "2023-11-14T22:13:60Z",
+        "2023-11-14T22:13:20+01:00",
+        "2023-W46-2T22:13:20Z",
+        "1960-01-01T00:00:00Z",
+        "2023-11-14 22:13:20Z",
+        "2023-11-14T22:13:20.Z",
+        "not-a-time",
+    ] {
+        assert_eq!(parse_instant(bad), None, "{bad}");
+    }
+}
+
+#[test]
 fn refresh_clears_sr_id_and_takes_new_cves() {
     let path = tmp_path();
     let mut q = Queue::open(&path).unwrap();

@@ -2403,6 +2403,16 @@ fn dashboard_browser() {
         let html = route_test(&get(&format!("/?{query}")), &snapshot, &config).body;
         std::fs::write(dir.path().join(format!("{name}.html")), html).unwrap();
     }
+    // A warning-banner dashboard: the operator-warnings
+    // section stands beside the tab section, so browser
+    // selectors must scope to the tab section by id.
+    let warning_config = Config {
+        kill_switch: true,
+        ..config.clone()
+    };
+    let warning_html = route_test(&get("/?tab=needs-you"), &snapshot, &warning_config).body;
+    assert!(warning_html.contains("Operator warnings"), "{warning_html}");
+    std::fs::write(dir.path().join("needs-you-warning.html"), warning_html).unwrap();
     // The cycle fixture starts from a recorded poll, so the
     // browser sequence exercises refresh over a non-null
     // server-rendered poll line, not only the empty shape.
@@ -4912,6 +4922,10 @@ fn prepared_action_renders_in_escalated_and_item_pages() {
     assert!(
         html.contains("name=\"prepared_revision\" value=\"rev-1\""),
         "got: {html}"
+    );
+    assert!(
+        html.contains("<textarea name=\"body\" data-prepared-body"),
+        "e shortcut editor target renders: {html}"
     );
     assert!(html.contains("Approve prepared action"), "got: {html}");
     assert!(html.contains("Dismiss prepared action"), "got: {html}");

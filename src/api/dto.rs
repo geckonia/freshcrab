@@ -133,6 +133,23 @@ pub(crate) fn served_entry(entry: &QueueEntry, config: &Config) -> QueueEntry {
     served
 }
 
+/// The served copy of one incoming escalation: evidence
+/// lines scrubbed through the same helper every other
+/// served surface uses. `/api/state` and `/api/item` both
+/// serve this copy, so the item page never carries evidence
+/// the snapshot would have scrubbed.
+pub(crate) fn served_incoming(
+    escalation: &crate::review_queue::IncomingEscalation,
+) -> crate::review_queue::IncomingEscalation {
+    let mut served = escalation.clone();
+    served.evidence = served
+        .evidence
+        .iter()
+        .map(|line| ocr::scrubbed(line))
+        .collect();
+    served
+}
+
 /// The served copy of one review record: the record as the
 /// dashboard reads it, with the worker-written text an
 /// escalation carries — the escalation reason, question and
@@ -437,32 +454,18 @@ pub fn state_dto(
             srs_filed_today: snapshot.srs_filed_today,
             reserved_sr_slots: snapshot.reserved_sr_slots,
             hygiene_watched: snapshot.hygiene_watched.iter().cloned().collect(),
-            hygiene: crate::api_dto::HygieneStateDto {
-                findings: snapshot
-                    .hygiene
-                    .findings
-                    .iter()
-                    .map(|finding| crate::api_dto::HygieneFindingDto {
-                        reason: ocr::scrubbed(&finding.reason),
-                        ..finding.clone()
-                    })
-                    .collect(),
-                ..snapshot.hygiene.clone()
+            hygiene: {
+                // Clone once and scrub each reason in place:
+                // a struct-update clone would copy the whole
+                // findings vector only to drop it.
+                let mut hygiene = snapshot.hygiene.clone();
+                for finding in &mut hygiene.findings {
+                    finding.reason = ocr::scrubbed(&finding.reason);
+                }
+                hygiene
             },
             snapshot_at: snapshot.snapshot_at,
-            incoming: snapshot
-                .incoming
-                .iter()
-                .map(|escalation| {
-                    let mut served = escalation.clone();
-                    served.evidence = served
-                        .evidence
-                        .iter()
-                        .map(|line| ocr::scrubbed(line))
-                        .collect();
-                    served
-                })
-                .collect(),
+            incoming: snapshot.incoming.iter().map(served_incoming).collect(),
             incoming_total: snapshot.incoming_total,
             incoming_warnings: snapshot.incoming_warnings.clone(),
             incoming_last_poll_unix: snapshot.incoming_last_poll_unix,
@@ -784,6 +787,15 @@ pub fn route_api(
                         obs_build: None,
                         kind: ReviewKindDto,
                         item: Box::new(served_review(record)),
+                    }))
+                }
+                Ok(Some(Item::Incoming(escalation))) => {
+                    Response::json(&ItemResponseDto::Incoming(ItemIncomingResponseDto {
+                        snapshot_at: snapshot.snapshot_at,
+                        served_at,
+                        obs_build: None,
+                        kind: IncomingKindDto,
+                        item: Box::new(served_incoming(escalation)),
                     }))
                 }
                 Ok(None) => Response::not_found(true),

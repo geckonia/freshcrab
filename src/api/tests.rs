@@ -926,6 +926,55 @@ fn item_response_bodies_deserialize_into_their_dto() {
         &serde_json::from_str(&response.body).unwrap(),
         &["snapshot_at", "served_at", "obs_build", "kind", "item"],
     );
+    // Incoming is the same item lookup, not a parallel API:
+    // key names it precisely, ref names it too, a missing
+    // name is a 400.
+    let mut snapshot = canned_snapshot();
+    snapshot.incoming = vec![crate::review_queue::IncomingEscalation {
+        key: "k1".to_string(),
+        instance: "default".to_string(),
+        instance_url: "https://api.opensuse.org".to_string(),
+        kind: "comment".to_string(),
+        request_id: Some(7),
+        reference: "obs:7".to_string(),
+        title: "fix".to_string(),
+        author: "reviewer".to_string(),
+        summary: "commented".to_string(),
+        proposed_action: "Reply.".to_string(),
+        first_seen_unix: 100,
+        external_url: None,
+        notified: false,
+        evidence: vec!["OCR NO-GO on tree abc: SECRET finding excerpt".to_string()],
+    }];
+    for path in [
+        "/api/item?kind=incoming&key=k1",
+        "/api/item?kind=incoming&ref=obs:7",
+    ] {
+        let response = route_test(&get(path), &snapshot, &config);
+        assert_eq!(response.status, 200, "{path}: {}", response.body);
+        let dto: ItemResponseDto = serde_json::from_str(&response.body).unwrap();
+        let ItemResponseDto::Incoming(crate::api_dto::ItemIncomingResponseDto {
+            kind,
+            item,
+            obs_build,
+            ..
+        }) = dto
+        else {
+            panic!("incoming arm expected: {}", response.body);
+        };
+        assert_eq!(kind.as_str(), "incoming");
+        assert_eq!(item.key, "k1");
+        assert!(obs_build.is_none());
+        // Evidence crosses scrubbed, exactly as /api/state
+        // serves it: the NO-GO excerpt never crosses.
+        assert!(!response.body.contains("SECRET"), "{}", response.body);
+        assert_exact_keys(
+            &serde_json::from_str(&response.body).unwrap(),
+            &["snapshot_at", "served_at", "obs_build", "kind", "item"],
+        );
+    }
+    let response = route_test(&get("/api/item?kind=incoming"), &snapshot, &config);
+    assert_eq!(response.status, 400);
 }
 
 #[test]

@@ -734,6 +734,10 @@ mod tests {
             serde_json::json!("review")
         );
         assert_eq!(
+            serde_json::to_value(IncomingKindDto).unwrap(),
+            serde_json::json!("incoming")
+        );
+        assert_eq!(
             serde_json::to_value(ScopeImpactKindDto::Known).unwrap(),
             serde_json::json!("known")
         );
@@ -776,6 +780,7 @@ mod tests {
         pin_discriminant!(ReviewRecordStatusDto, "Review record");
         pin_discriminant!(UpdaterKindDto, "updater");
         pin_discriminant!(ReviewKindDto, "review");
+        pin_discriminant!(IncomingKindDto, "incoming");
         pin_discriminant!(UnavailableStatusDto, "unavailable");
         for (kind, wire) in [
             (ScopeImpactKindDto::Known, "known"),
