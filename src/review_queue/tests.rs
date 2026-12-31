@@ -43560,3 +43560,189 @@ fn refresh_on_counts_a_failed_read() {
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(format!("{path}.lock"));
 }
+
+#[test]
+fn client_labels_name_host_alias_and_default_forge_once() {
+    let mut instance = test_instance();
+    assert_eq!(
+        client_labels(&instance, "obs"),
+        vec!["api.opensuse.org", "default", "obs"]
+    );
+    instance.alias = "prod".to_string();
+    assert_eq!(
+        client_labels(&instance, "obs"),
+        vec!["api.opensuse.org", "prod"]
+    );
+    // A label repeated across host, alias, and forge stands once.
+    instance.alias = "api.opensuse.org".to_string();
+    assert_eq!(client_labels(&instance, "obs"), vec!["api.opensuse.org"]);
+    instance.alias = "default".to_string();
+    instance.url = "https://default.example".to_string();
+    assert_eq!(
+        client_labels(&instance, "default"),
+        vec!["default.example", "default"]
+    );
+}
+
+#[test]
+fn arm_build_error_display_names_each_variant() {
+    assert_eq!(
+        ArmBuildError::MissingCredentials.to_string(),
+        "no credentials"
+    );
+    assert_eq!(
+        ArmBuildError::HttpUnavailable("tls".to_string()).to_string(),
+        "health-check HTTP client unavailable: tls"
+    );
+    assert_eq!(
+        ArmBuildError::Construction("bad base".to_string()).to_string(),
+        "bad base"
+    );
+    assert_eq!(
+        ArmBuildError::UnsupportedForge(ForgeKind::GitHub).to_string(),
+        "not a geectl forge: github"
+    );
+}
+
+#[test]
+fn arm_buildable_refuses_missing_credentials_and_unsupported_forge() {
+    let mut instance = test_instance();
+    instance.obs_credentials = None;
+    instance.gitea_credentials = None;
+    assert_eq!(
+        arm_buildable(&instance, ForgeKind::Obs),
+        Err(ArmBuildError::MissingCredentials)
+    );
+    assert_eq!(
+        arm_buildable(&instance, ForgeKind::Gitea),
+        Err(ArmBuildError::MissingCredentials)
+    );
+    assert_eq!(
+        arm_buildable(&instance, ForgeKind::GitHub),
+        Err(ArmBuildError::UnsupportedForge(ForgeKind::GitHub))
+    );
+}
+
+/// A source implementing only the required reads, so the trait
+/// defaults are the ones under test.
+struct BareSource;
+
+impl PullRequestSource for BareSource {
+    fn search(&self, _query: &PullRequestSearch) -> Result<Vec<PullRequestSummary>, GeectlError> {
+        unimplemented!()
+    }
+    fn search_with_reviewer_groups(
+        &self,
+        _query: &PullRequestSearch,
+        _reviewer_groups: &[String],
+    ) -> Result<Vec<PullRequestSummary>, GeectlError> {
+        unimplemented!()
+    }
+    fn show(&self, _reference: &PullRequestRef) -> Result<PullRequest, GeectlError> {
+        unimplemented!()
+    }
+    fn diff(&self, _reference: &PullRequestRef) -> Result<String, GeectlError> {
+        unimplemented!()
+    }
+    fn build_results(&self, _project: &str, _package: &str) -> Result<BuildResults, GeectlError> {
+        unimplemented!()
+    }
+    fn maintainers(&self, _project: &str, _package: &str) -> Result<Vec<NamedRole>, GeectlError> {
+        unimplemented!()
+    }
+    fn project_maintainers(&self, _project: &str) -> Result<Vec<NamedRole>, GeectlError> {
+        unimplemented!()
+    }
+    fn comment(
+        &self,
+        _reference: &PullRequestRef,
+        _body: &str,
+        _dry_run: &geectl::obs::DryRun,
+    ) -> Result<Option<ReviewComment>, GeectlError> {
+        unimplemented!()
+    }
+    fn comments(&self, _reference: &PullRequestRef) -> Result<Vec<ReviewComment>, GeectlError> {
+        unimplemented!()
+    }
+    fn request_changes(
+        &self,
+        _reference: &PullRequestRef,
+        _message: Option<&str>,
+        _commit: Option<&str>,
+        _dry_run: &geectl::obs::DryRun,
+    ) -> Result<Option<ReviewOpinion>, GeectlError> {
+        unimplemented!()
+    }
+    fn obs_request(&self, _id: u64) -> Result<Request, GeectlError> {
+        unimplemented!()
+    }
+    fn list_files(
+        &self,
+        _project: &str,
+        _package: &str,
+        _rev: Option<&str>,
+    ) -> Result<DirectoryListing, GeectlError> {
+        unimplemented!()
+    }
+    fn source_file_capped(
+        &self,
+        _project: &str,
+        _package: &str,
+        _file: &str,
+        _rev: Option<&str>,
+        _max_bytes: usize,
+    ) -> Result<String, GeectlError> {
+        unimplemented!()
+    }
+    fn source_file_bytes_capped(
+        &self,
+        _project: &str,
+        _package: &str,
+        _file: &str,
+        _rev: Option<&str>,
+        _max_bytes: usize,
+    ) -> Result<Vec<u8>, GeectlError> {
+        unimplemented!()
+    }
+    fn expand_link(
+        &self,
+        _project: &str,
+        _package: &str,
+        _rev: Option<&str>,
+    ) -> Result<ExpandedLink, GeectlError> {
+        unimplemented!()
+    }
+    fn whoami(&self) -> Result<GiteaUser, GeectlError> {
+        unimplemented!()
+    }
+    fn is_team_member(&self, _team_id: i64, _login: &str) -> Result<bool, GeectlError> {
+        unimplemented!()
+    }
+    fn group_members(&self, _group: &str) -> Result<Vec<String>, GeectlError> {
+        unimplemented!()
+    }
+    fn group_list(&self) -> Result<Vec<String>, GeectlError> {
+        unimplemented!()
+    }
+}
+
+#[test]
+fn source_defaults_refuse_without_the_arm_read() {
+    let source = BareSource;
+    let err = source
+        .action_diffs(&PullRequestRef::Obs(123))
+        .expect_err("no per-action read refuses");
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert!(
+        err.to_string()
+            .contains("per-action diffs need the OBS arm")
+    );
+    let err = source
+        .maintainership("owner", "repo")
+        .expect_err("no Gitea backend refuses");
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert!(
+        err.to_string()
+            .contains("maintainership needs the Gitea arm")
+    );
+}
