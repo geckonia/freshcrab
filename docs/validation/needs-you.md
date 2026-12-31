@@ -84,6 +84,39 @@ Under a warning, or with the instance scan unavailable
 (orphaned state unknown, stated beside the list), an
 empty home is not an all-clear and never claims it is.
 
+## Liveness
+
+The home and the trust strip stay current without a
+reload when JavaScript runs. The server pushes a bare
+needs-you count over `/events/liveness` (server-sent
+events, behind the same auth as the pages, bounded in
+stream count and duration, with heartbeats) whenever the
+needs-you set or the trust strip changes. The browser
+then re-fetches the server-rendered fragments
+(`/fragments/needs-you`, `/fragments/trust-strip`) through
+htmx and swaps them in; JavaScript renders no domain
+content and holds no domain state, and the count change
+is announced to assistive tech without re-reading the
+list. Focus, bulk selections and the bulk results list
+inside a swapped fragment survive the swap, and the
+needs-you swap is held back while a bulk decision loop
+is in flight, so a refresh can neither erase a partial
+failure's per-item outcomes nor re-enable its buttons
+mid-flight. Keyboard navigation
+(`j`/`k` move, `Enter` open, `a`/`d` decide with confirm,
+`e` edit) enhances the same server markup.
+
+With JavaScript off, the home is plain links and forms:
+rows link to their decision pages, the trust strip links
+to System, queue filters submit as a form, and a manual
+reload shows the current set. Bulk decisions and the
+decision recording on the item page remain
+script-driven; the bulk bar says so in a `noscript` note
+and each item stays reachable by its link. The static
+accessibility gate (`scripts/ui-a11y.sh`) validates the
+rendered pages carrying the fragments, including the
+enhanced home.
+
 ## Flow tests
 
 `flow_needs_you_open_item_decide_and_next_advances`
@@ -92,10 +125,11 @@ empty home is not an all-clear and never claims it is.
 empty-under-warning not-all-clear),
 `flow_held_escalated_sections_and_counts_agree`,
 `flow_trust_strip_holding_matches_blocked_item_action`,
-`flow_bulk_partial_failure_surfaces_per_item`, and
+`flow_bulk_partial_failure_surfaces_per_item`,
+`flow_needs_you_liveness_fragments_and_js_off`, and
 `flow_legacy_tab_ids_land_on_sane_pages` in
 `crates/freshcrab-ui/tests/webui.rs`. The bulk flow test
-pins the bulk script's per-item outcome lines and its
-reload-only-on-full-success conditional as rendered text;
+pins the bulk island's per-item outcome lines and its
+reload-only-on-full-success conditional as asset text;
 it does not execute the script in a browser, so script
 execution itself is substring-pinned, not driven.

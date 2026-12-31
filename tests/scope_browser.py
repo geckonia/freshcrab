@@ -60,7 +60,10 @@ def check(browser, daemon, url, overrides_url, repository_url):
     assert desktop.request.get(f"{daemon}/scope").status == 404
     headers = desktop.request.get(url).headers
     assert headers["x-frame-options"] == "DENY"
-    assert headers["content-security-policy"] == "frame-ancestors 'none'"
+    csp = headers["content-security-policy"]
+    assert "frame-ancestors 'none'" in csp, csp
+    assert "default-src 'none'" in csp, csp
+    assert "unsafe-inline" not in csp and "unsafe-eval" not in csp, csp
     api = url.removesuffix("/scope") + "/api/scope"
     revision = desktop.request.get(api).json()["revision"]
     for action in ["preview", "apply"]:

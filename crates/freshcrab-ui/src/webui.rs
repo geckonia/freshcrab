@@ -44,6 +44,148 @@ use freshcrab_api::{
     ReleaserAuditDto, StateDto, ToolMetricsDto, WorkerLogPageDto,
 };
 
+/// The vendored htmx release: one pinned file, served
+/// static from `assets/` with its licence beside it. The
+/// tool-pin check compares this version against the npm
+/// `latest` tag; a bump replaces the vendored file and
+/// this constant together.
+pub const HTMX_VERSION: &str = "2.0.11";
+/// Content pin for the vendored file: the tool-pin check
+/// hashes the vendored bytes against this, so a renamed
+/// old release or substituted content cannot pass under
+/// the version label. A bump updates file, licence,
+/// version and this hash together.
+pub const HTMX_SHA256: &str = "d6fdc75f204e6bdefa99b69bf1e6d4ac69b8a364f77929f45c13476b4000f717";
+pub const HTMX_JS: &str = include_str!("../assets/htmx-2.0.11.min.js");
+/// The vanilla islands (keyboard, bulk decisions, the
+/// liveness trigger): no domain rendering, no domain state.
+pub const ISLANDS_JS: &str = include_str!("../assets/islands.js");
+
+/// Cache-busting asset URLs: the htmx URL carries its
+/// pinned version, the islands URL a content hash, so a
+/// versioned URL may cache immutably and an upgrade never
+/// serves a stale island beside fresh markup.
+pub fn htmx_asset_url() -> String {
+    format!("/assets/htmx.min.js?v={HTMX_VERSION}")
+}
+
+pub fn islands_version() -> String {
+    format!("{:08x}", content_hash(ISLANDS_JS))
+}
+
+pub fn islands_asset_url() -> String {
+    format!("/assets/islands.js?v={}", islands_version())
+}
+
+/// Subresource integrity for one script asset, computed
+/// from the vendored/own bytes the server serves: the
+/// accessibility gate requires SRI on script elements, and
+/// the browser refuses a mismatched asset outright.
+fn asset_integrity(body: &str) -> String {
+    use base64::Engine;
+    use sha2::Digest;
+    format!(
+        "sha384-{}",
+        base64::engine::general_purpose::STANDARD.encode(sha2::Sha384::digest(body.as_bytes()))
+    )
+}
+
+fn content_hash(text: &str) -> u32 {
+    // FNV-1a: a cache key, not a security digest.
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in text.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+/// Bodies of the inline `<script>` and `<style>` blocks the
+/// trusted compile-time page sources carry, for the
+/// content-security-policy hash list. Extracted from the
+/// sources themselves, never from a rendered response: a
+/// hash computed over response bytes would bless whatever
+/// a rendering bug injected. The mutation script and the
+/// dashboard, scope, item-log, update-check and
+/// run-controls fragments are the remaining inline islands;
+/// new inline blocks must join this list or the CSP test
+/// that hashes every rendered page fails.
+pub(crate) fn inline_script_bodies() -> Vec<String> {
+    let mut bodies = vec![inline_body(MUTATION_SCRIPT, "script")];
+    for source in [
+        include_str!("dashboard.html"),
+        include_str!("scope.html"),
+        include_str!("webui/item_log.html"),
+        include_str!("webui/update_check.html"),
+        include_str!("webui/run_controls.html"),
+    ] {
+        bodies.extend(inline_bodies(source, "script"));
+    }
+    bodies
+}
+
+pub(crate) fn inline_style_bodies() -> Vec<String> {
+    let theme = freshcrab::api::theme::THEME_CSS;
+    let mut bodies = vec![theme.to_string(), format!("{theme}{}", spend::SPEND_CSS)];
+    // The scope sheet inlines the theme at its placeholder;
+    // hash the substituted body the page actually carries.
+    let scope = include_str!("scope.html").replacen("/*__THEME__*/", theme, 1);
+    bodies.extend(inline_bodies(&scope, "style"));
+    for source in [
+        include_str!("webui/item_log.html"),
+        include_str!("webui/update_check.html"),
+        include_str!("webui/run_controls.html"),
+    ] {
+        bodies.extend(inline_bodies(source, "style"));
+    }
+    bodies
+}
+
+fn inline_body(source: &str, tag: &str) -> String {
+    inline_bodies(source, tag)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+}
+
+/// Bodies of every inline `<tag>` block in `source`,
+/// attributed tags included (`<script type=module>`,
+/// `<style media=...>`): the CSP hash list and its test
+/// must see the same blocks the browser judges, or an
+/// attributed block passes both and is blocked live.
+/// An external script (`src=...`) carries no inline body
+/// to hash and is skipped; a longer tag name sharing the
+/// prefix (`<scriptx>`) is not this tag.
+fn inline_bodies(source: &str, tag: &str) -> Vec<String> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut bodies = Vec::new();
+    let mut rest = source;
+    while let Some(start) = rest.find(&open) {
+        let after_name = &rest[start + open.len()..];
+        let Some(boundary) = after_name.chars().next() else {
+            break;
+        };
+        if boundary != '>' && !boundary.is_whitespace() {
+            rest = after_name;
+            continue;
+        }
+        let Some(open_end) = after_name.find('>') else {
+            break;
+        };
+        let attributes = &after_name[..open_end];
+        let after = &after_name[open_end + 1..];
+        let Some(end) = after.find(&close) else {
+            break;
+        };
+        if !(tag == "script" && attributes.contains("src=")) {
+            bodies.push(after[..end].to_string());
+        }
+        rest = &after[end + close.len()..];
+    }
+    bodies
+}
+
 /// The disabled attribute and hint for a loopback-only
 /// control (update check, worker run controls): a
 /// signed-in remote caller gets it disabled and named,
@@ -351,19 +493,22 @@ fn with_operator_banner(html: String, banner: &str) -> String {
     format!("{banner}{html}")
 }
 
-/// Route one HTML page request from the daemon state:
-/// `GET /`, `/budget`, `/item`, `/activity`, `/scope`. An unknown path
-/// is 404 whatever the method; a known path with the wrong
-/// method is 405. `worker_log` is the item page's initial
-/// worker-activity page, fetched from the daemon for updater
-/// items.
-pub fn route_html(
-    request: &HttpRequest,
-    state: &StateDto,
-    worker_log: Option<&WorkerLogPageDto>,
-    entry_view: Option<&EntryViewDto>,
-    loopback_caller: bool,
-) -> Response {
+/// The shared page context every HTML surface and the
+/// liveness stream judge from: one derivation of dashboard,
+/// config, panel, warnings, banner, health and the present
+/// set, so a fragment, a page and a stream event can never
+/// disagree about the state they render.
+struct PageContext {
+    dashboard: DashboardSnapshot,
+    config: Config,
+    panel: BudgetPanel,
+    queue_warnings: Vec<String>,
+    banner: String,
+    healthy: bool,
+    present: Option<HashSet<String>>,
+}
+
+fn page_context(state: &StateDto, on_system_tab: bool) -> PageContext {
     let dashboard = dashboard_from_state(state);
     let config = config_from_view(&state.config_view);
     let panel = BudgetPanel::from_snapshots(
@@ -405,12 +550,6 @@ pub fn route_html(
             ));
         }
     }
-    let list_query = ListQuery::from_dashboard(&request.query);
-    // The System tab's own section states cycle and poll, so
-    // its banner omits those lines; health is still judged on
-    // the full banner, or a failed poll would read Healthy
-    // there. One builder, two inclusions — never two spellings
-    // of the warning set.
     let make_banner = |include_cycle_poll: bool| {
         operator_banner(
             config.kill_switch,
@@ -430,7 +569,6 @@ pub fn route_html(
             &queue_warnings,
         )
     };
-    let on_system_tab = request.path == "/" && resolve_tab(&list_query).0 == "system";
     let banner = make_banner(!on_system_tab);
     let healthy = make_banner(true).is_empty();
     let present = state
@@ -438,6 +576,93 @@ pub fn route_html(
         .present
         .as_ref()
         .map(|names| names.iter().cloned().collect::<HashSet<String>>());
+    PageContext {
+        dashboard,
+        config,
+        panel,
+        queue_warnings,
+        banner,
+        healthy,
+        present,
+    }
+}
+
+/// The liveness stream's judgement of one state: the
+/// needs-you count the event carries, and a fingerprint of
+/// everything the needs-you fragment and the trust strip
+/// render except waiting durations, which tick on their
+/// own and must not swap the list every poll. The stream
+/// sends an event only when the fingerprint moves; the
+/// event itself carries the count alone, and the browser
+/// re-fetches the server-rendered fragments.
+pub fn liveness_payload(state: &StateDto) -> (usize, String) {
+    let context = page_context(state, false);
+    let present = effective_present(&context.panel, context.present.as_ref());
+    let items = needs_you_items(&context.dashboard.snapshot, present, now_unix());
+    // The incoming poll line renders the arms scanned,
+    // the retained window and the never-polled state
+    // beside the total: all of them fingerprint, or the
+    // line goes stale until an unrelated change swaps
+    // the fragment. Only its durations tick unfingerprinted.
+    let snapshot = &context.dashboard.snapshot;
+    let mut fingerprint = format!(
+        "count={} healthy={} present_known={} incoming_total={} \
+         incoming_retained={} incoming_arms={} incoming_polled={}\n{}",
+        items.len(),
+        context.healthy,
+        present.is_some(),
+        snapshot.incoming_total,
+        snapshot.incoming.len(),
+        snapshot.incoming_arms_scanned,
+        snapshot.incoming_last_poll_unix != 0,
+        trust_strip(&context.config),
+    );
+    for item in &items {
+        fingerprint.push_str(&format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{:?}\n",
+            item.identity,
+            item.kind,
+            item.ask,
+            item.reference,
+            item.instance,
+            item.evidence,
+            item.href,
+            item.bulk,
+        ));
+    }
+    (items.len(), fingerprint)
+}
+
+/// Route one HTML page request from the daemon state:
+/// `GET /`, `/budget`, `/item`, `/activity`, `/scope`. An unknown path
+/// is 404 whatever the method; a known path with the wrong
+/// method is 405. `worker_log` is the item page's initial
+/// worker-activity page, fetched from the daemon for updater
+/// items.
+pub fn route_html(
+    request: &HttpRequest,
+    state: &StateDto,
+    worker_log: Option<&WorkerLogPageDto>,
+    entry_view: Option<&EntryViewDto>,
+    loopback_caller: bool,
+) -> Response {
+    let list_query = ListQuery::from_dashboard(&request.query);
+    // The System tab's own section states cycle and poll, so
+    // its banner omits those lines; health is still judged on
+    // the full banner, or a failed poll would read Healthy
+    // there. One builder, two inclusions — never two spellings
+    // of the warning set.
+    let on_system_tab = request.path == "/" && resolve_tab(&list_query).0 == "system";
+    let PageContext {
+        dashboard,
+        config,
+        panel,
+        queue_warnings,
+        banner,
+        healthy,
+        present,
+    } = page_context(state, on_system_tab);
+    let snapshot = &dashboard.snapshot;
     if !matches!(
         freshcrab::api::route_class(&request.path),
         Some(freshcrab::api::RouteClass::PageRead | freshcrab::api::RouteClass::LoopbackOnlyRead)
@@ -449,6 +674,20 @@ pub fn route_html(
         return Response::method_not_allowed(false);
     }
     match request.path.as_str() {
+        // htmx fragments: the same server-rendered markup
+        // the dashboard inlines, alone. No script rides a
+        // fragment; the islands loaded with the page bind
+        // by delegation.
+        "/fragments/needs-you" => Response::ok(
+            "text/html; charset=utf-8",
+            render_needs_you(
+                snapshot,
+                effective_present(&panel, present.as_ref()),
+                now_unix(),
+                healthy,
+            ),
+        ),
+        "/fragments/trust-strip" => Response::ok("text/html; charset=utf-8", trust_strip(&config)),
         "/scope" => Response::ok(
             "text/html; charset=utf-8",
             with_operator_banner(
@@ -546,6 +785,9 @@ fn page_start(title: &str) -> String {
 <meta name="color-scheme" content="light dark">
 {theme_color}
 <title>freshcrab {title}</title>
+<meta name="htmx-config" content='{{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"selfRequestsOnly":true,"historyCacheSize":0,"responseHandling":[{{"code":"204","swap":false}},{{"code":"[23]..","swap":true}},{{"code":"[45]..","swap":false,"error":true}}]}}'>
+<script src="{htmx}" integrity="{htmx_integrity}" defer></script>
+<script src="{islands}" integrity="{islands_integrity}" defer></script>
 <style>{theme}</style></head>
 <body><header id="top"><nav aria-label="Site"><div>
 <a href="#main">Skip to Content</a> · <a href="/" aria-label="freshcrab dashboard"><strong translate="no">
@@ -558,7 +800,11 @@ fn page_start(title: &str) -> String {
 <main id="main" tabindex="-1">
 "##,
         theme = freshcrab::api::theme::THEME_CSS,
-        theme_color = freshcrab::api::theme::theme_color_meta()
+        theme_color = freshcrab::api::theme::theme_color_meta(),
+        htmx = htmx_asset_url(),
+        islands = islands_asset_url(),
+        htmx_integrity = asset_integrity(HTMX_JS),
+        islands_integrity = asset_integrity(ISLANDS_JS)
     )
 }
 
@@ -783,7 +1029,18 @@ pub fn render_dashboard(
     out.push_str(&status_line(healthy, cycle, poll, panel));
     out.push_str(banner);
     out.push_str(&trust_strip(config));
-    if tab == "queue" && section.is_none() {
+    // The liveness island connects only where this marker
+    // stands; the status line announces count changes to
+    // assistive tech without re-reading the swapped list.
+    out.push_str(
+        "<p class=\"visually-hidden\" role=\"status\" data-liveness data-liveness-status></p>\n",
+    );
+    if tab == "needs-you" {
+        out.push_str(
+            "<section id=\"needs-you\" data-hx-get=\"/fragments/needs-you\" \
+             data-hx-trigger=\"liveness from:body\" data-hx-swap=\"innerHTML\">",
+        );
+    } else if tab == "queue" && section.is_none() {
         out.push_str(&format!(
             "<section id=\"queue\" aria-label=\"Queue\" data-page-size=\"{PAGE_SIZE}\">"
         ));
@@ -1078,7 +1335,10 @@ fn trust_strip(config: &Config) -> String {
             true,
         ),
     ];
-    let mut out = String::from("<p id=\"trust-strip\">Trust:");
+    let mut out = String::from(
+        "<p id=\"trust-strip\" data-hx-get=\"/fragments/trust-strip\" \
+         data-hx-trigger=\"liveness from:body\" data-hx-swap=\"outerHTML\">Trust:",
+    );
     for (index, (name, label, holding)) in surfaces.iter().enumerate() {
         if index > 0 {
             out.push_str(" ·");
@@ -2368,7 +2628,8 @@ fn render_needs_you(
              <button type=\"button\" data-bulk-decision=\"approved\">Record approval for selected</button> \
              <button type=\"button\" data-bulk-decision=\"declined\">Record decline for selected</button> \
              <button type=\"button\" data-bulk-decision=\"dismissed\">Dismiss selected locally</button></p>\
-             <ul data-bulk-results role=\"status\"></ul></div>\n",
+             <ul data-bulk-results role=\"status\"></ul>\
+             <noscript><p>Bulk decisions need JavaScript; open each item instead.</p></noscript></div>\n",
         );
     }
     out.push_str("<ol id=\"needs-you-list\">\n");
@@ -2407,140 +2668,8 @@ fn render_needs_you(
     out.push_str(
         "<p><small>Keys: <kbd>j</kbd>/<kbd>k</kbd> move, <kbd>Enter</kbd> open.</small></p>\n",
     );
-    out.push_str(BULK_SCRIPT);
-    out.push_str(KEYBOARD_SCRIPT);
     out
 }
-
-/// Bulk reviewer decisions: post each selected item to
-/// the revision-bound review-decide endpoint in turn and
-/// report every item's outcome with its refusal detail;
-/// the buttons disable in flight, recorded rows leave the
-/// list and count at once, and a partial failure leaves
-/// the failures listed and does not reload over them.
-const BULK_SCRIPT: &str = r#"<script>
-document.querySelectorAll("[data-bulk-decision]").forEach(function (button) {
-  button.addEventListener("click", async function () {
-    var buttons = Array.from(document.querySelectorAll("[data-bulk-decision]"));
-    if (buttons.some(function (b) { return b.disabled; })) return;
-    var selected = Array.from(document.querySelectorAll("[data-bulk-item]:checked"));
-    var results = document.querySelector("[data-bulk-results]");
-    results.replaceChildren();
-    if (!selected.length) {
-      var li = document.createElement("li");
-      li.textContent = "Nothing selected.";
-      results.append(li);
-      return;
-    }
-    if (!window.confirm(button.textContent.trim() + " — " + selected.length + " item(s)?")) return;
-    var headers = { "Content-Type": "application/json" };
-    var csrf = document.querySelector('meta[name="csrf-token"]');
-    if (csrf) headers["X-CSRF-Token"] = csrf.content;
-    // In flight: every bulk button disabled, so a second
-    // click cannot double-post the same revision-bound
-    // decisions while the sequential posts run.
-    buttons.forEach(function (button) { button.disabled = true; button.setAttribute("aria-busy", "true"); });
-    var failed = 0;
-    try {
-      for (var box of selected) {
-        var li = document.createElement("li");
-        try {
-          var response = await fetch("/api/review-decide", {
-            method: "POST", headers: headers,
-            body: JSON.stringify({
-              instance: box.dataset.instance,
-              reference: box.dataset.reference,
-              decision_revision: box.dataset.decisionRevision,
-              decision: button.dataset.bulkDecision
-            })
-          });
-          var data = await response.json().catch(function () { return null; });
-          if (response.ok && data && data.recorded === true) {
-            li.textContent = box.dataset.reference + ": recorded.";
-            // A recorded item leaves the list and the count
-            // at once, even when a sibling fails and the
-            // page does not reload.
-            var row = box.closest("[data-needs-you-item]");
-            if (row) row.remove();
-            var counter = document.querySelector("[data-needs-you-count]");
-            if (counter) counter.textContent = String(Math.max(0, parseInt(counter.textContent, 10) - 1));
-          } else {
-            failed++;
-            // The refusal detail, as the single-decision
-            // script reads it: stale question, namespace
-            // mismatch, and recorded-false outcomes are
-            // distinguishable, never a bare status.
-            var detail = data && (data.kind === "stale_decision" || data.error === "stale decision")
-              ? "stale question — reload to see the current question"
-              : data && data.error && data.error.indexOf("namespace mismatch") !== -1
-                ? "dry-run namespace mismatch — restart the daemon to change mode"
-                : data && data.recorded === false
-                  ? "outcome " + (data.outcome || "unknown") + ", nothing persisted"
-                  : data && data.error
-                    ? data.error
-                    : "HTTP " + response.status;
-            li.textContent = box.dataset.reference + ": not recorded (" + detail + ").";
-          }
-        } catch (error) {
-          failed++;
-          li.textContent = box.dataset.reference + ": unknown — daemon unreachable, check before retrying.";
-        }
-        results.append(li);
-      }
-    } finally {
-      buttons.forEach(function (button) { button.disabled = false; button.removeAttribute("aria-busy"); });
-    }
-    if (!failed) window.location.reload();
-  });
-});
-</script>
-"#;
-
-/// Keyboard navigation: j/k move between decision links,
-/// a/d choose approve/decline on a decision form (with
-/// confirm), e focuses the prepared-body editor when the
-/// page carries one. Never hijacks typing in a field,
-/// and modified keys keep their browser meaning.
-const KEYBOARD_SCRIPT: &str = r#"<script>
-document.addEventListener("keydown", function (event) {
-  if (event.metaKey || event.ctrlKey || event.altKey) return;
-  var target = event.target;
-  // Only text-like fields guard: a focused bulk checkbox
-  // or decision radio must not kill j/k/a/d (after a
-  // cancelled a/d confirm the radio keeps focus, and the
-  // retry is the same key).
-  var inputType = target && target.tagName === "INPUT"
-    ? (target.type || "text").toLowerCase() : "";
-  if (target && (target.isContentEditable ||
-      target.tagName === "TEXTAREA" || target.tagName === "SELECT" ||
-      (target.tagName === "INPUT" &&
-        !["checkbox", "radio", "button", "submit", "reset"].includes(inputType)))) return;
-  var links = Array.from(document.querySelectorAll("[data-needs-you-item] a, [data-next-item]"));
-  if (event.key === "j" || event.key === "k") {
-    if (!links.length) return;
-    var index = links.indexOf(document.activeElement);
-    var next = event.key === "j"
-      ? links[Math.min(index + 1, links.length - 1)]
-      : links[Math.max(index - 1, 0)];
-    if (next) { next.focus(); event.preventDefault(); }
-  } else if (event.key === "a" || event.key === "d") {
-    var value = event.key === "a" ? "approved" : "declined";
-    var radio = document.querySelector(
-      "form[data-decide] input[name=decision][value=" + value + "]");
-    if (!radio) return;
-    radio.checked = true;
-    radio.focus();
-    if (window.confirm("Record decision: " + value + "?")) {
-      radio.form.requestSubmit();
-    }
-    event.preventDefault();
-  } else if (event.key === "e") {
-    var editor = document.querySelector("[data-prepared-body]");
-    if (editor) { editor.focus(); event.preventDefault(); }
-  }
-});
-</script>
-"#;
 
 fn render_queue(
     out: &mut String,
@@ -3954,7 +4083,6 @@ pub fn render_item(
             out.push_str("</pre></section></details>\n</details>\n");
         }
     }
-    out.push_str(KEYBOARD_SCRIPT);
     out.push_str(PAGE_END);
     out
 }
@@ -4051,7 +4179,6 @@ pub fn render_incoming_item(
     out.push_str("<details><summary>Full record</summary>\n<section class=\"overflow-auto\" tabindex=\"0\" aria-label=\"Full record\"><pre translate=\"no\">");
     out.push_str(&escape_html(&json));
     out.push_str("</pre></section></details>\n</details>\n");
-    out.push_str(KEYBOARD_SCRIPT);
     out.push_str(PAGE_END);
     out
 }
@@ -4917,6 +5044,37 @@ mod releaser_tab_tests {
             };
             assert_eq!(resolve_tab(&query), (tab, None));
         }
+    }
+
+    #[test]
+    fn inline_bodies_see_attributed_tags_and_skip_external_scripts() {
+        // The CSP registry must hash what the browser
+        // hashes: attributed inline blocks count, an
+        // external script has no inline body, and a
+        // longer tag name sharing the prefix is not a
+        // script block.
+        let source = "<script>one</script>\
+                      <script type=\"module\">two</script>\
+                      <script src=\"/assets/islands.js\"></script>\
+                      <scriptx>three</scriptx>\
+                      <style media=\"print\">four</style>";
+        assert_eq!(inline_bodies(source, "script"), ["one", "two"]);
+        assert_eq!(inline_bodies(source, "style"), ["four"]);
+    }
+
+    #[test]
+    fn vendored_htmx_matches_its_content_pin() {
+        // The version label alone cannot vouch for the
+        // bytes: the vendored file hashes to the pinned
+        // digest and carries its own version string.
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(HTMX_JS.as_bytes());
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(hex, HTMX_SHA256);
+        assert!(
+            HTMX_JS.contains(&format!("version:\"{HTMX_VERSION}\"")),
+            "vendored htmx does not name {HTMX_VERSION}"
+        );
     }
 
     #[test]

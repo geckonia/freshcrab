@@ -1366,7 +1366,7 @@ fn dashboard_tabs_are_shareable_and_only_render_the_selected_section() {
     .body;
     assert!(html.contains("/?q=a%26b&amp;progress=1&amp;page=3&amp;tab=queue"));
     let html = route_test(&get("/?tab=unknown"), &snapshot, &config).body;
-    assert!(html.contains("<section id=\"needs-you\">"));
+    assert!(html.contains("<section id=\"needs-you\""));
 }
 
 #[test]
@@ -5035,9 +5035,10 @@ fn needs_you_home_aggregates_kinds_oldest_wait_first() {
     assert!(reviewer < held && held < updater, "{html}");
     assert!(html.contains("waiting "), "{html}");
     assert!(html.contains("data-needs-you-item"), "{html}");
-    // Keyboard handler present, typing-safe.
-    assert!(html.contains("event.key === \"j\""), "{html}");
-    assert!(html.contains("isContentEditable"), "{html}");
+    // Keyboard island loaded, typing-safe.
+    assert!(html.contains("/assets/islands.js?v="), "{html}");
+    assert!(freshcrab_ui::webui::ISLANDS_JS.contains("event.key === \"j\""));
+    assert!(freshcrab_ui::webui::ISLANDS_JS.contains("isContentEditable"));
     // Chrome: one status line, trust strip, no narration.
     assert_eq!(html.matches("id=\"status-line\"").count(), 1);
     assert!(html.contains("id=\"trust-strip\""), "{html}");
@@ -5063,9 +5064,9 @@ fn needs_you_empty_state_and_bulk_revision_binding() {
         "bulk checkbox carries the decision revision: {html}"
     );
     assert!(html.contains("data-bulk-decision=\"dismissed\""), "{html}");
-    assert!(html.contains("/api/review-decide"), "{html}");
+    assert!(freshcrab_ui::webui::ISLANDS_JS.contains("/api/review-decide"));
     // Partial failure is reported per item, not hidden.
-    assert!(html.contains("not recorded ("), "{html}");
+    assert!(freshcrab_ui::webui::ISLANDS_JS.contains("not recorded ("));
 }
 
 #[test]
@@ -5098,7 +5099,8 @@ fn item_page_is_decision_first_with_collapsed_rest() {
     // Outcome-labelled buttons, next item, keyboard a/d.
     assert!(html.contains("no forge write"), "{html}");
     assert!(html.contains("data-next-item"), "{html}");
-    assert!(html.contains("event.key === \"a\""), "{html}");
+    assert!(html.contains("/assets/islands.js?v="), "{html}");
+    assert!(freshcrab_ui::webui::ISLANDS_JS.contains("event.key === \"a\""));
     assert!(!html.contains("Decided by <input"), "{html}");
 }
 
@@ -5430,7 +5432,7 @@ fn legacy_filter_only_urls_land_on_queue() {
         assert!(html.contains("<section id=\"queue\""), "{path}: {html}");
     }
     let html = route_test(&get("/"), &snapshot, &config).body;
-    assert!(html.contains("<section id=\"needs-you\">"), "{html}");
+    assert!(html.contains("<section id=\"needs-you\""), "{html}");
 }
 
 #[test]
@@ -5479,6 +5481,7 @@ fn bulk_and_keyboard_scripts_guard_their_edges() {
     let html = route_test(&get("/"), &snapshot, &config).body;
     // Bulk: in-flight disable, error detail, recorded rows
     // leave the list with the count updated.
+    assert!(html.contains("/assets/islands.js?v="), "{html}");
     for needle in [
         "button.disabled = true",
         "data.error",
@@ -5486,12 +5489,15 @@ fn bulk_and_keyboard_scripts_guard_their_edges() {
         ".remove()",
         "data-needs-you-count",
     ] {
-        assert!(html.contains(needle), "missing {needle}: {html}");
+        assert!(
+            freshcrab_ui::webui::ISLANDS_JS.contains(needle),
+            "missing {needle}"
+        );
     }
     // Keyboard: checkbox/radio focus does not kill j/k/a/d;
     // only text-like inputs guard.
-    assert!(html.contains("\"checkbox\""), "{html}");
-    assert!(html.contains("\"radio\""), "{html}");
+    assert!(freshcrab_ui::webui::ISLANDS_JS.contains("\"checkbox\""));
+    assert!(freshcrab_ui::webui::ISLANDS_JS.contains("\"radio\""));
 }
 
 #[test]
@@ -5746,6 +5752,166 @@ fn flow_empty_needs_you_state() {
 }
 
 #[test]
+fn flow_needs_you_liveness_fragments_and_js_off() {
+    // Liveness enhances the server-rendered home: htmx and
+    // the islands load as static files, the needs-you
+    // section and trust strip re-fetch their fragments on
+    // the liveness trigger, and the fragments are the same
+    // markup the page inlines. With JavaScript off the
+    // rows, the trust strip and the queue filter are plain
+    // links and forms, and the bulk bar names its script
+    // requirement instead of offering dead buttons.
+    let mut snapshot = flow_snapshot();
+    snapshot.reviews = vec![flow_escalated("obs:2", "250", &"b".repeat(64))];
+    let config = canned_config();
+    let home = route_test(&get("/"), &snapshot, &config).body;
+    for needle in [
+        "data-hx-get=\"/fragments/needs-you\"",
+        "data-hx-get=\"/fragments/trust-strip\"",
+        "data-hx-trigger=\"liveness from:body\"",
+        "data-liveness-status",
+        "<noscript><p>Bulk decisions need JavaScript; open each item instead.</p></noscript>",
+    ] {
+        assert!(home.contains(needle), "missing {needle}: {home}");
+    }
+    // htmx runs without eval or script-tag execution, and
+    // both script files are same-origin assets.
+    assert!(
+        home.contains("\"allowEval\":false") && home.contains("\"allowScriptTags\":false"),
+        "{home}"
+    );
+    assert!(
+        home.contains(&format!(
+            "<script src=\"/assets/htmx.min.js?v={}\" integrity=\"sha384-",
+            freshcrab_ui::webui::HTMX_VERSION
+        )),
+        "{home}"
+    );
+    assert!(
+        home.contains("<script src=\"/assets/islands.js?v="),
+        "{home}"
+    );
+    // The bulk results survive a liveness swap and the
+    // swap is held back mid-bulk: the results node is
+    // carried across, the in-flight guard lives on the
+    // body (not on swappable buttons), and pending swap
+    // state is keyed per target so interleaved fragment
+    // swaps cannot lose each other's focus/selection.
+    for needle in [
+        "data-bulk-results",
+        "bulkInFlight",
+        "shouldSwap = false",
+        "pending.get(target)",
+        "replaceWith(state.results)",
+    ] {
+        assert!(
+            freshcrab_ui::webui::ISLANDS_JS.contains(needle),
+            "islands missing {needle}"
+        );
+    }
+    // No inline handlers and no boosted navigation: every
+    // enhanced action keeps its plain link or form.
+    for handler in [" onclick=", " onload=", "data-hx-boost", " hx-boost"] {
+        assert!(!home.contains(handler), "inline handler {handler}: {home}");
+    }
+    let hrefs = needs_you_hrefs(&home);
+    assert_eq!(hrefs.len(), 1, "{home}");
+    assert!(home.contains("href=\"/?tab=system\""), "{home}");
+    let queue = route_test(&get("/?tab=queue"), &snapshot, &config).body;
+    assert!(
+        queue.contains("<form method=\"get\" action=\"/\""),
+        "queue filter is a plain form: {queue}"
+    );
+
+    // The fragments are the inlined markup alone: no
+    // document, no script, same count and rows.
+    let fragment = route_test(&get("/fragments/needs-you"), &snapshot, &config);
+    assert_eq!(fragment.status, 200);
+    assert_eq!(home_count(&fragment.body), 1, "{}", fragment.body);
+    assert!(fragment.body.contains("obs:2"), "{}", fragment.body);
+    for absent in ["<!DOCTYPE", "<html", "<script", "csrf-token", "Log out"] {
+        assert!(
+            !fragment.body.contains(absent),
+            "fragment carries {absent}: {}",
+            fragment.body
+        );
+    }
+    let strip = route_test(&get("/fragments/trust-strip"), &snapshot, &config);
+    assert_eq!(strip.status, 200);
+    assert!(
+        strip.body.starts_with("<p id=\"trust-strip\""),
+        "{}",
+        strip.body
+    );
+    assert!(home.contains(strip.body.trim_end()), "{home}");
+    // A fragment is a read: the wrong method is a 405.
+    let mut post = get("/fragments/needs-you");
+    post.method = "POST".to_string();
+    assert_eq!(route_test(&post, &snapshot, &config).status, 405);
+}
+
+#[test]
+fn csp_hashes_cover_rendered_pages() {
+    // Every inline script/style body a rendered page
+    // carries is hash-pinned in the strict CSP; a new
+    // inline block that skips the registry fails here
+    // instead of silently breaking in the browser.
+    use base64::Engine;
+    use sha2::Digest;
+    let policy = freshcrab_ui::content_security_policy();
+    assert!(!policy.contains("unsafe-inline"), "{policy}");
+    assert!(!policy.contains("unsafe-eval"), "{policy}");
+    let mut snapshot = flow_snapshot();
+    snapshot.reviews = vec![flow_escalated("obs:2", "250", &"b".repeat(64))];
+    let config = canned_config();
+    let home = route_test(&get("/"), &snapshot, &config).body;
+    let item_href = needs_you_hrefs(&home)[0].clone();
+    for path in [
+        "/",
+        "/?tab=queue",
+        "/?tab=system",
+        "/?tab=activity",
+        "/budget",
+        "/activity",
+        "/scope",
+        item_href.as_str(),
+    ] {
+        let html = route_test(&get(path), &snapshot, &config).body;
+        for tag in ["script", "style"] {
+            // Attributed inline tags count too
+            // (`<script type=module>`, `<style media=...>`):
+            // the browser hashes them whatever the
+            // attributes, so the guard must see them.
+            // External scripts carry no inline body.
+            let open = format!("<{tag}");
+            let close = format!("</{tag}>");
+            let mut rest = html.as_str();
+            while let Some(start) = rest.find(&open) {
+                let after_name = &rest[start + open.len()..];
+                let boundary = after_name.chars().next().expect("tag name ends");
+                if boundary != '>' && !boundary.is_whitespace() {
+                    rest = after_name;
+                    continue;
+                }
+                let open_end = after_name.find('>').expect("open tag closes");
+                let attributes = &after_name[..open_end];
+                let after = &after_name[open_end + 1..];
+                let end = after.find(&close).expect("inline block closes");
+                if !(tag == "script" && attributes.contains("src=")) {
+                    let hash = base64::engine::general_purpose::STANDARD
+                        .encode(sha2::Sha256::digest(after[..end].as_bytes()));
+                    assert!(
+                        policy.contains(&format!("'sha256-{hash}'")),
+                        "{path}: inline {tag} block missing from CSP"
+                    );
+                }
+                rest = &after[end + close.len()..];
+            }
+        }
+    }
+}
+
+#[test]
 fn flow_held_escalated_sections_and_counts_agree() {
     // (c) Held and escalated sections are reachable, and
     // the home count, the escalated header count, and the
@@ -5880,13 +6046,17 @@ fn flow_bulk_partial_failure_surfaces_per_item() {
         "{home}"
     );
     assert!(home.contains("data-bulk-results role=\"status\""), "{home}");
+    assert!(home.contains("/assets/islands.js?v="), "{home}");
     for outcome in [
         ": recorded.",
         ": not recorded (",
         ": unknown — daemon unreachable, check before retrying.",
         "if (!failed) window.location.reload();",
     ] {
-        assert!(home.contains(outcome), "missing {outcome}: {home}");
+        assert!(
+            freshcrab_ui::webui::ISLANDS_JS.contains(outcome),
+            "missing {outcome}"
+        );
     }
 }
 

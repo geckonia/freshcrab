@@ -2846,7 +2846,20 @@ pub enum RouteClass {
     Auth,
 }
 
-pub const PAGE_READ_ROUTES: &[&str] = &["/", "/budget", "/item", "/activity"];
+pub const PAGE_READ_ROUTES: &[&str] = &[
+    "/",
+    "/budget",
+    "/item",
+    "/activity",
+    // htmx fragments, the liveness stream and the static
+    // script assets the dashboard loads: page reads, behind
+    // the same UI auth and origin gates as the pages.
+    "/fragments/needs-you",
+    "/fragments/trust-strip",
+    "/events/liveness",
+    "/assets/htmx.min.js",
+    "/assets/islands.js",
+];
 pub const API_READ_ROUTES: &[&str] = &[
     "/api/state",
     "/api/queue",

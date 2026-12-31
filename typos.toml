@@ -7,3 +7,8 @@
 [default.extend-words]
 WRONLY = "WRONLY"
 cmo = "cmo"
+
+# The vendored htmx release is upstream code, not prose to
+# spell-check; its pin and licence live beside it.
+[files]
+extend-exclude = ["crates/freshcrab-ui/assets/htmx-*.min.js"]

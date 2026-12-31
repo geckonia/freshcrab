@@ -3,8 +3,10 @@
 
 Exact version ARGs (crates.io/PyPI/npm), the compose example's
 image pins (contrib/compose/.env.example), fixed-release base
-digests and the ui-a11y gate's node image digest
-(scripts/ui-a11y.sh, outside any FROM line) must match
+digests, the ui-a11y gate's node image digest
+(scripts/ui-a11y.sh, outside any FROM line) and the vendored
+htmx release (crates/freshcrab-ui/assets, pinned by
+HTMX_VERSION in webui.rs) must match
 registry/upstream latest; the rolling Tumbleweed base must
 carry no digest. A digest pin anywhere else in the tree, in
 @sha256: form or as a bare sha256:<digest> that could be
@@ -33,6 +35,7 @@ write nothing.
 Run from the repository root: python3 scripts/check-tool-pins.py [--fix]
 """
 
+import hashlib
 import json
 import os
 import re
@@ -382,6 +385,46 @@ def rewrite_script_image_digest(text, image, tag, old_digest, new_digest):
     return pattern.subn(rf"\g<1>{new_digest}", text)
 
 
+def htmx_content_ok(label, pinned, vendored, webui_text, failures):
+    """The vendored bytes are the pinned release: the file
+    hashes to the HTMX_SHA256 pin beside HTMX_VERSION and
+    names the version inside itself, so a renamed old
+    release or substituted content cannot pass under the
+    new version label and its immutable cache URL."""
+    pins = re.findall(
+        r'(?m)^pub const HTMX_SHA256: &str =\s*\n?\s*"([0-9a-f]{64})";$',
+        webui_text,
+    )
+    if len(pins) != 1:
+        failures.append(
+            f"{label}: expected exactly one HTMX_SHA256 pin"
+            f" in webui.rs, found {len(pins)}"
+        )
+        return False
+    try:
+        content = vendored.read_bytes()
+    except OSError as error:
+        failures.append(f"{label}: cannot read {vendored.name}: {error}")
+        return False
+    digest = hashlib.sha256(content).hexdigest()
+    if digest != pins[0]:
+        failures.append(
+            f"{label}: vendored {vendored.name} hashes to"
+            f" {digest}, not the HTMX_SHA256 pin {pins[0]};"
+            " vendor the pinned release or update the pin"
+            " in the same reviewed change"
+        )
+        return False
+    if f'version:"{pinned}"'.encode() not in content:
+        failures.append(
+            f"{label}: vendored {vendored.name} does not name"
+            f' version:"{pinned}" inside the file; the bytes'
+            " are not the pinned release"
+        )
+        return False
+    return True
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv not in ([], ["--fix"]):
@@ -678,6 +721,86 @@ def main(argv=None):
                 f"{label}: pinned {pinned} != registry latest {current};"
                 " bump the pin in a PR or publish the declared version"
             )
+
+    # The vendored htmx file is a pin Dependabot cannot see:
+    # HTMX_VERSION, the vendored filename, the include path
+    # and the licence beside it must agree, the vendored
+    # bytes must hash to HTMX_SHA256 and name the version
+    # inside the file, and the version must match the npm
+    # `latest` tag. --fix never rewrites it: the file and
+    # the version move together in one reviewed vendoring
+    # change, so a stale pin fails in both modes naming
+    # that step.
+    htmx_label = "htmx (npm htmx.org, vendored)"
+    webui_path = DOCKERFILE.parent / "crates/freshcrab-ui/src/webui.rs"
+    assets_dir = DOCKERFILE.parent / "crates/freshcrab-ui/assets"
+    try:
+        webui_text = webui_path.read_text()
+    except OSError as error:
+        failures.append(f"{htmx_label}: cannot read webui.rs: {error}")
+        webui_text = ""
+    htmx_pins = re.findall(
+        r'(?m)^pub const HTMX_VERSION: &str = "([^"]+)";$', webui_text
+    )
+    if len(htmx_pins) != 1:
+        failures.append(
+            f"{htmx_label}: expected exactly one HTMX_VERSION pin"
+            f" in webui.rs, found {len(htmx_pins)}"
+        )
+    else:
+        pinned = htmx_pins[0]
+        vendored = assets_dir / f"htmx-{pinned}.min.js"
+        licence = assets_dir / "htmx-LICENSE"
+        if not canonical_version(pinned):
+            failures.append(
+                f"{htmx_label}: HTMX_VERSION={pinned} is not a"
+                " canonical version spelling"
+            )
+        elif not vendored.is_file() or vendored.stat().st_size == 0:
+            failures.append(
+                f"{htmx_label}: vendored file {vendored.name} missing"
+                " or empty beside the pin"
+            )
+        elif f'include_str!("../assets/htmx-{pinned}.min.js")' not in webui_text:
+            failures.append(
+                f"{htmx_label}: webui.rs does not include the"
+                f" vendored htmx-{pinned}.min.js the pin names"
+            )
+        elif not licence.is_file() or licence.stat().st_size == 0:
+            failures.append(
+                f"{htmx_label}: htmx-LICENSE missing or empty"
+                " beside the vendored file"
+            )
+        elif not htmx_content_ok(htmx_label, pinned, vendored, webui_text, failures):
+            pass  # the content failure is already named
+        else:
+            try:
+                current = npm_latest("htmx.org")
+            except Exception as error:
+                failures.append(f"{htmx_label}: registry lookup failed: {error}")
+                current = None
+            if current is not None:
+                if not isinstance(current, str) or not canonical_version(current):
+                    failures.append(
+                        f"{htmx_label}: registry latest {current!r} is not"
+                        " a canonical version spelling; refusing to pin it"
+                    )
+                elif pinned == current:
+                    print(
+                        f"ok: {htmx_label} pinned {pinned},"
+                        f" registry latest {current}"
+                    )
+                else:
+                    print(
+                        f"STALE: {htmx_label} pinned {pinned},"
+                        f" registry latest {current}"
+                    )
+                    failures.append(
+                        f"{htmx_label}: pinned {pinned} != registry"
+                        f" latest {current}; vendor the new release"
+                        " (file, licence, HTMX_VERSION together)"
+                        " in a PR"
+                    )
 
     # Rolling bases float on their tag; fixed-release bases must
     # carry a digest pin.

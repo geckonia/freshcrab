@@ -19,14 +19,16 @@
 //! loopback caller or a live session, which return before parsing it (neither verified
 //! nor counted toward lockout); `logout` likewise handles a live session or loopback
 //! caller first; its Authorization branch verifies, not ignores, a presented
-//! credential. That ignoring applies only if the header reaches `authenticate`: with
-//! browser auth the parser's `authorization_allowed` can refuse a foreign-origin
-//! request carrying it first, live session or not. Without a password a presented
+//! credential. The parser can still refuse a foreign-origin request carrying it
+//! first, live session or not. Without a password a presented
 //! header is refused even on loopback. Update-check, worker-control, scope and releaser
 //! switch stay loopback-caller-only. No `X-Forwarded-For` trust; `X-Forwarded-Proto`
 //! alone pins the Origin scheme and cookie `Secure` flag. Daemon unreachable renders
 //! stale state under a banner or a 503 page; proxied `/api/*` answers 503 JSON; an
 //! `api_version` mismatch always renders the 503 page.
+//!
+//! Liveness: fragments plus a bounded authenticated SSE
+//! count stream; strict CSP, no unsafe-inline/eval.
 
 pub mod auth;
 pub mod webui;
@@ -34,6 +36,8 @@ pub mod webui;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use freshcrab::api::{
@@ -265,9 +269,12 @@ impl RawResponse {
 
     fn render(&self, head_only: bool) -> Vec<u8> {
         let frame_policy = if self.content_type.starts_with("text/html") {
-            "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n"
+            format!(
+                "X-Frame-Options: DENY\r\nContent-Security-Policy: {}\r\n",
+                content_security_policy()
+            )
         } else {
-            ""
+            String::new()
         };
         let mut extra = String::new();
         for (name, value) in &self.headers {
@@ -288,6 +295,68 @@ impl RawResponse {
         }
         out
     }
+}
+
+/// The strict content-security-policy every HTML answer
+/// carries. Same-origin script/style files (htmx, the
+/// islands) plus a hash for each remaining inline block in
+/// the trusted page sources; no `unsafe-inline`, no
+/// `unsafe-eval`, no inline handlers anywhere in the
+/// markup. htmx runs with `allowEval: false` (its config
+/// meta tag), so nothing needs eval. Built once from the
+/// compile-time sources, never from response bytes.
+pub fn content_security_policy() -> &'static str {
+    static POLICY: OnceLock<String> = OnceLock::new();
+    POLICY.get_or_init(|| {
+        let hashes = |bodies: Vec<String>| {
+            let mut seen: Vec<String> = Vec::new();
+            for body in bodies {
+                let hash = csp_hash(&body);
+                if !seen.contains(&hash) {
+                    seen.push(hash);
+                }
+            }
+            seen.iter()
+                .map(|hash| format!(" 'sha256-{hash}'"))
+                .collect::<String>()
+        };
+        format!(
+            "default-src 'none'; script-src 'self'{}; style-src 'self'{}; \
+             connect-src 'self'; img-src 'self' data:; font-src 'self'; \
+             form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+            hashes(webui::inline_script_bodies()),
+            hashes(webui::inline_style_bodies()),
+        )
+    })
+}
+
+fn csp_hash(body: &str) -> String {
+    use base64::Engine;
+    use sha2::Digest;
+    base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(body.as_bytes()))
+}
+
+/// What handling one request produced: a complete
+/// response, or a liveness stream the connection layer
+/// runs (a stream cannot ride a `RawResponse`).
+pub enum HandleOutcome {
+    Response(RawResponse),
+    Liveness(LivenessPlan),
+}
+
+/// An authorized liveness stream: the daemon to poll and
+/// the request/peer to re-authenticate the session
+/// against while it runs.
+pub struct LivenessPlan {
+    daemon: DaemonUrl,
+    request: HttpRequest,
+    remote: Option<SocketAddr>,
+    /// The session to re-judge each poll, when the caller
+    /// signed in with one. Loopback, anonymous and Basic
+    /// callers carry none: their standing cannot change
+    /// mid-stream, and the bounded duration is their
+    /// re-authentication interval.
+    session_id: Option<String>,
 }
 
 /// Send one request to the daemon and read its response: one
@@ -741,8 +810,14 @@ enum Caller {
 /// daemon bearer token.
 pub struct UiServer {
     pub daemon: DaemonUrl,
-    cached: Option<StateDto>,
-    cached_target: String,
+    /// Stale-fallback cache, keyed by fetch shape: the
+    /// plain state and the activity-enriched state are
+    /// separate slots, so a background fragment fetch of
+    /// plain state can never evict the activity data an
+    /// operator loaded, and the activity page never
+    /// falls back to a plainer cache than it had.
+    cached_plain: Option<StateDto>,
+    cached_activity: Option<(String, StateDto)>,
     auth: Option<AuthState>,
     daemon_token: Option<String>,
     loopback_peers: Vec<IpAddr>,
@@ -752,8 +827,8 @@ impl UiServer {
     pub fn new(daemon: DaemonUrl) -> Self {
         Self {
             daemon,
-            cached: None,
-            cached_target: String::new(),
+            cached_plain: None,
+            cached_activity: None,
             auth: None,
             daemon_token: None,
             loopback_peers: Vec::new(),
@@ -775,6 +850,54 @@ impl UiServer {
     pub fn with_loopback_peers(mut self, peers: Vec<IpAddr>) -> Self {
         self.loopback_peers = peers;
         self
+    }
+
+    /// Cache one fetched state in its shape's slot only:
+    /// a plain fetch (page or fragment) never evicts the
+    /// activity cache, and an activity fetch never fills
+    /// the plain slot, whose fallback computes stats for
+    /// the requested range instead of serving the
+    /// range-baked ones another projection cached.
+    fn store_state(&mut self, target: &str, state: &StateDto) {
+        if target.contains("include=activity") {
+            self.cached_activity = Some((target.to_string(), state.clone()));
+        } else {
+            self.cached_plain = Some(state.clone());
+        }
+    }
+
+    /// The stale fallback for one page: the activity page
+    /// takes its exact-target activity cache (the stats
+    /// are range-baked) or the plain cache it can compute
+    /// stats from; every other page takes the fresher
+    /// snapshot of the two slots.
+    fn stale_state(&self, path: &str, target: &str) -> Option<&StateDto> {
+        if path == "/activity" {
+            if let Some((cached_target, state)) = &self.cached_activity
+                && cached_target == target
+            {
+                return Some(state);
+            }
+            return self.cached_plain.as_ref();
+        }
+        [
+            self.cached_plain.as_ref(),
+            self.cached_activity.as_ref().map(|(_, state)| state),
+        ]
+        .into_iter()
+        .flatten()
+        .max_by_key(|state| state.snapshot.snapshot_at)
+    }
+
+    fn last_snapshot_at(&self) -> Option<u64> {
+        [
+            self.cached_plain.as_ref(),
+            self.cached_activity.as_ref().map(|(_, state)| state),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|state| state.snapshot.snapshot_at)
+        .max()
     }
 
     /// The parser attestation, re-checked against the peer
@@ -821,16 +944,54 @@ impl UiServer {
     /// the daemon after enforcing mutation authorization at
     /// this edge.
     pub fn handle(&mut self, request: &HttpRequest, remote: Option<SocketAddr>) -> RawResponse {
+        match self.handle_outcome(request, remote) {
+            HandleOutcome::Response(response) => response,
+            // A stream cannot ride a RawResponse; the
+            // connection layer runs it through
+            // `handle_outcome`. Direct callers get a plain
+            // refusal, never a half-open stream.
+            HandleOutcome::Liveness(_) => RawResponse {
+                status: 503,
+                reason: "Service Unavailable".to_string(),
+                content_type: "text/plain; charset=utf-8".to_string(),
+                body: b"liveness stream unavailable through this entry point\n".to_vec(),
+                headers: vec![("X-Content-Type-Options".to_string(), "nosniff".to_string())],
+            },
+        }
+    }
+
+    /// Handle one request, streaming included: the
+    /// connection layer's entry point.
+    pub fn handle_outcome(
+        &mut self,
+        request: &HttpRequest,
+        remote: Option<SocketAddr>,
+    ) -> HandleOutcome {
         let now = Instant::now();
-        let response = self
-            .handle_at(request, remote, now)
-            .with_header("X-Content-Type-Options", "nosniff".to_string());
-        if self.auth_enabled() {
-            response
-                .with_header("Cache-Control", "no-store".to_string())
-                .with_header("Referrer-Policy", "no-referrer".to_string())
-        } else {
-            response
+        match self.handle_at(request, remote, now) {
+            HandleOutcome::Liveness(plan) => HandleOutcome::Liveness(plan),
+            HandleOutcome::Response(response) => {
+                let response =
+                    response.with_header("X-Content-Type-Options", "nosniff".to_string());
+                let response = if self.auth_enabled() {
+                    // Versioned static assets carry their own
+                    // cache policy; everything else is
+                    // no-store under password auth.
+                    let response = if response
+                        .headers
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case("cache-control"))
+                    {
+                        response
+                    } else {
+                        response.with_header("Cache-Control", "no-store".to_string())
+                    };
+                    response.with_header("Referrer-Policy", "no-referrer".to_string())
+                } else {
+                    response
+                };
+                HandleOutcome::Response(response)
+            }
         }
     }
 
@@ -839,7 +1000,8 @@ impl UiServer {
         request: &HttpRequest,
         remote: Option<SocketAddr>,
         now: Instant,
-    ) -> RawResponse {
+    ) -> HandleOutcome {
+        let was_head = request.method == "HEAD";
         // HEAD is GET without a body; the connection layer
         // strips the body and keeps the GET Content-Length.
         let head_request;
@@ -853,14 +1015,50 @@ impl UiServer {
             request
         };
         match request.path.as_str() {
-            "/login" | "/login/basic" => return self.login(request, remote, now),
-            "/logout" => return self.logout(request, remote, now),
+            "/login" | "/login/basic" => {
+                return HandleOutcome::Response(self.login(request, remote, now));
+            }
+            "/logout" => return HandleOutcome::Response(self.logout(request, remote, now)),
             _ => {}
         }
         let caller = match self.authenticate(request, remote, now) {
             Ok(caller) => caller,
-            Err(response) => return response,
+            Err(response) => return HandleOutcome::Response(response),
         };
+        // Static script assets, htmx fragments and the
+        // liveness stream sit behind the same auth as the
+        // pages; none of them proxies or mutates.
+        match request.path.as_str() {
+            "/assets/htmx.min.js" | "/assets/islands.js" => {
+                return HandleOutcome::Response(self.asset(request));
+            }
+            "/events/liveness" => {
+                if request.method != "GET" || was_head {
+                    return HandleOutcome::Response(RawResponse::from_response(
+                        &Response::method_not_allowed_with(
+                            false,
+                            "GET",
+                            "method not allowed, use GET",
+                        ),
+                    ));
+                }
+                let session_id = if matches!(caller, Caller::Session { .. }) {
+                    auth::cookie_value(request.cookie.as_deref(), auth::SESSION_COOKIE).flatten()
+                } else {
+                    None
+                };
+                return HandleOutcome::Liveness(LivenessPlan {
+                    daemon: self.daemon.clone(),
+                    request: request.clone(),
+                    remote,
+                    session_id,
+                });
+            }
+            "/fragments/needs-you" | "/fragments/trust-strip" => {
+                return HandleOutcome::Response(self.fragment(request, &caller, remote));
+            }
+            _ => {}
+        }
         // The /scope page guards are read guards: a wrong
         // method falls through to the 405 with Allow below
         // instead of hearing a topology refusal fixing the
@@ -873,9 +1071,8 @@ impl UiServer {
             && !freshcrab::api::is_loopback_peer(remote)
         {
             freshcrab::api::audit_scope_request("freshcrab-ui", Some(&request.path), remote, 403);
-            return RawResponse::from_response(&Response::forbidden_message(
-                false,
-                freshcrab::api::LOOPBACK_TOKEN_CONFIG_MESSAGE,
+            return HandleOutcome::Response(RawResponse::from_response(
+                &Response::forbidden_message(false, freshcrab::api::LOOPBACK_TOKEN_CONFIG_MESSAGE),
             ));
         }
         if request.path == "/scope"
@@ -885,13 +1082,12 @@ impl UiServer {
             // No dead shell whose data fetch 403s: name the
             // topology rule on the page itself.
             freshcrab::api::audit_scope_request("freshcrab-ui", Some(&request.path), remote, 403);
-            return RawResponse::from_response(&Response::forbidden_message(
-                false,
-                freshcrab::api::LOOPBACK_ONLY_MESSAGE,
+            return HandleOutcome::Response(RawResponse::from_response(
+                &Response::forbidden_message(false, freshcrab::api::LOOPBACK_ONLY_MESSAGE),
             ));
         }
         if is_api_target(Some(&request.path)) {
-            return self.proxy(request, remote, &caller);
+            return HandleOutcome::Response(self.proxy(request, remote, &caller));
         }
         if !matches!(
             freshcrab::api::route_class(&request.path),
@@ -900,10 +1096,14 @@ impl UiServer {
             )
         ) || request.path == "/api/scope"
         {
-            return RawResponse::from_response(&Response::not_found_route(false));
+            return HandleOutcome::Response(RawResponse::from_response(
+                &Response::not_found_route(false),
+            ));
         }
         if request.method != "GET" {
-            return RawResponse::from_response(&Response::method_not_allowed(false));
+            return HandleOutcome::Response(RawResponse::from_response(
+                &Response::method_not_allowed(false),
+            ));
         }
         let mut target = "/api/state".to_owned();
         if request.path == "/activity" {
@@ -919,8 +1119,7 @@ impl UiServer {
         }
         let response = match fetch_state_at(&self.daemon, &target) {
             Ok(state) => {
-                self.cached_target = target;
-                self.cached = Some(state.clone());
+                self.store_state(&target, &state);
                 RawResponse::from_response(&self.render(request, &state, None, &caller, remote))
             }
             // A version mismatch is never the stale cache: the
@@ -928,14 +1127,10 @@ impl UiServer {
             // understand, so the named 503 is the answer even
             // when a previous load cached state.
             Err(error @ StateError::VersionMismatch { .. }) => {
-                let last = self.cached.as_ref().map(|state| state.snapshot.snapshot_at);
+                let last = self.last_snapshot_at();
                 RawResponse::from_response(&unreachable_page(&self.daemon, &error, last))
             }
-            Err(error) => match self.cached.as_ref().filter(|state| {
-                request.path != "/activity"
-                    || target == self.cached_target
-                    || (self.cached_target == "/api/state" && state.activity.is_none())
-            }) {
+            Err(error) => match self.stale_state(&request.path, &target) {
                 Some(state) => {
                     let banner = format!(
                         "<p><mark>Warning</mark> Daemon unreachable at {} ({}) — showing the stale last known state, snapshot at {}.</p>\n",
@@ -954,7 +1149,89 @@ impl UiServer {
                 None => RawResponse::from_response(&unreachable_page(&self.daemon, &error, None)),
             },
         };
-        self.inject_session_chrome(response, &caller, request.cookie.as_deref())
+        HandleOutcome::Response(self.inject_session_chrome(
+            response,
+            &caller,
+            request.cookie.as_deref(),
+        ))
+    }
+
+    /// One static script asset: the vendored htmx file or
+    /// the vanilla islands. A versioned URL (the `v` query
+    /// the page markup carries) caches immutably; an
+    /// unversioned or stale-version request still serves
+    /// the current file, uncached, so it can never pin a
+    /// browser to an old island.
+    fn asset(&self, request: &HttpRequest) -> RawResponse {
+        if request.method != "GET" {
+            return RawResponse::from_response(&Response::method_not_allowed(false));
+        }
+        let (body, version) = if request.path == "/assets/htmx.min.js" {
+            (webui::HTMX_JS, webui::HTMX_VERSION.to_string())
+        } else {
+            (webui::ISLANDS_JS, webui::islands_version())
+        };
+        let versioned = query_value(request, "v") == Some(version.as_str());
+        RawResponse {
+            status: 200,
+            reason: "OK".to_string(),
+            content_type: "text/javascript; charset=utf-8".to_string(),
+            body: body.as_bytes().to_vec(),
+            headers: vec![
+                (
+                    "Cache-Control".to_string(),
+                    if versioned {
+                        "private, max-age=31536000, immutable".to_string()
+                    } else {
+                        "no-store".to_string()
+                    },
+                ),
+                (
+                    "Content-Security-Policy".to_string(),
+                    "default-src 'none'; sandbox".to_string(),
+                ),
+            ],
+        }
+    }
+
+    /// One htmx fragment from a fresh state fetch, the
+    /// stale cache when the daemon is unreachable, or a
+    /// plain 503 htmx does not swap (the page keeps its
+    /// last fragment) when neither stands. No session
+    /// chrome and no stale banner ride a fragment: it is
+    /// markup for one element, not a document.
+    fn fragment(
+        &mut self,
+        request: &HttpRequest,
+        caller: &Caller,
+        remote: Option<SocketAddr>,
+    ) -> RawResponse {
+        if request.method != "GET" {
+            return RawResponse::from_response(&Response::method_not_allowed(false));
+        }
+        let unavailable = || RawResponse {
+            status: 503,
+            reason: "Service Unavailable".to_string(),
+            content_type: "text/plain; charset=utf-8".to_string(),
+            body: b"fragment unavailable\n".to_vec(),
+            headers: Vec::new(),
+        };
+        match fetch_state_at(&self.daemon, "/api/state") {
+            Ok(state) => {
+                // Plain slot only: a fragment refresh must
+                // not downgrade the activity cache.
+                self.store_state("/api/state", &state);
+                RawResponse::from_response(&self.render(request, &state, None, caller, remote))
+            }
+            Err(StateError::VersionMismatch { .. }) => unavailable(),
+            Err(_) => match self.stale_state(&request.path, "/api/state") {
+                Some(state) => {
+                    let state = state.clone();
+                    RawResponse::from_response(&self.render(request, &state, None, caller, remote))
+                }
+                None => unavailable(),
+            },
+        }
     }
 
     /// The auth guard for every route but login/logout. With
@@ -1483,7 +1760,12 @@ impl UiServer {
         caller: &Caller,
         cookie: Option<&str>,
     ) -> RawResponse {
-        if !response.content_type.starts_with("text/html") {
+        if !response.content_type.starts_with("text/html")
+            || !response.body.windows(5).any(|window| window == b"<html")
+        {
+            // Fragments are markup for one element, not a
+            // document: no CSRF meta or logout form rides
+            // a swap.
             return response;
         }
         let (csrf_token, logout_form) = match caller {
@@ -2076,6 +2358,23 @@ fn form_fields(request: &HttpRequest) -> Option<Vec<(String, String)>> {
 /// redirect (carrying the local target) for page reads, 401
 /// text for anything else.
 fn unauthenticated(request: &HttpRequest) -> RawResponse {
+    // Fragments, the liveness stream and script assets
+    // never redirect to the login page: htmx would swap
+    // the login document into the fragment target, and
+    // EventSource would retry it as a stream. A plain 401
+    // swaps nothing and the island stops retrying.
+    if request.path.starts_with("/fragments/")
+        || request.path.starts_with("/events/")
+        || request.path.starts_with("/assets/")
+    {
+        return RawResponse {
+            status: 401,
+            reason: "Unauthorized".to_string(),
+            content_type: "text/plain; charset=utf-8".to_string(),
+            body: b"authentication required\n".to_vec(),
+            headers: Vec::new(),
+        };
+    }
     if is_api_target(Some(&request.path)) {
         return RawResponse {
             status: 401,
@@ -2215,8 +2514,9 @@ pub fn unreachable_page(
 }
 
 /// Bind and serve the UI until the process exits: one request
-/// per connection, a panic boundary per connection, socket
-/// timeouts. A bind failure is fatal; a non-loopback bind
+/// per connection on bounded connection threads (liveness
+/// streams hold theirs), a panic boundary per connection,
+/// socket timeouts. A bind failure is fatal; a non-loopback bind
 /// without a password refuses before binding, and with one
 /// warns that plain HTTP exposes the password and session.
 pub fn serve(
@@ -2256,9 +2556,13 @@ pub fn serve(
             loopback_peers.len()
         );
     }
-    let mut server = UiServer::new(daemon)
-        .with_auth(auth, daemon_token)
-        .with_loopback_peers(loopback_peers);
+    let server = Arc::new(Mutex::new(
+        UiServer::new(daemon)
+            .with_auth(auth, daemon_token)
+            .with_loopback_peers(loopback_peers),
+    ));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let streams = Arc::new(AtomicUsize::new(0));
     let mut last_accept_log: Option<Instant> = None;
     for stream in listener.incoming() {
         let mut stream = match stream {
@@ -2277,19 +2581,75 @@ pub fn serve(
         };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(CONNECTION_TIMEOUT_SECS)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(CONNECTION_TIMEOUT_SECS)));
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            handle_connection(&mut stream, &mut server)
-        }));
-        if result.is_err() {
-            freshcrab::api::audit_log_background(
-                "freshcrab-ui: handler panic, connection dropped".to_string(),
+        // One thread per connection, bounded: a liveness
+        // stream holds its thread for minutes and must not
+        // starve page loads, and a slow client must not
+        // hold the server lock while its request arrives.
+        // Normal handling still serializes on the server
+        // mutex, exactly as the single-threaded loop did.
+        if connections.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+            connections.fetch_sub(1, Ordering::SeqCst);
+            let _ = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 12\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\nunavailable\n",
             );
+            let _ = stream.flush();
+            continue;
         }
+        let server = Arc::clone(&server);
+        let streams = Arc::clone(&streams);
+        // The slot is a drop guard, so a panic anywhere in
+        // the connection path releases it on unwind, not
+        // only on the normal return.
+        let _connection_slot = CounterSlot(Arc::clone(&connections));
+        std::thread::spawn(move || {
+            let _connection_slot = _connection_slot;
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                handle_connection(&mut stream, &server, &streams)
+            }));
+            if result.is_err() {
+                freshcrab::api::audit_log_background(
+                    "freshcrab-ui: handler panic, connection dropped".to_string(),
+                );
+            }
+        });
     }
     Ok(())
 }
 
-fn handle_connection(stream: &mut TcpStream, server: &mut UiServer) {
+/// One held counter slot (a connection thread, a
+/// liveness stream): released on drop, so a panic in the
+/// held path unwinds through the release instead of
+/// leaking the slot for the process lifetime.
+struct CounterSlot(Arc<AtomicUsize>);
+
+impl Drop for CounterSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Concurrent connection threads the UI will run; past
+/// this, new connections answer 503 at once.
+const MAX_CONNECTIONS: usize = 32;
+/// Concurrent liveness streams; past this, the stream
+/// request answers 503 and the page keeps its last
+/// fragment until a slot frees.
+const MAX_LIVENESS_STREAMS: usize = 8;
+
+fn lock_server(server: &Arc<Mutex<UiServer>>) -> MutexGuard<'_, UiServer> {
+    // A handler panic must not wedge every later request
+    // behind a poisoned mutex: recover the guard and keep
+    // serving, as the single-threaded loop did.
+    server
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn handle_connection(
+    stream: &mut TcpStream,
+    server: &Arc<Mutex<UiServer>>,
+    streams: &Arc<AtomicUsize>,
+) {
     freshcrab::api::audit_request_reset();
     let deadline = Instant::now() + Duration::from_secs(CONNECTION_TIMEOUT_SECS);
     let peer = stream.peer_addr().ok();
@@ -2297,16 +2657,23 @@ fn handle_connection(stream: &mut TcpStream, server: &mut UiServer) {
     // bounded method-prefix read the daemon hop uses.
     let prefix = freshcrab::api::read_method_prefix(stream, deadline);
     let mut head_only = prefix.head_only;
-    let response = match read_request_ui(
+    // Clone the parser inputs under the lock, then read
+    // without it: a slow request must not serialize every
+    // other connection behind its arrival.
+    let (auth_enabled, loopback_peers) = {
+        let server = lock_server(server);
+        (server.auth_enabled(), server.loopback_peers.clone())
+    };
+    let outcome = match read_request_ui(
         &mut prefix.chain(stream, deadline),
         deadline,
         peer,
-        server.auth_enabled(),
-        &server.loopback_peers,
+        auth_enabled,
+        &loopback_peers,
     ) {
         Ok(request) => {
             head_only = request.method == "HEAD";
-            server.handle(&request, stream.peer_addr().ok())
+            lock_server(server).handle_outcome(&request, stream.peer_addr().ok())
         }
         Err(ParseError::Oversized(target)) => {
             freshcrab::api::audit_scope_request(
@@ -2315,8 +2682,8 @@ fn handle_connection(stream: &mut TcpStream, server: &mut UiServer) {
                 stream.peer_addr().ok(),
                 413,
             );
-            RawResponse::from_response(&Response::payload_too_large(is_api_target(
-                target.as_deref(),
+            HandleOutcome::Response(RawResponse::from_response(&Response::payload_too_large(
+                is_api_target(target.as_deref()),
             )))
         }
         Err(ParseError::Malformed(target) | ParseError::Incomplete(target)) => {
@@ -2331,12 +2698,16 @@ fn handle_connection(stream: &mut TcpStream, server: &mut UiServer) {
             // fresh-form answer as an unparsable form:
             // the operator can retry from a known-good
             // page instead of a bare bad request.
-            match server.login_bad_request(target.as_deref(), stream.peer_addr().ok()) {
-                Some(response) => response,
-                None => RawResponse::from_response(&Response::bad_request(is_api_target(
-                    target.as_deref(),
-                ))),
-            }
+            HandleOutcome::Response(
+                match lock_server(server)
+                    .login_bad_request(target.as_deref(), stream.peer_addr().ok())
+                {
+                    Some(response) => response,
+                    None => RawResponse::from_response(&Response::bad_request(is_api_target(
+                        target.as_deref(),
+                    ))),
+                },
+            )
         }
         Err(ParseError::Forbidden(_, message, target)) => {
             freshcrab::api::audit_scope_request(
@@ -2345,7 +2716,78 @@ fn handle_connection(stream: &mut TcpStream, server: &mut UiServer) {
                 stream.peer_addr().ok(),
                 403,
             );
-            RawResponse::from_response(&Response::forbidden_message(true, message))
+            HandleOutcome::Response(RawResponse::from_response(&Response::forbidden_message(
+                true, message,
+            )))
+        }
+    };
+    let response = match outcome {
+        HandleOutcome::Response(response) => response,
+        HandleOutcome::Liveness(plan) => {
+            if streams.fetch_add(1, Ordering::SeqCst) >= MAX_LIVENESS_STREAMS {
+                streams.fetch_sub(1, Ordering::SeqCst);
+                // (slot refused; nothing held)
+                RawResponse {
+                    status: 503,
+                    reason: "Service Unavailable".to_string(),
+                    content_type: "text/plain; charset=utf-8".to_string(),
+                    body: b"liveness stream limit reached\n".to_vec(),
+                    headers: Vec::new(),
+                }
+            } else {
+                // Held by drop guard: a panic in the stream
+                // path releases the slot on unwind instead
+                // of leaking one of the bounded stream slots
+                // per panic until every stream answers 503.
+                let _stream_slot = CounterSlot(Arc::clone(streams));
+                // The stream writes its own head and events;
+                // the outcome line records it when it ends.
+                let mut fetch = || {
+                    fetch_state(&plan.daemon)
+                        .ok()
+                        .map(|state| webui::liveness_payload(&state))
+                };
+                let server = Arc::clone(server);
+                let session_id = plan.session_id.clone();
+                let mut reauth = move |_: &HttpRequest, remote: Option<SocketAddr>| {
+                    // Only a session can expire or be logged
+                    // out mid-stream; re-judge it directly,
+                    // never through full authentication (no
+                    // Basic re-verify, no lockout counting).
+                    let Some(session_id) = session_id.as_deref() else {
+                        return true;
+                    };
+                    let mut server = lock_server(&server);
+                    server.auth.as_mut().is_some_and(|auth| {
+                        auth.session_csrf(session_id, remote, Instant::now())
+                            .is_some()
+                    })
+                };
+                let end = match stream_liveness(
+                    stream,
+                    &plan,
+                    &mut fetch,
+                    &mut reauth,
+                    LivenessLimits::default(),
+                ) {
+                    Ok(StreamEnd::Completed) => "completed",
+                    Ok(StreamEnd::ReauthEnded) => "reauth-ended",
+                    Err(_) => "write-failed",
+                };
+                // The head already carried 200; the line
+                // names how the stream actually ended, so a
+                // reauth refusal or a dead browser never
+                // reads as a clean five-minute stream.
+                freshcrab::api::audit_final_outcome(
+                    format!(
+                        "freshcrab-ui: outcome status=200 stream_end={end} peer={}",
+                        peer.map_or_else(|| "unknown".to_string(), |addr| addr.to_string())
+                    ),
+                    200,
+                );
+                freshcrab::api::audit_request_end();
+                return;
+            }
         }
     };
     // handle() already sets nosniff; parse-refusal responses
@@ -2373,6 +2815,86 @@ fn handle_connection(stream: &mut TcpStream, server: &mut UiServer) {
         freshcrab::api::drain_after_response(stream);
     }
     freshcrab::api::audit_request_end();
+}
+
+/// Liveness stream bounds: poll the daemon state, send an
+/// event only when the fingerprint moves, heartbeat as a
+/// comment, and close at the poll cap so the browser
+/// reconnects through full auth again.
+#[derive(Clone, Copy)]
+struct LivenessLimits {
+    poll: Duration,
+    heartbeat_polls: usize,
+    max_polls: usize,
+}
+
+impl Default for LivenessLimits {
+    fn default() -> Self {
+        // 5s polls, a heartbeat every 15s, five minutes
+        // per stream.
+        Self {
+            poll: Duration::from_secs(5),
+            heartbeat_polls: 3,
+            max_polls: 60,
+        }
+    }
+}
+
+/// Run one authorized liveness stream: SSE head, a retry
+/// hint, then `liveness` events carrying the bare
+/// needs-you count. `fetch` judges the current state
+/// (None: daemon unreachable, heartbeat only); `reauth`
+/// re-judges the session each poll. A write failure (the
+/// browser went away) ends the stream quietly.
+/// How a liveness stream ended, for the audit outcome
+/// line: the poll cap, or the session stopping
+/// re-authentication. A write failure is the `Err` arm.
+#[derive(Debug, PartialEq, Eq)]
+enum StreamEnd {
+    Completed,
+    ReauthEnded,
+}
+
+fn stream_liveness<W: Write>(
+    writer: &mut W,
+    plan: &LivenessPlan,
+    fetch: &mut dyn FnMut() -> Option<(usize, String)>,
+    reauth: &mut dyn FnMut(&HttpRequest, Option<SocketAddr>) -> bool,
+    limits: LivenessLimits,
+) -> std::io::Result<StreamEnd> {
+    writer.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\nretry: 5000\n\n",
+    )?;
+    writer.flush()?;
+    let mut last_fingerprint: Option<String> = None;
+    let mut polls_since_write = 0usize;
+    for poll in 0..limits.max_polls {
+        if poll > 0 && !limits.poll.is_zero() {
+            std::thread::sleep(limits.poll);
+        }
+        if !reauth(&plan.request, plan.remote) {
+            return Ok(StreamEnd::ReauthEnded);
+        }
+        let mut wrote = false;
+        if let Some((count, fingerprint)) = fetch()
+            && last_fingerprint.as_deref() != Some(fingerprint.as_str())
+        {
+            writer.write_all(format!("event: liveness\ndata: {count}\n\n").as_bytes())?;
+            last_fingerprint = Some(fingerprint);
+            wrote = true;
+        }
+        if wrote {
+            polls_since_write = 0;
+        } else {
+            polls_since_write += 1;
+            if polls_since_write >= limits.heartbeat_polls {
+                writer.write_all(b": heartbeat\n\n")?;
+                polls_since_write = 0;
+            }
+        }
+        writer.flush()?;
+    }
+    Ok(StreamEnd::Completed)
 }
 
 /// Parse a query string into pairs (re-exported for tests and
@@ -2467,6 +2989,219 @@ mod tests {
                 .verify_login_csrf(&token, SystemTime::now()),
             "successful sign-in consumes the login CSRF token"
         );
+    }
+
+    fn test_request(method: &str, path: &str) -> HttpRequest {
+        let (path, query) = match path.split_once('?') {
+            Some((path, query)) => (path, query),
+            None => (path, ""),
+        };
+        HttpRequest {
+            method: method.to_string(),
+            path: path.to_string(),
+            query: parse_query(query),
+            body: Vec::new(),
+            content_type: None,
+            update_check_v1: false,
+            worker_protocol: false,
+            authorization: None,
+            cookie: None,
+            csrf_token: None,
+            forwarded_proto: None,
+            loopback_trusted: false,
+            forwarded_present: false,
+            origin_null: false,
+        }
+    }
+
+    #[test]
+    fn csp_is_strict_and_hashes_every_inline_block() {
+        let policy = content_security_policy();
+        assert!(!policy.contains("unsafe-inline"), "{policy}");
+        assert!(!policy.contains("unsafe-eval"), "{policy}");
+        assert!(policy.contains("default-src 'none'"), "{policy}");
+        assert!(policy.contains("script-src 'self'"), "{policy}");
+        assert!(policy.contains("frame-ancestors 'none'"), "{policy}");
+        for body in webui::inline_script_bodies()
+            .into_iter()
+            .chain(webui::inline_style_bodies())
+        {
+            assert!(
+                policy.contains(&format!("'sha256-{}'", csp_hash(&body))),
+                "inline block missing from CSP: {body:.80}"
+            );
+        }
+    }
+
+    #[test]
+    fn assets_serve_versioned_immutable_and_unversioned_uncached() {
+        let mut server = UiServer::new(DaemonUrl::parse("http://127.0.0.1:1").unwrap());
+        let versioned = server.handle(
+            &test_request(
+                "GET",
+                &format!("/assets/htmx.min.js?v={}", webui::HTMX_VERSION),
+            ),
+            None,
+        );
+        assert_eq!(versioned.status, 200);
+        assert_eq!(versioned.body, webui::HTMX_JS.as_bytes());
+        assert!(
+            versioned
+                .headers
+                .iter()
+                .any(|(name, value)| { name == "Cache-Control" && value.contains("immutable") }),
+            "{:?}",
+            versioned.headers
+        );
+        let unversioned = server.handle(&test_request("GET", "/assets/islands.js"), None);
+        assert_eq!(unversioned.status, 200);
+        assert_eq!(unversioned.body, webui::ISLANDS_JS.as_bytes());
+        assert!(
+            unversioned
+                .headers
+                .iter()
+                .any(|(name, value)| { name == "Cache-Control" && value == "no-store" }),
+            "{:?}",
+            unversioned.headers
+        );
+        let post = server.handle(&test_request("POST", "/assets/islands.js"), None);
+        assert_eq!(post.status, 405);
+    }
+
+    #[test]
+    fn liveness_assets_and_fragments_require_auth_without_redirect() {
+        // With a password configured, a non-loopback caller
+        // with no session gets a plain 401 for the stream,
+        // fragments and assets -- never a login redirect
+        // htmx would swap into the page.
+        let password = format!(
+            "test-{}-{}-credential",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let hash = auth::hash_password(password.as_bytes()).unwrap();
+        let mut server = UiServer::new(DaemonUrl::parse("http://127.0.0.1:1").unwrap())
+            .with_auth(Some(UiAuth::new("operator", &hash).unwrap()), None);
+        let remote: Option<SocketAddr> = Some("198.51.100.1:12345".parse().unwrap());
+        for path in [
+            "/events/liveness",
+            "/fragments/needs-you",
+            "/fragments/trust-strip",
+            "/assets/htmx.min.js",
+            "/assets/islands.js",
+        ] {
+            let response = server.handle(&test_request("GET", path), remote);
+            assert_eq!(response.status, 401, "{path}");
+        }
+        // The loopback caller is passwordless, as on pages.
+        let mut loopback = test_request("GET", "/events/liveness");
+        loopback.loopback_trusted = true;
+        let remote: Option<SocketAddr> = Some("127.0.0.1:12345".parse().unwrap());
+        assert!(matches!(
+            server.handle_outcome(&loopback, remote),
+            HandleOutcome::Liveness(_)
+        ));
+        // HEAD never streams.
+        let mut head = test_request("HEAD", "/events/liveness");
+        head.loopback_trusted = true;
+        assert_eq!(server.handle(&head, remote).status, 405);
+    }
+
+    #[test]
+    fn liveness_stream_events_heartbeat_and_bounds() {
+        let plan = LivenessPlan {
+            daemon: DaemonUrl::parse("http://127.0.0.1:1").unwrap(),
+            request: test_request("GET", "/events/liveness"),
+            remote: None,
+            session_id: None,
+        };
+        // Count changes event, an unchanged fingerprint
+        // heartbeats, a daemon outage heartbeats, and the
+        // poll cap closes the stream.
+        let mut states = vec![
+            Some((1, "a".to_string())),
+            Some((1, "a".to_string())),
+            None,
+            Some((2, "b".to_string())),
+            Some((2, "b".to_string())),
+        ]
+        .into_iter();
+        let mut fetch = move || states.next().flatten();
+        let mut reauth = |_: &HttpRequest, _: Option<SocketAddr>| true;
+        let mut out: Vec<u8> = Vec::new();
+        assert_eq!(
+            stream_liveness(
+                &mut out,
+                &plan,
+                &mut fetch,
+                &mut reauth,
+                LivenessLimits {
+                    poll: Duration::ZERO,
+                    heartbeat_polls: 2,
+                    max_polls: 5,
+                },
+            )
+            .unwrap(),
+            StreamEnd::Completed
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        assert!(text.contains("Content-Type: text/event-stream"), "{text}");
+        assert!(text.contains("retry: 5000\n\n"), "{text}");
+        assert_eq!(
+            text.matches("event: liveness\ndata: 1\n\n").count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("event: liveness\ndata: 2\n\n").count(),
+            1,
+            "{text}"
+        );
+        assert!(text.contains(": heartbeat\n\n"), "{text}");
+        // A session that stops re-authenticating ends the
+        // stream at the next poll.
+        let mut fetch = || Some((1, "a".to_string()));
+        let mut calls = 0;
+        let mut reauth = move |_: &HttpRequest, _: Option<SocketAddr>| {
+            calls += 1;
+            calls < 2
+        };
+        let mut out: Vec<u8> = Vec::new();
+        assert_eq!(
+            stream_liveness(
+                &mut out,
+                &plan,
+                &mut fetch,
+                &mut reauth,
+                LivenessLimits {
+                    poll: Duration::ZERO,
+                    heartbeat_polls: 2,
+                    max_polls: 5,
+                },
+            )
+            .unwrap(),
+            StreamEnd::ReauthEnded
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.matches("event: liveness").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn counter_slot_releases_on_panic_unwind() {
+        // The stream/connection slot guard: a panic in the
+        // held path must not leak the bounded slot.
+        let counter = Arc::new(AtomicUsize::new(1));
+        let held = CounterSlot(Arc::clone(&counter));
+        let result = catch_unwind(AssertUnwindSafe(move || {
+            let _held = held;
+            panic!("stream path panic");
+        }));
+        assert!(result.is_err());
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
     }
 
     #[test]
