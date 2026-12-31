@@ -2788,10 +2788,12 @@ mod tests {
         assert!(execute(ReleaserMode::Live, &accept, &delete_gates).is_ok());
         let mut mixed = delete_gates.clone();
         mixed.extend(passing_gates().into_iter().skip(1));
-        assert!(matches!(
-            execute(ReleaserMode::Live, &accept, &mixed),
-            Err(ReleaserRefusal::GateUnjudged(_))
-        ));
+        assert_eq!(
+            execute(ReleaserMode::Live, &accept, &mixed).unwrap_err(),
+            ReleaserRefusal::GateUnjudged(
+                "gate verdicts mix required gate sets; the judged shape is ambiguous".to_string()
+            )
+        );
         // A partial mix refuses as mixed, not as a missing
         // gate of either shape.
         let partial_mix = vec![
@@ -2803,8 +2805,12 @@ mod tests {
                 detail: "clean".to_string(),
             },
         ];
-        let refusal = execute(ReleaserMode::Live, &accept, &partial_mix).unwrap_err();
-        assert!(refusal.to_string().contains("mix"), "{refusal}");
+        assert_eq!(
+            execute(ReleaserMode::Live, &accept, &partial_mix).unwrap_err(),
+            ReleaserRefusal::GateUnjudged(
+                "gate verdicts mix required gate sets; the judged shape is ambiguous".to_string()
+            )
+        );
         // Request-state alone reads as the submit shape:
         // the missing gate named is a merged-repo gate.
         let refusal = execute(ReleaserMode::Live, &accept, &delete_gates[..1]).unwrap_err();
@@ -2818,10 +2824,12 @@ mod tests {
             verdict: GateVerdictKind::Pass,
             detail: "clean".to_string(),
         });
-        assert!(matches!(
-            execute(ReleaserMode::Live, &accept, &extra),
-            Err(ReleaserRefusal::GateUnjudged(_))
-        ));
+        assert_eq!(
+            execute(ReleaserMode::Live, &accept, &extra).unwrap_err(),
+            ReleaserRefusal::GateUnjudged(
+                "bogus-gate: gate verdict outside the judged gate set".to_string()
+            )
+        );
         let refusal = execute(ReleaserMode::Live, &accept, &delete_gates[1..]).unwrap_err();
         assert!(refusal.to_string().contains("request-state"), "{refusal}");
         // A failing delete-rdeps verdict fails the accept.
@@ -2859,6 +2867,23 @@ mod tests {
         let record =
             run_decision(&path, 160, ReleaserMode::Live, None, accept, Some(&forge)).unwrap();
         assert!(matches!(record.outcome, DecisionOutcome::Refused { .. }));
+        // The mixed forge state audits the submit set
+        // unjudged, not just any refusal.
+        assert_eq!(
+            record
+                .gates
+                .iter()
+                .map(|verdict| verdict.gate.as_str())
+                .collect::<Vec<_>>(),
+            SUBMIT_ACCEPT_REQUIRED_GATES
+        );
+        assert!(
+            record.gates[1..]
+                .iter()
+                .all(|verdict| verdict.verdict == GateVerdictKind::Unjudged),
+            "mixed verdicts must judge unjudged: {:?}",
+            record.gates
+        );
         assert_eq!(forge.executed.borrow().len(), 1);
     }
 
@@ -2898,8 +2923,15 @@ mod tests {
                 verdict: GateVerdictKind::Pass,
                 detail: "clean".to_string(),
             });
-            assert!(
-                execute(ReleaserMode::Live, &accept, &mixed).is_err(),
+            // Exact mixed-set refusal: a fallthrough to the
+            // outside-the-judged-set refusal must fail here,
+            // not pass as a generic error.
+            assert_eq!(
+                execute(ReleaserMode::Live, &accept, &mixed).unwrap_err(),
+                ReleaserRefusal::GateUnjudged(
+                    "gate verdicts mix required gate sets; the judged shape is ambiguous"
+                        .to_string()
+                ),
                 "{gate} beside {other} must refuse as mixed"
             );
             // The forge stating exactly this gate runs a
