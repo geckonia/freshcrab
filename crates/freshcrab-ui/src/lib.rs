@@ -341,7 +341,9 @@ fn csp_hash(body: &str) -> String {
 /// runs (a stream cannot ride a `RawResponse`).
 pub enum HandleOutcome {
     Response(RawResponse),
-    Liveness(LivenessPlan),
+    // Boxed: the plan (request + session) dwarfs a
+    // response, and every outcome would carry its size.
+    Liveness(Box<LivenessPlan>),
 }
 
 /// An authorized liveness stream: the daemon to poll and
@@ -1047,12 +1049,12 @@ impl UiServer {
                 } else {
                     None
                 };
-                return HandleOutcome::Liveness(LivenessPlan {
+                return HandleOutcome::Liveness(Box::new(LivenessPlan {
                     daemon: self.daemon.clone(),
                     request: request.clone(),
                     remote,
                     session_id,
-                });
+                }));
             }
             "/fragments/needs-you" | "/fragments/trust-strip" => {
                 return HandleOutcome::Response(self.fragment(request, &caller, remote));
