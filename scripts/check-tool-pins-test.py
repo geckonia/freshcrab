@@ -8,7 +8,9 @@ path pointed at them, so no network and no repo files are touched.
 Run: python3 scripts/check-tool-pins-test.py
 """
 
+import contextlib
 import hashlib
+import io
 import importlib.util
 import stat
 import sys
@@ -309,8 +311,16 @@ null_htmx = dict(current, **{"htmx.org": None})
 rc, *_ = run_fix(null_htmx)
 check("null htmx latest fails closed", rc == 1, f"rc={rc}")
 ahead_htmx = dict(current, **{"htmx.org": "2.0.10"})
-rc, *_ = run_fix(ahead_htmx)
+ahead_out = io.StringIO()
+with contextlib.redirect_stdout(ahead_out), contextlib.redirect_stderr(ahead_out):
+    rc, *_ = run_fix(ahead_htmx)
 check("ahead htmx fails closed", rc == 1, f"rc={rc}")
+check(
+    "ahead htmx never suggests a downgrade",
+    "never vendor the older release" in ahead_out.getvalue()
+    and "vendor the new release" not in ahead_out.getvalue(),
+    ahead_out.getvalue(),
+)
 
 # Vendored content is pinned, not just the label: bytes
 # substituted after the hash pin was written fail, and so
