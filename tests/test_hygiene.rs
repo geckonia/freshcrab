@@ -1278,6 +1278,7 @@ fn due_partition() -> HygienePartition {
             first_seen: now - CLEANUP_GRACE_SECS,
             notified_reason: "long-broken in openSUSE_Tumbleweed (failed) (no successful build in 90 days), never integrated"
                 .to_string(),
+            held_never_enforce: false,
         },
     );
     first_seen.insert(
@@ -1285,6 +1286,7 @@ fn due_partition() -> HygienePartition {
         HygieneFirstSeen {
             first_seen: now - CLEANUP_GRACE_SECS,
             notified_reason: "path target gone (path openSUSE:Leap:15.6/standard)".to_string(),
+            held_never_enforce: false,
         },
     );
     partition_qualified(&plan, &first_seen, now)

@@ -5474,7 +5474,13 @@ fn gated_mutators_refuse_dry_on_live_and_live_on_shadow() {
     q.note_llm_outage_package("foo", &dry);
     assert!(q.llm_outage_packages().is_empty());
     assert_eq!(
-        q.set_hygiene_first_seen("pkg:home:alice/foo".to_string(), 42, "r".to_string(), &dry),
+        q.set_hygiene_first_seen(
+            "pkg:home:alice/foo".to_string(),
+            42,
+            "r".to_string(),
+            false,
+            &dry
+        ),
         None
     );
     assert!(q.hygiene_first_seen().is_empty());
@@ -5488,6 +5494,7 @@ fn gated_mutators_refuse_dry_on_live_and_live_on_shadow() {
         "pkg:home:alice/foo".to_string(),
         42,
         "r".to_string(),
+        false,
         &live(),
     );
     q.remove_hygiene_first_seen("pkg:home:alice/foo", &dry);
@@ -5514,6 +5521,7 @@ fn gated_mutators_refuse_dry_on_live_and_live_on_shadow() {
             "pkg:home:alice/foo".to_string(),
             42,
             "r".to_string(),
+            false,
             &live()
         ),
         None
@@ -5526,7 +5534,13 @@ fn gated_mutators_refuse_dry_on_live_and_live_on_shadow() {
     assert_eq!(shadow.scan_cursor(), Some("bar"));
     shadow.set_cleanup_backoff(backoff, &dry);
     assert_eq!(shadow.cleanup_backoff(), backoff);
-    shadow.set_hygiene_first_seen("pkg:home:alice/foo".to_string(), 42, "r".to_string(), &dry);
+    shadow.set_hygiene_first_seen(
+        "pkg:home:alice/foo".to_string(),
+        42,
+        "r".to_string(),
+        false,
+        &dry,
+    );
     shadow.remove_hygiene_first_seen("pkg:home:alice/foo", &live());
     assert!(
         shadow
@@ -5566,7 +5580,13 @@ fn bookkeeping_mutators_do_not_spam_the_dry_plan() {
     for _ in 0..10 {
         shadow.record_last_cycle_dispatch(42, std::collections::BTreeMap::new(), &dry);
         shadow.note_llm_outage_package("foo", &dry);
-        shadow.set_hygiene_first_seen("pkg:home:alice/foo".to_string(), 42, "r".to_string(), &dry);
+        shadow.set_hygiene_first_seen(
+            "pkg:home:alice/foo".to_string(),
+            42,
+            "r".to_string(),
+            false,
+            &dry,
+        );
         shadow.remove_hygiene_first_seen("pkg:home:alice/absent", &dry);
         shadow.set_cleanup_last_run(Some(42), &dry);
         shadow.set_cleanup_backoff(
@@ -5700,12 +5720,22 @@ fn hygiene_first_seen_roundtrips_through_the_store() {
         "pkg:home:alice/broken".to_string(),
         1_700_000_000,
         "long-broken in openSUSE_Tumbleweed (failed)".to_string(),
+        false,
         &live(),
     );
     q.set_hygiene_first_seen(
         "repo:home:alice/openSUSE_Leap_15.6".to_string(),
         1_700_000_001,
         "path target gone (path openSUSE:Leap:15.6/standard)".to_string(),
+        true,
+        &live(),
+    );
+    q.set_hygiene_unrecorded(
+        HygieneUnrecorded {
+            notifier_disabled: 2,
+            notify_suppressed: 1,
+            duplicate: 0,
+        },
         &live(),
     );
     q.save(&live()).unwrap();
@@ -5716,6 +5746,7 @@ fn hygiene_first_seen_roundtrips_through_the_store() {
         Some(&HygieneFirstSeen {
             first_seen: 1_700_000_000,
             notified_reason: "long-broken in openSUSE_Tumbleweed (failed)".to_string(),
+            held_never_enforce: false,
         })
     );
     assert_eq!(
@@ -5724,7 +5755,16 @@ fn hygiene_first_seen_roundtrips_through_the_store() {
         Some(&HygieneFirstSeen {
             first_seen: 1_700_000_001,
             notified_reason: "path target gone (path openSUSE:Leap:15.6/standard)".to_string(),
+            held_never_enforce: true,
         })
+    );
+    assert_eq!(
+        q2.hygiene_unrecorded(),
+        HygieneUnrecorded {
+            notifier_disabled: 2,
+            notify_suppressed: 1,
+            duplicate: 0,
+        }
     );
     q2.remove_hygiene_first_seen("pkg:home:alice/broken", &live());
     q2.save(&live()).unwrap();
@@ -5740,6 +5780,7 @@ fn hygiene_first_seen_roundtrips_through_the_store() {
         Some(&HygieneFirstSeen {
             first_seen: 1_700_000_001,
             notified_reason: "path target gone (path openSUSE:Leap:15.6/standard)".to_string(),
+            held_never_enforce: true,
         })
     );
     let _ = fs::remove_file(&path);
@@ -5770,6 +5811,7 @@ fn hygiene_first_seen_legacy_bare_times_load_with_empty_reason() {
         Some(&HygieneFirstSeen {
             first_seen: 1_700_000_000,
             notified_reason: String::new(),
+            held_never_enforce: false,
         })
     );
     let _ = fs::remove_file(&legacy);

@@ -7992,7 +7992,7 @@ fn cleanup_disabled_notifier_records_no_first_seen() {
     let http = hygiene_http();
     let obs = obs_with_creds(&http);
     let config = hygiene_config();
-    run_cleanup_if_due(
+    let run = run_cleanup_if_due(
         &obs,
         &config,
         &mut queue,
@@ -8002,6 +8002,61 @@ fn cleanup_disabled_notifier_records_no_first_seen() {
         &live(),
     );
     assert!(queue.hygiene_first_seen().is_empty());
+    // Both qualified entries stand unrecorded, counted by
+    // cause and published in the snapshot beside the empty
+    // findings, so the section cannot read clean over them.
+    assert_eq!(run.unrecorded_qualified, 2);
+    assert_eq!(
+        queue.hygiene_unrecorded(),
+        crate::queue::HygieneUnrecorded {
+            notifier_disabled: 2,
+            notify_suppressed: 0,
+            duplicate: 0,
+        }
+    );
+    let snapshot = crate::api::QueueSnapshot::from_queue_at(&queue, HYGIENE_NOW);
+    assert!(snapshot.hygiene.findings.is_empty());
+    assert_eq!(snapshot.hygiene.unrecorded_total(), 2);
+    assert_eq!(snapshot.hygiene.unrecorded_notifier_disabled, 2);
+}
+
+#[test]
+fn cleanup_notify_human_records_unrecorded_counts() {
+    // Notify trust human suppresses the notice: like a
+    // disabled notifier it records no first-seen, and the
+    // qualified entries stand counted as unrecorded by
+    // that cause instead of vanishing from the published
+    // hygiene state.
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let path = dir.path().join("queue.json");
+    let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+    let (notifier, _client) = test_notifier();
+    notifier.set_trust_mode(crate::config::TrustMode::Human);
+    queue.set_notifier(notifier);
+    let http = hygiene_http();
+    let obs = obs_with_creds(&http);
+    let config = hygiene_config();
+    let run = run_cleanup_if_due(
+        &obs,
+        &config,
+        &mut queue,
+        path.to_str().unwrap(),
+        HYGIENE_NOW,
+        crate::live_gate::LiveGate::ReportOnly.may_act(),
+        &live(),
+    );
+    assert!(queue.hygiene_first_seen().is_empty());
+    assert_eq!(run.unrecorded_qualified, 2);
+    assert_eq!(
+        queue.hygiene_unrecorded(),
+        crate::queue::HygieneUnrecorded {
+            notifier_disabled: 0,
+            notify_suppressed: 2,
+            duplicate: 0,
+        }
+    );
+    let snapshot = crate::api::QueueSnapshot::from_queue_at(&queue, HYGIENE_NOW);
+    assert_eq!(snapshot.hygiene.unrecorded_notify_suppressed, 2);
 }
 
 #[test]
@@ -8030,6 +8085,7 @@ fn cleanup_enabled_notifier_records_first_seen_and_notifies() {
         Some(&HygieneFirstSeen {
             first_seen: HYGIENE_NOW,
             notified_reason: seeded_package_reason(),
+            held_never_enforce: false,
         })
     );
     assert_eq!(
@@ -8038,6 +8094,7 @@ fn cleanup_enabled_notifier_records_first_seen_and_notifies() {
             first_seen: HYGIENE_NOW,
             notified_reason: "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)"
                 .to_string(),
+            held_never_enforce: false,
         })
     );
     // The notifications were recorded: flushing sends them to
@@ -8069,6 +8126,7 @@ fn cleanup_clears_first_seen_for_enforced_entries() {
         "pkg:home:alice/broken".to_string(),
         HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
         seeded_package_reason(),
+        false,
         &live(),
     );
     queue.set_hygiene_first_seen(
@@ -8076,6 +8134,7 @@ fn cleanup_clears_first_seen_for_enforced_entries() {
         HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
         "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)"
             .to_string(),
+        false,
         &live(),
     );
     // The notifications were delivered at first-seen time: the
@@ -8390,6 +8449,7 @@ fn manual_live_enforces_due_entries() {
         "pkg:home:alice/broken".to_string(),
         HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
         seeded_package_reason(),
+        false,
         &live(),
     );
     queue.set_hygiene_first_seen(
@@ -8397,6 +8457,7 @@ fn manual_live_enforces_due_entries() {
         HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
         "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)"
             .to_string(),
+        false,
         &live(),
     );
     notify_seeded(
@@ -8457,6 +8518,7 @@ fn manual_holds_due_entries_with_undelivered_notifications() {
         "pkg:home:alice/broken".to_string(),
         HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
         seeded_package_reason(),
+        false,
         &live(),
     );
     queue.set_hygiene_first_seen(
@@ -8464,6 +8526,7 @@ fn manual_holds_due_entries_with_undelivered_notifications() {
         HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
         "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)"
             .to_string(),
+        false,
         &live(),
     );
     let http = hygiene_http()
@@ -8512,6 +8575,7 @@ fn manual_dry_run_skips_enforcement() {
         "pkg:home:alice/broken".to_string(),
         HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
         seeded_package_reason(),
+        false,
         &live(),
     );
     queue.set_hygiene_first_seen(
@@ -8519,6 +8583,7 @@ fn manual_dry_run_skips_enforcement() {
         HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
         "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)"
             .to_string(),
+        false,
         &live(),
     );
     notify_seeded(
@@ -8555,12 +8620,14 @@ fn rollback_hygiene_first_seen_drops_only_the_given_keys() {
         "pkg:home:alice/broken".to_string(),
         1000,
         String::new(),
+        false,
         &live(),
     );
     queue.set_hygiene_first_seen(
         "pkg:home:alice/other".to_string(),
         1000,
         String::new(),
+        false,
         &live(),
     );
     rollback_hygiene_first_seen(
@@ -8595,6 +8662,7 @@ fn rollback_hygiene_first_seen_restores_replaced_record() {
         1000,
         "long-broken in openSUSE_Tumbleweed (failed) (no successful build in 90 days), never integrated"
             .to_string(),
+     false,
      &live(),
 );
     let replaced = queue.set_hygiene_first_seen(
@@ -8602,6 +8670,7 @@ fn rollback_hygiene_first_seen_restores_replaced_record() {
         2000,
         "long-broken in openSUSE_Slowroll (failed), openSUSE_Tumbleweed (failed) (no successful build in 90 days), never integrated"
             .to_string(),
+     false,
      &live(),
 );
     rollback_hygiene_first_seen(
@@ -8617,6 +8686,7 @@ fn rollback_hygiene_first_seen_restores_replaced_record() {
             first_seen: 1000,
             notified_reason: "long-broken in openSUSE_Tumbleweed (failed) (no successful build in 90 days), never integrated"
                 .to_string(),
+            held_never_enforce: false,
         })
     );
 }
@@ -8635,6 +8705,7 @@ fn cleanup_failed_entries_keep_first_seen() {
         "pkg:home:alice/broken".to_string(),
         HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
         seeded_package_reason(),
+        false,
         &live(),
     );
     queue.set_hygiene_first_seen(
@@ -8642,6 +8713,7 @@ fn cleanup_failed_entries_keep_first_seen() {
         HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
         "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)"
             .to_string(),
+        false,
         &live(),
     );
     // The notifications were delivered at first-seen time: the
@@ -8687,6 +8759,7 @@ fn cleanup_dry_run_keeps_first_seen_for_due_entries() {
         "pkg:home:alice/broken".to_string(),
         HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
         seeded_package_reason(),
+        false,
         &live(),
     );
     queue.set_hygiene_first_seen(
@@ -8694,6 +8767,7 @@ fn cleanup_dry_run_keeps_first_seen_for_due_entries() {
         HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
         "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)"
             .to_string(),
+        false,
         &live(),
     );
     // The notifications were delivered at first-seen time: the
@@ -8736,6 +8810,7 @@ fn cleanup_dry_run_note_does_not_satisfy_live_hold() {
         "pkg:home:alice/broken".to_string(),
         HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
         seeded_package_reason(),
+        false,
         &live(),
     );
     queue.set_hygiene_first_seen(
@@ -8743,6 +8818,7 @@ fn cleanup_dry_run_note_does_not_satisfy_live_hold() {
         HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
         "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)"
             .to_string(),
+        false,
         &live(),
     );
     // Noted in a dry cycle, never sent to any channel.
@@ -8786,6 +8862,7 @@ fn cleanup_dry_run_hold_counts_noted_entries() {
         "pkg:home:alice/broken".to_string(),
         HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
         seeded_package_reason(),
+        false,
         &live(),
     );
     queue.set_hygiene_first_seen(
@@ -8793,6 +8870,7 @@ fn cleanup_dry_run_hold_counts_noted_entries() {
         HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
         "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)"
             .to_string(),
+        false,
         &live(),
     );
     // Noted in a dry cycle, never sent to any channel.
@@ -8844,12 +8922,14 @@ fn cleanup_reason_flip_holds_until_new_evidence_delivered() {
         "pkg:home:alice/broken".to_string(),
         seen,
         seeded_package_reason(),
+        false,
         &live(),
     );
     queue.set_hygiene_first_seen(
         "repo:home:alice/openSUSE_Leap_15.6".to_string(),
         seen,
         ambiguous_repo_reason.clone(),
+        false,
         &live(),
     );
     // Delivered under the ambiguous reason.
@@ -8905,6 +8985,7 @@ fn save_after_cleanup_flushes_and_keeps_first_seen_on_success() {
         "pkg:home:alice/broken".to_string(),
         HYGIENE_NOW,
         String::new(),
+        false,
         &live(),
     );
     // The cleanup run set the last-run time before the save, so
@@ -8917,6 +8998,8 @@ fn save_after_cleanup_flushes_and_keeps_first_seen_on_success() {
             newly_recorded: vec![("pkg:home:alice/broken".to_string(), None)],
             prev_last_run: Some(1000),
             prev_backoff: CleanupBackoff::cleared(),
+            prev_unrecorded: crate::queue::HygieneUnrecorded::default(),
+            unrecorded_qualified: 0,
             trigger: None,
             swept: true,
             auth_rejected: None,
@@ -9107,12 +9190,14 @@ fn save_after_cleanup_rolls_back_first_seen_on_failure() {
         "pkg:home:alice/broken".to_string(),
         HYGIENE_NOW,
         String::new(),
+        false,
         &live(),
     );
     queue.set_hygiene_first_seen(
         "pkg:home:alice/other".to_string(),
         HYGIENE_NOW,
         String::new(),
+        false,
         &live(),
     );
     // The save creates the file, so remove it first.
@@ -9129,6 +9214,8 @@ fn save_after_cleanup_rolls_back_first_seen_on_failure() {
             newly_recorded: vec![("pkg:home:alice/broken".to_string(), None)],
             prev_last_run: Some(1000),
             prev_backoff: CleanupBackoff::cleared(),
+            prev_unrecorded: crate::queue::HygieneUnrecorded::default(),
+            unrecorded_qualified: 0,
             trigger: None,
             swept: true,
             auth_rejected: None,
@@ -9181,12 +9268,14 @@ fn save_after_cleanup_restores_replaced_record_on_failure() {
         "pkg:home:alice/broken".to_string(),
         1000,
         "old reason".to_string(),
+        false,
         &live(),
     );
     queue.set_hygiene_first_seen(
         "pkg:home:alice/other".to_string(),
         HYGIENE_NOW,
         String::new(),
+        false,
         &live(),
     );
     // The save creates the file, so remove it first.
@@ -9201,6 +9290,7 @@ fn save_after_cleanup_restores_replaced_record_on_failure() {
         "pkg:home:alice/broken".to_string(),
         HYGIENE_NOW,
         "new reason".to_string(),
+        false,
         &live(),
     );
     std::fs::remove_file(&path).unwrap();
@@ -9212,6 +9302,8 @@ fn save_after_cleanup_restores_replaced_record_on_failure() {
             newly_recorded: vec![("pkg:home:alice/broken".to_string(), replaced)],
             prev_last_run: Some(1000),
             prev_backoff: CleanupBackoff::cleared(),
+            prev_unrecorded: crate::queue::HygieneUnrecorded::default(),
+            unrecorded_qualified: 0,
             trigger: None,
             swept: true,
             auth_rejected: None,
@@ -9230,6 +9322,7 @@ fn save_after_cleanup_restores_replaced_record_on_failure() {
         Some(&HygieneFirstSeen {
             first_seen: 1000,
             notified_reason: "old reason".to_string(),
+            held_never_enforce: false,
         })
     );
     assert!(
@@ -9274,6 +9367,12 @@ fn save_after_cleanup_restores_nonzero_backoff_on_failure() {
             newly_recorded: Vec::new(),
             prev_last_run: Some(1000),
             prev_backoff: CleanupBackoff::failed(5000, std::num::NonZeroU32::new(3).unwrap(),),
+            prev_unrecorded: crate::queue::HygieneUnrecorded {
+                notifier_disabled: 2,
+                notify_suppressed: 0,
+                duplicate: 1,
+            },
+            unrecorded_qualified: 0,
             trigger: Some(CleanupTrigger::Timer),
             swept: false,
             auth_rejected: None,
@@ -9286,6 +9385,17 @@ fn save_after_cleanup_restores_nonzero_backoff_on_failure() {
     assert_eq!(queue.cleanup_retry_after(), Some(5000));
     assert_eq!(queue.cleanup_failure_count(), 3);
     assert_eq!(queue.cleanup_last_run(), Some(1000));
+    // The unrecorded counts the run replaced come back too:
+    // a failed save must not persist the new sweep's counts
+    // over the last completed sweep's.
+    assert_eq!(
+        queue.hygiene_unrecorded(),
+        crate::queue::HygieneUnrecorded {
+            notifier_disabled: 2,
+            notify_suppressed: 0,
+            duplicate: 1,
+        }
+    );
     let _ = std::fs::remove_dir(&path);
     let _ = std::fs::remove_file(format!("{}.lock", path.to_str().unwrap()));
 }
@@ -9341,6 +9451,7 @@ fn cleanup_holds_due_entries_with_undelivered_notifications() {
         "pkg:home:alice/broken".to_string(),
         HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
         seeded_package_reason(),
+        false,
         &live(),
     );
     queue.set_hygiene_first_seen(
@@ -9348,6 +9459,7 @@ fn cleanup_holds_due_entries_with_undelivered_notifications() {
         HYGIENE_NOW - CLEANUP_GRACE_SECS - 1,
         "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)"
             .to_string(),
+        false,
         &live(),
     );
     let http = hygiene_http()
@@ -9412,12 +9524,14 @@ fn cleanup_ambiguous_repo_is_notified_but_never_enforced() {
         "pkg:home:alice/broken".to_string(),
         seen,
         seeded_package_reason(),
+        false,
         &live(),
     );
     queue.set_hygiene_first_seen(
         "repo:home:alice/openSUSE_Leap_15.6".to_string(),
         seen,
         ambiguous_repo_reason.clone(),
+        false,
         &live(),
     );
     notify_seeded(&mut queue, seen, &ambiguous_repo_reason, &live());
@@ -9451,6 +9565,12 @@ fn cleanup_ambiguous_repo_is_notified_but_never_enforced() {
             .hygiene_first_seen()
             .contains_key("repo:home:alice/openSUSE_Leap_15.6")
     );
+    // The published finding carries the held state even
+    // though this seeded record predates the held flag:
+    // the ambiguous evidence itself judges it held.
+    let snapshot = crate::api::QueueSnapshot::from_queue_at(&queue, HYGIENE_NOW);
+    assert_eq!(snapshot.hygiene.findings.len(), 1);
+    assert!(snapshot.hygiene.findings[0].held_never_enforce);
 }
 
 #[test]
@@ -9469,6 +9589,7 @@ fn cleanup_missing_package_is_already_gone() {
         "pkg:home:alice/broken".to_string(),
         seen,
         seeded_package_reason(),
+        false,
         &live(),
     );
     queue.set_hygiene_first_seen(
@@ -9476,6 +9597,7 @@ fn cleanup_missing_package_is_already_gone() {
         seen,
         "target repository does not exist in target project (path openSUSE:Leap:15.6/standard)"
             .to_string(),
+        false,
         &live(),
     );
     notify_seeded(

@@ -5324,7 +5324,17 @@ fn trust_strip_releaser_holding_reflects_live_caps() {
         .and_then(|rest| rest.split("</p>").next())
         .unwrap();
     let releaser = strip.split("releaser").nth(1).unwrap();
-    assert!(!releaser.contains("holding"), "uncapped live: {strip}");
+    // Live with no operating-gate cap still holds on the
+    // per-invocation --live cap, named in the strip: config
+    // alone never executes a decision.
+    assert!(
+        releaser.contains("--live required per invocation"),
+        "missing --live cap unnamed: {strip}"
+    );
+    assert!(
+        releaser.contains("<mark>holding</mark>"),
+        "missing --live cap not holding: {strip}"
+    );
 }
 
 #[test]
@@ -5390,7 +5400,9 @@ fn next_item_includes_orphaned_and_generic_href_kinds() {
     let mut current = test_record("obs:1", "default");
     current.status = "escalated".to_string();
     current.escalation_reason = Some("decide".to_string());
-    current.updated_at = "500".to_string();
+    // Oldest first: the current row precedes the orphaned
+    // row, so the following row is the orphan.
+    current.updated_at = "50".to_string();
     let mut orphan = test_record("obs:2", "gone");
     orphan.updated_at = "100".to_string();
     snapshot.reviews = vec![current, orphan];
@@ -5563,14 +5575,16 @@ fn flow_needs_you_open_item_decide_and_next_advances() {
     snapshot.reviews = vec![
         flow_escalated("obs:2", "250", &"b".repeat(64)),
         flow_escalated("obs:9", "260", &"c".repeat(64)),
+        flow_escalated("obs:12", "270", &"d".repeat(64)),
     ];
     let config = canned_config();
     let home = route_test(&get("/"), &snapshot, &config).body;
-    assert_eq!(home_count(&home), 2, "{home}");
+    assert_eq!(home_count(&home), 3, "{home}");
     let hrefs = needs_you_hrefs(&home);
-    assert_eq!(hrefs.len(), 2, "{home}");
+    assert_eq!(hrefs.len(), 3, "{home}");
     assert!(hrefs[0].contains("ref=obs%3A2"), "{hrefs:?}");
     assert!(hrefs[1].contains("ref=obs%3A9"), "{hrefs:?}");
+    assert!(hrefs[2].contains("ref=obs%3A12"), "{hrefs:?}");
 
     let item = route_test(&get(&hrefs[0]), &snapshot, &config).body;
     assert!(
@@ -5594,14 +5608,27 @@ fn flow_needs_you_open_item_decide_and_next_advances() {
         .replace("&amp;", "&");
     assert_eq!(next, hrefs[1], "{item}");
 
+    // Opening a non-first row: next is the following row,
+    // never back to the first (already-decided) row. The
+    // last row has no next link at all.
+    let next_of = |href: &str| {
+        let item = route_test(&get(href), &snapshot, &config).body;
+        item.split("data-next-item href=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .map(|next| next.replace("&amp;", "&"))
+    };
+    assert_eq!(next_of(&hrefs[1]).as_deref(), Some(hrefs[2].as_str()));
+    assert_eq!(next_of(&hrefs[2]), None);
+
     // The decision lands: the record is terminal with the
     // decision recorded, and the home no longer lists it.
     snapshot.reviews[0].status = "terminal".to_string();
     snapshot.reviews[0].human_decision = Some("dismissed".to_string());
     let home = route_test(&get("/"), &snapshot, &config).body;
-    assert_eq!(home_count(&home), 1, "{home}");
+    assert_eq!(home_count(&home), 2, "{home}");
     let hrefs = needs_you_hrefs(&home);
-    assert_eq!(hrefs.len(), 1, "{home}");
+    assert_eq!(hrefs.len(), 2, "{home}");
     assert!(hrefs[0].contains("ref=obs%3A9"), "{hrefs:?}");
     assert!(!home.contains("obs:2"), "decided item leaves: {home}");
 }
@@ -5644,6 +5671,32 @@ fn flow_empty_needs_you_state() {
         home.contains("Nothing needs you. The queue is handling itself."),
         "{home}"
     );
+
+    // Empty under a warning, and empty with the instance
+    // scan unavailable, are not all-clears and never claim
+    // the queue is handling itself.
+    for (present, healthy) in [(Some(&present), false), (None, true)] {
+        let home = freshcrab_ui::webui::render_dashboard(
+            &snapshot,
+            &canned_panel(&snapshot, &config),
+            &config,
+            &ListQuery::default(),
+            present,
+            &CycleStatus::default(),
+            None,
+            &freshcrab::api_dto::ToolMetricsDto::default(),
+            &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+            true,
+            "",
+            healthy,
+            None,
+            &[],
+        );
+        assert_eq!(home_count(&home), 0, "{home}");
+        assert!(home.contains("Nothing needs you"), "{home}");
+        assert!(!home.contains("handling itself"), "{home}");
+        assert!(home.contains("not an all-clear"), "{home}");
+    }
 }
 
 #[test]
@@ -6011,6 +6064,7 @@ fn hygiene_finding(
         name: name.to_string(),
         first_seen_unix,
         reason: reason.to_string(),
+        held_never_enforce: false,
     }
 }
 
@@ -6044,6 +6098,7 @@ fn flow_hygiene_finding_grace_due_and_recheck_clears() {
                 "long-broken and never integrated",
             ),
         ],
+        ..Default::default()
     };
     let config = canned_config();
     let html = route_test(&get("/?tab=hygiene"), &snapshot, &config).body;
@@ -6059,7 +6114,7 @@ fn flow_hygiene_finding_grace_due_and_recheck_clears() {
         "auto-fixed at the next sweep",
         "Each sweep rechecks every finding",
         "Enforcement: held (dry-run)",
-        "1 finding(s) in grace (needs you), 1 due (auto-fix queued)",
+        "1 finding(s) in grace (needs you), 1 due (auto-fix queued), 0 held (never auto-fixed), 0 qualified but unrecorded",
         "package devel:example/stale-pkg",
         "in grace until",
         "needs you before then",
@@ -6109,7 +6164,7 @@ fn flow_hygiene_finding_grace_due_and_recheck_clears() {
         "cleared finding leaves: {html}"
     );
     assert!(
-        html.contains("0 finding(s) in grace (needs you), 1 due (auto-fix queued)"),
+        html.contains("0 finding(s) in grace (needs you), 1 due (auto-fix queued), 0 held (never auto-fixed), 0 qualified but unrecorded"),
         "{html}"
     );
 }
@@ -6159,6 +6214,159 @@ fn flow_hygiene_empty_unknown_and_failing_states() {
     assert!(
         html.contains("Findings below are as of the last completed sweep."),
         "{html}"
+    );
+    assert!(html.contains("package devel:example/stale-pkg"), "{html}");
+}
+
+#[test]
+fn flow_hygiene_held_ambiguous_never_due_and_enforcement_causes() {
+    // A held ambiguous repository past grace reads held,
+    // never due/auto-fix queued, and counts as held. The
+    // enforcement line and the trust strip's mutations leg
+    // read the one predicate: live gate + audit/human
+    // mutations holds naming the trust; agent mutations
+    // under a held gate holds naming the gate.
+    let now = now_unix();
+    let mut snapshot = flow_snapshot();
+    let mut held = hygiene_finding(
+        "repository",
+        "home:example",
+        "openSUSE_Leap_15.4",
+        now - 30 * 86_400,
+        "target project not found or not visible to these credentials (path gone/standard)",
+    );
+    held.held_never_enforce = true;
+    snapshot.hygiene = freshcrab::api_dto::HygieneStateDto {
+        last_run_unix: Some(now - 3600),
+        findings: vec![held],
+        ..Default::default()
+    };
+    let mut live = canned_config();
+    live.dry_run = false;
+    live.report_only = false;
+    let html = route_test(&get("/?tab=hygiene"), &snapshot, &live).body;
+    assert!(
+        html.contains("held — ambiguous target, never auto-fixed"),
+        "{html}"
+    );
+    assert!(
+        !html.contains("due — auto-fix queued for the next sweep"),
+        "held never reads due: {html}"
+    );
+    assert!(
+        html.contains(
+            "0 finding(s) in grace (needs you), 0 due (auto-fix queued), 1 held (never auto-fixed), 0 qualified but unrecorded"
+        ),
+        "{html}"
+    );
+    assert!(
+        html.contains("Enforcement: live (due findings are enforced at the next sweep)"),
+        "{html}"
+    );
+
+    // Live gate, mutations trust audit/human: enforcement
+    // holds naming the trust, in the section and the strip.
+    for mode in [
+        freshcrab::config::TrustMode::Audit,
+        freshcrab::config::TrustMode::Human,
+    ] {
+        let mut config = live.clone();
+        config.trust.mutations = mode;
+        let html = route_test(&get("/?tab=hygiene"), &snapshot, &config).body;
+        assert!(
+            html.contains(&format!(
+                "Enforcement: held (mutations trust is {})",
+                mode.label()
+            )),
+            "{html}"
+        );
+        assert!(
+            !html.contains("Enforcement: live"),
+            "mutations trust {mode:?} never reads live: {html}"
+        );
+        let strip = html
+            .split("id=\"trust-strip\"")
+            .nth(1)
+            .and_then(|rest| rest.split("</p>").next())
+            .expect("trust strip renders");
+        let mutations = strip
+            .split("mutations <strong>")
+            .nth(1)
+            .and_then(|rest| rest.split("releaser").next())
+            .expect("mutations leg renders");
+        assert!(
+            mutations.contains("<mark>holding</mark>"),
+            "mutations {mode:?} holding in strip: {strip}"
+        );
+    }
+
+    // Agent mutations under a held gate: the gate cause is
+    // named in both surfaces.
+    let mut config = live.clone();
+    config.dry_run = true;
+    let html = route_test(&get("/?tab=hygiene"), &snapshot, &config).body;
+    assert!(html.contains("Enforcement: held (dry-run)"), "{html}");
+    let strip = html
+        .split("id=\"trust-strip\"")
+        .nth(1)
+        .and_then(|rest| rest.split("</p>").next())
+        .expect("trust strip renders");
+    assert!(
+        strip.contains("mutations <strong>agent (held: dry-run)</strong> <mark>holding</mark>"),
+        "{strip}"
+    );
+}
+
+#[test]
+fn flow_hygiene_unrecorded_qualified_never_reads_clean() {
+    // Qualified findings whose notification was not recorded
+    // (notifier disabled, notify trust human) stand outside
+    // the findings list: the section names the count and
+    // cause in a warning, and an empty list beside them is
+    // not an all-clear.
+    let now = now_unix();
+    let config = canned_config();
+    let mut snapshot = flow_snapshot();
+    snapshot.hygiene = freshcrab::api_dto::HygieneStateDto {
+        last_run_unix: Some(now - 3600),
+        unrecorded_notifier_disabled: 2,
+        unrecorded_notify_suppressed: 1,
+        ..Default::default()
+    };
+    let html = route_test(&get("/?tab=hygiene"), &snapshot, &config).body;
+    assert!(html.contains("Hygiene (0)"), "{html}");
+    assert!(
+        html.contains("3 qualified finding(s) at the last completed sweep were not recorded"),
+        "{html}"
+    );
+    assert!(
+        html.contains("2 with the notifier disabled (no webhook configured)"),
+        "{html}"
+    );
+    assert!(
+        html.contains("1 suppressed by notify trust human"),
+        "{html}"
+    );
+    assert!(html.contains("3 qualified but unrecorded"), "{html}");
+    assert!(
+        !html.contains("found nothing still qualifying"),
+        "unrecorded never reads clean: {html}"
+    );
+    assert!(html.contains("not an all-clear"), "{html}");
+
+    // Beside recorded findings the warning stands too.
+    snapshot.hygiene.findings = vec![hygiene_finding(
+        "package",
+        "devel:example",
+        "stale-pkg",
+        now - 86_400,
+        "long-broken and never integrated",
+    )];
+    let html = route_test(&get("/?tab=hygiene"), &snapshot, &config).body;
+    assert!(html.contains("Hygiene (1)"), "{html}");
+    assert!(
+        html.contains("were not recorded"),
+        "warning beside findings: {html}"
     );
     assert!(html.contains("package devel:example/stale-pkg"), "{html}");
 }

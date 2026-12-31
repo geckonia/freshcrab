@@ -557,6 +557,12 @@ pub struct NewlyQualified {
     pub is_package: bool,
     /// Why the entry qualified.
     pub reason: String,
+    /// True when the entry is notified but never enforced
+    /// (an obsolete repository with an ambiguous target
+    /// path): its first-seen record carries the held state
+    /// the published findings read, so age alone never
+    /// presents it as due.
+    pub held_never_enforce: bool,
 }
 
 /// How the qualified entries split: due for enforcement, newly
@@ -650,6 +656,7 @@ pub fn partition_qualified(
                         name: stale.package.clone(),
                         is_package: true,
                         reason,
+                        held_never_enforce: false,
                     });
                 }
             }
@@ -682,6 +689,7 @@ pub fn partition_qualified(
                         name: obsolete.repository.clone(),
                         is_package: false,
                         reason,
+                        held_never_enforce: obsolete.has_ambiguous_path,
                     });
                 }
             }
@@ -1371,6 +1379,7 @@ mod tests {
             HygieneFirstSeen {
                 first_seen: now - CLEANUP_GRACE_SECS,
                 notified_reason: pkg_reason,
+                held_never_enforce: false,
             },
         );
         first_seen.insert(
@@ -1378,6 +1387,7 @@ mod tests {
             HygieneFirstSeen {
                 first_seen: now - CLEANUP_GRACE_SECS - 1,
                 notified_reason: repo_reason,
+                held_never_enforce: false,
             },
         );
         let partition = partition_qualified(&plan, &first_seen, now);
@@ -1405,6 +1415,7 @@ mod tests {
             HygieneFirstSeen {
                 first_seen: now - CLEANUP_GRACE_SECS + 1,
                 notified_reason: pkg_reason,
+                held_never_enforce: false,
             },
         );
         first_seen.insert(
@@ -1412,6 +1423,7 @@ mod tests {
             HygieneFirstSeen {
                 first_seen: now - 60,
                 notified_reason: repo_reason,
+                held_never_enforce: false,
             },
         );
         let partition = partition_qualified(&plan, &first_seen, now);
@@ -1434,6 +1446,7 @@ mod tests {
             HygieneFirstSeen {
                 first_seen: now - CLEANUP_GRACE_SECS,
                 notified_reason: String::new(),
+                held_never_enforce: false,
             },
         );
         first_seen.insert(
@@ -1441,6 +1454,7 @@ mod tests {
             HygieneFirstSeen {
                 first_seen: now - CLEANUP_GRACE_SECS + 1,
                 notified_reason: pkg_reason,
+                held_never_enforce: false,
             },
         );
         let partition = partition_qualified(&plan, &first_seen, now);
@@ -1469,6 +1483,7 @@ mod tests {
             HygieneFirstSeen {
                 first_seen: now + 1000,
                 notified_reason: pkg_reason,
+                held_never_enforce: false,
             },
         );
         let partition = partition_qualified(&plan, &first_seen, now);
@@ -1536,6 +1551,7 @@ mod tests {
             HygieneFirstSeen {
                 first_seen: now - CLEANUP_GRACE_SECS - 1,
                 notified_reason: repo_reason,
+                held_never_enforce: false,
             },
         );
         let partition = partition_qualified(&plan, &first_seen, now);
@@ -1577,15 +1593,19 @@ mod tests {
             HygieneFirstSeen {
                 first_seen: now - CLEANUP_GRACE_SECS - 1,
                 notified_reason: repo_reason,
+                held_never_enforce: false,
             },
         );
         let partition = partition_qualified(&plan, &first_seen, now);
         assert!(partition.due_repositories.is_empty());
         assert!(partition.newly_qualified.is_empty());
         assert!(partition.stale_keys.is_empty());
-        // And it is still notified the first time it qualifies.
+        // And it is still notified the first time it qualifies,
+        // carrying the held state its first-seen record and
+        // the published finding read.
         let partition = partition_qualified(&plan, &BTreeMap::new(), now);
         assert_eq!(partition.newly_qualified.len(), 1);
+        assert!(partition.newly_qualified[0].held_never_enforce);
     }
 
     fn two_path_repo_report() -> HygieneReport {
@@ -1681,6 +1701,7 @@ mod tests {
                 first_seen: now - CLEANUP_GRACE_SECS - 1,
                 notified_reason: "long-broken in openSUSE_Tumbleweed (unresolvable) (no successful build in 90 days), never integrated"
                     .to_string(),
+                held_never_enforce: false,
             },
         );
         let partition = partition_qualified(&plan, &first_seen, now);
@@ -1710,6 +1731,7 @@ mod tests {
                     "{} (path openSUSE:Leap:15.6/standard)",
                     AMBIGUOUS_TARGET_PROJECT_REASON
                 ),
+                held_never_enforce: false,
             },
         );
         let partition = partition_qualified(&plan, &first_seen, now);
@@ -1737,6 +1759,7 @@ mod tests {
             HygieneFirstSeen {
                 first_seen: now - CLEANUP_GRACE_SECS - 1,
                 notified_reason: repo_reason,
+                held_never_enforce: false,
             },
         );
         let partition = partition_qualified(&plan, &first_seen, now);

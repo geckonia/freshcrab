@@ -2377,6 +2377,7 @@ pub(crate) fn rollback_hygiene_first_seen(
                     key.clone(),
                     record.first_seen,
                     record.notified_reason.clone(),
+                    record.held_never_enforce,
                     dry_run,
                 );
             }
@@ -2414,6 +2415,7 @@ pub fn save_after_cleanup(queue: &mut Queue, dry_run: &DryRun, run: &CleanupRun)
             rollback_hygiene_first_seen(queue, &run.newly_recorded, dry_run);
             queue.set_cleanup_last_run(run.prev_last_run, dry_run);
             queue.set_cleanup_backoff(run.prev_backoff, dry_run);
+            queue.set_hygiene_unrecorded(run.prev_unrecorded, dry_run);
             eprintln!("cannot save the queue ({e}): the next cycle retries the save");
             false
         }
@@ -2501,6 +2503,14 @@ pub struct CleanupRun {
     /// validated value (the caller restores it when the save
     /// fails, like `prev_last_run`).
     pub prev_backoff: CleanupBackoff,
+    /// The qualified-but-unrecorded counts the run replaced
+    /// (the caller restores them when the save fails, like
+    /// `prev_last_run`).
+    pub prev_unrecorded: crate::queue::HygieneUnrecorded,
+    /// Qualified entries this run could not record a
+    /// notification for, all causes (see
+    /// `HygieneUnrecorded`).
+    pub unrecorded_qualified: usize,
     /// The trigger that ran, or None when no trigger fired.
     pub trigger: Option<CleanupTrigger>,
     /// Whether the sweep ran. False when the run stopped before
@@ -2530,6 +2540,8 @@ impl CleanupRun {
             newly_recorded: Vec::new(),
             prev_last_run: queue.cleanup_last_run(),
             prev_backoff: queue.cleanup_backoff(),
+            prev_unrecorded: queue.hygiene_unrecorded(),
+            unrecorded_qualified: 0,
             trigger,
             swept: false,
             auth_rejected: None,
@@ -2556,6 +2568,10 @@ pub struct EnforcementReport {
     pub dry_run: bool,
     /// Entries newly qualified (notified) by this run.
     pub newly_qualified: usize,
+    /// Qualified entries whose notification was not
+    /// recorded (notifier disabled, notify trust human, or
+    /// duplicate): still qualifying, never in grace.
+    pub unrecorded_qualified: usize,
     /// Entries due for enforcement in this run.
     pub due: usize,
     /// Due entries held on undelivered notification in this run.
@@ -2580,6 +2596,7 @@ impl EnforcementReport {
             trigger: run.trigger.map(|trigger| trigger.as_str()),
             dry_run,
             newly_qualified: run.newly_qualified,
+            unrecorded_qualified: run.unrecorded_qualified,
             due: run.due,
             held: run.held,
             deleted_packages: run.execution.deleted_packages.clone(),
@@ -2597,6 +2614,7 @@ impl EnforcementReport {
             trigger: None,
             dry_run,
             newly_qualified: 0,
+            unrecorded_qualified: 0,
             due: 0,
             held: 0,
             deleted_packages: Vec::new(),
@@ -2655,6 +2673,8 @@ pub(crate) fn run_cleanup_triggered(
     // projects while the log line names the CLI's.
     let prev_last_run = queue.cleanup_last_run();
     let prev_backoff = queue.cleanup_backoff();
+    let prev_unrecorded = queue.hygiene_unrecorded();
+    let mut unrecorded = crate::queue::HygieneUnrecorded::default();
     let mut auth_rejected: Option<String> = None;
     let mut newly_recorded = Vec::new();
     let mut swept = false;
@@ -2686,23 +2706,27 @@ pub(crate) fn run_cleanup_triggered(
                             entry.key.clone(),
                             now,
                             entry.reason.clone(),
+                            entry.held_never_enforce,
                             dry_run,
                         );
                         newly_recorded.push((entry.key.clone(), replaced));
                     }
                     NotifyOutcome::Disabled => {
+                        unrecorded.notifier_disabled += 1;
                         eprintln!(
                             "cleanup: notifier disabled, cannot notify about {} — first-seen not recorded, entry will not be enforced",
                             entry.key
                         );
                     }
                     NotifyOutcome::SuppressedByTrust => {
+                        unrecorded.notify_suppressed += 1;
                         eprintln!(
                             "cleanup: notify trust is human, notification about {} suppressed — first-seen not recorded, entry will not be enforced",
                             entry.key
                         );
                     }
                     NotifyOutcome::Duplicate => {
+                        unrecorded.duplicate += 1;
                         eprintln!(
                             "cleanup: {} already notified, first-seen not recorded",
                             entry.key
@@ -2802,6 +2826,12 @@ pub(crate) fn run_cleanup_triggered(
             queue.set_cleanup_last_run(Some(now), dry_run);
             // A successful sweep clears the failure backoff.
             queue.set_cleanup_backoff(CleanupBackoff::cleared(), dry_run);
+            // The completed sweep's qualified-but-unrecorded
+            // counts replace the previous sweep's whole, so
+            // the published hygiene state names entries still
+            // qualifying outside the findings instead of
+            // reading clean over them.
+            queue.set_hygiene_unrecorded(unrecorded, dry_run);
         }
         Err(e) => {
             if e.kind() == geectl::error::ErrorKind::AuthFailed {
@@ -2824,6 +2854,8 @@ pub(crate) fn run_cleanup_triggered(
         newly_recorded,
         prev_last_run,
         prev_backoff,
+        prev_unrecorded,
+        unrecorded_qualified: if swept { unrecorded.total() } else { 0 },
         trigger: Some(trigger),
         swept,
         auth_rejected,

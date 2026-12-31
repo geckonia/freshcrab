@@ -1737,6 +1737,49 @@ pub struct HygieneFirstSeen {
     /// The reason the entry was notified with.
     #[serde(default)]
     pub notified_reason: String,
+    /// True when the entry is notified but never enforced:
+    /// an obsolete repository with an ambiguous target path
+    /// (see `partition_qualified`). It stands held however
+    /// old it gets — age alone never makes it due. Records
+    /// written before the flag load with it unset; the
+    /// published state also derives it from the notified
+    /// evidence for those.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held_never_enforce: bool,
+}
+
+/// Qualified hygiene entries whose notification was not
+/// recorded at the last completed sweep, by cause: they
+/// never entered grace, so they stand outside the
+/// first-seen findings — published beside them, or an
+/// empty findings list would read clean over entries still
+/// qualifying unrecorded. Replaced whole by each completed
+/// sweep; a failed sweep leaves the last completed sweep's
+/// counts standing, like the findings it froze.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HygieneUnrecorded {
+    /// The notifier was disabled (no webhook configured).
+    #[serde(default)]
+    pub notifier_disabled: usize,
+    /// Notify trust is human, so the notice was suppressed.
+    #[serde(default)]
+    pub notify_suppressed: usize,
+    /// The notice was a duplicate of one already recorded.
+    #[serde(default)]
+    pub duplicate: usize,
+}
+
+impl HygieneUnrecorded {
+    /// Every qualified-but-unrecorded entry, all causes.
+    pub fn total(self) -> usize {
+        self.notifier_disabled + self.notify_suppressed + self.duplicate
+    }
+
+    /// True when the last completed sweep recorded every
+    /// qualified entry's notification.
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
 }
 
 /// A stored first-seen value: the current object form, or a bare
@@ -1770,6 +1813,7 @@ where
                     HygieneFirstSeenValue::Legacy(first_seen) => HygieneFirstSeen {
                         first_seen,
                         notified_reason: String::new(),
+                        held_never_enforce: false,
                     },
                 },
             )
@@ -1903,6 +1947,7 @@ pub(crate) const STORE_FIELDS: &[&str] = &[
     "pending_marks",
     "pending_receipts",
     "cleanup_hygiene_first_seen",
+    "cleanup_hygiene_unrecorded",
     "llm_backend_outage",
     "llm_outage_packages",
     "last_cycle_dispatch",
@@ -2052,6 +2097,13 @@ pub(crate) struct QueueStoreFile<Entries = Vec<QueueEntry>, Reviews = Vec<Review
     /// instead of enforcing on evidence nobody pinned.
     #[serde(default, deserialize_with = "deserialize_hygiene_first_seen")]
     pub(crate) cleanup_hygiene_first_seen: BTreeMap<String, HygieneFirstSeen>,
+    /// Qualified entries whose notification the last
+    /// completed sweep could not record, by cause (see
+    /// `HygieneUnrecorded`). Queue files without the field
+    /// load with none recorded unrecorded; an empty count
+    /// writes no field.
+    #[serde(default, skip_serializing_if = "HygieneUnrecorded::is_empty")]
+    pub(crate) cleanup_hygiene_unrecorded: HygieneUnrecorded,
     /// The declared LLM-backend outage, if one is in force (see
     /// `Queue::declare_llm_outage`). Queue files without the field
     /// load with none (no outage declared).
@@ -2334,6 +2386,10 @@ pub struct Queue {
     /// notified with, or absent when it never qualified or stopped
     /// qualifying. Persisted with the store (see `QueueStoreFile`).
     pub(crate) cleanup_hygiene_first_seen: BTreeMap<String, HygieneFirstSeen>,
+    /// Qualified-but-unrecorded counts from the last
+    /// completed sweep (see `HygieneUnrecorded`).
+    /// Persisted with the store (see `QueueStoreFile`).
+    pub(crate) cleanup_hygiene_unrecorded: HygieneUnrecorded,
     /// The declared LLM-backend outage, if one is in force.
     /// Persisted with the store (see `QueueStoreFile`).
     pub(crate) llm_backend_outage: Option<LlmBackendOutage>,

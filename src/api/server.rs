@@ -318,6 +318,14 @@ fn hygiene_state(queue: &Queue) -> crate::api_dto::HygieneStateDto {
                 name: name.to_string(),
                 first_seen_unix: record.first_seen,
                 reason: record.notified_reason.clone(),
+                // The record's held flag, or — for records
+                // written before the flag — the ambiguous
+                // evidence the partition itself judges held:
+                // either way the finding never enforces.
+                held_never_enforce: record.held_never_enforce
+                    || record
+                        .notified_reason
+                        .contains(crate::hygiene::AMBIGUOUS_TARGET_PROJECT_REASON),
             })
         })
         .collect();
@@ -327,11 +335,15 @@ fn hygiene_state(queue: &Queue) -> crate::api_dto::HygieneStateDto {
             .then_with(|| a.project.cmp(&b.project))
             .then_with(|| a.name.cmp(&b.name))
     });
+    let unrecorded = queue.hygiene_unrecorded();
     crate::api_dto::HygieneStateDto {
         last_run_unix: queue.cleanup_last_run(),
         retry_after_unix: queue.cleanup_backoff().retry_after(),
         failure_count: queue.cleanup_failure_count(),
         findings,
+        unrecorded_notifier_disabled: unrecorded.notifier_disabled,
+        unrecorded_notify_suppressed: unrecorded.notify_suppressed,
+        unrecorded_duplicate: unrecorded.duplicate,
     }
 }
 

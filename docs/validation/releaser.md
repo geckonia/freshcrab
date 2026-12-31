@@ -25,13 +25,15 @@ gates judge it under the configured mode:
   accept never forces past open reviews);
 - decline a request in new or review, with a required
   reason;
-- supersede a request with a newer one that is not
-  settled against it;
+- supersede a request in new, review, or declined with a
+  newer one in new, review, or accepted;
 - rebuild a package cell with a known build status in
-  its repository and arch.
+  its repository and arch; no request is involved.
 
-Flow: the request stands in new or review, its required
-gates are judged, the mode judges the outcome — disabled
+Flow: the decision's required gates are judged — accept
+and decline judge a request in new or review, supersede
+judges both requests' states, rebuild judges the package
+cell — the mode judges the outcome — disabled
 refuses with no forge contact, dry-run records a would-do
 line and writes nothing, live executes only a
 gate-passing decision — and every judged decision lands
@@ -44,8 +46,8 @@ caller sees the state and the reason, never the form.
 
 Submit accept judges openSUSE:Factory targets. A submit
 to another target refuses UNJUDGED: target-repository
-derivation is not wired (tracked as #1406), so non-Factory
-staging is not judged and no accept is offered for it.
+derivation is not wired, so non-Factory staging is not
+judged and no accept is offered for it.
 The section states this refusal honestly instead of
 presenting a staging surface that cannot judge. No
 external staging normalisation is assumed — the dimstar
@@ -70,7 +72,11 @@ read, each read as what they are — never as an empty
 trail and never as one another. A capped live mode names
 its cap (kill switch, dry-run, report-only, testing) in
 the section and the strip, so a capped releaser never
-reads as acting live.
+reads as acting live. Live with no operating-gate cap is
+still capped per invocation: a decision without the
+explicit `--live` flag caps at dry-run, so the trust
+strip names that cap and marks the releaser leg holding
+— config alone never executes a decision.
 
 ## Flow tests
 
