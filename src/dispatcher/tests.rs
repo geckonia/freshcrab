@@ -12503,6 +12503,10 @@ struct BatchStubWorker {
 
 impl BatchStubWorker {
     fn new() -> Self {
+        Self::with_members(3)
+    }
+
+    fn with_members(members: usize) -> Self {
         BatchStubWorker {
             solo: Mutex::new(Vec::new()),
             members: Mutex::new(Vec::new()),
@@ -12513,24 +12517,12 @@ impl BatchStubWorker {
             // dependencies — the only shape a safe split
             // may read.
             graph: Some(
-                ["pkg0", "pkg1", "pkg2"]
-                    .iter()
-                    .map(|m| (m.to_string(), std::collections::BTreeSet::new()))
+                (0..members)
+                    .map(|i| (format!("pkg{i}"), std::collections::BTreeSet::new()))
                     .collect(),
             ),
         }
     }
-}
-
-fn batch_member_tree(package: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(package.as_bytes());
-    hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 impl WorkerRunner for BatchStubWorker {
@@ -12574,7 +12566,12 @@ impl WorkerRunner for BatchStubWorker {
                 handoff,
             };
         }
-        let tree = batch_member_tree(&entry.package);
+        let tree = entry
+            .gate_stamp
+            .as_ref()
+            .expect("batch member carries its gate stamp")
+            .tree
+            .clone();
         let mut plan = factory_plan_with_instance("");
         plan.package = entry.package.clone();
         plan.factory_version = entry.factory_version.clone();
@@ -12594,7 +12591,10 @@ impl WorkerRunner for BatchStubWorker {
                 changes_entry: "- Update to 24.12".to_string(),
                 cves: Vec::new(),
                 tree: tree.clone(),
-                identity: crate::queue::StampIdentity::obs(&entry.package, &"a".repeat(32)),
+                identity: crate::queue::StampIdentity::obs(
+                    &entry.package,
+                    crate::test_support::TEST_SOURCE_SRCMD5,
+                ),
                 gitea_owner: None,
                 gitea_repo: None,
                 gitea_head: None,
@@ -12604,9 +12604,7 @@ impl WorkerRunner for BatchStubWorker {
                 validator_refusal_rule: None,
                 validator_refusal_count: 0,
             }),
-            ocr_verdict: Box::new(
-                OcrVerdict::go(tree, "grader".to_string(), None, "100".to_string()).unwrap(),
-            ),
+            ocr_verdict: Box::new(crate::test_support::daemon_go_verdict(entry)),
         }
     }
     fn batch_branch_project(
@@ -12636,12 +12634,16 @@ impl WorkerRunner for BatchStubWorker {
 }
 
 fn batch_queue() -> (Queue, String) {
+    batch_queue_size(3, 3)
+}
+
+fn batch_queue_size(members: usize, batch_min_size: u32) -> (Queue, String) {
     let path = tmp_path();
     let mut queue = Queue::open(&path).unwrap();
     let live = DryRun::new(false);
-    for i in 0..3 {
+    for i in 0..members {
         let package = format!("pkg{i}");
-        let mut e = QueueEntry::new(
+        let mut entry = QueueEntry::new(
             &package,
             "24.08",
             "24.12",
@@ -12649,22 +12651,36 @@ fn batch_queue() -> (Queue, String) {
             &Target::Factory,
             UpdateKind::Routine,
         );
-        e.gate_stamp = Some(crate::queue::GateStamp {
-            tree: batch_member_tree(&package),
-            files: [("x.spec".to_string(), "b".repeat(32))].into(),
-            identity: crate::queue::StampIdentity::obs(&package, &"a".repeat(32)),
-            review: None,
-            build: None,
-            rpms: None,
-            provenance: Default::default(),
-            checks: Vec::new(),
-            recorded_at: "100".to_string(),
-        });
-        queue.add(e, DedupChecks::none(), &live).unwrap();
+        assert!(entry.record_gate_green_stamped(
+            gate_tree_files(&package),
+            crate::provenance::EvidenceProvenance::Attested,
+            crate::test_support::attested_gate_checks(),
+        ));
+        assert!(
+            entry.record_gate_identity(&crate::queue::StampIdentity::obs(
+                &package,
+                crate::test_support::TEST_SOURCE_SRCMD5,
+            ))
+        );
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        assert!(
+            entry
+                .record_gate_build_stamped("obs", crate::provenance::EvidenceProvenance::Attested,)
+        );
+        assert!(entry.record_gate_review_stamped(
+            &tree[..12],
+            crate::test_support::TEST_GRADER_EVIDENCE_DIGEST,
+            crate::provenance::EvidenceProvenance::Proven,
+        ));
+        queue.add(entry, DedupChecks::none(), &live).unwrap();
     }
-    queue.regroup_batches(3, &live, &std::collections::BTreeSet::new(), |_| {
-        crate::batch::DevelResolution::Resolved("KDE:Gear".into())
-    });
+    queue.regroup_batches(
+        batch_min_size,
+        &live,
+        &std::collections::BTreeSet::new(),
+        |_| crate::batch::DevelResolution::Resolved("KDE:Gear".into()),
+    );
+    assert_eq!(queue.batches().len(), 1, "one synthetic batch forms");
     queue.save(&live).unwrap();
     (queue, path)
 }
@@ -12974,6 +12990,200 @@ fn batch_dispatches_exclusively_and_files_one_pending_filing() {
     assert!(queue.no_sr_slot_left(Some(1)));
 }
 
+/// Synthetic coordinated-release route: grouping, exclusive
+/// testing dispatch, the held pending filing, stamp-bound
+/// approval and the one multi-action submission all run
+/// against fakes, so the route stays validated without a
+/// live outdated set. The small leg lowers the minimum the
+/// way a lab config does; the full-size leg uses the default
+/// minimum and still holds its first run in testing.
+#[test]
+fn synthetic_batch_testing_route_files_one_request() {
+    let default_min = crate::config::Config::default().batch_min_size;
+    assert!(4 < default_min, "the small leg lowers the minimum");
+    for (members, batch_min_size) in [(4, 4), (default_min as usize, default_min)] {
+        let names: Vec<String> = (0..members).map(|i| format!("pkg{i}")).collect();
+        let (mut queue, _path) = batch_queue_size(members, batch_min_size);
+        let live = DryRun::new(false);
+        let worker = BatchStubWorker::with_members(members);
+        let mut cfg = config(4, Some(2));
+        cfg.home_project = "home:alice".to_string();
+        let gate = allow_gate();
+        let dir = observer_dir();
+        let mut prices = std::collections::BTreeMap::new();
+        prices.insert(
+            "test-model".to_string(),
+            crate::config::ModelPrice {
+                input_per_million_micros: 1_000_000,
+                output_per_million_micros: 2_000_000,
+            },
+        );
+        let settings = crate::config::ObserverSettings {
+            token_cap: Some(300_000),
+            money_cap_micros: Some(3_000_000_000),
+            model_prices: prices,
+            budget_file: String::new(),
+            action_unit_model: "test-model".to_string(),
+            action_unit_estimate_input_tokens: 1000,
+            action_unit_estimate_output_tokens: 500,
+            batch_per_package_estimate_input_tokens: 100,
+            batch_per_package_estimate_output_tokens: 50,
+        };
+        let ledger_queue = dir.path().join("queue.json");
+        let mut observer =
+            Observer::initialize(&settings, ledger_queue.to_str().unwrap(), &live).unwrap();
+        assert_eq!(queue.sr_slots_remaining(Some(2)), Some(2));
+
+        let report = Dispatcher::new(&worker, &cfg, &live, true, &gate)
+            .dispatch(&mut queue, Some(&mut observer))
+            .unwrap();
+        assert!(worker.solo.lock().unwrap().is_empty(), "no solo dispatch");
+        assert_eq!(
+            *worker.members.lock().unwrap(),
+            names,
+            "members drive sequentially in one batch operation"
+        );
+        assert_eq!(report.dispatched, 1, "one operation counts once");
+        assert_eq!(report.outcomes.len(), members);
+
+        let batch = queue.batches()[0].clone();
+        let branch = "home:alice:branches:kde-gear-24.12";
+        assert_eq!(batch.branch_project.as_deref(), Some(branch));
+        assert_eq!(batch.members, names);
+        assert_eq!(batch.member_filings.len(), members);
+        assert!(batch.testing, "the first run holds in testing");
+        assert_eq!(batch.budget_charged, names);
+        let scaled_input = 1000 + (members as u64 - 1) * 100;
+        let scaled_output = 500 + (members as u64 - 1) * 50;
+        let scaled = observer.batch_action_unit_estimate(members);
+        assert_eq!(scaled.input, scaled_input);
+        assert_eq!(scaled.output, scaled_output);
+        assert_eq!(
+            observer.spent_today(),
+            (
+                scaled_input + scaled_output,
+                scaled_input + scaled_output * 2
+            ),
+            "the scaled observer reservation commits once"
+        );
+        let filing = batch.pending_filing.clone().expect("one pending filing");
+        assert_eq!(filing.source_project, branch);
+        assert_eq!(filing.target_project, "KDE:Gear");
+        assert_eq!(filing.source_packages, names);
+        assert_eq!(batch.batch_stamp.as_deref(), Some(filing.tree.as_str()));
+        let verdict = batch.ocr_verdict.clone().expect("combined verdict");
+        assert_eq!(verdict.kind(), OcrVerdictKind::Go);
+        assert_eq!(verdict.tree(), filing.tree);
+        for name in &names {
+            assert!(
+                verdict
+                    .grader()
+                    .contains(&format!("{name}:daemon-grader:test")),
+                "combined verdict names {name}: {}",
+                verdict.grader()
+            );
+            let member_filing = batch
+                .member_filings
+                .iter()
+                .find(|f| &f.package == name)
+                .expect("member filing");
+            assert_eq!(member_filing.filing.source_project, branch);
+            assert_eq!(member_filing.filing.source_packages, vec![name.clone()]);
+            let entry = queue.find(name).unwrap();
+            assert_eq!(entry.batch_id.as_deref(), Some(batch.id.as_str()));
+            assert!(entry.pending_filing.is_none(), "no solo pending filing");
+            assert_eq!(entry.attempts, 0);
+            assert!(entry.lock.is_none());
+            assert_eq!(
+                entry.gate_stamp.as_ref().unwrap().tree,
+                member_filing.filing.tree,
+                "per-package stamp proves its filing tree"
+            );
+            let member_verdict = entry.ocr_verdict.as_ref().expect("member verdict");
+            assert_eq!(member_verdict.kind(), OcrVerdictKind::Go);
+            assert_eq!(member_verdict.tree(), member_filing.filing.tree);
+        }
+        assert_eq!(
+            queue.sr_slots_remaining(Some(2)),
+            Some(2),
+            "a testing-held batch spends no daily-cap slot"
+        );
+
+        let mut gateway = FakeObsGateway::new();
+        for name in &names {
+            gateway
+                .source_files_by_key
+                .insert((branch.to_string(), name.clone()), gate_tree_files(name));
+        }
+        gateway
+            .branch_subproject_packages_by_key
+            .insert(branch.to_string(), Some(names.clone()));
+        gateway.file_create_request = Ok(Some(("4242".to_string(), Vec::new())));
+        gateway.acting_login = Some("alice".to_string());
+
+        let held =
+            crate::submitter::run_submitter(&mut queue, &gateway, &cfg, None, &live, true).unwrap();
+        assert_eq!(held.direct_held, 1);
+        assert_eq!(held.direct_filed, 0);
+        assert!(gateway.file_create_request_payloads.borrow().is_empty());
+        assert_eq!(queue.sr_slots_remaining(Some(2)), Some(2));
+        assert!(
+            queue.batch(&batch.id).unwrap().pending_filing.is_some(),
+            "the held filing stands for the human decision"
+        );
+
+        queue
+            .record_batch_decision(&batch.id, "approve-testing", "tester", &live)
+            .unwrap();
+        let filed =
+            crate::submitter::run_submitter(&mut queue, &gateway, &cfg, None, &live, true).unwrap();
+        assert_eq!(
+            filed.direct_filed, 1,
+            "one operation counts once: {:?}",
+            filed.outcomes
+        );
+        assert_eq!(
+            filed
+                .outcomes
+                .iter()
+                .filter(|o| o.outcome == "filed")
+                .count(),
+            members
+        );
+        let payloads = gateway.file_create_request_payloads.borrow();
+        assert_eq!(payloads.len(), 1, "one POST for the whole batch");
+        let actions: Vec<String> = payloads[0].actions().iter().map(|a| a.describe()).collect();
+        let expected: Vec<String> = names
+            .iter()
+            .map(|name| {
+                format!(
+                    "submit {branch}/{name} rev {} -> KDE:Gear/{name}",
+                    crate::test_support::TEST_SOURCE_SRCMD5
+                )
+            })
+            .collect();
+        assert_eq!(actions, expected);
+        drop(payloads);
+
+        let batch = queue.batch(&batch.id).unwrap().clone();
+        assert_eq!(batch.status, "done");
+        assert_eq!(batch.sr_id.as_deref(), Some("4242"));
+        let filed_at = batch.filed_at.clone().expect("filed_at");
+        for name in &names {
+            let entry = queue.find(name).unwrap();
+            assert_eq!(entry.status, "done");
+            assert_eq!(entry.sr_id.as_deref(), Some("4242"));
+            assert_eq!(entry.filed_at.as_deref(), Some(filed_at.as_str()));
+            assert!(entry.action_intent.is_none(), "members carry no intent");
+        }
+        assert_eq!(
+            queue.sr_slots_remaining(Some(2)),
+            Some(1),
+            "the shared SR moves the daily cap by exactly one"
+        );
+    }
+}
+
 #[test]
 fn batch_member_started_spawn_carries_the_dispatch_intent_run() {
     // The member worker plan derives its dispatch run id
@@ -13275,7 +13485,14 @@ fn batch_partial_approved_files_subset_without_driving_blocker() {
     let batch_id = queue.batches()[0].id.clone();
     queue.set_batch_branch_project(&batch_id, "home:alice:branches:kde-gear-24.12", &live);
     for member in ["pkg0", "pkg1"] {
-        let tree = batch_member_tree(member);
+        let tree = queue
+            .find(member)
+            .unwrap()
+            .gate_stamp
+            .as_ref()
+            .unwrap()
+            .tree
+            .clone();
         queue
             .record_ocr_verdict(
                 member,
@@ -13300,7 +13517,10 @@ fn batch_partial_approved_files_subset_without_driving_blocker() {
                     changes_entry: "- Update to 24.12".to_string(),
                     cves: Vec::new(),
                     tree,
-                    identity: crate::queue::StampIdentity::obs(member, &"a".repeat(32)),
+                    identity: crate::queue::StampIdentity::obs(
+                        member,
+                        crate::test_support::TEST_SOURCE_SRCMD5,
+                    ),
                     gitea_owner: None,
                     gitea_repo: None,
                     gitea_head: None,

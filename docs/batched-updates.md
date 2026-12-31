@@ -16,6 +16,18 @@ slot. A lab config lowers `batch_min_size` explicitly; the
 first full-size run stays in testing mode until a human
 approves the exact batch stamp.
 
+The route is covered end to end by a synthetic test against
+fake worker and forge surfaces
+(`synthetic_batch_testing_route_files_one_request`): a small
+batch at a lowered minimum and a full-size batch at the
+default minimum each group, dispatch exclusively in testing
+mode, hold one pending filing, and file one multi-action
+request after the stamp-bound approval, with the scaled
+observer reservation, the one daily-cap slot and the shared
+SR id on every member asserted. Split and hold-all failure
+paths are covered against the same fakes. No live outdated
+coordinated set is needed to validate the route.
+
 ## Design invariants
 
 - One batch record names every member; members keep their own
