@@ -251,6 +251,16 @@ dd { grid-column: 2; margin: 0; color: var(--muted); white-space: pre-wrap; min-
 ul, ol { padding-left: 1.5rem; }
 li { margin: 4px 0; }
 .overflow-auto { overflow-x: auto; max-width: 100%; }
+/* Status colours as classes, never inline styles: the
+   warning/danger tokens clear AA on panel and bg in both
+   themes (contrast tests in theme.rs). */
+.text-warning { color: var(--warning); }
+.text-danger { color: var(--danger); }
+/* Build observations carry long revisions and counts:
+   wrap anywhere, digits tabular. */
+.build-observation {
+  overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
+}
 /* A labelled section wraps a wide pre as its scroll
    container; the pre itself must not nest a second one. */
 .overflow-auto > pre { overflow: visible; max-width: none; }

@@ -322,12 +322,10 @@ mod tests {
     /// exemptions: `--line`, the decorative hairline whose
     /// neighbouring text and `--line-strong` control borders
     /// carry the structure, is exempt from both checks;
-    /// `--success` and `--warning` are pair-asserted but
-    /// consumed outside this sheet (`--success` by the
-    /// run-controls sheet and the chart series in
-    /// cohorts.rs/webui.rs, `--warning` by the scope sheet,
-    /// the builds.rs stale marker and the item-log sheet),
-    /// so they are exempt from the consumption check only.
+    /// `--success` is pair-asserted but consumed outside
+    /// this sheet (the run-controls sheet and the chart
+    /// series in cohorts.rs/webui.rs), so it is exempt
+    /// from the consumption check only.
     /// An exemption whose consumers go must go with them.
     fn assert_no_dead_colour_tokens(
         theme: &str,
@@ -348,7 +346,7 @@ mod tests {
                     "{theme}: --{name} renders in no asserted pair; wire it or drop it"
                 );
             }
-            if !matches!(name.as_str(), "line" | "success" | "warning") {
+            if !matches!(name.as_str(), "line" | "success") {
                 assert!(
                     css.contains(&format!("var(--{name})")),
                     "{theme}: --{name} is consumed by no rule in theme.css; \
@@ -541,13 +539,13 @@ mod tests {
     }
 
     /// The named exemptions pass unconsumed in this sheet:
-    /// `--line` (no pair either), `--success`/`--warning`
+    /// `--line` (no pair either), `--success`
     /// (pair-asserted, consumed by sibling sheets), and the
     /// exact `--radius`/`--radius-s` non-colour tokens.
     #[test]
     fn named_exemptions_pass_unconsumed() {
-        let tokens = synthetic_tokens(&["bg", "line", "radius", "radius-s", "success", "warning"]);
-        let asserted: BTreeSet<&str> = ["bg", "success", "warning"].into_iter().collect();
+        let tokens = synthetic_tokens(&["bg", "line", "radius", "radius-s", "success"]);
+        let asserted: BTreeSet<&str> = ["bg", "success"].into_iter().collect();
         assert_no_dead_colour_tokens(
             "light",
             &tokens,

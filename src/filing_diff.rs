@@ -565,7 +565,7 @@ impl View<'_> {
                     patch,
                     truncated,
                 } => {
-                    write!(out, "<pre tabindex=\"0\" role=\"region\" aria-label=\"Compared revisions\" translate=\"no\" style=\"overflow:auto\">Devel {}/{} @ {}\nBranch {} @ {}\nGated tree {}</pre>",
+                    write!(out, "<section class=\"overflow-auto\" tabindex=\"0\" aria-label=\"Compared revisions\"><pre translate=\"no\">Devel {}/{} @ {}\nBranch {} @ {}\nGated tree {}</pre></section>",
                         escape(&record.devel), escape(&record.source_package), escape(baseline),
                         escape(&record.branch), escape(revision), escape(&record.tree)).unwrap();
                     if *truncated {
@@ -574,9 +574,9 @@ impl View<'_> {
                     if patch.is_empty() && !*truncated {
                         out.push_str("<p>No spec or changelog edits.</p>");
                     } else {
-                        out.push_str("<pre tabindex=\"0\" role=\"region\" aria-label=\"Unified diff\" translate=\"no\" style=\"overflow:auto\">");
+                        out.push_str("<section class=\"overflow-auto\" tabindex=\"0\" aria-label=\"Unified diff\"><pre translate=\"no\">");
                         out.push_str(&escape(patch));
-                        out.push_str("</pre>");
+                        out.push_str("</pre></section>");
                     }
                     None
                 }

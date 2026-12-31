@@ -3,7 +3,7 @@ nav[aria-label="Spend period"], nav[aria-label="Spend pages"] {
   display: flex; align-items: center; flex-wrap: wrap; gap: 16px;
 }
 nav[aria-label="Spend period"] a, nav[aria-label="Spend pages"] a { padding-block: 10px; }
-[role="region"] {
+section.overflow-auto {
   background: var(--panel); border: 1px solid var(--line);
   border-radius: var(--radius-s);
 }
