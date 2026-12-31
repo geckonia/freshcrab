@@ -1,39 +1,43 @@
-//! The daemon-side JSON/mutation API server and shared dashboard data
-//! logic. JSON only on `api_bind:api_port` (default `127.0.0.1:8081`;
-//! `api_port: 0` disables the listener). Reads: state, entry-view,
-//! worker-log, metrics, queue/item/budget/activity, scope. Mutations:
-//! priority, decide, review-decide, update-check, cancel, retry, scope,
-//! releaser role.
+//! The daemon-side JSON/mutation API server and shared dashboard
+//! data logic. JSON only on `api_bind:api_port` (default
+//! `127.0.0.1:8081`; `api_port: 0` disables the listener). Reads:
+//! state, entry-view, worker-log, metrics, queue/item/budget/
+//! activity, scope. Mutations: priority, decide, review-decide,
+//! update-check, cancel, retry, scope, releaser role.
 //!
 //! Peer rules: loopback-or-bearer-token for priority/decide/
-//! review-decide; loopback-caller-only for update-check, worker-control,
-//! scope and the releaser switch (token plus protocol header across a
-//! bridge). Mutations require `application/json`, write audit lines, and
-//! land through the CLI guarded-save path, binding re-validated per
-//! attempt, so a cycle holding the queue lock does not refuse them.
-//! For the request types the origin gate checks below
-//! (mutations, auth POSTs, browser reads, and
-//! `Authorization`-carrying requests under browser auth),
+//! review-decide; loopback-caller-only for update-check,
+//! worker-control, scope and the releaser switch (token plus
+//! protocol header across a bridge). Mutations require
+//! `application/json`, write audit lines, and land through the CLI
+//! guarded-save path, binding re-validated per attempt, so a cycle
+//! holding the queue lock does not refuse them. For the request
+//! types the origin gate checks (mutations, auth POSTs, browser
+//! reads, `Authorization`-carrying requests under browser auth),
 //! cross-site fetch metadata, `Sec-Fetch-Site` other than
-//! `same-origin`/`none`, or a foreign browser `Origin` is
-//! rejected, except `same-site` with an `http` `Origin` naming
-//! a local alias of a local `Host` on the same port (localhost
-//! vs loopback), which attests no peer by itself;
+//! `same-origin` (or the `none` cases below), or a foreign
+//! browser `Origin` is rejected, except `same-site` with an `http`
+//! `Origin` naming a local alias of a local `Host` on the same port
+//! (localhost vs loopback), which attests no peer by itself;
 //! sign-in/logout POSTs from a non-attested peer take no such
-//! exception. Loopback browser reads use the local-origin
-//! rule (local-origin paths reject `none` outright); a
-//! non-loopback peer's read returns early from
-//! `read_origin_allowed`, keeping LAN/bridge read behaviour.
-//! No-`Origin` clients still face the peer rule.
-//! `freshcrab-ui` renders from `/api/state`, proxies `/api/*`, holds the
-//! daemon token server-side, and holds no queue or config file.
+//! exception. Loopback browser reads take `read_origin_allowed`:
+//! with an `Origin`, the local-origin rule; with none,
+//! `Sec-Fetch-Site: none`/`same-origin` plus a local `Host`
+//! passes. `local_origin` itself rejects `none`, but that is no
+//! route-wide rule: `same_origin` branches (auth POSTs,
+//! browser-auth mutations/reads) and the loopback-trusted branch
+//! accept it. A non-loopback peer's read returns early from
+//! `read_origin_allowed`, keeping LAN/bridge behaviour.
+//! No-`Origin` clients still face the peer rule. `freshcrab-ui`
+//! renders from `/api/state`, proxies `/api/*`, holds the daemon
+//! token server-side, and holds no queue or config file.
 //!
-//! Reads render from the published snapshot, refreshed at cycle stage
-//! boundaries and cycle end, never the live queue. Before first publish
-//! `/api/state` is 503, other reads use the fallback take, and metrics
-//! are live; afterwards metrics are as of the last publish. Redaction
-//! runs here, before the wire. One request per connection; bind failure
-//! is fatal when enabled.
+//! Reads render from the published snapshot, refreshed at cycle
+//! stage boundaries and cycle end, never the live queue. Before
+//! first publish `/api/state` is 503, other reads use the fallback
+//! take, and metrics are live; afterwards metrics are as of the
+//! last publish. Redaction runs here, before the wire. One request
+//! per connection; bind failure is fatal when enabled.
 
 pub mod builds;
 pub mod item_log;

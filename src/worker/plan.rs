@@ -2255,9 +2255,10 @@ fn credited_settled_aarch64(matrix: &BuildMatrix, build_package: &str) -> bool {
 /// arch is partial Unknown; proven Fail dominates.
 /// `removal_allow` exempts only proven named removals. Once a
 /// judgeable candidate surface exists, the previous surface
-/// unions `previous_projects`, all read (Factory, plus
-/// `openSUSE:Factory:ARM` beside a credited settled aarch64
-/// cell); with no judgeable candidate surface the legs return
+/// unions `previous_projects`, all read (devel: Factory, plus
+/// `openSUSE:Factory:ARM` beside a credited settled aarch64 cell;
+/// maintenance: its update/GA or release projects); with no
+/// judgeable candidate surface the legs return
 /// before any previous project is read. Auth failure anywhere
 /// propagates. Abi-symbols downloads only binaries providing a
 /// retained soname on a common arch, bounded in count and bytes,

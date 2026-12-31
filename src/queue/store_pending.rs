@@ -844,7 +844,9 @@ impl Queue {
     /// another target carries different evidence. `package` is the
     /// SR source package the filing went out under. Returns true
     /// when recorded, already recorded for the same request, or
-    /// the state gate refused (dry-run records nothing); false
+    /// the state gate refused (dry-run leaves the live store
+    /// unchanged, though its shadow preview may record the
+    /// decline); false
     /// when no done/pending/blocked/cancelled entry matches, or
     /// the match awaits cancel collection. The
     /// recorded version is the filed one, so a late v1 decline

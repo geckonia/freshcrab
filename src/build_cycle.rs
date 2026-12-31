@@ -21,9 +21,10 @@
 //! own. A token naming a known subpackage resolves to its owner in
 //! the before graph, but in the after graph stale subpackages of the
 //! replaced package do not resolve (only candidate subpackages name
-//! the submission), so such a token, like one naming neither a graph
-//! package nor a subpackage, is an external leaf there with no
-//! outgoing edges. The judged cell is the target project's
+//! the submission), so such a token is an external leaf there with
+//! no outgoing edges, unless another package also claims it,
+//! resolving to that claimant; likewise a token naming neither a
+//! graph package nor a subpackage. The judged cell is the target project's
 //! `standard` repo on x86_64, falling back to aarch64 only when no
 //! non-empty x86_64 graph is readable; arches are never pooled, and
 //! a readable x86_64 graph is never swapped for the other arch when

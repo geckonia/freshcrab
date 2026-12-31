@@ -23,7 +23,12 @@
 //! The daemon token is held server-side, forwarded only on
 //! authorized mutations and loopback attestation to a daemon
 //! advertising token validation, never sent to the browser; a
-//! browser-presented token is refused and never forwarded.
+//! browser-presented token is never forwarded, and is refused
+//! only where authentication must decide on it (no password
+//! configured, or no attested loopback caller or live session):
+//! an attested loopback caller or live session returns before
+//! parsing `Authorization`, so the header is ignored there,
+//! neither verified nor counted toward lockout.
 //! Update-check, worker-control, scope and releaser switch stay
 //! loopback-caller-only. No `X-Forwarded-For` trust;
 //! `X-Forwarded-Proto` alone pins the Origin scheme and cookie
