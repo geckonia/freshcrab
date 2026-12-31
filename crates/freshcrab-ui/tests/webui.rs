@@ -5660,7 +5660,13 @@ fn flow_empty_needs_you_state() {
     assert_eq!(home_count(&home), 0, "{home}");
     assert!(home.contains("Nothing needs you"), "{home}");
     assert!(!home.contains("data-needs-you-item"), "{home}");
-    assert!(!home.contains("data-bulk-decision"), "{home}");
+    // The bulk bar markup, not the bare attribute name: the
+    // inlined theme sheet styles the decline/dismiss bulk
+    // buttons by that attribute on every page.
+    assert!(
+        !home.contains("<button type=\"button\" data-bulk-decision"),
+        "{home}"
+    );
     // With a healthy banner and a known instance scan the
     // empty home is an all-clear, stated as one.
     let present = HashSet::from(["default".to_string()]);
