@@ -18047,6 +18047,56 @@ fn trust_unknown_non_agent_holds_wait_nits_and_batch_no_go_for_human() {
             .any(|f| f.package == "pkg1"),
         "member filing not cleared"
     );
+
+    // Past the attempt budget the same hold must not
+    // promise attempts remaining: the escalation names the
+    // spent budget, like the dispatcher batch hold.
+    let (mut queue, batch_id) = batch_submit_queue(false);
+    let tree = queue
+        .find("pkg1")
+        .unwrap()
+        .gate_stamp
+        .as_ref()
+        .unwrap()
+        .tree
+        .clone();
+    let verdict = OcrVerdict::no_go(
+        tree.clone(),
+        "ocr-run-1".to_string(),
+        None,
+        "2026-12-09T17:30:00Z".to_string(),
+        vec![OcrFinding {
+            file: "pkg1.spec".to_string(),
+            line: 10,
+            evidence: "unresolved macro".to_string(),
+            grade: OcrGrade::Low,
+        }],
+    )
+    .expect("a Low builds a NO-GO");
+    record_verdict(&mut queue, "pkg1", verdict, &tree, &dry);
+    let mut cfg = config(Some(10));
+    cfg.home_project = "home:alice".to_string();
+    cfg.trust.unknown = crate::config::TrustMode::Human;
+    queue.batch_mut(&batch_id).unwrap().attempts = cfg.handoff_max_respawns + 1;
+    let gateway = batch_gateway();
+    let report =
+        run_submitter(&mut queue, &gateway, &cfg, None, &dry, false).expect("submitter run");
+    assert_eq!(report.direct_filed, 0);
+    assert!(report.escalated >= 1, "{:?}", report.outcomes);
+    let reason = queue
+        .batch(&batch_id)
+        .unwrap()
+        .escalation_reason
+        .clone()
+        .unwrap_or_default();
+    assert!(
+        reason.contains("attempt budget is spent"),
+        "exhausted hold names the spent budget: {reason}"
+    );
+    assert!(
+        !reason.contains("attempts remaining"),
+        "exhausted hold promises no attempts: {reason}"
+    );
 }
 
 #[test]

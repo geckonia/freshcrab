@@ -1206,11 +1206,15 @@ pub(crate) fn file_batch_locked(
                     // Unknown trust audit/human: no automatic
                     // member re-run, mirroring the dispatcher
                     // batch rule — the batch holds escalated
-                    // for a human with attempts remaining and
-                    // the member proof stands.
-                    let cause = format!(
-                        "OCR verdict scoped to batch member {member}: {reason}; trust.unknown is {} so the automatic retry is held for a human with attempts remaining (decide: hold, retry, or file-partial)",
-                        config.trust.unknown.label()
+                    // for a human and the member proof stands.
+                    // The cause names whether attempts remain
+                    // or the budget is spent, like the
+                    // dispatcher hold.
+                    let cause = crate::batch::batch_hold_cause(
+                        &format!("OCR verdict scoped to batch member {member}: {reason}"),
+                        batch.attempts,
+                        config.handoff_max_respawns,
+                        config.trust.unknown.label(),
                     );
                     queue.escalate_batch(batch_id, &cause, Some(member), None, dry_run);
                     report.escalated += 1;

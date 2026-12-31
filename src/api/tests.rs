@@ -12946,6 +12946,7 @@ fn prepared_action_route_approve_edit_dismiss_and_stale_409() {
             grace_days: None,
             edited: false,
             approved_at: None,
+            approver: None,
         });
         locked.save(&DryRun::new(false)).unwrap();
     }
@@ -13045,6 +13046,7 @@ fn served_review_scrubs_prepared_body_and_dismissed() {
         grace_days: None,
         edited: false,
         approved_at: None,
+        approver: None,
     });
     record.prepared_dismissed = vec!["comment:old".to_string()];
     let served = served_review(&record);

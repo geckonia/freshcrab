@@ -1344,6 +1344,24 @@ fn drop_retry(key: &NotifyKey, attempts: u32, why: &str) {
     );
 }
 
+/// What one `notify` call did, for callers whose
+/// diagnostic must tell the refusals apart: a policy
+/// suppression (no channel configured, or human notify
+/// trust) is not a deduplication — the maintainer was not
+/// already told, and logging that they were misstates a
+/// first occurrence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotifyOutcome {
+    /// Recorded into pending; `flush` sends it.
+    Recorded,
+    /// No webhook channel is configured.
+    Disabled,
+    /// Human notify trust suppresses the send.
+    SuppressedByTrust,
+    /// Already sent, pending, or queued for retry.
+    Duplicate,
+}
+
 /// The notification sink: the configured webhook URLs, the HTTP
 /// client, the sent set (dedup by event+item, shared across
 /// clones so every view over one store dedups together), and the
@@ -1594,8 +1612,18 @@ impl Notifier {
     /// so it never makes `notify` report a later live send as a
     /// duplicate.
     pub fn notify(&self, event: &NotifyEvent) -> bool {
-        if !self.enabled() || self.trust_mode() == crate::config::TrustMode::Human {
-            return false;
+        self.notify_outcome(event) == NotifyOutcome::Recorded
+    }
+
+    /// `notify` with the refusal named (see
+    /// `NotifyOutcome`): the same recording and dedup, for
+    /// callers that log why nothing was recorded.
+    pub fn notify_outcome(&self, event: &NotifyEvent) -> NotifyOutcome {
+        if !self.enabled() {
+            return NotifyOutcome::Disabled;
+        }
+        if self.trust_mode() == crate::config::TrustMode::Human {
+            return NotifyOutcome::SuppressedByTrust;
         }
         let key = event.dedup_key();
         let sent = lock_or_recover(&self.sent);
@@ -1605,7 +1633,7 @@ impl Notifier {
             || pending.iter().any(|queued| queued.key == key)
             || retries.iter().any(|retry| retry.key == key)
         {
-            return false;
+            return NotifyOutcome::Duplicate;
         }
         // Attach the UI link line here, not at construction: the base
         // comes from the reloaded config, and the dedup key above
@@ -1619,7 +1647,7 @@ impl Notifier {
         let mut event = event.clone();
         event.item_mut().ui_url = ui_url_for(ui_base_url.as_deref(), ui_path.as_deref());
         pending.push(QueuedEvent { event, key });
-        true
+        NotifyOutcome::Recorded
     }
 
     /// Whether this event was delivered: its dedup key is in the
@@ -1981,6 +2009,18 @@ pub(crate) mod tests {
         let (notifier, client) = test_notifier();
         notifier.set_trust_mode(crate::config::TrustMode::Human);
         assert!(!notifier.notify(&review_queue_item(test_item())));
+        // Policy suppression is not deduplication: a first
+        // occurrence under human trust names the suppression,
+        // a disabled sink names the missing channel, and
+        // only a recorded event repeats as a duplicate.
+        assert_eq!(
+            notifier.notify_outcome(&review_queue_item(test_item())),
+            NotifyOutcome::SuppressedByTrust
+        );
+        assert_eq!(
+            Notifier::disabled().notify_outcome(&review_queue_item(test_item())),
+            NotifyOutcome::Disabled
+        );
         notifier.flush(&live);
         assert!(
             client.posted_json().is_empty(),
@@ -1988,7 +2028,14 @@ pub(crate) mod tests {
         );
         // A retry queued before the flip also stands.
         notifier.set_trust_mode(crate::config::TrustMode::Agent);
-        assert!(notifier.notify(&review_queue_item(test_item())));
+        assert_eq!(
+            notifier.notify_outcome(&review_queue_item(test_item())),
+            NotifyOutcome::Recorded
+        );
+        assert_eq!(
+            notifier.notify_outcome(&review_queue_item(test_item())),
+            NotifyOutcome::Duplicate
+        );
         notifier.set_trust_mode(crate::config::TrustMode::Human);
         notifier.flush(&live);
         assert!(client.posted_json().is_empty());

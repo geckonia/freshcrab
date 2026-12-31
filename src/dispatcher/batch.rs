@@ -223,16 +223,12 @@ pub(crate) fn route_batch_failure(
             // trust.unknown holds the automatic retry/re-run
             // for a human with attempts remaining. Name the
             // one that binds; hold-all escalation either way.
-            let cause = if batch.attempts <= config.handoff_max_respawns {
-                format!(
-                    "{reason}; trust.unknown is {} so the automatic retry is held for a human with attempts remaining (decide: hold, retry, or file-partial)",
-                    config.trust.unknown.label()
-                )
-            } else {
-                format!(
-                    "{reason}; the batch attempt budget is spent (decide: hold, retry, or file-partial)"
-                )
-            };
+            let cause = crate::batch::batch_hold_cause(
+                reason,
+                batch.attempts,
+                config.handoff_max_respawns,
+                config.trust.unknown.label(),
+            );
             queue.escalate_batch(batch_id, &cause, Some(member), handoff, dry_run);
             report.escalated += 1;
             for m in &batch.members {
