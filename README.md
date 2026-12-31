@@ -655,6 +655,8 @@ docs/
   leap-and-cve.md      Leap + CVE validation (watcher in testing mode)
   review-queue.md      reviewer queue design
   runbook.md           run the container, configure the package set, pause, read the queue
+  validation.md        validation flows: updater, incoming, releaser,
+                       hygiene, trust and audit
 ```
 
 ## Tests
