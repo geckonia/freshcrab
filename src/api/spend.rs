@@ -435,7 +435,7 @@ pub fn render(panel: &BudgetPanel, params: &[(String, String)]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::api::theme::css_normalized;
+    use crate::api::theme::{assert_has_selectors_stand_alone, css_normalized};
 
     #[test]
     fn spend_sheet_does_not_reset_section_hover() {
@@ -460,6 +460,11 @@ mod tests {
             )),
             "spend scroller keeps only its radius over the theme section rule"
         );
+    }
+
+    #[test]
+    fn spend_sheet_has_selectors_stand_alone() {
+        assert_has_selectors_stand_alone(include_str!("spend.css"));
     }
 
     #[test]
