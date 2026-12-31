@@ -5707,7 +5707,8 @@ fn flow_trust_strip_holding_matches_blocked_item_action() {
         .and_then(|rest| rest.split("</p>").next())
         .expect("trust strip renders");
     assert!(
-        strip.contains("review <strong>audit</strong> <mark>holding</mark>"),
+        strip.contains("review <strong>audit (")
+            && strip.contains("</strong> <mark>holding</mark>"),
         "{strip}"
     );
     assert!(

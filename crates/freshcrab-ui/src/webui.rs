@@ -991,10 +991,14 @@ fn trust_strip(config: &Config) -> String {
     let surfaces: [(&str, String, bool); 8] = [
         (
             "updater",
-            trust.updater.label().to_string(),
+            format!("{} ({})", trust.updater.label(), updater_state(config)),
             updater_holding,
         ),
-        ("review", trust.review.label().to_string(), review_holding),
+        (
+            "review",
+            format!("{} ({maintainer})", trust.review.label()),
+            review_holding,
+        ),
         (
             "incoming",
             trust.incoming.label().to_string(),
