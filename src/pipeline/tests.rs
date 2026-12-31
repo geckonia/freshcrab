@@ -2991,13 +2991,11 @@ fn flow_validation_collect_held_decide_file_readback() {
     // worker completion -> collect into the testing hold ->
     // same-cycle dispatch must not re-run the worker ->
     // decide approve -> submitter files -> OBS readback id
-    // lands on the entry. This is the #579 sequence; it
-    // previously needed the daemon frozen between held and
-    // decide.
+    // lands on the entry.
     let payloads = held_filing_payloads();
     // Testing hold and report-only drain hold alike: the
-    // drain arm is where provenance beside the held filing
-    // was dropped in the proof.
+    // drain arm carries attested provenance beside the
+    // held filing.
     for (tag, report_only) in [("flow-held-filing", false), ("flow-drain-held", true)] {
         let (dir, mut queue, dry, workdir, mut completion) = valid_setup_factory(tag);
         completion.run_id = payloads["worker_completion"]["run_id"]
