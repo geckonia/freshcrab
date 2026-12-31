@@ -999,7 +999,7 @@ pub enum BrokerOp {
     /// name a repository, a path, or an architecture.
     EnsureSpecifiedRepository,
     /// List the source files of a scoped project package with
-    /// their md5s.
+    /// their md5s and the package's unexpanded srcmd5.
     SourceFiles { project: ScopeProject },
     /// Capture the gate stamp identity for the stamped tree:
     /// the expanded srcmd5 of the branch package (OBS arms,
@@ -3184,10 +3184,23 @@ impl GeectlBrokerOps {
                 )
                 .map_err(|e| note_transport_auth(auth_failed, gitea_failed, e))?
                 .ok_or_else(|| "commit returned no report in live mode".to_string())?;
+                // The committed unexpanded srcmd5 from
+                // the commit report itself: exact for an
+                // OBS-native landing, null for a
+                // git-backed commit whose OBS sync has
+                // not landed yet (source-files re-reads
+                // it once it has), never a head read-back
+                // that could name a stale or foreign
+                // revision.
+                let srcmd5 = report
+                    .landed
+                    .as_obs()
+                    .map(|(_rev, srcmd5)| srcmd5.to_string());
                 Ok(serde_json::json!({
                     "files": report.files,
                     "unstaged": report.unstaged,
                     "open_requests": report.open_requests,
+                    "srcmd5": srcmd5,
                 }))
             }
             BrokerOp::BuildDisplay { revision } => {
@@ -3430,6 +3443,11 @@ impl GeectlBrokerOps {
                 Ok(serde_json::json!({
                     "project": project,
                     "package": package,
+                    // The unexpanded srcmd5 of the listed
+                    // package: the revision build-display
+                    // binds to, so workers never parse
+                    // checkout internals for it.
+                    "srcmd5": listing.srcmd5,
                     "files": files,
                 }))
             }
