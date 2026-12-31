@@ -2663,6 +2663,10 @@ fn dispatch_guard_evaluation_keeps_cursor_before_skipped_fresh() {
 
 #[test]
 fn dispatch_budget_abort_keeps_cursor_before_fresh_beside_guard() {
+    // Pinned mid-month: on the last day one unit past the
+    // day allowance is past the month cap, so the abort
+    // would read as exhaustion, not throttling.
+    let _clock = crate::observer::PinnedToday::pin_at((2026, 12, 15));
     // Fresh A ahead of the residue, throttled budget: A
     // aborts at the budget check with no outcome recorded,
     // and the guard candidate behind it still evaluates.
@@ -8815,6 +8819,9 @@ fn dispatch_does_not_redispatch_a_parked_started_entry() {
 
 #[test]
 fn dispatch_with_observer_stops_when_the_day_allowance_is_spent() {
+    // Pinned mid-month: on the last day the second unit
+    // would stop on the month cap, not the day allowance.
+    let _clock = crate::observer::PinnedToday::pin_at((2026, 12, 15));
     let dir = observer_dir();
     queue_with_two(dir.path());
     // One unit fits in the day allowance, two do not: the
