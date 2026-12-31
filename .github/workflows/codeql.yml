@@ -57,7 +57,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - id: filter
-        uses: geckonia/shared-ci-actions/paths-filter@d8857a865383511297ed32a3f5f0ddafee56b4f1 # v3.6.0
+        uses: geckonia/shared-ci-actions/paths-filter@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
 
   scan-rust:
     name: ${{ github.event.pull_request.draft && 'Analyze (rust, none) (draft)' || 'Analyze (rust, none)' }}
@@ -78,7 +78,7 @@ jobs:
       - if: >-
           github.event_name != 'pull_request' ||
           needs.changes.outputs.code != 'false'
-        uses: geckonia/shared-ci-actions/codeql@d8857a865383511297ed32a3f5f0ddafee56b4f1 # v3.6.0
+        uses: geckonia/shared-ci-actions/codeql@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
         with:
           language: rust
           build-mode: none
@@ -96,7 +96,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/codeql@d8857a865383511297ed32a3f5f0ddafee56b4f1 # v3.6.0
+      - uses: geckonia/shared-ci-actions/codeql@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
         with:
           language: actions
           build-mode: none

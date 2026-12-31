@@ -57,7 +57,7 @@ jobs:
       # reads added comment and Markdown prose lines in the diff
       # and the full tree. Generated man pages and shell
       # completions are listed in .narration-allowlist.
-      - uses: geckonia/shared-ci-actions/lint@d8857a865383511297ed32a3f5f0ddafee56b4f1 # v3.6.0
+      - uses: geckonia/shared-ci-actions/lint@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
         with:
           checks: actionlint,typos,narration,dependency-review
           shellcheck-globs: "scripts/*.sh .github/workflows/*.sh"
