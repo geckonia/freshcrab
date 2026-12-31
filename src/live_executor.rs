@@ -3030,7 +3030,9 @@ impl PreparedSpec {
 /// SMB) can accept the socket file yet break the container's
 /// connect, stranding the worker silently; probe the
 /// filesystem type and an actual stream+datagram bind in
-/// the root, and name the remedy on failure. This judges
+/// the root. The shared-filesystem remedy is named only
+/// when a shared filesystem is confirmed; a failed bind
+/// probe reports the probe, path and OS error. This judges
 /// the filesystem the daemon sees; a daemon on a host
 /// sharing a local root into a container VM is not
 /// detectable from here and remains unsupported.
@@ -3038,10 +3040,7 @@ pub(crate) fn probe_workdir_sockets(root: &Path) -> Result<(), String> {
     std::fs::create_dir_all(root)
         .map_err(|e| format!("cannot create run workdir root {}: {e}", root.display()))?;
     if let Some(kind) = shared_filesystem(root) {
-        return Err(format!(
-            "agent workdir_root {} is on a {kind} filesystem, which cannot host the worker broker/egress/step Unix sockets the container connects to; point workdir_root at a local filesystem (run the daemon where the workdir is local, not shared into a VM)",
-            root.display()
-        ));
+        return Err(shared_filesystem_error(root, kind));
     }
     use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
     static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3055,8 +3054,8 @@ pub(crate) fn probe_workdir_sockets(root: &Path) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     let directory = std::fs::File::open(root)
         .map_err(|e| format!("cannot open run workdir root {}: {e}", root.display()))?;
-    for (label, datagram) in [("s", false), ("d", true)] {
-        let name = format!(".sp{}-{seq}-{label}", std::process::id());
+    for (suffix, kind, datagram) in [("s", "stream", false), ("d", "datagram", true)] {
+        let name = format!(".sp{}-{seq}-{suffix}", std::process::id());
         let path = root.join(&name);
         #[cfg(target_os = "linux")]
         let bind_path = {
@@ -3080,15 +3079,27 @@ pub(crate) fn probe_workdir_sockets(root: &Path) -> Result<(), String> {
             })
         };
         let _ = std::fs::remove_file(&path);
-        result.map_err(|e| {
-            format!(
-                "agent workdir_root {} cannot host Unix sockets ({label} probe at {}: {e}); point workdir_root at a local filesystem (run the daemon where the workdir is local, not shared into a VM)",
-                root.display(),
-                path.display()
-            )
-        })?;
+        result.map_err(|e| socket_probe_error(root, kind, &path, &e))?;
     }
     Ok(())
+}
+
+/// Confirmed shared filesystem: name the remedy.
+fn shared_filesystem_error(root: &Path, kind: &str) -> String {
+    format!(
+        "agent workdir_root {} is on a {kind} filesystem, which cannot host the worker broker/egress/step Unix sockets the container connects to; point workdir_root at a local filesystem (run the daemon where the workdir is local, not shared into a VM)",
+        root.display()
+    )
+}
+
+/// Failed bind probe, cause unconfirmed: report the probe
+/// type, path and OS error, with no shared-fs remedy.
+fn socket_probe_error(root: &Path, kind: &str, path: &Path, e: &std::io::Error) -> String {
+    format!(
+        "agent workdir_root {} cannot host Unix sockets ({kind} probe at {}: {e})",
+        root.display(),
+        path.display()
+    )
 }
 
 #[cfg(target_os = "linux")]

@@ -1238,11 +1238,55 @@ fn probe_workdir_sockets_accepts_local_and_refuses_unhostable() {
         "probe leaves no socket files behind"
     );
     // A root under a regular file can host nothing: the
-    // refusal names the socket problem and the remedy.
+    // refusal names the workdir, with no shared-fs remedy
+    // for an unconfirmed cause.
     let file = dir.path().join("plain");
     std::fs::write(&file, b"x").unwrap();
     let err = probe_workdir_sockets(&file.join("runs")).unwrap_err();
     assert!(err.contains("workdir"), "{err}");
+    assert!(!err.contains("VM"), "{err}");
+}
+
+#[test]
+fn probe_workdir_sockets_local_bind_failure_reports_probe_without_shared_remedy() {
+    use std::os::unix::fs::PermissionsExt;
+    // A local read-only root fails bind with EACCES: the
+    // refusal reports the failed probe, not a shared-fs remedy.
+    let dir = crate::test_support::ShortWorkdir::new("probe-ro");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let err = probe_workdir_sockets(dir.path()).unwrap_err();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(err.contains("stream probe at"), "{err}");
+    assert!(err.contains(&dir.path().display().to_string()), "{err}");
+    assert!(err.contains("os error 13"), "{err}");
+    assert!(!err.contains("VM"), "{err}");
+    assert!(!err.contains("local filesystem"), "{err}");
+    assert!(!err.contains("shared"), "{err}");
+}
+
+#[test]
+fn socket_probe_errors_name_type_without_shared_remedy_and_shared_keeps_it() {
+    // EACCES/ENOSPC-style bind failures on a local root:
+    // probe type, path and OS error, no shared-fs remedy.
+    for (kind, suffix, errno) in [("stream", "s", 13), ("datagram", "d", 28)] {
+        let path = format!("/srv/runs/.sp1-2-{suffix}");
+        let err = socket_probe_error(
+            Path::new("/srv/runs"),
+            kind,
+            Path::new(&path),
+            &std::io::Error::from_raw_os_error(errno),
+        );
+        assert!(err.contains(&format!("{kind} probe at {path}")), "{err}");
+        assert!(err.contains(&format!("os error {errno}")), "{err}");
+        assert!(!err.contains("VM"), "{err}");
+        assert!(!err.contains("local filesystem"), "{err}");
+        assert!(!err.contains("shared"), "{err}");
+    }
+    // Only the confirmed shared-filesystem branch keeps it.
+    let err = shared_filesystem_error(Path::new("/srv/runs"), "NFS");
+    assert!(err.contains("NFS filesystem"), "{err}");
+    assert!(err.contains("local filesystem"), "{err}");
+    assert!(err.contains("VM"), "{err}");
 }
 
 #[test]
