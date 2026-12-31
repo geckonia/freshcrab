@@ -219,7 +219,7 @@ fn in_progress_renders_dispatch_orphan_and_counts_pre_spawn_once() {
     snapshot.reviews = Vec::new();
     let html = route_test(&get("/?tab=in-progress"), &snapshot, &config).body;
     assert!(
-        html.contains("In progress (store-read): 4"),
+        html.contains("In progress (4)"),
         "total double-counted the pre-spawn dispatch; html was: {html}"
     );
     assert!(
@@ -992,7 +992,7 @@ fn dashboard_pages_keep_escaped_details_and_empty_states() {
         None,
         true,
     );
-    let queue = route_test(&get("/"), &snapshot, &config).body;
+    let queue = route_test(&get("/?tab=queue"), &snapshot, &config).body;
     for html in [&item, &queue] {
         assert!(html.contains(&"&lt;a&amp;".repeat(150)));
         assert!(html.contains("href=\"#main\""));
@@ -1004,12 +1004,12 @@ fn dashboard_pages_keep_escaped_details_and_empty_states() {
         assert!(!html.contains("cdn.jsdelivr.net"));
         assert!(!html.contains("<link rel=\"stylesheet\""));
     }
-    assert!(item.contains("<summary>Full record (store-read)</summary>"));
+    assert!(item.contains("<summary>Full record</summary>"));
     assert!(queue.contains("aria-label=\"Filter by status\""));
     assert!(queue.contains("Updated (UTC)"));
     snapshot.entries.clear();
     snapshot.reviews.clear();
-    let empty = route_test(&get("/"), &snapshot, &config).body;
+    let empty = route_test(&get("/?tab=queue"), &snapshot, &config).body;
     assert!(empty.contains("All Updates</span> <strong>0</strong>"));
     assert!(empty.contains("No items match these filters."));
     let activity = route_test(&get("/activity?range=90"), &snapshot, &config).body;
@@ -1239,7 +1239,10 @@ fn expired_cooldown_renders_expired_not_a_dash() {
         &snapshot,
         &canned_panel(&snapshot, &config),
         &config,
-        &ListQuery::default(),
+        &ListQuery {
+            tab: Some("queue"),
+            ..Default::default()
+        },
         None,
         &CycleStatus::default(),
         None,
@@ -1258,26 +1261,14 @@ fn expired_cooldown_renders_expired_not_a_dash() {
 
 #[test]
 fn dashboard_tabs_are_shareable_and_only_render_the_selected_section() {
+    // Four tabs; legacy nine-tab ids land on the same
+    // section inside its new tab, and an unknown tab is
+    // the Needs-you home.
     let snapshot = canned_snapshot();
     let config = canned_config();
-    for (tab, text) in [
-        ("queue", "15 of 15 shown (page 1)"),
-        ("budget", "Budget — 2026-12"),
-        (
-            "cycle",
-            "obs/default: 2 dispatched, 1 skipped, 0 cap-stopped",
-        ),
-        ("held", "Held filings (store-read): 1"),
-        ("escalated", "Escalated (store-read): 2"),
-        ("in-progress", "In progress (store-read): 1"),
-        ("parked", "Parked (store-read): 1"),
-        (
-            "orphaned",
-            "Orphaned (store-read): 1 orphaned on 1 missing instance(s)",
-        ),
-    ] {
+    let render = |tab: &str| {
         let query = ListQuery::from_dashboard(&[("tab".into(), tab.into())]);
-        let html = freshcrab_ui::webui::render_dashboard(
+        freshcrab_ui::webui::render_dashboard(
             &snapshot,
             &canned_panel(&snapshot, &config),
             &config,
@@ -1291,35 +1282,47 @@ fn dashboard_tabs_are_shareable_and_only_render_the_selected_section() {
             "",
             None,
             &[],
-        );
-        assert!(html.contains(text), "missing {text}");
-        assert!(html.contains("Store-read snapshot:"));
-        assert!(html.contains("values reflect the last poll"));
+        )
+    };
+    for (tab, label) in [
+        ("needs-you", "Needs you"),
+        ("queue", "Queue"),
+        ("activity", "Activity &amp; budget"),
+        ("system", "System"),
+    ] {
+        let html = render(tab);
         assert_eq!(html.matches("aria-current=\"page\"><strong>").count(), 1);
-        assert!(html.contains(&format!("tab={tab}\" aria-current=\"page\"")));
-        assert!(html.contains(&format!("<section id=\"{tab}\"")));
-        for hook in ["queue-time", "queue-count", "queue-empty", "queue-pages"] {
-            assert_eq!(
-                html.matches(&format!("id=\"{hook}\"")).count(),
-                usize::from(tab == "queue")
-            );
-        }
-        for hook in ["cycle", "cycle-state", "poll-state"] {
-            assert_eq!(
-                html.matches(&format!("id=\"{hook}\"")).count(),
-                usize::from(tab == "cycle")
-            );
-        }
-        if tab == "cycle" {
-            assert!(html.contains("<div id=\"cycle-state\"><p>"));
-            assert!(html.contains("</div><div id=\"poll-state\"><p>"));
-            assert!(html.contains("</div><h2>Last cycle dispatch"));
-        }
-        assert_eq!(html.contains("Filter queue"), tab == "queue");
-        assert_eq!(
-            html.contains("Last cycle dispatch (store-read)"),
-            tab == "cycle"
+        assert!(
+            html.contains(&format!(
+                "tab={tab}\" aria-current=\"page\"><strong>{label}</strong>"
+            )),
+            "tab {tab} not current: {html}"
         );
+        assert!(html.contains(&format!("<section id=\"{tab}\"")));
+        assert!(html.contains("id=\"status-line\""));
+        assert!(html.contains("id=\"trust-strip\""));
+        assert!(!html.contains("store-read"), "narration on {tab}");
+    }
+    assert!(render("queue").contains("15 of 15 shown (page 1)"));
+    assert!(render("activity").contains("Budget — 2026-12"));
+    assert!(render("system").contains("Trust &amp; roles"));
+    assert!(render("needs-you").contains("Needs you ("));
+    for (legacy, text) in [
+        ("budget", "Budget — 2026-12"),
+        (
+            "cycle",
+            "obs/default: 2 dispatched, 1 skipped, 0 cap-stopped",
+        ),
+        ("held", "Held filings (1)"),
+        ("escalated", "Escalated (2)"),
+        ("in-progress", "In progress (1)"),
+        ("parked", "Parked (1)"),
+        ("orphaned", "Orphaned (1 on 1 missing instance(s))"),
+        ("releaser", "Trust &amp; roles"),
+    ] {
+        let html = render(legacy);
+        assert!(html.contains(text), "legacy {legacy} missing {text}");
+        assert!(!html.contains("store-read"), "narration on {legacy}");
     }
     let html = route_test(
         &get("/?tab=budget&q=a%26b&progress=1&page=3"),
@@ -1329,8 +1332,7 @@ fn dashboard_tabs_are_shareable_and_only_render_the_selected_section() {
     .body;
     assert!(html.contains("/?q=a%26b&amp;progress=1&amp;page=3&amp;tab=queue"));
     let html = route_test(&get("/?tab=unknown"), &snapshot, &config).body;
-    assert!(html.contains("<section id=\"queue\" aria-label=\"Queue\" data-page-size=\"100\">"));
-    assert!(html.contains("/item?kind=updater&amp;package=alpha&amp;instance="));
+    assert!(html.contains("<section id=\"needs-you\">"));
 }
 
 #[test]
@@ -1381,7 +1383,10 @@ fn dashboard_rows_with_the_same_updated_at_render_the_same_age() {
         &snapshot,
         &panel,
         &config,
-        &ListQuery::default(),
+        &ListQuery {
+            tab: Some("queue"),
+            ..Default::default()
+        },
         Some(&present),
         &CycleStatus::default(),
         None,
@@ -1452,10 +1457,7 @@ fn budget_panel_pins_rendered_values() {
     );
     assert!(!html.contains("budget ledger degraded"), "got: {html}");
     let html = freshcrab_ui::webui::render_dispatch(&panel);
-    assert!(
-        html.contains("Last cycle dispatch (store-read)"),
-        "got: {html}"
-    );
+    assert!(html.contains("Last cycle dispatch"), "got: {html}");
     assert!(
         html.contains("obs/default: 2 dispatched, 1 skipped, 0 cap-stopped"),
         "got: {html}"
@@ -1572,17 +1574,11 @@ fn budget_panel_records_both_stamps() {
     assert!(
         response
             .body
-            .contains("Queue: <time datetime=\"2023-11-14T22:15:00Z\">"),
+            .contains("last poll <time datetime=\"2023-11-14T22:15:00Z\">"),
         "got: {}",
         response.body
     );
-    assert!(
-        response
-            .body
-            .contains("Budget: <time datetime=\"2023-11-14T22:13:20Z\">"),
-        "got: {}",
-        response.body
-    );
+    assert!(response.body.contains("budget "), "got: {}", response.body);
 }
 
 #[test]
@@ -1672,7 +1668,7 @@ fn dashboard_suppresses_orphaned_section_on_unreadable_config() {
         &[],
     );
     assert!(
-        html.contains("instance scan unavailable, orphaned state unknown"),
+        html.contains("Instance scan unavailable — orphaned state unknown"),
         "got: {html}"
     );
     assert!(!html.contains("orphaned instance gone"), "got: {html}");
@@ -2150,7 +2146,7 @@ fn dashboard_shows_kill_switch_banner() {
     );
     assert!(html.contains("Kill switch is ON"), "got: {html}");
     assert!(
-        html.contains("instance scan unavailable, orphaned state unknown"),
+        html.contains("Instance scan unavailable — orphaned state unknown"),
         "got: {html}"
     );
 }
@@ -2206,7 +2202,10 @@ fn dashboard_escapes_store_values() {
         &snapshot,
         &canned_panel(&snapshot, &canned_config()),
         &canned_config(),
-        &ListQuery::default(),
+        &ListQuery {
+            tab: Some("queue"),
+            ..Default::default()
+        },
         Some(&HashSet::new()),
         &CycleStatus::default(),
         None,
@@ -2275,7 +2274,7 @@ fn item_page_shows_every_field_and_the_forge_link() {
         .unwrap()
         .unwrap();
     let html = freshcrab_ui::webui::render_item(&snapshot, &config, item, None, None, true);
-    assert!(html.contains("Store-read snapshot as of"), "got: {html}");
+    assert!(html.contains("← Needs you"), "got: {html}");
     assert!(
         html.contains("https://build.opensuse.org/request/show/123"),
         "got: {html}"
@@ -2528,7 +2527,7 @@ fn router_serves_pages_json_and_errors() {
     let config = canned_config();
     let response = route_test(&get("/"), &snapshot, &config);
     assert_eq!(response.status, 200);
-    assert!(response.body.contains("freshcrab queue"));
+    assert!(response.body.contains("Needs you"));
     let response = route_test(&get("/api/queue"), &snapshot, &config);
     assert_eq!(response.status, 200);
     let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
@@ -2602,7 +2601,7 @@ fn dashboard_table_renders_the_open_ask() {
         .with_options(vec!["drop it".to_string(), "ship it".to_string()]),
     );
     let config = canned_config();
-    let response = route_test(&get("/"), &snapshot, &config);
+    let response = route_test(&get("/?tab=queue"), &snapshot, &config);
     assert_eq!(response.status, 200);
     assert!(response.body.contains(">Phase / Ask</th>"));
     assert!(response.body.contains("which path?"));
@@ -2873,7 +2872,7 @@ fn dashboard_pagination_hrefs_escape_ampersands() {
     let snapshot = canned_snapshot();
     let config = canned_config();
     let response = route_test(
-        &get("/?page=2&queue=hotfix&kind=security"),
+        &get("/?tab=queue&page=2&queue=hotfix&kind=security"),
         &snapshot,
         &config,
     );
@@ -3044,7 +3043,7 @@ fn activity_routes_render_stats_graph_and_dashboard_link() {
     assert_eq!(value["rejected_by_us"], 3);
     // 30 days: 29 days back plus today.
     assert_eq!(value["per_day"].as_array().unwrap().len(), 30);
-    let dash = route_test(&get("/"), &snapshot, &config);
+    let dash = route_test(&get("/?tab=activity"), &snapshot, &config);
     assert!(dash.body.contains("href=\"/activity\""));
 }
 
@@ -3103,7 +3102,10 @@ fn huge_page_number_does_not_panic_and_renders_empty() {
         &snapshot,
         &canned_panel(&snapshot, &config),
         &config,
-        &ListQuery::from_query(&parse_query("page=99")),
+        &ListQuery {
+            tab: Some("queue"),
+            ..ListQuery::from_query(&parse_query("page=99"))
+        },
         Some(&HashSet::new()),
         &CycleStatus::default(),
         None,
@@ -3138,20 +3140,20 @@ fn summary_counts_before_pagination_and_keeps_non_status_filters() {
             .push(test_entry(&format!("pkg-{i}"), UpdateKind::Routine));
     }
     let config = canned_config();
-    let html = route_test(&get("/?q=pkg-&state=pending"), &snapshot, &config).body;
+    let html = route_test(&get("/?tab=queue&q=pkg-&state=pending"), &snapshot, &config).body;
     assert!(html.contains("Pending</span> <strong>101</strong>"));
     assert!(html.contains("100 of 101 shown (page 1)"));
     assert_eq!(html.matches("<tr data-row-key=").count(), 100);
     assert!(html.contains("q=pkg%2D&amp;progress=1&amp;page=1"));
     assert!(html.contains("state=pending&amp;q=pkg%2D&amp;page=2"));
-    let locked = route_test(&get("/?progress=1"), &snapshot, &config).body;
+    let locked = route_test(&get("/?tab=queue&progress=1"), &snapshot, &config).body;
     assert!(locked.contains("Has Lock</span> <strong>1</strong>"));
     assert!(locked.contains("<br><small>Has lock</small>"));
     assert!(locked.contains("1 of 1 shown (page 1)"));
     assert!(locked.contains("time and queue details for obs:5"));
     assert!(locked.contains("name=\"progress\" value=\"1\" checked"));
     let filters = route_test(
-        &get("/?queue=reviewer&kind=hotfix&activity=human&human=1"),
+        &get("/?tab=queue&queue=reviewer&kind=hotfix&activity=human&human=1"),
         &snapshot,
         &config,
     )
@@ -3345,7 +3347,7 @@ fn queue_identity_survives_filtering_and_distinguishes_instances() {
     snapshot.entries.push(other);
     let config = canned_config();
     let key = "data-row-key=\"updater:other&amp;host:alpha\"";
-    for path in ["/", "/?instance=other%26host"] {
+    for path in ["/?tab=queue", "/?tab=queue&instance=other%26host"] {
         let html = route_test(&get(path), &snapshot, &config).body;
         assert_eq!(html.matches(key).count(), 1);
         let row = html
@@ -3985,26 +3987,11 @@ fn assert_decision_form(html: &str, endpoint: &str) {
     // No browser token field: the daemon token is server-side.
     assert!(!html.contains("data-token"), "{html}");
     assert!(!html.contains("name=\"token\""), "{html}");
-    assert!(html.contains("daemon token stays on the server"), "{html}");
-    // Loopback suffices; sign-in applies to every
-    // non-loopback peer.
+    assert!(!html.contains("daemon token"), "{html}");
+    assert!(!html.contains("dashboard sign-in"), "{html}");
     assert!(
-        html.contains("loopback dashboard, or dashboard sign-in when a password is configured"),
-        "{html}"
-    );
-    assert!(
-        html.contains(
-            "a signed-in remote connection opens it. Scope, update-check, worker controls and the releaser mode switch stay loopback-only."
-        ),
-        "{html}"
-    );
-    assert!(
-        !html.contains("needs a loopback connection or a signed-in"),
-        "{html}"
-    );
-    assert!(
-        html.contains("<button type=\"submit\" disabled>Record decision</button>"),
-        "{html}"
+        html.contains("Record decision locally"),
+        "outcome-labelled button missing: {html}"
     );
     assert!(
         html.contains("document.currentScript.closest(\"section\")"),
@@ -4122,7 +4109,7 @@ fn item_page_priority_form_posts_to_the_priority_endpoint() {
             );
         }
         assert!(
-            html.contains("<button type=\"submit\" disabled>Set priority</button>"),
+            html.contains("<button type=\"submit\" disabled>Save priority locally</button>"),
             "{html}"
         );
         // The shared mutation script: CSRF header from the
@@ -4133,11 +4120,8 @@ fn item_page_priority_form_posts_to_the_priority_endpoint() {
         assert!(html.contains("data.effective"), "{html}");
         assert!(!html.contains("Authorization"), "{html}");
         assert!(!html.contains("name=\"token\""), "{html}");
-        assert!(html.contains("daemon token stays on the server"), "{html}");
-        assert!(
-            html.contains("loopback dashboard, or dashboard sign-in when a password is configured"),
-            "{html}"
-        );
+        assert!(!html.contains("daemon token"), "{html}");
+        assert!(!html.contains("dashboard sign-in"), "{html}");
     }
 }
 
@@ -4204,7 +4188,7 @@ fn interactive_review_renders_only_for_escalated_items() {
         None,
         true,
     );
-    assert!(html.contains("Interactive review"), "{html}");
+    assert!(html.contains(">Decision</h2>"), "{html}");
     assert!(html.contains("data-decide=\"/api/decide\""), "{html}");
     assert!(html.contains("name=\"decision_revision\""), "{html}");
     assert!(html.contains("name=\"instance\""), "{html}");
@@ -4223,9 +4207,10 @@ fn interactive_review_renders_only_for_escalated_items() {
         None,
         true,
     );
+    assert!(!html.contains("dashboard sign-in"), "{html}");
     assert!(
-        html.contains("loopback dashboard, or dashboard sign-in when a password is configured"),
-        "{html}"
+        html.contains("name=\"decided_by\" value=\"dashboard\""),
+        "decided-by defaulted, not typed: {html}"
     );
     assert!(!html.contains("data-token"), "{html}");
     // No decision binding: no form at all.
@@ -4311,18 +4296,10 @@ fn interactive_review_renders_only_for_escalated_items() {
         !combined.contains("document.querySelectorAll(\"form[data-decide]\")"),
         "{combined}"
     );
-    assert_eq!(
-        combined
-            .matches("id=\"interactive-review-updater\"")
-            .count(),
-        1
-    );
-    assert_eq!(
-        combined.matches("id=\"interactive-review-review\"").count(),
-        1
-    );
+    assert_eq!(combined.matches("id=\"decision-updater\"").count(), 1);
+    assert_eq!(combined.matches("id=\"decision-review\"").count(), 1);
     assert!(
-        !combined.contains("id=\"interactive-review\""),
+        !combined.contains("id=\"decision\""),
         "duplicate decision-section id: {combined}"
     );
     // Legacy escalated record without a revision: no form —
@@ -4379,7 +4356,7 @@ fn remote_dashboard_disables_loopback_only_controls() {
     let mut snapshot = canned_snapshot();
     snapshot.check_instance = Some("obs/https/api.opensuse.org".into());
     let config = canned_config();
-    let query = ListQuery::from_dashboard(&[]);
+    let query = ListQuery::from_dashboard(&[("tab".into(), "queue".into())]);
     let render = |loopback_caller: bool| {
         freshcrab_ui::webui::render_dashboard(
             &snapshot,
@@ -4665,7 +4642,10 @@ fn dashboard_shows_unknown_items_and_inconclusive_in_needs_human() {
     inconclusive.updated_at = "850".to_string();
     snapshot.reviews.push(inconclusive);
     let config = canned_config();
-    let query = ListQuery::default();
+    let query = ListQuery {
+        tab: Some("queue"),
+        ..Default::default()
+    };
     let html = freshcrab_ui::webui::render_dashboard(
         &snapshot,
         &canned_panel(&snapshot, &config),
@@ -4681,17 +4661,14 @@ fn dashboard_shows_unknown_items_and_inconclusive_in_needs_human() {
         None,
         &[],
     );
-    assert!(
-        html.contains("Unknown Items Needing Human Review (1)"),
-        "{html}"
-    );
+    assert!(html.contains("Unknown items (1)"), "{html}");
     assert!(html.contains("default:obs:99"), "{html}");
     assert!(html.contains("unjudgeable submission shape"), "{html}");
     // Canned needs-human rows (escalated entry, escalated
     // record, expired cooldown) plus the inconclusive record
     // plus the unknown item.
     assert!(
-        html.contains("Needs Human</span> <strong>5</strong>"),
+        html.contains("Needs you</span> <strong>5</strong>"),
         "{html}"
     );
     // A state filter hides the unknown section (unknown items
@@ -4699,6 +4676,7 @@ fn dashboard_shows_unknown_items_and_inconclusive_in_needs_human() {
     // the preset replaces the state filter, so the count
     // predicate is the wider one.
     let filtered = ListQuery {
+        tab: Some("queue"),
         state: Some("escalated".to_string()),
         ..ListQuery::default()
     };
@@ -4717,17 +4695,15 @@ fn dashboard_shows_unknown_items_and_inconclusive_in_needs_human() {
         None,
         &[],
     );
+    assert!(!html.contains("Unknown items ("), "{html}");
     assert!(
-        !html.contains("Unknown Items Needing Human Review"),
-        "{html}"
-    );
-    assert!(
-        html.contains("Needs Human</span> <strong>5</strong>"),
+        html.contains("Needs you</span> <strong>5</strong>"),
         "{html}"
     );
     // In-progress is the same render-only exclusion as state:
     // the section hides, the preset count keeps the item.
     let filtered = ListQuery {
+        tab: Some("queue"),
         in_progress: true,
         ..ListQuery::default()
     };
@@ -4746,12 +4722,9 @@ fn dashboard_shows_unknown_items_and_inconclusive_in_needs_human() {
         None,
         &[],
     );
+    assert!(!html.contains("Unknown items ("), "{html}");
     assert!(
-        !html.contains("Unknown Items Needing Human Review"),
-        "{html}"
-    );
-    assert!(
-        html.contains("Needs Human</span> <strong>5</strong>"),
+        html.contains("Needs you</span> <strong>5</strong>"),
         "{html}"
     );
     // Queue/kind/day/activity name row properties an unknown
@@ -4759,18 +4732,22 @@ fn dashboard_shows_unknown_items_and_inconclusive_in_needs_human() {
     // and from the Needs Human count alike.
     for filtered in [
         ListQuery {
+            tab: Some("queue"),
             queue: Some("updater".to_string()),
             ..ListQuery::default()
         },
         ListQuery {
+            tab: Some("queue"),
             kind: Some("routine".to_string()),
             ..ListQuery::default()
         },
         ListQuery {
+            tab: Some("queue"),
             day: Some(0),
             ..ListQuery::default()
         },
         ListQuery {
+            tab: Some("queue"),
             activity: Some("reviewed".to_string()),
             ..ListQuery::default()
         },
@@ -4790,10 +4767,7 @@ fn dashboard_shows_unknown_items_and_inconclusive_in_needs_human() {
             None,
             &[],
         );
-        assert!(
-            !html.contains("Unknown Items Needing Human Review"),
-            "{filtered:?}: {html}"
-        );
+        assert!(!html.contains("Unknown items ("), "{filtered:?}: {html}");
         // The count is the no-unknown baseline's: the filter
         // excluded the item from the count, not only the
         // section (the row filters move the baseline too).
@@ -4862,7 +4836,7 @@ fn prepared_action_renders_in_escalated_and_item_pages() {
     // the escalated entry, the escalated record, and the
     // prepared-only record.
     assert!(
-        html.body.contains("Escalated (store-read): 3"),
+        html.body.contains("Escalated (3)"),
         "prepared-only record counts in the header: {}",
         html.body
     );
@@ -4932,7 +4906,7 @@ fn prepared_action_renders_in_escalated_and_item_pages() {
         html.body
     );
     assert!(
-        html.body.contains("Escalated (store-read): 2"),
+        html.body.contains("Escalated (2)"),
         "escalated+prepared counts once in the header too: {}",
         html.body
     );
@@ -4960,4 +4934,105 @@ fn prepared_action_renders_in_escalated_and_item_pages() {
         "approved label: {}",
         html.body
     );
+
+#[test]
+fn needs_you_home_aggregates_kinds_oldest_wait_first() {
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    let html = route_test(&get("/"), &snapshot, &config).body;
+    assert!(html.contains("Needs you ("), "{html}");
+    // Escalated reviewer (250) before held filing (400)
+    // before escalated updater (500): waiting-since order.
+    let reviewer = html.find("obs:2").unwrap();
+    let held = html.find("Approve held filing for delta?").unwrap();
+    let updater = html.find("content silence").unwrap();
+    assert!(reviewer < held && held < updater, "{html}");
+    assert!(html.contains("waiting "), "{html}");
+    assert!(html.contains("data-needs-you-item"), "{html}");
+    // Keyboard handler present, typing-safe.
+    assert!(html.contains("event.key === \"j\""), "{html}");
+    assert!(html.contains("isContentEditable"), "{html}");
+    // Chrome: one status line, trust strip, no narration.
+    assert_eq!(html.matches("id=\"status-line\"").count(), 1);
+    assert!(html.contains("id=\"trust-strip\""), "{html}");
+    assert!(!html.contains("store-read"), "{html}");
+    assert!(!html.contains("page-load snapshot"), "{html}");
+}
+
+#[test]
+fn needs_you_empty_state_and_bulk_revision_binding() {
+    let mut snapshot = canned_snapshot();
+    snapshot.entries.clear();
+    snapshot.reviews.clear();
+    let config = canned_config();
+    let html = route_test(&get("/"), &snapshot, &config).body;
+    assert!(html.contains("Nothing needs you"), "{html}");
+
+    let mut snapshot = canned_snapshot();
+    snapshot.reviews[1].escalation_revision = Some("b".repeat(64));
+    let html = route_test(&get("/"), &snapshot, &config).body;
+    assert!(html.contains("data-bulk-item"), "{html}");
+    assert!(
+        html.contains(&format!("data-decision-revision=\"{}\"", "b".repeat(64))),
+        "bulk checkbox carries the decision revision: {html}"
+    );
+    assert!(html.contains("data-bulk-decision=\"dismissed\""), "{html}");
+    assert!(html.contains("/api/review-decide"), "{html}");
+    // Partial failure is reported per item, not hidden.
+    assert!(html.contains("not recorded ("), "{html}");
+}
+
+#[test]
+fn item_page_is_decision_first_with_collapsed_rest() {
+    let mut snapshot = canned_snapshot();
+    snapshot.reviews[1].escalation_revision = Some("c".repeat(64));
+    snapshot.reviews[1].check_state = "failed".to_string();
+    snapshot.reviews[1].review_state = "changes_requested".to_string();
+    snapshot.reviews[1].tier = "human".to_string();
+    let config = canned_config();
+    let html = route_test(
+        &get("/item?kind=review&ref=obs:2&instance=default"),
+        &snapshot,
+        &config,
+    )
+    .body;
+    let ask = html.find("needs a human").unwrap();
+    let evidence = html.find(">Evidence</h2>").unwrap();
+    let decision = html.find(">Decision</h2>").unwrap();
+    let details = html.find("<summary>Details</summary>").unwrap();
+    assert!(
+        ask < evidence && evidence < decision && decision < details,
+        "{html}"
+    );
+    // Reviewer evidence parity from record fields, honest
+    // absence for the diff stat.
+    assert!(html.contains("Checks (build state)"), "{html}");
+    assert!(html.contains("changes_requested"), "{html}");
+    assert!(html.contains("Diff stat is not in the record"), "{html}");
+    // Outcome-labelled buttons, next item, keyboard a/d.
+    assert!(html.contains("no forge write"), "{html}");
+    assert!(html.contains("data-next-item"), "{html}");
+    assert!(html.contains("event.key === \"a\""), "{html}");
+    assert!(!html.contains("Decided by <input"), "{html}");
+}
+
+#[test]
+fn held_filing_summary_precedes_collapsed_raw_json() {
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    let html = route_test(&get("/?tab=held"), &snapshot, &config).body;
+    let summary = html.find("submit:").unwrap();
+    let raw = html.find("<summary>Raw filing</summary>").unwrap();
+    assert!(summary < raw, "{html}");
+    assert!(!html.contains("pending filing: <pre"), "{html}");
+}
+
+#[test]
+fn trust_strip_marks_holding_surfaces() {
+    let snapshot = canned_snapshot();
+    let mut config = canned_config();
+    config.testing = true;
+    let html = route_test(&get("/"), &snapshot, &config).body;
+    assert!(html.contains("Trust: updater"), "{html}");
+    assert!(html.contains("<mark>holding</mark>"), "{html}");
 }

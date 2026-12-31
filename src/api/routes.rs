@@ -1806,16 +1806,31 @@ pub fn item_from_query<'a>(
 /// select lists exactly these, so anything else in the query
 /// string is ignored (treated as "any") rather than rendering
 /// the select with nothing selected.
+/// The four dashboard tabs: the decision home first, then
+/// the full queue, activity/budget, and system. The old
+/// nine-tab ids stay parseable as legacy aliases (see
+/// `LEGACY_DASHBOARD_TABS`) so existing links keep landing
+/// on the same section inside its new tab.
 pub const DASHBOARD_TABS: &[(&str, &str)] = &[
+    ("needs-you", "Needs you"),
     ("queue", "Queue"),
-    ("budget", "Budget"),
-    ("cycle", "Cycle"),
-    ("held", "Held filings"),
-    ("escalated", "Escalated"),
-    ("in-progress", "In progress"),
-    ("parked", "Parked"),
-    ("orphaned", "Orphaned"),
-    ("releaser", "Roles"),
+    ("activity", "Activity & budget"),
+    ("system", "System"),
+];
+/// Legacy tab ids from the nine-tab dashboard, accepted in
+/// the query string and resolved by the renderer into the
+/// four-tab layout: held/escalated/in-progress/parked/
+/// orphaned are Queue sections, budget is Activity &
+/// budget, cycle/releaser are System sections.
+pub const LEGACY_DASHBOARD_TABS: &[&str] = &[
+    "budget",
+    "cycle",
+    "held",
+    "escalated",
+    "in-progress",
+    "parked",
+    "orphaned",
+    "releaser",
 ];
 pub const QUEUE_FILTER_VALUES: &[&str] = &[
     "updater",
@@ -1876,6 +1891,12 @@ impl ListQuery {
                         .iter()
                         .find(|(id, _)| id == value)
                         .map(|&(id, _)| id)
+                        .or_else(|| {
+                            LEGACY_DASHBOARD_TABS
+                                .iter()
+                                .find(|id| *id == value)
+                                .copied()
+                        })
                 }),
             in_progress: query
                 .iter()

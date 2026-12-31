@@ -448,7 +448,12 @@ fn html_renders_from_state_and_stale_cache_after_daemon_dies() {
     let response = server.handle(&get("/"), loopback());
     assert_eq!(response.status, 200);
     let body = String::from_utf8_lossy(&response.body).into_owned();
-    assert!(body.contains("freshcrab"), "got: {body}");
+    assert!(body.contains("Needs you"), "got: {body}");
+    let mut queue = get("/");
+    queue.query = vec![("tab".into(), "queue".into())];
+    let response = server.handle(&queue, loopback());
+    assert_eq!(response.status, 200);
+    let body = String::from_utf8_lossy(&response.body).into_owned();
     assert!(body.contains("action=\"/api/update-check\""));
     assert!(body.contains("button.setAttribute('aria-busy', 'true')"));
     assert!(body.contains("button.removeAttribute('aria-busy')"));
