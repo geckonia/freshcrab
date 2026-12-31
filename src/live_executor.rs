@@ -3024,6 +3024,108 @@ impl PreparedSpec {
     }
 }
 
+/// Refuse a workdir root that cannot host the per-run Unix
+/// sockets (broker, egress, step reports) before anything is
+/// written or spawned. A shared filesystem (virtiofs/FUSE/NFS/
+/// SMB) can accept the socket file yet break the container's
+/// connect, stranding the worker silently; probe the
+/// filesystem type and an actual stream+datagram bind in
+/// the root, and name the remedy on failure. This judges
+/// the filesystem the daemon sees; a daemon on a host
+/// sharing a local root into a container VM is not
+/// detectable from here and remains unsupported.
+pub(crate) fn probe_workdir_sockets(root: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(root)
+        .map_err(|e| format!("cannot create run workdir root {}: {e}", root.display()))?;
+    if let Some(kind) = shared_filesystem(root) {
+        return Err(format!(
+            "agent workdir_root {} is on a {kind} filesystem, which cannot host the worker broker/egress/step Unix sockets the container connects to; point workdir_root at a local filesystem (run the daemon where the workdir is local, not shared into a VM)",
+            root.display()
+        ));
+    }
+    use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
+    static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Bind the way the real sockets bind: through
+    // /proc/self/fd on Linux (long roots work), directly
+    // elsewhere — and where even the short probe name
+    // exceeds sockaddr_un, the filesystem-type check above
+    // is the probe; the real bind then fails closed with
+    // its own named error instead of a false refusal here.
+    #[cfg(target_os = "linux")]
+    let directory = std::fs::File::open(root)
+        .map_err(|e| format!("cannot open run workdir root {}: {e}", root.display()))?;
+    for (label, datagram) in [("s", false), ("d", true)] {
+        let name = format!(".sp{}-{seq}-{label}", std::process::id());
+        let path = root.join(&name);
+        #[cfg(target_os = "linux")]
+        let bind_path = {
+            use std::os::fd::AsRawFd;
+            std::path::PathBuf::from(format!("/proc/self/fd/{}/{name}", directory.as_raw_fd()))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let bind_path = path.clone();
+        if bind_path.as_os_str().len() >= 104 {
+            continue;
+        }
+        let _ = std::fs::remove_file(&path);
+        let result = if datagram {
+            UnixDatagram::bind(&bind_path).map(|_| ())
+        } else {
+            UnixListener::bind(&bind_path).and_then(|listener| {
+                listener.set_nonblocking(true)?;
+                let _client = UnixStream::connect(&bind_path)?;
+                let _ = listener.accept();
+                Ok(())
+            })
+        };
+        let _ = std::fs::remove_file(&path);
+        result.map_err(|e| {
+            format!(
+                "agent workdir_root {} cannot host Unix sockets ({label} probe at {}: {e}); point workdir_root at a local filesystem (run the daemon where the workdir is local, not shared into a VM)",
+                root.display(),
+                path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn shared_filesystem(root: &Path) -> Option<&'static str> {
+    let stat = rustix::fs::statfs(root).ok()?;
+    // FUSE/virtiofs, NFS, SMB/CIFS superblock magics.
+    match stat.f_type {
+        0x6573_5546 => Some("virtiofs/FUSE"),
+        0x6969 => Some("NFS"),
+        0xff53_4d42 | 0xfe53_4d42 => Some("SMB"),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn shared_filesystem(root: &Path) -> Option<&'static str> {
+    let stat = rustix::fs::statfs(root).ok()?;
+    let name: Vec<u8> = stat
+        .f_fstypename
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    match String::from_utf8_lossy(&name).to_ascii_lowercase().as_str() {
+        "virtiofs" => Some("virtiofs"),
+        "fuse" | "osxfuse" | "macfuse" => Some("FUSE"),
+        "nfs" => Some("NFS"),
+        "smbfs" => Some("SMB"),
+        _ => None,
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn shared_filesystem(_root: &Path) -> Option<&'static str> {
+    None
+}
+
 /// Create the per-run workdir: the root may need creating,
 /// the run directory itself must not already exist — a
 /// pre-existing directory (or a planted symlink) at the run
@@ -3348,6 +3450,7 @@ impl UpdateExecutor for LiveExecutor {
                 ..HandoffProgress::default()
             },
         )?;
+        probe_workdir_sockets(Path::new(&agent.workdir_root))?;
         create_run_workdir(Path::new(&agent.workdir_root), &workdir)?;
         // A write or stat failure before the spawn attempt
         // removes the workdir this spawn created: no partial
