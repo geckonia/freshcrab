@@ -3,7 +3,7 @@
 
 # freshcrab
 
-[![Freshness](https://github.com/geckonia/freshcrab/actions/workflows/freshness.yml/badge.svg)](https://github.com/geckonia/freshcrab/actions/workflows/freshness.yml)
+[![Maintenance](https://github.com/geckonia/freshcrab/actions/workflows/maintenance.yml/badge.svg)](https://github.com/geckonia/freshcrab/actions/workflows/maintenance.yml)
 [![CodeQL](https://github.com/geckonia/freshcrab/actions/workflows/codeql.yml/badge.svg)](https://github.com/geckonia/freshcrab/actions/workflows/codeql.yml)
 
 Automatic updater and validator for openSUSE Tumbleweed/Factory — the
@@ -514,13 +514,13 @@ is strict:
   auto-merged.
 
 The Dockerfile worker-tool version ARGs are invisible to
-Dependabot, so a weekly workflow,
-`.github/workflows/tool-pin-bump.yml`, bumps pins that are behind
+Dependabot, so the weekly maintenance workflow,
+`.github/workflows/maintenance.yml`, bumps pins that are behind
 their registry and opens a PR; pins ahead of their registry are
 left untouched.
 
-A separate weekly workflow, `.github/workflows/freshness.yml`, keeps
-the repo from rotting. It **fails** (not just reports) on:
+The same workflow's freshness job keeps the repo from rotting.
+It **fails** (not just reports) on:
 
 - any outdated dependency (`cargo outdated`, failing exit code),
 - any `cargo audit` advisory,
@@ -530,7 +530,7 @@ the repo from rotting. It **fails** (not just reports) on:
 - a stale `Cargo.lock` (fails when the lockfile is not up to date with
   `Cargo.toml`).
 
-The freshness workflow is separate from `test.yml`, so a freshness
+The maintenance workflow is separate from `test.yml`, so a freshness
 failure does not block feature PRs — but it is visible (badge above)
 and it stays red on an unmerged Dependabot PR. The repo is kept
 green by merging Dependabot PRs promptly, not by relaxing the checks.
@@ -604,8 +604,8 @@ deny.toml              cargo-deny policy: allowed licenses, advisories, sources
                        no grouping, no suppressing PR limit
   workflows/
     test.yml           cargo test on every PR
-    freshness.yml      weekly: cargo audit + deny + outdated + machete +
-                       lockfile freshness (fails, does not just report)
+    maintenance.yml    weekly: freshness (cargo audit + deny + outdated +
+                       machete + lockfile), lockfile refresh, pin bumps
     codeql.yml         CodeQL, security-and-quality, on PR / push / weekly
 src/
   lib.rs               library root

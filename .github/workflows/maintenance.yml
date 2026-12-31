@@ -1,0 +1,128 @@
+# Weekly maintenance: one schedule runs the freshness,
+# lockfile-refresh, toolchain-pin, pin-bump, and tool-pin
+# bump jobs of the shared reusable workflow as independent
+# jobs, so one job failing does not skip the others and
+# the run conclusion is the one failure signal.
+#
+# Freshness fails on an outdated dependency, a stale
+# Cargo.lock, unused dependencies, advisories, and
+# cargo-deny policy failures, and on a Dockerfile tool
+# pin or compose .env.example image pin differing from
+# its registry's latest release, a fixed-release base
+# digest behind upstream, or a digest on the rolling
+# Tumbleweed base (scripts/check-tool-pins.py, run after
+# the shared checks). Freshness does not block feature
+# PRs.
+#
+# Writes authenticate with secrets.SKILL_TAG_BUMP_PAT
+# (the repo automation PAT: contents:write,
+# pull-requests:write and workflows:write on
+# geckonia/freshcrab; workflows:write is needed because
+# pin bump PRs touch workflow files): a PR opened with
+# GITHUB_TOKEN starts no workflows, so CI would never run
+# on it. Bump and refresh PRs are not auto-merged; they
+# go through the same CI + review gate as a Dependabot
+# PR. A re-run reuses the branch and PR a previous run
+# left behind; a refresh run with nothing to update
+# closes the PR and deletes the branch. Overlap with
+# Dependabot: a refresh PR and a Dependabot PR can touch
+# the same lockfile entries; close whichever goes stale
+# first.
+#
+# The toolchain is stable, matching rust-toolchain.toml,
+# for both the freshness and lockfile-refresh jobs.
+#
+# Toolchain-pin: every workflow pins
+# dtolnay/rust-toolchain to one stable-branch commit and
+# selects the toolchain through its input; Dependabot
+# ignores the action, so the pin moves deliberately, and
+# the check fails when the pin is not one SHA across the
+# workflow files, no longer resolves upstream, or is
+# older than 45 days. When it fails, re-pin: take the
+# current stable HEAD
+# (`gh api repos/dtolnay/rust-toolchain/commits/stable --jq .sha`)
+# and update the SHA in every workflow file (they must
+# match).
+#
+# Pins: shared-ci-actions and the
+# openSUSE-packaging-skill tag. Dependabot's weekly
+# cadence left the shared-ci pins stale across a tag
+# burst, so this tracks the newest release tag directly
+# and rewrites every pin as a set, including this
+# workflow's own reusable-workflow pin, through
+# scripts/pin-bump-shared-ci.py (one parser for detection
+# and rewriting); `current` reports the oldest pin, so a
+# mixed set bumps as one PR. Dependabot's docker
+# ecosystem only tracks FROM image tags, not a git-clone
+# branch, so it cannot bump the skill tag either; the
+# skill entry updates the tag and the pinned commit SHA
+# the Dockerfile build verifies the clone against, in
+# the Dockerfile and the docs that name it. Adding a pin
+# is adding an entry.
+#
+# Tool pins: Dependabot cannot see the Dockerfile
+# tool-version ARGs, the compose .env.example image pins
+# or the quadlet runtime digest pin, so the bump command
+# runs scripts/tool-pin-bump.sh, which rewrites pins
+# behind their registry and opens the bump PR; pins
+# ahead of their registry are skipped, never downgraded.
+name: maintenance
+
+on:
+  schedule:
+    # Weekly, Mondays 05:17 UTC.
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+# Least privilege: every write authenticates with the
+# PAT, so GITHUB_TOKEN needs read only.
+permissions:
+  contents: read
+
+# One maintenance run at a time; a dispatch queues behind
+# a pending weekly run instead of replacing it, and a
+# running run is never cancelled. The group names the
+# workflow alone, so a dispatch off any ref never races
+# the automation branches.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  maintenance:
+    uses: geckonia/shared-ci-actions/.github/workflows/maintenance.yml@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
+    with:
+      token-name: SKILL_TAG_BUMP_PAT
+      rust-toolchain: stable
+      freshness-checks: lockfile,machete,outdated,audit,deny
+      freshness-extra-command: python3 scripts/check-tool-pins.py
+      toolchain-pin-max-age-days: "45"
+      toolchain-pin-branch: stable
+      pins: >-
+        [
+          {
+            "name": "shared-ci",
+            "upstream": "geckonia/shared-ci-actions",
+            "tag-pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+$",
+            "current-command": "python3 scripts/pin-bump-shared-ci.py current",
+            "update-command": "python3 scripts/pin-bump-shared-ci.py update",
+            "paths": ".github/workflows",
+            "branch": "pin-bump-shared-ci",
+            "title": "ci: bump shared-ci-actions pin to {latest}",
+            "body": "Weekly pin bump: shared-ci-actions {latest} replaces the {current} pin in every workflow. Not auto-merged: same CI + review gate as a Dependabot PR."
+          },
+          {
+            "name": "skill-tag",
+            "upstream": "openSUSE/openSUSE-packaging-skill",
+            "current-command": "grep -oP '^ARG PACKAGING_SKILL_TAG=\\K.*' Dockerfile",
+            "update-command": "set -euo pipefail\nlatest_esc=$(printf '%s' \"$LATEST\" | sed 's/[.[\\*^$]/\\\\&/g')\ncurrent_esc=$(printf '%s' \"$CURRENT\" | sed 's/[.[\\*^$]/\\\\&/g')\nsed -i \"s/^ARG PACKAGING_SKILL_TAG=${current_esc}$/ARG PACKAGING_SKILL_TAG=${LATEST}/\" Dockerfile\nsed -i \"s/^ARG PACKAGING_SKILL_SHA=[0-9a-f]*$/ARG PACKAGING_SKILL_SHA=${SHA}/\" Dockerfile\nsed -i \"s|tag ${current_esc} of openSUSE/openSUSE-packaging-skill|tag ${LATEST} of openSUSE/openSUSE-packaging-skill|g\" README.md docs/runbook.md\nsed -i \"s|(fetched at build time, tag ${current_esc})|(fetched at build time, tag ${LATEST})|\" docs/runbook.md\ngrep -q \"^ARG PACKAGING_SKILL_TAG=${latest_esc}$\" Dockerfile\ngrep -q \"^ARG PACKAGING_SKILL_SHA=${SHA}$\" Dockerfile\ngrep -F -q \"tag ${LATEST} of openSUSE/openSUSE-packaging-skill\" README.md\ngrep -F -q \"tag ${LATEST} of openSUSE/openSUSE-packaging-skill\" docs/runbook.md\ngrep -F -q \"(fetched at build time, tag ${LATEST})\" docs/runbook.md\n",
+            "paths": "Dockerfile\nREADME.md\ndocs/runbook.md",
+            "branch": "skill-tag-bump",
+            "title": "chore: bump opensuse-packaging-skill to {latest}",
+            "body": "New tagged release {latest} of openSUSE/openSUSE-packaging-skill."
+          }
+        ]
+      bump-command: bash scripts/tool-pin-bump.sh
+    secrets:
+      automation-token: ${{ secrets.SKILL_TAG_BUMP_PAT }}

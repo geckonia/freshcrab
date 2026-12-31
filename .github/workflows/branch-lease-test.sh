@@ -2,14 +2,16 @@
 # The grep patterns below are literal workflow text: no
 # expansion wanted.
 # shellcheck disable=SC2016
-# Tests for the explicit branch lease in tool-pin-bump.yml, the
-# in-repo automation workflow that reuses a branch.
-# lockfile-refresh.yml delegates to the shared lockfile-refresh
-# action, which leases its branch delete and update there.
+# Tests for the explicit branch lease in
+# scripts/tool-pin-bump.sh, the in-repo automation the
+# maintenance workflow's command-bump job runs. The
+# lockfile-refresh job delegates to the shared
+# lockfile-refresh action, which leases its branch delete
+# and update there.
 # Run: bash .github/workflows/branch-lease-test.sh
 # (also run in the `test` job in .github/workflows/test.yml).
 #
-# Both workflows verify the reused branch's diff, reset to the
+# Both verify the reused branch's diff, reset to the
 # default branch, spend time computing (registry lookups / cargo
 # update), then either force-push the recomputed branch or, on the
 # no-op path, delete the stale branch. A push landing after the
@@ -18,15 +20,14 @@
 # make the delete (and the update) fail closed, never be removed
 # or overwritten unchecked.
 #
-# The workflow assertions pin that shape in the YAML; the bare-repo
+# The assertions pin that shape in the script; the bare-repo
 # cases then prove the lease form used there really rejects a
 # moved branch and still deletes an unmoved one.
 set -euo pipefail
 
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
-workflow=tool-pin-bump
-file=".github/workflows/${workflow}.yml"
+file="scripts/tool-pin-bump.sh"
 grep -Fq 'verified_sha=$(git rev-parse HEAD)' "${file}" \
   || fail "${file}: verified SHA is not saved before reset"
 grep -Fq 'git push --force-with-lease="refs/heads/${branch}:${verified_sha}" origin --delete "${branch}"' "${file}" \

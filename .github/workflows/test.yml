@@ -5,9 +5,9 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
-  # Manual dispatch for ad-hoc runs. The skill-tag-bump job
-  # opens its PRs with a PAT, so the PR triggers the suite
-  # itself — see skill-tag-bump.yml.
+  # Manual dispatch for ad-hoc runs. The maintenance
+  # pin-bump job opens its PRs with a PAT, so the PR
+  # triggers the suite itself — see maintenance.yml.
   workflow_dispatch:
 
 permissions:
@@ -72,8 +72,8 @@ jobs:
       # suite.
       - name: Run the tool-pin check tests
         run: python3 scripts/check-tool-pins-test.py
-      # The shared-ci pin-bump commands are Python embedded in
-      # pin-bump.yml, not Rust: their fixture tests run here too
+      # The shared-ci pin-bump commands are Python named in
+      # maintenance.yml, not Rust: their fixture tests run here too
       # so a stale-checkout or unrewritten-pin regression fails
       # fast instead of on the weekly bump run.
       - name: Run the shared-ci pin-bump tests

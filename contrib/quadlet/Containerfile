@@ -40,8 +40,9 @@
 # would freeze a rolling snapshot and rot). The runtime stage
 # is openSUSE BCI minimal (bci-micro lacks libgcc_s, which the
 # binaries link): far less surface than full Tumbleweed, and
-# digest-pinned with tool-pin-bump bumping moved digests and
-# freshness failing on a stale one (scripts/check-tool-pins.py).
+# digest-pinned with the maintenance tool-pin bump bumping
+# moved digests and freshness failing on a stale one
+# (scripts/check-tool-pins.py).
 FROM registry.opensuse.org/opensuse/tumbleweed:latest AS build
 RUN zypper --non-interactive refresh && \
     zypper --non-interactive install --allow-downgrade --no-recommends cargo cmake rust git-core openssh-clients \

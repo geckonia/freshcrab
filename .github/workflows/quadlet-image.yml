@@ -2,7 +2,8 @@
 # signing, the ssh-add agent probe, ssh config resolution,
 # both ssh helpers, the git https transport helper, and a
 # local git clone/commit/push
-# in the final image. A runtime digest bump (tool-pin-bump) or
+# in the final image. A runtime digest bump (maintenance
+# tool-pin bump) or
 # Containerfile change must prove the shipped image starts, can
 # sign (geectl Signature auth shells out to ssh-keygen and
 # ssh-add), and can run the daemon-side working-copy write

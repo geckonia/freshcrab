@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared-ci pin parser for the weekly pin-bump workflow.
+"""Shared-ci pin parser for the maintenance workflow's pin-bump job.
 
 Both pin-bump commands run this script so detection (``current``)
 and rewriting (``update``) share one parser: a pin shape one
