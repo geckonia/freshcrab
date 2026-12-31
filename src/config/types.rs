@@ -175,7 +175,10 @@ impl TrustMode {
             "agent" => Ok(TrustMode::Agent),
             "audit" => Ok(TrustMode::Audit),
             "human" => Ok(TrustMode::Human),
-            other => Err(format!("expected agent, audit, or human, got {other:?}")),
+            other => Err(format!(
+                "expected agent, audit, or human, got {:?}",
+                shown_config_label(other)
+            )),
         }
     }
 

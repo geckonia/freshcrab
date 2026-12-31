@@ -5115,6 +5115,14 @@ fn trust_unknown_value_surface_and_agent_refusals_fail_load() {
     assert!(err.0.contains("escalate-only"), "{err}");
     let err = load_config_text("trust:\n  decide: agent\n").unwrap_err();
     assert!(err.0.contains("human-only"), "{err}");
+    // A per-host key spelling pasted as the value redacts
+    // like every other config diagnostic; a plain typo
+    // still names itself.
+    let err = load_config_text("trust:\n  review: github_repos_SECRET\n").unwrap_err();
+    assert!(err.0.contains("github_repos_<redacted>"), "{err}");
+    assert!(!err.0.contains("SECRET"), "{err}");
+    let err = load_config_text("trust:\n  review: sometimes\n").unwrap_err();
+    assert!(err.0.contains("sometimes"), "{err}");
 }
 
 #[test]
