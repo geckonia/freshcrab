@@ -60,7 +60,8 @@ check("behind", pins.pin_action("0.4.1", "0.4.2") == "bump")
 check("ahead", pins.pin_action("0.4.7", "0.1.0") == "ahead")
 check("equal", pins.pin_action("1.3.3", "1.3.3") == "ok")
 check("width", pins.pin_action("1.3", "1.3.1") == "bump")
-check("width-equal", pins.pin_action("1.3.0", "1.3") == "ok")
+check("width-equal spelling", pins.pin_action("1.3.0", "1.3") == "spelling")
+check("width-equal spelling reverse", pins.pin_action("2.0", "2.0.0") == "spelling")
 check("prerelease unknown", pins.pin_action("1.0rc1", "1.0") == "unknown")
 check("epoch unknown", pins.pin_action("1:1.0", "2.0") == "unknown")
 
@@ -124,6 +125,7 @@ def run_fix(
     htmx_version="2.0.11",
     htmx_content=None,
     htmx_tamper=None,
+    htmx_mutate=None,
 ):
     """Run main(mode) against fixtures.
 
@@ -150,6 +152,8 @@ def run_fix(
             ui_a11y_path.chmod(0o755)
         docker_path.chmod(0o640)
         write_htmx_fixtures(root, htmx_version, htmx_content)
+        if htmx_mutate is not None:
+            htmx_mutate(root)
         if htmx_tamper is not None:
             vendored = (
                 root
@@ -334,6 +338,145 @@ rc, *_ = run_fix(
     current, htmx_content='var htmx={version:"2.0.10"};\n'
 )
 check("renamed old htmx fails closed", rc == 1, f"rc={rc}")
+
+# Structural htmx checks, exercised from incomplete
+# fixtures: a missing or duplicate hash pin, an absent
+# or empty licence or vendored script, and a mismatched
+# include path each fail naming the structural defect,
+# never a registry verdict. An unreadable webui.rs
+# reports the read failure alone, with no misleading
+# missing-pin error beside it.
+def _webui(root):
+    return root / "crates/freshcrab-ui/src/webui.rs"
+
+
+def _assets(root):
+    return root / "crates/freshcrab-ui/assets"
+
+
+def _edit_webui(transform):
+    def mutate(root):
+        path = _webui(root)
+        path.write_text(transform(path.read_text()))
+
+    return mutate
+
+
+for label, mutate, needle in (
+    (
+        "missing HTMX_SHA256",
+        _edit_webui(
+            lambda text: "\n".join(
+                line
+                for line in text.splitlines()
+                if "HTMX_SHA256" not in line
+                and not line.strip().startswith('"')
+            )
+            + "\n"
+        ),
+        "expected exactly one HTMX_SHA256 pin in webui.rs, found 0",
+    ),
+    (
+        "duplicate HTMX_SHA256",
+        _edit_webui(
+            lambda text: text
+            + 'pub const HTMX_SHA256: &str =\n    "'
+            + "0" * 64
+            + '";\n'
+        ),
+        "expected exactly one HTMX_SHA256 pin in webui.rs, found 2",
+    ),
+    (
+        "missing HTMX_VERSION",
+        _edit_webui(
+            lambda text: text.replace(
+                'pub const HTMX_VERSION: &str = "2.0.11";\n', ""
+            )
+        ),
+        "expected exactly one HTMX_VERSION pin in webui.rs, found 0",
+    ),
+    (
+        "duplicate HTMX_VERSION",
+        _edit_webui(
+            lambda text: text
+            + 'pub const HTMX_VERSION: &str = "2.0.11";\n'
+        ),
+        "expected exactly one HTMX_VERSION pin in webui.rs, found 2",
+    ),
+    (
+        "mismatched htmx include path",
+        _edit_webui(
+            lambda text: text.replace(
+                "htmx-2.0.11.min.js", "htmx-2.0.10.min.js"
+            )
+        ),
+        "does not include the vendored htmx-2.0.11.min.js",
+    ),
+    (
+        "absent htmx licence",
+        lambda root: (_assets(root) / "htmx-LICENSE").unlink(),
+        "htmx-LICENSE missing or empty beside the vendored file",
+    ),
+    (
+        "empty htmx licence",
+        lambda root: (_assets(root) / "htmx-LICENSE").write_text(""),
+        "htmx-LICENSE missing or empty beside the vendored file",
+    ),
+    (
+        "absent vendored htmx script",
+        lambda root: (_assets(root) / "htmx-2.0.11.min.js").unlink(),
+        "vendored file htmx-2.0.11.min.js missing or empty",
+    ),
+    (
+        "empty vendored htmx script",
+        lambda root: (_assets(root) / "htmx-2.0.11.min.js").write_text(""),
+        "vendored file htmx-2.0.11.min.js missing or empty",
+    ),
+):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        rc, *_ = run_fix(current, htmx_mutate=mutate)
+    check(f"{label} fails closed", rc == 1, f"rc={rc}")
+    check(
+        f"{label} named",
+        needle in out.getvalue(),
+        out.getvalue(),
+    )
+
+out = io.StringIO()
+with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+    rc, *_ = run_fix(
+        current, htmx_mutate=lambda root: _webui(root).unlink()
+    )
+check("unreadable webui.rs fails closed", rc == 1, f"rc={rc}")
+check(
+    "unreadable webui.rs names the read failure alone",
+    "cannot read webui.rs" in out.getvalue()
+    and "HTMX_VERSION pin" not in out.getvalue(),
+    out.getvalue(),
+)
+
+# Width-equal htmx spelling (2.0 pinned, 2.0.0 latest,
+# and the reverse) is a spelling mismatch, never a
+# vendor-the-new-release stale verdict.
+for pinned, latest in (("2.0", "2.0.0"), ("2.0.0", "2.0")):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        rc, *_ = run_fix(
+            dict(current, **{"htmx.org": latest}),
+            htmx_version=pinned,
+        )
+    check(
+        f"width-equal htmx {pinned} vs {latest} fails closed",
+        rc == 1,
+        f"rc={rc}",
+    )
+    check(
+        f"width-equal htmx {pinned} vs {latest} is spelling",
+        "orders equal" in out.getvalue()
+        and "vendor the new release" not in out.getvalue(),
+        out.getvalue(),
+    )
 
 # A hard failure (unorderable version) writes nothing at all, even
 # though another pin was bumpable: no partial bump reaches a PR.

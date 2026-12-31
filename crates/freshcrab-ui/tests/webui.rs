@@ -5826,6 +5826,38 @@ fn flow_needs_you_liveness_fragments_and_js_off() {
         .find("pending.get(target).push(state)")
         .expect("pending queue push");
     assert!(guard < queue, "shouldSwap guard must precede capture");
+    // Cancelling a bulk decision clears nothing: the
+    // results list is emptied only after confirmation
+    // (the empty-selection branch clears separately,
+    // before it). The last replaceChildren in the bulk
+    // handler follows the confirm.
+    let bulk_confirm = islands
+        .find("if (!window.confirm(button.textContent.trim()")
+        .expect("bulk confirm");
+    let bulk_clear = islands[bulk_confirm..]
+        .find("results.replaceChildren()")
+        .map(|at| bulk_confirm + at)
+        .expect("bulk clear after confirm");
+    assert!(bulk_confirm < bulk_clear, "clear must follow confirm");
+    // A dead liveness stream marks the page stale instead
+    // of leaving the count and rows looking live: the
+    // terminal CLOSED state and five consecutive errors
+    // both recover, an authorization refusal is probed
+    // and never retried, capacity/network recovery is
+    // bounded, and only a liveness event clears the mark.
+    for needle in [
+        "source.readyState === EventSource.CLOSED",
+        "errors >= 5",
+        "Live updates disconnected",
+        "Reload now",
+        "classList.remove(\"visually-hidden\")",
+        "classList.add(\"visually-hidden\")",
+        "response.status === 401 || response.status === 403",
+        "MAX_RECONNECTS = 6",
+        "window.fetch(\"/fragments/needs-you\"",
+    ] {
+        assert!(islands.contains(needle), "islands missing {needle}");
+    }
     // No inline handlers and no boosted navigation: every
     // enhanced action keeps its plain link or form.
     for handler in [" onclick=", " onload=", "data-hx-boost", " hx-boost"] {
@@ -5865,6 +5897,38 @@ fn flow_needs_you_liveness_fragments_and_js_off() {
     let mut post = get("/fragments/needs-you");
     post.method = "POST".to_string();
     assert_eq!(route_test(&post, &snapshot, &config).status, 405);
+}
+
+#[test]
+fn liveness_fingerprint_moves_with_waiting_since() {
+    // A single blocked entry whose stored timestamp alone
+    // changes renders a different "since" and duration
+    // start: the fingerprint must move or the stream
+    // skips the refresh. The stored timestamp, not the
+    // ticking duration, is what fingerprints.
+    let config = canned_config();
+    let fingerprint = |updated_at: &str| {
+        let mut snapshot = flow_snapshot();
+        snapshot.reviews = vec![flow_escalated("obs:2", updated_at, &"b".repeat(64))];
+        let dashboard = dashboard_for(&snapshot, &canned_budget());
+        let state = state_dto(
+            &dashboard,
+            &config,
+            None,
+            &mut ScanCache::default(),
+            None,
+            None,
+            false,
+        );
+        freshcrab_ui::webui::liveness_payload(&state)
+    };
+    let (count, before) = fingerprint("250");
+    let (count_after, after) = fingerprint("999999");
+    assert_eq!(count, 1);
+    assert_eq!(count_after, 1);
+    assert_ne!(before, after, "waiting_since must fingerprint");
+    // Unchanged state fingerprints identically: no ticking.
+    assert_eq!(fingerprint("250").1, before);
 }
 
 #[test]

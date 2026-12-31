@@ -145,8 +145,13 @@ def version_key(version):
 def pin_action(pinned, current):
     """Classify a pin against its registry latest.
 
-    Returns "ok" (equal), "bump" (behind), "ahead" (newer than
-    the registry latest), or "unknown" (unorderable shape).
+    Returns "ok" (spelled exactly as the registry spells
+    it), "spelling" (orders equal at a different width,
+    e.g. 2.0 against 2.0.0: a different release name, not
+    a bump or a downgrade), "bump" (behind), "ahead"
+    (newer than the registry latest), or "unknown"
+    (unorderable shape). Callers report "spelling"
+    separately; it is never "ok".
     """
     if pinned == current:
         return "ok"
@@ -157,7 +162,7 @@ def pin_action(pinned, current):
     pinned_key += (0,) * (width - len(pinned_key))
     current_key += (0,) * (width - len(current_key))
     if pinned_key == current_key:
-        return "ok"
+        return "spelling"
     return "bump" if pinned_key < current_key else "ahead"
 
 
@@ -571,7 +576,7 @@ def main(argv=None):
             )
             continue
         action = pin_action(pinned, current)
-        if action == "ok" and pinned != current:
+        if action == "spelling":
             # Width-equal (0.4.2.0 vs 0.4.2) orders equal but
             # names a different release than the registry latest.
             failures.append(
@@ -681,7 +686,7 @@ def main(argv=None):
             )
             continue
         action = pin_action(bare(pinned), current)
-        if action == "ok" and bare(pinned) != current:
+        if action == "spelling":
             failures.append(
                 f"{label}: {var}={pinned} orders equal to registry"
                 f" latest {current} but is not spelled as it;"
@@ -737,12 +742,21 @@ def main(argv=None):
     try:
         webui_text = webui_path.read_text()
     except OSError as error:
+        # The read failure is the failure: parsing the
+        # empty fallback would add a misleading missing-pin
+        # error beside it.
         failures.append(f"{htmx_label}: cannot read webui.rs: {error}")
-        webui_text = ""
-    htmx_pins = re.findall(
-        r'(?m)^pub const HTMX_VERSION: &str = "([^"]+)";$', webui_text
+        webui_text = None
+    htmx_pins = (
+        re.findall(
+            r'(?m)^pub const HTMX_VERSION: &str = "([^"]+)";$', webui_text
+        )
+        if webui_text is not None
+        else None
     )
-    if len(htmx_pins) != 1:
+    if htmx_pins is None:
+        pass  # the read failure above already names it
+    elif len(htmx_pins) != 1:
         failures.append(
             f"{htmx_label}: expected exactly one HTMX_VERSION pin"
             f" in webui.rs, found {len(htmx_pins)}"
@@ -791,6 +805,22 @@ def main(argv=None):
                     print(
                         f"ok: {htmx_label} pinned {pinned},"
                         f" registry latest {current}"
+                    )
+                elif pin_action(pinned, current) == "spelling":
+                    # Width-equal (2.0 against 2.0.0) orders
+                    # equal but names a different release:
+                    # report the spelling, never vendor a
+                    # supposedly new release.
+                    print(
+                        f"STALE: {htmx_label} pinned {pinned},"
+                        f" registry latest {current}"
+                    )
+                    failures.append(
+                        f"{htmx_label}: pinned {pinned} orders equal"
+                        f" to registry latest {current} but is not"
+                        " spelled as it; spell the pin exactly as"
+                        " the registry does (file, licence,"
+                        " HTMX_VERSION together)"
                     )
                 elif pin_action(pinned, current) == "ahead":
                     # Ahead of the registry: never suggest

@@ -64,7 +64,8 @@ every item's outcome on its own line: recorded, not
 recorded with the refusal detail, or unknown when the
 daemon is unreachable. Any failure keeps the page and the
 failure list instead of reloading over them; full success
-reloads.
+reloads. Cancelling a bulk decision posts nothing and
+keeps the previous outcomes listed.
 
 ## Exit
 
@@ -102,7 +103,13 @@ inside a swapped fragment survive the swap, and the
 needs-you swap is held back while a bulk decision loop
 is in flight, so a refresh can neither erase a partial
 failure's per-item outcomes nor re-enable its buttons
-mid-flight. Keyboard navigation
+mid-flight. A dead stream (a terminal HTTP error such
+as the connection cap, or repeated errors) marks the
+page stale in a visible status line with a reload
+action instead of leaving the count and rows looking
+live; recovery reconnects a bounded number of times
+with backoff when the session is still authorized, and
+never retries an authorization refusal. Keyboard navigation
 (`j`/`k` move, `Enter` open, `a`/`d` decide with confirm,
 `e` edit) enhances the same server markup.
 
@@ -126,7 +133,8 @@ empty-under-warning not-all-clear),
 `flow_held_escalated_sections_and_counts_agree`,
 `flow_trust_strip_holding_matches_blocked_item_action`,
 `flow_bulk_partial_failure_surfaces_per_item`,
-`flow_needs_you_liveness_fragments_and_js_off`, and
+`flow_needs_you_liveness_fragments_and_js_off`,
+`liveness_fingerprint_moves_with_waiting_since`, and
 `flow_legacy_tab_ids_land_on_sane_pages` in
 `crates/freshcrab-ui/tests/webui.rs`. The bulk flow test
 pins the bulk island's per-item outcome lines and its
