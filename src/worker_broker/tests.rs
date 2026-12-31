@@ -963,6 +963,33 @@ fn gate_stamp_identity_authorizes_only_a_tree_key_and_a_stamped_fork() {
 }
 
 #[test]
+fn executor_source_files_returns_the_unexpanded_srcmd5() {
+    // build-display binds to the unexpanded srcmd5; the
+    // broker returns it so workers never parse checkout
+    // internals for the committed revision.
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let srcmd5 = "a".repeat(32);
+    let spec_md5 = "f".repeat(32);
+    let body = format!(
+        "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{srcmd5}\"><entry name=\"foo.spec\" md5=\"{spec_md5}\" size=\"100\" mtime=\"1700000000\"/></directory>"
+    );
+    let base = "https://api.opensuse.org/source/home:me:branches:foo-2.0/foo";
+    let http = crate::http::FakeHttpClient::new().with(base, &body);
+    let mut ops = GeectlBrokerOps::new(dir.path().to_path_buf());
+    let result = execute_broker(
+        &mut ops,
+        &scope(),
+        &http,
+        &BrokerOp::SourceFiles {
+            project: ScopeProject::Branch,
+        },
+    )
+    .unwrap();
+    assert_eq!(result["srcmd5"], srcmd5);
+    assert_eq!(result["files"][0]["name"], "foo.spec");
+}
+
+#[test]
 fn executor_gate_stamp_identity_captures_the_stamped_branch() {
     // The OBS capture reads the stamped branch
     // project/package bracketed daemon-side and returns
