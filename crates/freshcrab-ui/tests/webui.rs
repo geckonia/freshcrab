@@ -5458,3 +5458,363 @@ fn unknown_waiting_since_rejects_impossible_dates_and_reads_fractional() {
     assert!(html.contains("waiting (start unknown)"), "{html}");
     assert_eq!(html.matches("waiting (start unknown)").count(), 1, "{html}");
 }
+
+// Conceptual flow tests: the decision cockpit as a human
+// walks it, at server-rendered DOM level. Each test drives
+// the rendered pages in sequence — home, item, decision,
+// next — over snapshot states the daemon publishes.
+
+fn flow_snapshot() -> QueueSnapshot {
+    let mut snapshot = canned_snapshot();
+    snapshot.entries.clear();
+    snapshot.reviews.clear();
+    snapshot.batches.clear();
+    snapshot.unknown_items.clear();
+    snapshot.incoming.clear();
+    snapshot.incoming_total = 0;
+    snapshot
+}
+
+fn flow_escalated(reference: &str, updated_at: &str, revision: &str) -> ReviewRecord {
+    let mut record = test_record(reference, "default");
+    record.status = "escalated".to_string();
+    record.escalation_reason = Some("needs a human".to_string());
+    record.escalation_revision = Some(revision.to_string());
+    record.updated_at = updated_at.to_string();
+    record
+}
+
+fn flow_incoming(
+    key: &str,
+    reference: &str,
+    first_seen_unix: u64,
+) -> freshcrab::review_queue::IncomingEscalation {
+    freshcrab::review_queue::IncomingEscalation {
+        key: key.to_string(),
+        instance: "default".to_string(),
+        instance_url: "https://api.opensuse.org".to_string(),
+        kind: "comment".to_string(),
+        request_id: Some(1407906),
+        reference: reference.to_string(),
+        title: "fix thing".to_string(),
+        author: "reviewer".to_string(),
+        summary: "reviewer commented: please rebase".to_string(),
+        proposed_action: "Reply on the request.".to_string(),
+        first_seen_unix,
+        external_url: None,
+        notified: false,
+        evidence: Vec::new(),
+    }
+}
+
+fn flow_prepared(reference: &str, updated_at: &str) -> ReviewRecord {
+    let mut record = test_record(reference, "default");
+    record.updated_at = updated_at.to_string();
+    record.prepared_action = Some(freshcrab::review_queue::PreparedReviewAction {
+        kind: "comment".to_string(),
+        body: "prepared exact body".to_string(),
+        fingerprint: "fp".to_string(),
+        revision: "rev-flow".to_string(),
+        state: "pending".to_string(),
+        evidence: vec!["rule: checks-failed".to_string()],
+        created_at: String::new(),
+        grace_tier: None,
+        grace_days: None,
+        edited: false,
+        approved_at: None,
+        approver: None,
+    });
+    record
+}
+
+/// The needs-you row links in rendered order, unescaped to
+/// request paths.
+fn needs_you_hrefs(html: &str) -> Vec<String> {
+    html.split("data-needs-you-item>")
+        .skip(1)
+        .filter_map(|row| {
+            row.split("href=\"")
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .map(|href| href.replace("&amp;", "&"))
+        })
+        .collect()
+}
+
+fn home_count(html: &str) -> usize {
+    html.split("data-needs-you-count>")
+        .nth(1)
+        .and_then(|rest| rest.split('<').next())
+        .and_then(|count| count.parse().ok())
+        .expect("home count renders")
+}
+
+#[test]
+fn flow_needs_you_open_item_decide_and_next_advances() {
+    // (a) Home list -> open the first item -> the decision
+    // form is present and outcome-labelled -> the recorded
+    // decision (record terminal, as record_human_decision
+    // leaves it) removes the item from needs-you and the
+    // next item becomes the first row.
+    let mut snapshot = flow_snapshot();
+    snapshot.reviews = vec![
+        flow_escalated("obs:2", "250", &"b".repeat(64)),
+        flow_escalated("obs:9", "260", &"c".repeat(64)),
+    ];
+    let config = canned_config();
+    let home = route_test(&get("/"), &snapshot, &config).body;
+    assert_eq!(home_count(&home), 2, "{home}");
+    let hrefs = needs_you_hrefs(&home);
+    assert_eq!(hrefs.len(), 2, "{home}");
+    assert!(hrefs[0].contains("ref=obs%3A2"), "{hrefs:?}");
+    assert!(hrefs[1].contains("ref=obs%3A9"), "{hrefs:?}");
+
+    let item = route_test(&get(&hrefs[0]), &snapshot, &config).body;
+    assert!(
+        item.contains("data-decide=\"/api/review-decide\""),
+        "{item}"
+    );
+    for label in [
+        "Approve — record locally, no forge write",
+        "Decline — record locally, no forge write",
+        "Dismiss — remove from queue locally, no forge write",
+        "Record decision locally (no forge write)",
+    ] {
+        assert!(item.contains(label), "missing {label}: {item}");
+    }
+    // The next-item link advances to the second row.
+    let next = item
+        .split("data-next-item href=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("next item link renders")
+        .replace("&amp;", "&");
+    assert_eq!(next, hrefs[1], "{item}");
+
+    // The decision lands: the record is terminal with the
+    // decision recorded, and the home no longer lists it.
+    snapshot.reviews[0].status = "terminal".to_string();
+    snapshot.reviews[0].human_decision = Some("dismissed".to_string());
+    let home = route_test(&get("/"), &snapshot, &config).body;
+    assert_eq!(home_count(&home), 1, "{home}");
+    let hrefs = needs_you_hrefs(&home);
+    assert_eq!(hrefs.len(), 1, "{home}");
+    assert!(hrefs[0].contains("ref=obs%3A9"), "{hrefs:?}");
+    assert!(!home.contains("obs:2"), "decided item leaves: {home}");
+}
+
+#[test]
+fn flow_empty_needs_you_state() {
+    // (b) Nothing awaiting a decision: the home says so,
+    // carries no list or bulk bar, and the count is zero.
+    let mut snapshot = flow_snapshot();
+    snapshot.snapshot_at = now_unix();
+    snapshot.incoming_last_poll_unix = now_unix();
+    snapshot.incoming_arms_scanned = 1;
+    let config = canned_config();
+    let home = route_test(&get("/"), &snapshot, &config).body;
+    assert_eq!(home_count(&home), 0, "{home}");
+    assert!(home.contains("Nothing needs you"), "{home}");
+    assert!(!home.contains("data-needs-you-item"), "{home}");
+    assert!(!home.contains("data-bulk-decision"), "{home}");
+    // With a healthy banner and a known instance scan the
+    // empty home is an all-clear, stated as one.
+    let present = HashSet::from(["default".to_string()]);
+    let home = freshcrab_ui::webui::render_dashboard(
+        &snapshot,
+        &canned_panel(&snapshot, &config),
+        &config,
+        &ListQuery::default(),
+        Some(&present),
+        &CycleStatus::default(),
+        None,
+        &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        true,
+        "",
+        true,
+        None,
+        &[],
+    );
+    assert_eq!(home_count(&home), 0, "{home}");
+    assert!(
+        home.contains("Nothing needs you. The queue is handling itself."),
+        "{home}"
+    );
+}
+
+#[test]
+fn flow_held_escalated_sections_and_counts_agree() {
+    // (c) Held and escalated sections are reachable, and
+    // the home count, the escalated header count, and the
+    // queue Needs-you preset count name the same set when
+    // the awaiting work is one escalated record, one
+    // incoming escalation, and one prepared action.
+    let mut snapshot = flow_snapshot();
+    snapshot.reviews = vec![
+        flow_escalated("obs:2", "250", &"b".repeat(64)),
+        flow_prepared("obs:7", "270"),
+    ];
+    snapshot.incoming = vec![flow_incoming("k1", "obs:1407906", 280)];
+    snapshot.incoming_total = 1;
+    let config = canned_config();
+
+    let home = route_test(&get("/"), &snapshot, &config).body;
+    assert_eq!(home_count(&home), 3, "{home}");
+    assert_eq!(needs_you_hrefs(&home).len(), 3, "{home}");
+
+    let escalated = route_test(&get("/?tab=escalated"), &snapshot, &config).body;
+    assert!(escalated.contains("Escalated (3)"), "{escalated}");
+    assert!(escalated.contains("obs:1407906"), "{escalated}");
+    assert!(
+        escalated.contains("prepared comment (pending) awaiting human approval"),
+        "{escalated}"
+    );
+
+    let held = route_test(&get("/?tab=held"), &snapshot, &config).body;
+    assert!(held.contains("Held items (0)"), "{held}");
+    assert!(held.contains("No held items."), "{held}");
+
+    let queue = route_test(&get("/?tab=queue"), &snapshot, &config).body;
+    let preset = queue
+        .split("Needs you</span> <strong>")
+        .nth(1)
+        .and_then(|rest| rest.split('<').next())
+        .expect("queue preset count renders");
+    assert_eq!(preset, "3", "{queue}");
+}
+
+#[test]
+fn flow_trust_strip_holding_matches_blocked_item_action() {
+    // (d) Audit review trust: the strip marks review
+    // holding, and the item page carries the blocked
+    // prepared action awaiting the click. Human incoming
+    // trust: the strip marks incoming holding, and the
+    // incoming item page offers the forge action with no
+    // local decision form.
+    let mut snapshot = flow_snapshot();
+    snapshot.reviews = vec![flow_prepared("obs:7", "270")];
+    snapshot.incoming = vec![flow_incoming("k1", "obs:1407906", 280)];
+    snapshot.incoming_total = 1;
+    let mut config = canned_config();
+    config.trust.review = freshcrab::config::TrustMode::Audit;
+    config.trust.incoming = freshcrab::config::TrustMode::Human;
+
+    let home = route_test(&get("/"), &snapshot, &config).body;
+    let strip = home
+        .split("id=\"trust-strip\"")
+        .nth(1)
+        .and_then(|rest| rest.split("</p>").next())
+        .expect("trust strip renders");
+    assert!(
+        strip.contains("review <strong>audit</strong> <mark>holding</mark>"),
+        "{strip}"
+    );
+    assert!(
+        strip.contains("incoming <strong>human</strong> <mark>holding</mark>"),
+        "{strip}"
+    );
+
+    let hrefs = needs_you_hrefs(&home);
+    let prepared_href = hrefs
+        .iter()
+        .find(|href| href.contains("ref=obs%3A7"))
+        .expect("prepared row links its item page");
+    let item = route_test(&get(prepared_href), &snapshot, &config).body;
+    assert!(item.contains("Approve prepared comment?"), "{item}");
+    assert!(item.contains("Prepared action (audit trust)"), "{item}");
+    assert!(item.contains("nothing has been posted"), "{item}");
+    assert!(
+        item.contains("data-prepared=\"/api/prepared-action\""),
+        "{item}"
+    );
+    assert!(item.contains("Approve prepared action"), "{item}");
+
+    let incoming_href = hrefs
+        .iter()
+        .find(|href| href.contains("kind=incoming"))
+        .expect("incoming row links its item page");
+    let item = route_test(&get(incoming_href), &snapshot, &config).body;
+    assert!(item.contains("Reply on the request."), "{item}");
+    assert!(item.contains("Incoming trust is human"), "{item}");
+    assert!(item.contains("Act on the forge"), "{item}");
+    assert!(!item.contains("data-decide="), "no invented form: {item}");
+    assert!(!item.contains("<form"), "no invented form: {item}");
+}
+
+#[test]
+fn flow_bulk_partial_failure_surfaces_per_item() {
+    // (e) Bulk decisions bind each checkbox to its revision
+    // and the bulk script reports every item's outcome: a
+    // recorded item, a refused item, and an unreachable
+    // daemon each get their own result line, and any
+    // failure keeps the page (and the failure list) instead
+    // of reloading over it.
+    let mut snapshot = flow_snapshot();
+    snapshot.reviews = vec![
+        flow_escalated("obs:2", "250", &"b".repeat(64)),
+        flow_escalated("obs:9", "260", &"c".repeat(64)),
+    ];
+    let config = canned_config();
+    let home = route_test(&get("/"), &snapshot, &config).body;
+    assert_eq!(
+        home.matches("data-bulk-item data-instance").count(),
+        2,
+        "{home}"
+    );
+    assert!(
+        home.contains(&format!(
+            "data-reference=\"obs:2\" data-decision-revision=\"{}\"",
+            "b".repeat(64)
+        )),
+        "{home}"
+    );
+    assert!(
+        home.contains(&format!(
+            "data-reference=\"obs:9\" data-decision-revision=\"{}\"",
+            "c".repeat(64)
+        )),
+        "{home}"
+    );
+    assert!(home.contains("data-bulk-results role=\"status\""), "{home}");
+    for outcome in [
+        ": recorded.",
+        ": not recorded (",
+        ": unknown — daemon unreachable, check before retrying.",
+        "if (!failed) window.location.reload();",
+    ] {
+        assert!(home.contains(outcome), "missing {outcome}: {home}");
+    }
+}
+
+#[test]
+fn flow_legacy_tab_ids_land_on_sane_pages() {
+    // (f) Every legacy nine-tab id lands on its section
+    // inside the four-tab layout; an unknown tab is the
+    // needs-you home.
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    for (legacy, tab, heading) in [
+        ("held", "queue", "Held items ("),
+        ("escalated", "queue", "Escalated ("),
+        ("parked", "queue", "Parked ("),
+        ("orphaned", "queue", "Orphaned ("),
+        ("in-progress", "queue", "In progress ("),
+        ("budget", "activity", "Activity &amp; budget"),
+        ("cycle", "system", "System"),
+        ("releaser", "system", "Trust &amp; roles"),
+    ] {
+        let html = route_test(&get(&format!("/?tab={legacy}")), &snapshot, &config).body;
+        assert!(
+            html.contains(&format!("tab={tab}\" aria-current=\"page\"")),
+            "legacy {legacy} lands on {tab}: {html}"
+        );
+        assert!(html.contains(heading), "legacy {legacy}: {html}");
+    }
+    let html = route_test(&get("/?tab=no-such-tab"), &snapshot, &config).body;
+    assert!(html.contains("Needs you ("), "{html}");
+    assert!(
+        html.contains("tab=needs-you\" aria-current=\"page\""),
+        "{html}"
+    );
+}
