@@ -24093,6 +24093,217 @@ fn ruleset_load_rejects_bad_files() {
 }
 
 #[test]
+fn ruleset_load_rejects_empty_condition_values() {
+    // Operators whose value has an empty shape refuse it
+    // (eq/ne take any scalar, empty string included): an
+    // empty needle matches everything, an empty membership
+    // list matches nothing, and either would silently
+    // misclassify instead of refusing.
+    for (path, op, value) in [
+        ("build.status", "contains", r#""""#),
+        ("build.status", "starts_with", r#""""#),
+        ("build.status", "in", "[]"),
+        ("build.status", "in", r#"[""]"#),
+        ("build.status", "in", "[null]"),
+        ("build.status", "contains_any", "[]"),
+        ("build.status", "contains_any", r#"[""]"#),
+        ("build.status", "contains_any", "[1]"),
+        ("diff.files", "any_basename_in", "[]"),
+        ("diff.files", "any_basename_in", r#"[""]"#),
+        ("diff.files", "any_ends_with", "[]"),
+        ("diff.files", "any_ends_with", r#"[""]"#),
+    ] {
+        let text = format!(
+            r#"{{"version": "1", "rules": [{{"name": "x", "when": [{{"path": "{path}", "op": "{op}", "value": {value}}}], "action": "hold", "message": "m"}}]}}"#
+        );
+        assert!(Ruleset::load_text(&text).is_err(), "{op} {value}");
+    }
+    // The non-empty shapes load.
+    for (path, op, value) in [
+        ("build.status", "contains", r#""green""#),
+        ("build.status", "starts_with", r#""all_""#),
+        ("build.status", "in", r#"["all_green", true, 1]"#),
+        ("build.status", "contains_any", r#"["green"]"#),
+        ("diff.files", "any_basename_in", r#"["foo.spec"]"#),
+        ("diff.files", "any_ends_with", r#"[".spec"]"#),
+    ] {
+        let text = format!(
+            r#"{{"version": "1", "rules": [{{"name": "x", "when": [{{"path": "{path}", "op": "{op}", "value": {value}}}], "action": "hold", "message": "m"}}]}}"#
+        );
+        assert!(Ruleset::load_text(&text).is_ok(), "{op} {value}");
+    }
+}
+
+#[test]
+fn classify_condition_operators_match_and_miss() {
+    // One hold rule per operator shape: a match reads the
+    // mid tier under the rule, a miss falls through to the
+    // human tier with no rule.
+    let verdict_for = |condition: &str, snapshot: &SignalSnapshot| {
+        let text = format!(
+            r#"{{"version": "1", "rules": [{{"name": "probe", "when": [{condition}], "action": "hold", "message": "m"}}]}}"#
+        );
+        classify(&Ruleset::load_text(&text).unwrap(), snapshot)
+    };
+    let base = base_snapshot();
+    let mut read_error = base_snapshot();
+    read_error.read_errors = vec!["boom".to_string()];
+    let mut no_version = base_snapshot();
+    no_version.diff.new_version = None;
+    let mut nested = base_snapshot();
+    nested.diff.files = vec!["sub/foo.spec".to_string()];
+    for (condition, snapshot, matches) in [
+        (r#"{"path": "read_errors", "op": "is_empty"}"#, &base, true),
+        (
+            r#"{"path": "read_errors", "op": "is_empty"}"#,
+            &read_error,
+            false,
+        ),
+        (
+            r#"{"path": "diff.new_version", "op": "is_empty"}"#,
+            &no_version,
+            true,
+        ),
+        (
+            r#"{"path": "read_errors", "op": "is_non_empty"}"#,
+            &base,
+            false,
+        ),
+        (
+            r#"{"path": "read_errors", "op": "is_non_empty"}"#,
+            &read_error,
+            true,
+        ),
+        (
+            r#"{"path": "build.status", "op": "eq", "value": "all_green"}"#,
+            &base,
+            true,
+        ),
+        (
+            r#"{"path": "build.status", "op": "eq", "value": "building"}"#,
+            &base,
+            false,
+        ),
+        (
+            r#"{"path": "diff.new_version", "op": "eq", "value": "2.0"}"#,
+            &no_version,
+            false,
+        ),
+        (
+            r#"{"path": "build.status", "op": "ne", "value": "building"}"#,
+            &base,
+            true,
+        ),
+        (
+            r#"{"path": "build.status", "op": "ne", "value": "all_green"}"#,
+            &base,
+            false,
+        ),
+        (
+            r#"{"path": "build.status", "op": "in", "value": ["building", "all_green"]}"#,
+            &base,
+            true,
+        ),
+        (
+            r#"{"path": "build.status", "op": "in", "value": ["building"]}"#,
+            &base,
+            false,
+        ),
+        (
+            r#"{"path": "package.is_excluded", "op": "in", "value": [false]}"#,
+            &base,
+            true,
+        ),
+        (
+            r#"{"path": "package.is_excluded", "op": "in", "value": [true]}"#,
+            &base,
+            false,
+        ),
+        // An array or null signal never matches `in`: the
+        // membership list holds scalars only.
+        (
+            r#"{"path": "diff.files", "op": "in", "value": ["foo.spec"]}"#,
+            &base,
+            false,
+        ),
+        (
+            r#"{"path": "diff.new_version", "op": "in", "value": ["2.0"]}"#,
+            &no_version,
+            false,
+        ),
+        (
+            r#"{"path": "build.status", "op": "contains", "value": "green"}"#,
+            &base,
+            true,
+        ),
+        (
+            r#"{"path": "build.status", "op": "contains", "value": "red"}"#,
+            &base,
+            false,
+        ),
+        (
+            r#"{"path": "diff.files", "op": "contains", "value": "foo.spec"}"#,
+            &base,
+            true,
+        ),
+        (
+            r#"{"path": "diff.files", "op": "contains", "value": "bar.spec"}"#,
+            &base,
+            false,
+        ),
+        (
+            r#"{"path": "build.status", "op": "contains_any", "value": ["red", "green"]}"#,
+            &base,
+            true,
+        ),
+        (
+            r#"{"path": "build.status", "op": "contains_any", "value": ["red"]}"#,
+            &base,
+            false,
+        ),
+        (
+            r#"{"path": "build.status", "op": "starts_with", "value": "all_"}"#,
+            &base,
+            true,
+        ),
+        (
+            r#"{"path": "build.status", "op": "starts_with", "value": "some_"}"#,
+            &base,
+            false,
+        ),
+        (
+            r#"{"path": "diff.files", "op": "any_basename_in", "value": ["foo.spec"]}"#,
+            &nested,
+            true,
+        ),
+        (
+            r#"{"path": "diff.files", "op": "any_basename_in", "value": ["bar.spec"]}"#,
+            &base,
+            false,
+        ),
+        (
+            r#"{"path": "diff.files", "op": "any_ends_with", "value": [".spec"]}"#,
+            &base,
+            true,
+        ),
+        (
+            r#"{"path": "diff.files", "op": "any_ends_with", "value": [".patch"]}"#,
+            &base,
+            false,
+        ),
+    ] {
+        let verdict = verdict_for(condition, snapshot);
+        if matches {
+            assert_eq!(verdict.tier, "mid", "{condition}: {verdict:?}");
+            assert_eq!(verdict.rule.as_deref(), Some("probe"), "{condition}");
+        } else {
+            assert_eq!(verdict.tier, "human", "{condition}: {verdict:?}");
+            assert_eq!(verdict.rule, None, "{condition}");
+        }
+    }
+}
+
+#[test]
 fn ruleset_shipped_file_loads() {
     let ruleset = shipped_ruleset();
     assert_eq!(ruleset.version, "8");
@@ -24922,6 +25133,23 @@ fn resolve_review_ruleset_path_prefers_explicit_then_cwd_then_config_dir() {
     // beside: the default stands.
     assert_eq!(
         resolve_review_ruleset_path_with(DEFAULT_REVIEW_RULESET_PATH, false, "config.yaml", false,),
+        DEFAULT_REVIEW_RULESET_PATH
+    );
+    // The wrapper reads the working directory itself: an
+    // explicit path stands as given, and the default stands
+    // whether or not the working directory carries the
+    // shipped ruleset (the fallback returns it unchanged
+    // when no config-sibling ruleset exists either).
+    assert_eq!(
+        resolve_review_ruleset_path("/elsewhere/rules.json", true, "config.yaml"),
+        "/elsewhere/rules.json"
+    );
+    assert_eq!(
+        resolve_review_ruleset_path(
+            DEFAULT_REVIEW_RULESET_PATH,
+            false,
+            "/nonexistent-dir/config.yaml",
+        ),
         DEFAULT_REVIEW_RULESET_PATH
     );
 }
