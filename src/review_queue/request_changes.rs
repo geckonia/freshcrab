@@ -1468,91 +1468,6 @@ pub(crate) fn select_fresh_approval<'a>(
         })
 }
 
-/// Replace the grace sentence in an (edited) prepared body
-/// with the canonical one for the validated tier/days, or
-/// append it when the edit dropped it: the posted promise
-/// and the seeded deadline cannot disagree.
-fn with_grace_sentence(body: &str, sentence: &str) -> String {
-    let mut replaced = false;
-    let mut lines: Vec<&str> = Vec::new();
-    for line in body.lines() {
-        if line.trim_start().starts_with("grace: the owner has") {
-            // First grace line becomes the canonical sentence;
-            // any duplicate an edit introduced drops.
-            if !replaced {
-                lines.push(sentence);
-                replaced = true;
-            }
-        } else {
-            lines.push(line);
-        }
-    }
-    if !replaced {
-        lines.push(sentence);
-    }
-    let mut out = lines.join("\n");
-    if body.ends_with('\n') {
-        out.push('\n');
-    }
-    out
-}
-
-/// Start trivial-fix grace periods on the records on one
-/// instance arm whose decided action is `accept-trivial`. Each
-/// record's verdict is re-derived from its snapshot and the
-/// ruleset: a record whose stored verdict no longer matches the
-/// re-derived one is stale (the ruleset changed since
-/// classification) and is skipped, never acted on. The pull
-/// request is re-read right before acting: only an Open request
-/// with the exact recorded binding gets a comment, so a head or
-/// base change or a close between classify and post produces a
-/// stale verdict, never a stale comment. The grace tier is
-/// resolved from the authority indexes
-/// (`maintainers(project, package)` and
-/// `project_maintainers(project)`): an expanded package login
-/// missing from the expanded project logins is the package tier
-/// (7 days), every expanded package login also an expanded
-/// project login with non-empty expanded project logins is the
-/// project tier (3 days), and empty expanded login lists are
-/// the factory tier (1 day); a failed maintainer read fails
-/// closed and the item is skipped. On Gitea the tier resolves
-/// from the target repo's `_maintainership.json` (see
-/// `resolve_grace_tier_gitea`). A re-run acts only
-/// on change: a comment already recorded for the current
-/// fingerprint is skipped, and a comment already on the server
-/// is adopted into the action history instead of posted again —
-/// but only when it is ours (posted by the acting identity,
-/// carrying the `freshcrab triage:` marker, top-level). The
-/// adoption match is a prefix match on the full body, grace line
-/// included: the grace line carries the tier and days, resolved
-/// from a live read, so a posted comment carrying an older tier
-/// is not adopted — a fresh comment posts with the current
-/// duration instead of seeding a grace the owner was never told.
-/// A grace already running for the
-/// current content fingerprint is never restarted; a content move
-/// starts a fresh grace. The stage takes the assignment lock on
-/// each record before the server act (`lock_record`, executor
-/// `reviewer`) and releases it once the outcome is recorded,
-/// mirroring the dispatcher's queue-item locking: a record
-/// locked by another executor is skipped, never stolen. Stale
-/// record locks are reclaimed once per pipeline run, before
-/// the stages (`reclaim_for_cycle`). A snapshot this run did not
-/// refresh is stale: the acting stage skips it, like
-/// classification does, so a refresh outage for an instance
-/// never leaves last run's signals driving an action. The stage
-/// dispatches from the actionable list (see
-/// `ReviewQueue::actionable_prioritized`): targets run in
-/// effective-priority order, and a record still in its self-filed
-/// cooldown is never acted on — the cooldown is a timer before
-/// the reviewer acts. Records already actioned still re-scan:
-/// their skip/adopt accounting is re-verification, not a new
-/// action. The shared action budget caps the run and paces the
-/// posts; repeated failures stop the arm.
-//
-// The arm drivers take their inputs flat, like the other drivers
-// here; the budget and the freshness token push this one past
-// clippy's argument count.
-
 /// Start trivial-fix grace periods on records decided
 /// `accept-trivial`. Stale verdicts skip; only an Open request
 /// with the exact recorded binding gets a comment. Grace tier
@@ -1854,20 +1769,45 @@ pub fn accept_trivial_on(
         // tier/days at post time, never carried from an edited
         // body: an edit may rewrite the rest, but the promise
         // the owner reads always matches the seeded deadline.
-        let day_word = if days == 1 { "day" } else { "days" };
-        let grace_sentence = format!(
-            "grace: the owner has {days} {day_word} ({tier} maintainer) to fix the trivial finding."
-        );
+        let sentence = grace_sentence(tier, days);
         let body = approved
             .as_ref()
-            .map(|prepared| with_grace_sentence(&prepared.body, &grace_sentence))
-            .unwrap_or_else(|| format!("{base_body}\n{grace_sentence}"));
+            .map(|prepared| compose_grace_body(&prepared.body, &sentence))
+            .unwrap_or_else(|| format!("{base_body}\n{sentence}"));
         if let Err(e) = check_comment_body(&body).and_then(|()| check_body_size(&body)) {
-            eprintln!(
-                "warning: refusing to accept-trivial on {} on {instance_alias}: {e}",
-                record.reference
-            );
-            report.skipped_other += 1;
+            if approved.is_some() {
+                // An approved body that cannot post (approved
+                // before composed validation, or the cap
+                // moved) retires with a recoverable decision
+                // instead of skipping every cycle: it cannot
+                // be edited once approved.
+                queue.clear_prepared(
+                    instance_alias,
+                    &record.reference,
+                    "accept-trivial",
+                    &fingerprint,
+                    &format!("prepared accept-trivial refused: approved body invalid ({e})"),
+                );
+                escalate_autonomous(
+                    queue,
+                    instance_alias,
+                    record,
+                    "accept-trivial",
+                    verdict.rule.as_deref(),
+                    ocr,
+                    "approved prepared accept-trivial cannot post: the composed body is invalid",
+                    "The approved grace comment cannot post as composed; what does a human decide?",
+                    &fingerprint,
+                    dry_run,
+                );
+                report.escalated += 1;
+            } else {
+                eprintln!(
+                    "warning: refusing to accept-trivial on {} on {instance_alias}: {e}",
+                    record.reference
+                );
+                report.skipped_other += 1;
+            }
             continue;
         }
         // Adoption, when the comment is not already recorded:

@@ -1202,6 +1202,21 @@ pub(crate) fn file_batch_locked(
                 }
             }
             Ok(StampProof::NoGo(reason)) => {
+                if config.trust.unknown != crate::config::TrustMode::Agent {
+                    // Unknown trust audit/human: no automatic
+                    // member re-run, mirroring the dispatcher
+                    // batch rule — the batch holds escalated
+                    // for a human with attempts remaining and
+                    // the member proof stands.
+                    let cause = format!(
+                        "OCR verdict scoped to batch member {member}: {reason}; trust.unknown is {} so the automatic retry is held for a human with attempts remaining (decide: hold, retry, or file-partial)",
+                        config.trust.unknown.label()
+                    );
+                    queue.escalate_batch(batch_id, &cause, Some(member), None, dry_run);
+                    report.escalated += 1;
+                    outcomes(report, filed, "escalated", &cause, None);
+                    return Ok(());
+                }
                 // Scoped to the named member: only its proof
                 // clears and only it re-runs.
                 queue.clear_batch_member_proof(batch_id, member, dry_run);
@@ -2435,7 +2450,12 @@ pub(crate) fn run_direct_filings(
                     &evidence,
                     Some(&filing.source_project),
                 );
-                let respawn = handoff.attempt <= OCR_REVIEW_MAX_RESPAWNS
+                // Unknown trust audit/human: no automatic
+                // fix-loop re-spawn, mirroring the dispatcher
+                // handoff rule — the handoff escalates for a
+                // human with attempts remaining.
+                let respawn = config.trust.unknown == crate::config::TrustMode::Agent
+                    && handoff.attempt <= OCR_REVIEW_MAX_RESPAWNS
                     && handoff.time_remaining_secs != Some(0)
                     && handoff.tokens_remaining != Some(0)
                     && handoff.micros_remaining != Some(0);

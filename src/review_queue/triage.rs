@@ -160,7 +160,7 @@ pub fn check_comment_body(body: &str) -> Result<(), ReviewQueueError> {
     for line in body.lines() {
         let trimmed = line.trim_start().to_lowercase();
         if trimmed.starts_with("merge ok") || trimmed.starts_with("@group : approve") {
-            return Err(ReviewQueueError(format!(
+            return Err(ReviewQueueError::new(format!(
                 "refusing to post a comment carrying a line starting with {line:?}: it would read as an approval"
             )));
         }
@@ -181,10 +181,109 @@ const MAX_TRIAGE_BODY_CHARS: usize = 8_000;
 /// version, a long reason) is skipped, never posted.
 pub(super) fn check_body_size(body: &str) -> Result<(), ReviewQueueError> {
     if body.chars().count() > MAX_TRIAGE_BODY_CHARS {
-        return Err(ReviewQueueError(format!(
+        return Err(ReviewQueueError::new(format!(
             "refusing to post a {}-character body (cap {MAX_TRIAGE_BODY_CHARS})",
             body.chars().count()
         )));
     }
     Ok(())
+}
+
+/// Whether a line is a grace promise in any formatting an
+/// edit can give it: Markdown emphasis, quoting, or list
+/// markers around `grace: the owner has ...` still read as
+/// the promise, so they never survive beside the generated
+/// sentence as a second, conflicting deadline.
+fn is_grace_promise_line(line: &str) -> bool {
+    // Normalize the formatting an edit can give the line:
+    // emphasis/code/strikethrough markers and HTML tags
+    // anywhere in it, quote, heading, list (bullet,
+    // ordered, task) markers before it, and any spacing
+    // around the colon.
+    let mut stripped = String::new();
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' | '_' | '`' | '~' => {}
+            '<' => {
+                for tag in chars.by_ref() {
+                    if tag == '>' {
+                        break;
+                    }
+                }
+            }
+            _ => stripped.push(c),
+        }
+    }
+    let mut stripped = stripped.trim_start().to_lowercase();
+    loop {
+        let trimmed = stripped.trim_start();
+        let rest = trimmed.trim_start_matches(['>', '#', '-', '+', ' ']);
+        let rest = rest
+            .strip_prefix("[ ]")
+            .or_else(|| rest.strip_prefix("[x]"))
+            .unwrap_or(rest);
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        let rest = if digits > 0 && rest[digits..].starts_with(['.', ')']) {
+            &rest[digits + 1..]
+        } else {
+            rest
+        };
+        if rest.len() == stripped.len() {
+            break;
+        }
+        stripped = rest.to_string();
+    }
+    // Token check: `grace`, optional spacing, `:`, then
+    // the promise words with any spacing between them.
+    let Some(rest) = stripped.trim_start().strip_prefix("grace") else {
+        return false;
+    };
+    let Some(rest) = rest.trim_start().strip_prefix(':') else {
+        return false;
+    };
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    words.len() >= 3 && words[..3] == ["the", "owner", "has"]
+}
+
+/// Compose a prepared body with the generated grace
+/// sentence kept separate from the editable text: every
+/// grace-promise line in the edit drops and the canonical
+/// sentence for the validated tier/days stands in its
+/// place (appended when the edit dropped it), so the
+/// posted promise and the seeded deadline cannot disagree.
+/// Approval validation and execution compose through this
+/// one spelling, so a body that approves is a body that
+/// posts.
+pub(super) fn compose_grace_body(body: &str, sentence: &str) -> String {
+    let mut replaced = false;
+    let mut lines: Vec<&str> = Vec::new();
+    for line in body.lines() {
+        if is_grace_promise_line(line) {
+            if !replaced {
+                lines.push(sentence);
+                replaced = true;
+            }
+        } else {
+            lines.push(line);
+        }
+    }
+    if !replaced {
+        lines.push(sentence);
+    }
+    let mut out = lines.join("\n");
+    if body.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// The canonical grace sentence for a tier and length: the
+/// one spelling preparation, approval validation, and
+/// execution all generate from.
+pub(super) fn grace_sentence(tier: &str, days: u64) -> String {
+    let day_word = if days == 1 { "day" } else { "days" };
+    format!(
+        "grace: the owner has {days} {day_word} ({tier} maintainer) to fix the trivial finding."
+    )
 }

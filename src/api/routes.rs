@@ -1669,7 +1669,7 @@ pub(crate) fn handle_prepared_action(
                         sanitize_for_log(&act_instance),
                         sanitize_for_log(&e.to_string())
                     ));
-                    if e.to_string().starts_with("stale prepared action") {
+                    if e.is_stale_prepared() {
                         Err(Response::stale_decision(true))
                     } else {
                         Err(Response::bad_request(true))

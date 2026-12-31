@@ -457,8 +457,8 @@ fn poll_incoming_scanned(
                 "incoming queue poll failed: {failure}; the queue is not being watched"
             ));
             return match stamp_poll_health(queue, dry_run, &report, now_unix) {
-                Ok(()) => Err(ReviewQueueError(failure)),
-                Err(stamp) => Err(ReviewQueueError(format!(
+                Ok(()) => Err(ReviewQueueError::new(failure)),
+                Err(stamp) => Err(ReviewQueueError::new(format!(
                     "{failure}; recording the failure also failed: {stamp}"
                 ))),
             };
@@ -785,19 +785,22 @@ fn record_escalation(
     budget: &mut usize,
     report: &mut IncomingPollReport,
 ) -> bool {
-    attach_audit_evidence(
-        queue.trust().incoming == crate::config::TrustMode::Audit,
-        &mut escalation,
-    );
-    let state = queue.incoming_poll_state_mut();
-    if state.seen(&escalation.key) {
-        return false;
+    let audit = queue.trust().incoming == crate::config::TrustMode::Audit;
+    {
+        let state = queue.incoming_poll_state_mut();
+        if state.seen(&escalation.key) {
+            return false;
+        }
+        if *budget == 0 {
+            report.note_deferred(escalation.key.clone());
+            return false;
+        }
     }
-    if *budget == 0 {
-        report.note_deferred(escalation.key.clone());
-        return false;
-    }
+    // Evidence only for an escalation that records: a seen
+    // or budget-deferred repeat builds nothing discarded.
+    attach_audit_evidence(audit, &mut escalation);
     *budget -= 1;
+    let state = queue.incoming_poll_state_mut();
     report.new_escalations.push(escalation.clone());
     state.record(escalation);
     true

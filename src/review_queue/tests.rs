@@ -36263,6 +36263,259 @@ fn trust_audit_accept_edited_grace_sentence_is_regenerated() {
 }
 
 #[test]
+fn trust_audit_accept_formatted_grace_promise_is_regenerated() {
+    // A formatted rewrite of the promise is still the
+    // promise: it drops and the canonical sentence stands
+    // alone, never beside a second conflicting deadline.
+    let path = tmp_path("trust-accept-grace-formatted");
+    let live_run = live();
+    accept_queue(&path);
+    let ruleset = shipped_ruleset();
+    let source = with_guard_answers(FakeSource::new(vec![]))
+        .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+        .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+        .with_project_maintainers("devel:foo", Ok(vec![]));
+    let mut config = test_config();
+    config.trust.review = crate::config::TrustMode::Audit;
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    let report = accept_trivial_on(
+        &source,
+        PullRequestBackend::Obs,
+        &test_instance(),
+        &mut queue,
+        &config,
+        1000,
+        &live_run,
+        &ruleset,
+        &ActionBudget::for_tests(),
+        None,
+    );
+    assert_eq!(report.prepared, 1);
+    let prepared = queue
+        .find("default", "obs:123")
+        .unwrap()
+        .prepared_action
+        .clone()
+        .expect("prepared");
+    let edited = prepared.body.replace(
+        "grace: the owner has 7 days (package maintainer) to fix the trivial finding.",
+        "**grace:** the owner has 30 days",
+    );
+    assert_ne!(edited, prepared.body, "the edit rewrote the promise");
+    assert_eq!(
+        queue
+            .approve_prepared("default", "obs:123", &prepared.revision, Some(&edited))
+            .unwrap(),
+        Some(true)
+    );
+    let report = accept_trivial_on(
+        &source,
+        PullRequestBackend::Obs,
+        &test_instance(),
+        &mut queue,
+        &config,
+        1000,
+        &live_run,
+        &ruleset,
+        &ActionBudget::for_tests(),
+        None,
+    );
+    assert_eq!(report.posted, 1);
+    let posted = &source.posted()[0].1.body;
+    assert!(
+        posted.contains("grace: the owner has 7 days (package maintainer)"),
+        "{posted}"
+    );
+    assert!(!posted.contains("30 days"), "{posted}");
+    assert_eq!(
+        posted.matches("grace: the owner has").count(),
+        1,
+        "one deadline only: {posted}"
+    );
+    queue.save(&live_run).unwrap();
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
+fn grace_promise_line_formatting_variants_all_regenerate() {
+    // Every formatting an edit can give the promise drops
+    // and the canonical sentence stands alone.
+    let sentence = "grace: the owner has 7 days (package maintainer) to fix the trivial finding.";
+    for variant in [
+        "grace: the owner has 30 days",
+        "**grace: the owner has 30 days**",
+        "**grace:** the owner has 30 days",
+        "`grace: the owner has 30 days`",
+        "~~grace: the owner has 30 days~~",
+        "+ grace: the owner has 30 days",
+        "- grace: the owner has 30 days",
+        "- [ ] grace: the owner has 30 days",
+        "1. grace: the owner has 30 days",
+        "> grace: the owner has 30 days",
+        "<b>grace:</b> the owner has 30 days",
+        "grace:  the owner has 30 days",
+        "grace:\tthe owner has 30 days",
+        "grace : the owner has 30 days",
+        "Grace: The Owner Has 30 days",
+    ] {
+        let body = format!("intro\n{variant}\noutro");
+        let composed = compose_grace_body(&body, sentence);
+        assert_eq!(
+            composed.matches("grace: the owner has").count(),
+            1,
+            "{variant:?} -> {composed:?}"
+        );
+        assert!(!composed.contains("30 days"), "{variant:?} -> {composed:?}");
+    }
+    // A line merely mentioning grace is not the promise.
+    let body = "grace: the owner was told\nbody";
+    assert!(compose_grace_body(body, sentence).contains("the owner was told"));
+}
+
+#[test]
+fn trust_audit_accept_at_cap_edit_refuses_before_approval() {
+    // An at-cap edit without a grace line cannot approve:
+    // the mandatory sentence composes over the cap, and an
+    // approved body cannot be edited back under it.
+    let path = tmp_path("trust-accept-grace-at-cap");
+    let live_run = live();
+    accept_queue(&path);
+    let ruleset = shipped_ruleset();
+    let source = with_guard_answers(FakeSource::new(vec![]))
+        .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+        .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+        .with_project_maintainers("devel:foo", Ok(vec![]));
+    let mut config = test_config();
+    config.trust.review = crate::config::TrustMode::Audit;
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    let report = accept_trivial_on(
+        &source,
+        PullRequestBackend::Obs,
+        &test_instance(),
+        &mut queue,
+        &config,
+        1000,
+        &live_run,
+        &ruleset,
+        &ActionBudget::for_tests(),
+        None,
+    );
+    assert_eq!(report.prepared, 1);
+    let revision = queue
+        .find("default", "obs:123")
+        .unwrap()
+        .prepared_action
+        .as_ref()
+        .unwrap()
+        .revision
+        .clone();
+    let at_cap = "x".repeat(8_000);
+    assert!(
+        queue
+            .edit_prepared("default", "obs:123", &revision, &at_cap)
+            .is_err(),
+        "the composed body exceeds the cap"
+    );
+    assert!(
+        queue
+            .approve_prepared("default", "obs:123", &revision, Some(&at_cap))
+            .is_err(),
+        "approval validates the composed body"
+    );
+    let prepared = queue
+        .find("default", "obs:123")
+        .unwrap()
+        .prepared_action
+        .as_ref()
+        .expect("still standing");
+    assert_eq!(prepared.state, "pending", "never approved");
+    queue.save(&live_run).unwrap();
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
+fn trust_audit_accept_invalid_approved_body_retires_with_decision() {
+    // An approved body that cannot post (approved before
+    // composed validation) retires with a recoverable
+    // escalation instead of skipping every cycle.
+    let path = tmp_path("trust-accept-grace-retire");
+    let live_run = live();
+    accept_queue(&path);
+    let ruleset = shipped_ruleset();
+    let source = with_guard_answers(FakeSource::new(vec![]))
+        .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+        .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+        .with_project_maintainers("devel:foo", Ok(vec![]));
+    let mut config = test_config();
+    config.trust.review = crate::config::TrustMode::Audit;
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    let report = accept_trivial_on(
+        &source,
+        PullRequestBackend::Obs,
+        &test_instance(),
+        &mut queue,
+        &config,
+        1000,
+        &live_run,
+        &ruleset,
+        &ActionBudget::for_tests(),
+        None,
+    );
+    assert_eq!(report.prepared, 1);
+    let revision = queue
+        .find("default", "obs:123")
+        .unwrap()
+        .prepared_action
+        .as_ref()
+        .unwrap()
+        .revision
+        .clone();
+    assert_eq!(
+        queue
+            .approve_prepared("default", "obs:123", &revision, None)
+            .unwrap(),
+        Some(true)
+    );
+    // Corrupt the approved body past the cap, as a
+    // pre-validation approval could stand.
+    queue
+        .records
+        .iter_mut()
+        .find(|record| record.reference == "obs:123")
+        .unwrap()
+        .prepared_action
+        .as_mut()
+        .unwrap()
+        .body = "x".repeat(8_000);
+    let report = accept_trivial_on(
+        &source,
+        PullRequestBackend::Obs,
+        &test_instance(),
+        &mut queue,
+        &config,
+        1000,
+        &live_run,
+        &ruleset,
+        &ActionBudget::for_tests(),
+        None,
+    );
+    assert_eq!(report.posted, 0);
+    assert_eq!(report.escalated, 1, "retired with a decision");
+    assert_eq!(report.skipped_other, 0, "no skip loop");
+    let record = queue.find("default", "obs:123").unwrap();
+    assert!(record.prepared_action.is_none(), "approval retired");
+    assert_eq!(record.status, "escalated");
+    queue.save(&live_run).unwrap();
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
 fn trust_audit_accept_dismissed_counts_suppressed_not_escalated() {
     let path = tmp_path("trust-accept-dismissed");
     let live_run = live();
@@ -42641,6 +42894,50 @@ fn trust_record_queue(path: &str) -> Queue {
         queue.save(&live()).unwrap();
     }
     store
+}
+
+#[test]
+fn trust_dismiss_approved_prepared_audits_the_cancelled_approval() {
+    let path = tmp_path("trust-dismiss-approved");
+    let mut store = trust_record_queue(&path);
+    let mut queue = ReviewQueue::new(&mut store);
+    assert!(queue.prepare_action(
+        "default",
+        "obs:7",
+        trust_prepared("comment", "fp-1", "pending"),
+    ));
+    let revision = queue
+        .find("default", "obs:7")
+        .unwrap()
+        .prepared_action
+        .as_ref()
+        .unwrap()
+        .revision
+        .clone();
+    assert_eq!(
+        queue
+            .approve_prepared("default", "obs:7", &revision, None)
+            .unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        queue
+            .dismiss_prepared("default", "obs:7", &revision)
+            .unwrap(),
+        Some(true)
+    );
+    let record = queue.find("default", "obs:7").unwrap();
+    assert!(record.prepared_action.is_none());
+    assert!(
+        record.audit_log.iter().any(|line| {
+            line.contains("dismissed approved prepared comment")
+                && line.contains("cancelling the approved action")
+        }),
+        "the audit names the cancelled approval: {:?}",
+        record.audit_log
+    );
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
 }
 
 #[test]

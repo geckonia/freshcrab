@@ -993,7 +993,7 @@ pub(crate) fn refuse_stale_grade_stamp(
             "stamp key no longer matches current OBS inputs; verdict dropped",
         );
     }
-    Err(ReviewQueueError(format!(
+    Err(ReviewQueueError::new(format!(
         "stamp key does not match the current OBS inputs for {reference} ({instance}): the review named content the server no longer holds; re-review what changed"
     )))
 }
@@ -1223,7 +1223,7 @@ pub fn route_hotfix_fix_work(
                     report.skipped += 1;
                 }
             }
-            Err(e) => return Err(ReviewQueueError(e.to_string())),
+            Err(e) => return Err(ReviewQueueError::new(e.to_string())),
         }
     }
     if report.routed > 0 || report.already_routed > 0 || report.deferred > 0 || report.skipped > 0 {
@@ -2229,7 +2229,7 @@ pub fn review_stage_ready(config: &Config, stage: ReviewStage) -> Result<bool, R
         return Ok(false);
     }
     if !earlier_on {
-        return Err(ReviewQueueError(format!(
+        return Err(ReviewQueueError::new(format!(
             "review {} stage is on but the {earlier} stage is off: stages start in order (comment, then request-changes, then accept, then follow-up); switch the {earlier} stage on first",
             stage.name()
         )));
@@ -3272,7 +3272,7 @@ where
     queue.set_trust(config.trust);
     let mut queue = ReviewQueue::new(queue);
     let scan = enumerate_instances()
-        .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
+        .map_err(|e| ReviewQueueError::new(format!("cannot enumerate geectl instances: {e}")))?;
     with_scan(
         config,
         own_filings,

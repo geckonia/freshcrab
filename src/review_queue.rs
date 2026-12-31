@@ -179,9 +179,9 @@ pub use ruleset::{
     Classification, DEFAULT_REVIEW_RULESET_PATH, RULESET_ACTIONS, RuleCondition, Ruleset,
     RulesetRule, classify, resolve_review_ruleset_path,
 };
-use triage::check_body_size;
 #[cfg(test)]
 use triage::{MAX_TRIAGE_FINDING_CHARS, MAX_TRIAGE_FINDING_LINES};
+use triage::{check_body_size, compose_grace_body, grace_sentence};
 pub use triage::{check_comment_body, triage_comment_body};
 
 mod incoming;

@@ -753,7 +753,11 @@ impl QueueEntry {
     /// into the hold (human).
     pub fn testing_hold_applies_with(&self, testing: bool, trust_hold: bool) -> bool {
         testing_hold_withholds(
-            testing || self.testing || self.target.is_leap(),
+            // The trust hold is itself a held surface: an
+            // entry dispatched live before the updater flipped
+            // to audit/human carries no testing mark, and cap
+            // accounting must still read it held.
+            testing || trust_hold || self.testing || self.target.is_leap(),
             self.testing_review_approved(),
             !trust_hold
                 && graduation_releases(self.testing_graduated, self.testing_review_declined()),
