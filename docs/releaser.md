@@ -163,15 +163,21 @@ the published state carries the audit trail as of the last
 publish: the total count and the latest records — at most
 50, within a 256 KiB serialized window, the latest record
 always whole — or a fixed unreadable marker. The
-dashboard's Roles tab (tab id `releaser`) renders all
+dashboard's System tab renders all
 three roles with their current state — updater from the
 operating gate, maintainer from the review stages and the
 restrictions binding them (dry-run records reviewer
 actions as planned, report-only suppresses reviewer
-writes), releaser from its mode — plus the same execution wording
-and that decision list, newest first; a header strip on
-every tab carries the three states. The Roles tab also
-offers the releaser mode switch to the loopback caller
+writes), releaser from its mode — plus the same execution wording,
+the audit/read-only decision surface (staging accept,
+decline, supersede, rebuild; no decision form and no
+forge write from the page, accept and decline human-only),
+and that decision list, newest first, with shown outcome
+counts; the trust strip on every tab carries each
+surface's mode and holding state. Section id `releaser`
+lands on the System tab. The flow is specified in
+[validation/releaser.md](validation/releaser.md). The
+System tab also offers the releaser mode switch to the loopback caller
 only: `POST /api/roles/releaser-mode` persists
 `releaser_mode` to the config file (validated, atomic;
 an invalid result refuses without touching the file) and
