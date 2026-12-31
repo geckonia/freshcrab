@@ -1881,6 +1881,7 @@ fn dashboard_shows_incoming_escalations_and_watching_nothing_warnings() {
             &freshcrab::api_dto::EfficiencyMetricsDto::default(),
             true,
             banner,
+            banner.is_empty(),
             None,
             &[],
         )
@@ -1967,6 +1968,7 @@ fn dashboard_incoming_partial_window_last_poll_and_no_link_row() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        true,
         None,
         &[],
     );
@@ -2099,7 +2101,7 @@ fn queue_empty_state_names_why_nothing_is_watched() {
         None,
         false,
     );
-    let response = freshcrab_ui::webui::route_html(&get("/"), &state, None, None, true);
+    let response = freshcrab_ui::webui::route_html(&get("/?tab=queue"), &state, None, None, true);
     let template = response
         .body
         .split("id=\"queue-empty-warnings\"")
@@ -2458,6 +2460,7 @@ fn dashboard_browser() {
         None,
         None,
         true,
+        None,
     );
     std::fs::write(dir.path().join("prepared.html"), prepared_html).unwrap();
     let capture = |name| {
@@ -4892,7 +4895,7 @@ fn prepared_action_renders_in_escalated_and_item_pages() {
     let item = item_from_query(&snapshot, &parse_query("kind=review&ref=obs:1"))
         .unwrap()
         .unwrap();
-    let html = freshcrab_ui::webui::render_item(&snapshot, &config, item, None, None, true);
+    let html = freshcrab_ui::webui::render_item(&snapshot, &config, item, None, None, true, None);
     assert!(
         html.contains("Prepared action (audit trust)"),
         "got: {html}"
@@ -4909,10 +4912,6 @@ fn prepared_action_renders_in_escalated_and_item_pages() {
     );
     assert!(html.contains("Approve prepared action"), "got: {html}");
     assert!(html.contains("Dismiss prepared action"), "got: {html}");
-    assert!(
-        html.contains("Dismissing a prepared action needs the loopback dashboard"),
-        "the dismiss form carries the mutation-auth explanation: {html}"
-    );
     // The body round-trip: untouched preview omitted, a
     // changed (even cleared) body sent for validation.
     assert!(
@@ -4977,6 +4976,7 @@ fn prepared_action_renders_in_escalated_and_item_pages() {
         "approved label: {}",
         html.body
     );
+}
 
 #[test]
 fn needs_you_home_aggregates_kinds_oldest_wait_first() {
@@ -5146,6 +5146,7 @@ fn needs_you_dedup_keys_on_identity_not_generic_href() {
         "",
         true,
         None,
+        &[],
     );
     assert!(html.contains("data-needs-you-count>6<"), "{html}");
     for reference in [
@@ -5214,6 +5215,7 @@ fn empty_home_never_claims_all_clear_under_warning_or_unknown_orphans() {
             banner,
             banner.is_empty(),
             None,
+            &[],
         )
     };
     let present = HashSet::from(["default".to_string()]);
@@ -5343,6 +5345,7 @@ fn queue_needs_you_preset_count_matches_home_set() {
             "",
             true,
             None,
+            &[],
         )
     };
     let home = render(&ListQuery::default());

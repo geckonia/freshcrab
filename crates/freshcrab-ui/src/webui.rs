@@ -28,7 +28,7 @@ use freshcrab::api::{
     pct_or_none, queue_of_entry, queue_of_record, resolve_activity_range, update_kind_str,
     utc_time,
 };
-use freshcrab::config::{Config, Priority};
+use freshcrab::config::{Config, Priority, TrustMode};
 use freshcrab::forward::ForwardVerdict;
 use freshcrab::notify::submission_url;
 use freshcrab::queue::{day_key, now_unix, parse_day};
@@ -502,6 +502,30 @@ pub fn route_html(
                 ),
             )
         }
+        "/item"
+            if request
+                .query
+                .iter()
+                .any(|(key, value)| key == "kind" && value == "incoming") =>
+        {
+            match incoming_from_query(snapshot, &request.query) {
+                Ok(Some(escalation)) => Response::ok(
+                    "text/html; charset=utf-8",
+                    with_operator_banner(
+                        render_incoming_item(
+                            snapshot,
+                            &config,
+                            escalation,
+                            effective_present(&panel, present.as_ref()),
+                        ),
+                        &banner,
+                    ),
+                ),
+                Ok(None) => Response::not_found(false),
+                Err(ItemLookupError::Ambiguous) => Response::ambiguous_item(false),
+                Err(ItemLookupError::BadRequest) => Response::bad_request(false),
+            }
+        }
         "/item" => match item_from_query(snapshot, &request.query) {
             Ok(Some(item)) => {
                 let entry_view = match &item {
@@ -936,32 +960,88 @@ fn releaser_cap(config: &Config) -> Option<&'static str> {
     }
 }
 
-/// The trust/role posture strip on every tab: each
-/// surface (updater, maintainer, releaser), what it is
-/// currently allowed to do, and a holding marker on every
-/// surface that is not acting live, so a held surface
-/// never hides behind the System tab.
+/// The trust posture strip on every tab: each surface's
+/// trust mode from the per-surface trust config, with a
+/// holding marker on every surface that is not acting
+/// autonomously. The operating gate holds a surface too:
+/// testing, dry-run, report-only, a paused stage, or the
+/// kill switch mark updater/review holding even when the
+/// trust mode reads agent, and a capped live releaser
+/// names its cap, so the strip never claims a surface
+/// acts while its gate holds it. The releaser trust mode
+/// mirrors the releaser mode, so the strip reads the
+/// effective pair together.
 fn trust_strip(config: &Config) -> String {
-    let updater = updater_state(config);
+    let trust = config.trust;
+    let updater_holding =
+        trust.updater != TrustMode::Agent || updater_state(config) != "live (files updates)";
     let maintainer = maintainer_state(config);
+    let review_holding = trust.review != TrustMode::Agent
+        || config.kill_switch
+        || config.dry_run
+        || config.report_only
+        || maintainer.starts_with("off")
+        || maintainer.starts_with("misordered");
+    let releaser_trust = TrustMode::from_releaser(config.releaser_mode);
     let cap = releaser_cap(config);
-    let releaser = match (config.releaser_mode.label(), cap) {
-        ("live", Some(cap)) => format!("live (capped: {cap})"),
-        (label, _) => label.to_string(),
+    let releaser_label = match (config.releaser_mode.label(), cap) {
+        ("live", Some(cap)) => format!("{} (live, capped: {cap})", releaser_trust.label()),
+        (label, _) => format!("{} ({label})", releaser_trust.label()),
     };
-    let holding = |held: bool| if held { " <mark>holding</mark>" } else { "" };
-    format!(
-        "<p id=\"trust-strip\">Trust: updater <strong>{updater}</strong>{} ·          maintainer <strong>{maintainer}</strong>{} ·          releaser <strong>{releaser}</strong>{}          (<a href=\"/?tab=system\">System</a>)</p>\n",
-        holding(config.kill_switch || config.dry_run || config.report_only || config.testing),
-        holding(
-            config.kill_switch
-                || config.dry_run
-                || config.report_only
-                || maintainer.starts_with("off")
-                || maintainer.starts_with("misordered")
+    let surfaces: [(&str, String, bool); 8] = [
+        (
+            "updater",
+            trust.updater.label().to_string(),
+            updater_holding,
         ),
-        holding(config.releaser_mode.label() != "live" || cap.is_some()),
-    )
+        ("review", trust.review.label().to_string(), review_holding),
+        (
+            "incoming",
+            trust.incoming.label().to_string(),
+            trust.incoming != TrustMode::Agent,
+        ),
+        (
+            "decide",
+            trust.decide.label().to_string(),
+            trust.decide != TrustMode::Agent,
+        ),
+        (
+            "notify",
+            trust.notify.label().to_string(),
+            trust.notify != TrustMode::Agent,
+        ),
+        (
+            "unknown",
+            trust.unknown.label().to_string(),
+            trust.unknown != TrustMode::Agent,
+        ),
+        (
+            "mutations",
+            trust.mutations.label().to_string(),
+            trust.mutations != TrustMode::Agent,
+        ),
+        (
+            "releaser",
+            releaser_label,
+            config.releaser_mode.label() != "live" || cap.is_some(),
+        ),
+    ];
+    let mut out = String::from("<p id=\"trust-strip\">Trust:");
+    for (index, (name, label, holding)) in surfaces.iter().enumerate() {
+        if index > 0 {
+            out.push_str(" ·");
+        }
+        out.push_str(&format!(
+            " {name} <strong>{label}</strong>{}",
+            if *holding {
+                " <mark>holding</mark>"
+            } else {
+                ""
+            }
+        ));
+    }
+    out.push_str(" (<a href=\"/?tab=system\">System</a>)</p>\n");
+    out
 }
 
 /// The Queue tab's section nav: the full queue plus the
@@ -1025,6 +1105,24 @@ fn render_roles_section(
         maintainer_state(config),
         mode.label(),
     );
+    let trust = config.trust;
+    out.push_str(&format!(
+        "<h3>Trust modes</h3>\n<dl>\
+         <dt>updater</dt><dd>{}</dd><dt>review</dt><dd>{}</dd>\
+         <dt>releaser</dt><dd>{}</dd><dt>incoming</dt><dd>{}</dd>\
+         <dt>decide</dt><dd>{}</dd><dt>notify</dt><dd>{}</dd>\
+         <dt>unknown</dt><dd>{}</dd><dt>mutations</dt><dd>{}</dd></dl>\
+         <p>agent acts autonomously; audit prepares the exact act and waits \
+         for a human click; human escalates and acts on nothing.</p>\n",
+        trust.updater.label(),
+        trust.review.label(),
+        TrustMode::from_releaser(config.releaser_mode).label(),
+        trust.incoming.label(),
+        trust.decide.label(),
+        trust.notify.label(),
+        trust.unknown.label(),
+        trust.mutations.label(),
+    ));
     out.push_str(&releaser_mode_switch_html(mode, loopback_caller));
     out.push_str("<h3>Audit</h3>\n");
     let Some(audit) = audit else {
@@ -1538,19 +1636,93 @@ fn held_forward(record: &freshcrab::review_queue::ReviewRecord) -> bool {
     record.status != "terminal" && record.forward_withheld()
 }
 
+/// The decision page link for one incoming escalation:
+/// keyed by the escalation dedupe key, because several
+/// findings share one reference.
+fn item_href_incoming(escalation: &freshcrab::review_queue::IncomingEscalation) -> String {
+    format!(
+        "/item?kind=incoming&key={}&instance={}",
+        encode_query_value(&escalation.key),
+        encode_query_value(&escalation.instance),
+    )
+}
+
 /// Incoming awaiting-decision items in the same shape as
-/// every other needs-you source. The queue snapshot carries
-/// no incoming records, so this contributes nothing and the
-/// home never claims incoming data it does not have.
-fn incoming_needs_you_items(_snapshot: &QueueSnapshot) -> Vec<NeedsYouItem> {
-    Vec::new()
+/// every other needs-you source: the proposed action is
+/// the ask, the summary the evidence. The decision page
+/// carries the forge action; no local endpoint records a
+/// decision for work freshcrab does not own, so these rows
+/// carry no bulk binding.
+fn incoming_needs_you_items(snapshot: &QueueSnapshot) -> Vec<NeedsYouItem> {
+    snapshot
+        .incoming
+        .iter()
+        .map(|escalation| NeedsYouItem {
+            identity: format!("incoming\0{}\0{}", escalation.instance, escalation.key),
+            kind: "incoming",
+            ask: if escalation.proposed_action.trim().is_empty() {
+                escalation.summary.clone()
+            } else {
+                escalation.proposed_action.clone()
+            },
+            reference: escalation.reference.clone(),
+            instance: escalation.instance.clone(),
+            waiting_since: escalation.first_seen_unix,
+            evidence: if escalation.author.is_empty() {
+                escalation.summary.clone()
+            } else {
+                format!("{} — by {}", escalation.summary, escalation.author)
+            },
+            href: item_href_incoming(escalation),
+            bulk: None,
+        })
+        .collect()
+}
+
+/// Prepared audit actions awaiting the human click, in the
+/// same shape. An approved preparation waits on the next
+/// cycle, not on the human, so it leaves this list. The
+/// identity is the record's, so an escalated record with a
+/// preparation appears once, under its escalation ask.
+fn prepared_needs_you_items(snapshot: &QueueSnapshot) -> Vec<NeedsYouItem> {
+    snapshot
+        .reviews
+        .iter()
+        .filter_map(|record| {
+            let prepared = record.prepared_action.as_ref()?;
+            if prepared.is_approved() {
+                return None;
+            }
+            Some(NeedsYouItem {
+                identity: format!("reviewer\0{}\0{}", record.instance, record.reference),
+                kind: "prepared action",
+                ask: format!("Approve prepared {}?", prepared.kind),
+                reference: record.reference.clone(),
+                instance: record.instance.clone(),
+                waiting_since: waiting_since(&record.updated_at),
+                evidence: format!(
+                    "prepared {} ({}) awaiting human approval{}",
+                    prepared.kind,
+                    prepared.state,
+                    prepared
+                        .evidence
+                        .first()
+                        .map(|line| format!(" — {line}"))
+                        .unwrap_or_default()
+                ),
+                href: item_href_reviewer(record),
+                bulk: None,
+            })
+        })
+        .collect()
 }
 
 /// Every item awaiting Tom, across kinds, oldest wait
 /// first: escalated updater entries and batches, escalated/
 /// inconclusive review records, held filings and held
 /// forwards, unknown items, cooldown-expired records,
-/// blocked entries, and orphaned records (when the
+/// blocked entries, incoming escalations, prepared audit
+/// actions, and orphaned records (when the
 /// instance scan is known). One row per item: an item
 /// matching several predicates appears once, under its
 /// most specific ask.
@@ -1769,6 +1941,9 @@ fn needs_you_items(
     for item in incoming_needs_you_items(snapshot) {
         push(&mut items, item);
     }
+    for item in prepared_needs_you_items(snapshot) {
+        push(&mut items, item);
+    }
     items.sort_by(|a, b| {
         a.waiting_since
             .cmp(&b.waiting_since)
@@ -1854,6 +2029,12 @@ fn render_needs_you(
         "<h2>Needs you (<span data-needs-you-count>{}</span>)</h2>\n",
         items.len()
     );
+    if snapshot.incoming_total > 0 {
+        // The retained incoming window is disclosed beside
+        // the rows it contributed: a cut window never reads
+        // as the whole incoming queue.
+        out.push_str(&format!("<p>{}</p>\n", incoming_poll_line(snapshot, now)));
+    }
     if present.is_none() {
         // Orphaned records cannot be judged without the
         // instance scan: say so beside the list (and in the
@@ -2279,18 +2460,17 @@ fn incoming_poll_line(snapshot: &QueueSnapshot, now: u64) -> String {
 }
 
 /// The item-page link for one row: entries link by package,
-/// records by ref, each with the instance. An incoming row
-/// links only its forge page; with none named it links
-/// nothing — it is neither entry nor record, so the entry
-/// branch would name a wrong updater item page.
+/// records by ref, incoming findings by dedupe key, each
+/// with the instance. The forge page stays on the item
+/// page as the action link.
 fn row_href(row: &QueueRow) -> Option<String> {
-    if let Some(url) = &row.external_url {
-        // An incoming escalation has no item page here:
-        // the human acts on the forge.
-        return Some(url.clone());
-    }
     if row.queue == "incoming" {
-        return None;
+        let key = row.row_id.strip_prefix("incoming:").unwrap_or(&row.row_id);
+        return Some(format!(
+            "/item?kind=incoming&key={}&instance={}",
+            encode_query_value(key),
+            encode_query_value(&row.instance),
+        ));
     }
     if row.is_record {
         Some(format!(
@@ -2588,13 +2768,17 @@ fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
             &escalation.instance_url,
             escalation.external_url.as_deref(),
         );
-        let handle = match &link {
+        let handle = format!(
+            "<a href=\"{}\">{}</a>",
+            escape_html(&item_href_incoming(escalation)),
+            escape_html(&escalation.reference)
+        );
+        let forge = match &link {
             Some(url) => format!(
-                "<a href=\"{}\">{}</a>",
-                escape_html(url),
-                escape_html(&escalation.reference)
+                " Forge: <a href=\"{}\">open on the forge</a>",
+                escape_html(url)
             ),
-            None => escape_html(&escalation.reference),
+            None => String::new(),
         };
         let evidence = if escalation.evidence.is_empty() {
             String::new()
@@ -2610,7 +2794,7 @@ fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
             )
         };
         out.push_str(&format!(
-            "<li>{handle} escalated to you &mdash; {} Proposed: {}{evidence}</li>\n",
+            "<li>{handle} escalated to you &mdash; {} Proposed: {}{evidence}{forge}</li>\n",
             escape_html(&escalation.summary),
             escape_html(&escalation.proposed_action),
         ));
@@ -3357,6 +3541,13 @@ pub fn render_item(
             let ask = record
                 .manual_handling_reason()
                 .map(|reason| public_ask(&reason))
+                .or_else(|| {
+                    record
+                        .prepared_action
+                        .as_ref()
+                        .filter(|prepared| !prepared.is_approved())
+                        .map(|prepared| format!("Approve prepared {}?", prepared.kind))
+                })
                 .or_else(|| held_forward(record).then(|| "Approve held forward?".to_string()))
                 .unwrap_or_else(|| {
                     if record.title.is_empty() {
@@ -3367,6 +3558,9 @@ pub fn render_item(
                 });
             out.push_str(&format!("<p><strong>{}</strong></p>\n", escape_html(&ask)));
             out.push_str(&reviewer_evidence_html(record));
+            if record.prepared_action.is_some() {
+                out.push_str(&prepared_action_html(record));
+            }
             // No revision, no form: a legacy escalated record
             // exposes no decision actions until re-escalated.
             if freshcrab::api::review_decision_revision(record).is_some() {
@@ -3436,15 +3630,150 @@ pub fn render_item(
                     escape_html(&link)
                 ));
             }
-            if record.prepared_action.is_some() {
-                out.push_str(&prepared_action_html(record));
-            }
             let json = Response::pretty_json(record);
             out.push_str("<details><summary>Full record</summary>\n<pre tabindex=\"0\" role=\"region\" aria-label=\"Full record\" translate=\"no\">");
             out.push_str(&escape_html(&json));
             out.push_str("</pre></details>\n</details>\n");
         }
     }
+    out.push_str(KEYBOARD_SCRIPT);
+    out.push_str(PAGE_END);
+    out
+}
+
+/// Find the incoming escalation an `/item?kind=incoming`
+/// query names, by dedupe `key` or by `ref`, with the same
+/// instance rule as the other item kinds: an absent
+/// instance matches any, a present one pins exactly.
+fn incoming_from_query<'a>(
+    snapshot: &'a QueueSnapshot,
+    query: &[(String, String)],
+) -> Result<Option<&'a freshcrab::review_queue::IncomingEscalation>, ItemLookupError> {
+    let mut seen_keys: HashSet<&str> = HashSet::new();
+    if query.iter().any(|(key, _)| !seen_keys.insert(key.as_str())) {
+        return Err(ItemLookupError::BadRequest);
+    }
+    let get = |key: &str| {
+        query
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    };
+    let instance = get("instance");
+    let matches: Vec<_> = snapshot
+        .incoming
+        .iter()
+        .filter(|escalation| {
+            let named = match (get("key"), get("ref")) {
+                (Some(key), _) => escalation.key == key,
+                (None, Some(reference)) => escalation.reference == reference,
+                (None, None) => false,
+            };
+            named && instance.is_none_or(|pin| escalation.instance == pin)
+        })
+        .collect();
+    if get("key").is_none() && get("ref").is_none() {
+        return Err(ItemLookupError::BadRequest);
+    }
+    match matches.as_slice() {
+        [] => Ok(None),
+        [escalation] => Ok(Some(escalation)),
+        _ => Err(ItemLookupError::Ambiguous),
+    }
+}
+
+/// The incoming item page, decision-first like every other
+/// kind: the proposed action as headline, the evidence,
+/// then the decision — which happens on the forge, because
+/// freshcrab owns no record of this work and no local
+/// endpoint records a decision for it. The page offers the
+/// forge action and invents no form.
+pub fn render_incoming_item(
+    snapshot: &QueueSnapshot,
+    config: &Config,
+    escalation: &freshcrab::review_queue::IncomingEscalation,
+    present: Option<&HashSet<String>>,
+) -> String {
+    let current_href = item_href_incoming(escalation);
+    let mut out = page_start("item");
+    out.push_str("<p><a href=\"/?tab=needs-you\">← Needs you</a>");
+    if let Some(next) = next_needs_you(snapshot, present, &current_href) {
+        out.push_str(&format!(
+            " · <a data-next-item href=\"{}\">Next needing you: {} →</a>",
+            escape_html(&next.href),
+            escape_html(&next.reference),
+        ));
+    }
+    out.push_str("</p>\n");
+    out.push_str(&format!(
+        "<h1 translate=\"no\">{} {}</h1>\n",
+        escape_html(&escalation.instance),
+        escape_html(&escalation.reference)
+    ));
+    let ask = if escalation.proposed_action.trim().is_empty() {
+        escalation.summary.clone()
+    } else {
+        escalation.proposed_action.clone()
+    };
+    out.push_str(&format!("<p><strong>{}</strong></p>\n", escape_html(&ask)));
+    out.push_str("<section aria-labelledby=\"evidence\"><h2 id=\"evidence\">Evidence</h2>\n<dl>\n");
+    item_field(&mut out, "Summary", &escalation.summary);
+    if !escalation.title.is_empty() {
+        item_field(&mut out, "Title", &escalation.title);
+    }
+    if !escalation.author.is_empty() {
+        item_field(&mut out, "Author", &escalation.author);
+    }
+    item_field(&mut out, "Kind", &escalation.kind);
+    item_field(&mut out, "Instance", &escalation.instance);
+    item_field(
+        &mut out,
+        "Waiting since",
+        &format_cycle_time(&escalation.first_seen_unix.to_string()),
+    );
+    out.push_str("</dl>\n");
+    if !escalation.evidence.is_empty() {
+        out.push_str("<ul>\n");
+        for line in &escalation.evidence {
+            out.push_str(&format!("<li>{}</li>\n", escape_html(line)));
+        }
+        out.push_str("</ul>\n");
+    }
+    out.push_str("</section>\n");
+    out.push_str(
+        "<section aria-labelledby=\"decision-incoming\"><h2 id=\"decision-incoming\">Decision</h2>\n",
+    );
+    out.push_str(&format!(
+        "<p>Incoming trust is {}: freshcrab escalates this to you and acts on \
+         nothing. The decision happens on the forge; no local form records it.</p>\n",
+        config.trust.incoming.label()
+    ));
+    match freshcrab::notify::incoming_external_url(
+        &escalation.reference,
+        &escalation.instance,
+        &escalation.instance_url,
+        escalation.external_url.as_deref(),
+    ) {
+        Some(url) => out.push_str(&format!(
+            "<p><a href=\"{}\">Act on the forge — {}</a></p>\n",
+            escape_html(&url),
+            escape_html(&ask)
+        )),
+        None => out
+            .push_str("<p>No forge page is named in the record; act in the instance above.</p>\n"),
+    }
+    out.push_str("</section>\n");
+    out.push_str("<details><summary>Details</summary>\n<dl>\n");
+    item_field(&mut out, "Reference", &escalation.reference);
+    item_field(&mut out, "Instance URL", &escalation.instance_url);
+    if let Some(request_id) = escalation.request_id {
+        item_field(&mut out, "Request", &request_id.to_string());
+    }
+    out.push_str("</dl>\n");
+    let json = Response::pretty_json(escalation);
+    out.push_str("<details><summary>Full record</summary>\n<pre tabindex=\"0\" role=\"region\" aria-label=\"Full record\" translate=\"no\">");
+    out.push_str(&escape_html(&json));
+    out.push_str("</pre></details>\n</details>\n");
     out.push_str(KEYBOARD_SCRIPT);
     out.push_str(PAGE_END);
     out
@@ -3751,7 +4080,6 @@ fn prepared_action_html(record: &freshcrab::review_queue::ReviewRecord) -> Strin
             "<label>Prepared body <textarea name=\"body\" rows=\"10\" cols=\"80\">{}</textarea></label>\n",
             escape_html(&prepared.body)
         ));
-        out.push_str(&mutation_auth_html("Approving a prepared action"));
         out.push_str(
             "<button type=\"submit\" disabled>Approve prepared action</button> <span data-result role=\"status\"></span>\n</form>\n",
         );
@@ -3765,7 +4093,6 @@ fn prepared_action_html(record: &freshcrab::review_queue::ReviewRecord) -> Strin
     out.push_str("<form method=\"post\" data-prepared=\"/api/prepared-action\">\n");
     out.push_str(&hidden);
     out.push_str("<input type=\"hidden\" name=\"action\" value=\"dismiss\">\n");
-    out.push_str(&mutation_auth_html("Dismissing a prepared action"));
     out.push_str(
         "<button type=\"submit\" disabled>Dismiss prepared action</button> <span data-result role=\"status\"></span>\n</form>\n",
     );
