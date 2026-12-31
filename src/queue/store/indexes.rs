@@ -954,14 +954,19 @@ impl Queue {
     }
 
     /// Merge what a lock-bypassing writer (heartbeat CLI) landed on
-    /// disk since load, so the next save does not discard it. Entries,
-    /// review records and pending target cleanups: disk-only items
-    /// adopt wholesale; shared items merge field by field against the
-    /// load-time snapshot (untouched fields adopt disk, touched keep
-    /// memory). Journals union; held locks merge heartbeat fields.
-    /// Queue-level fields stay in-memory except update checks, adopted
-    /// wholesale, and new disk cleanups, adopted by run id; a cleanup
-    /// swept since load never resurrects. `updated_at` keeps the newer
+    /// disk since load, so the next save does not discard it. Entries
+    /// and review records: disk-only items adopt wholesale; shared
+    /// items merge field by field against the load-time snapshot
+    /// (untouched fields adopt disk, touched keep memory). Pending
+    /// target cleanups do not merge field by field: a shared run
+    /// keeps the in-memory copy, and a disk run adopts by run id
+    /// only when absent from both memory and the load-time snapshot,
+    /// so a cleanup swept since load never resurrects. Journals
+    /// union; held locks merge heartbeat fields. Queue-level fields
+    /// stay in-memory except update checks, reconciled by ID against
+    /// the load-time snapshot (a completed outcome beats a pending
+    /// copy, the later completion wins between completed copies,
+    /// removals honoured both ways). `updated_at` keeps the newer
     /// stamp. Missing file merges nothing; unreadable file fails the
     /// merge; unparsable bytes carry no CLI mutation, so the save
     /// proceeds and heals loudly. Returns true when anything adopted.

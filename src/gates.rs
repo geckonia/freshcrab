@@ -1,45 +1,42 @@
 //! Daemon pre-submit gates: the packaging skill's check list and
-//! stamp semantics as daemon-side checks recorded in the queue
-//! store. This module defines the checks, evaluates a run into a
-//! verdict, and records it against the entry's `GateStamp` through
-//! the queue API; the queue area owns all record fields. The Cargo
-//! geectl requirement is the floor: older geectl lacks leaves the
-//! gate consumes, and running without them would silently lose
-//! coverage.
+//! stamp semantics as daemon-side checks in the queue store. This
+//! module defines the checks, evaluates a run into a verdict, and
+//! records it against the entry's `GateStamp`; the queue area owns
+//! all record fields. The Cargo geectl requirement is the floor:
+//! older geectl lacks leaves the gate consumes, and running
+//! without them would silently lose coverage.
 //!
 //! [`GateCheck::all`] is the single-source inventory (23 red-able
 //! checks plus non-red `parse-surface`, `changes-range`,
-//! `abi-symbols`); counts derive from it, never a second hand-kept
-//! list. `changes-patches` is not a gate check: the patch-mention
-//! rule is judged by `geectl changelog validate`, which also
-//! judges history insertion-only against the target snapshot.
-//! Verdicts are daemon-computed from the exact checked tree, never
-//! worker-attested: validators, source-policy, spec-cleaner, OBS
-//! build state, branch attestation, the adversarial grader and
-//! spec-notices are proven by the daemon or read UNJUDGED when
+//! `abi-symbols`); counts derive from it. `changes-patches` is not
+//! a gate check: `geectl changelog validate` judges patch-mention
+//! and history insertion-only against the target snapshot.
+//! Verdicts are daemon-computed from the exact checked
+//! tree, never worker-attested: validators, source-policy,
+//! spec-cleaner, OBS build state, branch attestation, adversarial
+//! grader and spec-notices are daemon-proven or read UNJUDGED when
 //! unavailable. Legs the daemon does not judge itself (`target`,
 //! `skill-scripts`, inferred build/spec legs) are attested, never
-//! proven; unattested or unresolved reads Unknown and stamps
-//! nothing. `ownership` requires a live holder per effective role
-//! for a package new to Factory. Only a run where every red-able
-//! check passed is GREEN; Unknown, Skipped, Note or unrecorded
-//! leaves it UNJUDGED. Provenance travels with every outcome: a
-//! GREEN run with attested checks stamps `attested`, never
-//! `proven`.
+//! proven; unattested/unresolved reads Unknown, stamps nothing.
+//! `ownership` requires a live holder per
+//! effective role for a package new to Factory. Only a run where
+//! every red-able check passed is GREEN; Unknown, Skipped, Note or
+//! unrecorded leaves it UNJUDGED. A GREEN run with attested checks
+//! stamps `attested`, never `proven`.
 //!
 //! Listing-judged legs judge the effective listing: the proven
-//! expanded tree of a linked or serviced branch when present, else
+//! expanded tree of a linked/serviced branch when present, else
 //! the plain listing; a linked plain listing with no proven
 //! expansion is Unknown, never judged partial. Spec cleaning is
-//! daemon-computed in the configured container image over the exact
+//! daemon-computed in the configured container over the exact
 //! snapshot specs; no worker variant cleans, and an unavailable
 //! step is Unknown, never a host tool or attested fallback.
 //!
 //! The pool route trusts no stamp built here: verdicts come only
 //! from the store's pool-stamp record for the exact tree and filed
-//! base, bound at filing time. No record reads NotReady; the gate
-//! stamp alone never authorizes a filing. A pool PR opens or
-//! updates, never merges.
+//! base, bound at filing. No record reads NotReady; the gate stamp
+//! alone never authorizes filing. A pool PR opens or updates,
+//! never merges.
 
 use crate::config::DowngradeOverride;
 use crate::downgrade_policy::judge_downgrade;

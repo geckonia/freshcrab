@@ -16,7 +16,9 @@
 //! validates the previous-generation map until the identity changes
 //! or a recheck fails (which clears validation). A failed scan leaves
 //! the original API error standing; a read/zstd failure drops the
-//! corrupt file (meta stays) so the next attempt re-downloads; a
+//! corrupt file only while it is still the generation that was
+//! scanned (meta stays; a replacement published since the scan is
+//! kept, never discarded) so the next attempt re-downloads; a
 //! structural failure is remembered for the generation. A resume
 //! restarts from zero when the served identity changes, so a download
 //! straddling rollover never splices two dumps.

@@ -1,44 +1,39 @@
-//! The signing delta guard: the candidate's keyring and
-//! signature set judged against the previous (target)
-//! package's, beside geectl's cryptographic verification of
-//! the candidate itself (`ByteContentValidator` in
-//! opensuse-source-validator 0.5.3: signature and keyring
-//! both present and valid verify, a signature with no
-//! keyring warns, anything exotic refuses — fail-closed, no
+//! The signing delta guard: the candidate's keyring and signature
+//! set judged against the previous (target) package's, beside
+//! geectl's cryptographic verification of the candidate itself
+//! (`ByteContentValidator` in opensuse-source-validator 0.5.3:
+//! signature and keyring both present and valid verify, a signature
+//! with no keyring warns, anything exotic refuses — fail-closed, no
 //! full GPG machinery here either).
 //!
-//! Verification alone cannot see a trust downgrade: a
-//! candidate that simply drops the keyring and signature
-//! the previous package carried verifies vacuously, and a
-//! candidate that swaps the keyring re-roots trust in a new
-//! key with no signal. The delta guard refuses both for
-//! human analysis: upstream signing discontinuation and
-//! key rotation are legitimate events for a person to
-//! confirm, and this leg refuses them for that analysis.
-//! Signing added where the previous package had none is
-//! accepted: the candidate's own verification judges it,
-//! and an added signature that does not verify already
-//! refuses there.
+//! Verification alone cannot see a trust downgrade: a candidate
+//! that simply drops the keyring and signature the previous
+//! package carried verifies vacuously, and a candidate that swaps
+//! the keyring re-roots trust in a new key with no signal. The
+//! delta guard refuses both for human analysis: upstream signing
+//! discontinuation and key rotation are legitimate events for a
+//! person to confirm, and this leg refuses them for that analysis.
+//! Signing added where the previous package had none is accepted:
+//! the candidate's own verification judges it, and an added
+//! signature that does not verify already refuses there.
 //!
-//! A side whose state comes from an unexpanded listing
-//! carrying a `_link` is unread, not partial: the plain
-//! listing names the link and its local overrides only,
-//! and the expanded tree's keyring and signature names
-//! are absent from it. Callers pass such a side as `None`
-//! and the comparison reads unknown; a proven expanded
-//! listing judges whole, like the tree it names. A git
-//! tree listing names every committed file, `_link`
-//! included, so its state is complete as listed.
+//! A side whose state comes from an unexpanded listing carrying a
+//! `_link` is unread, not partial: the plain listing names the link
+//! and its local overrides only, and the expanded tree's keyring
+//! and signature names are absent from it. Callers pass such a side
+//! as `None` and the comparison reads unknown; a proven expanded
+//! listing judges whole, like the tree it names. A git tree listing
+//! names every committed file, `_link` included, so its state is
+//! complete as listed.
 //!
-//! The bound is deliberately shallow, matching the
-//! verification surface: signatures are counted, not
-//! name-matched (a version bump renames the tarball and its
-//! signature together), and keyring identity is the keyring
-//! bytes — byte-identical is the same key material proven,
-//! any byte change escalates: telling a re-export of the
-//! same key from a different key needs a key-identity seam
-//! geectl does not export, so the byte change itself is
-//! the escalation signal.
+//! The bound is deliberately shallow, matching the verification
+//! surface: signatures are counted, not name-matched (a version
+//! bump renames the tarball and its signature together), and
+//! keyring identity is the keyring bytes — byte-identical is the
+//! same key material proven, any byte change escalates: telling a
+//! re-export of the same key from a different key needs a
+//! key-identity seam geectl does not export, so the byte change
+//! itself is the escalation signal.
 
 use crate::diagnostic::{bounded_message, sampled_join};
 use std::collections::{BTreeMap, BTreeSet};
