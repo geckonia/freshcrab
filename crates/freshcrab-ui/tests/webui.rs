@@ -5899,7 +5899,7 @@ fn csp_hashes_cover_rendered_pages() {
                 let end = after.find(&close).expect("inline block closes");
                 if !(tag == "script" && attributes.contains("src=")) {
                     let hash = base64::engine::general_purpose::STANDARD
-                        .encode(sha2::Sha256::digest(after[..end].as_bytes()));
+                        .encode(sha2::Sha256::digest(&after.as_bytes()[..end]));
                     assert!(
                         policy.contains(&format!("'sha256-{hash}'")),
                         "{path}: inline {tag} block missing from CSP"
@@ -6051,7 +6051,7 @@ fn flow_bulk_partial_failure_surfaces_per_item() {
         ": recorded.",
         ": not recorded (",
         ": unknown — daemon unreachable, check before retrying.",
-        "if (!failed) window.location.reload();",
+        "if (!failed) {\n    window.location.reload();",
     ] {
         assert!(
             freshcrab_ui::webui::ISLANDS_JS.contains(outcome),
