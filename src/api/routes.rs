@@ -2085,10 +2085,10 @@ pub struct QueueRow {
     /// Seconds of grace remaining, while a grace is running.
     pub grace_remaining_secs: Option<u64>,
     pub obs_build: Option<Box<builds::Summary>>,
-    /// The forge page for a row with no item page here
-    /// (an incoming escalation: the human acts on the
-    /// forge); `None` for entries and records, which link
-    /// to their item page.
+    /// The forge page for an incoming escalation, carried
+    /// for the item page's action link (and as the row
+    /// link fallback when no dedupe key is present);
+    /// `None` for entries and records.
     pub external_url: Option<String>,
 }
 
@@ -2319,9 +2319,9 @@ pub fn record_row(
 /// One incoming escalation as a dashboard row: the
 /// `incoming` queue, state `escalated` (the human is the
 /// next actor, so the needs-a-human preset keeps it), the
-/// proposed action as the ask, and the forge page as the
-/// link — there is no item page for work freshcrab does
-/// not own a record of.
+/// proposed action as the ask, linking its item page by
+/// dedupe key like every other row; the forge page rides
+/// along as that page's action link.
 pub fn incoming_row(
     escalation: &crate::review_queue::IncomingEscalation,
     overrides: &PreparedPriorityOverrides,
