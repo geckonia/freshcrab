@@ -91,7 +91,7 @@ fn scoped_discovery_budgets_stay_bounded() {
     // uncapped: a busy instance's search returns every open
     // row, so the row cap and the detail budget must both
     // follow from the set — ten rows per name (at least the
-    // unscoped 50), eight detail reads per kept row.
+    // unscoped 50), detail budget eight times the row cap.
     assert_eq!(scoped_discovery_budgets(0), (50, 400));
     assert_eq!(scoped_discovery_budgets(1), (50, 400));
     assert_eq!(scoped_discovery_budgets(3), (50, 400));

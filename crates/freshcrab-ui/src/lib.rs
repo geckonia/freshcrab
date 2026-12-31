@@ -1,41 +1,31 @@
-//! The standalone dashboard process: HTML from the daemon's
-//! `GET /api/state`, `/api/*` proxied to the daemon. Protocol
-//! headers are added only after validating the caller. Foreign
-//! browser origins reject on mutations and loopback browser
-//! reads; with password auth, same-origin under any Host is
-//! allowed instead.
+//! The standalone dashboard process: HTML from the daemon's `GET /api/state`, `/api/*`
+//! proxied to the daemon. Protocol headers follow caller validation. Foreign browser
+//! origins reject on mutations and loopback browser reads; with password auth,
+//! same-origin under any Host is allowed instead.
 //!
-//! Browser auth is opt-in on loopback, required off it. With a
-//! password configured, an attested host-loopback caller (local
-//! Host, no forwarded or unknown headers), or a configured or
-//! discovered loopback-publish peer attested the same way, is
-//! passwordless; every
-//! other peer needs a session or Basic credential, sign-in routes
-//! and no-op logout excepted. Session and loopback mutations
-//! carry a CSRF token; a live session takes precedence over
-//! ambient `Authorization`, while sign-in POSTs verify the
-//! presented credential and rotate the session. Login failures
-//! rate-limit per peer and globally. Without a password the
-//! dashboard is loopback-only: non-loopback bind refuses to
-//! start and a local Host is required.
+//! Browser auth is opt-in on loopback, required off it. With a password, an attested
+//! host-loopback caller (local Host, no forwarded or unknown headers), or a configured
+//! or discovered loopback-publish peer attested the same way, is passwordless; every
+//! other peer needs a session or Basic credential, sign-in routes and no-op logout
+//! excepted. Session and loopback mutations carry a CSRF token; a live session outranks
+//! ambient `Authorization`; sign-in POSTs verify the credential and rotate the session.
+//! Login failures rate-limit per peer and globally. Without a password: loopback-only,
+//! non-loopback bind refuses to start, local Host required.
 //!
-//! The daemon token is held server-side, forwarded only on
-//! authorized mutations and loopback attestation to a daemon
-//! advertising token validation, never sent to the browser; a
-//! browser-presented token is never forwarded. A presented
-//! `Authorization` header is ignored only in the
-//! password-enabled branch of `authenticate`, beside an attested
-//! loopback caller or a live session, which return before
-//! parsing it (neither verified nor counted toward lockout) —
-//! and only if it reaches there: with browser auth the parser's
-//! `authorization_allowed` can refuse a foreign-origin request
-//! carrying it first, live session or not. Without a password a
-//! presented header is refused even on loopback.
-//! Update-check, worker-control, scope and releaser switch stay
-//! loopback-caller-only. No `X-Forwarded-For` trust;
-//! `X-Forwarded-Proto` alone pins the Origin scheme and cookie
-//! `Secure` flag. Daemon unreachable renders stale state under a
-//! banner or a 503 page; proxied `/api/*` answers 503 JSON; an
+//! The daemon token stays server-side, forwarded only on authorized mutations and
+//! loopback attestation to a daemon advertising token validation, never to the browser;
+//! a browser-presented token is never forwarded. A presented `Authorization` header is
+//! ignored in the password-enabled branch of `authenticate`, beside an attested
+//! loopback caller or a live session, which return before parsing it (neither verified
+//! nor counted toward lockout); `logout` likewise handles a live session or loopback
+//! caller first; its Authorization branch verifies, not ignores, a presented
+//! credential. That ignoring applies only if the header reaches `authenticate`: with
+//! browser auth the parser's `authorization_allowed` can refuse a foreign-origin
+//! request carrying it first, live session or not. Without a password a presented
+//! header is refused even on loopback. Update-check, worker-control, scope and releaser
+//! switch stay loopback-caller-only. No `X-Forwarded-For` trust; `X-Forwarded-Proto`
+//! alone pins the Origin scheme and cookie `Secure` flag. Daemon unreachable renders
+//! stale state under a banner or a 503 page; proxied `/api/*` answers 503 JSON; an
 //! `api_version` mismatch always renders the 503 page.
 
 pub mod auth;
