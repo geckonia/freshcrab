@@ -6353,8 +6353,37 @@ fn flow_hygiene_unrecorded_qualified_never_reads_clean() {
         "unrecorded never reads clean: {html}"
     );
     assert!(html.contains("not an all-clear"), "{html}");
+    assert!(
+        html.contains("Fix the notification path and the next sweep records them."),
+        "disabled/suppressed remedy is the path fix: {html}"
+    );
+
+    // A duplicate alone is transient: the next sweep
+    // re-notifies and records it, so the warning must not
+    // tell the human to fix the notification path.
+    snapshot.hygiene = freshcrab::api_dto::HygieneStateDto {
+        last_run_unix: Some(now - 3600),
+        unrecorded_duplicate: 1,
+        ..Default::default()
+    };
+    let html = route_test(&get("/?tab=hygiene"), &snapshot, &config).body;
+    assert!(html.contains("1 duplicate notice(s)"), "{html}");
+    assert!(
+        html.contains("Duplicate notice(s) are transient"),
+        "duplicate remedy is the next sweep, not a path fix: {html}"
+    );
+    assert!(
+        !html.contains("Fix the notification path"),
+        "duplicate-only warning names no path fix: {html}"
+    );
 
     // Beside recorded findings the warning stands too.
+    snapshot.hygiene = freshcrab::api_dto::HygieneStateDto {
+        last_run_unix: Some(now - 3600),
+        unrecorded_notifier_disabled: 2,
+        unrecorded_notify_suppressed: 1,
+        ..Default::default()
+    };
     snapshot.hygiene.findings = vec![hygiene_finding(
         "package",
         "devel:example",
