@@ -3,8 +3,6 @@ use freshcrab::api::builds::{observation, package_url, summary};
 use freshcrab::queue::QueueEntry;
 use std::fmt::Write;
 
-const STALE: &str = "var(--warning)";
-
 pub(super) fn running(entry: &QueueEntry, now: u64) -> String {
     let Some(s) = summary(entry, now) else {
         return " · OBS: unknown".into();
@@ -13,7 +11,7 @@ pub(super) fn running(entry: &QueueEntry, now: u64) -> String {
     let revision = escape_html(&s.revision);
     if c == Default::default() {
         return format!(
-            " · Last OBS observation · revision <code translate=\"no\" style=\"overflow-wrap:anywhere\">{revision}</code> · <strong style=\"color:{STALE}\">stale · unknown · incomplete read {} ago</strong>",
+            " · Last OBS observation · revision <code class=\"build-observation\" translate=\"no\">{revision}</code> · <strong class=\"text-warning\">stale · unknown · incomplete read {} ago</strong>",
             duration_text(s.age_secs)
         );
     }
@@ -24,12 +22,14 @@ pub(super) fn running(entry: &QueueEntry, now: u64) -> String {
     } else {
         ""
     };
-    let color = if c.failed > 0 {
-        "var(--danger)"
+    // The failed count carries the status colour as a
+    // theme class; a clean, fresh observation inherits.
+    let class = if c.failed > 0 {
+        " class=\"text-danger\""
     } else if s.stale {
-        STALE
+        " class=\"text-warning\""
     } else {
-        "inherit"
+        ""
     };
     let progress = if s.unbound_progress {
         " (branch activity, revision unverified)"
@@ -37,7 +37,7 @@ pub(super) fn running(entry: &QueueEntry, now: u64) -> String {
         ""
     };
     format!(
-        " · <span style=\"overflow-wrap:anywhere;font-variant-numeric:tabular-nums\">Last OBS observation · revision <code translate=\"no\">{revision}</code> · <strong style=\"color:{color}\">{} failed{warning}</strong> · {} succeeded · {} unknown · {} running · {} pending{progress} · {} ago</span>",
+        " · <span class=\"build-observation\">Last OBS observation · revision <code translate=\"no\">{revision}</code> · <strong{class}>{} failed{warning}</strong> · {} succeeded · {} unknown · {} running · {} pending{progress} · {} ago</span>",
         c.failed,
         c.succeeded,
         c.unknown,
@@ -52,7 +52,7 @@ pub(super) fn details(entry: &QueueEntry, now: u64) -> String {
         return "<h2>OBS Branch Build</h2><p>Unknown — no revision-linked results.</p>".into();
     };
     let mut out = format!(
-        "<section style=\"overflow-wrap:anywhere;font-variant-numeric:tabular-nums\"><h2>OBS Branch Build</h2><p><span translate=\"no\">{} · {}/{}</span> · Run <code translate=\"no\">{}</code>{}<br>Updated {}</p>",
+        "<section class=\"build-observation\"><h2>OBS Branch Build</h2><p><span translate=\"no\">{} · {}/{}</span> · Run <code translate=\"no\">{}</code>{}<br>Updated {}</p>",
         escape_html(&b.instance),
         escape_html(&b.project),
         escape_html(&b.package),
