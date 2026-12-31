@@ -1,0 +1,21 @@
+{
+  "worker_completion": {
+    "run_id": "run-1",
+    "package": "foo",
+    "model": "recorded-worker-model",
+    "started_at": 1000,
+    "finished_at": 2000
+  },
+  "forge_branch": {
+    "source_project": "home:scarabeus_iv:branches:foo-2.0",
+    "source_package": "foo",
+    "target_project": "devel:languages:python",
+    "target_package": "foo"
+  },
+  "obs_submit_readback": {
+    "sr_id": "1400001",
+    "state": "new",
+    "source_project": "home:scarabeus_iv:branches:foo-2.0",
+    "target_project": "devel:languages:python"
+  }
+}
