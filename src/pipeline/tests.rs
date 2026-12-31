@@ -268,13 +268,13 @@ fn ruleset_stage_failure_degrades_the_classification_health() {
     note_ruleset_stage_failure(
         &mut health,
         "review_ruleset.json",
-        &ReviewQueueError("comment stage is not ready".to_string()),
+        &ReviewQueueError::new("comment stage is not ready".to_string()),
     );
     assert!(!health.as_ref().unwrap().degraded());
     note_ruleset_stage_failure(
         &mut health,
         "review_ruleset.json",
-        &ReviewQueueError("cannot read ruleset file review_ruleset.json: missing".to_string()),
+        &ReviewQueueError::new("cannot read ruleset file review_ruleset.json: missing".to_string()),
     );
     let health = health.unwrap();
     assert!(health.degraded());

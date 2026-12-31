@@ -592,7 +592,14 @@ def check_prepared_form(browser, fixtures):
         textarea = form.locator("textarea[name=body]")
         if body is not None:
             textarea.fill(body)
-        form.locator("button[type=submit]").click()
+        # Wait for the prepared-action POST itself: the UI
+        # sets "Recording..." before fetch, so result text
+        # alone can appear before the route handler records
+        # the payload.
+        with page.expect_response(
+            lambda response: response.url.endswith("/api/prepared-action")
+        ):
+            form.locator("button[type=submit]").click()
         page.wait_for_function(
             "() => document.querySelector('form[data-prepared] [data-result]')"
             ".textContent.length > 0"

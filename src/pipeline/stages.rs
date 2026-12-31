@@ -2655,8 +2655,9 @@ pub(crate) fn route_collected_outcome(
         if Queue::sr_bound_filing(entry, filing))
         && !gate.drains()
         && queue.no_sr_slot_left(config.daily_sr_cap)
-        && !entry.testing_hold_applies(
+        && !entry.testing_hold_applies_with(
             crate::live_gate::LiveGate::effective(entry.stamped_mode(), gate).holds_filing(),
+            config.trust.updater != crate::config::TrustMode::Agent,
         )
     {
         // The ReadyToFile outcome proves the worker finished:

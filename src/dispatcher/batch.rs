@@ -910,13 +910,16 @@ impl<'a> Dispatcher<'a> {
             // kind-aware cap gates at handoff, collect and submitter time.
             // The backoff skip runs first, matching the submitter's order, so
             // both stages record one reason. A filing the testing hold will
-            // withhold spends no cap (`testing_hold_applies` is the one
+            // withhold spends no cap (`testing_hold_applies_with` is the one
             // spelling, shared with submitter and handoff reserve); a
-            // graduated filing files live and is capped. Only effective
-            // Testing withholds: under dry-run the cap stops the entry.
+            // graduated filing files live and is capped. A held surface (testing or
+            // trust hold) withholds; dry-run alone does not.
             if queue.no_sr_slot_left(self.config.daily_sr_cap)
                 && Queue::sr_bound(entry)
-                && !entry.testing_hold_applies(gate.is_testing())
+                && !entry.testing_hold_applies_with(
+                    gate.is_testing(),
+                    self.config.trust.updater != crate::config::TrustMode::Agent,
+                )
             {
                 report.count_cap_stopped(ForgeKind::Obs.as_str(), &entry.instance);
                 report.outcomes.push(DispatchEntryOutcome {

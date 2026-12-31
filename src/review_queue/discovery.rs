@@ -2030,7 +2030,7 @@ pub fn discover(
         eprintln!("warning: {warning}");
     }
     let scan = enumerate_instances()
-        .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
+        .map_err(|e| ReviewQueueError::new(format!("cannot enumerate geectl instances: {e}")))?;
     let (queued, unresolved_devel_packages) = queued_repositories(http, &scan, queue, filing_url);
     let mut queue = ReviewQueue::new(queue);
     let mut report = discover_with_scan(
@@ -3108,7 +3108,7 @@ pub fn refresh_signals(
     filing_url: &str,
 ) -> Result<SignalReport, ReviewQueueError> {
     let scan = enumerate_instances()
-        .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
+        .map_err(|e| ReviewQueueError::new(format!("cannot enumerate geectl instances: {e}")))?;
     let (queued, unresolved_devel_packages) = queued_repositories(http, &scan, queue, filing_url);
     let mut queue = ReviewQueue::new(queue);
     let mut report = refresh_with_scan(
@@ -3445,7 +3445,7 @@ pub fn reconcile_parked(
     }
     let mut queue = ReviewQueue::new(queue);
     let scan = enumerate_instances()
-        .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
+        .map_err(|e| ReviewQueueError::new(format!("cannot enumerate geectl instances: {e}")))?;
     reconcile_with_scan(config, own_filings, http, &mut queue, dry_run, scan)
 }
 

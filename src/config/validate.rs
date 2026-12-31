@@ -925,8 +925,10 @@ pub fn set_priority_override(
 }
 
 /// Upsert the top-level `releaser_mode:` line in config file
-/// text, preserving every other line and a trailing comment
-/// on the replaced line; append the key when absent. Text
+/// text, preserving every other line except an existing
+/// nested `trust.releaser`, which it synchronizes to the
+/// same mode, and a trailing comment on the replaced line;
+/// append the key when absent. Text
 /// only: the caller validates the result with
 /// `load_config_text`, exactly like
 /// [`upsert_priority_override`]. An indented occurrence (a
