@@ -100,7 +100,8 @@ impl ReleaserMode {
             "dry-run" => Ok(ReleaserMode::DryRun),
             "live" => Ok(ReleaserMode::Live),
             other => Err(format!(
-                "expected disabled, dry-run, or live, got {other:?}"
+                "expected disabled, dry-run, or live, got {shown:?}",
+                shown = crate::url::redact_label_for_error(other)
             )),
         }
     }

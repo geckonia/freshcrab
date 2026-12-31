@@ -12,15 +12,6 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-/// The dynamic per-host GitHub key families
-/// (`github_repos_<HOST>`, `github_queue_orgs_<HOST>`,
-/// `github_queue_repos_<HOST>`): the one prefix table the
-/// unknown-key filter, the list-key check, and the
-/// diagnostic redaction all read, so a new family cannot
-/// land in one site and miss another.
-pub(crate) const GITHUB_PER_HOST_KEY_PREFIXES: &[&str] =
-    &["github_repos_", "github_queue_orgs_", "github_queue_repos_"];
-
 pub(crate) const KNOWN_KEYS: &[&str] = &[
     "packages",
     "exclusions",
@@ -2021,60 +2012,26 @@ pub(crate) fn strip_comment(line: &str) -> &str {
     line
 }
 
-/// The per-host key family `key` belongs to, when it
-/// carries a non-empty host suffix: the one prefix match
-/// every key-position diagnostic reads, so the suffix
-/// redacts the same way in each.
-fn per_host_key_prefix(key: &str) -> Option<&'static str> {
-    GITHUB_PER_HOST_KEY_PREFIXES.iter().copied().find(|prefix| {
-        key.strip_prefix(prefix)
-            .is_some_and(|suffix| !suffix.is_empty())
-    })
-}
-
 /// Config text safe to echo in a diagnostic: the line
 /// number or field name locates it, so the echo only needs
-/// its shape. A per-host key spelling in label position
-/// keeps its family with the host suffix redacted, like
-/// [`shown_config_key`]; anything else redacts through
-/// [`redact_url_for_error`] (scheme+host, or the label
-/// alone; a bare token echoes nothing beyond a forge-kind
-/// word or `localhost`). Every config diagnostic echoing
-/// raw operator text goes through here or
-/// [`shown_config_label`], so the per-host suffix redacts
-/// in each of them.
+/// its shape. [`redact_url_for_error`] keeps a per-host
+/// key spelling's family with the host suffix redacted and
+/// redacts anything else to scheme+host or the label
+/// alone. The family check lives in the shared redactor,
+/// so delegated parsers outside this module redact the
+/// same way.
 pub(crate) fn shown_config_line(trimmed: &str) -> String {
-    let key = trimmed.split(':').next().unwrap_or_default().trim();
-    if let Some(prefix) = per_host_key_prefix(key) {
-        if trimmed.contains(':') {
-            format!("{prefix}<redacted>:<redacted>")
-        } else {
-            format!("{prefix}<redacted>")
-        }
-    } else {
-        redact_url_for_error(trimmed)
-    }
+    redact_url_for_error(trimmed)
 }
 
 /// An identifier label from config text safe to echo in a
-/// diagnostic: [`redact_label_for_error`], except a
+/// diagnostic, through [`redact_label_for_error`]: a
 /// per-host key spelling in label position keeps its
-/// family with the host suffix redacted, like
-/// [`shown_config_line`] — a bare entry or a
-/// `label:value` entry naming that spelling must not echo
-/// the suffix the key diagnostics redact.
+/// family with the host suffix redacted, so a bare entry
+/// or a `label:value` entry naming that spelling cannot
+/// echo the suffix the key diagnostics redact.
 pub(crate) fn shown_config_label(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let label = trimmed.split(':').next().unwrap_or_default().trim();
-    if let Some(prefix) = per_host_key_prefix(label) {
-        if trimmed.contains(':') {
-            format!("{prefix}<redacted>:<redacted>")
-        } else {
-            format!("{prefix}<redacted>")
-        }
-    } else {
-        redact_label_for_error(raw)
-    }
+    redact_label_for_error(raw)
 }
 
 /// A config key safe to echo in an error: only the config-key

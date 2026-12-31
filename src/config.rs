@@ -20,8 +20,8 @@ use crate::releaser::ReleaserMode;
 use crate::sources::ForgeKind;
 use crate::target::Target;
 use crate::url::{
-    HttpsBaseError, raw_authority, redact_label_for_error, redact_url_for_error,
-    validate_https_base,
+    GITHUB_PER_HOST_KEY_PREFIXES, HttpsBaseError, per_host_key_prefix, raw_authority,
+    redact_label_for_error, redact_url_for_error, validate_https_base,
 };
 use crate::validate::{
     generated_plain_name, is_email_like, is_owner_repo, is_prebuilt_binary_artifact,

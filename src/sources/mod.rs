@@ -268,8 +268,9 @@ impl FromStr for ForgeKind {
             "jira" => Ok(ForgeKind::Jira),
             "redmine" => Ok(ForgeKind::Redmine),
             _ => Err(format!(
-                "unknown forge {input:?}: expected one of {}",
-                Self::ALL.map(|kind| kind.as_str()).join(", ")
+                "unknown forge {shown:?}: expected one of {}",
+                Self::ALL.map(|kind| kind.as_str()).join(", "),
+                shown = crate::url::redact_label_for_error(input)
             )),
         }
     }
