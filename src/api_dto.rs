@@ -249,10 +249,12 @@ pub struct CoverageHealthDto {
     pub verdict: String,
     /// Packages actually probed.
     pub checked: usize,
-    /// Packages in the resolved sweep scope, when the sweep
-    /// recorded it: `Some(0)` is an empty resolved scope,
-    /// distinct from a scope not yet resolved (`None`, also
-    /// an older daemon). Defaulted for mixed peers.
+    /// Packages in the effective sweep scope (the resolved
+    /// list plus any listed/discovered Leap packages the
+    /// sweep augmented in), when the sweep recorded it:
+    /// `Some(0)` is an empty effective scope, distinct from
+    /// a scope not yet recorded (`None`, also an older
+    /// daemon). Defaulted for mixed peers.
     #[serde(default)]
     pub scope_packages: Option<usize>,
     /// Sources lost for at least one package (partial only).
@@ -281,7 +283,7 @@ impl CoverageHealthDto {
     }
 
     /// True when the sweep watched nothing: it checked no
-    /// package, or its resolved scope was empty. A complete
+    /// package, or its effective scope was empty. A complete
     /// verdict over zero packages is not idle-healthy.
     pub fn watching_nothing(&self) -> bool {
         self.checked == 0 || self.scope_packages == Some(0)
@@ -1389,10 +1391,11 @@ pub struct ScopeViewDto {
     pub exclusions: Vec<String>,
     pub watch_all_packages: bool,
     pub override_reasons: Vec<ScopeOverrideReasonDto>,
-    /// Packages in the last resolved sweep scope: `Some(0)`
-    /// is an empty resolved scope (watching nothing), `None`
-    /// is not yet resolved — never rendered as empty or
-    /// healthy. Defaulted for mixed peers.
+    /// Packages in the last sweep's effective scope:
+    /// `Some(0)` is an empty effective scope (watching
+    /// nothing), `None` is not yet recorded — never
+    /// rendered as empty or healthy. Defaulted for mixed
+    /// peers.
     #[serde(default)]
     pub resolved_scope_packages: Option<usize>,
 }

@@ -381,10 +381,14 @@ pub fn state_dto(
     mutation_token_configured: bool,
 ) -> StateDto {
     let snapshot = &dashboard.snapshot;
-    let instances = match scan_cache.current() {
+    // One scan read for the whole response: `instances.present`
+    // and `watch_health` judge the same scan, so a config change
+    // between reads cannot make them disagree.
+    let scan = scan_cache.current();
+    let instances = match &scan {
         Some(scan) => InstancesDto {
             present: Some(
-                present_instance_names(&scan, config)
+                present_instance_names(scan, config)
                     .into_iter()
                     .collect::<BTreeSet<String>>(),
             ),
@@ -474,7 +478,7 @@ pub fn state_dto(
         coverage: dashboard.coverage.clone(),
         review_classification: dashboard.review_classification.clone(),
         releaser_audit: dashboard.releaser_audit.clone(),
-        watch_health: watch_health(config, config_error, scan_cache),
+        watch_health: watch_health(config, config_error, scan.as_deref()),
     }
 }
 
@@ -490,7 +494,7 @@ pub fn state_dto(
 fn watch_health(
     config: &Config,
     config_error: Option<&str>,
-    scan_cache: &mut ScanCache,
+    scan: Option<&InstanceScan>,
 ) -> Vec<crate::api_dto::WatchHealthDto> {
     let mut out: Vec<crate::api_dto::WatchHealthDto> = if config_error.is_some() {
         Vec::<crate::sources::registry::WatchHealth>::new()
@@ -515,9 +519,9 @@ fn watch_health(
     // leg with no client on its arm banners by name. Geectl
     // instances the config never names are not a leg.
     if config_error.is_none()
-        && let Some(scan) = scan_cache.current()
+        && let Some(scan) = scan
     {
-        for health in crate::sources::registry::geectl_watch_health(config, &scan) {
+        for health in crate::sources::registry::geectl_watch_health(config, scan) {
             out.push(crate::api_dto::WatchHealthDto {
                 forge: health.forge.as_str().to_string(),
                 instance: health.instance,

@@ -1026,12 +1026,17 @@ pub fn geectl_watch_health(
                     .any(|candidate| candidate == &label)
             })
             .collect();
-        let build_errors: Vec<String> = matching
+        let build_errors: Vec<crate::review_queue::ArmBuildError> = matching
             .iter()
             .filter_map(|instance| crate::review_queue::arm_buildable(instance, kind).err())
             // A health-check HTTP client that cannot construct
             // judges nothing: the daemon polls with its own.
-            .filter(|error| !error.starts_with("health-check HTTP client unavailable"))
+            .filter(|error| {
+                !matches!(
+                    error,
+                    crate::review_queue::ArmBuildError::HttpUnavailable(_)
+                )
+            })
             .collect();
         if build_errors.len() < matching.len() {
             continue;
@@ -1043,16 +1048,26 @@ pub fn geectl_watch_health(
         };
         let reason = if matching.is_empty() {
             format!("no {forge_name} client for instance {label}")
-        } else if build_errors
-            .iter()
-            .all(|error| error.starts_with("no ") && error.ends_with("credentials"))
-        {
+        } else if build_errors.iter().all(|error| {
+            matches!(
+                error,
+                crate::review_queue::ArmBuildError::MissingCredentials
+            )
+        }) {
             format!("no {forge_name} credentials for instance {label}")
         } else {
-            format!(
-                "cannot build the {forge_name} client for instance {label}: {}",
-                build_errors[0]
-            )
+            // Name the construction refusal, not a sibling
+            // arm's missing credentials.
+            let refusal = build_errors
+                .iter()
+                .find(|error| {
+                    !matches!(
+                        error,
+                        crate::review_queue::ArmBuildError::MissingCredentials
+                    )
+                })
+                .unwrap_or(&build_errors[0]);
+            format!("cannot build the {forge_name} client for instance {label}: {refusal}")
         };
         // Explained when the scan's unscannable report already
         // names this leg's cause, tied by instance identity —

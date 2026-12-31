@@ -3045,6 +3045,51 @@ pub(crate) fn validate_gitea_follow_up_inputs(
     }
 }
 
+/// The Gitea arm client for a follow-up write, through the
+/// shared instance-arm builder: missing credentials and a
+/// construction refusal both land in the `Commit` channel,
+/// with the messages the write has always carried.
+fn gitea_arm_client<'a>(
+    http: &'a dyn geectl::http::HttpClient,
+    instance: &Instance,
+) -> Result<GiteaClient<'a>, FollowUpWriteError> {
+    match build_arm_client(instance, ForgeKind::Gitea, http) {
+        Ok(ArmClient::Gitea(client)) => Ok(client),
+        Ok(ArmClient::Obs(_)) => Err(FollowUpWriteError::Commit(
+            "cannot build the Gitea client: builder returned the OBS arm".to_string(),
+        )),
+        Err(ArmBuildError::MissingCredentials) => Err(FollowUpWriteError::Commit(
+            "no Gitea credentials for the instance".to_string(),
+        )),
+        Err(error) => Err(FollowUpWriteError::Commit(format!(
+            "cannot build the Gitea client: {error}"
+        ))),
+    }
+}
+
+/// The OBS arm client for a follow-up write, through the
+/// shared instance-arm builder (devel Gitea attach included):
+/// `missing` names which instance lacked credentials, in the
+/// `Commit` channel like a construction refusal.
+fn obs_arm_client<'a>(
+    http: &'a dyn geectl::http::HttpClient,
+    instance: &Instance,
+    missing: &str,
+) -> Result<SshObsClient<'a>, FollowUpWriteError> {
+    match build_arm_client(instance, ForgeKind::Obs, http) {
+        Ok(ArmClient::Obs(client)) => Ok(client),
+        Ok(ArmClient::Gitea(_)) => Err(FollowUpWriteError::Commit(
+            "cannot build the OBS client: builder returned the Gitea arm".to_string(),
+        )),
+        Err(ArmBuildError::MissingCredentials) => {
+            Err(FollowUpWriteError::Commit(missing.to_string()))
+        }
+        Err(error) => Err(FollowUpWriteError::Commit(format!(
+            "cannot build the OBS client: {error}"
+        ))),
+    }
+}
+
 /// Write the submission's trivial diff into the target package
 /// of a Gitea pull request through geectl's working-copy
 /// `commit`, the same landing the OBS write makes: the changed
@@ -3083,8 +3128,7 @@ pub(crate) fn follow_up_write_gitea(
             "no Gitea credentials for the instance".to_string(),
         ));
     };
-    let gitea = GiteaClient::with_base(http, &instance.url, gitea_creds.clone())
-        .map_err(|e| FollowUpWriteError::Commit(format!("cannot build the Gitea client: {e}")))?;
+    let gitea = gitea_arm_client(http, instance)?;
     let mut contents: Vec<(&String, String)> = Vec::new();
     for file in files {
         let text = crate::error::guarded_geectl(|| {
@@ -3123,20 +3167,11 @@ pub(crate) fn follow_up_write_gitea(
             "no filing OBS instance to check the target package out through".to_string(),
         ));
     };
-    let Some(obs_creds) = &obs_instance.obs_credentials else {
-        return Err(FollowUpWriteError::Commit(
-            "no OBS credentials for the filing instance".to_string(),
-        ));
-    };
-    let client =
-        SshObsClient::with_base_and_credentials(http, &obs_instance.url, obs_creds.clone())
-            .and_then(|obs| {
-                crate::obs_gateway::with_devel_gitea_credentials(
-                    obs,
-                    obs_instance.devel_gitea_credentials.as_ref(),
-                )
-            })
-            .map_err(|e| FollowUpWriteError::Commit(format!("cannot build the OBS client: {e}")))?;
+    let client = obs_arm_client(
+        http,
+        obs_instance,
+        "no OBS credentials for the filing instance",
+    )?;
     let token = match gitea_creds {
         Credentials::Bearer { token } => Some(token),
         _ => None,
@@ -3267,20 +3302,17 @@ pub(crate) fn follow_up_write_obs(
     message: &str,
     dry_run: &geectl::obs::DryRun,
 ) -> Result<String, FollowUpWriteError> {
-    let Some(creds) = &instance.obs_credentials else {
+    // Presence first, before input validation, as before: a
+    // credentialless instance refuses with that reason even
+    // when the binding would also fail validation. The shared
+    // builder re-reads the credentials after validation.
+    if instance.obs_credentials.is_none() {
         return Err(FollowUpWriteError::Commit(
             "no OBS credentials for the instance".to_string(),
         ));
-    };
+    }
     let inputs = validate_follow_up_inputs(ForgeKind::Obs, binding, files)?;
-    let client = SshObsClient::with_base_and_credentials(http, &instance.url, creds.clone())
-        .and_then(|obs| {
-            crate::obs_gateway::with_devel_gitea_credentials(
-                obs,
-                instance.devel_gitea_credentials.as_ref(),
-            )
-        })
-        .map_err(|e| FollowUpWriteError::Commit(format!("cannot build the OBS client: {e}")))?;
+    let client = obs_arm_client(http, instance, "no OBS credentials for the instance")?;
     // The revisions the write pins: the binding's recorded ones
     // when geectl supplied them, else the packages' current
     // revisions read live just before the checkout — the live
