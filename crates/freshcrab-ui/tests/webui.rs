@@ -2324,7 +2324,10 @@ fn dashboard_browser() {
         &snapshot,
         &canned_panel(&snapshot, &config),
         &config,
-        &ListQuery::from_query(&request.query),
+        &ListQuery {
+            tab: Some("queue"),
+            ..ListQuery::from_query(&request.query)
+        },
         Some(&HashSet::new()),
         &CycleStatus::default(),
         None,
@@ -2342,8 +2345,8 @@ fn dashboard_browser() {
         .map(|i| test_entry(&format!("pkg-{i:03}"), UpdateKind::Routine))
         .collect();
     for (name, query) in [
-        ("encoded", "state=pending&q=pkg%2D&page=2"),
-        ("reordered", "q=pkg&state=pending&page=2"),
+        ("encoded", "state=pending&q=pkg%2D&page=2&tab=queue"),
+        ("reordered", "q=pkg&state=pending&page=2&tab=queue"),
         ("explicit", "state=pending&q=pkg&page=2&tab=queue"),
         (
             "duplicate",
@@ -2367,6 +2370,7 @@ fn dashboard_browser() {
         std::fs::write(dir.path().join(format!("{name}.query")), query).unwrap();
     }
     for (name, query) in [
+        ("needs-you", "tab=needs-you"),
         ("queue", "tab=queue"),
         ("filtered", "tab=queue&progress=1"),
         ("cycle", "tab=cycle"),
@@ -2880,7 +2884,7 @@ fn dashboard_pagination_hrefs_escape_ampersands() {
     assert!(
         response
             .body
-            .contains("href=\"/?queue=hotfix&amp;kind=security&amp;page=1\""),
+            .contains("href=\"/?queue=hotfix&amp;kind=security&amp;page=1&amp;tab=queue\""),
         "got: {}",
         response.body
     );
@@ -3144,8 +3148,8 @@ fn summary_counts_before_pagination_and_keeps_non_status_filters() {
     assert!(html.contains("Pending</span> <strong>101</strong>"));
     assert!(html.contains("100 of 101 shown (page 1)"));
     assert_eq!(html.matches("<tr data-row-key=").count(), 100);
-    assert!(html.contains("q=pkg%2D&amp;progress=1&amp;page=1"));
-    assert!(html.contains("state=pending&amp;q=pkg%2D&amp;page=2"));
+    assert!(html.contains("q=pkg%2D&amp;progress=1&amp;page=1&amp;tab=queue"));
+    assert!(html.contains("state=pending&amp;q=pkg%2D&amp;page=2&amp;tab=queue"));
     let locked = route_test(&get("/?tab=queue&progress=1"), &snapshot, &config).body;
     assert!(locked.contains("Has Lock</span> <strong>1</strong>"));
     assert!(locked.contains("<br><small>Has lock</small>"));

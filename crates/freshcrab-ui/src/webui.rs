@@ -665,7 +665,7 @@ fn status_summary(
         } else {
             ""
         };
-        let url = escape_html(&preset.to_query_string(1));
+        let url = format!("{}&amp;tab=queue", escape_html(&preset.to_query_string(1)));
         out.push_str(&format!(
             r#"<li><a href="/{url}"{current}><span><svg width="20" height="20" aria-hidden="true" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="{icon}"/></svg> {label}</span> <strong>{count}</strong></a></li>"#
         ));
@@ -1933,7 +1933,7 @@ fn render_queue(
     let shown = page_rows.len();
 
     out.push_str(
-        "<form method=\"get\" action=\"/\" autocomplete=\"off\" aria-label=\"Filter queue\"><div class=\"grid\">\n",
+        "<form method=\"get\" action=\"/\" autocomplete=\"off\" aria-label=\"Filter queue\"><input type=\"hidden\" name=\"tab\" value=\"queue\"><div class=\"grid\">\n",
     );
     out.push_str(&format!(
         "<label>Search <input type=\"search\" spellcheck=\"false\" placeholder=\"Handle, title or author…\" name=\"q\" value=\"{}\"></label>\n",
@@ -1943,7 +1943,7 @@ fn render_queue(
         "<label>Queue <select name=\"queue\">{}</select></label>\n",
         select_options(QUEUE_FILTER_VALUES, query.queue.as_deref())
     ));
-    out.push_str("</div><div class=\"grid\"><button type=\"submit\">Filter</button><a href=\"/\">Reset</a></div>\n");
+    out.push_str("</div><div class=\"grid\"><button type=\"submit\">Filter</button><a href=\"/?tab=queue\">Reset</a></div>\n");
     let advanced = query.state.is_some()
         || query.instance.is_some()
         || query.kind.is_some()
@@ -2078,13 +2078,19 @@ fn render_queue(
     if page > 1 {
         out.push_str(&format!(
             "<a href=\"/{}\">Previous</a> ",
-            escape_html(&query.to_query_string(page - 1))
+            format!(
+                "{}&amp;tab=queue",
+                escape_html(&query.to_query_string(page - 1))
+            )
         ));
     }
     if shown.saturating_add((page - 1).saturating_mul(PAGE_SIZE)) < total {
         out.push_str(&format!(
             "<a href=\"/{}\">Next</a>",
-            escape_html(&query.to_query_string(page.saturating_add(1)))
+            format!(
+                "{}&amp;tab=queue",
+                escape_html(&query.to_query_string(page.saturating_add(1)))
+            )
         ));
     }
     out.push_str("</p>\n");
@@ -3936,7 +3942,7 @@ fn activity_page(
     let pct = |value: Option<f64>| value.map_or_else(|| "—".to_string(), |v| format!("{v:.1}%"));
     for day in &stats.per_day {
         out.push_str(&format!(
-            "<tr><th scope=\"row\">{}</th><td><a href=\"/?day={}&activity=reviewed\">{}</a></td><td><a href=\"/?day={}&activity=req-changes\">{}</a></td><td><a href=\"/?day={}&activity=human\">{}</a></td><td><a href=\"/?day={}&activity=forwards\">{}</a></td><td><a href=\"/?day={}&activity=declined-to-us\">{}</a></td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+            "<tr><th scope=\"row\">{}</th><td><a href=\"/?tab=queue&amp;day={}&amp;activity=reviewed\">{}</a></td><td><a href=\"/?tab=queue&amp;day={}&amp;activity=req-changes\">{}</a></td><td><a href=\"/?tab=queue&amp;day={}&amp;activity=human\">{}</a></td><td><a href=\"/?tab=queue&amp;day={}&amp;activity=forwards\">{}</a></td><td><a href=\"/?tab=queue&amp;day={}&amp;activity=declined-to-us\">{}</a></td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
             escape_html(&day.date),
             escape_html(&day.date), day.reviewed,
             escape_html(&day.date), day.req_changes,
