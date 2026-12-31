@@ -262,7 +262,8 @@ def digest_pins(text):
 # is the source command only as its own token -- directly
 # after a case arm's `)` counts (`x). ./lib.sh`,
 # `x)"." ./lib.sh`) -- never a glob, path or decimal
-# point.
+# point. The backslash-escaped spelling counts like
+# `\source` and `\eval` (`\. ./lib.sh`).
 # Full-line comments are excluded; a form named in a string
 # or inline comment counts, fail-closed. Comparisons and
 # expansions (`"$image" = x`, `[[ $image == x ]]`), a
@@ -282,7 +283,7 @@ _IMAGE_ASSIGNMENT_PATTERNS = (
     r"(?:\(\(|\blet\b)[^;|&\n]*(?:\+\+|--)[ \t]*image\b",
     r"\{[ \t]*image[ \t]*\}[<>]",
     r"\b(?:eval|source)(?![-./\w])",
-    r"(?<![^\s;|&({!)])[\"']?\.[\"']?(?=[\s;|&)}]|$)",
+    r"(?<![^\s;|&({!)\\])[\"']?\.[\"']?(?=[\s;|&)}]|$)",
 )
 
 
