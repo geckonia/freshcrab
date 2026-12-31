@@ -4,12 +4,17 @@
 # runs end to end in a scratch root with stub cargo,
 # node, npm and podman on PATH: cargo dumps the exact
 # expected page set (extracted from the script, so the
-# test cannot drift from it), npm ci installs a stub
-# validator, and podman records that it was reached.
-# A usable node with a validator whose --version fails
-# must exit nonzero naming the validator path and the
-# expected version, never silently under set -e; an
-# unusable node must fall through to podman.
+# test cannot drift from it) and its invocation is
+# asserted verbatim, so dropping a test target or the
+# dump filter cannot pass; a missing or extra dumped
+# page is refused before any validator runs. npm ci
+# installs a stub validator, and podman records that it
+# was reached. A usable node with a validator whose
+# --version fails must exit nonzero naming the validator
+# path and the expected version, never silently under
+# set -e; an unusable or malformed node version must
+# fall through to podman, and with neither a usable node
+# nor podman the terminal diagnostic names both routes.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -27,9 +32,16 @@ awk '/^expected="/{flag=1} flag{print} flag&&/"$/{exit}' \
 
 cat >"$tmp/bin/cargo" <<'EOF'
 #!/usr/bin/env bash
+printf 'cargo %s dump=%s\n' "$*" "${FRESHCRAB_A11Y_DUMP_DIR:-}" \
+    >>"$STUB_LOG"
 while IFS= read -r file; do
-    [ -n "$file" ] && : >"$FRESHCRAB_A11Y_DUMP_DIR/$file"
+    [ -n "$file" ] || continue
+    [ "$file" = "${STUB_OMIT_PAGE:-}" ] && continue
+    : >"$FRESHCRAB_A11Y_DUMP_DIR/$file"
 done <"$STUB_EXPECTED"
+if [ -n "${STUB_EXTRA_PAGE:-}" ]; then
+    : >"$FRESHCRAB_A11Y_DUMP_DIR/$STUB_EXTRA_PAGE"
+fi
 EOF
 cat >"$tmp/bin/node" <<'EOF'
 #!/usr/bin/env bash
@@ -92,19 +104,41 @@ page_ran() {
         "$tmp/log"
 }
 
+cargo_ran() {
+    # The dump invocation verbatim, anchored at the log
+    # line start: dropping --test auth, the a11y_dump
+    # filter or --ignored, or dumping elsewhere, fails
+    # here instead of passing on the stub's page set.
+    awk -v needle="cargo test --locked -q -p freshcrab-ui --test webui --test auth a11y_dump -- --ignored dump=$tmp/.ui-a11y-dump." \
+        'index($0, needle) == 1 { found = 1 } END { exit !found }' \
+        "$tmp/log"
+}
+
 run_case() {
-    # $1 node version, $2 validator, $3 want: diagnostic|podman|mismatch|podman-diagnostic|ok|podman-ok
+    # $1 node version, $2 validator, $3 want: diagnostic|podman|mismatch|podman-diagnostic|ok|podman-ok|dump-differs
+    # $4 page the cargo stub omits, $5 extra page it dumps.
     : >"$tmp/log"
     rm -rf "$tmp/tools/ui-a11y/node_modules"
     set +e
     out="$(
         STUB_EXPECTED="$tmp/expected" STUB_LOG="$tmp/log" \
         STUB_NODE_VERSION="$1" STUB_VALIDATOR="$2" \
+        STUB_OMIT_PAGE="${4:-}" STUB_EXTRA_PAGE="${5:-}" \
         PATH="$tmp/bin:$PATH" \
         bash "$tmp/scripts/ui-a11y.sh" 2>&1
     )"
     rc=$?
     set -e
+    if ! cargo_ran; then
+        echo "FAIL node $1: cargo dump invocation differs, log=$(cat "$tmp/log")" >&2
+        fail=1
+    fi
+    case "$out" in
+        *"integer expression expected"*)
+            echo "FAIL node $1: version probe leaked a shell arithmetic error, out=$out" >&2
+            fail=1
+            ;;
+    esac
     case "$3" in
         diagnostic)
             if [ "$rc" -eq 0 ] \
@@ -169,6 +203,18 @@ run_case() {
                 fail=1
             fi
             ;;
+        dump-differs)
+            # A missing or extra page refuses before any
+            # install or validator, on either route.
+            if [ "$rc" -eq 0 ] \
+                || ! grep -qF \
+                    'ui-a11y: dump file set differs from the expected pages' \
+                    <<<"$out" \
+                || grep -qE '^(npm|podman|validator) ' "$tmp/log"; then
+                echo "FAIL dump set omit=${4:-} extra=${5:-}: want refusal before validator, rc=$rc out=$out log=$(cat "$tmp/log")" >&2
+                fail=1
+            fi
+            ;;
     esac
 }
 
@@ -196,6 +242,10 @@ run_keep() {
     )"
     rc=$?
     set -e
+    if ! cargo_ran; then
+        echo "FAIL reuse: cargo dump invocation differs, log=$(cat "$tmp/log")" >&2
+        fail=1
+    fi
 }
 run_keep
 if [ "$rc" -ne 0 ] || grep -q '^npm ' "$tmp/log" \
@@ -278,5 +328,64 @@ if [ "$rc" -eq 0 ] || ! grep -q 'npm ci' "$tmp/log" \
     echo "FAIL podman version mismatch with matching stamp: want reinstall+mismatch diagnostic, rc=$rc out=$out log=$(cat "$tmp/log")" >&2
     fail=1
 fi
+
+# Malformed node output is unusable, never a shell
+# arithmetic error or a usable version: it falls through
+# to podman exactly like an old node.
+run_case 22.x.0 good podman-ok
+run_case 22..0 good podman-ok
+run_case not-a-version broken podman-diagnostic
+run_case '' good podman-ok
+
+# The exact dump set is judged before the validator: an
+# omitted page and an extra page both refuse.
+run_case 22.22.0 good dump-differs needs-you.html
+run_case 22.22.0 good dump-differs '' extra.html
+
+# Terminal route: PATH isolated to the tools the script
+# itself needs plus the cargo stub (and, in one case, a
+# malformed node), with no npm and no podman reachable
+# from the host. The diagnostic must name both routes
+# and no validator may run.
+run_terminal() {
+    # $1 label, $2 node version to stub (empty: no node).
+    iso="$tmp/bin-isolated-$1"
+    mkdir -p "$iso"
+    for tool in bash mktemp dirname basename sort sed cut cat rm; do
+        ln -sf "$(command -v "$tool")" "$iso/$tool"
+    done
+    if command -v sha256sum >/dev/null 2>&1; then
+        ln -sf "$(command -v sha256sum)" "$iso/sha256sum"
+    else
+        ln -sf "$(command -v shasum)" "$iso/shasum"
+    fi
+    cp "$tmp/bin/cargo" "$iso/cargo"
+    if [ -n "$2" ]; then
+        cp "$tmp/bin/node" "$iso/node"
+    fi
+    chmod +x "$iso/cargo" ${2:+"$iso/node"}
+    : >"$tmp/log"
+    rm -rf "$tmp/tools/ui-a11y/node_modules"
+    set +e
+    out="$(
+        STUB_EXPECTED="$tmp/expected" STUB_LOG="$tmp/log" \
+        STUB_NODE_VERSION="$2" STUB_VALIDATOR=good \
+        PATH="$iso" \
+        /bin/bash "$tmp/scripts/ui-a11y.sh" 2>&1
+    )"
+    rc=$?
+    set -e
+    if [ "$rc" -eq 0 ] \
+        || ! grep -qF \
+            'ui-a11y: need node ^22.22.0 or >=24.8.0 with npm, or podman' \
+            <<<"$out" \
+        || ! cargo_ran \
+        || grep -qE '^(npm|podman|validator) ' "$tmp/log"; then
+        echo "FAIL terminal $1: want named diagnostic, rc=$rc out=$out log=$(cat "$tmp/log")" >&2
+        fail=1
+    fi
+}
+run_terminal malformed-node 22.x.0
+run_terminal no-node ''
 
 exit "$fail"
