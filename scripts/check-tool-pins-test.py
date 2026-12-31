@@ -95,14 +95,14 @@ def run_fix(
     quadlet=QUADLET,
     compose=COMPOSE_ENV,
     ui_a11y=UI_A11Y,
-    extra_scripts=None,
+    extra_files=None,
     mode=("--fix",),
 ):
     """Run main(mode) against fixtures.
 
     Returns (rc, docker, quad, env, ui_a11y). A ui_a11y of
-    None leaves scripts/ui-a11y.sh absent; extra_scripts maps
-    script names to contents written beside it.
+    None leaves scripts/ui-a11y.sh absent; extra_files maps
+    repository-relative paths to contents written there.
     """
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -118,8 +118,10 @@ def run_fix(
         compose_path.write_text(compose)
         if ui_a11y is not None:
             ui_a11y_path.write_text(ui_a11y)
-        for name, content in (extra_scripts or {}).items():
-            (root / "scripts" / name).write_text(content)
+        for name, content in (extra_files or {}).items():
+            extra_path = root / name
+            extra_path.parent.mkdir(parents=True, exist_ok=True)
+            extra_path.write_text(content)
         saved = (
             pins.DOCKERFILE,
             pins.crates_latest,
@@ -501,6 +503,76 @@ for label, ui in (
         and compose == COMPOSE_ENV
         and ui_a11y == ui,
     )
+# An override of `image` after the canonical line escapes
+# nothing, whatever its spelling: chained, conditional,
+# declared with flags, subscripted, appended, printf -v,
+# read/for/unset, parameter-expansion assignment, eval and
+# nameref indirection all count as assignments and fail
+# closed, even carrying no digest of their own (the digest
+# count alone would pass every line below).
+for label, override in (
+    ("chained image override", 'true && image="docker.io/library/node:22"\n'),
+    ("semicolon image override", 'true; image="docker.io/library/node:22"\n'),
+    ("piped image override", 'true | image="docker.io/library/node:22"\n'),
+    (
+        "conditional image override",
+        'if true; then image="docker.io/library/node:22"; fi\n',
+    ),
+    (
+        "loop-body image override",
+        'while true; do image="docker.io/library/node:22"; break; done\n',
+    ),
+    ("declare-flag image override", 'declare -r image="docker.io/library/node:22"\n'),
+    ("declare-flags image override", 'declare -rx image="docker.io/library/node:22"\n'),
+    ("typeset-flag image override", 'typeset -r image="docker.io/library/node:22"\n'),
+    ("local-flag image override", 'local -r image="docker.io/library/node:22"\n'),
+    ("readonly image override", 'readonly image="docker.io/library/node:22"\n'),
+    ("export image override", 'export image="docker.io/library/node:22"\n'),
+    ("subscript image override", 'image[0]="docker.io/library/node:22"\n'),
+    ("append image override", 'image+=":22"\n'),
+    ("array image override", 'image=("docker.io/library/node:22")\n'),
+    ("printf -v image override", "printf -v image %s docker.io/library/node:22\n"),
+    ("printf -vimage override", "printf -vimage %s docker.io/library/node:22\n"),
+    ("bare local image", "local image\n"),
+    ("bare declare image", "declare image\n"),
+    ("read image override", "read -r image <<<docker.io/library/node:22\n"),
+    ("for image override", "for image in docker.io/library/node:22; do :; done\n"),
+    ("unset image", "unset image\n"),
+    ("expansion image override", ': "${image:=docker.io/library/node:22}"\n'),
+    ("env-prefix image", 'image="docker.io/library/node:22" true\n'),
+    ("subshell image override", '(image="docker.io/library/node:22")\n'),
+    ("eval image override", "eval 'image=docker.io/library/node:22'\n"),
+    ("nameref image override", "declare -n ref=image; ref=docker.io/library/node:22\n"),
+    ("bare declare -- image", "declare -- image\n"),
+    ("dynamic printf -v override", 'printf -v "$name" %s docker.io/library/node:22\n'),
+    ("sourced image override", ". ./lib.sh\n"),
+    ("source image override", "source ./lib.sh\n"),
+):
+    ui = UI_A11Y + override
+    rc, docker, quad, compose, ui_a11y = run_fix(LATEST, ui_a11y=ui)
+    check(f"{label} fails", rc == 1, f"rc={rc}")
+    check(
+        f"{label} write-free",
+        docker == DOCKERFILE
+        and quad == QUADLET
+        and compose == COMPOSE_ENV
+        and ui_a11y == ui,
+    )
+
+# Non-assignment mentions of the variable pass: comparisons,
+# expansions, a --image flag, a longer variable name and a
+# full-line comment naming an assignment pin nothing.
+rc, docker, quad, compose, ui_a11y = run_fix(
+    LATEST,
+    ui_a11y=UI_A11Y
+    + 'test "$image" = "pinned"\n'
+    + "[[ $image == docker.io/* ]]\n"
+    + 'echo "$image"\n'
+    + "true --image=docker.io/library/node:22 ximage=other\n"
+    + '# image="docker.io/library/node:22"\n',
+)
+check("non-assignment image mentions pass", rc == 0, f"rc={rc}")
+
 rc, docker, quad, compose, ui_a11y = run_fix(LATEST, ui_a11y=None)
 check("missing ui-a11y script fails", rc == 1 and ui_a11y is None, f"rc={rc}")
 check(
@@ -520,21 +592,54 @@ check(
 rc, docker, quad, compose, ui_a11y = run_fix(
     LATEST,
     ui_a11y=UI_A11Y + "# retired: node@sha256:" + "e" * 64 + "\n",
-    extra_scripts={"notes.sh": "# see node@sha256:" + "e" * 64 + "\n"},
+    extra_files={
+        "scripts/notes.sh": "# see node@sha256:" + "e" * 64 + "\n",
+        ".github/workflows/ci.yml": "# see node@sha256:" + "e" * 64 + "\n",
+    },
 )
 check("comment-only digests pass", rc == 0, f"rc={rc}")
 
-# A digest pin in any other non-test script has no registry
-# check and fails closed; test scripts carry synthetic
-# digests as fixtures and pass.
-for name in ("other.sh", "other.py"):
+# A digest pin in any other home has no registry check and
+# fails closed: nested/extensionless/.bash scripts, workflow
+# scripts and YAML (container:/docker://), compose and
+# quadlet units, production source and docs alike. Only
+# test fixtures and generated/vendor trees are excluded,
+# pinned below.
+digest_ref = "docker.io/library/node:22@sha256:" + "e" * 64
+for name, content in (
+    ("scripts/other.sh", f'image="{digest_ref}"\n'),
+    ("scripts/other.py", f'image = "{digest_ref}"\n'),
+    ("scripts/other.bash", f'image="{digest_ref}"\n'),
+    ("scripts/other", f'image="{digest_ref}"\n'),
+    ("scripts/nested/other.sh", f'image="{digest_ref}"\n'),
+    ("scripts/nested/tool.zsh", f'image="{digest_ref}"\n'),
+    (".github/workflows/other.sh", f'image="{digest_ref}"\n'),
+    (".github/workflows/nested/other.bash", f'image="{digest_ref}"\n'),
+    (
+        ".github/workflows/ci.yml",
+        f"jobs:\n  gate:\n    container: {digest_ref}\n",
+    ),
+    (
+        ".github/workflows/ci.yaml",
+        f"jobs:\n  gate:\n    steps:\n      - uses: docker://{digest_ref}\n",
+    ),
+    (
+        "contrib/compose/compose.yaml",
+        f"services:\n  node:\n    image: {digest_ref}\n",
+    ),
+    (
+        "contrib/quadlet/freshcrab.container",
+        f"[Container]\nImage={digest_ref}\n",
+    ),
+    ("src/prod.rs", f'const NODE: &str = "{digest_ref}";\n'),
+    ("docs/install.md", f"podman pull {digest_ref}\n"),
+    (
+        "scripts/other-sha512.sh",
+        'image="docker.io/library/node:22@sha512:' + "e" * 128 + '"\n',
+    ),
+):
     rc, docker, quad, compose, ui_a11y = run_fix(
-        LATEST,
-        extra_scripts={
-            name: 'image = "docker.io/library/node:22@sha256:'
-            + "e" * 64
-            + '"\n'
-        },
+        LATEST, extra_files={name: content}
     )
     check(f"unchecked digest in {name} fails", rc == 1, f"rc={rc}")
     check(
@@ -544,20 +649,86 @@ for name in ("other.sh", "other.py"):
         and compose == COMPOSE_ENV
         and ui_a11y == UI_A11Y,
     )
+# A digest beside the checked version pins, or in a
+# containerfile outside its FROM lines, is likewise
+# unchecked and fails.
+rc, docker, quad, compose, ui_a11y = run_fix(
+    LATEST, compose=COMPOSE_ENV + f"NODE_IMAGE={digest_ref}\n"
+)
+check("unchecked digest in compose env fails", rc == 1, f"rc={rc}")
+for label, dockerfile, quadlet in (
+    (
+        "dockerfile non-FROM digest",
+        DOCKERFILE + f"ARG NODE_IMAGE={digest_ref}\n",
+        QUADLET,
+    ),
+    (
+        "quadlet non-FROM digest",
+        DOCKERFILE,
+        QUADLET + f"ARG NODE_IMAGE={digest_ref}\n",
+    ),
+):
+    rc, docker, quad, compose, ui_a11y = run_fix(
+        LATEST, dockerfile=dockerfile, quadlet=quadlet
+    )
+    check(f"{label} fails", rc == 1, f"rc={rc}")
+    check(
+        f"{label} write-free",
+        docker == dockerfile
+        and quad == quadlet
+        and compose == COMPOSE_ENV
+        and ui_a11y == UI_A11Y,
+    )
+# The named exclusions pass: synthetic digests in test
+# homes and generated/vendor trees pin nothing.
 rc, docker, quad, compose, ui_a11y = run_fix(
     LATEST,
-    extra_scripts={
-        "other-test.sh": 'image="docker.io/library/node:22@sha256:'
-        + "e" * 64
-        + '"\n'
+    extra_files={
+        "scripts/other-test.sh": f'image="{digest_ref}"\n',
+        "scripts/nested/other_test.py": f'image = "{digest_ref}"\n',
+        ".github/workflows/branch-lease-test.sh": f'image="{digest_ref}"\n',
+        "tests/fixture.sh": f'image="{digest_ref}"\n',
+        "src/api/tests.rs": f'const NODE: &str = "{digest_ref}";\n',
+        "crates/freshcrab-ui/tests/webui.rs": f'const NODE: &str = "{digest_ref}";\n',
+        "target/debug/build/output.txt": f"{digest_ref}\n",
+        "tools/ui-a11y/node_modules/pkg/index.js": f'"{digest_ref}"\n',
+        "scripts/__pycache__/other.cpython-315.pyc": f"{digest_ref}\n",
     },
 )
-check("synthetic digest in test script passes", rc == 0, f"rc={rc}")
+check("synthetic digests in test/generated homes pass", rc == 0, f"rc={rc}")
 
-# Check mode fails on a stale ui-a11y node digest alone, and
-# a malformed registry node digest is never pinned verbatim.
+# A symlinked directory or a non-regular file is named,
+# never silently skipped (or read, which would block).
+import os
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    (root / "real").mkdir()
+    (root / "real/other.sh").write_text(f'image="{digest_ref}"\n')
+    (root / "linked").symlink_to(root / "real", target_is_directory=True)
+    os.mkfifo(root / "pipe")
+    found = list(pins.unchecked_digest_files(root, set()))
+    check(
+        "symlinked dir and fifo fail closed",
+        sorted(str(path) for path, _, _ in found)
+        == ["linked", "pipe", "real/other.sh"]
+        and all(
+            (digest is None) == (error is not None)
+            for _, digest, error in found
+        ),
+        f"found={found}",
+    )
+
+# Check mode fails on a stale ui-a11y node digest alone:
+# every other pin sits at its registry latest (rpmcrab
+# included, not ahead), the all-current control passes,
+# and moving only the node digest fails. A malformed
+# registry node digest is never pinned verbatim.
+isolated = dict(current, rpmcrab="0.4.7")
+rc, docker, quad, compose, ui_a11y = run_fix(isolated, mode=())
+check("check mode all-current passes", rc == 0, f"rc={rc}")
 rc, docker, quad, compose, ui_a11y = run_fix(
-    dict(current, node_digest="sha256:" + "c" * 64), mode=()
+    dict(isolated, node_digest="sha256:" + "c" * 64), mode=()
 )
 check("check mode stale node digest fails", rc == 1, f"rc={rc}")
 check(

@@ -6,8 +6,14 @@ image pins (contrib/compose/.env.example), fixed-release base
 digests and the ui-a11y gate's node image digest
 (scripts/ui-a11y.sh, outside any FROM line) must match
 registry/upstream latest; the rolling Tumbleweed base must
-carry no digest. A digest pin in any other script has no
-registry check here and fails closed. Dependabot cannot see
+carry no digest. A digest pin anywhere else in the tree --
+nested or extensionless scripts, workflow YAML container:/
+docker:// references, compose or quadlet units, production
+source, docs -- has no registry check here and fails closed;
+the only exclusions are test fixtures (test-named files and
+test/fixture directories, whose digests are synthetic) and
+generated/vendor trees (.git, target, node_modules,
+__pycache__, .venv, the ui-a11y dump). Dependabot cannot see
 the ARGs or the env-example pins, so this is their freshness
 signal. A pin ahead of its registry also fails check
 mode. Pin names and value spellings are validated fail-closed:
@@ -26,6 +32,7 @@ Run from the repository root: python3 scripts/check-tool-pins.py [--fix]
 """
 
 import json
+import os
 import re
 import sys
 import urllib.request
@@ -210,17 +217,132 @@ def rewrite_digest(text, image, tag, old_digest, new_digest):
     return pattern.subn(rf"\g<1>{new_digest}", text)
 
 
-def script_digest_pins(text):
-    """Digest pins in a script, full-line comments excluded.
+def digest_pins(text):
+    """Digest pins in `text`, full-line comments excluded.
 
     A comment naming a digest pins nothing; a digest in code
-    (assignment, argument, string) is a pin whether or not
-    this script checks it.
+    (assignment, argument, string, YAML value) is a pin
+    whether or not this script checks it.
+    """
+    code = "\n".join(
+        line
+        for line in text.splitlines()
+        if not line.lstrip().startswith(("#", "//"))
+    )
+    return re.findall(r"@sha(?:256:[0-9a-f]{64}|512:[0-9a-f]{128})\b", code)
+
+
+# Every direct assignment form for the shell variable
+# `image`: plain/append/subscript/array assignment anywhere
+# on a line (chained, conditional, env-prefix, subshell),
+# declare/typeset/local/readonly/export with or without
+# flags or a value, printf -v, read/mapfile/readarray/
+# getopts/unset/for/select naming it, parameter-expansion
+# assignment, arithmetic ++/--, fd allocation, and the
+# indirect forms that defeat a name scan (eval, nameref,
+# source, a dynamic printf -v name).
+# Full-line comments are excluded; a form named in a string
+# or inline comment counts, fail-closed. Comparisons and
+# expansions (`"$image" = x`, `[[ $image == x ]]`), a
+# --image flag and longer names (ximage) are not
+# assignments and do not count.
+_IMAGE_ASSIGNMENT_PATTERNS = (
+    r"(?<![\w$./:-])image(?:\[[^\]]*\])?[ \t]*\+?=(?!=)",
+    r"\$\{[ \t]*image(?:\[[^\]]*\])?[ \t]*[:+]?=",
+    r"\b(?:declare|typeset|local|readonly|export)"
+    r"(?:[ \t]+(?:-[A-Za-z]+|--))*[ \t]+image\b",
+    r"\bprintf\b[^;|&\n]*[ \t]-v[ \t]*(?:image\b|[\"']?\$)",
+    r"\b(?:read|mapfile|readarray|getopts|unset)\b[^;|&\n]*\bimage\b",
+    r"\b(?:for|select)[ \t]+image\b",
+    r"(?<![\w$])image[ \t]*(?:\+\+|--)",
+    r"(?:\(\(|\blet\b)[^;|&\n]*(?:\+\+|--)[ \t]*image\b",
+    r"\{[ \t]*image[ \t]*\}[<>]",
+    r"\beval\b",
+    r"(?m)(?:^|[;|&]|\bthen\b|\bdo\b)[ \t]*(?:source|\.)[ \t]",
+    r"\b(?:declare|typeset)\b[^;|&\n]*[ \t]-[A-Za-z]*n[A-Za-z]*\b",
+)
+
+
+def image_assignments(text):
+    """One line per assignment to `image` in a shell script.
+
+    Overlapping forms on one assignment (``declare -r
+    image=...`` matches two patterns) count once.
     """
     code = "\n".join(
         line for line in text.splitlines() if not line.lstrip().startswith("#")
     )
-    return re.findall(r"@sha256:[0-9a-f]{64}\b", code)
+    spans = []
+    for pattern in _IMAGE_ASSIGNMENT_PATTERNS:
+        spans.extend(match.span() for match in re.finditer(pattern, code))
+    lines = []
+    covered_until = -1
+    for start, end in sorted(spans):
+        if start < covered_until:
+            continue
+        covered_until = end
+        line_start = code.rfind("\n", 0, start) + 1
+        line_end = code.find("\n", start)
+        lines.append(code[line_start : line_end if line_end >= 0 else len(code)])
+    return lines
+
+
+_GENERATED_DIRS = {".git", "target", "node_modules", "__pycache__", ".venv"}
+
+
+def _is_test_home(relative):
+    """A test fixture home: synthetic digests, not pins."""
+    if any(
+        part in ("test", "tests", "fixture", "fixtures")
+        for part in relative.parts[:-1]
+    ):
+        return True
+    return bool(re.search(r"(?:^|[-_])tests?(?:[-_.]|$)", relative.name))
+
+
+def unchecked_digest_files(root, checked):
+    """(relative path, digest) pins with no registry check.
+
+    Every file under `root` is scanned -- scripts at any
+    depth and extension, workflow YAML, compose/quadlet
+    units, source, docs -- except the `checked` pin files
+    (judged against their FROM/image lines by the caller),
+    test fixture homes and generated/vendor trees. An
+    unreadable file is a failure, never a silent skip:
+    yields (relative path, None, error) for it.
+    """
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(
+            name
+            for name in dirnames
+            if name not in _GENERATED_DIRS
+            and not name.startswith(".ui-a11y-dump.")
+        )
+        # A symlinked directory is not descended by os.walk;
+        # name it instead of silently skipping its contents.
+        for name in list(dirnames):
+            if (Path(dirpath) / name).is_symlink():
+                dirnames.remove(name)
+                yield (
+                    (Path(dirpath) / name).relative_to(root),
+                    None,
+                    OSError("symlinked directory not scanned"),
+                )
+        for name in sorted(filenames):
+            path = Path(dirpath) / name
+            relative = path.relative_to(root)
+            if relative.as_posix() in checked or _is_test_home(relative):
+                continue
+            if not path.is_file():
+                yield relative, None, OSError("not a regular file")
+                continue
+            try:
+                text = path.read_text(errors="replace")
+            except OSError as error:
+                yield relative, None, error
+                continue
+            for digest in digest_pins(text):
+                yield relative, digest, None
 
 
 def rewrite_script_image_digest(text, image, tag, old_digest, new_digest):
@@ -536,7 +658,9 @@ def main(argv=None):
 
     containerfiles = [(DOCKERFILE, text), (quadlet, quadlet_text)]
     digests = set()
+    from_digests = {}
     for path, text_ in containerfiles:
+        from_digests[path] = []
         for line in text_.splitlines():
             if not re.match(r"(?i)\s*FROM\s", line):
                 continue
@@ -549,6 +673,8 @@ def main(argv=None):
                 failures.append(f"{path.name}: unparsable FROM line: {line.strip()}")
                 continue
             image, tag, digest = match.group(1), match.group(2), match.group(3)
+            if digest:
+                from_digests[path].append("@" + digest)
             if is_rolling(image):
                 if digest or tag != "latest":
                     failures.append(
@@ -560,34 +686,38 @@ def main(argv=None):
                 failures.append(f"{path.name}: base image not digest-pinned: {line.strip()}")
                 continue
             digests.add((image, tag, digest))
+    # A digest in a containerfile outside its checked FROM
+    # lines (an ARG, a label) is likewise unchecked.
+    for path, text_ in containerfiles:
+        if sorted(digest_pins(text_)) != sorted(from_digests[path]):
+            failures.append(
+                f"{path.name}: digest pins outside the checked"
+                " FROM lines have no registry check in this"
+                " script; add one"
+            )
     # The ui-a11y podman fallback pins its node image by
     # digest in an `image="..."` assignment, outside any FROM
     # line: same freshness check, same --fix rewrite. Exactly
-    # one assignment-shaped image line, spelled canonically;
-    # a missing, duplicate or unparsable line (no digest,
-    # short digest, unquoted, interpolated) fails closed
-    # instead of escaping the check.
+    # one assignment to `image` in any form (see
+    # image_assignments), spelled as the one canonical line;
+    # a missing, duplicate, override or unparsable spelling
+    # (no digest, short digest, unquoted, interpolated)
+    # fails closed instead of escaping the check.
     if ui_a11y_error is None:
-        assignments = [
-            line
+        assignments = image_assignments(ui_a11y_text)
+        canonical = [
+            match
             for line in ui_a11y_text.splitlines()
-            if re.match(
-                r"[ \t]*(?:(?:export|local|readonly|declare)[ \t]+)?"
-                r"image[ \t]*\+?=",
-                line,
+            if (
+                match := re.fullmatch(
+                    r'[ \t]*image="([A-Za-z0-9][A-Za-z0-9_./:-]*?)'
+                    r':([A-Za-z0-9_.-]+)@(sha256:[0-9a-f]{64})"'
+                    r"(?:[ \t]+#.*)?[ \t]*",
+                    line,
+                )
             )
         ]
-        match = (
-            re.fullmatch(
-                r'[ \t]*image="([A-Za-z0-9][A-Za-z0-9_./:-]*?)'
-                r':([A-Za-z0-9_.-]+)@(sha256:[0-9a-f]{64})"'
-                r"(?:[ \t]+#.*)?[ \t]*",
-                assignments[0],
-            )
-            if len(assignments) == 1
-            else None
-        )
-        if match is None:
+        if len(assignments) != 1 or len(canonical) != 1:
             failures.append(
                 "ui-a11y.sh: expected exactly one canonical"
                 ' image="<image>:<tag>@sha256:<digest>" line,'
@@ -599,32 +729,31 @@ def main(argv=None):
                 )
             )
         else:
+            match = canonical[0]
             digests.add((match.group(1), match.group(2), match.group(3)))
-        found = script_digest_pins(ui_a11y_text)
+        found = digest_pins(ui_a11y_text)
         if len(found) != 1:
             failures.append(
                 "ui-a11y.sh: expected exactly one digest pin,"
                 f" found {len(found)}; every digest pin needs a"
                 " registry check in this script"
             )
-    # A digest pin in any other (non-test) script likewise
-    # has no registry check here: fail closed naming it
-    # instead of letting it go stale unseen. Test scripts
-    # carry synthetic digests as fixtures, not pins.
-    scripts_dir = DOCKERFILE.parent / "scripts"
-    for path in sorted(scripts_dir.glob("*.sh")) + sorted(
-        scripts_dir.glob("*.py")
+    # A digest pin in any other home likewise has no
+    # registry check here: fail closed naming it instead of
+    # letting it go stale unseen.
+    checked_files = {
+        "Dockerfile",
+        "contrib/quadlet/Containerfile",
+        "scripts/ui-a11y.sh",
+    }
+    for relative, digest, error in unchecked_digest_files(
+        DOCKERFILE.parent, checked_files
     ):
-        if path == ui_a11y or "-test." in path.name:
-            continue
-        try:
-            script_text = path.read_text()
-        except OSError as error:
-            failures.append(f"scripts/{path.name}: cannot read: {error}")
-            continue
-        for digest in script_digest_pins(script_text):
+        if error is not None:
+            failures.append(f"{relative}: cannot read: {error}")
+        else:
             failures.append(
-                f"scripts/{path.name}: digest pin {digest} has no"
+                f"{relative}: digest pin {digest} has no"
                 " registry check in this script; add one"
             )
     for image, tag, digest in sorted(digests):

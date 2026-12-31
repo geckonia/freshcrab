@@ -214,21 +214,51 @@ mod tests {
 
     /// `css` with every `/* ... */` comment removed (an
     /// unterminated comment drops the rest of the sheet).
-    /// Comments carry no tokens, classify no block and
-    /// consume nothing, so every scan below runs on the
-    /// stripped sheet, never the raw one.
+    /// Quoted strings are verbatim, as in `css_normalized`:
+    /// a `/*` inside a string opens no comment and a quote
+    /// inside a comment opens no string. Comments carry no
+    /// tokens, classify no block and consume nothing, so
+    /// every scan below runs on the stripped sheet, never
+    /// the raw one.
     fn strip_comments(css: &str) -> String {
+        // The same quote/comment awareness as
+        // `css_normalized`: a comment opener inside a quoted
+        // string (escapes honoured) is string content, and
+        // a quote inside a comment opens no string.
         let mut stripped = String::with_capacity(css.len());
-        let mut rest = css;
-        while let Some(start) = rest.find("/*") {
-            stripped.push_str(&rest[..start]);
-            let Some(end) = rest[start..].find("*/") else {
-                rest = "";
-                break;
-            };
-            rest = &rest[start + end + 2..];
+        let mut quote: Option<char> = None;
+        let mut escaped = false;
+        let mut comment = false;
+        let mut chars = css.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if comment {
+                if ch == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    comment = false;
+                }
+                continue;
+            }
+            if let Some(open) = quote {
+                stripped.push(ch);
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == open {
+                    quote = None;
+                }
+                continue;
+            }
+            if ch == '/' && chars.peek() == Some(&'*') {
+                chars.next();
+                comment = true;
+                continue;
+            }
+            if matches!(ch, '"' | '\'') {
+                quote = Some(ch);
+            }
+            stripped.push(ch);
         }
-        stripped.push_str(rest);
         stripped
     }
 
@@ -762,6 +792,42 @@ mod tests {
     }
 
     #[test]
+    fn comment_stripping_is_string_aware() {
+        // A comment opener inside a quoted string is string
+        // content, not a comment: the rule after it (and the
+        // string itself) survives stripping.
+        assert_eq!(
+            strip_comments(r#"a { content: "/*"; } /* real */ b { color: red; }"#),
+            r#"a { content: "/*"; }  b { color: red; }"#
+        );
+        assert_eq!(
+            strip_comments("a { content: '/* not a comment */'; }"),
+            "a { content: '/* not a comment */'; }"
+        );
+        // An escaped quote does not end the string, so the
+        // comment-shaped text after it stays string content.
+        assert_eq!(
+            strip_comments(r#"a { content: "\" /* still string */"; } /* gone */"#),
+            r#"a { content: "\" /* still string */"; } "#
+        );
+        // A quote inside a comment opens no string.
+        assert_eq!(
+            strip_comments("/* \"don't */ a { color: red; }"),
+            " a { color: red; }"
+        );
+        // An unterminated comment drops the rest; an
+        // unterminated string is kept verbatim.
+        assert_eq!(
+            strip_comments("a { color: red; } /* tail"),
+            "a { color: red; } "
+        );
+        assert_eq!(
+            strip_comments(r#"a { content: "/* tail; }"#),
+            r#"a { content: "/* tail; }"#
+        );
+    }
+
+    #[test]
     fn hidden_placeholder_and_table_rules_are_pinned() {
         // label{display:block} must not override [hidden]:
         // the scope page toggles labels via .hidden.
@@ -787,20 +853,46 @@ mod tests {
             "narrow tables must opt out of the wide min-width",
         );
         // Collapse ignores border-radius: the rounded table
-        // panel needs separate borders at zero spacing, with
-        // corner cells curved to match.
+        // panel needs separate borders at zero spacing, its
+        // border and radius pinned with the rule, and all
+        // four corner cells curved to match. The corner
+        // selectors name the row sections, not the table's
+        // first/last child, so a caption or colgroup before
+        // the sections cannot steal a corner; the :has
+        // guards pick the first/last section that exists
+        // (thead over tbody over tfoot at the top, tfoot
+        // over tbody over thead at the bottom).
         assert_rule(
-            "table { border-collapse: separate; border-spacing: 0;",
-            "table panel rounding needs separate borders",
+            "table { border-collapse: separate; border-spacing: 0; width: 100%; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }",
+            "table panel rounding needs separate borders, border and radius",
         );
         assert!(
             !css_normalized(THEME_CSS).contains("border-collapse:collapse"),
             "collapsed borders would square off the table panel"
         );
-        assert_rule(
-            "table > :first-child > tr:first-child > :first-child { border-top-left-radius: calc(var(--radius) - 1px); }",
-            "corner cells must curve with the table panel",
-        );
+        for (rule, corner) in [
+            (
+                "table > thead:first-of-type > tr:first-child > :first-child, table:not(:has(> thead)) > tbody:first-of-type > tr:first-child > :first-child, table:not(:has(> thead, > tbody)) > tfoot:first-of-type > tr:first-child > :first-child { border-top-left-radius: calc(var(--radius) - 1px); }",
+                "top-left",
+            ),
+            (
+                "table > thead:first-of-type > tr:first-child > :last-child, table:not(:has(> thead)) > tbody:first-of-type > tr:first-child > :last-child, table:not(:has(> thead, > tbody)) > tfoot:first-of-type > tr:first-child > :last-child { border-top-right-radius: calc(var(--radius) - 1px); }",
+                "top-right",
+            ),
+            (
+                "table > tfoot:last-of-type > tr:last-child > :first-child, table:not(:has(> tfoot)) > tbody:last-of-type > tr:last-child > :first-child, table:not(:has(> tfoot, > tbody)) > thead:last-of-type > tr:last-child > :first-child { border-bottom-left-radius: calc(var(--radius) - 1px); }",
+                "bottom-left",
+            ),
+            (
+                "table > tfoot:last-of-type > tr:last-child > :last-child, table:not(:has(> tfoot)) > tbody:last-of-type > tr:last-child > :last-child, table:not(:has(> tfoot, > tbody)) > thead:last-of-type > tr:last-child > :last-child { border-bottom-right-radius: calc(var(--radius) - 1px); }",
+                "bottom-right",
+            ),
+        ] {
+            assert_rule(
+                rule,
+                &format!("{corner} corner cell must curve with the table panel"),
+            );
+        }
         // A wide pre in a scroll container sizes to its
         // content (at least the container), so its
         // background/border cover the scrolled-to line.
