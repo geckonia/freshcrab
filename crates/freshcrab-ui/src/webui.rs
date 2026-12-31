@@ -2077,20 +2077,14 @@ fn render_queue(
     out.push_str("<p id=\"queue-pages\">");
     if page > 1 {
         out.push_str(&format!(
-            "<a href=\"/{}\">Previous</a> ",
-            format!(
-                "{}&amp;tab=queue",
-                escape_html(&query.to_query_string(page - 1))
-            )
+            "<a href=\"/{}&amp;tab=queue\">Previous</a> ",
+            escape_html(&query.to_query_string(page - 1))
         ));
     }
     if shown.saturating_add((page - 1).saturating_mul(PAGE_SIZE)) < total {
         out.push_str(&format!(
-            "<a href=\"/{}\">Next</a>",
-            format!(
-                "{}&amp;tab=queue",
-                escape_html(&query.to_query_string(page.saturating_add(1)))
-            )
+            "<a href=\"/{}&amp;tab=queue\">Next</a>",
+            escape_html(&query.to_query_string(page.saturating_add(1)))
         ));
     }
     out.push_str("</p>\n");
