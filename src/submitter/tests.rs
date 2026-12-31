@@ -5314,6 +5314,80 @@ fn file_submit_open_sr_check_names_renamed_devel_package() {
 }
 
 #[test]
+fn file_submit_post_error_adoption_needs_live_duplicate_refusal() {
+    // The POST-race adoption arm reads both legs: a dry run
+    // never adopts a filing it never made, and a live POST
+    // failure that is not the duplicate refusal never adopts
+    // the exact SR standing next to it. Either leg alone
+    // falls through to the filing-error map.
+    let gateway_with = |err: GeectlError| {
+        let mut gateway = FakeObsGateway::new();
+        gateway.acting_login = Some("alice".to_string());
+        gateway.open_requests_for_package = Ok(vec!["1407813".to_string()]);
+        gateway.show_request = Ok(exact_open_submit_request("1407813"));
+        gateway.file_submit = Err(err);
+        gateway
+    };
+    let filing = submit_filing("tree".to_string());
+    // Dry run, duplicate refusal: Duplicate, not adopted.
+    let mut queue = test_queue();
+    queue
+        .add(stamped_entry(), DedupChecks::none(), &live())
+        .expect("add entry");
+    let entry = queue.find("foo").expect("entry").clone();
+    let gateway = gateway_with(GeectlError::new(
+        ErrorKind::AlreadyExists,
+        "submit request already exists for foo",
+    ));
+    match file_submit(
+        &mut queue,
+        &gateway,
+        &entry,
+        &filing,
+        Some("home:alice"),
+        false,
+        &DryRun::new(true),
+    ) {
+        FileOutcome::Duplicate { reason } => {
+            assert!(reason.contains("already open for foo"), "{reason}")
+        }
+        _ => panic!("expected Duplicate, a dry run adopts nothing"),
+    }
+    // Live, non-duplicate failure: Retryable, not adopted.
+    let mut queue = test_queue();
+    queue
+        .add(stamped_entry(), DedupChecks::none(), &live())
+        .expect("add entry");
+    queue
+        .lock_entry_for("foo", "", SUBMITTER_LOCK_OWNER, now_unix(), &live())
+        .expect("lock entry");
+    let entry = queue.find("foo").expect("entry").clone();
+    let gateway = gateway_with(GeectlError::new(ErrorKind::ServerError, "boom"));
+    match file_submit(
+        &mut queue,
+        &gateway,
+        &entry,
+        &filing,
+        Some("home:alice"),
+        false,
+        &live(),
+    ) {
+        FileOutcome::Retryable {
+            reason,
+            reached_post,
+            ..
+        } => {
+            assert!(reached_post, "the POST was attempted: {reason}");
+            assert!(
+                reason.contains("filing the submit for foo failed"),
+                "{reason}"
+            );
+        }
+        _ => panic!("expected Retryable, a non-duplicate failure adopts nothing"),
+    }
+}
+
+#[test]
 fn map_filing_error_maps_auth_duplicate_and_retryable() {
     // The one filing-error rule: auth stops the run, a
     // duplicate (per the arm's matcher) is a duplicate with
