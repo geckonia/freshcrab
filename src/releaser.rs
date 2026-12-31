@@ -2865,7 +2865,12 @@ mod tests {
     #[test]
     fn single_gate_accept_shapes_judge_by_their_own_gate_set() {
         let accept = sample_decisions().remove(0);
-        for gate in ["add-role", "set-bugowner", "change-devel"] {
+        // Every single-gate shape, named literally: the
+        // forge-to-gate selection below must state each
+        // one, so dropping a shape from the selection set
+        // fails here rather than silently judging it as a
+        // submit.
+        for gate in ["delete-rdeps", "add-role", "set-bugowner", "change-devel"] {
             let gates = vec![
                 GateVerdict {
                     gate: "request-state".to_string(),
@@ -2882,16 +2887,82 @@ mod tests {
                 execute(ReleaserMode::Live, &accept, &gates).is_ok(),
                 "{gate} set must permit live accept"
             );
+            let other = if gate == "delete-rdeps" {
+                "add-role"
+            } else {
+                "delete-rdeps"
+            };
             let mut mixed = gates.clone();
             mixed.push(GateVerdict {
-                gate: "delete-rdeps".to_string(),
+                gate: other.to_string(),
                 verdict: GateVerdictKind::Pass,
                 detail: "clean".to_string(),
             });
             assert!(
                 execute(ReleaserMode::Live, &accept, &mixed).is_err(),
-                "{gate} beside delete-rdeps must refuse as mixed"
+                "{gate} beside {other} must refuse as mixed"
             );
+            // The forge stating exactly this gate runs a
+            // live accept end to end and audits exactly
+            // this shape's set; stating it beside a submit
+            // gate refuses unjudged and executes nothing.
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let path = dir.path().join("releaser-audit.jsonl");
+            let mut forge = forge_with(&[("123", "review")]);
+            forge.accept = vec![gates[1].clone()];
+            let record = run_decision(
+                &path,
+                100,
+                ReleaserMode::Live,
+                None,
+                accept.clone(),
+                Some(&forge),
+            )
+            .unwrap();
+            assert!(
+                matches!(record.outcome, DecisionOutcome::Executed { .. }),
+                "{gate} alone must execute: {:?}",
+                record.outcome
+            );
+            assert_eq!(record.gates, gates, "{gate} audit set");
+            assert_eq!(forge.executed.borrow().len(), 1, "{gate} executions");
+            forge.accept.push(GateVerdict {
+                gate: "installcheck".to_string(),
+                verdict: GateVerdictKind::Pass,
+                detail: "clean".to_string(),
+            });
+            let record = run_decision(
+                &path,
+                160,
+                ReleaserMode::Live,
+                None,
+                accept.clone(),
+                Some(&forge),
+            )
+            .unwrap();
+            assert!(
+                matches!(record.outcome, DecisionOutcome::Refused { .. }),
+                "{gate} beside a submit gate must refuse: {:?}",
+                record.outcome
+            );
+            assert_eq!(
+                record
+                    .gates
+                    .iter()
+                    .map(|verdict| verdict.gate.as_str())
+                    .collect::<Vec<_>>(),
+                SUBMIT_ACCEPT_REQUIRED_GATES,
+                "{gate} mixed audit set"
+            );
+            assert!(
+                record.gates[1..]
+                    .iter()
+                    .all(|verdict| verdict.verdict == GateVerdictKind::Unjudged),
+                "{gate} mixed verdicts must judge unjudged: {:?}",
+                record.gates
+            );
+            assert_eq!(forge.executed.borrow().len(), 1, "{gate} executions");
+            assert_eq!(load_audit_records(&path).unwrap().len(), 2);
         }
     }
 
