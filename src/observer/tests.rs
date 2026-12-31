@@ -153,8 +153,11 @@ fn day_projection_counts_a_live_reservation() {
     // base: a live reservation counts against the day's
     // allowance. An estimate that fits the allowance only
     // when the reservation is forgotten must throttle.
+    // Pinned mid-month: on the last day the allowance is the
+    // whole month remainder, so one token past it is month
+    // exhaustion, not throttling.
     let dir = tmpdir();
-    let clock = PinnedToday::pin();
+    let clock = PinnedToday::pin_at((2026, 12, 15));
     let mut s = settings(31_000, u64::MAX);
     s.action_unit_model = "test-model".to_string();
     s.action_unit_estimate_input_tokens = 20;
@@ -351,6 +354,150 @@ fn daily_allowance_spent_in_full_each_day_sums_to_the_cap() {
 }
 
 #[test]
+fn daily_allowance_month_boundaries() {
+    // The first day paces over the whole month and the
+    // last day reads exactly the remainder, in 31- and
+    // 30-day months and in leap and non-leap February.
+    assert_eq!(daily_allowance(3100, 0, 2027, 1, 1), 100);
+    assert_eq!(daily_allowance(3100, 0, 2026, 12, 31), 3100);
+    assert_eq!(daily_allowance(3000, 0, 2026, 4, 1), 100);
+    assert_eq!(daily_allowance(3000, 0, 2026, 4, 30), 3000);
+    assert_eq!(daily_allowance(2900, 0, 2024, 2, 1), 100);
+    assert_eq!(daily_allowance(2900, 0, 2024, 2, 29), 2900);
+    assert_eq!(daily_allowance(2800, 0, 2026, 2, 1), 100);
+    assert_eq!(daily_allowance(2800, 0, 2026, 2, 28), 2800);
+    // Spend before today lowers the last day's remainder.
+    assert_eq!(daily_allowance(3100, 3000, 2026, 12, 31), 100);
+    assert_eq!(daily_allowance(2900, 2800, 2024, 2, 29), 100);
+}
+
+#[test]
+fn last_day_over_allowance_is_month_exhaustion_not_throttling() {
+    // On the last day the allowance is the whole month
+    // remainder, so the gate cannot throttle: exactly the
+    // remainder proceeds and one token past it exhausts
+    // the month, which is checked before the day allowance.
+    for date in [(2026, 12, 31), (2024, 2, 29), (2026, 2, 28)] {
+        let dir = tmpdir();
+        let _clock = PinnedToday::pin_at(date);
+        let mut observer = observer_in(dir.path(), settings(1000, u64::MAX / 2));
+        assert_eq!(observer.daily_allowance_tokens(), Some(1000), "{date:?}");
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 1000,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        let BudgetDecision::Proceed(reservation) = decision else {
+            panic!("expected Proceed at the remainder on {date:?}, got {decision:?}");
+        };
+        assert!(observer.release(reservation.id));
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 1001,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(decision, BudgetDecision::BudgetExhausted { .. }),
+            "expected BudgetExhausted past the remainder on {date:?}, got {decision:?}"
+        );
+    }
+}
+
+#[test]
+fn first_day_over_allowance_throttles_not_exhausts() {
+    // On the first day the allowance is the cap over the
+    // whole month, remainder dealt to today: spending it
+    // throttles the next token while the month cap is
+    // barely touched.
+    for (date, allowance) in [((2027, 1, 1), 33), ((2024, 2, 1), 35), ((2026, 2, 1), 36)] {
+        let dir = tmpdir();
+        let _clock = PinnedToday::pin_at(date);
+        let mut observer = observer_in(dir.path(), settings(1000, u64::MAX / 2));
+        assert_eq!(
+            observer.daily_allowance_tokens(),
+            Some(allowance),
+            "{date:?}"
+        );
+        let dry = DryRun::new(false);
+        observer
+            .record_spend(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: allowance,
+                    output: 0,
+                },
+                &dry,
+            )
+            .unwrap();
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 1,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(decision, BudgetDecision::Throttled { .. }),
+            "expected Throttled past the first-day allowance on {date:?}, got {decision:?}"
+        );
+    }
+}
+
+#[test]
+fn month_rollover_crosses_the_year_boundary() {
+    // A December ledger read in January rolls over like
+    // any month boundary: spend starts fresh and the
+    // allowance paces over the new month.
+    let dir = tmpdir();
+    let _clock = PinnedToday::pin_at((2027, 1, 1));
+    let mut observer = observer_in(dir.path(), settings(3100, u64::MAX / 2));
+    let dry = DryRun::new(false);
+    observer
+        .record_spend(
+            BudgetClient::Obs,
+            "test-model",
+            TokenUsage {
+                input: 3100,
+                output: 0,
+            },
+            &dry,
+        )
+        .unwrap();
+    observer.ledger.month = "2026-12".to_string();
+    let decision = observer
+        .check(
+            BudgetClient::Obs,
+            "test-model",
+            TokenUsage {
+                input: 1,
+                output: 0,
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(decision, BudgetDecision::Proceed(_)),
+        "expected Proceed after the year-boundary rollover, got {decision:?}"
+    );
+    assert_eq!(observer.month(), "2027-01");
+    assert_eq!(observer.spent_in_current_month(), (0, 0));
+    assert_eq!(observer.daily_allowance_tokens(), Some(100));
+}
+
+#[test]
 fn daily_allowance_excludes_today_spend() {
     // Today's spend does not shrink today's allowance: the
     // remainder is the month's spend before today over the
@@ -359,8 +506,10 @@ fn daily_allowance_excludes_today_spend() {
     // (Before, today was counted twice — once inside the
     // remainder, once in the gate — so the allowance
     // throttled early and could never be spent in full.)
+    // Pinned mid-month, as above: the one-token-over leg
+    // throttles only while the allowance is below the cap.
     let dir = tmpdir();
-    let clock = PinnedToday::pin();
+    let clock = PinnedToday::pin_at((2026, 12, 15));
     let today = clock.today();
     let (year, month, day) = today;
     let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
@@ -440,7 +589,12 @@ fn concurrent_record_spend_loses_no_spend() {
         let queue_path = dir.path().join("queue.json").to_str().unwrap().to_string();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
         let mut handles = Vec::new();
-        for (tokens, barrier) in [(5_000u64, barrier.clone()), (7_000u64, barrier.clone())] {
+        // Sized under the smallest daily allowance (day 1 of
+        // a 31-day month: 300_000 over 31 days), so the
+        // remainder subtraction holds on every date; the
+        // spawned threads read the wall date, so this test
+        // pins the wall instant, not a fixed date.
+        for (tokens, barrier) in [(3_000u64, barrier.clone()), (4_000u64, barrier.clone())] {
             let settings = settings(300_000, 3_000_000_000);
             let queue_path = queue_path.clone();
             handles.push(std::thread::spawn(move || {
@@ -468,7 +622,7 @@ fn concurrent_record_spend_loses_no_spend() {
             Observer::load(&settings(300_000, 3_000_000_000), &queue_path, &dry).unwrap();
         assert_eq!(
             reloaded.remaining_daily_tokens_at(today),
-            Some(allowance - 12_000),
+            Some(allowance - 7_000),
             "round {_round}: both overlapping spends must land"
         );
     }
@@ -975,6 +1129,9 @@ fn check_grader_zero_estimate_refuses_over_cap_spend() {
 fn check_grader_zero_estimate_throttles_over_the_day_allowance() {
     // Day allowance spent past its bound throttles a
     // zero-estimate fresh grader like any other check.
+    // Pinned mid-month: on the last day the allowance is
+    // the whole remainder and past it is month exhaustion.
+    let _clock = PinnedToday::pin_at((2026, 12, 15));
     let dir = tmpdir();
     let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
     let allowance = observer.daily_allowance_tokens().unwrap();
@@ -1145,6 +1302,10 @@ fn release_frees_the_reservation_without_spend() {
 
 #[test]
 fn day_allowance_spent_throttles_until_tomorrow() {
+    // Pinned mid-month: on the last day spending the whole
+    // allowance spends the month cap, so the next check is
+    // month exhaustion, not throttling until tomorrow.
+    let _clock = PinnedToday::pin_at((2026, 12, 15));
     let dir = tmpdir();
     let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
     let allowance = observer.daily_allowance_tokens().unwrap();
@@ -3970,7 +4131,12 @@ fn batch_estimate_scales_and_reserves_whole_or_not_at_all() {
     observer.settings.batch_per_package_estimate_input_tokens = 0;
     observer.settings.batch_per_package_estimate_output_tokens = 0;
     // Whole-or-not: a cap that fits a solo unit but not
-    // the scaled batch refuses the batch whole.
+    // the scaled batch refuses the batch whole. Pinned to
+    // 2026-12-27, five days from month end, where the day
+    // allowance is exactly the solo estimate (500 over 5
+    // days): earlier in the month the solo unit itself
+    // would throttle on the day allowance.
+    let _clock = PinnedToday::pin_at((2026, 12, 27));
     let dir = tmpdir();
     let mut cfg = settings(500, u64::MAX / 2);
     cfg.action_unit_model = "test-model".to_string();

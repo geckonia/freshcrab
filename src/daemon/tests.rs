@@ -653,6 +653,10 @@ fn budget_headroom_exhausted_when_month_spent() {
 
 #[test]
 fn budget_headroom_throttled_when_day_allowance_spent() {
+    // Pinned mid-month: on the last day the day allowance
+    // is the whole month remainder, so 2000 of a 3000 cap
+    // would proceed instead of throttling.
+    let _clock = crate::observer::PinnedToday::pin_at((2026, 12, 15));
     let dir = crate::test_support::test_tempdir().unwrap();
     let mut observer = observer_in(dir.path(), 3000, 1_000_000_000);
     // 2000 tokens today: over the daily share of a 3000-token
@@ -1145,6 +1149,11 @@ fn update_check_respects_pause_and_exhausted_budget_before_discovery() {
 
 #[test]
 fn throttled_cycle_reconciles_only_live_cancellations() {
+    // Pinned mid-month, as in
+    // `budget_headroom_throttled_when_day_allowance_spent`:
+    // the throttle fixture spends 2000 of a 3000 cap, which
+    // only throttles while the day allowance is below it.
+    let _clock = crate::observer::PinnedToday::pin_at((2026, 12, 15));
     blocked_cancellation(true, false);
     blocked_cancellation(true, true);
 }
