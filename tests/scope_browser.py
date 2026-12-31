@@ -210,15 +210,15 @@ def check(browser, daemon, url, overrides_url, repository_url):
                .map(meta => [meta.media, meta.content])"""
         )
         assert colours == [
-            ["(prefers-color-scheme: light)", "#fff8ee"],
-            ["(prefers-color-scheme: dark)", "#141210"],
+            ["(prefers-color-scheme: light)", "#f7f8f7"],
+            ["(prefers-color-scheme: dark)", "#141816"],
         ], colours
         assert (
             page.evaluate(
                 "getComputedStyle(document.documentElement)"
                 ".getPropertyValue('--bg').trim()"
             )
-            == "#fff8ee"
+            == "#f7f8f7"
         )
         expect(reasons).to_contain_text("No package overrides.")
         assert "secret" not in page.content()

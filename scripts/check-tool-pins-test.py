@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Tests for scripts/check-tool-pins.py --fix.
 
-Registry lookups are stubbed; the Dockerfile/quadlet fixtures are
-written to a temp tree and the module's DOCKERFILE path pointed at
-them, so no network and no repo files are touched.
+Registry lookups are stubbed; the Dockerfile/quadlet/ui-a11y
+fixtures are written to a temp tree and the module's DOCKERFILE
+path pointed at them, so no network and no repo files are touched.
 
 Run: python3 scripts/check-tool-pins-test.py
 """
@@ -35,11 +35,19 @@ def asserting_docker_hub_tag_latest(image, suffix):
 
 
 def asserting_base_digest_latest(image, tag):
-    assert (image, tag) == (
+    # Each digest lookup must name exactly its repository and
+    # tag: a lookup against any other repository must not
+    # pass as a fresh pin.
+    if (image, tag) == (
         "registry.opensuse.org/opensuse/bci/bci-minimal",
         "latest",
+    ):
+        return LATEST["digest"]
+    assert (image, tag) == (
+        "docker.io/library/node",
+        "22-bookworm-slim",
     ), (image, tag)
-    return LATEST["digest"]
+    return LATEST["node_digest"]
 
 
 # Version ordering: behind bumps, ahead skips, equal ok, and any
@@ -73,19 +81,45 @@ FROM registry.opensuse.org/opensuse/tumbleweed:latest AS build
 FROM registry.opensuse.org/opensuse/bci/bci-minimal:latest@sha256:{old}
 """.format(old="a" * 64)
 
+UI_A11Y = (
+    "#!/usr/bin/env bash\n"
+    '    image="docker.io/library/node:22-bookworm-slim@sha256:'
+    + "d" * 64
+    + '"\n'
+)
 
-def run_fix(latest, dockerfile=DOCKERFILE, quadlet=QUADLET, compose=COMPOSE_ENV):
-    """Run main(['--fix']) against fixtures; return (rc, docker, quad, env)."""
+
+def run_fix(
+    latest,
+    dockerfile=DOCKERFILE,
+    quadlet=QUADLET,
+    compose=COMPOSE_ENV,
+    ui_a11y=UI_A11Y,
+    extra_scripts=None,
+    mode=("--fix",),
+):
+    """Run main(mode) against fixtures.
+
+    Returns (rc, docker, quad, env, ui_a11y). A ui_a11y of
+    None leaves scripts/ui-a11y.sh absent; extra_scripts maps
+    script names to contents written beside it.
+    """
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "contrib/quadlet").mkdir(parents=True)
         (root / "contrib/compose").mkdir(parents=True)
+        (root / "scripts").mkdir(parents=True)
         docker_path = root / "Dockerfile"
         quadlet_path = root / "contrib/quadlet/Containerfile"
         compose_path = root / "contrib/compose/.env.example"
+        ui_a11y_path = root / "scripts/ui-a11y.sh"
         docker_path.write_text(dockerfile)
         quadlet_path.write_text(quadlet)
         compose_path.write_text(compose)
+        if ui_a11y is not None:
+            ui_a11y_path.write_text(ui_a11y)
+        for name, content in (extra_scripts or {}).items():
+            (root / "scripts" / name).write_text(content)
         saved = (
             pins.DOCKERFILE,
             pins.crates_latest,
@@ -99,14 +133,20 @@ def run_fix(latest, dockerfile=DOCKERFILE, quadlet=QUADLET, compose=COMPOSE_ENV)
         pins.pypi_latest = lambda package: latest[package]
         pins.npm_latest = lambda package: latest[package]
         def base_digest_latest(image, tag):
-            # The quadlet runtime lookup must name exactly this
-            # repository and tag: a lookup against any other
-            # repository must not pass as a fresh pin.
-            assert (image, tag) == (
+            # Each digest lookup must name exactly its
+            # repository and tag (quadlet runtime, ui-a11y
+            # node): a lookup against any other repository
+            # must not pass as a fresh pin.
+            if (image, tag) == (
                 "registry.opensuse.org/opensuse/bci/bci-minimal",
                 "latest",
+            ):
+                return latest["digest"]
+            assert (image, tag) == (
+                "docker.io/library/node",
+                "22-bookworm-slim",
             ), (image, tag)
-            return latest["digest"]
+            return latest["node_digest"]
 
         pins.base_digest_latest = base_digest_latest
         def docker_hub_tag_latest(image, suffix):
@@ -118,7 +158,7 @@ def run_fix(latest, dockerfile=DOCKERFILE, quadlet=QUADLET, compose=COMPOSE_ENV)
 
         pins.docker_hub_tag_latest = docker_hub_tag_latest
         try:
-            rc = pins.main(["--fix"])
+            rc = pins.main(list(mode))
         finally:
             (
                 pins.DOCKERFILE,
@@ -128,7 +168,13 @@ def run_fix(latest, dockerfile=DOCKERFILE, quadlet=QUADLET, compose=COMPOSE_ENV)
                 pins.base_digest_latest,
                 pins.docker_hub_tag_latest,
             ) = saved
-        return rc, docker_path.read_text(), quadlet_path.read_text(), compose_path.read_text()
+        return (
+            rc,
+            docker_path.read_text(),
+            quadlet_path.read_text(),
+            compose_path.read_text(),
+            ui_a11y_path.read_text() if ui_a11y_path.exists() else None,
+        )
 
 
 LATEST = {
@@ -137,13 +183,14 @@ LATEST = {
     "spec-cleaner": "1.3.3",  # equal
     "@alibaba-group/open-code-review": "1.15.0",  # behind: bumps
     "digest": "sha256:" + "b" * 64,  # moved: bumps
+    "node_digest": "sha256:" + "c" * 64,  # moved: bumps
     "freshcrab": "0.2.1",  # compose pin behind: bumps, v prefix kept
     "bugwarden": "0.9.0",  # compose pin equal
     "ruprogress-mcp": "0.14.0",  # compose pin behind: bumps
     "caddy": "2.11.9",  # compose pin behind: bumps, -alpine kept
 }
 
-rc, docker, quad, compose = run_fix(LATEST)
+rc, docker, quad, compose, ui_a11y = run_fix(LATEST)
 check("fix rc", rc == 0, f"rc={rc}")
 check("geectl bumped", "ARG GEECTL_VERSION=0.4.2" in docker)
 check("rpmcrab ahead untouched", "ARG RPMCRAB_VERSION=0.4.7" in docker)
@@ -162,25 +209,31 @@ check("compose freshcrab bumped", "FRESHCRAB_VERSION=v0.2.1" in compose)
 check("compose bugwarden untouched", "BUGWARDEN_VERSION=0.9.0" in compose)
 check("compose ruprogress bumped", "RUPROGRESS_VERSION=0.14.0" in compose)
 check("compose caddy bumped", "CADDY_VERSION=2.11.9-alpine" in compose)
+check(
+    "ui-a11y node digest bumped",
+    'image="docker.io/library/node:22-bookworm-slim@sha256:' + "c" * 64 + '"'
+    in ui_a11y,
+)
 
 # Nothing behind: no rewrite, rc 0.
 current = dict(
     LATEST,
     geectl="0.4.1",
     digest="sha256:" + "a" * 64,
+    node_digest="sha256:" + "d" * 64,
     freshcrab="0.1.4",
     **{"ruprogress-mcp": "0.13.0", "caddy": "2.10.2"},
 )
 current["@alibaba-group/open-code-review"] = "1.14.15"
-rc, docker, quad, compose = run_fix(current)
-check("no-op rc", rc == 0 and docker == DOCKERFILE and quad == QUADLET and compose == COMPOSE_ENV)
+rc, docker, quad, compose, ui_a11y = run_fix(current)
+check("no-op rc", rc == 0 and docker == DOCKERFILE and quad == QUADLET and compose == COMPOSE_ENV and ui_a11y == UI_A11Y)
 
 # A hard failure (unorderable version) writes nothing at all, even
 # though another pin was bumpable: no partial bump reaches a PR.
 bad = dict(LATEST, **{"spec-cleaner": "1.4rc1"})
-rc, docker, quad, compose = run_fix(bad)
+rc, docker, quad, compose, ui_a11y = run_fix(bad)
 check("unknown fails closed", rc == 1, f"rc={rc}")
-check("no partial write", docker == DOCKERFILE and quad == QUADLET and compose == COMPOSE_ENV)
+check("no partial write", docker == DOCKERFILE and quad == QUADLET and compose == COMPOSE_ENV and ui_a11y == UI_A11Y)
 
 # A registry lookup failure is likewise hard and write-free.
 def boom(crate):
@@ -191,9 +244,11 @@ with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     (root / "contrib/quadlet").mkdir(parents=True)
     (root / "contrib/compose").mkdir(parents=True)
+    (root / "scripts").mkdir(parents=True)
     (root / "Dockerfile").write_text(DOCKERFILE)
     (root / "contrib/quadlet/Containerfile").write_text(QUADLET)
     (root / "contrib/compose/.env.example").write_text(COMPOSE_ENV)
+    (root / "scripts/ui-a11y.sh").write_text(UI_A11Y)
     saved = (
         pins.DOCKERFILE,
         pins.crates_latest,
@@ -222,7 +277,8 @@ with tempfile.TemporaryDirectory() as tmp:
     check("lookup failure rc", rc == 1, f"rc={rc}")
     check(
         "lookup failure write-free",
-        (root / "Dockerfile").read_text() == DOCKERFILE,
+        (root / "Dockerfile").read_text() == DOCKERFILE
+        and (root / "scripts/ui-a11y.sh").read_text() == UI_A11Y,
     )
 
 # Check mode fails on a pin ahead of its registry.
@@ -230,9 +286,11 @@ with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     (root / "contrib/quadlet").mkdir(parents=True)
     (root / "contrib/compose").mkdir(parents=True)
+    (root / "scripts").mkdir(parents=True)
     (root / "Dockerfile").write_text(DOCKERFILE)
     (root / "contrib/quadlet/Containerfile").write_text(QUADLET)
     (root / "contrib/compose/.env.example").write_text(COMPOSE_ENV)
+    (root / "scripts/ui-a11y.sh").write_text(UI_A11Y)
     saved = (
         pins.DOCKERFILE,
         pins.crates_latest,
@@ -261,29 +319,29 @@ with tempfile.TemporaryDirectory() as tmp:
     check("check mode ahead fails", rc == 1, f"rc={rc}")
 
 # A malformed registry digest is a hard failure, never pinned
-# verbatim into a FROM line, and writes nothing.
+# verbatim into a FROM or image line, and writes nothing.
 for malformed in ("garbage", "", "sha256:" + "b" * 64 + " AS evil", None):
     bad_digest = dict(LATEST, digest=malformed)
-    rc, docker, quad, compose = run_fix(bad_digest)
+    rc, docker, quad, compose, ui_a11y = run_fix(bad_digest)
     check(f"malformed digest {malformed!r} fails", rc == 1, f"rc={rc}")
     check(
         f"malformed digest {malformed!r} write-free",
-        docker == DOCKERFILE and quad == QUADLET and compose == COMPOSE_ENV,
+        docker == DOCKERFILE and quad == QUADLET and compose == COMPOSE_ENV and ui_a11y == UI_A11Y,
     )
 
 # A registry returning no latest version (null) is a named hard
 # failure, not a crash, and writes nothing.
 null_latest = dict(LATEST, geectl=None)
-rc, docker, quad, compose = run_fix(null_latest)
+rc, docker, quad, compose, ui_a11y = run_fix(null_latest)
 check("null latest fails", rc == 1, f"rc={rc}")
-check("null latest write-free", docker == DOCKERFILE and quad == QUADLET and compose == COMPOSE_ENV)
+check("null latest write-free", docker == DOCKERFILE and quad == QUADLET and compose == COMPOSE_ENV and ui_a11y == UI_A11Y)
 
 # An absurd digit count from a registry is an unorderable version,
 # not a crash.
 huge = dict(LATEST, geectl="9" * 5000 + ".0")
-rc, docker, quad, compose = run_fix(huge)
+rc, docker, quad, compose, ui_a11y = run_fix(huge)
 check("huge-digit latest fails", rc == 1, f"rc={rc}")
-check("huge-digit write-free", docker == DOCKERFILE and quad == QUADLET and compose == COMPOSE_ENV)
+check("huge-digit write-free", docker == DOCKERFILE and quad == QUADLET and compose == COMPOSE_ENV and ui_a11y == UI_A11Y)
 
 # An unchecked compose pin escapes nothing: a trailing comment,
 # spaces around `=` or an `export` prefix still counts as a pin
@@ -294,18 +352,18 @@ for label, extra in (
     ("unchecked exported", "export NEWTOOL_VERSION=1.0.0\n"),
     ("duplicate checked", "FRESHCRAB_VERSION=v0.2.1\n"),
 ):
-    rc, docker, quad, compose = run_fix(LATEST, compose=COMPOSE_ENV + extra)
+    rc, docker, quad, compose, ui_a11y = run_fix(LATEST, compose=COMPOSE_ENV + extra)
     check(f"{label} compose pin fails", rc == 1, f"rc={rc}")
     check(
         f"{label} compose pin write-free",
-        docker == DOCKERFILE and quad == QUADLET and compose == COMPOSE_ENV + extra,
+        docker == DOCKERFILE and quad == QUADLET and compose == COMPOSE_ENV + extra and ui_a11y == UI_A11Y,
     )
 
 # A checked pin with a trailing comment still bumps, comment kept.
 commented = COMPOSE_ENV.replace(
     "CADDY_VERSION=2.10.2-alpine", "CADDY_VERSION=2.10.2-alpine # reverse proxy"
 )
-rc, docker, quad, compose = run_fix(LATEST, compose=commented)
+rc, docker, quad, compose, ui_a11y = run_fix(LATEST, compose=commented)
 check("commented caddy rc", rc == 0, f"rc={rc}")
 check(
     "commented caddy bumped, comment kept",
@@ -354,11 +412,11 @@ for label, compose in (
     ("compose hyphen name", COMPOSE_ENV + "FRESHCRAB-VERSION=v9.9.9\n"),
     ("compose uppercase export", COMPOSE_ENV + "EXPORT FRESHCRAB_VERSION=v9.9.9\n"),
 ):
-    rc, docker, quad, env = run_fix(LATEST, compose=compose)
+    rc, docker, quad, env, ui_a11y = run_fix(LATEST, compose=compose)
     check(f"{label} compose spelling fails", rc == 1, f"rc={rc}")
     check(
         f"{label} compose spelling write-free",
-        docker == DOCKERFILE and quad == QUADLET and env == compose,
+        docker == DOCKERFILE and quad == QUADLET and env == compose and ui_a11y == UI_A11Y,
     )
 for label, dockerfile, quadlet in (
     ("arg leading zero", DOCKERFILE.replace("ARG GEECTL_VERSION=0.4.1", "ARG GEECTL_VERSION=0.04.1"), QUADLET),
@@ -368,24 +426,158 @@ for label, dockerfile, quadlet in (
     ("arg lowercase name", DOCKERFILE + "ARG geectl_version=9.9.9\n", QUADLET),
     ("quadlet typo name", DOCKERFILE, QUADLET + "ARG RPMCRAB_VERZION=9.9.9\n"),
 ):
-    rc, docker, quad, env = run_fix(LATEST, dockerfile=dockerfile, quadlet=quadlet)
+    rc, docker, quad, env, ui_a11y = run_fix(LATEST, dockerfile=dockerfile, quadlet=quadlet)
     check(f"{label} spelling fails", rc == 1, f"rc={rc}")
     check(
         f"{label} spelling write-free",
-        docker == dockerfile and quad == quadlet and env == COMPOSE_ENV,
+        docker == dockerfile and quad == quadlet and env == COMPOSE_ENV and ui_a11y == UI_A11Y,
     )
 
 # A non-canonical registry spelling is never pinned verbatim.
-rc, docker, quad, env = run_fix(dict(LATEST, geectl="0.04.2"))
+rc, docker, quad, env, ui_a11y = run_fix(dict(LATEST, geectl="0.04.2"))
 check("registry leading zero fails", rc == 1, f"rc={rc}")
-check("registry leading zero write-free", docker == DOCKERFILE and quad == QUADLET and env == COMPOSE_ENV)
+check("registry leading zero write-free", docker == DOCKERFILE and quad == QUADLET and env == COMPOSE_ENV and ui_a11y == UI_A11Y)
 
 # Non-pin compose assignments are not pins and pass untouched.
-rc, docker, quad, env = run_fix(
+rc, docker, quad, env, ui_a11y = run_fix(
     LATEST,
     compose=COMPOSE_ENV + "COMPOSE_PROFILES=core\nFRESHCRAB_UI_PORT=8080\n",
 )
 check("non-pin compose vars pass", rc == 0, f"rc={rc}")
+
+# The ui-a11y node digest is a pin like any other: a missing
+# script or image line, or an unparsable/duplicate/extra
+# digest spelling, fails closed and writes nothing, instead
+# of escaping the freshness check.
+node_line = (
+    'image="docker.io/library/node:22-bookworm-slim@sha256:'
+    + "d" * 64
+    + '"\n'
+)
+for label, ui in (
+    ("missing image line", "#!/usr/bin/env bash\n"),
+    ("image without digest", 'image="docker.io/library/node:22-bookworm-slim"\n'),
+    (
+        "image short digest",
+        'image="docker.io/library/node:22-bookworm-slim@sha256:'
+        + "d" * 63
+        + '"\n',
+    ),
+    (
+        "image uppercase digest",
+        'image="docker.io/library/node:22-bookworm-slim@sha256:'
+        + "D" * 64
+        + '"\n',
+    ),
+    (
+        "image unquoted",
+        "image=docker.io/library/node:22-bookworm-slim@sha256:"
+        + "d" * 64
+        + "\n",
+    ),
+    (
+        "image single-quoted",
+        "image='docker.io/library/node:22-bookworm-slim@sha256:"
+        + "d" * 64
+        + "'\n",
+    ),
+    (
+        "image interpolated",
+        'image="docker.io/library/node:${TAG}@sha256:' + "d" * 64 + '"\n',
+    ),
+    ("exported image", "export " + node_line),
+    ("duplicate image line", UI_A11Y + node_line),
+    (
+        "extra digest in ui-a11y",
+        UI_A11Y + 'other="docker.io/library/node:22@sha256:' + "e" * 64 + '"\n',
+    ),
+):
+    rc, docker, quad, compose, ui_a11y = run_fix(LATEST, ui_a11y=ui)
+    check(f"{label} fails", rc == 1, f"rc={rc}")
+    check(
+        f"{label} write-free",
+        docker == DOCKERFILE
+        and quad == QUADLET
+        and compose == COMPOSE_ENV
+        and ui_a11y == ui,
+    )
+rc, docker, quad, compose, ui_a11y = run_fix(LATEST, ui_a11y=None)
+check("missing ui-a11y script fails", rc == 1 and ui_a11y is None, f"rc={rc}")
+check(
+    "missing ui-a11y script write-free",
+    docker == DOCKERFILE and quad == QUADLET and compose == COMPOSE_ENV,
+)
+
+# A trailing comment on the canonical image line still bumps,
+# comment kept; a digest named only in a comment is no pin.
+commented_ui = UI_A11Y.rstrip("\n") + " # pinned node\n"
+rc, docker, quad, compose, ui_a11y = run_fix(LATEST, ui_a11y=commented_ui)
+check("commented ui-a11y rc", rc == 0, f"rc={rc}")
+check(
+    "commented ui-a11y bumped, comment kept",
+    "@sha256:" + "c" * 64 + '" # pinned node' in ui_a11y,
+)
+rc, docker, quad, compose, ui_a11y = run_fix(
+    LATEST,
+    ui_a11y=UI_A11Y + "# retired: node@sha256:" + "e" * 64 + "\n",
+    extra_scripts={"notes.sh": "# see node@sha256:" + "e" * 64 + "\n"},
+)
+check("comment-only digests pass", rc == 0, f"rc={rc}")
+
+# A digest pin in any other non-test script has no registry
+# check and fails closed; test scripts carry synthetic
+# digests as fixtures and pass.
+for name in ("other.sh", "other.py"):
+    rc, docker, quad, compose, ui_a11y = run_fix(
+        LATEST,
+        extra_scripts={
+            name: 'image = "docker.io/library/node:22@sha256:'
+            + "e" * 64
+            + '"\n'
+        },
+    )
+    check(f"unchecked digest in {name} fails", rc == 1, f"rc={rc}")
+    check(
+        f"unchecked digest in {name} write-free",
+        docker == DOCKERFILE
+        and quad == QUADLET
+        and compose == COMPOSE_ENV
+        and ui_a11y == UI_A11Y,
+    )
+rc, docker, quad, compose, ui_a11y = run_fix(
+    LATEST,
+    extra_scripts={
+        "other-test.sh": 'image="docker.io/library/node:22@sha256:'
+        + "e" * 64
+        + '"\n'
+    },
+)
+check("synthetic digest in test script passes", rc == 0, f"rc={rc}")
+
+# Check mode fails on a stale ui-a11y node digest alone, and
+# a malformed registry node digest is never pinned verbatim.
+rc, docker, quad, compose, ui_a11y = run_fix(
+    dict(current, node_digest="sha256:" + "c" * 64), mode=()
+)
+check("check mode stale node digest fails", rc == 1, f"rc={rc}")
+check(
+    "check mode stale node digest write-free",
+    docker == DOCKERFILE
+    and quad == QUADLET
+    and compose == COMPOSE_ENV
+    and ui_a11y == UI_A11Y,
+)
+rc, docker, quad, compose, ui_a11y = run_fix(
+    dict(LATEST, node_digest="garbage")
+)
+check("malformed node digest fails", rc == 1, f"rc={rc}")
+check(
+    "malformed node digest write-free",
+    docker == DOCKERFILE
+    and quad == QUADLET
+    and compose == COMPOSE_ENV
+    and ui_a11y == UI_A11Y,
+)
 
 check("bad argv", pins.main(["--bogus"]) == 2)
 

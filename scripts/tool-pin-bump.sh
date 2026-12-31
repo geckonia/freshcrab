@@ -5,8 +5,9 @@
 # with full history, probes the PAT, and sets GH_TOKEN,
 # DEFAULT_BRANCH, and TOKEN_NAME. Dependabot cannot see
 # the Dockerfile tool-version ARGs, the compose
-# .env.example image pins or the quadlet runtime digest
-# pin; scripts/check-tool-pins.py --fix rewrites pins
+# .env.example image pins, the quadlet runtime digest
+# pin or the ui-a11y node image digest pin;
+# scripts/check-tool-pins.py --fix rewrites pins
 # behind their registry and pins ahead of their registry
 # are skipped, never downgraded. Nothing behind: exits
 # cleanly, no PR. The branch is pushed and the PR opened
@@ -36,7 +37,7 @@ branch="tool-pin-bump"
 # scope guards, the diff check and staging derive from
 # this list, so a future pin file cannot be added to
 # only some of them and be rejected or silently skipped.
-pin_paths=(Dockerfile contrib/quadlet/Containerfile contrib/compose/.env.example)
+pin_paths=(Dockerfile contrib/quadlet/Containerfile contrib/compose/.env.example scripts/ui-a11y.sh)
 pin_grep_args=()
 for pin_path in "${pin_paths[@]}"; do
   pin_grep_args+=(-e "${pin_path}")

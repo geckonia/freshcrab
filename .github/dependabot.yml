@@ -11,9 +11,9 @@
 #
 # No `docker` entry: the Tumbleweed base floats on `latest`
 # (rolling), and Dependabot's docker ecosystem does not scan
-# `Containerfile`. Tool-version ARGs, compose image pins and
-# quadlet digests are covered by the maintenance
-# tool-pin bump/freshness jobs
+# `Containerfile`. Tool-version ARGs, compose image pins,
+# quadlet digests and the ui-a11y node digest are covered
+# by the maintenance tool-pin bump/freshness jobs
 # (scripts/check-tool-pins.py).
 
 version: 2

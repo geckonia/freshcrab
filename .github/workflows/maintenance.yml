@@ -61,8 +61,9 @@
 # is adding an entry.
 #
 # Tool pins: Dependabot cannot see the Dockerfile
-# tool-version ARGs, the compose .env.example image pins
-# or the quadlet runtime digest pin, so the bump command
+# tool-version ARGs, the compose .env.example image pins,
+# the quadlet runtime digest pin or the ui-a11y node image
+# digest pin, so the bump command
 # runs scripts/tool-pin-bump.sh, which rewrites pins
 # behind their registry and opens the bump PR; pins
 # ahead of their registry are skipped, never downgraded.

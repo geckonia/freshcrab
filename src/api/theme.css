@@ -262,13 +262,35 @@ li { margin: 4px 0; }
   overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
 }
 /* A labelled section wraps a wide pre as its scroll
-   container; the pre itself must not nest a second one. */
-.overflow-auto > pre { overflow: visible; max-width: none; }
+   container; the pre itself must not nest a second one.
+   It sizes to its content (at least the container width)
+   so its background and border cover a long line the
+   container scrolls to, instead of ending at the fold. */
+.overflow-auto > pre {
+  overflow: visible; max-width: none;
+  width: max-content; min-width: 100%;
+}
+/* Separate borders at zero spacing: collapse ignores
+   border-radius, so the rounded panel needs the separate
+   model (plus corner cells below, whose backgrounds would
+   otherwise square off the curve). */
 table {
-  border-collapse: collapse; width: 100%;
+  border-collapse: separate; border-spacing: 0; width: 100%;
   background: var(--panel);
   border: 1px solid var(--line); border-radius: var(--radius);
   overflow: hidden;
+}
+table > :first-child > tr:first-child > :first-child {
+  border-top-left-radius: calc(var(--radius) - 1px);
+}
+table > :first-child > tr:first-child > :last-child {
+  border-top-right-radius: calc(var(--radius) - 1px);
+}
+table > :last-child > tr:last-child > :first-child {
+  border-bottom-left-radius: calc(var(--radius) - 1px);
+}
+table > :last-child > tr:last-child > :last-child {
+  border-bottom-right-radius: calc(var(--radius) - 1px);
 }
 th, td {
   padding: 10px 14px; text-align: left; vertical-align: top;
