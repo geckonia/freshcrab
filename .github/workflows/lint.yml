@@ -93,3 +93,27 @@ jobs:
           # never linked into the shipped binary.
           dependency-review-allow-dependencies-licenses: 'pkg:githubactions/Swatinem/rust-cache, pkg:cargo/r-efi'
           dependency-review-config-file: ""
+
+  # Rendered-page accessibility and HTML standards gate:
+  # scripts/ui-a11y.sh dumps every operator page from the
+  # canned fixtures and validates the markup with
+  # html-validate (tools/ui-a11y). Static and
+  # deterministic; contrast stays with the theme tests.
+  ui-a11y:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tools/ui-a11y/package-lock.json
+      # The runner rustup shim installs the pinned
+      # toolchain from rust-toolchain.toml on first cargo
+      # use; the script drives the dump and the validator.
+      - run: scripts/ui-a11y.sh

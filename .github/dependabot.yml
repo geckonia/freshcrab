@@ -41,3 +41,12 @@ updates:
     # before the SHA is GC'd.
     ignore:
       - dependency-name: "dtolnay/rust-toolchain"
+
+  # html-validate for the UI accessibility gate
+  # (scripts/ui-a11y.sh). Exact-pinned in package.json;
+  # each bump is its own PR like every other ecosystem.
+  - package-ecosystem: "npm"
+    directory: "/tools/ui-a11y"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 100
