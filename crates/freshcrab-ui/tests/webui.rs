@@ -6413,3 +6413,36 @@ fn flow_hygiene_unrecorded_qualified_never_reads_clean() {
     );
     assert!(html.contains("package devel:example/stale-pkg"), "{html}");
 }
+
+#[test]
+fn flow_hygiene_persisted_extremes_neither_overflow_nor_read_clean() {
+    // Persisted counts and first-seen times deserialize
+    // unchecked: extremes must saturate / fall back, never
+    // panic, wrap to zero, or read clean.
+    let now = now_unix();
+    let config = canned_config();
+    let mut snapshot = flow_snapshot();
+    snapshot.hygiene = freshcrab::api_dto::HygieneStateDto {
+        last_run_unix: Some(now - 3600),
+        unrecorded_notifier_disabled: usize::MAX,
+        unrecorded_duplicate: 1,
+        ..Default::default()
+    };
+    snapshot.hygiene.findings = vec![hygiene_finding(
+        "package",
+        "devel:example",
+        "stale-pkg",
+        u64::MAX,
+        "long-broken and never integrated",
+    )];
+    let html = route_test(&get("/?tab=hygiene"), &snapshot, &config).body;
+    assert!(
+        html.contains("qualified finding(s) at the last completed sweep were not recorded"),
+        "{html}"
+    );
+    assert!(html.contains("not an all-clear"), "{html}");
+    assert!(
+        html.contains("first-seen time out of range"),
+        "no wrapped deadline: {html}"
+    );
+}

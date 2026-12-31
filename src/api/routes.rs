@@ -1831,10 +1831,6 @@ pub fn item_from_query<'a>(
     }
 }
 
-/// The queue values the dashboard filter offers: the
-/// select lists exactly these, so anything else in the query
-/// string is ignored (treated as "any") rather than rendering
-/// the select with nothing selected.
 /// The four dashboard tabs: the decision home first, then
 /// the full queue, activity/budget, and system. The old
 /// nine-tab ids stay parseable as legacy aliases (see
@@ -1863,6 +1859,10 @@ pub const LEGACY_DASHBOARD_TABS: &[&str] = &[
     "releaser",
     "hygiene",
 ];
+/// The queue values the dashboard filter offers: the
+/// select lists exactly these, so anything else in the query
+/// string is ignored (treated as "any") rather than rendering
+/// the select with nothing selected.
 pub const QUEUE_FILTER_VALUES: &[&str] = &[
     "updater",
     "reviewer",

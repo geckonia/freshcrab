@@ -73,11 +73,12 @@
     }
 
     function rowNode(row, now, existing) {
-        // Incoming rows link only their forge page; with
-        // none named the handle stays plain — never an
-        // updater item page for work with no record here.
-        const href = row.external_url ?? (row.queue === "incoming" ? null :
-            `/item?kind=${row.is_record ? "review&ref" : "updater&package"}=${encodeURIComponent(row.handle)}&instance=${encodeURIComponent(row.instance)}`);
+        // Incoming rows link their item page like the
+        // server render, keyed by dedupe key; the forge
+        // page stays the action link on that page.
+        const href = row.queue === "incoming" ?
+            `/item?kind=incoming&key=${encodeURIComponent((row.row_id || "").replace(/^incoming:/, ""))}&instance=${encodeURIComponent(row.instance)}` :
+            `/item?kind=${row.is_record ? "review&ref" : "updater&package"}=${encodeURIComponent(row.handle)}&instance=${encodeURIComponent(row.instance)}`;
         const key = row.row_id || href || `${row.queue}:${row.instance}:${row.handle}:${row.kind}`;
         const old = existing.get(key);
         const tr = old?.querySelector("[data-field]") ? old : template.content.firstElementChild.cloneNode(true);
@@ -137,7 +138,7 @@
         return url.href;
     }
 
-    function renderQueue({rows, total, shown, page, snapshot_at}) {
+    function renderQueue({rows, total, shown, page}) {
         const now = Math.floor(Date.now() / 1000);
         const current = Array.from(body.rows);
         const existing = new Map(current.map(tr => [rowKey(tr), tr]));
