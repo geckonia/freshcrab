@@ -1249,7 +1249,7 @@ fn render_hygiene_section(snapshot: &QueueSnapshot, config: &Config, now: u64) -
             ));
         }
         let remedy = match (
-            hygiene.unrecorded_notifier_disabled + hygiene.unrecorded_notify_suppressed > 0,
+            hygiene.unrecorded_notifier_disabled > 0 || hygiene.unrecorded_notify_suppressed > 0,
             hygiene.unrecorded_duplicate > 0,
         ) {
             (true, true) => {
@@ -1322,10 +1322,14 @@ fn render_hygiene_section(snapshot: &QueueSnapshot, config: &Config, now: u64) -
         } else if now.saturating_sub(finding.first_seen_unix) >= grace {
             "due — auto-fix queued for the next sweep".to_string()
         } else {
-            format!(
-                "in grace until {} — needs you before then",
-                format_cycle_time(&(finding.first_seen_unix + grace).to_string())
-            )
+            match finding.first_seen_unix.checked_add(grace) {
+                Some(deadline) => format!(
+                    "in grace until {} — needs you before then",
+                    format_cycle_time(&deadline.to_string())
+                ),
+                None => "in grace — first-seen time out of range,                          no deadline can be shown; needs you"
+                    .to_string(),
+            }
         };
         let reason = if finding.reason.trim().is_empty() {
             "no reason recorded".to_string()

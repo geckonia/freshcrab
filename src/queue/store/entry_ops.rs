@@ -1772,7 +1772,9 @@ pub struct HygieneUnrecorded {
 impl HygieneUnrecorded {
     /// Every qualified-but-unrecorded entry, all causes.
     pub fn total(self) -> usize {
-        self.notifier_disabled + self.notify_suppressed + self.duplicate
+        self.notifier_disabled
+            .saturating_add(self.notify_suppressed)
+            .saturating_add(self.duplicate)
     }
 
     /// True when the last completed sweep recorded every

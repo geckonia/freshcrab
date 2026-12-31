@@ -5794,6 +5794,20 @@ fn hygiene_first_seen_roundtrips_through_the_store() {
 }
 
 #[test]
+fn hygiene_unrecorded_extreme_counts_saturate_and_stay_nonempty() {
+    // Counts deserialize from the store unchecked: a
+    // maximal count beside another must saturate, never
+    // wrap to empty and be omitted on save.
+    let counts = HygieneUnrecorded {
+        notifier_disabled: usize::MAX,
+        notify_suppressed: 0,
+        duplicate: 1,
+    };
+    assert_eq!(counts.total(), usize::MAX);
+    assert!(!counts.is_empty());
+}
+
+#[test]
 fn hygiene_first_seen_legacy_bare_times_load_with_empty_reason() {
     // Store files written before the reason was stored carry
     // bare unix times: they load with an empty notified reason,

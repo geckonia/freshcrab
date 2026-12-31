@@ -614,8 +614,8 @@ impl HygieneStateDto {
     /// completed sweep, all causes.
     pub fn unrecorded_total(&self) -> usize {
         self.unrecorded_notifier_disabled
-            + self.unrecorded_notify_suppressed
-            + self.unrecorded_duplicate
+            .saturating_add(self.unrecorded_notify_suppressed)
+            .saturating_add(self.unrecorded_duplicate)
     }
 }
 

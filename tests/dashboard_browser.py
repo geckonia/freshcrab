@@ -233,8 +233,9 @@ def check(browser, fixtures):
     tick(decision)
     assert page.evaluate("pager === document.activeElement && blurCount === 0")
     # Two incoming findings on one SR keep distinct rows
-    # across refreshes: the forge link and the plain
-    # handle both survive, neither becomes an updater link.
+    # across refreshes: both keep the server-rendered
+    # incoming item link, with and without a forge URL;
+    # neither becomes the forge or an updater link.
     incoming = dict(decision)
     base = dict(first, handle="obs:123", queue="incoming", is_record=False,
                 kind="comment", title="first finding")
@@ -247,8 +248,10 @@ def check(browser, fixtures):
         tick(incoming)
         rows = page.locator("#queue tbody tr")
         assert rows.count() == 2
-        assert rows.nth(0).locator("a").get_attribute("href") == linked["external_url"]
-        assert rows.nth(1).locator("a").get_attribute("href") is None
+        assert rows.nth(0).locator("a").get_attribute("href") == (
+            "/item?kind=incoming&key=key-a&instance=" + first["instance"])
+        assert rows.nth(1).locator("a").get_attribute("href") == (
+            "/item?kind=incoming&key=key-b&instance=" + first["instance"])
         assert "obs:123" in rows.nth(1).inner_text()
         assert "second finding" in rows.nth(1).inner_text()
     decision.update(rows=[], shown=0, total=0)
