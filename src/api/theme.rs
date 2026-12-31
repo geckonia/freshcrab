@@ -933,6 +933,21 @@ mod tests {
             "dd { grid-column: 2; margin: 0; color: var(--muted); white-space: pre-wrap; min-width: 0; overflow-wrap: anywhere; }",
             "descriptions must wrap inside their column",
         );
+        // Touch targets keep the 44px minimum the dashboard
+        // browser check asserts for the Request check button:
+        // at 14px/1.5 the line plus padding and border is
+        // 39px, so the minimum, not the padding, carries it.
+        // The nav/summary links share the minimum; the
+        // checkbox/radio exception below is the only smaller
+        // control, sized by its label.
+        assert_rule(
+            "input, select, button, textarea { font: inherit; color: inherit; background: var(--panel); min-height: 44px;",
+            "form controls must keep the 44px touch-target minimum",
+        );
+        assert_rule(
+            "header nav a, nav[aria-label=\"Dashboard\"] a, #summary a { display: inline-flex; align-items: center; gap: 8px; min-height: 44px;",
+            "nav and summary links must keep the 44px touch-target minimum",
+        );
         // The generic input padding must not shrink the
         // fixed-size checkbox/radio controls.
         assert_rule(

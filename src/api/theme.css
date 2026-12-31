@@ -148,7 +148,7 @@ header nav, nav[aria-label="Dashboard"] ol, #summary ol {
 }
 header nav a, nav[aria-label="Dashboard"] a, #summary a {
   display: inline-flex; align-items: center; gap: 8px;
-  min-height: 38px; padding: 6px 10px;
+  min-height: 44px; padding: 6px 10px;
   border: 1px solid transparent; border-radius: 6px;
   background: transparent; text-decoration: none;
 }
@@ -190,7 +190,7 @@ label { display: block; margin: 8px 0; }
 ::placeholder { color: var(--muted); opacity: 1; }
 input, select, button, textarea {
   font: inherit; color: inherit; background: var(--panel);
-  min-height: 38px; border: 1px solid var(--line-strong);
+  min-height: 44px; border: 1px solid var(--line-strong);
   border-radius: var(--radius-s); padding: 8px 12px;
   max-width: 100%; touch-action: manipulation;
 }

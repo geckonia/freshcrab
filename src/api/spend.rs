@@ -432,3 +432,33 @@ pub fn render(panel: &BudgetPanel, params: &[(String, String)]) -> String {
     .unwrap();
     html
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::api::theme::css_normalized;
+
+    #[test]
+    fn spend_sheet_does_not_reset_section_hover() {
+        // This sheet is appended after the theme, and
+        // `section.overflow-auto` ties `section:hover` on
+        // specificity, so a border or background here would
+        // reset the theme hover state. The theme section
+        // rule already carries both; only the smaller
+        // radius is spend-specific.
+        let sheet = css_normalized(include_str!("spend.css"));
+        // One rule for the selector: a second one later in
+        // the sheet could re-add the border and pass a
+        // contains check on the radius-only rule.
+        assert_eq!(
+            sheet.matches("section.overflow-auto").count(),
+            1,
+            "spend sheet must carry one section.overflow-auto rule"
+        );
+        assert!(
+            sheet.contains(&css_normalized(
+                "section.overflow-auto { border-radius: var(--radius-s); }"
+            )),
+            "spend scroller keeps only its radius over the theme section rule"
+        );
+    }
+}
