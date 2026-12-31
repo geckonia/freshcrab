@@ -239,6 +239,11 @@ fn dollars(micros: u64) -> String {
     format!("${}.{:06}", micros / 1_000_000, micros % 1_000_000)
 }
 
+/// The spend sheet, appended after the theme sheet on the
+/// spend page. Named so the UI content-security-policy can
+/// hash the exact style body the page carries.
+pub const SPEND_CSS: &str = include_str!("spend.css");
+
 const COLUMNS: &str = "<th scope=\"col\">Cost (USD)</th><th scope=\"col\">Input</th><th scope=\"col\">Output</th>\
     <th scope=\"col\">Cache read</th><th scope=\"col\">Cache write</th></tr></thead><tbody>";
 
@@ -259,7 +264,7 @@ pub fn render(panel: &BudgetPanel, params: &[(String, String)]) -> String {
          <h1>Package spend</h1><p>{} · as of {}</p>",
         crate::api::theme::theme_color_meta(),
         crate::api::theme::THEME_CSS,
-        include_str!("spend.css"),
+        SPEND_CSS,
         escape_html(&snapshot.month),
         escape_html(&format_cycle_time(&panel.snapshot_at.to_string())),
     );

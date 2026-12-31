@@ -332,6 +332,51 @@ fn stale_activity_is_only_served_for_the_cached_projection() {
 }
 
 #[test]
+fn fragment_fetch_does_not_evict_the_activity_cache() {
+    // A home tab's liveness fragment fetches plain state
+    // in the background; that must not downgrade the
+    // activity cache an operator loaded, or the activity
+    // page's stale fallback loses its history section
+    // when the daemon then dies.
+    let (daemon, _, handle) = canned_daemon(
+        vec![
+            (
+                "/api/state?include=activity&page=2&sample=49%2D2",
+                200,
+                "application/json",
+                state_response(freshcrab_api::API_VERSION, true),
+            ),
+            (
+                "/api/state",
+                200,
+                "application/json",
+                state_json(freshcrab_api::API_VERSION),
+            ),
+        ],
+        2,
+    );
+    let mut server = UiServer::new(daemon);
+    let mut request = get("/activity");
+    request.query = vec![
+        ("page".into(), "2".into()),
+        ("sample".into(), "49-2".into()),
+    ];
+    assert_eq!(server.handle(&request, loopback()).status, 200);
+    assert_eq!(
+        server
+            .handle(&get("/fragments/needs-you"), loopback())
+            .status,
+        200
+    );
+    handle.join().unwrap();
+    let stale = server.handle(&request, loopback());
+    assert_eq!(stale.status, 200);
+    let body = String::from_utf8_lossy(&stale.body);
+    assert!(body.contains("Daemon unreachable at"), "{body}");
+    assert!(body.contains("id=\"history\""), "{body}");
+}
+
+#[test]
 fn activity_duplicate_keys_forward_only_the_effective_values() {
     // The daemon refuses duplicate query keys, so the page
     // forwards one pair per activity key: the value the
@@ -1554,4 +1599,97 @@ fn proxied_daemon_405_keeps_its_allow_header() {
         .map(|(_, value)| value.as_str())
         .collect();
     assert_eq!(allows, ["POST"]);
+}
+
+#[test]
+fn liveness_stream_and_fragments_over_real_sockets() {
+    // The whole liveness path on real sockets: the home
+    // page carries the htmx fragment wiring and strict
+    // CSP, the assets serve, the fragment answers alone,
+    // and the SSE stream opens with a count event while
+    // page loads keep working beside it.
+    let (daemon, _seen, _daemon_handle) = canned_daemon(
+        vec![(
+            "/api/state",
+            200,
+            "application/json",
+            state_json(freshcrab_api::API_VERSION),
+        )],
+        64,
+    );
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    std::thread::spawn(move || {
+        let _ = freshcrab_ui::serve(daemon, "127.0.0.1", port, None, None, Vec::new());
+    });
+    let raw_get = |path: &str| -> String {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        raw
+    };
+    // Wait for the listener, then walk the surfaces.
+    let mut home = String::new();
+    for _ in 0..50 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            home = raw_get("/");
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(home.starts_with("HTTP/1.1 200"), "{home:.200}");
+    assert!(
+        home.contains("Content-Security-Policy: default-src 'none'"),
+        "{home:.500}"
+    );
+    assert!(!home.contains("unsafe-inline"), "{home:.500}");
+    assert!(
+        home.contains("data-hx-get=\"/fragments/needs-you\""),
+        "{home}"
+    );
+    assert!(home.contains("/assets/htmx.min.js?v="), "{home}");
+    let asset = raw_get("/assets/islands.js");
+    assert!(asset.starts_with("HTTP/1.1 200"), "{asset:.200}");
+    assert!(asset.contains("EventSource"), "{asset:.500}");
+    let fragment = raw_get("/fragments/trust-strip");
+    assert!(fragment.starts_with("HTTP/1.1 200"), "{fragment:.200}");
+    assert!(fragment.contains("id=\"trust-strip\""), "{fragment}");
+    assert!(!fragment.contains("<html"), "{fragment}");
+    // The stream opens with the count event and does not
+    // block a concurrent page load.
+    let mut events = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    events
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        events,
+        "GET /events/liveness HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut received = String::new();
+    let mut buf = [0u8; 4096];
+    while !received.contains("event: liveness") {
+        let n = events.read(&mut buf).unwrap();
+        assert!(n > 0, "stream closed early: {received}");
+        received.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    assert!(
+        received.contains("Content-Type: text/event-stream"),
+        "{received}"
+    );
+    assert!(received.contains("data: 0"), "{received}");
+    let beside = raw_get("/");
+    assert!(beside.starts_with("HTTP/1.1 200"), "{beside:.200}");
+    drop(events);
 }

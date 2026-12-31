@@ -32,3 +32,5 @@ man/freshcrab-record-verdict.1
 man/freshcrab-status.1
 man/freshcrab-ui.1
 man/freshcrab.1
+crates/freshcrab-ui/assets/htmx-2.0.11.min.js
+crates/freshcrab-ui/assets/htmx-LICENSE

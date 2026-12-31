@@ -8,6 +8,7 @@ path pointed at them, so no network and no repo files are touched.
 Run: python3 scripts/check-tool-pins-test.py
 """
 
+import hashlib
 import importlib.util
 import stat
 import sys
@@ -90,6 +91,26 @@ UI_A11Y = (
 )
 
 
+def write_htmx_fixtures(root, version="2.0.11", content=None):
+    # The vendored htmx pin fixtures: version constant,
+    # content-hash pin, include path, vendored file (which
+    # names its version inside) and licence agree.
+    if content is None:
+        content = f'var htmx={{version:"{version}"}};\n'
+    digest = hashlib.sha256(content.encode()).hexdigest()
+    webui_path = root / "crates/freshcrab-ui/src/webui.rs"
+    webui_path.parent.mkdir(parents=True, exist_ok=True)
+    webui_path.write_text(
+        f'pub const HTMX_VERSION: &str = "{version}";\n'
+        f'pub const HTMX_SHA256: &str =\n    "{digest}";\n'
+        f'pub const HTMX_JS: &str = include_str!("../assets/htmx-{version}.min.js");\n'
+    )
+    assets_dir = root / "crates/freshcrab-ui/assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    (assets_dir / f"htmx-{version}.min.js").write_text(content)
+    (assets_dir / "htmx-LICENSE").write_text("Zero-Clause BSD\n")
+
+
 def run_fix(
     latest,
     dockerfile=DOCKERFILE,
@@ -98,6 +119,9 @@ def run_fix(
     ui_a11y=UI_A11Y,
     extra_files=None,
     mode=("--fix",),
+    htmx_version="2.0.11",
+    htmx_content=None,
+    htmx_tamper=None,
 ):
     """Run main(mode) against fixtures.
 
@@ -123,6 +147,14 @@ def run_fix(
             # a bump must not strip the bit (see below).
             ui_a11y_path.chmod(0o755)
         docker_path.chmod(0o640)
+        write_htmx_fixtures(root, htmx_version, htmx_content)
+        if htmx_tamper is not None:
+            vendored = (
+                root
+                / "crates/freshcrab-ui/assets"
+                / f"htmx-{htmx_version}.min.js"
+            )
+            vendored.write_text(htmx_tamper)
         for name, content in (extra_files or {}).items():
             extra_path = root / name
             extra_path.parent.mkdir(parents=True, exist_ok=True)
@@ -204,6 +236,7 @@ LATEST = {
     "bugwarden": "0.9.0",  # compose pin equal
     "ruprogress-mcp": "0.14.0",  # compose pin behind: bumps
     "caddy": "2.11.9",  # compose pin behind: bumps, -alpine kept
+    "htmx.org": "2.0.11",  # vendored pin equal
 }
 
 rc, docker, quad, compose, ui_a11y = run_fix(LATEST)
@@ -261,6 +294,25 @@ check(
     LAST_MODES["docker"] == 0o640,
     f"mode={oct(LAST_MODES['docker'])}",
 )
+# A stale vendored htmx pin fails in fix mode too: the file
+# and the version move together in a reviewed vendoring
+# change, never by rewriting the pin alone.
+stale_htmx = dict(current, **{"htmx.org": "2.0.12"})
+rc, docker, quad, compose, ui_a11y = run_fix(stale_htmx)
+check("stale htmx fails closed", rc == 1, f"rc={rc}")
+
+# Vendored content is pinned, not just the label: bytes
+# substituted after the hash pin was written fail, and so
+# does a renamed old release whose hash pin was updated
+# to match it but which names the old version inside.
+rc, *_ = run_fix(
+    current, htmx_tamper='var htmx={version:"2.0.11"};/*tampered*/\n'
+)
+check("tampered htmx content fails closed", rc == 1, f"rc={rc}")
+rc, *_ = run_fix(
+    current, htmx_content='var htmx={version:"2.0.10"};\n'
+)
+check("renamed old htmx fails closed", rc == 1, f"rc={rc}")
 
 # A hard failure (unorderable version) writes nothing at all, even
 # though another pin was bumpable: no partial bump reaches a PR.
@@ -283,6 +335,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (root / "contrib/quadlet/Containerfile").write_text(QUADLET)
     (root / "contrib/compose/.env.example").write_text(COMPOSE_ENV)
     (root / "scripts/ui-a11y.sh").write_text(UI_A11Y)
+    write_htmx_fixtures(root)
     saved = (
         pins.DOCKERFILE,
         pins.crates_latest,
@@ -325,6 +378,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (root / "contrib/quadlet/Containerfile").write_text(QUADLET)
     (root / "contrib/compose/.env.example").write_text(COMPOSE_ENV)
     (root / "scripts/ui-a11y.sh").write_text(UI_A11Y)
+    write_htmx_fixtures(root)
     saved = (
         pins.DOCKERFILE,
         pins.crates_latest,
