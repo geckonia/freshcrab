@@ -232,6 +232,40 @@ mod tests {
         stripped
     }
 
+    /// No external reference in `css`: a mention inside a
+    /// comment (``url(`` in prose) references nothing, so
+    /// the scan runs on the comment-stripped sheet.
+    fn assert_self_contained(css: &str) {
+        let sheet = strip_comments(css);
+        assert!(sheet.contains("system-ui"));
+        for external in ["http://", "https://", "@import", "url(", "@font-face"] {
+            assert!(
+                !sheet.contains(external),
+                "theme sheet must not reference {external}"
+            );
+        }
+    }
+
+    /// No retired token/selector in `css`: a mention inside
+    /// a comment is not a rule, so the scan runs on the
+    /// comment-stripped sheet.
+    fn assert_no_dead_selectors(css: &str) {
+        let sheet = strip_comments(css);
+        for dead in [
+            "--pill-green",
+            "--pill-amber",
+            "--pill-red",
+            "header#top small",
+            "header#top nav a[aria-current",
+            "header nav a[aria-current",
+        ] {
+            assert!(
+                !sheet.contains(dead),
+                "dead token/selector must stay dropped: {dead}"
+            );
+        }
+    }
+
     /// The `--name: #rrggbb` tokens of one `:root` block of
     /// `css`: the light block is the plain one, the dark
     /// block the one inside the `prefers-color-scheme: dark`
@@ -574,13 +608,7 @@ mod tests {
 
     #[test]
     fn theme_is_self_contained_system_ui() {
-        assert!(strip_comments(THEME_CSS).contains("system-ui"));
-        for external in ["http://", "https://", "@import", "url(", "@font-face"] {
-            assert!(
-                !THEME_CSS.contains(external),
-                "theme sheet must not reference {external}"
-            );
-        }
+        assert_self_contained(THEME_CSS);
         // Brand anchors: Geeko Green is the signal on
         // chrome in both themes and the dark accent and
         // current-tab edge, darkened for the light-theme
@@ -758,6 +786,28 @@ mod tests {
             ".overflow-auto table.narrow { min-width: 0; }",
             "narrow tables must opt out of the wide min-width",
         );
+        // Collapse ignores border-radius: the rounded table
+        // panel needs separate borders at zero spacing, with
+        // corner cells curved to match.
+        assert_rule(
+            "table { border-collapse: separate; border-spacing: 0;",
+            "table panel rounding needs separate borders",
+        );
+        assert!(
+            !css_normalized(THEME_CSS).contains("border-collapse:collapse"),
+            "collapsed borders would square off the table panel"
+        );
+        assert_rule(
+            "table > :first-child > tr:first-child > :first-child { border-top-left-radius: calc(var(--radius) - 1px); }",
+            "corner cells must curve with the table panel",
+        );
+        // A wide pre in a scroll container sizes to its
+        // content (at least the container), so its
+        // background/border cover the scrolled-to line.
+        assert_rule(
+            ".overflow-auto > pre { overflow: visible; max-width: none; width: max-content; min-width: 100%; }",
+            "wide pre must size to content inside its scroller",
+        );
     }
 
     #[test]
@@ -920,18 +970,34 @@ mod tests {
             "background: var(--pill-grey-bg); color: var(--pill-grey-text);",
             "status pill uses the neutral pair",
         );
-        for dead in [
-            "--pill-green",
-            "--pill-amber",
-            "--pill-red",
-            "header#top small",
-            "header#top nav a[aria-current",
-            "header nav a[aria-current",
-        ] {
-            assert!(
-                !THEME_CSS.contains(dead),
-                "dead token/selector must stay dropped: {dead}"
-            );
-        }
+        assert_no_dead_selectors(THEME_CSS);
+    }
+
+    /// A comment naming an external reference or a retired
+    /// token/selector is prose, not a rule: both scans run
+    /// on the comment-stripped sheet and pass it, while the
+    /// same text as a real rule still fails (below).
+    #[test]
+    fn comment_mentions_are_not_references_or_rules() {
+        assert_self_contained(
+            "/* no url( or https:// or @import here */ \
+             body { font-family: system-ui; }",
+        );
+        assert_no_dead_selectors(
+            "/* --pill-green and header#top small retired */ \
+             body { color: red; }",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "theme sheet must not reference url(")]
+    fn real_external_reference_fails() {
+        assert_self_contained("body { font-family: system-ui; background: url(x); }");
+    }
+
+    #[test]
+    #[should_panic(expected = "dead token/selector must stay dropped: --pill-green")]
+    fn real_dead_selector_fails() {
+        assert_no_dead_selectors(":root { --pill-green: #000; }");
     }
 }

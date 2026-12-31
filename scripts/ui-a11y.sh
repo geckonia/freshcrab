@@ -155,7 +155,7 @@ elif command -v podman >/dev/null 2>&1; then
     # only the installed node_modules tree is writable,
     # and only during the install. Validation runs with
     # no network and every mount read-only.
-    image="docker.io/library/node:22-bookworm-slim@sha256:7711aab0bb9feb387d3485569ee37afd3be7f3570d4d861566dded8a5a75b574"
+    image="docker.io/library/node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e"
     mkdir -p "$tools/node_modules"
     have="$(
         podman run --rm --network=none \

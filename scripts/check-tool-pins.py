@@ -2,11 +2,14 @@
 """Check Dockerfile worker-tool pins against their registries.
 
 Exact version ARGs (crates.io/PyPI/npm), the compose example's
-image pins (contrib/compose/.env.example) and fixed-release base
-digests must match registry/upstream latest;
-the rolling Tumbleweed base must carry no digest. Dependabot
-cannot see the ARGs or the env-example pins, so this is their
-freshness signal. A pin ahead of its registry also fails check
+image pins (contrib/compose/.env.example), fixed-release base
+digests and the ui-a11y gate's node image digest
+(scripts/ui-a11y.sh, outside any FROM line) must match
+registry/upstream latest; the rolling Tumbleweed base must
+carry no digest. A digest pin in any other script has no
+registry check here and fails closed. Dependabot cannot see
+the ARGs or the env-example pins, so this is their freshness
+signal. A pin ahead of its registry also fails check
 mode. Pin names and value spellings are validated fail-closed:
 a near-miss name or a non-canonical value spelling (missing or
 extra prefix/suffix, leading zeros) names a different tag than
@@ -15,8 +18,9 @@ as checked.
 
 `--fix` rewrites pins behind their registry to latest, printing
 one `bumped:` line per change; ahead pins are skipped, never
-downgraded. Hard failures (registry lookup, unparsable ARG/FROM,
-unorderable version) exit non-zero and write nothing.
+downgraded. Hard failures (registry lookup, unparsable
+ARG/FROM/image line, unorderable version) exit non-zero and
+write nothing.
 
 Run from the repository root: python3 scripts/check-tool-pins.py [--fix]
 """
@@ -206,6 +210,28 @@ def rewrite_digest(text, image, tag, old_digest, new_digest):
     return pattern.subn(rf"\g<1>{new_digest}", text)
 
 
+def script_digest_pins(text):
+    """Digest pins in a script, full-line comments excluded.
+
+    A comment naming a digest pins nothing; a digest in code
+    (assignment, argument, string) is a pin whether or not
+    this script checks it.
+    """
+    code = "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith("#")
+    )
+    return re.findall(r"@sha256:[0-9a-f]{64}\b", code)
+
+
+def rewrite_script_image_digest(text, image, tag, old_digest, new_digest):
+    """Rewrite the ui-a11y `image="..."` digest; return (text, count)."""
+    pattern = re.compile(
+        rf'(?m)^([ \t]*image="{re.escape(image)}:{re.escape(tag)}@)'
+        rf'{re.escape(old_digest)}(?=")'
+    )
+    return pattern.subn(rf"\g<1>{new_digest}", text)
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv not in ([], ["--fix"]):
@@ -217,6 +243,13 @@ def main(argv=None):
     quadlet_text = quadlet.read_text()
     compose_env = DOCKERFILE.parent / "contrib/compose/.env.example"
     compose_text = compose_env.read_text()
+    ui_a11y = DOCKERFILE.parent / "scripts/ui-a11y.sh"
+    try:
+        ui_a11y_text = ui_a11y.read_text()
+        ui_a11y_error = None
+    except OSError as error:
+        ui_a11y_text = ""
+        ui_a11y_error = error
     compose_pin_list = re.findall(
         r"(?m)^([A-Z][A-Z0-9_]*_VERSION)=(\S+)(?:\s+#.*)?\s*$", compose_text
     )
@@ -279,6 +312,10 @@ def main(argv=None):
     ]
     failures = []
     bumps = []  # (label, old, new) for the bump PR body
+    if ui_a11y_error is not None:
+        failures.append(
+            f"ui-a11y node image: cannot read scripts/ui-a11y.sh: {ui_a11y_error}"
+        )
     checked = {arg for arg, _, _ in checks}
     for path, text_ in ((DOCKERFILE, text), (quadlet, quadlet_text)):
         for line in text_.splitlines():
@@ -523,22 +560,89 @@ def main(argv=None):
                 failures.append(f"{path.name}: base image not digest-pinned: {line.strip()}")
                 continue
             digests.add((image, tag, digest))
+    # The ui-a11y podman fallback pins its node image by
+    # digest in an `image="..."` assignment, outside any FROM
+    # line: same freshness check, same --fix rewrite. Exactly
+    # one assignment-shaped image line, spelled canonically;
+    # a missing, duplicate or unparsable line (no digest,
+    # short digest, unquoted, interpolated) fails closed
+    # instead of escaping the check.
+    if ui_a11y_error is None:
+        assignments = [
+            line
+            for line in ui_a11y_text.splitlines()
+            if re.match(
+                r"[ \t]*(?:(?:export|local|readonly|declare)[ \t]+)?"
+                r"image[ \t]*\+?=",
+                line,
+            )
+        ]
+        match = (
+            re.fullmatch(
+                r'[ \t]*image="([A-Za-z0-9][A-Za-z0-9_./:-]*?)'
+                r':([A-Za-z0-9_.-]+)@(sha256:[0-9a-f]{64})"'
+                r"(?:[ \t]+#.*)?[ \t]*",
+                assignments[0],
+            )
+            if len(assignments) == 1
+            else None
+        )
+        if match is None:
+            failures.append(
+                "ui-a11y.sh: expected exactly one canonical"
+                ' image="<image>:<tag>@sha256:<digest>" line,'
+                f" found {len(assignments)} assignment(s)"
+                + (
+                    f": {assignments[0].strip()}"
+                    if len(assignments) == 1
+                    else ""
+                )
+            )
+        else:
+            digests.add((match.group(1), match.group(2), match.group(3)))
+        found = script_digest_pins(ui_a11y_text)
+        if len(found) != 1:
+            failures.append(
+                "ui-a11y.sh: expected exactly one digest pin,"
+                f" found {len(found)}; every digest pin needs a"
+                " registry check in this script"
+            )
+    # A digest pin in any other (non-test) script likewise
+    # has no registry check here: fail closed naming it
+    # instead of letting it go stale unseen. Test scripts
+    # carry synthetic digests as fixtures, not pins.
+    scripts_dir = DOCKERFILE.parent / "scripts"
+    for path in sorted(scripts_dir.glob("*.sh")) + sorted(
+        scripts_dir.glob("*.py")
+    ):
+        if path == ui_a11y or "-test." in path.name:
+            continue
+        try:
+            script_text = path.read_text()
+        except OSError as error:
+            failures.append(f"scripts/{path.name}: cannot read: {error}")
+            continue
+        for digest in script_digest_pins(script_text):
+            failures.append(
+                f"scripts/{path.name}: digest pin {digest} has no"
+                " registry check in this script; add one"
+            )
     for image, tag, digest in sorted(digests):
         try:
             current = base_digest_latest(image, tag)
         except Exception as error:
-            failures.append(f"base image {image}:{tag}: registry lookup failed: {error}")
+            failures.append(f"image {image}:{tag}: registry lookup failed: {error}")
             continue
         if not isinstance(current, str) or not re.fullmatch(
             r"sha256:[0-9a-f]{64}", current
         ):
             failures.append(
-                f"base image {image}:{tag}: registry returned a"
+                f"image {image}:{tag}: registry returned a"
                 f" malformed digest ({current!r}); refusing to pin it"
             )
             continue
         if digest == current:
-            print(f"ok: base {image}:{tag} pinned {digest}, upstream {current}")
+            print(f"ok: image {image}:{tag} pinned {digest}, upstream {current}")
         elif fix:
             rewritten = 0
             text, count = rewrite_digest(text, image, tag, digest, current)
@@ -547,18 +651,22 @@ def main(argv=None):
                 quadlet_text, image, tag, digest, current
             )
             rewritten += count
+            ui_a11y_text, count = rewrite_script_image_digest(
+                ui_a11y_text, image, tag, digest, current
+            )
+            rewritten += count
             if rewritten == 0:
                 failures.append(
-                    f"base image {image}:{tag}: digest {digest} not found"
-                    " in any FROM line to rewrite"
+                    f"image {image}:{tag}: digest {digest} not found"
+                    " in any pin line to rewrite"
                 )
                 continue
-            bumps.append((f"base {image}:{tag}", digest, current))
+            bumps.append((f"image {image}:{tag}", digest, current))
         else:
-            print(f"STALE: base {image}:{tag} pinned {digest}, upstream {current}")
+            print(f"STALE: image {image}:{tag} pinned {digest}, upstream {current}")
             failures.append(
-                f"base image {image}:{tag}: pinned {digest} != upstream {current};"
-                " bump the digest in every FROM line naming it"
+                f"image {image}:{tag}: pinned {digest} != upstream {current};"
+                " bump the digest in every pin line naming it"
             )
 
     if failures:
@@ -577,6 +685,7 @@ def main(argv=None):
                 (DOCKERFILE, text),
                 (quadlet, quadlet_text),
                 (compose_env, compose_text),
+                (ui_a11y, ui_a11y_text),
             ):
                 tmp = path.with_name(path.name + ".pin-bump-tmp")
                 # Record before writing: a staging write that fails
