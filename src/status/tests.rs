@@ -4706,7 +4706,7 @@ fn held_filings_section_names_a_waived_go_with_nits() {
     waived_entry.pending_filing = Some(waived_filing.clone());
     let fingerprint = waived_entry.ocr_review_fingerprint().unwrap();
     waived_entry.pending_filing = None;
-    waived_entry.handoff_decision = Some(crate::queue::HandoffDecision::new(
+    waived_entry.ocr_waiver_decision = Some(crate::queue::HandoffDecision::new(
         &fingerprint,
         "approve",
         "operator",
@@ -4746,7 +4746,7 @@ fn held_filings_section_names_a_waived_go_with_nits() {
     stale_entry.pending_filing = Some(other_filing);
     let fingerprint = stale_entry.ocr_review_fingerprint().unwrap();
     stale_entry.pending_filing = None;
-    stale_entry.handoff_decision = Some(crate::queue::HandoffDecision::new(
+    stale_entry.ocr_waiver_decision = Some(crate::queue::HandoffDecision::new(
         &fingerprint,
         "approve",
         "operator",

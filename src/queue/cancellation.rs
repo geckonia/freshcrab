@@ -463,6 +463,7 @@ impl Queue {
                 if !entry.answered_handoff() {
                     entry.handoff_decision = None;
                 }
+                entry.ocr_waiver_decision = None;
             }
         }
         #[cfg(test)]

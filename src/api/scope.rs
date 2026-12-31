@@ -441,6 +441,7 @@ fn impact(
                 entry.testing_graduated,
                 entry.graduation_decision,
                 entry.handoff_decision,
+                entry.ocr_waiver_decision,
                 entry.spawn_record.as_ref().map(|spawn| &spawn.run_id),
                 claim,
                 filing,

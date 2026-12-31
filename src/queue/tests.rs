@@ -10837,7 +10837,7 @@ fn record_handoff_decision_answers_an_ocr_review_handoff() {
         )
         .is_ok()
     );
-    assert_eq!(q.find("foo").unwrap().handoff_decision, None);
+    assert_eq!(q.find("foo").unwrap().ocr_waiver_decision, None);
     assert!(
         !q.record_handoff_decision(
             "foo",
@@ -10846,10 +10846,13 @@ fn record_handoff_decision_answers_an_ocr_review_handoff() {
         )
         .unwrap()
     );
+    // The waiver records in its own slot, beside the
+    // testing approval slot it must never replace.
+    assert_eq!(q.find("foo").unwrap().handoff_decision, None);
     assert_eq!(
         q.find("foo")
             .unwrap()
-            .handoff_decision
+            .ocr_waiver_decision
             .as_ref()
             .unwrap()
             .decision,
@@ -10857,6 +10860,135 @@ fn record_handoff_decision_answers_an_ocr_review_handoff() {
     );
     drop(q);
     let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn testing_approval_and_ocr_waiver_coexist_in_either_order() {
+    // The testing approval and the GO-with-nits waiver are
+    // two proofs for the same tree: recording either must
+    // not replace the other, or an approved waived filing
+    // could never file as-is. Both orders record, both
+    // survive a save + reload, and the shared predicate
+    // reads the waived filing proven.
+    for mode in ["waiver-first", "approve-first", "legacy-waiver"] {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let mut proven = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert!(proven.record_gate_green_stamped(
+            BTreeMap::from([
+                ("foo.spec".to_string(), "a".repeat(32)),
+                ("foo.changes".to_string(), "b".repeat(32)),
+            ]),
+            crate::provenance::EvidenceProvenance::Attested,
+            crate::test_support::attested_gate_checks(),
+        ));
+        assert!(proven.record_gate_identity(&StampIdentity::obs(
+            "foo",
+            crate::test_support::TEST_SOURCE_SRCMD5,
+        )));
+        let tree = proven.gate_stamp.as_ref().expect("stamp").tree.clone();
+        assert!(
+            proven
+                .record_gate_build_stamped("obs", crate::provenance::EvidenceProvenance::Attested,)
+        );
+        assert!(proven.record_gate_review_stamped(
+            &tree[..12],
+            crate::test_support::TEST_GRADER_EVIDENCE_DIGEST,
+            crate::provenance::EvidenceProvenance::Proven,
+        ));
+        let verdict = crate::test_support::daemon_nits_verdict(&proven);
+        q.add(proven, DedupChecks::none(), &live()).unwrap();
+        let mut filing = pending_filing();
+        filing.tree = tree.clone();
+        filing.identity = StampIdentity::obs("foo", crate::test_support::TEST_SOURCE_SRCMD5);
+        q.record_pending_filing("foo", filing.clone(), &live())
+            .unwrap();
+        q.record_daemon_ocr_verdict("foo", "", verdict, &tree, &live())
+            .unwrap();
+        // The WaitNits park: an ocr-review handoff for this
+        // tree. The park drops the filing and the testing
+        // mark, so both restore after it — the held filing
+        // the two decisions answer.
+        let entry = q.find("foo").unwrap().clone();
+        let handoff = HandoffRecord::from_entry(
+            &entry,
+            HandoffKind::Llm,
+            OCR_REVIEW_STEP,
+            vec![],
+            &tree,
+            "foo.changes:3 (Nit)",
+            None,
+        );
+        let ocr_fingerprint = handoff.fingerprint.clone();
+        q.record_stuck_handoff_for("foo", "", handoff, &live())
+            .unwrap();
+        q.record_pending_filing("foo", filing.clone(), &live())
+            .unwrap();
+        q.mark_testing_for("foo", "", &live()).unwrap();
+        let testing_fingerprint = q
+            .find("foo")
+            .unwrap()
+            .testing_review_fingerprint()
+            .expect("filing present");
+        assert!(
+            !q.find("foo").unwrap().approved_filing_proven(&filing),
+            "undecided, unwaived nits prove nothing"
+        );
+        if mode == "legacy-waiver" {
+            // A waiver recorded before its own slot existed
+            // stands in `handoff_decision`: the testing
+            // answer must move it, not overwrite it.
+            q.entries[0].handoff_decision = Some(HandoffDecision::new(
+                &ocr_fingerprint,
+                "approve",
+                "tom",
+                None,
+                None,
+            ));
+        }
+        let decisions: Vec<String> = match mode {
+            "waiver-first" => vec![ocr_fingerprint.clone(), testing_fingerprint.clone()],
+            "approve-first" => vec![testing_fingerprint.clone(), ocr_fingerprint.clone()],
+            _ => vec![testing_fingerprint.clone()],
+        };
+        for fingerprint in &decisions {
+            q.record_handoff_decision(
+                "foo",
+                HandoffDecision::new(fingerprint, "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap();
+        }
+        let entry = q.find("foo").unwrap();
+        assert!(
+            entry.testing_review_approved(),
+            "testing approval stands (mode={mode})"
+        );
+        assert!(
+            entry.ocr_nits_waived(&filing),
+            "nits waiver stands (mode={mode})"
+        );
+        assert!(
+            entry.approved_filing_proven(&filing),
+            "approved waived filing files as-is (mode={mode})"
+        );
+        q.save(&live()).unwrap();
+        drop(q);
+        let q = Queue::open(&path).unwrap();
+        let entry = q.find("foo").unwrap();
+        assert!(entry.testing_review_approved());
+        assert!(entry.ocr_nits_waived(&filing));
+        assert!(entry.approved_filing_proven(&filing));
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
 }
 
 #[test]

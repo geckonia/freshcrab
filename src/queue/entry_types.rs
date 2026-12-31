@@ -2809,6 +2809,23 @@ pub struct QueueEntry {
     /// `graduation_decision` field load with `None`.
     #[serde(default)]
     pub graduation_decision: Option<HandoffDecision>,
+    /// The human's answer to the OCR-review question
+    /// (`ocr-review:<tree>`): the waiver for a GO-with-nits
+    /// verdict on that tree, recorded by the ocr-review arm
+    /// of `Queue::record_handoff_decision`. A separate slot
+    /// from `handoff_decision`, like `graduation_decision` —
+    /// the testing approval and the nits waiver are two
+    /// proofs for the same tree, and recording either must
+    /// never replace the other, or an approved waived filing
+    /// could never file as-is. The waiver is bound to its
+    /// tree by fingerprint and clears with the filing and
+    /// verdict it answers (refresh, re-park, NO-GO, retry).
+    /// Queue files without an `ocr_waiver_decision` field
+    /// load with `None`; a waiver recorded before this slot
+    /// existed stands in `handoff_decision` and still reads
+    /// through `QueueEntry::ocr_nits_waived`.
+    #[serde(default)]
+    pub ocr_waiver_decision: Option<HandoffDecision>,
     /// The pre-submit stamp for this entry's tree (gate.sh): the exact
     /// tree a GREEN run judged, with its separable review, build and
     /// RPM-check sub-records. None until a GREEN run stamps the tree;

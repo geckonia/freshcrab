@@ -44,7 +44,8 @@ impl Queue {
     /// entry when the instance is omitted). One candidate
     /// selects it; several refuse as ambiguous, never guessed
     /// — unless the decision fingerprint answers exactly one
-    /// candidate (its handoff unknown or its testing review),
+    /// candidate (its handoff unknown, its testing review,
+    /// or its ocr review),
     /// which names that entry across targets and instances.
     /// Graduation passes no fingerprint: its fingerprint is
     /// per package, so several candidates stay ambiguous.
@@ -88,6 +89,8 @@ impl Queue {
                                     truncate_handoff_text(&h.fingerprint) == fingerprint
                                 }) || entry.testing_review_fingerprint().as_deref()
                                     == Some(fingerprint)
+                                    || entry.ocr_review_fingerprint().as_deref()
+                                        == Some(fingerprint)
                             })
                             .collect()
                     })
@@ -227,7 +230,9 @@ impl Queue {
                     && (e.handoff.as_ref().is_some_and(|h| {
                         truncate_handoff_text(&h.fingerprint) == decision.fingerprint
                     }) || e.testing_review_fingerprint().as_deref()
-                        == Some(decision.fingerprint.as_str()))
+                        == Some(decision.fingerprint.as_str())
+                        || e.ocr_review_fingerprint().as_deref()
+                            == Some(decision.fingerprint.as_str()))
             })
             && let Some(changed) =
                 self.try_record_forward_testing_decision(package, instance, &decision, dry_run)?
@@ -235,12 +240,24 @@ impl Queue {
             return Ok(changed);
         }
         let at = self.decidable_entry(package, instance, "handoff", Some(&decision.fingerprint))?;
+        // An ocr-review answer on a pending entry is the
+        // waiver arm below, even when the entry is also
+        // testing-held: the waiver and the testing approval
+        // are two proofs for the same tree and record in
+        // either order, so the testing arm must not claim
+        // (and refuse) the waiver fingerprint.
+        let answers_ocr_review = self.entries[at].status == "pending"
+            && self.entries[at].handoff.as_ref().is_some_and(|handoff| {
+                handoff.step == OCR_REVIEW_STEP
+                    && truncate_handoff_text(&handoff.fingerprint) == decision.fingerprint
+            });
         // Testing-review path: a pending testing-held entry answers
         // a `testing-review` decision for its held filing's tree.
         // The fingerprint must match exactly — a decision for
         // another tree never lands here; it errors instead of
         // recording against the wrong review.
-        if self.entries[at].status == "pending"
+        if !answers_ocr_review
+            && self.entries[at].status == "pending"
             && self.entries[at].testing
             && self.entries[at].pending_filing.is_some()
         {
@@ -302,7 +319,24 @@ impl Queue {
                 package,
                 decision,
                 dry_run,
-                |entry, decision| entry.handoff_decision = Some(decision),
+                |entry, decision| {
+                    // A waiver recorded before its own slot
+                    // existed stands in `handoff_decision`:
+                    // move it to the waiver slot instead of
+                    // overwriting it with the testing answer,
+                    // so both proofs stand.
+                    if entry.ocr_waiver_decision.is_none()
+                        && entry.pending_filing.as_ref().is_some_and(|filing| {
+                            entry.handoff_decision.as_ref().is_some_and(|previous| {
+                                previous.fingerprint
+                                    == HandoffRecord::fingerprint_for(OCR_REVIEW_STEP, &filing.tree)
+                            })
+                        })
+                    {
+                        entry.ocr_waiver_decision = entry.handoff_decision.take();
+                    }
+                    entry.handoff_decision = Some(decision);
+                },
             ) {
                 return Ok(HandoffDecisionOutcome::Recorded);
             }
@@ -394,7 +428,8 @@ impl Queue {
         // OCR-review path: a pending entry parked with an
         // ocr-review handoff answers a decision for that
         // handoff's fingerprint — the waiver for a
-        // GO-with-nits verdict. The fingerprint must match the
+        // GO-with-nits verdict, recorded in its own slot
+        // beside any testing approval. The fingerprint must match the
         // stored handoff exactly, and the step must be the
         // ocr-review step: a decision for another unknown never
         // lands here. The entry must be pending, like the
@@ -421,7 +456,22 @@ impl Queue {
                 package,
                 decision,
                 dry_run,
-                |entry, decision| entry.handoff_decision = Some(decision),
+                |entry, decision| {
+                    // A waiver recorded before its own slot
+                    // existed stands in `handoff_decision`
+                    // under this same fingerprint: the new
+                    // answer supersedes it, so a non-approve
+                    // waiver answer never leaves a stale
+                    // approve reading as waived.
+                    if entry
+                        .handoff_decision
+                        .as_ref()
+                        .is_some_and(|previous| previous.fingerprint == decision.fingerprint)
+                    {
+                        entry.handoff_decision = None;
+                    }
+                    entry.ocr_waiver_decision = Some(decision);
+                },
             );
             if recorded {
                 let to = Self::board_phase(&self.entries[at]);

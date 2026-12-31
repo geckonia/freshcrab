@@ -73,6 +73,7 @@ impl QueueEntry {
             handoff: None,
             handoff_decision: None,
             graduation_decision: None,
+            ocr_waiver_decision: None,
             gate_stamp: None,
             comparison_id: None,
             comparison: None,
@@ -865,16 +866,25 @@ impl QueueEntry {
     /// proves the tree. Any other decision value is feedback for
     /// the worker, never a waiver; a fingerprint for another tree
     /// waives nothing. The waiver does not survive a refresh: a
-    /// new upstream version clears the handoff and its decision,
+    /// new upstream version clears the handoff and its decisions,
     /// so a new tree needs a new verdict and a new waiver.
+    /// The waiver stands in its own slot
+    /// (`ocr_waiver_decision`), beside the testing approval
+    /// in `handoff_decision`, so the two proofs coexist; a
+    /// waiver recorded before that slot existed stands in
+    /// `handoff_decision` and still reads here.
     pub fn ocr_nits_waived(&self, filing: &PendingFiling) -> bool {
-        let Some(decision) = self.handoff_decision.as_ref() else {
-            return false;
-        };
-        if decision.decision != "approve" {
-            return false;
-        }
-        decision.fingerprint == HandoffRecord::fingerprint_for(OCR_REVIEW_STEP, &filing.tree)
+        let fingerprint = HandoffRecord::fingerprint_for(OCR_REVIEW_STEP, &filing.tree);
+        // The waiver slot, when it holds an answer, is the
+        // answer; the legacy slot reads only beside an
+        // empty waiver slot.
+        let decision = self
+            .ocr_waiver_decision
+            .as_ref()
+            .or(self.handoff_decision.as_ref());
+        decision.is_some_and(|decision| {
+            decision.decision == "approve" && decision.fingerprint == fingerprint
+        })
     }
 
     /// Record a GREEN run's tree with no provenance: the stamp
@@ -1388,6 +1398,9 @@ pub(crate) fn carry_lock_intent(kept: &mut QueueEntry, dropped: &QueueEntry) {
         .min(dropped.testing_graduation_streak);
     if kept.graduation_decision.is_none() {
         kept.graduation_decision = dropped.graduation_decision.clone();
+    }
+    if kept.ocr_waiver_decision.is_none() {
+        kept.ocr_waiver_decision = dropped.ocr_waiver_decision.clone();
     }
     // Every distinct orphan run survives compaction: each
     // intent names its own container/handover, so first-wins

@@ -114,6 +114,7 @@ pub(crate) fn safe_record(entry: &QueueEntry, config: &Config) -> QueueEntry {
     for decision in [
         &mut record.handoff_decision,
         &mut record.graduation_decision,
+        &mut record.ocr_waiver_decision,
     ]
     .into_iter()
     .flatten()

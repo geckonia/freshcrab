@@ -2739,6 +2739,21 @@ impl Queue {
             if stale_approve {
                 entry.handoff_decision = None;
             }
+            // The waiver answered the nits on the verdict
+            // this NO-GO replaces: it clears with it, so a
+            // later GO-with-nits on the same tree needs a
+            // fresh waiver for its own findings.
+            entry.ocr_waiver_decision = None;
+            // A waiver recorded before its own slot existed
+            // stands in `handoff_decision` under this tree's
+            // ocr-review fingerprint: it clears with the
+            // slot, never resurrecting beside a later
+            // GO-with-nits.
+            if entry.handoff_decision.as_ref().is_some_and(|previous| {
+                previous.fingerprint == HandoffRecord::fingerprint_for(OCR_REVIEW_STEP, tree)
+            }) {
+                entry.handoff_decision = None;
+            }
         }
         entry.updated_at = now_iso();
         Ok(())
@@ -3372,6 +3387,7 @@ impl Queue {
             // record and the decision answering it.
             entry.handoff = Some(handoff);
             entry.handoff_decision = None;
+            entry.ocr_waiver_decision = None;
         }
         // A fresh question — a new escalation, a changed
         // reason, or a replacement handoff — mints a new
@@ -3539,6 +3555,7 @@ impl Queue {
         // answering the previous unknown does not carry over.
         entry.handoff = Some(handoff);
         entry.handoff_decision = None;
+        entry.ocr_waiver_decision = None;
         entry.updated_at = now_iso();
         Ok(())
     }

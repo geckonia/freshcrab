@@ -2221,6 +2221,7 @@ impl Queue {
                         | "escalation_notified"
                         | "handoff"
                         | "handoff_decision"
+                        | "ocr_waiver_decision"
                 )
             {
                 continue;

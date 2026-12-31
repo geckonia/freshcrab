@@ -1455,6 +1455,7 @@ impl Queue {
             // unknown, not the new one.
             existing.handoff = None;
             existing.handoff_decision = None;
+            existing.ocr_waiver_decision = None;
             // Unless the incoming entry carries one: the hotfix
             // fix-work router enqueues with the handoff record
             // that names the fix, and a refresh must not drop it —
