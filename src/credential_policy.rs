@@ -774,15 +774,236 @@ fn submit_accept_unjudged(detail: String) -> Vec<crate::releaser::GateVerdict> {
         .collect()
 }
 
-/// The delete accept gate, UNJUDGED with `detail`: a
-/// delete shape or read the gate cannot judge refuses in
-/// its own set, never as a submit shape it is not.
-fn delete_accept_unjudged(detail: String) -> Vec<crate::releaser::GateVerdict> {
+/// One single shape gate, UNJUDGED with `detail`: a
+/// shape or read its gate cannot judge refuses in its
+/// own set, never as a submit shape it is not.
+fn single_accept_unjudged(gate: &str, detail: String) -> Vec<crate::releaser::GateVerdict> {
     vec![crate::releaser::GateVerdict {
-        gate: crate::releaser::DELETE_ACCEPT_GATES[0].to_string(),
+        gate: gate.to_string(),
         verdict: crate::releaser::GateVerdictKind::Unjudged,
         detail: crate::releaser::clean_forge_error(&detail),
     }]
+}
+
+/// The OBS roles an add-role accept may grant, the same
+/// set the forge's meta writes validate against.
+const KNOWN_ROLES: [&str; 5] = ["maintainer", "bugowner", "reviewer", "downloader", "reader"];
+
+/// A proven-absent read fails its gate; any other failed
+/// read judges UNJUDGED, never absent and never present.
+fn accept_read_outcome(
+    what: &str,
+    error: &geectl::error::GeectlError,
+) -> crate::gates::CheckOutcome {
+    use crate::gates::CheckOutcome;
+    if error.kind() == ErrorKind::NotFound {
+        CheckOutcome::Fail {
+            reason: format!("{what} does not exist"),
+        }
+    } else {
+        CheckOutcome::Unknown {
+            reason: format!("{what} unreadable: {error}"),
+        }
+    }
+}
+
+/// The one grantee an add-role or set-bugowner action
+/// names: a person login or a group id.
+#[derive(Debug, PartialEq, Eq)]
+enum AcceptGrantee {
+    Person(String),
+    Group(String),
+}
+
+impl AcceptGrantee {
+    fn describe(&self) -> String {
+        match self {
+            AcceptGrantee::Person(login) => format!("person {login}"),
+            AcceptGrantee::Group(group) => format!("group {group}"),
+        }
+    }
+}
+
+/// Judge granting `role` to `grantee` on the target: the
+/// target exists (package meta, or project meta for a
+/// project-level grant), the grantee does not already
+/// hold the role there, and the grantee is live — a
+/// `confirmed` person, or a group with members. Reads
+/// run in that order and the first failed read decides,
+/// so an auth rejection is the last presentation.
+fn role_grant_accept_outcome(
+    client: &SshObsClient<'_>,
+    target_project: &str,
+    target_package: Option<&str>,
+    grantee: &AcceptGrantee,
+    role: &str,
+) -> (crate::gates::CheckOutcome, Option<String>) {
+    use crate::gates::CheckOutcome;
+    let target = match target_package {
+        Some(package) => format!("{target_project}/{package}"),
+        None => target_project.to_string(),
+    };
+    let (persons, groups) = match target_package {
+        Some(package) => match client.package_meta(target_project, package) {
+            Ok(meta) if meta.project == target_project && meta.name == package => {
+                (meta.persons, meta.groups)
+            }
+            Ok(meta) => {
+                return (
+                    CheckOutcome::Unknown {
+                        reason: format!(
+                            "package meta read for {target} answered {}/{}",
+                            meta.project, meta.name
+                        ),
+                    },
+                    None,
+                );
+            }
+            Err(error) => {
+                return (
+                    accept_read_outcome(&format!("target {target}"), &error),
+                    None,
+                );
+            }
+        },
+        None => match client.project_meta(target_project) {
+            Ok(meta) if meta.name == target_project => (meta.persons, meta.groups),
+            Ok(meta) => {
+                return (
+                    CheckOutcome::Unknown {
+                        reason: format!("project meta read for {target} answered {}", meta.name),
+                    },
+                    None,
+                );
+            }
+            Err(error) => {
+                return (
+                    accept_read_outcome(&format!("target {target}"), &error),
+                    None,
+                );
+            }
+        },
+    };
+    let held = match grantee {
+        AcceptGrantee::Person(login) => persons
+            .iter()
+            .any(|entry| &entry.name == login && entry.role == role),
+        AcceptGrantee::Group(group) => groups
+            .iter()
+            .any(|entry| &entry.name == group && entry.role == role),
+    };
+    if held {
+        return (
+            CheckOutcome::Fail {
+                reason: format!("{} already holds {role} on {target}", grantee.describe()),
+            },
+            None,
+        );
+    }
+    let live = match grantee {
+        AcceptGrantee::Person(login) => match client.whois(login) {
+            Ok(person) if person.login != *login => CheckOutcome::Unknown {
+                reason: format!("person read for {login} answered {}", person.login),
+            },
+            Ok(person) if person.state == "confirmed" => CheckOutcome::Pass,
+            Ok(person) => CheckOutcome::Fail {
+                reason: format!("person {login} is not confirmed (state {})", person.state),
+            },
+            Err(error) => accept_read_outcome(&format!("person {login}"), &error),
+        },
+        AcceptGrantee::Group(group) => match client.group_members(group) {
+            Ok(members) if members.iter().all(|member| member.trim().is_empty()) => {
+                CheckOutcome::Fail {
+                    reason: format!("group {group} has no members"),
+                }
+            }
+            Ok(_) => CheckOutcome::Pass,
+            Err(error) => accept_read_outcome(&format!("group {group}"), &error),
+        },
+    };
+    let pass_detail = matches!(live, CheckOutcome::Pass).then(|| {
+        format!(
+            "{} is live and holds no {role} role on {target}, which exists",
+            grantee.describe()
+        )
+    });
+    (live, pass_detail)
+}
+
+/// Judge a change-devel accept: source and target
+/// packages exist, the source is not the target itself,
+/// and the source is not already the target's recorded
+/// devel. Reads run in that order and the first failed
+/// read decides.
+fn change_devel_accept_outcome(
+    client: &SshObsClient<'_>,
+    source_project: &str,
+    source_package: &str,
+    target_project: &str,
+    target_package: &str,
+) -> (crate::gates::CheckOutcome, Option<String>) {
+    use crate::gates::CheckOutcome;
+    let source = format!("{source_project}/{source_package}");
+    let target = format!("{target_project}/{target_package}");
+    if source_project == target_project && source_package == target_package {
+        return (
+            CheckOutcome::Fail {
+                reason: format!("{target} cannot be its own devel package"),
+            },
+            None,
+        );
+    }
+    for (project, package, what) in [
+        (source_project, source_package, format!("source {source}")),
+        (target_project, target_package, format!("target {target}")),
+    ] {
+        match client.package_meta(project, package) {
+            Ok(meta) if meta.project == project && meta.name == package => {}
+            Ok(meta) => {
+                return (
+                    CheckOutcome::Unknown {
+                        reason: format!(
+                            "package meta read for {what} answered {}/{}",
+                            meta.project, meta.name
+                        ),
+                    },
+                    None,
+                );
+            }
+            Err(error) => return (accept_read_outcome(&what, &error), None),
+        }
+    }
+    match client.devel_project(target_project, target_package) {
+        Ok(Some(record))
+            if record.project == source_project && record.package == source_package =>
+        {
+            (
+                CheckOutcome::Fail {
+                    reason: format!("{source} is already the devel package of {target}"),
+                },
+                None,
+            )
+        }
+        Ok(Some(record)) => (
+            CheckOutcome::Pass,
+            Some(format!(
+                "{source} and {target} exist; current devel of {target} is {}/{}",
+                record.project, record.package
+            )),
+        ),
+        Ok(None) => (
+            CheckOutcome::Pass,
+            Some(format!(
+                "{source} and {target} exist; {target} has no recorded devel package"
+            )),
+        ),
+        Err(error) => (
+            CheckOutcome::Unknown {
+                reason: format!("current devel of {target} unreadable: {error}"),
+            },
+            None,
+        ),
+    }
 }
 
 /// Pair gate outcomes with
@@ -1001,12 +1222,15 @@ fn build_cycles_accept_outcome(
 }
 
 /// The single action an accept judges, by shape: a submit
-/// (source and target project/package, pinned revision)
-/// or a package delete (target project/package). Any
-/// other request shape (no action, several actions, a
-/// non-submit non-delete action, a submit naming no
-/// target, updatelink/makeoriginolder, cleanup of a
-/// non-home source, a project or repository delete) is
+/// (source and target project/package, pinned revision),
+/// a package delete (target project/package), an add-role
+/// or set-bugowner (target, exactly one grantee, a known
+/// role), or a change-devel (source and target package).
+/// Any other request shape (no action, several actions,
+/// another action type, a submit naming no target,
+/// updatelink/makeoriginolder, cleanup of a non-home
+/// source, a project or repository delete, a role grant
+/// naming no or several grantees or an unknown role) is
 /// not judgeable and refuses unjudged naming the shape,
 /// in the gate set of the shape it names.
 #[derive(Debug, PartialEq, Eq)]
@@ -1022,29 +1246,46 @@ enum AcceptAction {
         target_project: String,
         target_package: String,
     },
+    AddRole {
+        target_project: String,
+        target_package: Option<String>,
+        grantee: AcceptGrantee,
+        role: String,
+    },
+    SetBugowner {
+        target_project: String,
+        target_package: Option<String>,
+        grantee: AcceptGrantee,
+    },
+    ChangeDevel {
+        source_project: String,
+        source_package: String,
+        target_project: String,
+        target_package: String,
+    },
 }
 
 /// Why an accept shape is not judgeable, and which gate
-/// set states the refusal: a delete shape refuses in the
-/// delete set, every other shape in the submit set.
+/// set states the refusal: a single-gate shape refuses
+/// in its own set, every other shape in the submit set.
 #[derive(Debug)]
 struct AcceptShapeRefusal {
-    delete: bool,
+    single_gate: Option<&'static str>,
     detail: String,
 }
 
 fn accept_action(request: &geectl::obs::Request) -> Result<AcceptAction, AcceptShapeRefusal> {
     let submit_refusal = |detail: String| AcceptShapeRefusal {
-        delete: false,
+        single_gate: None,
         detail,
     };
-    let delete_refusal = |detail: String| AcceptShapeRefusal {
-        delete: true,
+    let single_refusal = |gate: &'static str, detail: String| AcceptShapeRefusal {
+        single_gate: Some(gate),
         detail,
     };
     let [action] = request.actions.as_slice() else {
         return Err(submit_refusal(format!(
-            "request {} carries {} actions; releaser accept judges a single submit or delete action",
+            "request {} carries {} actions; releaser accept judges a single submit, delete, add-role, set-bugowner, or change-devel action",
             request.id,
             request.actions.len()
         )));
@@ -1108,20 +1349,155 @@ fn accept_action(request: &geectl::obs::Request) -> Result<AcceptAction, AcceptS
             target_project,
             target_repository: Some(repository),
             ..
-        } => Err(delete_refusal(format!(
-            "request {} deletes repository {repository} of {target_project}; releaser accept judges package deletes, not repository deletes",
-            request.id
-        ))),
+        } => Err(single_refusal(
+            crate::releaser::DELETE_ACCEPT_GATES[0],
+            format!(
+                "request {} deletes repository {repository} of {target_project}; releaser accept judges package deletes, not repository deletes",
+                request.id
+            ),
+        )),
         geectl::obs::RequestAction::Delete {
             target_project,
             target_package: None,
             ..
-        } => Err(delete_refusal(format!(
-            "request {} deletes project {target_project}; releaser accept judges package deletes, not project deletes",
-            request.id
-        ))),
+        } => Err(single_refusal(
+            crate::releaser::DELETE_ACCEPT_GATES[0],
+            format!(
+                "request {} deletes project {target_project}; releaser accept judges package deletes, not project deletes",
+                request.id
+            ),
+        )),
+        geectl::obs::RequestAction::AddRole {
+            target_project,
+            target_package,
+            person,
+            group,
+        } => {
+            let gate = crate::releaser::ADD_ROLE_ACCEPT_GATES[0];
+            let (grantee, role) = match (person, group) {
+                (Some((login, role)), None) => (AcceptGrantee::Person(login.clone()), role),
+                (None, Some((name, role))) => (AcceptGrantee::Group(name.clone()), role),
+                _ => {
+                    return Err(single_refusal(
+                        gate,
+                        format!(
+                            "request {} add-role names {} grantees; releaser accept judges exactly one",
+                            request.id,
+                            usize::from(person.is_some()) + usize::from(group.is_some())
+                        ),
+                    ));
+                }
+            };
+            let name = match &grantee {
+                AcceptGrantee::Person(login) | AcceptGrantee::Group(login) => login,
+            };
+            if name.trim().is_empty()
+                || target_project.trim().is_empty()
+                || target_package
+                    .as_deref()
+                    .is_some_and(|package| package.trim().is_empty())
+            {
+                return Err(single_refusal(
+                    gate,
+                    format!(
+                        "request {} add-role names an empty target or grantee",
+                        request.id
+                    ),
+                ));
+            }
+            if !KNOWN_ROLES.contains(&role.as_str()) {
+                return Err(single_refusal(
+                    gate,
+                    format!(
+                        "request {} grants unknown role {role:?}; releaser accept judges {}",
+                        request.id,
+                        KNOWN_ROLES.join(", ")
+                    ),
+                ));
+            }
+            Ok(AcceptAction::AddRole {
+                target_project: target_project.clone(),
+                target_package: target_package.clone(),
+                grantee,
+                role: role.clone(),
+            })
+        }
+        geectl::obs::RequestAction::SetBugowner {
+            target_project,
+            target_package,
+            person_name,
+            group_name,
+        } => {
+            let gate = crate::releaser::SET_BUGOWNER_ACCEPT_GATES[0];
+            let grantee = match (person_name, group_name) {
+                (Some(login), None) => AcceptGrantee::Person(login.clone()),
+                (None, Some(name)) => AcceptGrantee::Group(name.clone()),
+                _ => {
+                    return Err(single_refusal(
+                        gate,
+                        format!(
+                            "request {} set-bugowner names {} grantees; releaser accept judges exactly one",
+                            request.id,
+                            usize::from(person_name.is_some()) + usize::from(group_name.is_some())
+                        ),
+                    ));
+                }
+            };
+            let name = match &grantee {
+                AcceptGrantee::Person(login) | AcceptGrantee::Group(login) => login,
+            };
+            if name.trim().is_empty()
+                || target_project.trim().is_empty()
+                || target_package
+                    .as_deref()
+                    .is_some_and(|package| package.trim().is_empty())
+            {
+                return Err(single_refusal(
+                    gate,
+                    format!(
+                        "request {} set-bugowner names an empty target or grantee",
+                        request.id
+                    ),
+                ));
+            }
+            Ok(AcceptAction::SetBugowner {
+                target_project: target_project.clone(),
+                target_package: target_package.clone(),
+                grantee,
+            })
+        }
+        geectl::obs::RequestAction::ChangeDevel {
+            source_project,
+            source_package,
+            target_project,
+            target_package,
+        } => {
+            if [
+                source_project,
+                source_package,
+                target_project,
+                target_package,
+            ]
+            .iter()
+            .any(|name| name.trim().is_empty())
+            {
+                return Err(single_refusal(
+                    crate::releaser::CHANGE_DEVEL_ACCEPT_GATES[0],
+                    format!(
+                        "request {} change-devel names an empty source or target",
+                        request.id
+                    ),
+                ));
+            }
+            Ok(AcceptAction::ChangeDevel {
+                source_project: source_project.clone(),
+                source_package: source_package.clone(),
+                target_project: target_project.clone(),
+                target_package: target_package.clone(),
+            })
+        }
         other => Err(submit_refusal(format!(
-            "request {} action is {}, not submit or delete; releaser accept judges submit and delete requests",
+            "request {} action is {}; releaser accept judges submit, delete, add-role, set-bugowner, and change-devel requests",
             request.id,
             other.type_name()
         ))),
@@ -1216,8 +1592,67 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                         )),
                     )];
                 }
-                Err(refusal) if refusal.delete => {
-                    return delete_accept_unjudged(refusal.detail);
+                Ok(AcceptAction::AddRole {
+                    target_project,
+                    target_package,
+                    grantee,
+                    role,
+                }) => {
+                    let (outcome, pass_detail) = role_grant_accept_outcome(
+                        self,
+                        &target_project,
+                        target_package.as_deref(),
+                        &grantee,
+                        &role,
+                    );
+                    return vec![accept_verdict_detail(
+                        crate::releaser::ADD_ROLE_ACCEPT_GATES[0],
+                        outcome,
+                        pass_detail,
+                    )];
+                }
+                Ok(AcceptAction::SetBugowner {
+                    target_project,
+                    target_package,
+                    grantee,
+                }) => {
+                    let (outcome, pass_detail) = role_grant_accept_outcome(
+                        self,
+                        &target_project,
+                        target_package.as_deref(),
+                        &grantee,
+                        "bugowner",
+                    );
+                    return vec![accept_verdict_detail(
+                        crate::releaser::SET_BUGOWNER_ACCEPT_GATES[0],
+                        outcome,
+                        pass_detail,
+                    )];
+                }
+                Ok(AcceptAction::ChangeDevel {
+                    source_project,
+                    source_package,
+                    target_project,
+                    target_package,
+                }) => {
+                    let (outcome, pass_detail) = change_devel_accept_outcome(
+                        self,
+                        &source_project,
+                        &source_package,
+                        &target_project,
+                        &target_package,
+                    );
+                    return vec![accept_verdict_detail(
+                        crate::releaser::CHANGE_DEVEL_ACCEPT_GATES[0],
+                        outcome,
+                        pass_detail,
+                    )];
+                }
+                Err(refusal) if refusal.single_gate.is_some() => {
+                    return single_accept_unjudged(
+                        refusal.single_gate.expect("checked"),
+                        refusal.detail,
+                    );
                 }
                 Err(refusal) => return submit_accept_unjudged(refusal.detail),
             };
@@ -2099,9 +2534,14 @@ mod tests {
             ),
         ] {
             let refusal = accept_action(&request(vec![action])).unwrap_err();
-            assert!(refusal.delete, "{}", refusal.detail);
+            assert_eq!(
+                refusal.single_gate,
+                Some("delete-rdeps"),
+                "{}",
+                refusal.detail
+            );
             assert!(refusal.detail.contains(named), "{}", refusal.detail);
-            let verdicts = delete_accept_unjudged(refusal.detail);
+            let verdicts = single_accept_unjudged("delete-rdeps", refusal.detail);
             assert_eq!(verdicts.len(), 1);
             assert_eq!(verdicts[0].gate, "delete-rdeps");
             assert_eq!(
@@ -2144,8 +2584,110 @@ mod tests {
             vec![submit(Some("openSUSE:Factory")), delete(Some("foo"), None)],
         ] {
             let refusal = accept_action(&request(actions)).unwrap_err();
-            assert!(!refusal.delete, "{}", refusal.detail);
+            assert_eq!(refusal.single_gate, None, "{}", refusal.detail);
         }
+        // Add-role, set-bugowner, and change-devel judge
+        // as their own shapes; malformed variants refuse
+        // in their own gate set.
+        let add_role = |person: Option<(&str, &str)>, group: Option<(&str, &str)>| {
+            geectl::obs::RequestAction::AddRole {
+                target_project: "devel:foo".to_string(),
+                target_package: Some("foo".to_string()),
+                person: person.map(|(name, role)| (name.to_string(), role.to_string())),
+                group: group.map(|(name, role)| (name.to_string(), role.to_string())),
+            }
+        };
+        assert_eq!(
+            accept_action(&request(vec![add_role(
+                Some(("alice", "maintainer")),
+                None
+            )]))
+            .unwrap(),
+            AcceptAction::AddRole {
+                target_project: "devel:foo".to_string(),
+                target_package: Some("foo".to_string()),
+                grantee: AcceptGrantee::Person("alice".to_string()),
+                role: "maintainer".to_string(),
+            }
+        );
+        assert!(matches!(
+            accept_action(&request(vec![add_role(
+                None,
+                Some(("factory-maintainers", "reviewer"))
+            )]))
+            .unwrap(),
+            AcceptAction::AddRole {
+                grantee: AcceptGrantee::Group(_),
+                ..
+            }
+        ));
+        for action in [
+            add_role(None, None),
+            add_role(Some(("alice", "maintainer")), Some(("team", "maintainer"))),
+            add_role(Some(("alice", "wizard")), None),
+            add_role(Some(("", "maintainer")), None),
+        ] {
+            let refusal = accept_action(&request(vec![action])).unwrap_err();
+            assert_eq!(refusal.single_gate, Some("add-role"), "{}", refusal.detail);
+        }
+        let set_bugowner =
+            |person: Option<&str>, group: Option<&str>| geectl::obs::RequestAction::SetBugowner {
+                target_project: "devel:foo".to_string(),
+                target_package: None,
+                person_name: person.map(str::to_string),
+                group_name: group.map(str::to_string),
+            };
+        assert_eq!(
+            accept_action(&request(vec![set_bugowner(None, Some("team"))])).unwrap(),
+            AcceptAction::SetBugowner {
+                target_project: "devel:foo".to_string(),
+                target_package: None,
+                grantee: AcceptGrantee::Group("team".to_string()),
+            }
+        );
+        for action in [
+            set_bugowner(None, None),
+            set_bugowner(Some("alice"), Some("team")),
+            set_bugowner(Some(" "), None),
+        ] {
+            let refusal = accept_action(&request(vec![action])).unwrap_err();
+            assert_eq!(
+                refusal.single_gate,
+                Some("set-bugowner"),
+                "{}",
+                refusal.detail
+            );
+        }
+        let change_devel = |source_package: &str| geectl::obs::RequestAction::ChangeDevel {
+            source_project: "devel:bar".to_string(),
+            source_package: source_package.to_string(),
+            target_project: "openSUSE:Factory".to_string(),
+            target_package: "foo".to_string(),
+        };
+        assert_eq!(
+            accept_action(&request(vec![change_devel("bar")])).unwrap(),
+            AcceptAction::ChangeDevel {
+                source_project: "devel:bar".to_string(),
+                source_package: "bar".to_string(),
+                target_project: "openSUSE:Factory".to_string(),
+                target_package: "foo".to_string(),
+            }
+        );
+        let refusal = accept_action(&request(vec![change_devel("")])).unwrap_err();
+        assert_eq!(
+            refusal.single_gate,
+            Some("change-devel"),
+            "{}",
+            refusal.detail
+        );
+        // A judged shape beside another action refuses in
+        // the submit set: several actions state no shape.
+        let refusal = accept_action(&request(vec![
+            add_role(Some(("alice", "maintainer")), None),
+            change_devel("bar"),
+        ]))
+        .unwrap_err();
+        assert_eq!(refusal.single_gate, None, "{}", refusal.detail);
         // Gate details record bounded and format-stripped.
         let verdicts = submit_accept_unjudged(format!("bad\u{202e}detail{}", "x".repeat(600)));
         assert!(verdicts.iter().all(|verdict| {
@@ -2201,6 +2743,250 @@ mod tests {
         let verdict = judged(&base().with_status(cell_url, 401, ""));
         assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Unjudged);
         assert!(verdict.detail.contains("unreadable"), "{}", verdict.detail);
+        let _ = crate::error::take_auth_rejection();
+    }
+
+    #[test]
+    fn accept_gates_role_and_devel_branches_judge_from_reads() {
+        use crate::releaser::ReleaserForge as _;
+        let _ = crate::error::take_auth_rejection();
+        let request_url = "https://api.opensuse.org/request/123?withhistory=1";
+        let request = |action: &str| {
+            format!(
+                "<request id=\"123\" creator=\"alice\">{action}\
+                <state name=\"new\" when=\"2010-12-27T01:36:29\" who=\"alice\" /></request>"
+            )
+        };
+        let judged = |http: &crate::http::FakeHttpClient| {
+            let client = crate::test_support::test_obs_client(http);
+            let verdicts = client.accept_gates("123");
+            assert_eq!(verdicts.len(), 1, "{verdicts:?}");
+            verdicts.into_iter().next().unwrap()
+        };
+        let package_meta = "https://api.opensuse.org/source/devel:foo/foo/_meta";
+        let person = "https://api.opensuse.org/person/alice";
+        let add_role = request(
+            "<action type=\"add_role\"><target project=\"devel:foo\" package=\"foo\" />\
+            <person name=\"alice\" role=\"maintainer\" /></action>",
+        );
+        let base = || {
+            crate::http::FakeHttpClient::new()
+                .with(request_url, &add_role)
+                .with(
+                    package_meta,
+                    "<package name=\"foo\" project=\"devel:foo\"><title>Foo</title>\
+                    <person userid=\"bob\" role=\"maintainer\" /></package>",
+                )
+        };
+        // A confirmed grantee not holding the role passes,
+        // bound to the target and grantee in the detail.
+        let verdict = judged(&base().with(
+            person,
+            "<person><login>alice</login><state>confirmed</state></person>",
+        ));
+        assert_eq!(verdict.gate, "add-role");
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Pass);
+        assert!(verdict.detail.contains("alice"), "{}", verdict.detail);
+        assert!(
+            verdict.detail.contains("devel:foo/foo"),
+            "{}",
+            verdict.detail
+        );
+        // A locked grantee fails; a missing grantee fails;
+        // an unread grantee judges UNJUDGED.
+        let verdict = judged(&base().with(
+            person,
+            "<person><login>alice</login><state>locked</state></person>",
+        ));
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Fail);
+        assert!(verdict.detail.contains("locked"), "{}", verdict.detail);
+        let verdict = judged(&base().with_status(person, 404, ""));
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Fail);
+        let verdict = judged(&base().with_status(person, 500, ""));
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Unjudged);
+        // Already holding the role fails without a grantee
+        // read; an unread target judges UNJUDGED.
+        let verdict = judged(
+            &crate::http::FakeHttpClient::new()
+                .with(request_url, &add_role)
+                .with(
+                    package_meta,
+                    "<package name=\"foo\" project=\"devel:foo\"><title>Foo</title>\
+                    <person userid=\"alice\" role=\"maintainer\" /></package>",
+                ),
+        );
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Fail);
+        assert!(
+            verdict.detail.contains("already holds"),
+            "{}",
+            verdict.detail
+        );
+        let verdict = judged(
+            &crate::http::FakeHttpClient::new()
+                .with(request_url, &add_role)
+                .with_status(package_meta, 500, ""),
+        );
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Unjudged);
+        // An unknown role refuses UNJUDGED in its own set,
+        // before any evidence read.
+        let verdict = judged(&crate::http::FakeHttpClient::new().with(
+            request_url,
+            &request(
+                "<action type=\"add_role\"><target project=\"devel:foo\" package=\"foo\" />\
+                <person name=\"alice\" role=\"wizard\" /></action>",
+            ),
+        ));
+        assert_eq!(verdict.gate, "add-role");
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Unjudged);
+        assert!(verdict.detail.contains("wizard"), "{}", verdict.detail);
+        // Set-bugowner to a group with members passes at
+        // project level; an empty group fails.
+        let set_bugowner = request(
+            "<action type=\"set_bugowner\"><target project=\"devel:foo\" />\
+            <group name=\"team\" /></action>",
+        );
+        let project_meta = "https://api.opensuse.org/source/devel:foo/_meta";
+        let group = "https://api.opensuse.org/group/team";
+        let verdict = judged(
+            &crate::http::FakeHttpClient::new()
+                .with(request_url, &set_bugowner)
+                .with(
+                    project_meta,
+                    "<project name=\"devel:foo\"><title>Foo</title></project>",
+                )
+                .with(
+                    group,
+                    "<group><title>team</title><person userid=\"carol\" /></group>",
+                ),
+        );
+        assert_eq!(verdict.gate, "set-bugowner");
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Pass);
+        let verdict = judged(
+            &crate::http::FakeHttpClient::new()
+                .with(request_url, &set_bugowner)
+                .with(
+                    project_meta,
+                    "<project name=\"devel:foo\"><title>Foo</title></project>",
+                )
+                .with(group, "<group><title>team</title></group>"),
+        );
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Fail);
+        assert!(verdict.detail.contains("no members"), "{}", verdict.detail);
+        // Change-devel passes when source and target exist
+        // and the source is not the current devel; the
+        // current devel fails; a missing source fails.
+        let change_devel = request(
+            "<action type=\"change_devel\"><source project=\"devel:bar\" package=\"bar\" />\
+            <target project=\"openSUSE:Factory\" package=\"foo\" /></action>",
+        );
+        let source_meta = "https://api.opensuse.org/source/devel:bar/bar/_meta";
+        let target_meta = "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta";
+        let devel_base = |current: &str| {
+            crate::http::FakeHttpClient::new()
+                .with(request_url, &change_devel)
+                .with(
+                    source_meta,
+                    "<package name=\"bar\" project=\"devel:bar\"><title>Bar</title></package>",
+                )
+                .with(
+                    target_meta,
+                    &format!(
+                        "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo</title>\
+                        <devel project=\"{current}\" package=\"foo\" /></package>"
+                    ),
+                )
+        };
+        let verdict = judged(&devel_base("devel:foo"));
+        assert_eq!(verdict.gate, "change-devel");
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Pass);
+        assert!(
+            verdict.detail.contains("devel:foo/foo"),
+            "{}",
+            verdict.detail
+        );
+        // The source named as the current devel package
+        // (same project and package) fails.
+        let verdict = judged(
+            &crate::http::FakeHttpClient::new()
+                .with(request_url, &change_devel)
+                .with(
+                    source_meta,
+                    "<package name=\"bar\" project=\"devel:bar\"><title>Bar</title></package>",
+                )
+                .with(
+                    target_meta,
+                    "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo</title>\
+                    <devel project=\"devel:bar\" package=\"bar\" /></package>",
+                ),
+        );
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Fail);
+        assert!(
+            verdict.detail.contains("already the devel"),
+            "{}",
+            verdict.detail
+        );
+        let verdict = judged(
+            &crate::http::FakeHttpClient::new()
+                .with(request_url, &change_devel)
+                .with_status(source_meta, 404, ""),
+        );
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Fail);
+        assert!(
+            verdict.detail.contains("does not exist"),
+            "{}",
+            verdict.detail
+        );
+        // The target as its own devel fails before any
+        // evidence read.
+        let verdict = judged(&crate::http::FakeHttpClient::new().with(
+            request_url,
+            &request(
+                "<action type=\"change_devel\"><source project=\"openSUSE:Factory\" package=\"foo\" />\
+                <target project=\"openSUSE:Factory\" package=\"foo\" /></action>",
+            ),
+        ));
+        assert_eq!(verdict.gate, "change-devel");
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Fail);
+        assert!(
+            verdict.detail.contains("its own devel"),
+            "{}",
+            verdict.detail
+        );
+        // A target meta answering another package judges
+        // UNJUDGED, never existence of the named target.
+        let verdict = judged(
+            &crate::http::FakeHttpClient::new()
+                .with(request_url, &add_role)
+                .with(
+                    package_meta,
+                    "<package name=\"other\" project=\"devel:foo\"><title>Other</title></package>",
+                ),
+        );
+        assert_eq!(verdict.gate, "add-role");
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Unjudged);
+        assert!(
+            verdict.detail.contains("answered devel:foo/other"),
+            "{}",
+            verdict.detail
+        );
+        // A group already holding the role fails without a
+        // group read.
+        let verdict = judged(
+            &crate::http::FakeHttpClient::new()
+                .with(request_url, &set_bugowner)
+                .with(
+                    project_meta,
+                    "<project name=\"devel:foo\"><title>Foo</title>\
+                    <group groupid=\"team\" role=\"bugowner\" /></project>",
+                ),
+        );
+        assert_eq!(verdict.gate, "set-bugowner");
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Fail);
+        assert!(
+            verdict.detail.contains("already holds"),
+            "{}",
+            verdict.detail
+        );
         let _ = crate::error::take_auth_rejection();
     }
 }
