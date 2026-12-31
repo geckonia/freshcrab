@@ -1,7 +1,9 @@
-# Generated assets, regenerated from the CLI definition:
-# man pages and shell completions. The narration scan skips
-# exact paths only, so a new generated file needs an entry
-# here.
+# Generated assets, regenerated from the CLI definition
+# (man pages and shell completions), and vendored assets
+# (the pinned htmx release and its licence). The narration
+# scan skips exact paths only, so a new generated or
+# vendored file needs an entry here; the versioned htmx
+# path below moves with each htmx bump.
 completions/freshcrab-ui.bash
 completions/freshcrab-ui.fish
 completions/freshcrab.bash

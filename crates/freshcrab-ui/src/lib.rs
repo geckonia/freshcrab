@@ -1228,8 +1228,7 @@ impl UiServer {
             Err(StateError::VersionMismatch { .. }) => unavailable(),
             Err(_) => match self.stale_state(&request.path, "/api/state") {
                 Some(state) => {
-                    let state = state.clone();
-                    RawResponse::from_response(&self.render(request, &state, None, caller, remote))
+                    RawResponse::from_response(&self.render(request, state, None, caller, remote))
                 }
                 None => unavailable(),
             },
@@ -2634,8 +2633,8 @@ impl Drop for CounterSlot {
 /// this, new connections answer 503 at once.
 const MAX_CONNECTIONS: usize = 32;
 /// Concurrent liveness streams; past this, the stream
-/// request answers 503 and the page keeps its last
-/// fragment until a slot frees.
+/// request answers a short retry stream (see
+/// `liveness_capacity_response`) until a slot frees.
 const MAX_LIVENESS_STREAMS: usize = 8;
 
 fn lock_server(server: &Arc<Mutex<UiServer>>) -> MutexGuard<'_, UiServer> {
@@ -2729,13 +2728,8 @@ fn handle_connection(
             if streams.fetch_add(1, Ordering::SeqCst) >= MAX_LIVENESS_STREAMS {
                 streams.fetch_sub(1, Ordering::SeqCst);
                 // (slot refused; nothing held)
-                RawResponse {
-                    status: 503,
-                    reason: "Service Unavailable".to_string(),
-                    content_type: "text/plain; charset=utf-8".to_string(),
-                    body: b"liveness stream limit reached\n".to_vec(),
-                    headers: Vec::new(),
-                }
+                audit_stream_outcome("capacity", peer);
+                liveness_capacity_response()
             } else {
                 // Held by drop guard: a panic in the stream
                 // path releases the slot on unwind instead
@@ -2780,13 +2774,7 @@ fn handle_connection(
                 // names how the stream actually ended, so a
                 // reauth refusal or a dead browser never
                 // reads as a clean five-minute stream.
-                freshcrab::api::audit_final_outcome(
-                    format!(
-                        "freshcrab-ui: outcome status=200 stream_end={end} peer={}",
-                        peer.map_or_else(|| "unknown".to_string(), |addr| addr.to_string())
-                    ),
-                    200,
-                );
+                audit_stream_outcome(end, peer);
                 freshcrab::api::audit_request_end();
                 return;
             }
@@ -2842,12 +2830,6 @@ impl Default for LivenessLimits {
     }
 }
 
-/// Run one authorized liveness stream: SSE head, a retry
-/// hint, then `liveness` events carrying the bare
-/// needs-you count. `fetch` judges the current state
-/// (None: daemon unreachable, heartbeat only); `reauth`
-/// re-judges the session each poll. A write failure (the
-/// browser went away) ends the stream quietly.
 /// How a liveness stream ended, for the audit outcome
 /// line: the poll cap, or the session stopping
 /// re-authentication. A write failure is the `Err` arm.
@@ -2857,6 +2839,52 @@ enum StreamEnd {
     ReauthEnded,
 }
 
+/// The capacity answer for a liveness stream over the
+/// concurrent cap: a short 200 `text/event-stream`
+/// carrying only a retry hint, then close. EventSource
+/// stops reconnecting on an HTTP error status, so a 503
+/// would leave the tab stale after a slot frees; the
+/// retry stream reconnects through full auth again.
+/// Authorization refusals stay terminal (401 before a
+/// stream plan exists), never this answer.
+fn liveness_capacity_response() -> RawResponse {
+    RawResponse {
+        status: 200,
+        reason: "OK".to_string(),
+        content_type: "text/event-stream".to_string(),
+        body: b"retry: 5000\n\n".to_vec(),
+        headers: vec![
+            ("Cache-Control".to_string(), "no-store".to_string()),
+            ("X-Accel-Buffering".to_string(), "no".to_string()),
+        ],
+    }
+}
+
+/// The one audit outcome line for a liveness stream,
+/// however it ended (completed, reauth-ended,
+/// write-failed, or capacity-refused). The head already
+/// carried 200, so the end rides as deferred detail:
+/// that is what makes the final-outcome line emit on
+/// the success budget instead of dropping a bare 200,
+/// and the per-request audit slot keeps it to exactly
+/// one line per stream.
+fn audit_stream_outcome(end: &str, peer: Option<SocketAddr>) {
+    freshcrab::api::audit_detail(format!("stream_end={end}"));
+    freshcrab::api::audit_final_outcome(
+        format!(
+            "freshcrab-ui: outcome status=200 peer={}",
+            peer.map_or_else(|| "unknown".to_string(), |addr| addr.to_string())
+        ),
+        200,
+    );
+}
+
+/// Run one authorized liveness stream: SSE head, a retry
+/// hint, then `liveness` events carrying the bare
+/// needs-you count. `fetch` judges the current state
+/// (None: daemon unreachable, heartbeat only); `reauth`
+/// re-judges the session each poll. A write failure (the
+/// browser went away) ends the stream quietly.
 fn stream_liveness<W: Write>(
     writer: &mut W,
     plan: &LivenessPlan,
@@ -3190,6 +3218,62 @@ mod tests {
         );
         let text = String::from_utf8(out).unwrap();
         assert_eq!(text.matches("event: liveness").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn liveness_capacity_answer_is_a_retry_stream_not_an_error() {
+        // EventSource stops reconnecting on an HTTP error
+        // status: the capacity answer must be a 200
+        // event-stream carrying a retry hint, so the tab
+        // reconnects once a slot frees.
+        let response = liveness_capacity_response();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type, "text/event-stream");
+        assert_eq!(response.body, b"retry: 5000\n\n");
+    }
+
+    #[test]
+    fn audit_stream_outcome_emits_exactly_one_line() {
+        // The stream head carried 200: the terminal
+        // outcome must still reach the audit log (the
+        // success budget), exactly once per stream even
+        // if the outcome is reported twice.
+        let exe = std::env::current_exe().expect("test binary path");
+        let out = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("tests::audit_stream_outcome_child")
+            .arg("--nocapture")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .expect("spawn test subprocess");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "child failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let lines: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.contains("stream_end="))
+            .collect();
+        assert_eq!(lines.len(), 1, "{stderr}");
+        assert!(
+            lines[0].contains("status=200")
+                && lines[0].contains("peer=127.0.0.1:54321")
+                && lines[0].contains("stream_end=write-failed"),
+            "{}",
+            lines[0]
+        );
+    }
+
+    #[test]
+    fn audit_stream_outcome_child() {
+        freshcrab::api::audit_request_reset();
+        let peer: Option<SocketAddr> = Some("127.0.0.1:54321".parse().unwrap());
+        audit_stream_outcome("write-failed", peer);
+        audit_stream_outcome("write-failed", peer);
+        freshcrab::api::audit_request_end();
     }
 
     #[test]
