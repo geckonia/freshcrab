@@ -1770,6 +1770,8 @@ impl std::fmt::Display for SpecEvrError {
     }
 }
 
+impl std::error::Error for SpecEvrError {}
+
 /// The EVR of one spec text, or why none can be judged.
 /// See [`SpecEvr`] for the stated semantics.
 pub fn parse_spec_evr(spec_text: &str) -> Result<SpecEvr, SpecEvrError> {

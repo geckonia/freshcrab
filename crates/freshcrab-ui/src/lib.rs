@@ -562,6 +562,8 @@ impl std::fmt::Display for StateError {
     }
 }
 
+impl std::error::Error for StateError {}
+
 /// Fetch and validate `GET /api/state` from the daemon. The
 /// version probe reads `api_version` alone first: a breaking
 /// DTO change can make the full state undeserializable
