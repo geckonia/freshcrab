@@ -9122,6 +9122,364 @@ fn cap_remaining_counts_reservations() {
     let _ = fs::remove_file(&path);
 }
 
+fn stamp_outcome(
+    check: GateCheck,
+    outcome: CheckOutcome,
+    provenance: EvidenceProvenance,
+    evidence_digest: Option<&str>,
+) -> crate::gates::GateOutcome {
+    crate::gates::GateOutcome {
+        check,
+        outcome,
+        provenance,
+        evidence_digest: evidence_digest.map(str::to_string),
+    }
+}
+
+/// Stamp a GREEN run carrying `results` on a fresh `foo` entry
+/// and return the record plus the entry's stamp afterwards.
+fn stamp_green_case(results: Vec<crate::gates::GateOutcome>) -> (GateRecord, Option<GateStamp>) {
+    let path = tmp_path();
+    let mut q = Queue::open(&path).unwrap();
+    q.add(
+        QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        ),
+        DedupChecks::none(),
+        &live(),
+    )
+    .unwrap();
+    let run = GateRun {
+        results,
+        verdict: GateVerdict::Green,
+        identity: Default::default(),
+    };
+    let record = q.stamp_gate_run_for(
+        &Target::Factory,
+        "foo",
+        "",
+        gate_files(),
+        &run,
+        "caller-review-sha",
+        &live(),
+    );
+    let stamp = q.find("foo").unwrap().gate_stamp.clone();
+    drop(q);
+    let _ = fs::remove_file(&path);
+    (record, stamp)
+}
+
+#[test]
+fn stamp_gate_run_for_provenance_matrix() {
+    // The build sub-record stamps proven only from a Pass
+    // build-summary leg carrying proven provenance; the review
+    // sub-record stamps proven only from a Pass adversarial leg
+    // that is proven AND digest-bound, on that digest. Every
+    // other shape stamps attested (the review on the caller's
+    // sha), so an attested or unbound leg never proves a filing.
+    let digest = "d".repeat(64);
+    // Proven build Pass, attested adversarial Pass with a
+    // digest: build proven, review attested on the caller sha.
+    let (record, stamp) = stamp_green_case(vec![
+        stamp_outcome(
+            GateCheck::AdversarialAudit,
+            CheckOutcome::Pass,
+            EvidenceProvenance::Attested,
+            Some(&digest),
+        ),
+        stamp_outcome(
+            GateCheck::BuildSummary,
+            CheckOutcome::Pass,
+            EvidenceProvenance::Proven,
+            None,
+        ),
+    ]);
+    assert_eq!(record, GateRecord::Stamped);
+    let stamp = stamp.unwrap();
+    let build = stamp.build.unwrap();
+    assert_eq!(build.kind, "obs");
+    assert_eq!(build.provenance, EvidenceProvenance::Proven);
+    let review = stamp.review.unwrap();
+    assert_eq!(review.provenance, EvidenceProvenance::Attested);
+    assert_eq!(review.sha256, "caller-review-sha");
+
+    // Attested build Pass, proven digest-bound adversarial
+    // Pass: build attested, review proven on the digest.
+    let (record, stamp) = stamp_green_case(vec![
+        stamp_outcome(
+            GateCheck::BuildSummary,
+            CheckOutcome::Pass,
+            EvidenceProvenance::Attested,
+            None,
+        ),
+        stamp_outcome(
+            GateCheck::AdversarialAudit,
+            CheckOutcome::Pass,
+            EvidenceProvenance::Proven,
+            Some(&digest),
+        ),
+    ]);
+    assert_eq!(record, GateRecord::Stamped);
+    let stamp = stamp.unwrap();
+    assert_eq!(
+        stamp.build.unwrap().provenance,
+        EvidenceProvenance::Attested
+    );
+    let review = stamp.review.unwrap();
+    assert_eq!(review.provenance, EvidenceProvenance::Proven);
+    assert_eq!(review.sha256, digest);
+
+    // Proven adversarial Pass without a digest is unbound:
+    // review attested on the caller sha; no build leg at all
+    // stamps the build attested.
+    let (record, stamp) = stamp_green_case(vec![stamp_outcome(
+        GateCheck::AdversarialAudit,
+        CheckOutcome::Pass,
+        EvidenceProvenance::Proven,
+        None,
+    )]);
+    assert_eq!(record, GateRecord::Stamped);
+    let stamp = stamp.unwrap();
+    assert_eq!(
+        stamp.build.unwrap().provenance,
+        EvidenceProvenance::Attested
+    );
+    let review = stamp.review.unwrap();
+    assert_eq!(review.provenance, EvidenceProvenance::Attested);
+    assert_eq!(review.sha256, "caller-review-sha");
+
+    // A failed leg proves nothing whatever its provenance: a
+    // proven build Fail stamps attested, and a proven
+    // digest-bound adversarial Fail leaves the review attested
+    // on the caller sha.
+    let (record, stamp) = stamp_green_case(vec![
+        stamp_outcome(
+            GateCheck::BuildSummary,
+            CheckOutcome::Fail {
+                reason: "build red".to_string(),
+            },
+            EvidenceProvenance::Proven,
+            None,
+        ),
+        stamp_outcome(
+            GateCheck::AdversarialAudit,
+            CheckOutcome::Fail {
+                reason: "audit red".to_string(),
+            },
+            EvidenceProvenance::Proven,
+            Some(&digest),
+        ),
+    ]);
+    assert_eq!(record, GateRecord::Stamped);
+    let stamp = stamp.unwrap();
+    assert_eq!(
+        stamp.build.unwrap().provenance,
+        EvidenceProvenance::Attested
+    );
+    let review = stamp.review.unwrap();
+    assert_eq!(review.provenance, EvidenceProvenance::Attested);
+    assert_eq!(review.sha256, "caller-review-sha");
+}
+
+#[test]
+fn stamp_gate_run_for_gates_and_non_green_runs() {
+    // No matching entry, and a dry run against the live store,
+    // both leave the stamp untouched; an unjudged run stamps
+    // no sub-records over a standing stamp; a red run drops
+    // the stamp and reports Dropped.
+    let path = tmp_path();
+    let mut q = Queue::open(&path).unwrap();
+    let mut entry = QueueEntry::new(
+        "foo",
+        "1.9",
+        "2.0",
+        "repology",
+        &Target::Factory,
+        UpdateKind::Routine,
+    );
+    assert!(entry.record_gate_green(gate_files()));
+    q.add(entry, DedupChecks::none(), &live()).unwrap();
+    let digest = "d".repeat(64);
+    let proven_legs = || {
+        vec![
+            stamp_outcome(
+                GateCheck::BuildSummary,
+                CheckOutcome::Pass,
+                EvidenceProvenance::Proven,
+                None,
+            ),
+            stamp_outcome(
+                GateCheck::AdversarialAudit,
+                CheckOutcome::Pass,
+                EvidenceProvenance::Proven,
+                Some(&digest),
+            ),
+        ]
+    };
+    let green = GateRun {
+        results: proven_legs(),
+        verdict: GateVerdict::Green,
+        identity: Default::default(),
+    };
+    assert_eq!(
+        q.stamp_gate_run_for(
+            &Target::Factory,
+            "absent",
+            "",
+            gate_files(),
+            &green,
+            "caller-review-sha",
+            &live(),
+        ),
+        GateRecord::LeftUntouched
+    );
+    assert_eq!(
+        q.stamp_gate_run_for(
+            &Target::Factory,
+            "foo",
+            "",
+            gate_files(),
+            &green,
+            "caller-review-sha",
+            &dry(),
+        ),
+        GateRecord::LeftUntouched
+    );
+    let stamp = q.find("foo").unwrap().gate_stamp.as_ref().unwrap();
+    assert!(stamp.build.is_none());
+    assert!(stamp.review.is_none());
+
+    let unjudged = GateRun {
+        results: proven_legs(),
+        verdict: GateVerdict::Unjudged { unproven: vec![] },
+        identity: Default::default(),
+    };
+    assert_eq!(
+        q.stamp_gate_run_for(
+            &Target::Factory,
+            "foo",
+            "",
+            gate_files(),
+            &unjudged,
+            "caller-review-sha",
+            &live(),
+        ),
+        GateRecord::LeftUntouched
+    );
+    let stamp = q.find("foo").unwrap().gate_stamp.as_ref().unwrap();
+    assert!(stamp.build.is_none());
+    assert!(stamp.review.is_none());
+
+    let red = GateRun {
+        results: proven_legs(),
+        verdict: GateVerdict::Red { failed: vec![] },
+        identity: Default::default(),
+    };
+    assert_eq!(
+        q.stamp_gate_run_for(
+            &Target::Factory,
+            "foo",
+            "",
+            gate_files(),
+            &red,
+            "caller-review-sha",
+            &live(),
+        ),
+        GateRecord::Dropped
+    );
+    assert!(q.find("foo").unwrap().gate_stamp.is_none());
+    drop(q);
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn sr_bound_filing_kind_matrix() {
+    // The filing kind decides the daily SR cap when a filing is
+    // in hand: OBS kinds spend a slot on either target, a
+    // Gitea pull request never does, and an unknown kind keeps
+    // the target-derived reading (Factory spends, Leap does
+    // not). The entry-level predicate agrees, with and without
+    // a recorded filing.
+    let factory = QueueEntry::new(
+        "foo",
+        "1.9",
+        "2.0",
+        "repology",
+        &Target::Factory,
+        UpdateKind::Routine,
+    );
+    let leap = QueueEntry::new(
+        "foo",
+        "1.9",
+        "2.0",
+        "repology",
+        &Target::Leap {
+            version: "16.0".to_string(),
+        },
+        UpdateKind::Routine,
+    );
+    for (kind, factory_bound, leap_bound) in [
+        ("submit", true, true),
+        ("maintenance-obs", true, true),
+        ("maintenance-gitea", false, false),
+        ("unknown-kind", true, false),
+    ] {
+        let mut filing = pending_filing();
+        filing.kind = kind.to_string();
+        assert_eq!(
+            Queue::sr_bound_filing(&factory, &filing),
+            factory_bound,
+            "factory {kind}"
+        );
+        assert_eq!(
+            Queue::sr_bound_filing(&leap, &filing),
+            leap_bound,
+            "leap {kind}"
+        );
+    }
+    assert!(Queue::sr_bound(&factory));
+    assert!(!Queue::sr_bound(&leap));
+    let mut gitea_filed = factory.clone();
+    let mut filing = pending_filing();
+    filing.kind = "maintenance-gitea".to_string();
+    gitea_filed.pending_filing = Some(filing);
+    assert!(!Queue::sr_bound(&gitea_filed));
+}
+
+#[test]
+fn release_sr_slot_keeps_the_remaining_reservation() {
+    // Reservations count per entry: releasing one of two
+    // reservations for the same entry frees exactly one slot,
+    // and a stale extra release frees nothing.
+    let _clock = crate::observer::PinnedToday::pin();
+    let path = tmp_path();
+    let mut q = Queue::open(&path).unwrap();
+    let factory = QueueEntry::new(
+        "foo",
+        "1.9",
+        "2.0",
+        "repology",
+        &Target::Factory,
+        UpdateKind::Routine,
+    );
+    assert!(q.reserve_sr_slot(Some(5), &factory));
+    assert!(q.reserve_sr_slot(Some(5), &factory));
+    assert_eq!(q.sr_slots_remaining(Some(5)), Some(3));
+    q.release_sr_slot(&factory);
+    assert_eq!(q.sr_slots_remaining(Some(5)), Some(4));
+    q.release_sr_slot(&factory);
+    assert_eq!(q.sr_slots_remaining(Some(5)), Some(5));
+    q.release_sr_slot(&factory);
+    assert_eq!(q.sr_slots_remaining(Some(5)), Some(5));
+    drop(q);
+    let _ = fs::remove_file(&path);
+}
+
 #[test]
 fn srs_filed_on_day_counts_unparsable_filed_at() {
     // Fail-closed for the cap: an entry carrying an sr_id whose
