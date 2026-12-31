@@ -653,6 +653,9 @@ fn budget_headroom_exhausted_when_month_spent() {
 
 #[test]
 fn budget_headroom_throttled_when_day_allowance_spent() {
+    // Mid-month: on the last day the allowance is the whole
+    // cap, so 2000 of 3000 would not throttle.
+    let _clock = crate::observer::PinnedToday::pin_at((2026, 1, 10));
     let dir = crate::test_support::test_tempdir().unwrap();
     let mut observer = observer_in(dir.path(), 3000, 1_000_000_000);
     // 2000 tokens today: over the daily share of a 3000-token
@@ -1156,6 +1159,10 @@ fn open_auth_breaker_reconciles_only_live_cancellations() {
 
 fn blocked_cancellation(throttle: bool, tripped: bool) {
     use crate::queue::{CancelPhase, RunAction, SpawnRecord};
+    // Mid-month: the throttle spend (2000 of a 3000 cap) is
+    // over the daily share only before the last day, when
+    // the allowance becomes the whole cap.
+    let _clock = crate::observer::PinnedToday::pin_at((2026, 1, 10));
     let dir = crate::test_support::test_tempdir().unwrap();
     let (workdir, mut queue) = crate::pipeline::tests::completed_cancel_fixture();
     let store = queue.path().to_owned();

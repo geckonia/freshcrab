@@ -154,7 +154,10 @@ fn day_projection_counts_a_live_reservation() {
     // allowance. An estimate that fits the allowance only
     // when the reservation is forgotten must throttle.
     let dir = tmpdir();
-    let clock = PinnedToday::pin();
+    // Mid-month: on the last day the allowance is the whole
+    // cap, so overshooting it reads BudgetExhausted, not
+    // Throttled.
+    let clock = PinnedToday::pin_at((2026, 1, 10));
     let mut s = settings(31_000, u64::MAX);
     s.action_unit_model = "test-model".to_string();
     s.action_unit_estimate_input_tokens = 20;
@@ -360,7 +363,9 @@ fn daily_allowance_excludes_today_spend() {
     // remainder, once in the gate — so the allowance
     // throttled early and could never be spent in full.)
     let dir = tmpdir();
-    let clock = PinnedToday::pin();
+    // Mid-month, as in day_projection_counts_a_live_reservation:
+    // last-day allowance equals the cap.
+    let clock = PinnedToday::pin_at((2026, 1, 10));
     let today = clock.today();
     let (year, month, day) = today;
     let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
@@ -975,6 +980,9 @@ fn check_grader_zero_estimate_refuses_over_cap_spend() {
 fn check_grader_zero_estimate_throttles_over_the_day_allowance() {
     // Day allowance spent past its bound throttles a
     // zero-estimate fresh grader like any other check.
+    // Mid-month: last-day allowance equals the cap, so
+    // spending past it exhausts the month instead.
+    let _clock = PinnedToday::pin_at((2026, 1, 10));
     let dir = tmpdir();
     let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
     let allowance = observer.daily_allowance_tokens().unwrap();
@@ -1145,6 +1153,8 @@ fn release_frees_the_reservation_without_spend() {
 
 #[test]
 fn day_allowance_spent_throttles_until_tomorrow() {
+    // Mid-month: last-day allowance equals the cap.
+    let _clock = PinnedToday::pin_at((2026, 1, 10));
     let dir = tmpdir();
     let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
     let allowance = observer.daily_allowance_tokens().unwrap();
