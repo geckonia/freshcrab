@@ -12,9 +12,12 @@
 # was reached. A usable node with a validator whose
 # --version fails must exit nonzero naming the validator
 # path and the expected version, never silently under
-# set -e; an unusable or malformed node version must
-# fall through to podman, and with neither a usable node
-# nor podman the terminal diagnostic names both routes.
+# set -e; a missing node or npm, or an unusable or
+# malformed node version, must fall through to podman.
+# Cases that judge the version assert the probe ran, so
+# an early exit cannot pass as a version judgement.
+# With no usable route the terminal diagnostic names
+# both routes.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -45,6 +48,7 @@ fi
 EOF
 cat >"$tmp/bin/node" <<'EOF'
 #!/usr/bin/env bash
+printf 'node %s\n' "$*" >>"$STUB_LOG"
 echo "v$STUB_NODE_VERSION"
 EOF
 cat >"$tmp/bin/npm" <<'EOF'
@@ -119,6 +123,10 @@ cargo_ran() {
         "$tmp/log"
 }
 
+node_probed() {
+    grep -qx 'node --version' "$tmp/log"
+}
+
 run_case() {
     # $1 node version, $2 validator, $3 want: diagnostic|podman|mismatch|podman-diagnostic|ok|podman-ok|dump-differs
     # $4 page the cargo stub omits, $5 extra page it dumps.
@@ -136,6 +144,14 @@ run_case() {
     set -e
     if ! cargo_ran; then
         echo "FAIL node $1: cargo dump invocation differs, log=$(cat "$tmp/log")" >&2
+        fail=1
+    fi
+    # npm is on PATH here, so every case except the dump
+    # refusal (which exits before route selection) must
+    # reach the version probe: a case that exits earlier
+    # proves nothing about the version it names.
+    if [ "$3" != dump-differs ] && ! node_probed; then
+        echo "FAIL node $1: version probe never ran, log=$(cat "$tmp/log")" >&2
         fail=1
     fi
     case "$out" in
@@ -253,6 +269,10 @@ run_keep() {
         echo "FAIL reuse: cargo dump invocation differs, log=$(cat "$tmp/log")" >&2
         fail=1
     fi
+    if ! node_probed; then
+        echo "FAIL reuse: version probe never ran, log=$(cat "$tmp/log")" >&2
+        fail=1
+    fi
 }
 run_keep
 if [ "$rc" -ne 0 ] || grep -q '^npm ' "$tmp/log" \
@@ -344,21 +364,35 @@ run_case 22..0 good podman-ok
 run_case not-a-version broken podman-diagnostic
 run_case '' good podman-ok
 
-# The exact dump set is judged before the validator: an
-# omitted page and an extra page both refuse.
+# The exact dump set is judged before the validator on
+# either route: an omitted page and an extra page both
+# refuse with a usable node, and with an old node whose
+# only route is the podman stub.
 run_case 22.22.0 good dump-differs needs-you.html
 run_case 22.22.0 good dump-differs '' extra.html
+run_case 22.21.0 good dump-differs needs-you.html
+run_case 22.21.0 good dump-differs '' extra.html
 
-# Terminal route: PATH isolated to the tools the script
-# itself needs plus the cargo stub (and, in one case, a
-# malformed node), with no npm and no podman reachable
-# from the host. The diagnostic must name both routes
-# and no validator may run.
-run_terminal() {
-    # $1 label, $2 node version to stub (empty: no node).
+# Isolated routes: PATH holds only the tools the script
+# itself needs plus the stubs each case names, so no
+# node, npm or podman leaks in from the host. Every
+# early exit from the node check (no node, no npm,
+# malformed or old version) is judged with podman
+# available (fallback) and without it (terminal
+# diagnostic naming both routes, no validator). The
+# malformed and old cases carry an npm stub and assert
+# the version probe ran: without npm the script exits
+# before the probe and the case would prove nothing
+# about the version. The missing-npm case instead keeps
+# a usable node, so only the missing npm can route it
+# to podman.
+run_isolated() {
+    # $1 label, $2 node version (empty: no node),
+    # $3 npm stub (yes|no), $4 podman stub (yes|no),
+    # $5 want (terminal|podman-ok), $6 probe (yes|any).
     iso="$tmp/bin-isolated-$1"
     mkdir -p "$iso"
-    for tool in bash mktemp dirname basename sort sed cut cat rm; do
+    for tool in bash mktemp dirname basename sort sed cut cat rm mkdir; do
         ln -sf "$(command -v "$tool")" "$iso/$tool"
     done
     if command -v sha256sum >/dev/null 2>&1; then
@@ -370,7 +404,18 @@ run_terminal() {
     if [ -n "$2" ]; then
         cp "$tmp/bin/node" "$iso/node"
     fi
-    chmod +x "$iso/cargo" ${2:+"$iso/node"}
+    if [ "$3" = yes ]; then
+        cp "$tmp/bin/npm" "$iso/npm"
+    fi
+    if [ "$4" = yes ]; then
+        cp "$tmp/bin/podman" "$iso/podman"
+    fi
+    chmod +x "$iso/cargo"
+    for stub in node npm podman; do
+        if [ -f "$iso/$stub" ]; then
+            chmod +x "$iso/$stub"
+        fi
+    done
     : >"$tmp/log"
     rm -rf "$tmp/tools/ui-a11y/node_modules"
     set +e
@@ -382,17 +427,43 @@ run_terminal() {
     )"
     rc=$?
     set -e
-    if [ "$rc" -eq 0 ] \
-        || ! grep -qF \
-            'ui-a11y: need node ^22.22.0 or >=24.8.0 with npm, or podman' \
-            <<<"$out" \
-        || ! cargo_ran \
-        || grep -qE '^(npm|podman|validator) ' "$tmp/log"; then
-        echo "FAIL terminal $1: want named diagnostic, rc=$rc out=$out log=$(cat "$tmp/log")" >&2
+    if ! cargo_ran; then
+        echo "FAIL isolated $1: cargo dump invocation differs, log=$(cat "$tmp/log")" >&2
         fail=1
     fi
+    if [ "$6" = yes ] && ! node_probed; then
+        echo "FAIL isolated $1: version probe never ran, log=$(cat "$tmp/log")" >&2
+        fail=1
+    fi
+    case "$5" in
+        terminal)
+            if [ "$rc" -eq 0 ] \
+                || ! grep -qF \
+                    'ui-a11y: need node ^22.22.0 or >=24.8.0 with npm, or podman' \
+                    <<<"$out" \
+                || grep -qE '^(npm|podman|validator) ' "$tmp/log"; then
+                echo "FAIL isolated $1: want named diagnostic, rc=$rc out=$out log=$(cat "$tmp/log")" >&2
+                fail=1
+            fi
+            ;;
+        podman-ok)
+            if [ "$rc" -ne 0 ] \
+                || ! grep -qF -e \
+                    '--config .htmlvalidate.json /dump/*.html' \
+                    "$tmp/log" \
+                || grep -qE '^(npm|validator) ' "$tmp/log"; then
+                echo "FAIL isolated $1: want podman fallback only, rc=$rc out=$out log=$(cat "$tmp/log")" >&2
+                fail=1
+            fi
+            ;;
+    esac
 }
-run_terminal malformed-node 22.x.0
-run_terminal no-node ''
+run_isolated malformed-node 22.x.0 yes no terminal yes
+run_isolated old-node 22.21.0 yes no terminal yes
+run_isolated no-node '' no no terminal any
+run_isolated usable-node-no-npm 22.22.0 no no terminal any
+run_isolated malformed-node-podman 22.x.0 yes yes podman-ok yes
+run_isolated no-node-podman '' no yes podman-ok any
+run_isolated usable-node-no-npm-podman 22.22.0 no yes podman-ok any
 
 exit "$fail"
