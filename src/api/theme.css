@@ -273,23 +273,35 @@ li { margin: 4px 0; }
 /* Separate borders at zero spacing: collapse ignores
    border-radius, so the rounded panel needs the separate
    model (plus corner cells below, whose backgrounds would
-   otherwise square off the curve). */
+   otherwise square off the curve). The corner selectors
+   name the row sections, not the table's first/last
+   child, so a caption or colgroup cannot steal a corner;
+   the :has guards pick the first/last section that
+   exists. */
 table {
   border-collapse: separate; border-spacing: 0; width: 100%;
   background: var(--panel);
   border: 1px solid var(--line); border-radius: var(--radius);
   overflow: hidden;
 }
-table > :first-child > tr:first-child > :first-child {
+table > thead:first-of-type > tr:first-child > :first-child,
+table:not(:has(> thead)) > tbody:first-of-type > tr:first-child > :first-child,
+table:not(:has(> thead, > tbody)) > tfoot:first-of-type > tr:first-child > :first-child {
   border-top-left-radius: calc(var(--radius) - 1px);
 }
-table > :first-child > tr:first-child > :last-child {
+table > thead:first-of-type > tr:first-child > :last-child,
+table:not(:has(> thead)) > tbody:first-of-type > tr:first-child > :last-child,
+table:not(:has(> thead, > tbody)) > tfoot:first-of-type > tr:first-child > :last-child {
   border-top-right-radius: calc(var(--radius) - 1px);
 }
-table > :last-child > tr:last-child > :first-child {
+table > tfoot:last-of-type > tr:last-child > :first-child,
+table:not(:has(> tfoot)) > tbody:last-of-type > tr:last-child > :first-child,
+table:not(:has(> tfoot, > tbody)) > thead:last-of-type > tr:last-child > :first-child {
   border-bottom-left-radius: calc(var(--radius) - 1px);
 }
-table > :last-child > tr:last-child > :last-child {
+table > tfoot:last-of-type > tr:last-child > :last-child,
+table:not(:has(> tfoot)) > tbody:last-of-type > tr:last-child > :last-child,
+table:not(:has(> tfoot, > tbody)) > thead:last-of-type > tr:last-child > :last-child {
   border-bottom-right-radius: calc(var(--radius) - 1px);
 }
 th, td {
