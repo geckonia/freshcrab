@@ -873,24 +873,40 @@ impl<'a> Dispatcher<'a> {
                     continue;
                 }
             }
-            // An approved testing filing waits for the submitter,
-            // not the worker: the human reviewed this exact tree,
-            // and re-running the worker would rebuild the filing —
-            // a new tree voids the approval, so the approval would
-            // never take effect. The entry spends no batch slot
-            // and the cursor moves on, like a backoff entry. The
-            // submitter files it later in this run; a moved tree
-            // goes Stale there and the worker rebuilds it next
-            // cycle. Live runs only: in dry-run the worker rebuilds
-            // nothing, so the approval cannot be voided.
-            if self.dry_run.live() && entry.testing_review_approved() {
+            // A held filing waits for the human, not the
+            // worker — approved or still undecided. The human
+            // reviews this exact tree: re-running the worker
+            // rebuilds the filing (a new tree voids an
+            // approval, and an undecided hold flips the entry
+            // to `in_progress`, where `decide` refuses the
+            // testing-review fingerprint — the #579 proof
+            // redispatch). The entry spends no batch slot and
+            // the cursor moves on, like a backoff entry. An
+            // approved filing is filed by the submitter later
+            // in this run; an undecided one stays pending for
+            // `decide`. A declined held filing is the fix
+            // round and dispatches as before. Live runs only:
+            // in dry-run the worker rebuilds nothing, so no
+            // approval or decision can be voided.
+            let held_undecided = entry.pending_filing.is_some()
+                && !entry.testing_review_declined()
+                && entry.testing_hold_applies_with(
+                    gate.is_testing(),
+                    self.config.trust.updater != crate::config::TrustMode::Agent,
+                );
+            if self.dry_run.live() && (entry.testing_review_approved() || held_undecided) {
+                let reason = if entry.testing_review_approved() {
+                    "approved testing filing: the submitter files it"
+                } else {
+                    "held filing awaiting a human decision: decide records it"
+                };
                 report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
                 report.outcomes.push(DispatchEntryOutcome {
                     package: entry.package.clone(),
                     forge: ForgeKind::Obs.as_str().to_string(),
                     instance: entry.instance.clone(),
                     outcome: "skipped".to_string(),
-                    reason: "approved testing filing: the submitter files it".to_string(),
+                    reason: reason.to_string(),
                     sr_id: None,
                     forward: false,
                 });

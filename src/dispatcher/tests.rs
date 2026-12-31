@@ -4500,6 +4500,69 @@ fn dispatch_skips_approved_testing_filing_without_running_the_worker() {
 }
 
 #[test]
+fn dispatch_skips_undecided_held_filing_and_decide_still_records() {
+    // The #579 redispatch: collect records a held filing,
+    // then the same cycle's dispatcher re-ran the worker,
+    // flipping the entry to `in_progress` where `decide`
+    // refuses the testing-review fingerprint. An undecided
+    // held filing waits for the human: no worker run, the
+    // entry stays pending, and decide records afterwards.
+    let path = tmp_path();
+    let mut queue = Queue::open(&path).unwrap();
+    let live = DryRun::new(false);
+    queue
+        .add(
+            entry("foo", UpdateKind::Routine),
+            DedupChecks::none(),
+            &live,
+        )
+        .unwrap();
+    queue.save(&live).unwrap();
+    queue
+        .record_pending_filing("foo", pending_filing("foo"), &live)
+        .unwrap();
+    queue.mark_testing_for("foo", "", &live).unwrap();
+    queue.save(&live).unwrap();
+    drop(queue);
+
+    let mut queue = Queue::open(&path).unwrap();
+    let gateway = gateway_for_foo("1.9", false);
+    let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
+    let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
+    let cfg = config(4, Some(20));
+    let gate = allow_gate();
+    let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+    let report = dispatcher.dispatch(&mut queue, None).unwrap();
+    assert_eq!(report.dispatched, 0, "held filing must not redispatch");
+    assert_eq!(report.skipped, 1);
+    assert!(
+        report.outcomes[0]
+            .reason
+            .contains("awaiting a human decision"),
+        "skip names the hold: {}",
+        report.outcomes[0].reason
+    );
+    let found = queue.find("foo").unwrap();
+    assert_eq!(found.status, "pending", "decide needs a pending entry");
+    assert!(found.pending_filing.is_some());
+    // The operator flow the proof could not complete without
+    // freezing the daemon: decide records on the held tree.
+    let fingerprint = found
+        .testing_review_fingerprint()
+        .expect("filing present");
+    queue
+        .record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+            &live,
+        )
+        .unwrap();
+    assert!(queue.find("foo").unwrap().testing_review_approved());
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
 fn dispatch_backoff_beats_spent_cap() {
     // A backoff entry with a spent cap skips for the backoff,
     // not the cap: the submitter checks the backoff first too,
