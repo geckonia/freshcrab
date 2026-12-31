@@ -10945,6 +10945,148 @@ fn record_handoff_decision_answers_an_ocr_review_handoff() {
 }
 
 #[test]
+fn escalated_ocr_answer_revokes_the_waiver() {
+    // Approve a pending ocr-review handoff, then escalate
+    // without a replacement handoff: the filing drops but
+    // the handoff and waiver stand. Answering the same
+    // fingerprint with retry while escalated is the newer
+    // answer, so it records in the waiver slot — when the
+    // same tree returns as a filing, the stale approve
+    // must not waive it.
+    let path = tmp_path();
+    let mut q = Queue::open(&path).unwrap();
+    add_foo(&mut q);
+    let filing = pending_filing();
+    let entry = q.find("foo").unwrap().clone();
+    let handoff = HandoffRecord::from_entry(
+        &entry,
+        HandoffKind::Llm,
+        OCR_REVIEW_STEP,
+        vec![],
+        &filing.tree,
+        "foo.changes:3 (Nit)",
+        None,
+    );
+    let fingerprint = handoff.fingerprint.clone();
+    q.record_stuck_handoff_for("foo", "", handoff, &live())
+        .unwrap();
+    q.record_pending_filing("foo", filing.clone(), &live())
+        .unwrap();
+    q.record_handoff_decision(
+        "foo",
+        HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+        &live(),
+    )
+    .unwrap();
+    assert!(q.find("foo").unwrap().ocr_nits_waived(&filing));
+    q.escalate("foo", "needs a human", &live()).unwrap();
+    let entry = q.find("foo").unwrap();
+    assert_eq!(entry.status, "escalated");
+    assert_eq!(entry.pending_filing, None);
+    assert!(entry.ocr_nits_waived(&filing), "waiver stands escalated");
+    q.record_handoff_decision(
+        "foo",
+        HandoffDecision::new(&fingerprint, "retry", "tom", None, None),
+        &live(),
+    )
+    .unwrap();
+    let entry = q.find("foo").unwrap();
+    assert_eq!(entry.status, "pending");
+    assert_eq!(entry.handoff_decision, None);
+    assert_eq!(
+        entry
+            .ocr_waiver_decision
+            .as_ref()
+            .map(|decision| decision.decision.as_str()),
+        Some("retry")
+    );
+    q.record_pending_filing("foo", filing.clone(), &live())
+        .unwrap();
+    assert!(
+        !q.find("foo").unwrap().ocr_nits_waived(&filing),
+        "retry revoked the waiver for the returning tree"
+    );
+    drop(q);
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn decision_for_handoff_reads_the_waiver_slot() {
+    // Re-spawn context for an ocr-review handoff is the
+    // waiver answer, never the testing approval beside
+    // it; a legacy waiver in `handoff_decision` under
+    // the handoff fingerprint still reads, and any other
+    // handoff reads `handoff_decision`.
+    let path = tmp_path();
+    let mut q = Queue::open(&path).unwrap();
+    add_foo(&mut q);
+    let entry = q.find("foo").unwrap().clone();
+    let handoff = HandoffRecord::from_entry(
+        &entry,
+        HandoffKind::Llm,
+        OCR_REVIEW_STEP,
+        vec![],
+        &"a".repeat(64),
+        "foo.changes:3 (Nit)",
+        None,
+    );
+    let mut entry = entry;
+    entry.handoff_decision = Some(HandoffDecision::new(
+        "testing-review:tree",
+        "approve",
+        "tom",
+        None,
+        None,
+    ));
+    assert_eq!(entry.decision_for_handoff(Some(&handoff)), None);
+    entry.ocr_waiver_decision = Some(HandoffDecision::new(
+        &handoff.fingerprint,
+        "retry: fix the nit",
+        "tom",
+        None,
+        None,
+    ));
+    assert_eq!(
+        entry
+            .decision_for_handoff(Some(&handoff))
+            .map(|decision| decision.decision.as_str()),
+        Some("retry: fix the nit")
+    );
+    // A waiver answer for another tree never pairs with
+    // this handoff.
+    entry.ocr_waiver_decision = Some(HandoffDecision::new(
+        "ocr-review:other-tree",
+        "retry: stale",
+        "tom",
+        None,
+        None,
+    ));
+    assert_eq!(entry.decision_for_handoff(Some(&handoff)), None);
+    entry.ocr_waiver_decision = None;
+    entry.handoff_decision = Some(HandoffDecision::new(
+        &handoff.fingerprint,
+        "retry: legacy",
+        "tom",
+        None,
+        None,
+    ));
+    assert_eq!(
+        entry
+            .decision_for_handoff(Some(&handoff))
+            .map(|decision| decision.decision.as_str()),
+        Some("retry: legacy")
+    );
+    assert_eq!(
+        entry
+            .decision_for_handoff(None)
+            .map(|decision| decision.decision.as_str()),
+        Some("retry: legacy")
+    );
+    drop(q);
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
 fn testing_approval_and_ocr_waiver_coexist_in_either_order() {
     // The testing approval and the GO-with-nits waiver are
     // two proofs for the same tree: recording either must

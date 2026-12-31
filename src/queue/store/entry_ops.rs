@@ -887,6 +887,32 @@ impl QueueEntry {
         })
     }
 
+    /// The decision answering `handoff`, for re-spawn
+    /// context: an ocr-review handoff is answered in the
+    /// waiver slot (a legacy answer stands in
+    /// `handoff_decision` under the handoff fingerprint),
+    /// every other handoff in `handoff_decision`. Reading
+    /// `handoff_decision` alone would hand the worker the
+    /// testing approval — or nothing — instead of the
+    /// operator's waiver feedback.
+    pub fn decision_for_handoff(
+        &self,
+        handoff: Option<&HandoffRecord>,
+    ) -> Option<&HandoffDecision> {
+        match handoff {
+            Some(handoff) if handoff.step == OCR_REVIEW_STEP => self
+                .ocr_waiver_decision
+                .as_ref()
+                .filter(|decision| decision.fingerprint == handoff.fingerprint)
+                .or_else(|| {
+                    self.handoff_decision
+                        .as_ref()
+                        .filter(|decision| decision.fingerprint == handoff.fingerprint)
+                }),
+            _ => self.handoff_decision.as_ref(),
+        }
+    }
+
     /// Record a GREEN run's tree with no provenance: the stamp
     /// reads `unknown` and proves nothing at filing time. Callers
     /// that know who stands behind the run record through
