@@ -1,0 +1,23 @@
+{
+  "source_repo": "pool/curl",
+  "source_branch": "slfo-1.2",
+  "accepted_commit": "70ab7b5eade358a1b680a3762ebc9ebd2d36dff0b5f3c1143f6551cecefadd50",
+  "package": "curl",
+  "version": "8.14.1",
+  "cves": [
+    "CVE-2026-5773",
+    "CVE-2026-7168",
+    "CVE-2026-8926",
+    "CVE-2026-13608",
+    "CVE-2026-80229",
+    "CVE-2026-80230"
+  ],
+  "patches": [
+    "curl-CVE-2026-5773.patch",
+    "curl-CVE-2026-7168.patch",
+    "curl-CVE-2026-8926.patch",
+    "curl-CVE-2026-13608.patch",
+    "curl-CVE-2026-80229.patch",
+    "curl-CVE-2026-80230.patch"
+  ]
+}

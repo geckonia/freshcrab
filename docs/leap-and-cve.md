@@ -674,6 +674,16 @@ change, not in the gates:
   on an unproven target instead of filing to a guessed
   project.
 - Leap filings hold for human approval in testing mode.
+- CSAF discovery admission and the maintenance queue
+  entry are validated synthetically against the assets
+  of an accepted pool maintenance update
+  (tests/fixtures/maintenance-accepted-curl): the CSAF
+  document shape, the pre-update spec/changelog queueing
+  a security entry at the shipped version, and the
+  accepted changelog naming the CVE closing it. The
+  fixture manifest ties the accepted commit to its CVE
+  and patch set; refreshing it means pulling a newer
+  accepted update the same way.
 - A package maintained only on the Backports component
   (pool branch `leap-16.0`) resolves its branch through
   geectl's component-aware pool resolution

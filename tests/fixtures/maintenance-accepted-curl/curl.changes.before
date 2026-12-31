@@ -1,0 +1,6 @@
+-------------------------------------------------------------------
+Mon Jul  2 19:20:03 UTC 2026 - Lucas Mulling <lucas.mulling@suse.com>
+
+- Security fixes:
+  * CVE-2026-8286: wrong STARTTLS connection reuse (bsc#1268402)
+  * CVE-2026-8458: wrong reuse for different services (bsc#1268407)
