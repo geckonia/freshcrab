@@ -95,11 +95,15 @@ jobs:
           dependency-review-config-file: ""
 
   # Rendered-page accessibility and HTML standards gate:
-  # scripts/ui-a11y.sh dumps every operator page from the
-  # canned fixtures and validates the markup with
-  # html-validate (tools/ui-a11y). Static and
-  # deterministic; contrast stays with the theme tests.
+  # scripts/ui-a11y.sh dumps the operator pages and
+  # sections from the canned fixtures and validates the
+  # markup with html-validate (tools/ui-a11y). Static;
+  # contrast stays with the theme tests. Draft pull
+  # requests skip the leg, like the beta/MSRV/macOS test
+  # legs; ready_for_review re-triggers it.
   ui-a11y:
+    name: ${{ github.event.pull_request.draft && 'ui-a11y (draft)' || 'ui-a11y' }}
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -108,12 +112,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Node is exact-pinned to a release satisfying the
+      # validator's engines (^22.22.0 or >=24.8.0); the
+      # npm cache is keyed on the validator lockfile.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 22.24.0
           cache: npm
           cache-dependency-path: tools/ui-a11y/package-lock.json
-      # The runner rustup shim installs the pinned
-      # toolchain from rust-toolchain.toml on first cargo
-      # use; the script drives the dump and the validator.
+      # The runner's rustup shim resolves the stable
+      # channel rust-toolchain.toml names, which floats
+      # with the runner image; rust-cache keeps the dump
+      # compile from starting cold on every run.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: scripts/ui-a11y.sh
