@@ -3535,6 +3535,7 @@ pub(crate) mod tests {
             handoff: None,
             handoff_decision: None,
             graduation_decision: None,
+            ocr_waiver_decision: None,
             gate_stamp: None,
             comparison_id: None,
             comparison: None,

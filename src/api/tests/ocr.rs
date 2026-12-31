@@ -147,7 +147,7 @@ fn proof_tracks_filing_and_stamp_without_authorizing_the_tree() {
         entry.ocr_verdict_proof(entry.pending_filing.as_ref().unwrap()),
         VerdictProof::AttestedGo { nits: true }
     );
-    entry.handoff_decision = Some(HandoffDecision::new(
+    entry.ocr_waiver_decision = Some(HandoffDecision::new(
         &entry.ocr_review_fingerprint().unwrap(),
         "approve",
         "operator",
@@ -201,7 +201,7 @@ fn unbound_go_is_qualified_even_when_the_ocr_leg_matches() {
     assert_unproved(&entry);
     graded(&mut entry, vec![finding(OcrGrade::Nit, "nit")]);
     assert_unproved(&entry);
-    entry.handoff_decision = Some(HandoffDecision::new(
+    entry.ocr_waiver_decision = Some(HandoffDecision::new(
         &entry.ocr_review_fingerprint().unwrap(),
         "approve",
         "operator",

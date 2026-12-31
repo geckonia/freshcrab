@@ -4588,6 +4588,93 @@ fn dispatch_skips_undecided_held_filing_and_decide_still_records() {
 }
 
 #[test]
+fn dispatch_down_forge_preserves_approved_unproven_filing() {
+    // An approved held filing whose evidence still needs
+    // grading re-dispatches for the re-run; a transient
+    // skip (the forge is down) must preserve both the
+    // filing and the approval, or the skip voids the
+    // approval the re-run exists to honour.
+    let path = tmp_path();
+    let mut queue = Queue::open(&path).unwrap();
+    let live = DryRun::new(false);
+    queue
+        .add(
+            entry("foo", UpdateKind::Routine),
+            DedupChecks::none(),
+            &live,
+        )
+        .unwrap();
+    queue.save(&live).unwrap();
+    // No stamp, no verdict: the evidence cannot file
+    // as-is and still needs grading.
+    queue
+        .record_pending_filing("foo", pending_filing("foo"), &live)
+        .unwrap();
+    queue.mark_testing_for("foo", "", &live).unwrap();
+    let fingerprint = queue
+        .find("foo")
+        .unwrap()
+        .testing_review_fingerprint()
+        .expect("filing present");
+    queue
+        .record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+            &live,
+        )
+        .unwrap();
+    let filing = queue
+        .find("foo")
+        .unwrap()
+        .pending_filing
+        .clone()
+        .expect("filing");
+    assert!(
+        !queue.find("foo").unwrap().approved_filing_proven(&filing),
+        "evidence still needs grading"
+    );
+    queue.save(&live).unwrap();
+    drop(queue);
+
+    let mut queue = Queue::open(&path).unwrap();
+    let gateway = gateway_for_foo("1.9", false);
+    let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
+    let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
+    let cfg = config(4, Some(20));
+    let gate = allow_gate();
+    let down = DownSet::from_outcomes(&[ForgePoll {
+        forge: ForgeKind::Obs,
+        instance: "obs".to_string(),
+        outcome: PollOutcome::SkippedDown {
+            reason: "down".to_string(),
+        },
+    }]);
+    let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate)
+        .with_down_set(down)
+        .with_filing_alias(Some("obs".to_string()));
+    let report = dispatcher.dispatch(&mut queue, None).unwrap();
+    assert_eq!(report.dispatched, 0);
+    assert_eq!(report.skipped, 1);
+    assert!(
+        report.outcomes[0].reason.contains("forge down"),
+        "the transient skip is the down forge: {}",
+        report.outcomes[0].reason
+    );
+    let found = queue.find("foo").unwrap();
+    assert_eq!(found.status, "pending");
+    assert!(
+        found.pending_filing.is_some(),
+        "the filing survives the transient skip"
+    );
+    assert!(
+        found.testing_review_approved(),
+        "the approval survives the transient skip"
+    );
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
 fn dispatch_backoff_beats_spent_cap() {
     // A backoff entry with a spent cap skips for the backoff,
     // not the cap: the submitter checks the backoff first too,
