@@ -1703,8 +1703,8 @@ pub struct QueueRowDto {
     pub cooldown_remaining_secs: Option<u64>,
     pub grace_remaining_secs: Option<u64>,
     pub obs_build: Option<ObsBuildSummaryDto>,
-    /// The forge page for a row with no item page here
-    /// (an incoming escalation); defaulted for an older
+    /// The forge page for an incoming escalation, for the
+    /// item page's action link; defaulted for an older
     /// daemon.
     #[serde(default)]
     pub external_url: Option<String>,

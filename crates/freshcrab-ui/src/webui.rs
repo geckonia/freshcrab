@@ -1327,8 +1327,10 @@ fn render_hygiene_section(snapshot: &QueueSnapshot, config: &Config, now: u64) -
                     "in grace until {} — needs you before then",
                     format_cycle_time(&deadline.to_string())
                 ),
-                None => "in grace — first-seen time out of range,                          no deadline can be shown; needs you"
-                    .to_string(),
+                None => {
+                    "in grace — first-seen time out of range, no deadline can be shown; needs you"
+                        .to_string()
+                }
             }
         };
         let reason = if finding.reason.trim().is_empty() {
@@ -2767,6 +2769,9 @@ fn incoming_poll_line(snapshot: &QueueSnapshot, now: u64) -> String {
 fn row_href(row: &QueueRow) -> Option<String> {
     if row.queue == "incoming" {
         let key = row.row_id.strip_prefix("incoming:").unwrap_or(&row.row_id);
+        if key.is_empty() {
+            return row.external_url.clone();
+        }
         return Some(format!(
             "/item?kind=incoming&key={}&instance={}",
             encode_query_value(key),
