@@ -73,6 +73,25 @@ EOF
 chmod +x "$tmp/bin/"*
 
 fail=0
+validator_ran() {
+    # Anchored literal match: the log line must start
+    # with the validator invocation naming this tmp
+    # root, whose path is never a regex.
+    awk -v needle="validator --config $tmp/tools/ui-a11y/.htmlvalidate.json " \
+        'index($0, needle) == 1 { found = 1 } END { exit !found }' \
+        "$tmp/log"
+}
+page_ran() {
+    # A dumped page is a whole field ending in /<page>:
+    # a longer name sharing the prefix never counts.
+    awk -v suffix="/$1" \
+        '{ for (i = 1; i <= NF; i++) \
+            if (substr($i, length($i) - length(suffix) + 1) == suffix) \
+                found = 1 } \
+         END { exit !found }' \
+        "$tmp/log"
+}
+
 run_case() {
     # $1 node version, $2 validator, $3 want: diagnostic|podman|mismatch|podman-diagnostic|ok|podman-ok
     : >"$tmp/log"
@@ -126,9 +145,7 @@ run_case() {
             # install: exit status alone would pass a script
             # that skipped validation entirely.
             if [ "$rc" -ne 0 ] \
-                || ! grep -Fq \
-                    "validator --config $tmp/tools/ui-a11y/.htmlvalidate.json " \
-                    "$tmp/log" \
+                || ! validator_ran \
                 || [ "$(tr ' ' '\n' <"$tmp/log" | grep -c '\.html$')" \
                     -ne "$(wc -l <"$tmp/expected")" ] \
                 || [ "$(grep -c '^npm ci' "$tmp/log")" -ne 1 ]; then
@@ -136,7 +153,7 @@ run_case() {
                 fail=1
             fi
             while IFS= read -r page; do
-                if ! grep -Fq -e "/$page" "$tmp/log"; then
+                if ! page_ran "$page"; then
                     echo "FAIL node $1: validator missed dumped page $page" >&2
                     fail=1
                 fi
@@ -182,9 +199,7 @@ run_keep() {
 }
 run_keep
 if [ "$rc" -ne 0 ] || grep -q '^npm ' "$tmp/log" \
-    || ! grep -Fq \
-        "validator --config $tmp/tools/ui-a11y/.htmlvalidate.json " \
-        "$tmp/log" \
+    || ! validator_ran \
     || [ "$(tr ' ' '\n' <"$tmp/log" | grep -c '\.html$')" \
         -ne "$(wc -l <"$tmp/expected")" ]; then
     echo "FAIL reuse: want no install, validator runs, rc=$rc out=$out log=$(cat "$tmp/log")" >&2
@@ -193,9 +208,7 @@ fi
 printf '%s\n' '{"changed":true}' >"$tmp/tools/ui-a11y/package-lock.json"
 run_keep
 if [ "$rc" -ne 0 ] || ! grep -q '^npm ci' "$tmp/log" \
-    || ! grep -Fq \
-        "validator --config $tmp/tools/ui-a11y/.htmlvalidate.json " \
-        "$tmp/log" \
+    || ! validator_ran \
     || [ "$(tr ' ' '\n' <"$tmp/log" | grep -c '\.html$')" \
         -ne "$(wc -l <"$tmp/expected")" ]; then
     echo "FAIL lockfile change: want reinstall+validate, rc=$rc out=$out log=$(cat "$tmp/log")" >&2
