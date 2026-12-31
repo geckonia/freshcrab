@@ -88,9 +88,13 @@ fail=0
 validator_ran() {
     # Anchored literal match: the log line must start
     # with the validator invocation naming this tmp
-    # root, whose path is never a regex.
-    awk -v needle="validator --config $tmp/tools/ui-a11y/.htmlvalidate.json " \
-        'index($0, needle) == 1 { found = 1 } END { exit !found }' \
+    # root, whose path is never a regex. The needle
+    # rides the environment, not awk -v: GNU awk
+    # escape-processes -v values, so a backslash in the
+    # tmp path would mangle the needle.
+    NEEDLE="validator --config $tmp/tools/ui-a11y/.htmlvalidate.json " \
+        awk 'index($0, ENVIRON["NEEDLE"]) == 1 { found = 1 }
+             END { exit !found }' \
         "$tmp/log"
 }
 page_ran() {
@@ -109,8 +113,9 @@ cargo_ran() {
     # line start: dropping --test auth, the a11y_dump
     # filter or --ignored, or dumping elsewhere, fails
     # here instead of passing on the stub's page set.
-    awk -v needle="cargo test --locked -q -p freshcrab-ui --test webui --test auth a11y_dump -- --ignored dump=$tmp/.ui-a11y-dump." \
-        'index($0, needle) == 1 { found = 1 } END { exit !found }' \
+    NEEDLE="cargo test --locked -q -p freshcrab-ui --test webui --test auth a11y_dump -- --ignored dump=$tmp/.ui-a11y-dump." \
+        awk 'index($0, ENVIRON["NEEDLE"]) == 1 { found = 1 }
+             END { exit !found }' \
         "$tmp/log"
 }
 
@@ -134,7 +139,9 @@ run_case() {
         fail=1
     fi
     case "$out" in
-        *"integer expression expected"*)
+        # Both bash wordings: older bash prints "integer
+        # expression expected", bash 5.3 "integer expected".
+        *"integer expression expected"* | *": integer expected"*)
             echo "FAIL node $1: version probe leaked a shell arithmetic error, out=$out" >&2
             fail=1
             ;;
