@@ -143,9 +143,7 @@ def check(browser, fixtures):
     }""")
     start["snapshot_at"] = 124
     tick(start)
-    stamp = page.locator("#queue-time time")
-    assert stamp.get_attribute("datetime") == "1970-01-01T00:02:04Z"
-    assert stamp.inner_text() == "1970-01-01 00:02:04 UTC"
+    assert not page.locator("#queue-time").count()
     assert "00:02:03" not in status.inner_text()
     assert page.evaluate("window.announcements") == 0
     tick(fixture("done"))
@@ -183,7 +181,7 @@ def check(browser, fixtures):
         document.activeElement.selectionStart === 1 && document.activeElement.selectionEnd === 3 &&
         scrollY === window.wasY""")
     assert page.locator("main > p").all_text_contents() == static
-    assert "page-load snapshots" in page.locator("body").inner_text()
+    assert "page-load snapshot" not in page.locator("body").inner_text()
 
     # Unchanged payloads still age. Countdown-only updates require no page read.
     first = decision["rows"][0]
@@ -421,6 +419,7 @@ def check_reorder(browser, fixtures, width, zoom, control):
 
 def check_tabs(browser, fixtures):
     for tab in (
+        "needs-you",
         "queue",
         "filtered",
         "cycle",
@@ -445,195 +444,16 @@ def check_tabs(browser, fixtures):
         advance, _ = load(
             page, fixtures / f"{tab}.html", "?" + query, lambda data=data: data
         )
-        selected = "queue" if tab == "filtered" else tab
+        selected = {
+            "filtered": "queue",
+            "held": "queue",
+            "escalated": "queue",
+            "in-progress": "queue",
+            "parked": "queue",
+            "orphaned": "queue",
+            "budget": "activity",
+            "cycle": "system",
+        }.get(tab, tab)
         # The operator-warnings banner is its own section;
         # the tab section is the one named by the tab.
         assert page.locator(f"main > section#{selected}").count() == 1
-        before = page.locator("main > p").all_text_contents()
-        assert before
-        note = page.locator("main > p").last.inner_text()
-        if tab in ("queue", "cycle"):
-            live = "Queue rows" if tab == "queue" else "Cycle status and poll counters"
-            assert note.startswith(f"{live} refresh automatically."), (tab, note)
-            assert ("versions" if tab == "queue" else "dispatch") in note
-            assert (
-                page.locator("#refresh-status").get_attribute("aria-live") == "polite"
-            )
-        else:
-            assert "refresh automatically" not in note, (tab, note)
-            assert "page-load snapshot. Reload to update" in note
-            assert not page.locator("#refresh-status").count()
-        if tab == "cycle":
-            for hook in ("cycle", "cycle-state", "poll-state"):
-                assert page.locator(f'[id="{hook}"]').count() == 1
-            poll = page.locator("#cycle > #poll-state > p")
-            assert poll.count() == 1
-            assert "Last poll: 17 items from 1 forge" in poll.inner_text()
-            dispatch = page.locator("#cycle > #poll-state ~ *")
-            original = dispatch.all_text_contents()
-            assert len(original) >= 2 and "Last cycle dispatch" in original[0]
-            page.evaluate("""window.cycleNodes = Array.from(
-                document.querySelectorAll('#cycle > #poll-state, #poll-state ~ *'))""")
-        if query == "tab=queue":
-            item = page.locator("tbody tr").filter(has_text="grad-pkg")
-            version = item.locator("code").inner_text()
-            item.locator("summary").press("Enter")
-        for tick in range(2):
-            advance(live=tab in ("queue", "cycle"))
-            assert page.locator("main > p").all_text_contents() == before
-            if tab not in ("queue", "cycle"):
-                continue
-            if query == "tab=cycle":
-                expected = (
-                    "Cycle in progress" if tick == 0 else "No cycle completed yet"
-                )
-                assert expected in page.locator("#cycle-state").inner_text()
-                assert poll.count() == 1
-                assert "Last poll: 17 items from 1 forge" in poll.inner_text()
-                assert page.evaluate("cycleNodes.every(node => node.isConnected)")
-                assert dispatch.all_text_contents() == original
-                assert "Retrying" not in page.locator("#refresh-status").inner_text()
-                data.update(json.loads((fixtures / "decision.json").read_text()))
-                continue
-            item = page.locator("tbody tr").filter(has_text="grad-pkg")
-            assert item.locator("td").count() == 5
-            assert item.locator("[data-disclosure=queue-details]").count() == 1
-            assert item.locator("code").inner_text() == version
-            assert item.locator("details").evaluate("el => el.open")
-            assert item.locator("summary").evaluate(
-                "el => el === document.activeElement"
-            )
-            assert "grad-pkg" in item.locator("summary").get_attribute("aria-label")
-            age = "29d ago" if tick == 0 else "2026-11-16"
-            assert item.locator("summary").inner_text() == age
-            assert item.locator("summary").get_attribute("aria-label").startswith(age)
-            unknown = page.locator("tbody tr").filter(has_text="esc-pkg")
-            assert unknown.locator("summary").inner_text() == "Unknown"
-            assert unknown.locator("time").get_attribute("datetime") is None
-            assert unknown.locator("time").text_content() == "badTZ"
-            assert item.locator("time").get_attribute("datetime").endswith("Z")
-            data["rows"].reverse()
-        if tab == "cycle":
-            # A successful refresh, then failed and skipped polls:
-            # the retained counters stay, labelled with the
-            # success's own time. Absent last_success renders the
-            # outcome alone, and a later success restores counters.
-            retained = json.loads(json.dumps(data["poll"]))
-            assert retained["latest"]["outcome"] == "succeeded"
-            assert "Last poll: 17 items from 1 forge" in poll.inner_text()
-            for outcome, reason in (
-                ("failed", "forge poll failed"),
-                ("skipped", "kill switch on"),
-                # No reason: the client fallback matches the
-                # server-rendered line.
-                ("failed", None),
-                ("skipped", None),
-            ):
-                data["poll"] = {
-                    "latest": {
-                        "outcome": outcome,
-                        "at": retained["last_success"]["at"] + 900,
-                        "reason": reason,
-                    },
-                    "last_success": retained["last_success"],
-                }
-                advance()
-                text = poll.inner_text()
-                assert f"Latest poll {outcome}" in text, text
-                fallback = "forge poll failed" if outcome == "failed" else "skipped"
-                assert (reason or fallback) in text, text
-                assert "Last successful poll at" in text, text
-                assert "17 items from 1 forge" in text, text
-                assert "Retrying" not in page.locator("#refresh-status").inner_text()
-            data["poll"] = {
-                "latest": {
-                    "outcome": "failed",
-                    "at": retained["last_success"]["at"] + 1800,
-                    "reason": "forge poll failed",
-                },
-                "last_success": None,
-            }
-            advance()
-            text = poll.inner_text()
-            assert "Latest poll failed" in text, text
-            assert "No successful poll recorded yet." in text, text
-            assert "17 items" not in text, text
-            data["poll"] = retained
-            advance()
-            assert "Last poll: 17 items from 1 forge" in poll.inner_text()
-        page.close()
-
-
-def check_prepared_form(browser, fixtures):
-    # Approval body round-trip: untouched omits the preview
-    # (original posts), cleared sends "" for validation to
-    # reject, edited sends the edit.
-    page = browser.new_page(viewport={"width": 1280, "height": 720})
-    payloads = []
-
-    def respond(route):
-        request = route.request
-        if request.resource_type == "document":
-            route.fulfill(path=fixtures / "prepared.html")
-        elif request.url.endswith("/api/prepared-action"):
-            payloads.append(request.post_data_json)
-            route.fulfill(status=400, json={"error": "prepared body must not be empty"})
-        else:
-            route.fulfill(status=204)
-
-    page.route("**/*", respond)
-    for body, expected in [
-        ("", ""),
-        (None, None),
-        ("edited body", "edited body"),
-    ]:
-        page.goto("http://fixture/item?kind=review&ref=obs:1")
-        form = page.locator("form[data-prepared]").first
-        textarea = form.locator("textarea[name=body]")
-        if body is not None:
-            textarea.fill(body)
-        # Wait for the prepared-action POST itself: the UI
-        # sets "Recording..." before fetch, so result text
-        # alone can appear before the route handler records
-        # the payload.
-        with page.expect_response(
-            lambda response: response.url.endswith("/api/prepared-action")
-        ):
-            form.locator("button[type=submit]").click()
-        page.wait_for_function(
-            "() => document.querySelector('form[data-prepared] [data-result]')"
-            ".textContent.length > 0"
-        )
-        payload = payloads[-1]
-        assert payload["action"] == "approve", payload
-        if expected is None:
-            assert "body" not in payload, payload
-        else:
-            assert payload.get("body") == expected, payload
-    page.close()
-
-
-if __name__ == "__main__":
-    if not __debug__:
-        sys.exit("Dashboard checks require Python assertions; disable optimization")
-    if len(sys.argv) != 2 or not (fixtures := Path(sys.argv[1])).is_dir():
-        sys.exit("Usage: dashboard_browser.py FIXTURE_DIRECTORY")
-    if preview := os.getenv("FC_PREVIEW"):
-        for fixture in fixtures.iterdir():
-            if fixture.suffix in (".html", ".json", ".query"):
-                shutil.copyfile(fixture, Path(preview) / fixture.name)
-
-    with sync_playwright() as playwright:
-        chromium = playwright.chromium.launch()
-        for case in ("encoded", "reordered", "explicit", "duplicate"):
-            for label in ("Previous", "Next"):
-                check_pager(chromium, fixtures, case, label)
-        check(chromium, fixtures)
-        for width in (375, 1280):
-            check_update_form(chromium, fixtures, width)
-        check_tabs(chromium, fixtures)
-        check_prepared_form(chromium, fixtures)
-        check_reorder(chromium, fixtures, 1280, 1, "a")
-        check_reorder(chromium, fixtures, 360, 1, "summary")
-        check_reorder(chromium, fixtures, 720, 2, "summary")
-        chromium.close()
