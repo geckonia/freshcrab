@@ -778,8 +778,10 @@ def main(argv=None):
                 current = npm_latest("htmx.org")
             except Exception as error:
                 failures.append(f"{htmx_label}: registry lookup failed: {error}")
-                current = None
-            if current is not None:
+            else:
+                # Every successful lookup is validated,
+                # including a null latest: only the
+                # exception path is a lookup failure.
                 if not isinstance(current, str) or not canonical_version(current):
                     failures.append(
                         f"{htmx_label}: registry latest {current!r} is not"
@@ -789,6 +791,22 @@ def main(argv=None):
                     print(
                         f"ok: {htmx_label} pinned {pinned},"
                         f" registry latest {current}"
+                    )
+                elif pin_action(pinned, current) == "ahead":
+                    # Ahead of the registry: never suggest
+                    # vendoring the older release (a
+                    # downgrade); the mismatch stays visible
+                    # until the registry catches up.
+                    print(
+                        f"ahead: {htmx_label} pinned {pinned},"
+                        f" registry latest {current}"
+                        " (vendored ahead of the registry)"
+                    )
+                    failures.append(
+                        f"{htmx_label}: pinned {pinned} is ahead of"
+                        f" registry latest {current}; publish or"
+                        " wait for the registry, never vendor the"
+                        " older release"
                     )
                 else:
                     print(

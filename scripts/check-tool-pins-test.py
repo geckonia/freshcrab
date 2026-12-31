@@ -301,6 +301,17 @@ stale_htmx = dict(current, **{"htmx.org": "2.0.12"})
 rc, docker, quad, compose, ui_a11y = run_fix(stale_htmx)
 check("stale htmx fails closed", rc == 1, f"rc={rc}")
 
+# A null npm latest is a successful lookup with no
+# version: validated and failed, never skipped. A
+# vendored pin ahead of the registry fails too, without
+# suggesting the older release.
+null_htmx = dict(current, **{"htmx.org": None})
+rc, *_ = run_fix(null_htmx)
+check("null htmx latest fails closed", rc == 1, f"rc={rc}")
+ahead_htmx = dict(current, **{"htmx.org": "2.0.10"})
+rc, *_ = run_fix(ahead_htmx)
+check("ahead htmx fails closed", rc == 1, f"rc={rc}")
+
 # Vendored content is pinned, not just the label: bytes
 # substituted after the hash pin was written fail, and so
 # does a renamed old release whose hash pin was updated

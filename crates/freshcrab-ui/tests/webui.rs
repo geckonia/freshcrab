@@ -5488,6 +5488,10 @@ fn bulk_and_keyboard_scripts_guard_their_edges() {
         "stale_decision",
         ".remove()",
         "data-needs-you-count",
+        // A proxy 503 or unreadable success body is an
+        // unknown outcome, never a refusal.
+        "response.status === 503",
+        "whether the decision was recorded is unknown",
     ] {
         assert!(
             freshcrab_ui::webui::ISLANDS_JS.contains(needle),
@@ -5809,6 +5813,19 @@ fn flow_needs_you_liveness_fragments_and_js_off() {
             "islands missing {needle}"
         );
     }
+    // A failed refresh (503/204: htmx fires beforeSwap
+    // with shouldSwap false and never afterSwap) queues
+    // no capture state: the guard returns before the
+    // pending queue is touched, so the next successful
+    // swap cannot shift stale selection or results.
+    let islands = freshcrab_ui::webui::ISLANDS_JS;
+    let guard = islands
+        .find("event.detail.shouldSwap === false")
+        .expect("beforeSwap shouldSwap guard");
+    let queue = islands
+        .find("pending.get(target).push(state)")
+        .expect("pending queue push");
+    assert!(guard < queue, "shouldSwap guard must precede capture");
     // No inline handlers and no boosted navigation: every
     // enhanced action keeps its plain link or form.
     for handler in [" onclick=", " onload=", "data-hx-boost", " hx-boost"] {

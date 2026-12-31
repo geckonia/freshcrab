@@ -10,7 +10,8 @@ static at `/assets/htmx.min.js`. Its licence is
 To bump htmx: replace the vendored file and licence with
 the new release's `dist/htmx.min.js` and `LICENSE`, rename
 the file to carry the new version, and update
-`HTMX_VERSION` and the `include_str!` path together. The
+`HTMX_VERSION`, the `include_str!` path and the versioned
+path in `.narration-allowlist` together. The
 pin check fails until the vendored version matches the
 registry, and never rewrites the pin on its own: the file
 and the version move in one reviewed change.

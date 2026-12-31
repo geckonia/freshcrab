@@ -100,7 +100,15 @@ document.addEventListener("click", async function (event) {
           })
         });
         var data = await response.json().catch(function () { return null; });
-        if (response.ok && data && data.recorded === true) {
+        if (response.status === 503 || (response.ok && !data)) {
+          // The proxy can answer 503 after sending the
+          // decision but timing out on the reply, and a
+          // successful response with unreadable JSON is
+          // the same unknown: the daemon may already have
+          // recorded it, never a refusal.
+          failed++;
+          li.textContent = box.dataset.reference + ": unknown — whether the decision was recorded is unknown, check before retrying.";
+        } else if (response.ok && data && data.recorded === true) {
           li.textContent = box.dataset.reference + ": recorded.";
           // A recorded item leaves the list and the count
           // at once, even when a sibling fails and the
@@ -205,6 +213,11 @@ document.addEventListener("click", async function (event) {
   document.addEventListener("htmx:beforeSwap", function (event) {
     var target = event.detail && event.detail.target;
     if (!target) return;
+    // htmx fires beforeSwap even when it will not swap
+    // (a 503 or 204 fragment): queueing capture state
+    // here would shift stale selection, focus and
+    // results onto the next successful refresh.
+    if (event.detail.shouldSwap === false) return;
     if (target.id === "needs-you" && document.body.dataset.bulkInFlight) {
       // Held back, not lost: the bulk loop re-triggers
       // the refresh when it finishes with failures, and
