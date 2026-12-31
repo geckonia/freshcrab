@@ -1231,11 +1231,28 @@ fn render_hygiene_section(snapshot: &QueueSnapshot, config: &Config, now: u64) -
                 hygiene.unrecorded_duplicate
             ));
         }
+        let remedy = match (
+            hygiene.unrecorded_notifier_disabled + hygiene.unrecorded_notify_suppressed > 0,
+            hygiene.unrecorded_duplicate > 0,
+        ) {
+            (true, true) => {
+                "Fix the notification path for the disabled/suppressed \
+                 cause(s) and the next sweep records them; duplicate \
+                 notice(s) are transient and the next sweep re-notifies \
+                 and records them with no path fix needed."
+            }
+            (true, false) => "Fix the notification path and the next sweep records them.",
+            (false, true) => {
+                "Duplicate notice(s) are transient: the next sweep \
+                 re-notifies and records them, no path fix needed."
+            }
+            (false, false) => unreachable!("unrecorded > 0 names a cause"),
+        };
         out.push_str(&format!(
             "<p><mark>Warning</mark> {} qualified finding(s) at the last \
              completed sweep were not recorded — {} — so they never entered \
-             grace and are not listed below. This is not an all-clear: fix \
-             the notification path and the next sweep records them.</p>\n",
+             grace and are not listed below. This is not an all-clear. \
+             {remedy}</p>\n",
             unrecorded,
             causes.join(", ")
         ));

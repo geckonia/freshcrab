@@ -58,8 +58,11 @@ as the reason, when it first qualified, and its state:
   or the notice was a duplicate. It never entered grace
   and stands outside the findings list, so the section
   publishes its count by cause in a warning and in the
-  counts line; fixing the notification path lets the
-  next sweep record it.
+  counts line. The remedy differs by cause: fixing the
+  notification path lets the next sweep record a
+  disabled/suppressed finding, while a duplicate is
+  transient — the next sweep re-notifies and records it
+  with no path fix needed.
 
 The section counts every state beside the rows:
 in-grace findings need the human, due findings are
