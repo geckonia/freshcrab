@@ -324,6 +324,29 @@ fn is_localhost_hostport(hostport: &str) -> bool {
         && port.is_none_or(|port| !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// The dynamic per-host GitHub config key families
+/// (`github_repos_<HOST>`, `github_queue_orgs_<HOST>`,
+/// `github_queue_repos_<HOST>`): the one prefix table the
+/// config unknown-key filter, the list-key check, and the
+/// diagnostic redaction all read, so a new family cannot
+/// land in one site and miss another. It lives beside the
+/// redactor because the suffix check runs inside
+/// [`redact_for_error`]: every diagnostic echoing raw
+/// operator text funnels through there, including parsers
+/// outside the config module, so the suffix cannot echo
+/// through a site that forgot the family check.
+pub(crate) const GITHUB_PER_HOST_KEY_PREFIXES: &[&str] =
+    &["github_repos_", "github_queue_orgs_", "github_queue_repos_"];
+
+/// The per-host key family `key` belongs to, when it
+/// carries a non-empty host suffix.
+pub(crate) fn per_host_key_prefix(key: &str) -> Option<&'static str> {
+    GITHUB_PER_HOST_KEY_PREFIXES.iter().copied().find(|prefix| {
+        key.strip_prefix(prefix)
+            .is_some_and(|suffix| !suffix.is_empty())
+    })
+}
+
 /// A URL (or URL-bearing label) safe to echo in an error
 /// message: scheme and host only — userinfo, path, query and
 /// fragment never ride along, so a credential pasted into a
@@ -361,6 +384,31 @@ fn redact_for_error(raw: &str, bare_label: bool) -> String {
     // hostname. Any such control redacts whole, before parsing.
     if trimmed.contains(['\t', '\r', '\n']) {
         return "<redacted>".to_string();
+    }
+    // A per-host key spelling in any position (config key,
+    // bare entry, `label:value` entry, a value pasted into
+    // the wrong field) keeps its family with the host
+    // suffix redacted; the suffix is untrusted operator
+    // text and never echoes, whichever parser built the
+    // diagnostic.
+    let label = trimmed.split(':').next().unwrap_or_default().trim();
+    // Case-insensitive here, unlike key classification: an
+    // uppercase spelling (`GITHUB_REPOS_<HOST>`, the shape
+    // of the sibling `GITHUB_TOKEN_<HOST>` variable) is an
+    // unknown key, but its suffix is the same untrusted
+    // text and redacts under the canonical family name.
+    let family = GITHUB_PER_HOST_KEY_PREFIXES.iter().copied().find(|prefix| {
+        label
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            && label.len() > prefix.len()
+    });
+    if let Some(prefix) = family {
+        return if trimmed.contains(':') {
+            format!("{prefix}<redacted>:<redacted>")
+        } else {
+            format!("{prefix}<redacted>")
+        };
     }
     // The parser skips extra slashes after the scheme
     // (`https:///SECRET` parses with host `secret`), so a
@@ -504,6 +552,68 @@ mod tests {
             url_host("https://gitea.example.com:3000/api"),
             "gitea.example.com:3000"
         );
+    }
+
+    #[test]
+    fn redact_for_error_redacts_per_host_key_suffix_in_any_position() {
+        // A per-host key spelling pasted into any field
+        // (targets entry, egress allowlist entry, label)
+        // must not echo its host suffix through either
+        // helper: the family check lives in the shared
+        // redactor, not at each diagnostic site.
+        for prefix in ["github_repos_", "github_queue_orgs_", "github_queue_repos_"] {
+            let bare = format!("{prefix}secretmarker");
+            assert_eq!(
+                redact_label_for_error(&bare),
+                format!("{prefix}<redacted>"),
+                "{bare}"
+            );
+            assert_eq!(
+                redact_url_for_error(&bare),
+                format!("{prefix}<redacted>"),
+                "{bare}"
+            );
+            let hostport = format!("{prefix}secretmarker:8443");
+            assert_eq!(
+                redact_url_for_error(&hostport),
+                format!("{prefix}<redacted>:<redacted>"),
+                "{hostport}"
+            );
+            assert_eq!(
+                redact_label_for_error(&hostport),
+                format!("{prefix}<redacted>:<redacted>"),
+                "{hostport}"
+            );
+            let upper = format!("{prefix}SECRET_MARKER");
+            assert_eq!(
+                redact_label_for_error(&upper),
+                format!("{prefix}<redacted>"),
+                "{upper}"
+            );
+        }
+        // Case-variant family spellings redact under the
+        // canonical family name in bare and colon position.
+        for spelling in [
+            "GITHUB_REPOS_secretmarker",
+            "Github_Repos_secretmarker",
+            "GITHUB_QUEUE_ORGS_secretmarker",
+            "GitHub_Queue_Repos_secretmarker",
+        ] {
+            let shown = redact_label_for_error(spelling);
+            assert!(
+                shown.ends_with("<redacted>") && !shown.contains("secretmarker"),
+                "{spelling} -> {shown}"
+            );
+            let hostport = format!("{spelling}:8443");
+            let shown = redact_url_for_error(&hostport);
+            assert!(
+                shown.ends_with("<redacted>:<redacted>") && !shown.contains("secretmarker"),
+                "{hostport} -> {shown}"
+            );
+        }
+        // The bare family names without a suffix are plain
+        // known keys and echo as labels.
+        assert_eq!(redact_label_for_error("github_repos"), "github_repos");
     }
 
     #[test]
