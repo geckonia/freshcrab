@@ -2921,6 +2921,170 @@ fn malformed_ack_does_not_block_an_unrelated_completion() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Recorded boundary payloads for the held-filing flow:
+/// the worker completion identity, the forge branch the
+/// filing names, and the OBS submit readback. Revalidation
+/// is this CI test, not a local OBS/Gitea stack rebuild.
+fn held_filing_payloads() -> serde_json::Value {
+    serde_json::from_str(include_str!(
+        "../../tests/fixtures/flow/held-filing-boundaries.json"
+    ))
+    .expect("recorded boundary payloads parse")
+}
+
+struct UnreadGateSource;
+
+impl crate::dispatcher::GateSource for UnreadGateSource {
+    fn gate_input(
+        &self,
+        _queue: &Queue,
+        package: &str,
+        _entry: &QueueEntry,
+    ) -> Result<GateInput, GateError> {
+        panic!("held filing reached the dispatch gate for {package}")
+    }
+
+    fn build_results(
+        &self,
+        _entry: &QueueEntry,
+    ) -> Result<(crate::waits::BuildMatrix, String), GeectlError> {
+        panic!("held filing reached the build-results read")
+    }
+}
+
+#[test]
+fn flow_validation_collect_held_decide_file_readback() {
+    // Whole operator flow over recorded boundary payloads:
+    // worker completion -> collect into the testing hold ->
+    // same-cycle dispatch must not re-run the worker ->
+    // decide approve -> submitter files -> OBS readback id
+    // lands on the entry. This is the #579 sequence; it
+    // previously needed the daemon frozen between held and
+    // decide.
+    let payloads = held_filing_payloads();
+    // Testing hold and report-only drain hold alike: the
+    // drain arm is where provenance beside the held filing
+    // was dropped in the proof.
+    for (tag, report_only) in [("flow-held-filing", false), ("flow-drain-held", true)] {
+        let (dir, mut queue, dry, workdir, mut completion) = valid_setup_factory(tag);
+        completion.run_id = payloads["worker_completion"]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        completion.package = payloads["worker_completion"]["package"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        completion.model = Some(
+            payloads["worker_completion"]["model"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+        completion.started_at = payloads["worker_completion"]["started_at"]
+            .as_u64()
+            .unwrap();
+        completion.finished_at = payloads["worker_completion"]["finished_at"]
+            .as_u64()
+            .unwrap();
+        let filing = completion.pending_filing.clone().expect("filing");
+        assert_eq!(
+            filing.source_project,
+            payloads["forge_branch"]["source_project"].as_str().unwrap(),
+            "forge branch payload names the filing source"
+        );
+        assert_eq!(
+            filing.target_project,
+            payloads["forge_branch"]["target_project"].as_str().unwrap()
+        );
+        write_completion(&workdir, &completion);
+
+        let mut gateway = factory_gateway();
+        gateway.file_submit = Ok(Some((
+            payloads["obs_submit_readback"]["sr_id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+            Vec::new(),
+        )));
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 0 });
+        let config = Config {
+            report_only,
+            ..test_config()
+        };
+        // Collect under the hold: the filing lands held.
+        collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &config,
+            &dry,
+            !report_only,
+            &worker,
+            &inspector,
+            now_unix(),
+            crate::live_gate::LiveGate::resolve(&config, &dry, !report_only),
+        )
+        .unwrap();
+        let held = queue.find("foo").unwrap();
+        assert_eq!(held.status, "pending");
+        assert!(held.testing && held.pending_filing.is_some(), "held filing");
+        let stamp_provenance = held
+            .gate_stamp
+            .as_ref()
+            .map(|stamp| stamp.provenance)
+            .expect("gate stamp stands beside the held filing");
+        assert_ne!(
+            stamp_provenance,
+            crate::provenance::EvidenceProvenance::Unknown,
+            "collect must not drop gate provenance"
+        );
+
+        // Same cycle, the dispatcher must not redispatch the
+        // held entry (the gate source panics if reached).
+        let live_config = test_config();
+        let dispatcher = crate::dispatcher::Dispatcher::new(
+            &worker,
+            &live_config,
+            &dry,
+            true,
+            &UnreadGateSource,
+        );
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.dispatched, 0, "held filing redispatched");
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
+
+        // Decide approve on the held tree, then the submitter
+        // files it and the recorded OBS readback lands.
+        let fingerprint = queue
+            .find("foo")
+            .unwrap()
+            .testing_review_fingerprint()
+            .expect("held filing fingerprint");
+        queue
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+                &dry,
+            )
+            .unwrap();
+        let submitter =
+            crate::submitter::run_submitter(&mut queue, &gateway, &live_config, None, &dry, true)
+                .expect("submitter run");
+        assert_eq!(submitter.direct_filed, 1, "{:?}", submitter.outcomes);
+        let filed = queue.find("foo").unwrap();
+        assert_eq!(filed.status, "done");
+        assert_eq!(
+            filed.sr_id.as_deref(),
+            payloads["obs_submit_readback"]["sr_id"].as_str(),
+            "OBS readback id recorded"
+        );
+        assert!(filed.pending_filing.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 #[test]
 fn collect_exited_zero_valid_files() {
     let (dir, mut queue, dry, workdir, completion) = valid_setup("exited-zero");
