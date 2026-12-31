@@ -2,3 +2,5 @@
 queue.json
 *.tmp
 __pycache__/
+/tools/ui-a11y/node_modules/
+/.ui-a11y-dump.*/

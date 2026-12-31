@@ -6452,3 +6452,90 @@ fn flow_hygiene_persisted_extremes_neither_overflow_nor_read_clean() {
         "no wrapped deadline: {html}"
     );
 }
+
+/// Dump every operator page as rendered HTML for the
+/// static accessibility and standards gate
+/// (`scripts/ui-a11y.sh`): the canned snapshot renders the
+/// same markup production serves, so the validator judges
+/// real pages, not templates. The hygiene findings are
+/// seeded here because the canned snapshot carries none;
+/// the System tab carries the releaser decision surface
+/// and mode switch from the canned config alone. The
+/// sign-in page dumps from the auth suite, which owns the
+/// login harness. Ignored in the normal suite: it writes
+/// files and needs `FRESHCRAB_A11Y_DUMP_DIR` naming the
+/// output directory.
+#[test]
+#[ignore = "writes rendered pages to FRESHCRAB_A11Y_DUMP_DIR for scripts/ui-a11y.sh"]
+fn a11y_dump_rendered_pages() {
+    let dir = std::env::var("FRESHCRAB_A11Y_DUMP_DIR")
+        .expect("FRESHCRAB_A11Y_DUMP_DIR names the dump directory");
+    let dir = std::path::Path::new(&dir);
+    std::fs::create_dir_all(dir).unwrap();
+    let mut snapshot = canned_snapshot();
+    let now = now_unix();
+    snapshot.hygiene.last_run_unix = Some(now - 3600);
+    snapshot.hygiene.findings = vec![
+        hygiene_finding(
+            "package",
+            "devel:example",
+            "stale-pkg",
+            now - 86_400,
+            "long-broken and never integrated",
+        ),
+        hygiene_finding(
+            "repository",
+            "home:example",
+            "openSUSE_Leap_15.5",
+            now - 40 * 86_400,
+            "obsolete repository",
+        ),
+    ];
+    let config = canned_config();
+    let pages: &[(&str, &str)] = &[
+        ("needs-you", "/?tab=needs-you"),
+        ("queue", "/?tab=queue"),
+        ("held", "/?tab=held"),
+        ("hygiene", "/?tab=hygiene"),
+        ("activity-tab", "/?tab=activity"),
+        ("system", "/?tab=system"),
+        ("releaser", "/?tab=releaser"),
+        ("activity", "/activity"),
+        ("item-updater", "/item?kind=updater&package=gamma"),
+        ("item-review", "/item?kind=review&ref=obs:1"),
+        ("scope", "/scope"),
+    ];
+    for (name, path) in pages {
+        let response = route_test(&get(path), &snapshot, &config);
+        assert_eq!(response.status, 200, "{path}: {}", response.body);
+        assert!(
+            response
+                .body
+                .to_ascii_lowercase()
+                .contains("<!doctype html>"),
+            "{path} did not render a full page"
+        );
+        std::fs::write(dir.join(format!("{name}.html")), &response.body).unwrap();
+    }
+    // The spend page renders its tables only with
+    // attribution rows, which the canned budget lacks.
+    let mut budget = canned_budget();
+    budget.snapshot.attribution_month = vec![spend_row("alpha", 1_500_000)];
+    budget.snapshot.attribution_today = vec![spend_row("alpha", 500_000)];
+    let response = route_test_with_budget(&get("/budget"), &snapshot, &budget, &config);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(
+        response.body.contains("Package totals"),
+        "{}",
+        response.body
+    );
+    std::fs::write(dir.join("budget.html"), &response.body).unwrap();
+    // The sections the gate exists to cover must be in the
+    // dump, not silently absent behind an empty fixture.
+    let system = std::fs::read_to_string(dir.join("system.html")).unwrap();
+    assert!(system.contains("Releaser decisions"), "{system}");
+    let hygiene = std::fs::read_to_string(dir.join("hygiene.html")).unwrap();
+    assert!(hygiene.contains("data-hygiene-finding"), "{hygiene}");
+    let held = std::fs::read_to_string(dir.join("held.html")).unwrap();
+    assert!(held.contains("delta"), "{held}");
+}
