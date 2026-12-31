@@ -233,7 +233,7 @@ input:disabled, select:disabled, textarea:disabled { cursor: not-allowed; }
 details { margin: 12px 0; }
 summary {
   cursor: pointer; touch-action: manipulation;
-  color: var(--link); padding: 10px 0; font-weight: 600;
+  color: var(--link); min-height: 44px; padding: 10px 0; font-weight: 600;
 }
 summary:hover { color: var(--text); }
 /* Bounded term track: an unbroken package name (scope

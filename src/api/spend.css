@@ -2,7 +2,9 @@
 nav[aria-label="Spend period"], nav[aria-label="Spend pages"] {
   display: flex; align-items: center; flex-wrap: wrap; gap: 16px;
 }
-nav[aria-label="Spend period"] a, nav[aria-label="Spend pages"] a { padding-block: 10px; }
+nav[aria-label="Spend period"] a, nav[aria-label="Spend pages"] a {
+  display: inline-flex; align-items: center; min-height: 44px; padding-block: 10px;
+}
 /* Radius only: the theme section rule carries the border
    and background, and a border here would tie
    section:hover on specificity and reset its colour. */

@@ -948,6 +948,10 @@ mod tests {
             "header nav a, nav[aria-label=\"Dashboard\"] a, #summary a { display: inline-flex; align-items: center; gap: 8px; min-height: 44px;",
             "nav and summary links must keep the 44px touch-target minimum",
         );
+        assert_rule(
+            "summary { cursor: pointer; touch-action: manipulation; color: var(--link); min-height: 44px;",
+            "summary disclosure must keep the 44px touch-target minimum",
+        );
         // The generic input padding must not shrink the
         // fixed-size checkbox/radio controls.
         assert_rule(
