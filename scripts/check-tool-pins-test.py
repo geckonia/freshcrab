@@ -516,8 +516,10 @@ for label, ui in (
 # count alone would pass every line below). The name-taking
 # and indirection constructs are banned anywhere, in any
 # command position and with any argument, quoted or
-# dynamic -- source/. behind a brace group, else or case
-# arm or builtin, a quoted printf -v name, a local nameref,
+# dynamic -- source/. behind a brace group, else, a case
+# arm (no space after its `)` counts) or builtin, a quoted
+# printf -v name, a local nameref, a line continuation
+# between for/select and the name,
 # read/declare/unset/getopts/mapfile naming a dynamic
 # "$name" -- because the script needs none of them and no
 # spelling is judged safe.
@@ -572,6 +574,9 @@ for label, override in (
     ("else dot override", "if true; then :; else . ./lib.sh; fi\n"),
     ("case source override", "case $x in y) source ./lib.sh;; esac\n"),
     ("case dot override", "case $x in y) . ./lib.sh;; esac\n"),
+    ("case dot no-space override", "case $x in x). ./lib.sh;; esac\n"),
+    ("case quoted dot no-space override", 'case $x in x)"." ./lib.sh;; esac\n'),
+    ("case single-quoted dot no-space override", "case $x in x)'.' ./lib.sh;; esac\n"),
     ("builtin source override", "builtin source ./lib.sh\n"),
     ("builtin dot override", "builtin . ./lib.sh\n"),
     ("command source override", "command source ./lib.sh\n"),
@@ -594,6 +599,9 @@ for label, override in (
     ("continued dynamic declare", 'declare \\\n "$name"\n'),
     ("continued local nameref", "local \\\n -n ref=image\n"),
     ("continued printf -v", 'printf \\\n -v "image" %s x\n'),
+    ("continued for image override", "for \\\n image in x; do :; done\n"),
+    ("continued for tab image override", "for \\\n\timage in x; do :; done\n"),
+    ("continued select image override", "select \\\n image in x; do :; done\n"),
 ):
     ui = UI_A11Y + override
     rc, docker, quad, compose, ui_a11y = run_fix(LATEST, ui_a11y=ui)
