@@ -1743,7 +1743,7 @@ fn render_efficiency_metrics(metrics: &EfficiencyMetricsDto) -> String {
         return out;
     }
     out.push_str(&format!(
-        "<p>Cycle {} since {}.</p>\n<div class=\"overflow-auto\" tabindex=\"0\" role=\"region\" aria-label=\"Efficiency metrics\"><table>\n<thead><tr><th>Stage</th><th>Count</th><th>Average</th><th>Slowest</th><th>Last</th><th>Total</th></tr></thead>\n<tbody>\n",
+        "<p>Cycle {} since {}.</p>\n<section class=\"overflow-auto\" tabindex=\"0\" aria-label=\"Efficiency metrics\"><table>\n<thead><tr><th scope=\"col\">Stage</th><th scope=\"col\">Count</th><th scope=\"col\">Average</th><th scope=\"col\">Slowest</th><th scope=\"col\">Last</th><th scope=\"col\">Total</th></tr></thead>\n<tbody>\n",
         metrics.cycle,
         escape_html(&format_cycle_time(&metrics.started_unix.to_string()))
     ));
@@ -1760,7 +1760,7 @@ fn render_efficiency_metrics(metrics: &EfficiencyMetricsDto) -> String {
             grouped_tokens(stats.total_ms),
         ));
     }
-    out.push_str("</tbody></table></div></div>\n");
+    out.push_str("</tbody></table></section></div>\n");
     out
 }
 
@@ -1769,7 +1769,7 @@ fn render_efficiency_metrics(metrics: &EfficiencyMetricsDto) -> String {
 fn render_tool_metrics(tool_metrics: &ToolMetricsDto) -> String {
     let geectl = &tool_metrics.geectl;
     let mut out = String::from(
-        "<div id=\"tool-metrics\"><h2>Tool metrics</h2>\n<div class=\"overflow-auto\" tabindex=\"0\" role=\"region\" aria-label=\"Tool metrics\"><table class=\"narrow\">\n",
+        "<div id=\"tool-metrics\"><h2>Tool metrics</h2>\n<section class=\"overflow-auto\" tabindex=\"0\" aria-label=\"Tool metrics\"><table class=\"narrow\">\n<tbody>\n",
     );
     for (label, value) in [
         ("geectl HTTP requests", geectl.http_requests),
@@ -1808,7 +1808,7 @@ fn render_tool_metrics(tool_metrics: &ToolMetricsDto) -> String {
             );
         }
     }
-    out.push_str("</table></div></div>\n");
+    out.push_str("</tbody></table></section></div>\n");
     out
 }
 
@@ -2598,11 +2598,11 @@ fn render_queue(
         if advanced { " open" } else { "" }
     ));
     out.push_str(&format!(
-        "<label>State <input spellcheck=\"false\" name=\"state\" value=\"{}\"></label>\n",
+        "<label>State <input type=\"text\" spellcheck=\"false\" name=\"state\" value=\"{}\"></label>\n",
         escape_html(query.state.as_deref().unwrap_or(""))
     ));
     out.push_str(&format!(
-        "<label>Instance <input spellcheck=\"false\" name=\"instance\" value=\"{}\"></label>\n",
+        "<label>Instance <input type=\"text\" spellcheck=\"false\" name=\"instance\" value=\"{}\"></label>\n",
         escape_html(query.instance.as_deref().unwrap_or(""))
     ));
     out.push_str(&format!(
@@ -2631,8 +2631,8 @@ fn render_queue(
     ));
     out.push_str(&format!("<p>{}</p>\n", incoming_poll_line(snapshot, now)));
     out.push_str(
-        "<div class=\"overflow-auto\" tabindex=\"0\" role=\"region\" aria-label=\"Queue items\">\
-        <table class=\"striped\"><thead><tr><th>Handle</th><th>Version / Title</th><th>State</th><th>Phase / Ask</th><th>Updated</th></tr></thead>\n<tbody>\n");
+        "<section class=\"overflow-auto\" tabindex=\"0\" aria-label=\"Queue items\">\
+        <table class=\"striped\"><thead><tr><th scope=\"col\">Handle</th><th scope=\"col\">Version / Title</th><th scope=\"col\">State</th><th scope=\"col\">Phase / Ask</th><th scope=\"col\">Updated</th></tr></thead>\n<tbody>\n");
     for row in &page_rows {
         let href = row_href(row);
         let key = escape_html(&row.row_id);
@@ -2698,7 +2698,7 @@ fn render_queue(
         html.push_str("</ul>\n");
         html
     };
-    out.push_str("</tbody></table></div>\n<div id=\"queue-empty\">");
+    out.push_str("</tbody></table></section>\n<div id=\"queue-empty\">");
     if page_rows.is_empty() {
         if total > 0 {
             out.push_str(&format!(
@@ -2905,7 +2905,7 @@ fn render_held_section(snapshot: &QueueSnapshot) -> String {
         let filing_json = serde_json::to_string_pretty(filing).unwrap_or_else(|_| "{}".to_string());
         out.push_str(&format!(
             "<li><a href=\"{}\">{}</a> — {}\n<details><summary>Raw filing</summary>\
-             <pre tabindex=\"0\" role=\"region\" aria-label=\"Pending filing for {}\" translate=\"no\">{}</pre></details></li>\n",
+             <section class=\"overflow-auto\" tabindex=\"0\" aria-label=\"Pending filing for {}\"><pre translate=\"no\">{}</pre></section></details></li>\n",
             escape_html(&item_href_updater(entry)),
             escape_html(&entry.package),
             escape_html(&held_filing_summary(filing)),
@@ -2917,7 +2917,7 @@ fn render_held_section(snapshot: &QueueSnapshot) -> String {
         let filing_json = serde_json::to_string_pretty(filing).unwrap_or_else(|_| "{}".to_string());
         out.push_str(&format!(
             "<li>batch:{} — members [{}] — {}\n<details><summary>Raw filing</summary>\
-             <pre tabindex=\"0\" role=\"region\" aria-label=\"Pending filing for batch {}\" translate=\"no\">{}</pre></details></li>\n",
+             <section class=\"overflow-auto\" tabindex=\"0\" aria-label=\"Pending filing for batch {}\"><pre translate=\"no\">{}</pre></section></details></li>\n",
             escape_html(&batch.id),
             escape_html(&batch.members.join(",")),
             escape_html(&held_filing_summary(filing)),
@@ -3659,7 +3659,7 @@ fn reviewer_evidence_html(record: &freshcrab::review_queue::ReviewRecord) -> Str
     if let Some(signals) = &record.signal_snapshot {
         let json = serde_json::to_string_pretty(signals).unwrap_or_else(|_| "{}".to_string());
         out.push_str(&format!(
-            "<details><summary>Ruleset signals</summary>\n<pre tabindex=\"0\" role=\"region\" aria-label=\"Ruleset signals\" translate=\"no\">{}</pre></details>\n",
+            "<details><summary>Ruleset signals</summary>\n<section class=\"overflow-auto\" tabindex=\"0\" aria-label=\"Ruleset signals\"><pre translate=\"no\">{}</pre></section></details>\n",
             escape_html(&json)
         ));
     }
@@ -3833,14 +3833,14 @@ pub fn render_item(
                 let filing_json =
                     serde_json::to_string_pretty(filing).unwrap_or_else(|_| "{}".to_string());
                 out.push_str(&format!(
-                    "<details><summary>Raw filing</summary>\n<pre tabindex=\"0\" role=\"region\" aria-label=\"Pending filing\" translate=\"no\">{}</pre></details>\n",
+                    "<details><summary>Raw filing</summary>\n<section class=\"overflow-auto\" tabindex=\"0\" aria-label=\"Pending filing\"><pre translate=\"no\">{}</pre></section></details>\n",
                     escape_html(&filing_json)
                 ));
             }
             let json = Response::pretty_json(entry);
-            out.push_str("<details><summary>Full record</summary>\n<pre tabindex=\"0\" role=\"region\" aria-label=\"Full record\" translate=\"no\">");
+            out.push_str("<details><summary>Full record</summary>\n<section class=\"overflow-auto\" tabindex=\"0\" aria-label=\"Full record\"><pre translate=\"no\">");
             out.push_str(&escape_html(&json));
-            out.push_str("</pre></details>\n</details>\n");
+            out.push_str("</pre></section></details>\n</details>\n");
         }
         Item::Incoming(_) => unreachable!("incoming returned above"),
         Item::Reviewer(record) => {
@@ -3949,9 +3949,9 @@ pub fn render_item(
                 ));
             }
             let json = Response::pretty_json(record);
-            out.push_str("<details><summary>Full record</summary>\n<pre tabindex=\"0\" role=\"region\" aria-label=\"Full record\" translate=\"no\">");
+            out.push_str("<details><summary>Full record</summary>\n<section class=\"overflow-auto\" tabindex=\"0\" aria-label=\"Full record\"><pre translate=\"no\">");
             out.push_str(&escape_html(&json));
-            out.push_str("</pre></details>\n</details>\n");
+            out.push_str("</pre></section></details>\n</details>\n");
         }
     }
     out.push_str(KEYBOARD_SCRIPT);
@@ -4048,9 +4048,9 @@ pub fn render_incoming_item(
     }
     out.push_str("</dl>\n");
     let json = Response::pretty_json(escalation);
-    out.push_str("<details><summary>Full record</summary>\n<pre tabindex=\"0\" role=\"region\" aria-label=\"Full record\" translate=\"no\">");
+    out.push_str("<details><summary>Full record</summary>\n<section class=\"overflow-auto\" tabindex=\"0\" aria-label=\"Full record\"><pre translate=\"no\">");
     out.push_str(&escape_html(&json));
-    out.push_str("</pre></details>\n</details>\n");
+    out.push_str("</pre></section></details>\n</details>\n");
     out.push_str(KEYBOARD_SCRIPT);
     out.push_str(PAGE_END);
     out
@@ -4475,7 +4475,7 @@ fn breakdown_table(title: &str, map: &BTreeMap<String, u64>) -> String {
     let mut rows: Vec<(&String, &u64)> = map.iter().collect();
     rows.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
     out.push_str(&format!(
-        "<div class=\"overflow-auto\" tabindex=\"0\" role=\"region\" aria-label=\"{}\"><table class=\"narrow\"><thead><tr><th>Reason</th><th>Count</th></tr></thead>\n<tbody>\n",
+        "<section class=\"overflow-auto\" tabindex=\"0\" aria-label=\"{}\"><table class=\"narrow\"><thead><tr><th scope=\"col\">Reason</th><th scope=\"col\">Count</th></tr></thead>\n<tbody>\n",
         escape_html(title)
     ));
     for (name, count) in rows {
@@ -4485,7 +4485,7 @@ fn breakdown_table(title: &str, map: &BTreeMap<String, u64>) -> String {
             count
         ));
     }
-    out.push_str("</tbody></table></div>\n");
+    out.push_str("</tbody></table></section>\n");
     out
 }
 
@@ -4550,7 +4550,7 @@ pub fn render_activity_graph(per_day: &[DayActivity]) -> String {
     }
     // Separate plots keep coincident series visible, even on short runs.
     let mut out = String::from(
-        "<p>Gaps mean unavailable.</p><div role=\"region\" aria-label=\"Daily percentage charts\">",
+        "<p>Gaps mean unavailable.</p><section class=\"overflow-auto\" aria-label=\"Daily percentage charts\">",
     );
     let series: [(ActivitySeries, &str, &str, &str); 3] = [
         (
@@ -4620,7 +4620,7 @@ pub fn render_activity_graph(per_day: &[DayActivity]) -> String {
         }
         out.push_str("</svg>\n");
     }
-    out.push_str("</div>");
+    out.push_str("</section>");
     out
 }
 
@@ -4744,7 +4744,7 @@ fn activity_page(
     out.push_str("<h2>Per-day %</h2>\n");
     out.push_str(&render_activity_graph(&stats.per_day));
     out.push_str("<h2>Per day</h2><p>Gaps and dashes mean unavailable. Scroll the table horizontally for all columns.</p>\n");
-    out.push_str("<div class=\"overflow-auto\" tabindex=\"0\" role=\"region\" aria-label=\"Daily activity and percentages\"><table><thead><tr><th>Date</th><th>Reviewed</th><th>Req-changes</th><th>Human</th><th>Forwards</th><th>Declined to us</th><th>Accepted</th><th>Rejected by us</th><th>Rejected to us</th></tr></thead>\n<tbody>\n");
+    out.push_str("<section class=\"overflow-auto\" tabindex=\"0\" aria-label=\"Daily activity and percentages\"><table><thead><tr><th scope=\"col\">Date</th><th scope=\"col\">Reviewed</th><th scope=\"col\">Req-changes</th><th scope=\"col\">Human</th><th scope=\"col\">Forwards</th><th scope=\"col\">Declined to us</th><th scope=\"col\">Accepted</th><th scope=\"col\">Rejected by us</th><th scope=\"col\">Rejected to us</th></tr></thead>\n<tbody>\n");
     let pct = |value: Option<f64>| value.map_or_else(|| "—".to_string(), |v| format!("{v:.1}%"));
     for day in &stats.per_day {
         out.push_str(&format!(
@@ -4758,7 +4758,7 @@ fn activity_page(
             pct(day.accepted_pct), pct(day.rejected_by_us_pct), pct(day.rejected_to_us_pct)
         ));
     }
-    out.push_str("</tbody></table></div>\n");
+    out.push_str("</tbody></table></section>\n");
     out.push_str("<p>Terminal reviews older than 90 days are pruned; counts cover recorded forward declines only.</p>\n");
     if has_history {
         out.push_str(&cohorts::render(stats));

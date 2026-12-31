@@ -250,7 +250,10 @@ dt { grid-column: 1; font-weight: 650; min-width: 0; overflow-wrap: anywhere; }
 dd { grid-column: 2; margin: 0; color: var(--muted); white-space: pre-wrap; min-width: 0; overflow-wrap: anywhere; }
 ul, ol { padding-left: 1.5rem; }
 li { margin: 4px 0; }
-.overflow-auto, [role="region"] { overflow-x: auto; max-width: 100%; }
+.overflow-auto { overflow-x: auto; max-width: 100%; }
+/* A labelled section wraps a wide pre as its scroll
+   container; the pre itself must not nest a second one. */
+.overflow-auto > pre { overflow: visible; max-width: none; }
 table {
   border-collapse: collapse; width: 100%;
   background: var(--panel);
