@@ -632,13 +632,6 @@ impl QueueEntry {
                 .is_some_and(|f| !f.cves.is_empty())
     }
 
-    /// Classify the recorded OCR verdict for `filing`'s tree. The
-    /// submitter's verdict leg and the held-filings
-    /// listing share this classification: a daemon-proven clean
-    /// GO files, a daemon-proven GO with nits waits, an
-    /// attested GO proves nothing, a NO-GO refuses, and no
-    /// verdict — or a verdict for another tree — leaves the
-    /// filing unproved.
     /// Whether an approved held filing can file as-is: the
     /// stored stamp proves the filing's tree and the verdict
     /// is a bound clean GO (or waived nits). The dispatcher
@@ -656,6 +649,13 @@ impl QueueEntry {
             }
     }
 
+    /// Classify the recorded OCR verdict for `filing`'s tree. The
+    /// submitter's verdict leg and the held-filings
+    /// listing share this classification: a daemon-proven clean
+    /// GO files, a daemon-proven GO with nits waits, an
+    /// attested GO proves nothing, a NO-GO refuses, and no
+    /// verdict — or a verdict for another tree — leaves the
+    /// filing unproved.
     pub fn ocr_verdict_proof(&self, filing: &PendingFiling) -> VerdictProof {
         match self.ocr_verdict.as_ref() {
             None => VerdictProof::NoVerdict,
