@@ -2662,9 +2662,12 @@ fn leap_csaf_discovery_maintained_bound_augments() {
 
 #[test]
 fn leap_accepted_maintenance_update_fixture_admits_then_closes() {
-    // Synthetic maintenance e2e on the assets of an
-    // accepted pool update (tests/fixtures/
-    // maintenance-accepted-curl): the CSAF document in
+    // Synthetic maintenance admission on composite
+    // excerpts from an accepted pool update
+    // (tests/fixtures/maintenance-accepted-curl; the
+    // spec/changelog excerpts are the pool assets, the
+    // watcher reads them through the Leap project route
+    // in miniature): the CSAF document in
     // its live shape (plain-package known_affected beside
     // recommended NEVRA ids) admits the hit inside the
     // maintained set, the pre-update changelog queues a
@@ -2687,22 +2690,41 @@ fn leap_accepted_maintenance_update_fixture_admits_then_closes() {
         include_str!("../../tests/fixtures/maintenance-accepted-curl/csaf-changes.csv");
     const CSAF_DOC: &str =
         include_str!("../../tests/fixtures/maintenance-accepted-curl/csaf-cve-2026-13608.json");
-    for cve in [
-        "CVE-2026-5773",
-        "CVE-2026-7168",
-        "CVE-2026-8926",
-        "CVE-2026-13608",
-        "CVE-2026-80229",
-        "CVE-2026-80230",
-    ] {
-        assert!(MANIFEST.contains(cve), "{cve} in manifest");
+    let manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
+    assert_eq!(manifest["source_repo"], "pool/curl");
+    assert_eq!(manifest["source_branch"], "slfo-1.2");
+    assert_eq!(
+        manifest["accepted_commit"],
+        "70ab7b5eade358a1b680a3762ebc9ebd2d36dff0b5f3c1143f6551cecefadd50"
+    );
+    assert_eq!(manifest["package"], "curl");
+    assert_eq!(manifest["version"], "8.14.1");
+    let manifest_cves: Vec<&str> = manifest["cves"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|cve| cve.as_str().unwrap())
+        .collect();
+    let manifest_patches: Vec<&str> = manifest["patches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|patch| patch.as_str().unwrap())
+        .collect();
+    assert_eq!(manifest_cves.len(), 6, "{manifest_cves:?}");
+    assert_eq!(
+        manifest_patches,
+        manifest_cves
+            .iter()
+            .map(|cve| format!("curl-{cve}.patch"))
+            .collect::<Vec<_>>()
+    );
+    for (cve, patch) in manifest_cves.iter().zip(&manifest_patches) {
         assert!(!CHANGES_BEFORE.contains(cve), "{cve} unnamed before");
         assert!(CHANGES_AFTER.contains(cve), "{cve} named after");
-        let patch = format!("curl-{cve}.patch");
-        assert!(MANIFEST.contains(&patch), "{patch} in manifest");
-        assert!(!SPEC_BEFORE.contains(&patch), "{patch} absent before");
-        assert!(SPEC_AFTER.contains(&patch), "{patch} in spec after");
-        assert!(CHANGES_AFTER.contains(&patch), "{patch} in changelog after");
+        assert!(!SPEC_BEFORE.contains(patch), "{patch} absent before");
+        assert!(SPEC_AFTER.contains(patch), "{patch} in spec after");
+        assert!(CHANGES_AFTER.contains(patch), "{patch} in changelog after");
     }
     let http_for = |changes: &str| {
         with_maintained_set(
@@ -2766,10 +2788,15 @@ fn leap_accepted_maintenance_update_fixture_admits_then_closes() {
         }
     );
     let discovery = coverage.csaf_discovery.expect("discovery report");
+    assert!(discovery.complete, "{discovery:?}");
     assert_eq!(discovery.hits.len(), 1, "{discovery:?}");
     assert_eq!(discovery.hits[0].package, "curl");
-    let (entries, _coverage) = run(CHANGES_AFTER);
+    let (entries, coverage) = run(CHANGES_AFTER);
     assert!(entries.is_empty(), "{entries:?}");
+    let discovery = coverage.csaf_discovery.expect("discovery report");
+    assert!(discovery.complete, "{discovery:?}");
+    assert_eq!(discovery.hits.len(), 1, "{discovery:?}");
+    assert_eq!(discovery.hits[0].package, "curl");
 }
 
 fn leap_watcher_embargoed(http: &'static FakeHttpClient) -> Watcher<'static> {
