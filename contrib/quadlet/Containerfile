@@ -51,7 +51,7 @@ WORKDIR /src
 COPY . .
 RUN cargo build --release --locked -p freshcrab -p freshcrab-ui
 
-FROM registry.opensuse.org/opensuse/bci/bci-minimal:latest@sha256:03db5f12f4b872e3ef8e870e4c4ecacb76f4c5d726e69d7909afc2c1281e32a7
+FROM registry.opensuse.org/opensuse/bci/bci-minimal:latest@sha256:371e2fa6aebf7cddf11894f497944a02ddd12187680aa201a99a5a9fa834600c
 # The unit runs ReadOnly and names the queue store and review
 # ruleset absolutely; the state beside the queue file (queue
 # lock, budget ledger, auth-breaker state, comparison cache,
