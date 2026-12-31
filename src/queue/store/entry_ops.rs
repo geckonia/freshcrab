@@ -639,6 +639,23 @@ impl QueueEntry {
     /// attested GO proves nothing, a NO-GO refuses, and no
     /// verdict — or a verdict for another tree — leaves the
     /// filing unproved.
+    /// Whether an approved held filing can file as-is: the
+    /// stored stamp proves the filing's tree and the verdict
+    /// is a bound clean GO (or waived nits). The dispatcher
+    /// re-dispatches every other approved shape for the
+    /// grading/fix re-run and the submitter holds it
+    /// meanwhile — one shared predicate so the two cannot
+    /// drift into stale-dropping an approved filing.
+    pub fn approved_filing_proven(&self, filing: &PendingFiling) -> bool {
+        self.testing_review_approved()
+            && self.stored_stamp_proves_tree(filing)
+            && match self.ocr_verdict_proof(filing) {
+                VerdictProof::CleanGo => true,
+                VerdictProof::GoWithNits => self.ocr_nits_waived(filing),
+                _ => false,
+            }
+    }
+
     pub fn ocr_verdict_proof(&self, filing: &PendingFiling) -> VerdictProof {
         match self.ocr_verdict.as_ref() {
             None => VerdictProof::NoVerdict,

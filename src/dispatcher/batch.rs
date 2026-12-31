@@ -912,15 +912,10 @@ impl<'a> Dispatcher<'a> {
             // verdict, unwaived nits, NO-GO — re-dispatches
             // for the grading/fix re-run rather than
             // stale-dropping at the submitter.
-            let approved_proven = entry.testing_review_approved()
-                && entry.pending_filing.as_ref().is_some_and(|filing| {
-                    entry.stored_stamp_proves_tree(filing)
-                        && match entry.ocr_verdict_proof(filing) {
-                            crate::queue::VerdictProof::CleanGo => true,
-                            crate::queue::VerdictProof::GoWithNits => entry.ocr_nits_waived(filing),
-                            _ => false,
-                        }
-                });
+            let approved_proven = entry
+                .pending_filing
+                .as_ref()
+                .is_some_and(|filing| entry.approved_filing_proven(filing));
             if self.dry_run.live() && (approved_proven || held_undecided) {
                 let reason = if entry.testing_review_approved() {
                     "approved testing filing: the submitter files it"

@@ -3126,6 +3126,28 @@ fn flow_validation_collect_held_decide_file_readback() {
             )
             .unwrap();
         if report_only {
+            // Before the re-grade, the submitter holds the
+            // approved deferred filing instead of stale-
+            // clearing it and voiding the approval.
+            let held_report = crate::submitter::run_submitter(
+                &mut queue,
+                &gateway,
+                &live_config,
+                None,
+                &dry,
+                true,
+            )
+            .expect("submitter hold run");
+            assert_eq!(held_report.direct_held, 1, "{:?}", held_report.outcomes);
+            assert!(
+                held_report.outcomes[0]
+                    .reason
+                    .contains("awaiting grading re-run"),
+                "{:?}",
+                held_report.outcomes
+            );
+            let still = queue.find("foo").unwrap();
+            assert!(still.pending_filing.is_some() && still.testing_review_approved());
             // Approved but deferred evidence re-dispatches
             // for the grading re-run instead of stale-
             // dropping at the submitter and forcing a

@@ -2133,6 +2133,31 @@ pub(crate) fn run_direct_filings(
             });
             continue;
         }
+        // An approved filing whose evidence cannot file
+        // as-is (deferred attested stamp from a report-only
+        // drain collect, unbound/absent verdict, unwaived
+        // nits, NO-GO) waits for the dispatcher's grading
+        // re-run: judging it here would stale/fatal-clear
+        // the filing and void the approval in the same
+        // cycle the dispatcher could not re-grade it
+        // (transient skip). Approval and filing stand.
+        if dry_run.live()
+            && entry.testing_review_approved()
+            && !entry.approved_filing_proven(&filing)
+        {
+            queue.release_sr_slot(&entry);
+            report.direct_held += 1;
+            report.outcomes.push(SubmitterEntryOutcome {
+                package: package.clone(),
+                forge: ForgeKind::Obs.as_str().to_string(),
+                instance: instance.clone(),
+                outcome: "held".to_string(),
+                reason: "approved filing awaiting grading re-run".to_string(),
+                sr_id: None,
+                forward: false,
+            });
+            continue;
+        }
         // The daily SR cap bounds the run, filing-kind aware:
         // OBS filings (a submit, or an SLE maintenance-obs
         // incident from a Leap entry) stop when the cap is
