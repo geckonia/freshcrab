@@ -340,6 +340,7 @@ fn canned_snapshot() -> QueueSnapshot {
             cap_stopped: 0,
         }),
         hygiene_watched: HashSet::from(["zeta".to_string()]),
+        hygiene: Default::default(),
         srs_filed_today: 0,
         reserved_sr_slots: 0,
         snapshot_at: 1_700_000_000,
@@ -813,6 +814,7 @@ fn canned_activity_snapshot(now: u64) -> QueueSnapshot {
         srs_filed_today: 0,
         reserved_sr_slots: 0,
         hygiene_watched: HashSet::new(),
+        hygiene: Default::default(),
         snapshot_at: now,
     }
 }
@@ -1379,6 +1381,7 @@ fn dashboard_rows_with_the_same_updated_at_render_the_same_age() {
         srs_filed_today: 0,
         reserved_sr_slots: 0,
         hygiene_watched: HashSet::new(),
+        hygiene: Default::default(),
         snapshot_at: 1_700_000_000,
     };
     let config = canned_config();
@@ -5804,6 +5807,7 @@ fn flow_legacy_tab_ids_land_on_sane_pages() {
         ("budget", "activity", "Activity &amp; budget"),
         ("cycle", "system", "System"),
         ("releaser", "system", "Trust &amp; roles"),
+        ("hygiene", "queue", "Hygiene ("),
     ] {
         let html = route_test(&get(&format!("/?tab={legacy}")), &snapshot, &config).body;
         assert!(
@@ -5818,4 +5822,343 @@ fn flow_legacy_tab_ids_land_on_sane_pages() {
         html.contains("tab=needs-you\" aria-current=\"page\""),
         "{html}"
     );
+}
+
+// Releaser and hygiene flow tests, asserting against
+// docs/validation/releaser.md and docs/validation/hygiene.md:
+// the documents are the spec, a mismatch is a bug.
+
+fn render_system_section(
+    snapshot: &QueueSnapshot,
+    config: &Config,
+    audit: Option<&freshcrab::api_dto::ReleaserAuditDto>,
+    loopback_caller: bool,
+) -> String {
+    let query = ListQuery {
+        tab: Some("releaser"),
+        ..ListQuery::default()
+    };
+    freshcrab_ui::webui::render_dashboard(
+        snapshot,
+        &canned_panel(snapshot, config),
+        config,
+        &query,
+        None,
+        &CycleStatus::default(),
+        None,
+        &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        loopback_caller,
+        "",
+        true,
+        audit,
+        &[],
+    )
+}
+
+#[test]
+fn flow_releaser_decision_surface_is_audit_read_only() {
+    // Entry: the section id lands on System with its section
+    // nav; the surface names all four staging decisions,
+    // states audit/read-only and human-only accept/decline,
+    // and offers no decision form. Non-Factory staging
+    // refuses UNJUDGED, stated, and no external staging
+    // normalisation is assumed.
+    let snapshot = flow_snapshot();
+    let config = canned_config();
+    let html = route_test(&get("/?tab=releaser"), &snapshot, &config).body;
+    assert!(
+        html.contains("tab=system\" aria-current=\"page\""),
+        "{html}"
+    );
+    for needle in [
+        "Releaser decisions",
+        "audit/read-only on this page",
+        "no decision form here and no forge write from here",
+        "Accept and decline are human-only decisions",
+        "<strong>accept</strong>",
+        "<strong>decline</strong>",
+        "<strong>supersede</strong>",
+        "<strong>rebuild</strong>",
+        "installcheck",
+        "never forces past open reviews",
+        "disabled refuses",
+        "dry-run records a would-do line",
+        "live executes only a gate-passing decision",
+        "refuses UNJUDGED",
+        "target-repository derivation is not wired",
+        "non-Factory staging is not judged here",
+        "No external staging normalisation is assumed",
+        "gates judge the request as served",
+    ] {
+        assert!(html.contains(needle), "missing {needle}: {html}");
+    }
+    // The only form on the page is the loopback mode switch.
+    assert_eq!(html.matches("<form").count(), 1, "{html}");
+    assert!(
+        html.contains("data-role-mode=\"/api/roles/releaser-mode\""),
+        "{html}"
+    );
+    assert!(!html.contains("data-decide="), "{html}");
+
+    // A remote caller gets no form at all.
+    let remote = render_system_section(&snapshot, &config, None, false);
+    assert!(!remote.contains("<form"), "{remote}");
+    assert!(
+        remote.contains("mode switching is disabled on this connection"),
+        "{remote}"
+    );
+
+    // A capped live mode names its cap in the surface and
+    // holds in the trust strip.
+    let mut capped = canned_config();
+    capped.releaser_mode = freshcrab::releaser::ReleaserMode::Live;
+    capped.dry_run = true;
+    let html = render_system_section(&snapshot, &capped, None, true);
+    assert!(html.contains("live, capped by dry-run"), "{html}");
+    let strip = html
+        .split("id=\"trust-strip\"")
+        .nth(1)
+        .and_then(|rest| rest.split("</p>").next())
+        .expect("trust strip renders");
+    assert!(strip.contains("releaser"), "{strip}");
+    assert!(strip.contains("holding"), "{strip}");
+}
+
+#[test]
+fn flow_releaser_audit_outcomes_and_empty_states() {
+    let snapshot = flow_snapshot();
+    let config = canned_config();
+
+    // Not served, unreadable, and empty are three states.
+    let html = render_system_section(&snapshot, &config, None, true);
+    assert!(
+        html.contains("Audit trail not served by this daemon."),
+        "{html}"
+    );
+    let unreadable = freshcrab::api_dto::ReleaserAuditDto {
+        total: 0,
+        records: Vec::new(),
+        error: Some("releaser audit trail unreadable".to_string()),
+    };
+    let html = render_system_section(&snapshot, &config, Some(&unreadable), true);
+    assert!(
+        html.contains("Audit trail unreadable: releaser audit trail unreadable."),
+        "{html}"
+    );
+    let empty = freshcrab::api_dto::ReleaserAuditDto {
+        total: 0,
+        records: Vec::new(),
+        error: None,
+    };
+    let html = render_system_section(&snapshot, &config, Some(&empty), true);
+    assert!(html.contains("No decisions recorded."), "{html}");
+
+    // Judged decisions list newest first with outcome counts:
+    // a dry-run would-do decline and a disabled refusal.
+    let gate = || {
+        vec![freshcrab::releaser::GateVerdict {
+            gate: "request-state".to_string(),
+            verdict: freshcrab::releaser::GateVerdictKind::Pass,
+            detail: "new".to_string(),
+        }]
+    };
+    let would_do = freshcrab::releaser::record_decision(
+        1_700_000_000,
+        freshcrab::releaser::ReleaserMode::DryRun,
+        freshcrab::releaser::ReleaserDecision::Decline {
+            request: "123".to_string(),
+            reason: "does not build".to_string(),
+        },
+        gate(),
+    )
+    .unwrap();
+    let refused = freshcrab::releaser::record_decision(
+        1_700_000_100,
+        freshcrab::releaser::ReleaserMode::Disabled,
+        freshcrab::releaser::ReleaserDecision::Accept {
+            request: "124".to_string(),
+        },
+        gate(),
+    )
+    .unwrap();
+    let audit = freshcrab::api_dto::ReleaserAuditDto {
+        total: 2,
+        records: vec![would_do, refused],
+        error: None,
+    };
+    let html = render_system_section(&snapshot, &config, Some(&audit), true);
+    assert!(
+        html.contains("Shown outcomes: 0 executed, 1 would-do, 1 refused."),
+        "{html}"
+    );
+    let accept_at = html.find("accept request 124").expect("accept row");
+    let decline_at = html.find("decline request 123").expect("decline row");
+    assert!(accept_at < decline_at, "newest first: {html}");
+    assert!(html.contains("Gates: request-state:"), "{html}");
+}
+
+fn hygiene_finding(
+    kind: &str,
+    project: &str,
+    name: &str,
+    first_seen_unix: u64,
+    reason: &str,
+) -> freshcrab::api_dto::HygieneFindingDto {
+    freshcrab::api_dto::HygieneFindingDto {
+        kind: kind.to_string(),
+        project: project.to_string(),
+        name: name.to_string(),
+        first_seen_unix,
+        reason: reason.to_string(),
+    }
+}
+
+#[test]
+fn flow_hygiene_finding_grace_due_and_recheck_clears() {
+    // Entry: the section id lands on Queue. The checks and
+    // last sweep are named; an in-grace package needs the
+    // human, a due repository is auto-fix queued, and the
+    // counts agree with the rows. Enforcement holds under
+    // dry-run and reads live with the gate open. A recheck
+    // that clears the package leaves only the due row.
+    let now = now_unix();
+    let mut snapshot = flow_snapshot();
+    snapshot.hygiene = freshcrab::api_dto::HygieneStateDto {
+        last_run_unix: Some(now - 3600),
+        retry_after_unix: None,
+        failure_count: 0,
+        findings: vec![
+            hygiene_finding(
+                "repository",
+                "home:example",
+                "openSUSE_Leap_15.4",
+                now - 8 * 86_400,
+                "obsolete repository",
+            ),
+            hygiene_finding(
+                "package",
+                "devel:example",
+                "stale-pkg",
+                now - 86_400,
+                "long-broken and never integrated",
+            ),
+        ],
+    };
+    let config = canned_config();
+    let html = route_test(&get("/?tab=hygiene"), &snapshot, &config).body;
+    assert!(html.contains("tab=queue\" aria-current=\"page\""), "{html}");
+    for needle in [
+        "Hygiene (2)",
+        "obsolete repositories in the maintained devel and home projects",
+        "long-broken in every repository that counts",
+        "never integrated",
+        "Last sweep",
+        "7-day grace period",
+        "that window needs you",
+        "auto-fixed at the next sweep",
+        "Each sweep rechecks every finding",
+        "Enforcement: held (dry-run)",
+        "1 finding(s) in grace (needs you), 1 due (auto-fix queued)",
+        "package devel:example/stale-pkg",
+        "in grace until",
+        "needs you before then",
+        "long-broken and never integrated",
+        "repository home:example/openSUSE_Leap_15.4",
+        "due — auto-fix queued for the next sweep",
+        "obsolete repository",
+    ] {
+        assert!(html.contains(needle), "missing {needle}: {html}");
+    }
+    assert_eq!(html.matches("data-hygiene-finding").count(), 2, "{html}");
+    let section = html
+        .split("<h2>Hygiene (2)</h2>")
+        .nth(1)
+        .and_then(|rest| rest.split("</section>").next())
+        .expect("hygiene section renders");
+    assert!(
+        !section.contains("<form"),
+        "no enforcement button: {section}"
+    );
+    assert!(
+        !section.contains("<button"),
+        "no enforcement button: {section}"
+    );
+
+    // The live gate open reads as live enforcement.
+    let mut live = canned_config();
+    live.dry_run = false;
+    live.report_only = false;
+    let html = route_test(&get("/?tab=hygiene"), &snapshot, &live).body;
+    assert!(
+        html.contains("Enforcement: live (due findings are enforced at the next sweep)"),
+        "{html}"
+    );
+
+    // Recheck clears the package: it leaves the list, the
+    // due repository remains, counts follow.
+    snapshot.hygiene.last_run_unix = Some(now);
+    snapshot
+        .hygiene
+        .findings
+        .retain(|finding| finding.kind == "repository");
+    let html = route_test(&get("/?tab=hygiene"), &snapshot, &config).body;
+    assert!(html.contains("Hygiene (1)"), "{html}");
+    assert!(
+        !html.contains("stale-pkg"),
+        "cleared finding leaves: {html}"
+    );
+    assert!(
+        html.contains("0 finding(s) in grace (needs you), 1 due (auto-fix queued)"),
+        "{html}"
+    );
+}
+
+#[test]
+fn flow_hygiene_empty_unknown_and_failing_states() {
+    let now = now_unix();
+    let config = canned_config();
+
+    // Never swept: unknown, not clean, not an all-clear.
+    let mut snapshot = flow_snapshot();
+    let html = route_test(&get("/?tab=hygiene"), &snapshot, &config).body;
+    assert!(html.contains("Hygiene (0)"), "{html}");
+    assert!(
+        html.contains("No hygiene sweep has run yet — hygiene state is unknown, not clean."),
+        "{html}"
+    );
+    assert!(html.contains("not an all-clear"), "{html}");
+    assert!(!html.contains("found nothing still qualifying"), "{html}");
+
+    // Swept clean: the empty state is an all-clear.
+    snapshot.hygiene.last_run_unix = Some(now - 3600);
+    let html = route_test(&get("/?tab=hygiene"), &snapshot, &config).body;
+    assert!(
+        html.contains("No findings. The last sweep found nothing still qualifying."),
+        "{html}"
+    );
+    assert!(!html.contains("unknown, not clean"), "{html}");
+
+    // Failing sweep: failures and retry named, findings
+    // labelled as of the last completed sweep.
+    snapshot.hygiene.failure_count = 3;
+    snapshot.hygiene.retry_after_unix = Some(now + 3600);
+    snapshot.hygiene.findings = vec![hygiene_finding(
+        "package",
+        "devel:example",
+        "stale-pkg",
+        now - 86_400,
+        "long-broken and never integrated",
+    )];
+    let html = route_test(&get("/?tab=hygiene"), &snapshot, &config).body;
+    assert!(
+        html.contains("The sweep is failing: 3 consecutive failure(s)"),
+        "{html}"
+    );
+    assert!(html.contains("retry after"), "{html}");
+    assert!(
+        html.contains("Findings below are as of the last completed sweep."),
+        "{html}"
+    );
+    assert!(html.contains("package devel:example/stale-pkg"), "{html}");
 }

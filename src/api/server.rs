@@ -263,6 +263,11 @@ pub struct QueueSnapshot {
     /// on reservations.
     pub reserved_sr_slots: usize,
     pub hygiene_watched: HashSet<String>,
+    /// The hygiene sweep state beside the watched set:
+    /// last run, failure backoff, and the findings still
+    /// qualifying, so the dashboard section renders the
+    /// sweep itself, not only the package names it watches.
+    pub hygiene: crate::api_dto::HygieneStateDto,
     pub snapshot_at: u64,
     /// True when the snapshot reads the dry-run shadow fork:
     /// the namespace of the state shown, fixed at startup
@@ -288,6 +293,47 @@ pub struct QueueSnapshot {
 /// The most incoming escalations one snapshot serves: the
 /// store retains more, and `incoming_total` says so.
 pub(crate) const MAX_SERVED_INCOMING: usize = 200;
+
+/// The published hygiene state from the store: the sweep
+/// stamp, the failure backoff, and every first-seen record
+/// still standing, oldest first. Keys are
+/// `pkg:<project>/<package>` and
+/// `repo:<project>/<repository>`; a key in neither shape
+/// names no finding the section can state and is skipped,
+/// like the watched-package projection skips it.
+fn hygiene_state(queue: &Queue) -> crate::api_dto::HygieneStateDto {
+    let mut findings: Vec<crate::api_dto::HygieneFindingDto> = queue
+        .hygiene_first_seen()
+        .iter()
+        .filter_map(|(key, record)| {
+            let (kind, rest) = if let Some(rest) = key.strip_prefix("pkg:") {
+                ("package", rest)
+            } else {
+                ("repository", key.strip_prefix("repo:")?)
+            };
+            let (project, name) = rest.rsplit_once('/')?;
+            Some(crate::api_dto::HygieneFindingDto {
+                kind: kind.to_string(),
+                project: project.to_string(),
+                name: name.to_string(),
+                first_seen_unix: record.first_seen,
+                reason: record.notified_reason.clone(),
+            })
+        })
+        .collect();
+    findings.sort_by(|a, b| {
+        a.first_seen_unix
+            .cmp(&b.first_seen_unix)
+            .then_with(|| a.project.cmp(&b.project))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    crate::api_dto::HygieneStateDto {
+        last_run_unix: queue.cleanup_last_run(),
+        retry_after_unix: queue.cleanup_backoff().retry_after(),
+        failure_count: queue.cleanup_failure_count(),
+        findings,
+    }
+}
 
 impl QueueSnapshot {
     /// True when no daily-SR-cap slot is left at snapshot time:
@@ -352,6 +398,7 @@ impl QueueSnapshot {
             srs_filed_today: queue.srs_filed_on_day(day_of_epoch(budget_at)),
             reserved_sr_slots: queue.reserved_sr_slots(),
             hygiene_watched: queue.hygiene_watched_packages(),
+            hygiene: hygiene_state(queue),
             snapshot_at: now,
             shadow: queue.is_shadow(),
             incoming: {

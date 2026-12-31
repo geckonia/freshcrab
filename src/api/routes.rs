@@ -1821,7 +1821,8 @@ pub const DASHBOARD_TABS: &[(&str, &str)] = &[
 /// the query string and resolved by the renderer into the
 /// four-tab layout: held/escalated/in-progress/parked/
 /// orphaned are Queue sections, budget is Activity &
-/// budget, cycle/releaser are System sections.
+/// budget, cycle/releaser are System sections, and
+/// hygiene is a Queue section.
 pub const LEGACY_DASHBOARD_TABS: &[&str] = &[
     "budget",
     "cycle",
@@ -1831,6 +1832,7 @@ pub const LEGACY_DASHBOARD_TABS: &[&str] = &[
     "parked",
     "orphaned",
     "releaser",
+    "hygiene",
 ];
 pub const QUEUE_FILTER_VALUES: &[&str] = &[
     "updater",

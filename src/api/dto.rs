@@ -437,6 +437,18 @@ pub fn state_dto(
             srs_filed_today: snapshot.srs_filed_today,
             reserved_sr_slots: snapshot.reserved_sr_slots,
             hygiene_watched: snapshot.hygiene_watched.iter().cloned().collect(),
+            hygiene: crate::api_dto::HygieneStateDto {
+                findings: snapshot
+                    .hygiene
+                    .findings
+                    .iter()
+                    .map(|finding| crate::api_dto::HygieneFindingDto {
+                        reason: ocr::scrubbed(&finding.reason),
+                        ..finding.clone()
+                    })
+                    .collect(),
+                ..snapshot.hygiene.clone()
+            },
             snapshot_at: snapshot.snapshot_at,
             incoming: snapshot
                 .incoming
