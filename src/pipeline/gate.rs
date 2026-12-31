@@ -2942,8 +2942,8 @@ pub(crate) fn devel_project_lookup(
 /// The discovery budgets for a scoped run over `set_len` queued
 /// package names: the row cap allows ten rows per name (at least
 /// the unscoped 50), and the detail budget is eight times the row
-/// cap in total, shared across all four legs (the GitHub/GitLab
-/// legs spend 0-1 reads per row).
+/// cap in total, shared across all four legs (GitHub spends one
+/// read per uncached team ask; GitLab spends none).
 /// The budgets are derived from the queued set size, never
 /// uncapped: the reviewer-filtered list can still hold many rows
 /// per name, and fetching the detail for each of them would
