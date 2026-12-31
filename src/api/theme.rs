@@ -1148,9 +1148,11 @@ mod tests {
             "prepared dismiss form is danger-outline",
         );
         // Headerless tables draw no double top rule: the
-        // first row border is suppressed without a thead.
+        // first row border is suppressed without a thead,
+        // captioned or not (the caption sits outside the
+        // table border, so the row still abuts it).
         assert_rule(
-            "table:not(:has(> thead, > caption)) > tbody:first-of-type > tr:first-child > *, table:not(:has(> thead, > tbody)) > tfoot:first-of-type > tr:first-child > * { border-top: 0; }",
+            "table:not(:has(> thead)) > tbody:first-of-type > tr:first-child > *, table:not(:has(> thead, > tbody)) > tfoot:first-of-type > tr:first-child > * { border-top: 0; }",
             "headerless first row has no double top border",
         );
         // The neutral status pill, and no dead variant
