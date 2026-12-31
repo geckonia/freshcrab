@@ -4446,16 +4446,43 @@ fn dispatch_skips_approved_testing_filing_without_running_the_worker() {
     let path = tmp_path();
     let mut queue = Queue::open(&path).unwrap();
     let live = DryRun::new(false);
-    queue
-        .add(
-            entry("foo", UpdateKind::Routine),
-            DedupChecks::none(),
-            &live,
-        )
-        .unwrap();
+    // Proven evidence: consistent stamp proving the
+    // filing tree plus the bound daemon GO, so the
+    // approved filing is the submitter's, not a re-grade.
+    let mut proven = entry("foo", UpdateKind::Routine);
+    assert!(proven.record_gate_green_stamped(
+        std::collections::BTreeMap::from([
+            ("foo.spec".to_string(), "a".repeat(32)),
+            ("foo.changes".to_string(), "b".repeat(32)),
+        ]),
+        crate::provenance::EvidenceProvenance::Attested,
+        crate::test_support::attested_gate_checks(),
+    ));
+    assert!(
+        proven.record_gate_identity(&crate::queue::StampIdentity::obs(
+            "foo",
+            crate::test_support::TEST_SOURCE_SRCMD5,
+        ))
+    );
+    let tree = proven.gate_stamp.as_ref().expect("stamp").tree.clone();
+    assert!(
+        proven.record_gate_build_stamped("obs", crate::provenance::EvidenceProvenance::Attested)
+    );
+    assert!(proven.record_gate_review_stamped(
+        &tree[..12],
+        crate::test_support::TEST_GRADER_EVIDENCE_DIGEST,
+        crate::provenance::EvidenceProvenance::Proven,
+    ));
+    let verdict = crate::test_support::daemon_go_verdict(&proven);
+    queue.add(proven, DedupChecks::none(), &live).unwrap();
     queue.save(&live).unwrap();
+    let mut filing = pending_filing("foo");
+    filing.tree = tree.clone();
+    filing.identity =
+        crate::queue::StampIdentity::obs("foo", crate::test_support::TEST_SOURCE_SRCMD5);
+    queue.record_pending_filing("foo", filing, &live).unwrap();
     queue
-        .record_pending_filing("foo", pending_filing("foo"), &live)
+        .record_daemon_ocr_verdict_target(&Target::Factory, "foo", "", verdict, &tree, &live)
         .unwrap();
     queue.mark_testing_for("foo", "", &live).unwrap();
     let fingerprint = queue

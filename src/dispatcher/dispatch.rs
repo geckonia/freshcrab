@@ -2008,6 +2008,12 @@ impl<'a> Dispatcher<'a> {
                         .as_ref()
                         .is_some_and(|lock| lock.action_intent.is_some())
                     || standing.has_dispatch_intent()
+                    // An approved held filing re-dispatching
+                    // for its grading re-run keeps the filing
+                    // (and approval) across a transient skip:
+                    // clearing it would void the approval the
+                    // re-run exists to honour.
+                    || standing.testing_review_approved()
             });
         if !preserve {
             queue.clear_pending_filing_for_target(
