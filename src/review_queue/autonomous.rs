@@ -532,34 +532,53 @@ pub fn prepared_evidence(
     ]
 }
 
+/// What `approved_prepared` found: the standing approved
+/// preparation (or none), or a stale approval it cleared
+/// and escalated — the caller counts the escalation, never
+/// a skip, so the outcome is named rather than folded
+/// into an outer `None` every arm must remember to read
+/// as an escalation.
+pub enum ApprovedPrepared {
+    Standing(Option<Box<super::PreparedReviewAction>>),
+    Escalated,
+}
+
 /// The standing approved preparation for this act, if a
 /// human clicked it and it still binds the current
 /// fingerprint. An approved preparation whose fingerprint
 /// moved — or whose kind is not the act this arm judged,
 /// so the current classification no longer asks for the
 /// approved act — is stale: it clears and escalates, never
-/// posts and never stands silently. Outer `None` means
-/// skip this record this run.
+/// posts and never stands silently. The escalation parks
+/// on `escalation_fingerprint` (the classification
+/// fingerprint `record_is_parked` compares), which is not
+/// always the preparation's own binding fingerprint: the
+/// follow-up preparation binds the content fingerprint
+/// the grace seeded, while its escalation must park on
+/// the classification fingerprint or an unchanged
+/// approved snapshot re-opens it next cycle.
+#[allow(clippy::too_many_arguments)]
 pub fn approved_prepared(
     queue: &mut ReviewQueue,
     instance: &str,
     record: &ReviewRecord,
     kind: &str,
     fingerprint: &str,
+    escalation_fingerprint: &str,
     ocr: &str,
     dry_run: &DryRun,
-) -> Option<Option<super::PreparedReviewAction>> {
+) -> ApprovedPrepared {
     let Some(prepared) = queue
         .find(instance, &record.reference)
         .and_then(|current| current.prepared_action.clone())
     else {
-        return Some(None);
+        return ApprovedPrepared::Standing(None);
     };
     if !prepared.is_approved() || !prepared.is_executable() {
-        return Some(None);
+        return ApprovedPrepared::Standing(None);
     }
     if prepared.kind == kind && prepared.fingerprint == fingerprint {
-        return Some(Some(prepared));
+        return ApprovedPrepared::Standing(Some(Box::new(prepared)));
     }
     let stale_kind = prepared.kind.clone();
     queue.clear_prepared(
@@ -585,10 +604,10 @@ pub fn approved_prepared(
         ocr,
         "approved prepared action is stale: the snapshot moved since approval",
         "The prepared act no longer binds the current snapshot; what does a human decide?",
-        fingerprint,
+        escalation_fingerprint,
         dry_run,
     );
-    None
+    ApprovedPrepared::Escalated
 }
 
 /// Whether an already-landed act may be adopted into the
@@ -622,7 +641,13 @@ pub enum TrustCheckpoint {
 /// rechecks, authority, and budget: agent acts, audit
 /// prepares the exact body with its evidence (an approved
 /// preparation acts), human escalates. No arm reaches its
-/// transport without this returning `Act`.
+/// transport without this returning `Act`. The preparation
+/// binds `fingerprint`; a human-trust escalation parks on
+/// `escalation_fingerprint` (the classification
+/// fingerprint, see `approved_prepared`) — the two differ
+/// where the preparation binds a narrower identity than
+/// the classification, as the follow-up's content
+/// fingerprint does.
 #[allow(clippy::too_many_arguments)]
 pub fn trust_checkpoint(
     queue: &mut ReviewQueue,
@@ -631,8 +656,10 @@ pub fn trust_checkpoint(
     kind: &str,
     body: &str,
     fingerprint: &str,
+    escalation_fingerprint: &str,
     evidence: Vec<String>,
     grace: Option<(&str, u64)>,
+    approver: Option<&str>,
     approved: bool,
     trust: crate::config::TrustMode,
     ocr: &str,
@@ -658,6 +685,7 @@ pub fn trust_checkpoint(
                     grace_days: grace.map(|(_, days)| days),
                     edited: false,
                     approved_at: None,
+                    approver: approver.map(str::to_string),
                 },
             );
             let standing = queue
@@ -682,7 +710,7 @@ pub fn trust_checkpoint(
                 ocr,
                 &format!("trust.review is human: {kind} needs a human"),
                 &format!("A human must judge this {kind}; what is the decision?"),
-                fingerprint,
+                escalation_fingerprint,
                 dry_run,
             );
             TrustCheckpoint::Escalated

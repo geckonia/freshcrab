@@ -510,7 +510,7 @@ pub(crate) fn run_direct_stage(
         }
     };
     let mut review = ReviewQueue::new(queue);
-    let (acted, planned, prepared, skipped, failed) = direct_stage(
+    let (acted, planned, prepared, skipped, failed, escalated, suppressed) = direct_stage(
         stage_config,
         github,
         gitlab,
@@ -525,9 +525,9 @@ pub(crate) fn run_direct_stage(
     if let Err(e) = review.save(dry_run) {
         eprintln!("review queue: direct stage save failed: {e}");
     }
-    if acted + planned + prepared + skipped + failed > 0 {
+    if acted + planned + prepared + skipped + failed + escalated + suppressed > 0 {
         eprintln!(
-            "review queue: direct {} acted {acted}, planned {planned}, prepared {prepared}, skipped {skipped}, failed {failed}",
+            "review queue: direct {} acted {acted}, planned {planned}, prepared {prepared}, skipped {skipped}, failed {failed}, escalated {escalated}, suppressed {suppressed}",
             if request_changes {
                 "request-changes"
             } else {

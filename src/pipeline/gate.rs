@@ -1691,12 +1691,14 @@ pub fn run_pipeline_once_with_state(
     ) {
         Ok(report) => {
             eprintln!(
-                "review queue: comments posted for {} records, {} already posted, {} adopted from the server, {} planned (dry-run), {} prepared (audit), {} skipped, {} not refreshed, {} cap-stopped, {} canary-stopped, {} failed {})",
+                "review queue: comments posted for {} records, {} already posted, {} adopted from the server, {} planned (dry-run), {} prepared (audit), {} escalated, {} suppressed, {} skipped, {} not refreshed, {} cap-stopped, {} canary-stopped, {} failed {})",
                 report.posted,
                 report.skipped_unchanged,
                 report.skipped_adopted,
                 report.planned,
                 report.prepared,
+                report.escalated,
+                report.suppressed,
                 report.skipped,
                 report.skipped_not_refreshed,
                 report.cap_stopped,
@@ -1797,12 +1799,14 @@ pub fn run_pipeline_once_with_state(
     ) {
         Ok(report) => {
             eprintln!(
-                "review queue: changes requested for {} records, {} already requested, {} already changes-requested on the server, {} planned (dry-run), {} prepared (audit), {} skipped, {} not refreshed, {} cap-stopped, {} canary-stopped, {} failed {})",
+                "review queue: changes requested for {} records, {} already requested, {} already changes-requested on the server, {} planned (dry-run), {} prepared (audit), {} escalated, {} suppressed, {} skipped, {} not refreshed, {} cap-stopped, {} canary-stopped, {} failed {})",
                 report.requested,
                 report.skipped_unchanged,
                 report.skipped_already_requested,
                 report.planned,
                 report.prepared,
+                report.escalated,
+                report.suppressed,
                 report.skipped,
                 report.skipped_not_refreshed,
                 report.cap_stopped,

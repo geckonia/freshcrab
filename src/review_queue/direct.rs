@@ -4,14 +4,14 @@
 //! `crate::review_queue::` spelling.
 
 use super::{
-    ActionBudget, AuthorSignal, BuildSignal, CanaryAction, CheckEntry, DiffSignal, GateHit,
-    LockFlow, LockOutcome, PackageSignal, PreparedReviewActionScope, ReviewActionKind,
-    ReviewBinding, ReviewEntry, ReviewQueue, ReviewRecord, ReviewSignal, Ruleset, ServerSignal,
-    SignalSnapshot, TrustCheckpoint, ValidatorSignal, adoption_may_record, apply_autonomous_gate,
-    approved_prepared, audit_autonomous_act, budget_evidence, check_body_size, check_comment_body,
-    classification_fingerprint, classify, escalate_autonomous, finish_prepared_after_act,
-    prepared_evidence, reference_target_number, triage_comment_body, trust_checkpoint,
-    with_record_lock,
+    ActionBudget, ApprovedPrepared, AuthorSignal, BuildSignal, CanaryAction, CheckEntry,
+    DiffSignal, GateHit, LockFlow, LockOutcome, PackageSignal, PreparedReviewActionScope,
+    ReviewActionKind, ReviewBinding, ReviewEntry, ReviewQueue, ReviewRecord, ReviewSignal, Ruleset,
+    ServerSignal, SignalSnapshot, TrustCheckpoint, ValidatorSignal, adoption_may_record,
+    apply_autonomous_gate, approved_prepared, audit_autonomous_act, budget_evidence,
+    check_body_size, check_comment_body, classification_fingerprint, classify, escalate_autonomous,
+    finish_prepared_after_act, prepared_evidence, reference_target_number, triage_comment_body,
+    trust_checkpoint, with_record_lock,
 };
 use crate::config::Config;
 use crate::dry_run::DryRun;
@@ -636,7 +636,9 @@ pub fn verify_direct_canaries(
 /// on GitHub/GitLab records through the same gate, caps,
 /// dedup, canary, authority, escalation, and audit as the
 /// OBS/Gitea arms. Returns (acted, planned, prepared,
-/// skipped, failed).
+/// skipped, failed, escalated, suppressed): an escalation
+/// or a dismissed-preparation suppression counts apart
+/// from a skip, like the OBS/Gitea stage reports.
 #[allow(clippy::too_many_arguments)]
 pub fn direct_stage(
     config: &Config,
@@ -649,7 +651,7 @@ pub fn direct_stage(
     freshness: Option<&str>,
     now: u64,
     request_changes: bool,
-) -> (usize, usize, usize, usize, usize) {
+) -> (usize, usize, usize, usize, usize, usize, usize) {
     let action = if request_changes {
         "request-changes"
     } else {
@@ -671,6 +673,8 @@ pub fn direct_stage(
     let mut prepared = 0usize;
     let mut skipped = 0usize;
     let mut failed = 0usize;
+    let mut escalated = 0usize;
+    let mut suppressed = 0usize;
     for arm in direct_arms(github, gitlab) {
         if crate::error::auth_rejection_noted() {
             break;
@@ -770,12 +774,13 @@ pub fn direct_stage(
                 record,
                 action,
                 &fingerprint,
+                &fingerprint,
                 ocr,
                 dry_run,
             ) {
-                Some(approved) => approved,
-                None => {
-                    skipped += 1;
+                ApprovedPrepared::Standing(approved) => approved,
+                ApprovedPrepared::Escalated => {
+                    escalated += 1;
                     continue;
                 }
             };
@@ -964,6 +969,7 @@ pub fn direct_stage(
                         action,
                         &body,
                         &fingerprint,
+                        &fingerprint,
                         prepared_evidence(
                             record,
                             &snapshot,
@@ -972,6 +978,7 @@ pub fn direct_stage(
                             &format!("acting identity {acting}; head {}", record.head),
                             &budget_evidence(budget, kind, config, queue),
                         ),
+                        None,
                         None,
                         approved.is_some(),
                         config.trust.review,
@@ -983,8 +990,12 @@ pub fn direct_stage(
                             prepared += 1;
                             return LockFlow::Next;
                         }
-                        TrustCheckpoint::Escalated | TrustCheckpoint::Suppressed => {
-                            skipped += 1;
+                        TrustCheckpoint::Escalated => {
+                            escalated += 1;
+                            return LockFlow::Next;
+                        }
+                        TrustCheckpoint::Suppressed => {
+                            suppressed += 1;
                             return LockFlow::Next;
                         }
                     }
@@ -1074,5 +1085,7 @@ pub fn direct_stage(
             }
         }
     }
-    (acted, planned, prepared, skipped, failed)
+    (
+        acted, planned, prepared, skipped, failed, escalated, suppressed,
+    )
 }

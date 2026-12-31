@@ -1318,6 +1318,7 @@ impl<'a> ReviewQueue<'a> {
                         grace_days: None,
                         edited: false,
                         approved_at: None,
+                        approver: None,
                     });
                 self.notifier.notify(&event);
                 if let Some(recommendation) = recommendation {
@@ -1621,12 +1622,23 @@ impl<'a> ReviewQueue<'a> {
                 existing.escalation_question = None;
                 existing.escalation_fingerprint = None;
                 existing.escalation_revision = None;
-                if existing
+                // Capture before clearing, like the
+                // binding-change path: dropping the standing
+                // escalation recommendation is named in the
+                // audit trail, with its approval state.
+                let dropped_prepared = existing
                     .prepared_action
                     .as_ref()
-                    .is_some_and(|prepared| prepared.kind == "escalation")
-                {
+                    .filter(|prepared| prepared.kind == "escalation")
+                    .map(|prepared| (prepared.kind.clone(), prepared.is_approved()));
+                if dropped_prepared.is_some() {
                     existing.prepared_action = None;
+                }
+                if let Some((kind, approved)) = dropped_prepared {
+                    existing.audit_log.push(format!(
+                        "{now}: escalation cleared; {}prepared {kind} dropped (server state changed)",
+                        if approved { "approved " } else { "" }
+                    ));
                 }
                 // The escalation is void because the server state
                 // changed, so the reopened record starts a fresh
@@ -2494,6 +2506,15 @@ impl<'a> ReviewQueue<'a> {
         match self.position(instance, reference) {
             Some(i) => {
                 let existing = &mut self.records[i];
+                // Capture before clearing, like the
+                // binding-change path: a terminal decision
+                // cancelling a standing preparation — above
+                // all an approved one — is named in the audit
+                // trail, never discarded silently.
+                let dropped_prepared = existing
+                    .prepared_action
+                    .as_ref()
+                    .map(|prepared| (prepared.kind.clone(), prepared.is_approved()));
                 existing.human_decision = Some(decision.to_string());
                 existing.human_decision_at = Some(now.clone());
                 existing.status = "terminal".to_string();
@@ -2503,6 +2524,12 @@ impl<'a> ReviewQueue<'a> {
                 existing.grace_fingerprint = None;
                 existing.grace_started = None;
                 existing.prepared_action = None;
+                if let Some((kind, approved)) = dropped_prepared {
+                    existing.audit_log.push(format!(
+                        "{now}: human decision {decision}; {}prepared {kind} cancelled",
+                        if approved { "approved " } else { "" }
+                    ));
+                }
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
                 Ok(true)

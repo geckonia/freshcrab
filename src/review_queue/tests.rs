@@ -42583,7 +42583,7 @@ fn direct_github_checks_failed_requests_changes_once() {
     assert_eq!(record.matched_rule.as_deref(), Some("checks-failed"));
     let ruleset = shipped_ruleset();
     let budget = ActionBudget::for_tests();
-    let (acted, planned, _prepared, _skipped, failed) = direct_stage(
+    let (acted, planned, _prepared, _skipped, failed, _, _) = direct_stage(
         &test_config(),
         std::slice::from_ref(&source),
         &[],
@@ -42607,7 +42607,7 @@ fn direct_github_checks_failed_requests_changes_once() {
             .any(|e| e.contains("autonomous act mode=live forge=github"))
     );
     // Rerun dedups: no second post.
-    let (acted, _, _, _, _) = direct_stage(
+    let (acted, _, _, _, _, _, _) = direct_stage(
         &test_config(),
         std::slice::from_ref(&source),
         &[],
@@ -42677,7 +42677,7 @@ fn trust_audit_direct_prepares_then_approved_click_posts_exact_body_once() {
     let ruleset = shipped_ruleset();
     let budget = ActionBudget::for_tests();
     let mut queue = ReviewQueue::new(&mut store);
-    let (acted, planned, prepared, _skipped, failed) = direct_stage(
+    let (acted, planned, prepared, _skipped, failed, _, _) = direct_stage(
         &config,
         std::slice::from_ref(&source),
         &[],
@@ -42733,7 +42733,7 @@ fn trust_audit_direct_prepares_then_approved_click_posts_exact_body_once() {
             .unwrap(),
         Some(false)
     );
-    let (acted, _planned, prepared, _skipped, failed) = direct_stage(
+    let (acted, _planned, prepared, _skipped, failed, _, _) = direct_stage(
         &config,
         std::slice::from_ref(&source),
         &[],
@@ -42765,7 +42765,7 @@ fn trust_audit_direct_prepares_then_approved_click_posts_exact_body_once() {
         record.audit_log
     );
     // Rerun dedups: no second post.
-    let (acted, _, _, _, _) = direct_stage(
+    let (acted, _, _, _, _, _, _) = direct_stage(
         &config,
         std::slice::from_ref(&source),
         &[],
@@ -42793,7 +42793,7 @@ fn trust_audit_dismiss_suppresses_reprepare_and_human_escalates() {
     let ruleset = shipped_ruleset();
     let budget = ActionBudget::for_tests();
     let mut queue = ReviewQueue::new(&mut store);
-    let (_, _, prepared, _, _) = direct_stage(
+    let (_, _, prepared, _, _, _, _) = direct_stage(
         &config,
         std::slice::from_ref(&source),
         &[],
@@ -42820,7 +42820,7 @@ fn trust_audit_dismiss_suppresses_reprepare_and_human_escalates() {
             .unwrap(),
         Some(true)
     );
-    let (acted, _, prepared, _, _) = direct_stage(
+    let (acted, _, prepared, _, _, _, _) = direct_stage(
         &config,
         std::slice::from_ref(&source),
         &[],
@@ -42840,7 +42840,7 @@ fn trust_audit_dismiss_suppresses_reprepare_and_human_escalates() {
     assert!(http.posted_json().is_empty());
     // Human trust escalates instead of acting.
     config.trust.review = crate::config::TrustMode::Human;
-    let (acted, _, prepared, _, _) = direct_stage(
+    let (acted, _, prepared, _, _, escalated, _) = direct_stage(
         &config,
         std::slice::from_ref(&source),
         &[],
@@ -42853,6 +42853,7 @@ fn trust_audit_dismiss_suppresses_reprepare_and_human_escalates() {
         true,
     );
     assert_eq!((acted, prepared), (0, 0));
+    assert_eq!(escalated, 1, "the escalation counts apart from a skip");
     assert!(http.posted_json().is_empty());
     let record = queue.find("github.com", "github:owner/foo#7").unwrap();
     assert_eq!(record.status, "escalated");
@@ -42881,6 +42882,7 @@ fn trust_prepared(kind: &str, fingerprint: &str, state: &str) -> PreparedReviewA
         grace_days: None,
         edited: false,
         approved_at: None,
+        approver: None,
     }
 }
 
@@ -43018,10 +43020,14 @@ fn trust_prepare_superseding_approved_is_audited_and_kind_mismatch_is_stale() {
         &record,
         "request-changes",
         "fp-3",
+        "fp-3",
         "go",
         &live(),
     );
-    assert!(outcome.is_none(), "the arm skips this record");
+    assert!(
+        matches!(outcome, ApprovedPrepared::Escalated),
+        "the stale approval escalates; the arm counts the escalation"
+    );
     let record = queue.find("default", "obs:7").unwrap();
     assert!(
         record
@@ -43098,6 +43104,354 @@ fn trust_decide_audit_prepares_escalation_evidence_without_review_audit() {
 }
 
 #[test]
+fn trust_human_follow_up_escalation_parks_on_classification_fingerprint() {
+    // Human trust escalates the follow-up: the escalation
+    // parks on the classification fingerprint (approval
+    // included), not the content fingerprint the grace
+    // seeded, so an unchanged approved snapshot stays
+    // parked instead of re-opening the escalation next
+    // cycle.
+    let path = tmp_path("trust-human-follow-up-park");
+    let live_run = live();
+    follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+    let ruleset = shipped_ruleset();
+    let source = with_guard_answers(FakeSource::new(vec![]))
+        .with_show(
+            "obs:123",
+            Ok(obs_pr_with_reviews(vec![review_opinion_at(
+                "user alice",
+                OpinionState::Approved,
+                FOLLOW_UP_APPROVED_AT,
+            )])),
+        )
+        .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+    let http = FakeHttpClient::new();
+    let mut config = test_config();
+    config.trust.review = crate::config::TrustMode::Human;
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    let report = follow_up_trivial_on(
+        &source,
+        PullRequestBackend::Obs,
+        &test_instance(),
+        &mut queue,
+        &config,
+        FOLLOW_UP_NOW,
+        &live_run,
+        &ruleset,
+        &ActionBudget::for_tests(),
+        None,
+        &http,
+    );
+    assert_eq!(report.escalated, 1);
+    assert_eq!(report.followed_up, 0);
+    let record = queue.find("default", "obs:123").unwrap().clone();
+    assert_eq!(record.status, "escalated");
+    assert_eq!(
+        record.escalation_fingerprint.as_deref(),
+        Some(
+            classification_fingerprint(
+                &ruleset.version,
+                &graded_trivial_snapshot(),
+                &Some(fake_pr_binding()),
+            )
+            .as_str()
+        ),
+        "the escalation parks on the classification fingerprint"
+    );
+    assert_ne!(
+        record.escalation_fingerprint.as_deref(),
+        Some(follow_up_fingerprint().as_str()),
+        "not the content fingerprint the grace seeded"
+    );
+    assert!(
+        record_is_parked(&record, &ruleset.version),
+        "the unchanged snapshot stays parked"
+    );
+    let escalations = record
+        .audit_log
+        .iter()
+        .filter(|line| line.contains("autonomous escalation"))
+        .count();
+    // Second cycle over the unchanged snapshot: no fresh
+    // escalation, no re-notification audit.
+    let report = follow_up_trivial_on(
+        &source,
+        PullRequestBackend::Obs,
+        &test_instance(),
+        &mut queue,
+        &config,
+        FOLLOW_UP_NOW,
+        &live_run,
+        &ruleset,
+        &ActionBudget::for_tests(),
+        None,
+        &http,
+    );
+    assert_eq!(report.escalated, 0);
+    let record = queue.find("default", "obs:123").unwrap();
+    assert_eq!(
+        record
+            .audit_log
+            .iter()
+            .filter(|line| line.contains("autonomous escalation"))
+            .count(),
+        escalations,
+        "the parked escalation does not re-open"
+    );
+    queue.save(&live_run).unwrap();
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
+fn trust_follow_up_approver_replaced_invalidates_preparation() {
+    // A preparation naming approver alice never executes on
+    // bob's authority: the approved body clears and
+    // escalates, and no approval evidence records bob for a
+    // write that never landed. A pending preparation naming
+    // alice clears and re-prepares naming bob instead of
+    // standing stale for the human to click.
+    for state in ["approved", "pending"] {
+        let path = tmp_path(&format!("trust-follow-up-approver-{state}"));
+        let dry_run = dry();
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let ruleset = shipped_ruleset();
+        let source = with_guard_answers(FakeSource::new(vec![]))
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion_at(
+                    "user bob",
+                    OpinionState::Approved,
+                    FOLLOW_UP_APPROVED_AT,
+                )])),
+            )
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut config = test_config();
+        config.trust.review = crate::config::TrustMode::Audit;
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut prepared = trust_prepared("follow-up", &follow_up_fingerprint(), state);
+        prepared.body =
+            "Apply the approved trivial fix for obs:123 (approved by user alice)".to_string();
+        prepared.approver = Some("user alice".to_string());
+        assert!(queue.prepare_action("default", "obs:123", prepared));
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &config,
+            FOLLOW_UP_NOW,
+            &dry_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        let record = queue.find("default", "obs:123").unwrap();
+        assert!(
+            record.approval_approver.is_none(),
+            "{state}: no approval evidence for a write that never landed"
+        );
+        if state == "approved" {
+            assert_eq!(report.escalated, 1, "{state}");
+            assert_eq!(report.planned, 0, "{state}: the stale body never executes");
+            assert_eq!(report.followed_up, 0, "{state}");
+            assert_eq!(record.status, "escalated", "{state}");
+            assert!(
+                record
+                    .audit_log
+                    .iter()
+                    .any(|line| line.contains("approver changed since approval")),
+                "{state}: the stale refusal is audited: {:?}",
+                record.audit_log
+            );
+        } else {
+            assert_eq!(report.prepared, 1, "{state}: a fresh preparation stands");
+            let standing = record.prepared_action.as_ref().expect("prepared");
+            assert_eq!(standing.approver.as_deref(), Some("user bob"), "{state}");
+            assert!(
+                standing.body.contains("approved by user bob"),
+                "{state}: the fresh body names the authorizing approver: {}",
+                standing.body
+            );
+        }
+        queue.save(&dry_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+}
+
+#[test]
+fn trust_stale_approved_preparation_counts_escalated_in_both_stages() {
+    // A stale approved preparation clears and escalates in
+    // the accept stage and the follow-up stage alike: both
+    // reports count the escalation, never a skip.
+    let path = tmp_path("trust-stale-accept-counter");
+    let live_run = live();
+    accept_queue(&path);
+    let ruleset = shipped_ruleset();
+    let source = with_guard_answers(FakeSource::new(vec![]))
+        .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+        .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+        .with_project_maintainers("devel:foo", Ok(vec![]));
+    let mut config = test_config();
+    config.trust.review = crate::config::TrustMode::Audit;
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    assert!(queue.prepare_action(
+        "default",
+        "obs:123",
+        trust_prepared("accept-trivial", "moved-fingerprint", "approved"),
+    ));
+    let report = accept_trivial_on(
+        &source,
+        PullRequestBackend::Obs,
+        &test_instance(),
+        &mut queue,
+        &config,
+        1000,
+        &live_run,
+        &ruleset,
+        &ActionBudget::for_tests(),
+        None,
+    );
+    assert_eq!(report.escalated, 1, "accept stage counts the escalation");
+    assert_eq!(report.skipped_other, 0, "accept stage counts no skip");
+    queue.save(&live_run).unwrap();
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+
+    let path = tmp_path("trust-stale-follow-up-counter");
+    follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+    let source = with_guard_answers(FakeSource::new(vec![]))
+        .with_show(
+            "obs:123",
+            Ok(obs_pr_with_reviews(vec![review_opinion_at(
+                "user alice",
+                OpinionState::Approved,
+                FOLLOW_UP_APPROVED_AT,
+            )])),
+        )
+        .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+    let http = FakeHttpClient::new();
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    assert!(queue.prepare_action(
+        "default",
+        "obs:123",
+        trust_prepared("follow-up", "moved-fingerprint", "approved"),
+    ));
+    let report = follow_up_trivial_on(
+        &source,
+        PullRequestBackend::Obs,
+        &test_instance(),
+        &mut queue,
+        &config,
+        FOLLOW_UP_NOW,
+        &live_run,
+        &ruleset,
+        &ActionBudget::for_tests(),
+        None,
+        &http,
+    );
+    assert_eq!(report.escalated, 1, "follow-up stage counts the escalation");
+    assert_eq!(report.skipped_other, 0, "follow-up stage counts no skip");
+    // The stale follow-up escalation also parks on the
+    // classification fingerprint, not the grace content
+    // fingerprint.
+    let record = queue.find("default", "obs:123").unwrap();
+    assert_eq!(
+        record.escalation_fingerprint.as_deref(),
+        Some(
+            classification_fingerprint(
+                &ruleset.version,
+                &graded_trivial_snapshot(),
+                &Some(fake_pr_binding()),
+            )
+            .as_str()
+        )
+    );
+    queue.save(&live_run).unwrap();
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
+fn trust_terminal_decision_audits_cancelled_approved_preparation() {
+    // A terminal human decision clearing an approved
+    // preparation names the cancellation in the audit log,
+    // like the binding-change path; clearing an escalation
+    // recommendation audits its drop the same way.
+    let path = tmp_path("trust-terminal-audit");
+    let mut store = trust_record_queue(&path);
+    let mut queue = ReviewQueue::new(&mut store);
+    assert!(queue.prepare_action(
+        "default",
+        "obs:7",
+        trust_prepared("comment", "fp-1", "approved"),
+    ));
+    assert!(
+        queue
+            .record_human_decision("default", "obs:7", "dismissed")
+            .unwrap()
+    );
+    let record = queue.find("default", "obs:7").unwrap();
+    assert_eq!(record.status, "terminal");
+    assert!(record.prepared_action.is_none());
+    assert!(
+        record.audit_log.iter().any(|line| {
+            line.contains("human decision dismissed")
+                && line.contains("approved prepared comment cancelled")
+        }),
+        "the cancelled approval is audited: {:?}",
+        record.audit_log
+    );
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+
+    let path = tmp_path("trust-clear-escalation-audit");
+    let mut store = trust_record_queue(&path);
+    store.set_trust(crate::config::TrustSettings {
+        review: crate::config::TrustMode::Audit,
+        ..Default::default()
+    });
+    let mut queue = ReviewQueue::new(&mut store);
+    assert!(queue.escalate(
+        "default",
+        "obs:7",
+        "needs a human",
+        Some("what does a human decide?"),
+        "fp-1",
+    ));
+    assert!(
+        queue
+            .find("default", "obs:7")
+            .unwrap()
+            .prepared_action
+            .as_ref()
+            .is_some_and(|prepared| prepared.kind == "escalation"),
+        "the recommendation stands before the clear"
+    );
+    assert!(queue.clear_escalation("default", "obs:7"));
+    let record = queue.find("default", "obs:7").unwrap();
+    assert!(record.prepared_action.is_none());
+    assert!(
+        record
+            .audit_log
+            .iter()
+            .any(|line| line.contains("escalation cleared")
+                && line.contains("prepared escalation dropped")),
+        "the dropped recommendation is audited: {:?}",
+        record.audit_log
+    );
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
 fn direct_gitlab_pipeline_failed_requests_changes() {
     let path = tmp_path("direct-gitlab");
     let live_run = live();
@@ -43156,7 +43510,7 @@ fn direct_gitlab_pipeline_failed_requests_changes() {
     )
     .unwrap();
     let mut queue = ReviewQueue::new(&mut store);
-    let (acted, _, _, _, failed) = direct_stage(
+    let (acted, _, _, _, failed, _, _) = direct_stage(
         &test_config(),
         &[],
         std::slice::from_ref(&source),
@@ -43492,7 +43846,7 @@ fn direct_stage_skips_escalated_records() {
     queue.records[i].escalation_reason = Some("human owns it".to_string());
     queue.records[i].escalation_revision = Some("rev-1".to_string());
     for _ in 0..2 {
-        let (acted, _, _, _, failed) = direct_stage(
+        let (acted, _, _, _, failed, _, _) = direct_stage(
             &test_config(),
             std::slice::from_ref(&source),
             &[],
@@ -43545,7 +43899,7 @@ fn direct_stage_self_authored_escalates_once_with_audit() {
     let mut queue = ReviewQueue::new(&mut store);
     let mut revision = None;
     for run in 0..2 {
-        let (acted, _, _, _, _) = direct_stage(
+        let (acted, _, _, _, _, _, _) = direct_stage(
             &test_config(),
             std::slice::from_ref(&source),
             &[],
@@ -43635,7 +43989,7 @@ fn direct_stage_joined_canary_verifies_gitlab_before_github_acts() {
         });
     }
     queue.upsert(gitlab_record);
-    let (acted, _, _, _, failed) = direct_stage(
+    let (acted, _, _, _, failed, _, _) = direct_stage(
         &test_config(),
         std::slice::from_ref(&github),
         std::slice::from_ref(&gitlab),
@@ -43680,7 +44034,7 @@ fn direct_canary_auth_rejection_is_noted_and_not_represented() {
         .iter()
         .filter(|url| url.as_str() == "https://api.github.com/user")
         .count();
-    let (acted, _, _, _, _) = direct_stage(
+    let (acted, _, _, _, _, _, _) = direct_stage(
         &test_config(),
         std::slice::from_ref(&source),
         &[],
