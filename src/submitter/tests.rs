@@ -2,6 +2,7 @@ use super::changes::{
     forward_ownership, set_submitter_retry, strip_proven_dead_package_maintainers,
 };
 use super::filing::{exit_testing_hold, record_direct_filed};
+use super::forward::is_open_maintenance_incident_duplicate;
 use super::*;
 use crate::obs_gateway::FakeObsGateway;
 use crate::queue::{DedupChecks, HandoffDecision, HandoffKind, HandoffProgress, HandoffRecord};
@@ -5366,6 +5367,31 @@ fn foreign_open_forward_matcher_reads_context() {
         "an open submit request already exists for the same hop",
     );
     assert!(!is_foreign_open_forward(&other_kind));
+}
+
+#[test]
+fn open_maintenance_incident_duplicate_matcher_reads_context() {
+    // The maintenance-incident dedup refusal is the
+    // AlreadyExists kind AND the incident guard wording in
+    // the context: the OBS arm passes every error from the
+    // whole filing call to this matcher, so either leg alone
+    // must not read as an existing incident.
+    let incident = GeectlError::new(
+        ErrorKind::AlreadyExists,
+        "an open maintenance_incident request already targets foo; not filing a duplicate",
+    );
+    assert!(is_open_maintenance_incident_duplicate(&incident));
+    // A generic 409 with no incident wording is a retryable
+    // failure, not an existing incident.
+    let generic = GeectlError::new(ErrorKind::AlreadyExists, "quota exceeded");
+    assert!(!is_open_maintenance_incident_duplicate(&generic));
+    // The incident wording under another kind is not the
+    // dedup refusal either.
+    let other_kind = GeectlError::new(
+        ErrorKind::InvalidInput,
+        "an open maintenance_incident request already targets foo; not filing a duplicate",
+    );
+    assert!(!is_open_maintenance_incident_duplicate(&other_kind));
 }
 
 #[test]
