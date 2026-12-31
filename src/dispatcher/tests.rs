@@ -2229,6 +2229,188 @@ fn dispatch_live_parked_workers_count_reviewer_weight() {
 }
 
 #[test]
+fn dispatch_without_recovery_reports_only_final_progress() {
+    // No stranded in_progress entry recovered: progress
+    // reports once for the empty dispatch; the recovery
+    // report must not add another.
+    let dir = observer_dir();
+    let path = dir.path().join("queue.json");
+    let live = DryRun::new(false);
+    let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+    let reports = Arc::new(Mutex::new(0usize));
+    let reports_hook = Arc::clone(&reports);
+    queue.on_progress = Some(Box::new(move |_queue, _progress| {
+        *reports_hook.lock().unwrap() += 1;
+    }));
+    let cfg = config(2, Some(20));
+    let gate = allow_gate();
+    let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+    let report = dispatcher.dispatch(&mut queue, None).unwrap();
+    assert_eq!(report.dispatched, 0);
+    assert_eq!(*reports.lock().unwrap(), 1);
+}
+
+#[test]
+fn dispatch_dry_run_leaves_terminal_residue_standing() {
+    // Terminal-residue reconciliation runs live on the real
+    // store only: a dry-run preview leaves the escalated
+    // entry's spawn standing instead of resolving it.
+    let dir = observer_dir();
+    let path = dir.path().join("queue.json");
+    let live = DryRun::new(false);
+    let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+    let mut held = entry("held", UpdateKind::Routine);
+    held.status = "escalated".to_string();
+    held.spawn_record = Some(SpawnRecord::new("run-0", "c0", "c0", "/srv/work/run-0"));
+    queue.add(held, DedupChecks::none(), &live).unwrap();
+    queue.save(&live).unwrap();
+    drop(queue);
+    let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+    let dry = DryRun::new(true);
+    // A preview must not stop the possible orphan either:
+    // reconciliation resolving it would call stop_spawn.
+    struct CountingStopWorker(Arc<Mutex<usize>>);
+    impl WorkerRunner for CountingStopWorker {
+        fn run(&self, _entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+            panic!("no fresh dispatch in this preview");
+        }
+        fn stop_spawn(&self, _spawn: &SpawnRecord) -> bool {
+            *self.0.lock().unwrap() += 1;
+            true
+        }
+        fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+            None
+        }
+    }
+    let stops = Arc::new(Mutex::new(0usize));
+    let worker = CountingStopWorker(Arc::clone(&stops));
+    let cfg = config(2, Some(20));
+    let gate = allow_gate();
+    let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate);
+    let report = dispatcher.dispatch(&mut queue, None).unwrap();
+    assert_eq!(report.escalated, 0, "{:?}", report.outcomes);
+    assert_eq!(
+        *stops.lock().unwrap(),
+        0,
+        "dry-run stopped terminal residue"
+    );
+    assert!(
+        queue.find("held").unwrap().spawn_record.is_some(),
+        "dry-run reconciled terminal residue"
+    );
+}
+
+#[test]
+fn dispatch_dry_run_guard_residue_is_ordinary_preview_candidate() {
+    // The guard arm runs live on the real store only: in a
+    // dry-run preview a pending spawn residue gets no guard
+    // evaluation beside the batch.
+    let dir = observer_dir();
+    let path = dir.path().join("queue.json");
+    let live = DryRun::new(false);
+    let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+    let mut held = entry("held", UpdateKind::Routine);
+    held.spawn_record = Some(SpawnRecord::new("run-0", "c0", "c0", "/srv/work/run-0"));
+    queue.add(held, DedupChecks::none(), &live).unwrap();
+    for pkg in ["a", "b", "c"] {
+        queue
+            .add(entry(pkg, UpdateKind::Routine), DedupChecks::none(), &live)
+            .unwrap();
+    }
+    queue.save(&live).unwrap();
+    drop(queue);
+    let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+    let dry = DryRun::new(true);
+    let gateway = gateway_for_foo("1.9", false);
+    let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
+    let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+    // Concurrency 1 is already held by the residue worker,
+    // so the preview batch is empty: no guard evaluation
+    // rides beside it in dry-run.
+    let cfg = config(1, Some(20));
+    let gate = allow_gate();
+    let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate);
+    let report = dispatcher.dispatch(&mut queue, None).unwrap();
+    assert_eq!(report.dispatched, 0, "{:?}", report.outcomes);
+    assert!(
+        report.outcomes.is_empty(),
+        "dry-run guard-evaluated residue: {:?}",
+        report.outcomes
+    );
+    assert_eq!(queue.find("held").unwrap().status, "pending");
+}
+
+#[test]
+fn dispatch_parked_worker_batch_divides_by_reviewer_weight() {
+    // One unresolved worker beside fresh capacity: the fresh
+    // batch is what remains of concurrency after the parked
+    // worker's reviewer-weighted slots, divided by the same
+    // weight. Concurrency 6, one parked worker at weight 2:
+    // (6 - 2) / 2 = 2 fresh parks, not the whole tail.
+    let dir = observer_dir();
+    let path = dir.path().join("queue.json");
+    let live = DryRun::new(false);
+    let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+    let mut held = entry("held", UpdateKind::Routine);
+    held.spawn_record = Some(SpawnRecord::new("run-0", "c0", "c0", "/srv/work/run-0"));
+    queue.add(held, DedupChecks::none(), &live).unwrap();
+    for pkg in ["a", "b", "c", "d"] {
+        queue
+            .add(entry(pkg, UpdateKind::Routine), DedupChecks::none(), &live)
+            .unwrap();
+    }
+    queue.save(&live).unwrap();
+    drop(queue);
+    let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+    let cfg = Config {
+        review_comment_stage: true,
+        ..config(6, None)
+    };
+    let gate = allow_gate();
+    let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+    let report = dispatcher.dispatch(&mut queue, None).unwrap();
+    assert_eq!(report.parked, 2, "{:?}", report.outcomes);
+    assert_eq!(report.escalated, 1, "{:?}", report.outcomes);
+}
+
+#[test]
+fn each_reviewer_stage_alone_counts_two_concurrency_slots() {
+    // Any one reviewer stage on its own doubles the slot
+    // weight: concurrency 4 dispatches 2 of 3, whichever
+    // stage is enabled.
+    for stage in ["comment", "request-changes", "accept"] {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        for pkg in ["a", "b", "c"] {
+            queue
+                .add(entry(pkg, UpdateKind::Routine), DedupChecks::none(), &live)
+                .unwrap();
+        }
+        queue.save(&live).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for_foo("1.9", false);
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let mut cfg = config(4, Some(20));
+        match stage {
+            "comment" => cfg.review_comment_stage = true,
+            "request-changes" => cfg.review_request_changes_stage = true,
+            _ => cfg.review_accept_stage = true,
+        }
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.dispatched, 2, "{stage}");
+        assert_eq!(report.planned, 2, "{stage}");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+}
+
+#[test]
 fn dispatch_terminal_spawn_holds_a_concurrency_slot_until_resolved() {
     // An escalated entry with an unfinished spawn is an
     // unresolved worker: while resolution cannot confirm
