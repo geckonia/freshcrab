@@ -420,6 +420,7 @@ def check_reorder(browser, fixtures, width, zoom, control):
 def check_tabs(browser, fixtures):
     for tab in (
         "needs-you",
+        "needs-you-warning",
         "queue",
         "filtered",
         "cycle",
@@ -430,7 +431,13 @@ def check_tabs(browser, fixtures):
         "parked",
         "orphaned",
     ):
-        query = "tab=queue&progress=1" if tab == "filtered" else f"tab={tab}"
+        query = (
+            "tab=queue&progress=1"
+            if tab == "filtered"
+            else "tab=needs-you"
+            if tab == "needs-you-warning"
+            else f"tab={tab}"
+        )
         page = browser.new_page()
         page.clock.install(time="2026-12-16T12:00:00Z")
         page.clock.pause_at("2026-12-16T12:00:10Z")
@@ -453,11 +460,17 @@ def check_tabs(browser, fixtures):
             "orphaned": "queue",
             "budget": "activity",
             "cycle": "system",
+            "needs-you-warning": "needs-you",
         }.get(tab, tab)
-        # The operator-warnings banner is its own section;
-        # the tab section is the one named by the tab.
+        # The operator-warnings banner is its own section
+        # without an id; scope to tab sections so its
+        # presence cannot trip strict-mode locators.
+        if tab == "needs-you-warning":
+            assert page.locator(
+                'main > section[aria-label="Operator warnings"]'
+            ).count() == 1
         assert page.locator(f"main > section#{selected}").count() == 1
-        assert page.locator("main > section").get_attribute("id") == selected
+        assert page.locator("main > section[id]").get_attribute("id") == selected
         before = page.locator("main > p").all_text_contents()
         assert before
         body_text = page.locator("body").inner_text()
@@ -596,6 +609,9 @@ def check_prepared_form(browser, fixtures):
         page.goto("http://fixture/item?kind=review&ref=obs:1")
         form = page.locator("form[data-prepared]").first
         textarea = form.locator("textarea[name=body]")
+        # The e shortcut focuses the prepared-body editor.
+        page.keyboard.press("e")
+        expect(textarea).to_be_focused()
         if body is not None:
             textarea.fill(body)
         # Wait for the prepared-action POST itself: the UI

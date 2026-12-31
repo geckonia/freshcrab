@@ -1710,11 +1710,14 @@ pub(crate) fn handle_prepared_action(
     })
 }
 
-/// One item on the item page: an updater entry or a review
-/// record, borrowed from the snapshot.
+/// One item on the item page: an updater entry, a review
+/// record, or an incoming escalation, borrowed from the
+/// snapshot. One lookup for every kind — no parallel
+/// per-kind item API beside it.
 pub enum Item<'a> {
     Updater(&'a QueueEntry),
     Reviewer(&'a ReviewRecord),
+    Incoming(&'a crate::review_queue::IncomingEscalation),
 }
 
 /// Why an item lookup failed: a malformed query, or a query that
@@ -1746,15 +1749,19 @@ pub fn updater_by_identity<'a>(
 }
 
 /// Find the item an `/item` or `/api/item` query names:
-/// `kind=updater&package=<package>&instance=<instance>` or
-/// `kind=review&ref=<reference>&instance=<instance>`. `Ok(None)`
+/// `kind=updater&package=<package>&instance=<instance>`,
+/// `kind=review&ref=<reference>&instance=<instance>`, or
+/// `kind=incoming&key=<dedupe key>&instance=<instance>`
+/// (`ref` also names an incoming escalation, since several
+/// findings share one reference and the key is the precise
+/// name). `Ok(None)`
 /// is a well-formed query naming nothing (404);
 /// `Err(ItemLookupError::BadRequest)` is a missing or unknown
-/// `kind`, or a missing package/ref (400);
+/// `kind`, or a missing package/ref/key (400);
 /// `Err(ItemLookupError::Ambiguous)` is a query matching more
 /// than one item (400); a duplicated query key is a malformed
 /// query (400), never first-wins. The instance rule is one
-/// rule for both kinds: an absent instance matches any
+/// rule for every kind: an absent instance matches any
 /// instance, a present one — empty included — pins exactly
 /// that instance, so an explicit empty instance names the
 /// unstamped row.
@@ -1795,6 +1802,28 @@ pub fn item_from_query<'a>(
             match matches.as_slice() {
                 [] => Ok(None),
                 [record] => Ok(Some(Item::Reviewer(record))),
+                _ => Err(ItemLookupError::Ambiguous),
+            }
+        }
+        "incoming" => {
+            if get("key").is_none() && get("ref").is_none() {
+                return Err(ItemLookupError::BadRequest);
+            }
+            let matches: Vec<_> = snapshot
+                .incoming
+                .iter()
+                .filter(|escalation| {
+                    let named = match (get("key"), get("ref")) {
+                        (Some(key), _) => escalation.key == key,
+                        (None, Some(reference)) => escalation.reference == reference,
+                        (None, None) => false,
+                    };
+                    named && instance.is_none_or(|pin| escalation.instance == pin)
+                })
+                .collect();
+            match matches.as_slice() {
+                [] => Ok(None),
+                [escalation] => Ok(Some(Item::Incoming(escalation))),
                 _ => Err(ItemLookupError::Ambiguous),
             }
         }

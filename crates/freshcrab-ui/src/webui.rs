@@ -31,8 +31,8 @@ use freshcrab::api::{
 use freshcrab::config::{Config, Priority, TrustMode};
 use freshcrab::forward::ForwardVerdict;
 use freshcrab::notify::submission_url;
-use freshcrab::queue::{day_key, now_unix, parse_day};
-use freshcrab::review_queue::{format_cap, format_cap_with};
+use freshcrab::queue::{day_key, now_unix, parse_instant};
+use freshcrab::review_queue::{ReviewStage, format_cap, format_cap_with, review_stage_ready};
 use freshcrab::status::{
     credential_sources, dispatch_orphan_entries, escalated_batches, escalated_entries,
     escalated_records, format_micros, held_batch_filings, held_filings, in_progress_batches,
@@ -503,35 +503,11 @@ pub fn route_html(
                 ),
             )
         }
-        "/item"
-            if request
-                .query
-                .iter()
-                .any(|(key, value)| key == "kind" && value == "incoming") =>
-        {
-            match incoming_from_query(snapshot, &request.query) {
-                Ok(Some(escalation)) => Response::ok(
-                    "text/html; charset=utf-8",
-                    with_operator_banner(
-                        render_incoming_item(
-                            snapshot,
-                            &config,
-                            escalation,
-                            effective_present(&panel, present.as_ref()),
-                        ),
-                        &banner,
-                    ),
-                ),
-                Ok(None) => Response::not_found(false),
-                Err(ItemLookupError::Ambiguous) => Response::ambiguous_item(false),
-                Err(ItemLookupError::BadRequest) => Response::bad_request(false),
-            }
-        }
         "/item" => match item_from_query(snapshot, &request.query) {
             Ok(Some(item)) => {
                 let entry_view = match &item {
                     Item::Updater(_) => entry_view,
-                    Item::Reviewer(_) => None,
+                    Item::Reviewer(_) | Item::Incoming(_) => None,
                 };
                 Response::ok(
                     "text/html; charset=utf-8",
@@ -626,6 +602,11 @@ fn has_queue_filters(query: &ListQuery) -> bool {
 /// is the Needs-you home, unless queue filters ride along.
 fn resolve_tab(query: &ListQuery) -> (&'static str, Option<&'static str>) {
     match query.tab {
+        // An explicit tab always wins over the filter
+        // fallback below: tab links preserve filters and
+        // pagination, so Needs you clicked from a filtered
+        // Queue URL still lands on Needs you.
+        Some("needs-you") => ("needs-you", None),
         Some("queue") => ("queue", None),
         Some("activity" | "budget") => ("activity", None),
         Some("system") => ("system", None),
@@ -881,6 +862,31 @@ fn updater_state(config: &Config) -> &'static str {
     }
 }
 
+/// The accept/follow-up stages effective testing
+/// suppresses under this config, judged by the same gate
+/// resolution and stage-readiness predicate the pipeline
+/// suppresses with (`pipeline::gate`): comment and
+/// request-changes writes still run in testing, a
+/// misordered stage errors instead of suppressing, and
+/// kill/dry-run/report-only outrank testing so it has no
+/// effect to name beside their holds.
+fn testing_suppressed_stages(config: &Config) -> Vec<&'static str> {
+    let effective = freshcrab::live_gate::MayAct::resolve(
+        config,
+        &freshcrab::dry_run::DryRun::new(config.dry_run),
+        config.testing,
+    )
+    .effective_testing();
+    if !effective {
+        return Vec::new();
+    }
+    [ReviewStage::Accept, ReviewStage::FollowUp]
+        .into_iter()
+        .filter(|stage| matches!(review_stage_ready(config, *stage), Ok(true)))
+        .map(|stage| stage.name())
+        .collect()
+}
+
 /// The maintainer role state from the review stages as
 /// effectively loaded. No stage on is off, named as such;
 /// the kill switch pauses every stage. A later stage on
@@ -936,12 +942,22 @@ fn maintainer_state(config: &Config) -> String {
         ),
         (None, false) => enabled.join(", "),
     };
-    if !config.dry_run {
+    let state = if !config.dry_run {
         state
     } else if misordered.is_none() && !config.report_only {
         format!("{state}; dry-run records reviewer actions as planned, not posted")
     } else {
         format!("{state}; dry-run also on")
+    };
+    let suppressed = testing_suppressed_stages(config);
+    if suppressed.is_empty() {
+        state
+    } else {
+        format!(
+            "{state}; testing suppresses {} stage{}",
+            suppressed.join(" and "),
+            if suppressed.len() > 1 { "s" } else { "" }
+        )
     }
 }
 
@@ -999,6 +1015,7 @@ fn trust_strip(config: &Config) -> String {
         || config.kill_switch
         || config.dry_run
         || config.report_only
+        || !testing_suppressed_stages(config).is_empty()
         || maintainer.starts_with("off")
         || maintainer.starts_with("misordered");
     let releaser_trust = TrustMode::from_releaser(config.releaser_mode);
@@ -1871,49 +1888,11 @@ struct NeedsYouItem {
     bulk: Option<(String, String, String)>,
 }
 
-/// A stored timestamp as epoch seconds: epoch spellings
-/// parse directly, ISO `...Z` instants (unknown items,
-/// fractional seconds included) convert through the shared
-/// `parse_day` (the `time` crate validates the calendar
-/// date, so an impossible date like Feb 31 is unknown, not
-/// a real wait), anything else is 0 (oldest, so it
+/// A stored timestamp as epoch seconds, through the shared
+/// `parse_instant`; anything unparsable is 0 (oldest, so it
 /// surfaces, labelled start-unknown).
 fn waiting_since(value: &str) -> u64 {
-    if let Ok(secs) = value.parse::<u64>() {
-        return secs;
-    }
-    let Some((date, clock)) = value.strip_suffix('Z').and_then(|v| v.split_once('T')) else {
-        return 0;
-    };
-    let Some(day) = parse_day(date) else {
-        return 0;
-    };
-    let (clock, fraction) = match clock.split_once('.') {
-        Some((clock, fraction)) => (clock, Some(fraction)),
-        None => (clock, None),
-    };
-    if fraction.is_some_and(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit())) {
-        return 0;
-    }
-    let parts: Vec<&str> = clock.split(':').collect();
-    if parts.len() != 3
-        || parts
-            .iter()
-            .any(|part| part.len() != 2 || !part.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return 0;
-    }
-    let (Ok(hour), Ok(minute), Ok(second)) = (
-        parts[0].parse::<u64>(),
-        parts[1].parse::<u64>(),
-        parts[2].parse::<u64>(),
-    ) else {
-        return 0;
-    };
-    if hour > 23 || minute > 59 || second > 59 {
-        return 0;
-    }
-    day + hour * 3_600 + minute * 60 + second
+    parse_instant(value).unwrap_or(0)
 }
 
 /// The plain ask for a stored escalation reason: a NO-GO
@@ -3692,9 +3671,16 @@ pub fn render_item(
     loopback_caller: bool,
     present: Option<&HashSet<String>>,
 ) -> String {
+    // Incoming escalations render through their own
+    // decision page (forge action, no local form); the
+    // lookup and route are the one shared item path.
+    if let Item::Incoming(escalation) = item {
+        return render_incoming_item(snapshot, config, escalation, present);
+    }
     let current_href = match &item {
         Item::Updater(entry) => item_href_updater(entry),
         Item::Reviewer(record) => item_href_reviewer(record),
+        Item::Incoming(_) => unreachable!("incoming returned above"),
     };
     let mut out = page_start("item");
     out.push_str("<p><a href=\"/?tab=needs-you\">← Needs you</a>");
@@ -3847,6 +3833,7 @@ pub fn render_item(
             out.push_str(&escape_html(&json));
             out.push_str("</pre></details>\n</details>\n");
         }
+        Item::Incoming(_) => unreachable!("incoming returned above"),
         Item::Reviewer(record) => {
             let default = if record.hotfix {
                 Priority::Hotfix
@@ -3961,47 +3948,6 @@ pub fn render_item(
     out.push_str(KEYBOARD_SCRIPT);
     out.push_str(PAGE_END);
     out
-}
-
-/// Find the incoming escalation an `/item?kind=incoming`
-/// query names, by dedupe `key` or by `ref`, with the same
-/// instance rule as the other item kinds: an absent
-/// instance matches any, a present one pins exactly.
-fn incoming_from_query<'a>(
-    snapshot: &'a QueueSnapshot,
-    query: &[(String, String)],
-) -> Result<Option<&'a freshcrab::review_queue::IncomingEscalation>, ItemLookupError> {
-    let mut seen_keys: HashSet<&str> = HashSet::new();
-    if query.iter().any(|(key, _)| !seen_keys.insert(key.as_str())) {
-        return Err(ItemLookupError::BadRequest);
-    }
-    let get = |key: &str| {
-        query
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, value)| value.as_str())
-    };
-    let instance = get("instance");
-    let matches: Vec<_> = snapshot
-        .incoming
-        .iter()
-        .filter(|escalation| {
-            let named = match (get("key"), get("ref")) {
-                (Some(key), _) => escalation.key == key,
-                (None, Some(reference)) => escalation.reference == reference,
-                (None, None) => false,
-            };
-            named && instance.is_none_or(|pin| escalation.instance == pin)
-        })
-        .collect();
-    if get("key").is_none() && get("ref").is_none() {
-        return Err(ItemLookupError::BadRequest);
-    }
-    match matches.as_slice() {
-        [] => Ok(None),
-        [escalation] => Ok(Some(escalation)),
-        _ => Err(ItemLookupError::Ambiguous),
-    }
 }
 
 /// The incoming item page, decision-first like every other
@@ -4399,7 +4345,7 @@ fn prepared_action_html(record: &freshcrab::review_queue::ReviewRecord) -> Strin
         out.push_str(&hidden);
         out.push_str("<input type=\"hidden\" name=\"action\" value=\"approve\">\n");
         out.push_str(&format!(
-            "<label>Prepared body <textarea name=\"body\" rows=\"10\" cols=\"80\">{}</textarea></label>\n",
+            "<label>Prepared body <textarea name=\"body\" data-prepared-body rows=\"10\" cols=\"80\">{}</textarea></label>\n",
             escape_html(&prepared.body)
         ));
         out.push_str(
@@ -4932,6 +4878,89 @@ mod releaser_tab_tests {
         };
         let section = render_roles_section(&killed, None, false);
         assert!(section.contains("paused (kill switch)"), "{section}");
+    }
+
+    #[test]
+    fn explicit_needs_you_tab_wins_over_queue_filters() {
+        // Tab links preserve filters and pagination, so an
+        // explicit Needs-you click from a filtered Queue URL
+        // must land on Needs you, not back on Queue. The
+        // filter fallback is only for legacy filter-only URLs.
+        let explicit = ListQuery {
+            tab: Some("needs-you"),
+            state: Some("new".to_string()),
+            page: 2,
+            ..ListQuery::default()
+        };
+        assert_eq!(resolve_tab(&explicit), ("needs-you", None));
+        let legacy = ListQuery {
+            state: Some("new".to_string()),
+            page: 2,
+            ..ListQuery::default()
+        };
+        assert_eq!(resolve_tab(&legacy), ("queue", None));
+        for tab in ["queue", "activity", "system"] {
+            let query = ListQuery {
+                tab: Some(tab),
+                state: Some("new".to_string()),
+                page: 2,
+                ..ListQuery::default()
+            };
+            assert_eq!(resolve_tab(&query), (tab, None));
+        }
+    }
+
+    #[test]
+    fn trust_strip_names_testing_hold_on_ordered_accept_stages() {
+        // Ordered stages under agent trust: testing alone
+        // suppresses accept/follow-up, so the strip must
+        // name the hold and mark review holding instead of
+        // reading as acting. Comment/request-changes writes
+        // still run in testing, so they carry no hold.
+        let ordered = Config {
+            dry_run: false,
+            report_only: false,
+            testing: true,
+            review_comment_stage: true,
+            review_request_changes_stage: true,
+            review_accept_stage: true,
+            review_follow_up_stage: true,
+            ..Config::default()
+        };
+        let state = maintainer_state(&ordered);
+        assert!(
+            state.contains("testing suppresses accept and follow-up stages"),
+            "{state}"
+        );
+        let strip = trust_strip(&ordered);
+        assert!(
+            strip.contains("testing suppresses accept and follow-up stages"),
+            "{strip}"
+        );
+        let review = strip
+            .split("review <strong>")
+            .nth(1)
+            .expect("review surface in strip");
+        assert!(review.contains("<mark>holding</mark>"), "{strip}");
+        let comment_only = Config {
+            review_accept_stage: false,
+            review_follow_up_stage: false,
+            ..ordered.clone()
+        };
+        assert!(
+            !maintainer_state(&comment_only).contains("testing suppresses"),
+            "{}",
+            maintainer_state(&comment_only)
+        );
+        // Dry-run outranks testing in the gate: the dry-run
+        // hold is named, testing has no effect to name.
+        let dry = Config {
+            dry_run: true,
+            ..ordered
+        };
+        let state = maintainer_state(&dry);
+        assert!(state.contains("dry-run"), "{state}");
+        assert!(!state.contains("testing suppresses"), "{state}");
     }
 
     #[test]

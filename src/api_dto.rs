@@ -65,7 +65,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// cannot mask a mismatch as an unreachable daemon. A
 /// repeated `api_version` is a mismatch too: the probe
 /// rejects the duplicate rather than collapsing it last-wins.
-pub const API_VERSION: u32 = 5;
+pub const API_VERSION: u32 = 6;
 
 /// Older UI proxies forward JSON but cannot attest to a worker-control peer check.
 pub const WORKER_CONTROL_HEADER: &str = "Freshcrab-Worker-Control";
@@ -785,6 +785,7 @@ wire_discriminant!(FactoryForwardStatusDto, "Factory forward");
 wire_discriminant!(ReviewRecordStatusDto, "Review record");
 wire_discriminant!(UpdaterKindDto, "updater");
 wire_discriminant!(ReviewKindDto, "review");
+wire_discriminant!(IncomingKindDto, "incoming");
 wire_discriminant!(UnavailableStatusDto, "unavailable");
 
 /// The filing-comparison view as `/api/item` serves it today:
@@ -1918,15 +1919,32 @@ pub struct ItemReviewResponseDto {
     pub item: Box<ReviewRecord>,
 }
 
-/// `GET /api/item` response: one updater entry or one review
-/// record. Untagged; `kind` names the arm (`"updater"` /
-/// `"review"`), and `obs_build` is present on both arms,
-/// `null` when there is no observation.
+/// The incoming arm of `GET /api/item`: one incoming
+/// escalation, evidence scrubbed daemon-side
+/// (`served_incoming`) exactly as the `/api/state` snapshot
+/// serves it. `kind` is a typed discriminant, so it cannot
+/// drift from this arm.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemIncomingResponseDto {
+    pub snapshot_at: u64,
+    pub served_at: u64,
+    pub obs_build: Option<ObsBuildSummaryDto>,
+    pub kind: IncomingKindDto,
+    pub item: Box<IncomingEscalation>,
+}
+
+/// `GET /api/item` response: one updater entry, one review
+/// record, or one incoming escalation. Untagged; `kind`
+/// names the arm (`"updater"` / `"review"` / `"incoming"`),
+/// and `obs_build` is present on every arm, `null` when
+/// there is no observation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ItemResponseDto {
     Updater(ItemUpdaterResponseDto),
     Review(ItemReviewResponseDto),
+    Incoming(ItemIncomingResponseDto),
 }
 
 #[cfg(test)]

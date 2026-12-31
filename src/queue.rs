@@ -122,7 +122,8 @@ pub use store::{
 #[cfg(test)]
 pub(crate) use waiting::unique_tmp_path;
 pub use waiting::{
-    DAY_SECS, day_key, day_of_epoch, day_start, is_on_day, is_today, parse_day, still_waiting,
+    DAY_SECS, day_key, day_of_epoch, day_start, is_on_day, is_today, parse_day, parse_instant,
+    still_waiting,
 };
 pub(crate) use waiting::{filed_on_day, instance_key, is_obs_sr_id, sr_filed_in_range, today_day};
 pub use waiting::{ts_in_range, unreadable_wait};

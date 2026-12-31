@@ -169,6 +169,52 @@ pub fn parse_day(value: &str) -> Option<u64> {
     Some(days as u64 * DAY_SECS)
 }
 
+/// Parse a stored timestamp as epoch seconds: epoch
+/// spellings parse directly, ISO `YYYY-MM-DDTHH:MM:SS[.fff]Z`
+/// instants convert through the `time` crate (calendar and
+/// clock validity are its parser's job, beside `parse_day`).
+/// Anything else — offsets, week dates, leap seconds,
+/// impossible dates, pre-1970 — is None: stored timestamps
+/// are epoch or UTC `Z`, and a shape outside that is corrupt,
+/// not a second spelling to honour.
+pub fn parse_instant(value: &str) -> Option<u64> {
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(secs);
+    }
+    let bytes = value.as_bytes();
+    // Shape first, as `parse_day` does: the ISO parser also
+    // accepts offsets and week dates, which stored UTC
+    // timestamps never carry.
+    let clock_shape = bytes.len() >= 20
+        && bytes[10] == b'T'
+        && bytes[bytes.len() - 1] == b'Z'
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && [11, 12, 14, 15, 17, 18]
+            .iter()
+            .all(|&i| bytes[i].is_ascii_digit())
+        && (bytes.len() == 20
+            || (bytes[19] == b'.'
+                && bytes[20..bytes.len() - 1]
+                    .iter()
+                    .all(|b| b.is_ascii_digit())
+                && bytes.len() > 21));
+    if !clock_shape || parse_day(&value[..10]).is_none() {
+        return None;
+    }
+    // A leap second is a real ISO instant the stored form
+    // never carries; the parser would fold it, so refuse.
+    if &value[17..19] == "60" {
+        return None;
+    }
+    let parsed = time::OffsetDateTime::parse(
+        value,
+        &time::format_description::well_known::Iso8601::DEFAULT,
+    )
+    .ok()?;
+    u64::try_from(parsed.unix_timestamp()).ok()
+}
+
 /// The current UTC day number.
 pub(crate) fn today_day() -> u64 {
     // From `now_epoch`, so a pinned test clock pins the day

@@ -2180,8 +2180,9 @@ deployment, the daemon bearer token server-side (see Auth).
   or submission). Unknown paths 404, wrong method 405,
   malformed JSON 400, oversized body 413 (64 KiB cap). Item URLs
   are query params:
-  `?kind=updater&package=<package>&instance=<instance>` or
-  `?kind=review&ref=<reference>&instance=<instance>`.
+  `?kind=updater&package=<package>&instance=<instance>`,
+  `?kind=review&ref=<reference>&instance=<instance>`, or
+  `?kind=incoming&key=<dedupe key>&instance=<instance>`.
 - The list: updater entries and review records together, with
   filters for queue, state, forge/instance, kind, text search, a
   needs-a-human preset, and a day/activity filter. Default sort
