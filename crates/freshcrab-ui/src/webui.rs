@@ -31,7 +31,7 @@ use freshcrab::api::{
 use freshcrab::config::{Config, Priority};
 use freshcrab::forward::ForwardVerdict;
 use freshcrab::notify::submission_url;
-use freshcrab::queue::{day_key, now_unix};
+use freshcrab::queue::{day_key, now_unix, parse_day};
 use freshcrab::review_queue::{format_cap, format_cap_with};
 use freshcrab::status::{
     credential_sources, dispatch_orphan_entries, escalated_batches, escalated_entries,
@@ -404,25 +404,39 @@ pub fn route_html(
             ));
         }
     }
-    let banner = operator_banner(
-        config.kill_switch,
-        state.config_view.config_error.as_deref(),
-        panel.degraded.as_deref(),
-        dashboard.coverage.as_ref(),
-        &state.watch_health,
-        dashboard.review_classification.as_ref(),
-        dashboard.poll.as_ref(),
-        &dashboard.cycle,
-        snapshot.snapshot_at,
-        config.planner.poll_interval_seconds,
-        state.instances.warning.as_deref(),
-        state.instances.stale,
-        now,
-        // The System tab's own section states cycle and poll.
-        !(request.path == "/"
-            && resolve_tab(ListQuery::from_dashboard(&request.query).tab).0 == "system"),
-        &queue_warnings,
-    );
+    let list_query = ListQuery::from_dashboard(&request.query);
+    // The System tab's own section states cycle and poll, so
+    // its banner omits those lines; health is still judged on
+    // the full banner, or a failed poll would read Healthy
+    // there. One builder, two inclusions — never two spellings
+    // of the warning set.
+    let make_banner = |include_cycle_poll: bool| {
+        operator_banner(
+            config.kill_switch,
+            state.config_view.config_error.as_deref(),
+            panel.degraded.as_deref(),
+            dashboard.coverage.as_ref(),
+            &state.watch_health,
+            dashboard.review_classification.as_ref(),
+            dashboard.poll.as_ref(),
+            &dashboard.cycle,
+            snapshot.snapshot_at,
+            config.planner.poll_interval_seconds,
+            state.instances.warning.as_deref(),
+            state.instances.stale,
+            now,
+            include_cycle_poll,
+            &queue_warnings,
+        )
+    };
+    let on_system_tab = request.path == "/" && resolve_tab(&list_query).0 == "system";
+    let banner = make_banner(!on_system_tab);
+    let healthy = make_banner(true).is_empty();
+    let present = state
+        .instances
+        .present
+        .as_ref()
+        .map(|names| names.iter().cloned().collect::<HashSet<String>>());
     if !matches!(
         freshcrab::api::route_class(&request.path),
         Some(freshcrab::api::RouteClass::PageRead | freshcrab::api::RouteClass::LoopbackOnlyRead)
@@ -447,31 +461,25 @@ pub fn route_html(
                 &banner,
             ),
         ),
-        "/" => {
-            let present = state
-                .instances
-                .present
-                .as_ref()
-                .map(|names| names.iter().cloned().collect::<HashSet<String>>());
-            Response::ok(
-                "text/html; charset=utf-8",
-                render_dashboard(
-                    snapshot,
-                    &panel,
-                    &config,
-                    &ListQuery::from_dashboard(&request.query),
-                    present.as_ref(),
-                    &dashboard.cycle,
-                    dashboard.poll.as_ref(),
-                    &dashboard.tool_metrics,
-                    &dashboard.efficiency_metrics,
-                    loopback_caller,
-                    &banner,
-                    dashboard.releaser_audit.as_ref(),
-                    &queue_warnings,
-                ),
-            )
-        }
+        "/" => Response::ok(
+            "text/html; charset=utf-8",
+            render_dashboard(
+                snapshot,
+                &panel,
+                &config,
+                &list_query,
+                present.as_ref(),
+                &dashboard.cycle,
+                dashboard.poll.as_ref(),
+                &dashboard.tool_metrics,
+                &dashboard.efficiency_metrics,
+                loopback_caller,
+                &banner,
+                healthy,
+                dashboard.releaser_audit.as_ref(),
+                &queue_warnings,
+            ),
+        ),
         "/budget" => Response::ok(
             "text/html; charset=utf-8",
             with_operator_banner(spend::render(&panel, &request.query), &banner),
@@ -510,6 +518,7 @@ pub fn route_html(
                             entry_view,
                             worker_log,
                             loopback_caller,
+                            effective_present(&panel, present.as_ref()),
                         ),
                         &banner,
                     ),
@@ -553,13 +562,45 @@ fn page_start(title: &str) -> String {
 }
 
 const PAGE_END: &str = "</main><footer><a href=\"#top\">Back to Top ↑</a></footer></body></html>\n";
+/// The present-instance set a surface may judge orphaned
+/// records against: an unreadable config makes the scan
+/// partial (hosts known only via config are missing), so it
+/// reads as unknown everywhere — home, item next-link, and
+/// the orphaned section alike.
+fn effective_present<'a>(
+    panel: &BudgetPanel,
+    present: Option<&'a HashSet<String>>,
+) -> Option<&'a HashSet<String>> {
+    if panel.config_warning.is_some() {
+        None
+    } else {
+        present
+    }
+}
+
+/// Whether the query carries a queue filter. A filter-only
+/// URL is a pre-overhaul queue link: it lands on the Queue
+/// with its filter applied, never on the home ignoring it.
+fn has_queue_filters(query: &ListQuery) -> bool {
+    query.queue.is_some()
+        || query.state.is_some()
+        || query.instance.is_some()
+        || query.kind.is_some()
+        || query.text.is_some()
+        || query.needs_human
+        || query.in_progress
+        || query.day.is_some()
+        || query.activity.is_some()
+        || query.page > 1
+}
+
 /// Resolve a requested tab id into the four-tab layout plus
 /// an optional Queue/System section. Legacy nine-tab ids
 /// land on the same section inside its new tab; no tab (or
 /// an unknown one, already filtered by the query parser)
-/// is the Needs-you home.
-fn resolve_tab(tab: Option<&str>) -> (&'static str, Option<&'static str>) {
-    match tab {
+/// is the Needs-you home, unless queue filters ride along.
+fn resolve_tab(query: &ListQuery) -> (&'static str, Option<&'static str>) {
+    match query.tab {
         Some("queue") => ("queue", None),
         Some("activity" | "budget") => ("activity", None),
         Some("system") => ("system", None),
@@ -570,6 +611,7 @@ fn resolve_tab(tab: Option<&str>) -> (&'static str, Option<&'static str>) {
         Some("in-progress") => ("queue", Some("in-progress")),
         Some("parked") => ("queue", Some("parked")),
         Some("orphaned") => ("queue", Some("orphaned")),
+        _ if has_queue_filters(query) => ("queue", None),
         _ => ("needs-you", None),
     }
 }
@@ -579,13 +621,16 @@ fn resolve_tab(tab: Option<&str>) -> (&'static str, Option<&'static str>) {
 /// last poll, and the month budget used. Warnings detail
 /// themselves in the banner below it, only when unhealthy.
 fn status_line(
-    banner: &str,
+    healthy: bool,
     cycle: &CycleStatus,
     poll: Option<&PollState>,
     panel: &BudgetPanel,
-    snapshot_at: u64,
 ) -> String {
-    let health = if banner.is_empty() {
+    // `healthy` is judged on the full operator banner (see
+    // `route_html`), never on the lines this tab happens to
+    // display: the System tab omits the cycle/poll lines and
+    // must not read Healthy over a failed poll.
+    let health = if healthy {
         "Healthy"
     } else {
         "Needs attention"
@@ -595,7 +640,14 @@ fn status_line(
     } else {
         "watching"
     };
-    let last_poll = poll.map_or(snapshot_at, |poll| poll.latest.at);
+    // No recorded poll is stated as such; the snapshot stamp
+    // is not a poll time and never labels as one.
+    let last_poll = match poll {
+        Some(poll) if poll.latest.at > 0 => {
+            format!("last poll {}", utc_time(&poll.latest.at.to_string()))
+        }
+        _ => "no poll recorded".to_string(),
+    };
     let spent = panel.snapshot.spent_month.0;
     let budget = match panel.snapshot.month_caps.0 {
         Some(cap) if cap > 0 && panel.degraded.is_none() => {
@@ -604,18 +656,16 @@ fn status_line(
         _ => format!("budget {} tokens", grouped_tokens(spent)),
     };
     format!(
-        "<p id=\"status-line\"><strong>{health}</strong> · {watching} · last poll {} · {budget}</p>\n",
-        utc_time(&last_poll.to_string())
+        "<p id=\"status-line\"><strong>{health}</strong> · {watching} · {last_poll} · {budget}</p>\n"
     )
 }
 
-/// Presets replace status filters but keep the rest of the search.
-fn status_summary(
-    rows: &[QueueRow],
-    unknown_items: usize,
-    query: &ListQuery,
-    loopback_caller: bool,
-) -> String {
+/// Presets replace status filters but keep the rest of the
+/// search. The Needs-you preset is the home set itself —
+/// same aggregation, same count, linking home — never the
+/// narrower queue-row human filter under the home's name;
+/// that filter keeps its own predicate name in the form.
+fn status_summary(rows: &[QueueRow], needs_you_count: usize, query: &ListQuery) -> String {
     let mut out = String::from("<nav id=\"summary\" aria-label=\"Filter by status\"><ol>");
     for (tone, label, state, icon) in [
         (
@@ -650,28 +700,31 @@ fn status_summary(
         ),
     ] {
         let preset = ListQuery {
-            needs_human: tone == "human",
+            needs_human: false,
             in_progress: tone == "progress",
             state: state.map(String::from),
             ..query.clone()
         };
-        let count = rows
-            .iter()
-            .filter(|row| matches_status(row, &preset))
-            .count()
-            + if tone == "human" { unknown_items } else { 0 };
-        let current = if preset == *query {
-            " aria-current=\"true\""
+        let (count, url, current) = if tone == "human" {
+            (needs_you_count, "/?tab=needs-you".to_string(), "")
         } else {
-            ""
+            (
+                rows.iter()
+                    .filter(|row| matches_status(row, &preset))
+                    .count(),
+                format!("/{}&amp;tab=queue", escape_html(&preset.to_query_string(1))),
+                if preset == *query {
+                    " aria-current=\"true\""
+                } else {
+                    ""
+                },
+            )
         };
-        let url = format!("{}&amp;tab=queue", escape_html(&preset.to_query_string(1)));
         out.push_str(&format!(
-            r#"<li><a href="/{url}"{current}><span><svg width="20" height="20" aria-hidden="true" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="{icon}"/></svg> {label}</span> <strong>{count}</strong></a></li>"#
+            r#"<li><a href="{url}"{current}><span><svg width="20" height="20" aria-hidden="true" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="{icon}"/></svg> {label}</span> <strong>{count}</strong></a></li>"#
         ));
     }
     out.push_str("</ol></nav>");
-    let _ = loopback_caller;
     out
 }
 
@@ -696,10 +749,12 @@ pub fn render_dashboard(
     efficiency_metrics: &EfficiencyMetricsDto,
     loopback_caller: bool,
     banner: &str,
+    healthy: bool,
     releaser_audit: Option<&ReleaserAuditDto>,
     queue_warnings: &[String],
 ) -> String {
-    let (tab, section) = resolve_tab(query.tab);
+    let (tab, section) = resolve_tab(query);
+    let present = effective_present(panel, present);
     let mut out = page_start(tab);
     out.push_str("<h1>freshcrab</h1><nav aria-label=\"Dashboard\"><ol>");
     let filters = escape_html(&query.to_query_string(query.page.max(1)));
@@ -718,13 +773,7 @@ pub fn render_dashboard(
         }
     }
     out.push_str("</ol></nav>");
-    out.push_str(&status_line(
-        banner,
-        cycle,
-        poll,
-        panel,
-        snapshot.snapshot_at,
-    ));
+    out.push_str(&status_line(healthy, cycle, poll, panel));
     out.push_str(banner);
     out.push_str(&trust_strip(config));
     if tab == "queue" && section.is_none() {
@@ -764,15 +813,7 @@ pub fn render_dashboard(
                 "escalated" => out.push_str(&render_escalated_section(snapshot)),
                 "in-progress" => out.push_str(&render_in_progress_at(snapshot, now_unix())),
                 "parked" => out.push_str(&render_parked_section(snapshot)),
-                _ => {
-                    // An unreadable config makes the present set incomplete.
-                    let present = if panel.config_warning.is_some() {
-                        None
-                    } else {
-                        present
-                    };
-                    out.push_str(&render_orphaned_section(snapshot, present));
-                }
+                _ => out.push_str(&render_orphaned_section(snapshot, present)),
             }
         }
         ("queue", None) => {
@@ -783,17 +824,11 @@ pub fn render_dashboard(
                 config,
                 query,
                 loopback_caller,
+                present,
                 queue_warnings,
             );
         }
-        _ => {
-            let present = if panel.config_warning.is_some() {
-                None
-            } else {
-                present
-            };
-            out.push_str(&render_needs_you(snapshot, present, now_unix()));
-        }
+        _ => out.push_str(&render_needs_you(snapshot, present, now_unix(), healthy)),
     }
     out.push_str("</section>");
     out.push_str(include_str!("dashboard.html"));
@@ -882,6 +917,25 @@ fn maintainer_state(config: &Config) -> String {
     }
 }
 
+/// The gate capping a live releaser, in the precedence
+/// `execution_wording` names: kill switch refuses; global
+/// dry-run, report-only, and testing cap at dry-run. None
+/// when no cap holds. The strip reads holding off this, so
+/// a capped live releaser never reads as acting live.
+fn releaser_cap(config: &Config) -> Option<&'static str> {
+    if config.kill_switch {
+        Some("kill switch")
+    } else if config.dry_run {
+        Some("dry-run")
+    } else if config.report_only {
+        Some("report-only")
+    } else if config.testing {
+        Some("testing")
+    } else {
+        None
+    }
+}
+
 /// The trust/role posture strip on every tab: each
 /// surface (updater, maintainer, releaser), what it is
 /// currently allowed to do, and a holding marker on every
@@ -893,11 +947,15 @@ fn maintainer_state(config: &Config) -> String {
 fn trust_strip(config: &Config) -> String {
     let updater = updater_state(config);
     let maintainer = maintainer_state(config);
-    let releaser = config.releaser_mode.label();
+    let cap = releaser_cap(config);
+    let releaser = match (config.releaser_mode.label(), cap) {
+        ("live", Some(cap)) => format!("live (capped: {cap})"),
+        (label, _) => label.to_string(),
+    };
     let holding = |held: bool| if held { " <mark>holding</mark>" } else { "" };
     format!(
         "<p id=\"trust-strip\">Trust: updater <strong>{updater}</strong>{} ·          maintainer <strong>{maintainer}</strong>{} ·          releaser <strong>{releaser}</strong>{}          (<a href=\"/?tab=system\">System</a>)</p>\n",
-        holding(updater != "live (files updates)"),
+        holding(config.kill_switch || config.dry_run || config.report_only || config.testing),
         holding(
             config.kill_switch
                 || config.dry_run
@@ -905,7 +963,7 @@ fn trust_strip(config: &Config) -> String {
                 || maintainer.starts_with("off")
                 || maintainer.starts_with("misordered")
         ),
-        holding(releaser != "live"),
+        holding(config.releaser_mode.label() != "live" || cap.is_some()),
     )
 }
 
@@ -943,8 +1001,9 @@ fn queue_section_nav(active: &str) -> String {
     out
 }
 
-/// The Roles tab (tab id `releaser`, kept for existing
-/// links): updater, maintainer, and releaser each with
+/// The System tab's trust/roles section (legacy tab id
+/// `releaser` lands here): updater, maintainer, and
+/// releaser each with
 /// their current state, the releaser audit decision list
 /// as published, and — loopback caller only — the
 /// releaser mode switch form. Decisions are typed and
@@ -1327,10 +1386,9 @@ fn unknown_matches(item: &freshcrab::queue::UnknownItemRecord, query: &ListQuery
     unknown_count_matches(item, query)
 }
 
-/// Whether an unknown item counts in Needs Human under the
-/// filters the preset retains (it replaces state and
-/// in-progress): text over key/target/reason and the
-/// instance alias. Queue/kind/day/activity filters name row
+/// Whether an unknown item matches the text/instance
+/// filters: text over key/target/reason and the instance
+/// alias. Queue/kind/day/activity filters name row
 /// properties an unknown item does not carry, so they
 /// exclude it.
 fn unknown_count_matches(item: &freshcrab::queue::UnknownItemRecord, query: &ListQuery) -> bool {
@@ -1357,8 +1415,8 @@ fn unknown_count_matches(item: &freshcrab::queue::UnknownItemRecord, query: &Lis
 }
 
 /// Unknown items needing human review: the same section
-/// `status` renders, beside the queue rows and counted in
-/// Needs Human. No decision action is invented for them.
+/// `status` renders, beside the queue rows. No decision
+/// action is invented for them.
 fn render_unknown_items(out: &mut String, unknown: &[&freshcrab::queue::UnknownItemRecord]) {
     if unknown.is_empty() {
         return;
@@ -1372,7 +1430,7 @@ fn render_unknown_items(out: &mut String, unknown: &[&freshcrab::queue::UnknownI
             "<li><code translate=\"no\">{}</code> ({}): {}</li>\n",
             escape_html(&item.key),
             escape_html(&item.target),
-            escape_html(freshcrab::worker::public_escalation_reason(&item.reason)),
+            escape_html(&public_ask(&item.reason)),
         ));
     }
     out.push_str("</ul></section>\n");
@@ -1385,6 +1443,11 @@ fn render_unknown_items(out: &mut String, unknown: &[&freshcrab::queue::UnknownI
 /// `bulk` carries the revision-bound review-decide binding
 /// for the homogeneous set bulk actions may act on.
 struct NeedsYouItem {
+    /// The item's identity (kind family + instance + id):
+    /// the dedup key. The href is only the link — distinct
+    /// batches and unknown items share generic section
+    /// hrefs and must never collapse into one row.
+    identity: String,
     kind: &'static str,
     ask: String,
     reference: String,
@@ -1396,40 +1459,86 @@ struct NeedsYouItem {
 }
 
 /// A stored timestamp as epoch seconds: epoch spellings
-/// parse directly, ISO `...Z` instants (unknown items)
-/// convert, anything else is 0 (oldest, so it surfaces).
+/// parse directly, ISO `...Z` instants (unknown items,
+/// fractional seconds included) convert through the shared
+/// `parse_day` (the `time` crate validates the calendar
+/// date, so an impossible date like Feb 31 is unknown, not
+/// a real wait), anything else is 0 (oldest, so it
+/// surfaces, labelled start-unknown).
 fn waiting_since(value: &str) -> u64 {
     if let Ok(secs) = value.parse::<u64>() {
         return secs;
     }
-    // YYYY-MM-DDTHH:MM:SSZ, the unknown-item spelling.
-    let parts: Vec<&str> = value.trim_end_matches('Z').split(['-', 'T', ':']).collect();
-    if parts.len() != 6 {
-        return 0;
-    }
-    let Ok(year) = parts[0].parse::<i64>() else {
+    let Some((date, clock)) = value.strip_suffix('Z').and_then(|v| v.split_once('T')) else {
         return 0;
     };
-    let nums: Option<Vec<u64>> = parts[1..].iter().map(|p| p.parse().ok()).collect();
-    let Some(nums) = nums else { return 0 };
-    let (month, day, hour, minute, second) = (nums[0], nums[1], nums[2], nums[3], nums[4]);
-    if !(1..=12).contains(&month) || day == 0 || day > 31 || hour > 23 || minute > 59 || second > 60
+    let Some(day) = parse_day(date) else {
+        return 0;
+    };
+    let (clock, fraction) = match clock.split_once('.') {
+        Some((clock, fraction)) => (clock, Some(fraction)),
+        None => (clock, None),
+    };
+    if fraction.is_some_and(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit())) {
+        return 0;
+    }
+    let parts: Vec<&str> = clock.split(':').collect();
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|part| part.len() != 2 || !part.bytes().all(|b| b.is_ascii_digit()))
     {
         return 0;
     }
-    // Days since epoch (civil calendar, Howard Hinnant's
-    // algorithm), no date library for one conversion.
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let mp = if month > 2 { month - 3 } else { month + 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe as i64 - 719_468;
-    if days < 0 {
+    let (Ok(hour), Ok(minute), Ok(second)) = (
+        parts[0].parse::<u64>(),
+        parts[1].parse::<u64>(),
+        parts[2].parse::<u64>(),
+    ) else {
+        return 0;
+    };
+    if hour > 23 || minute > 59 || second > 59 {
         return 0;
     }
-    days as u64 * 86_400 + hour * 3_600 + minute * 60 + second
+    day + hour * 3_600 + minute * 60 + second
+}
+
+/// The plain ask for a stored escalation reason: a NO-GO
+/// excerpt collapses, exactly as every other ask surface
+/// renders it. One spelling for entry, batch, and record
+/// asks, home and item page alike.
+fn public_ask(reason: &str) -> String {
+    freshcrab::worker::public_escalation_reason(reason).to_string()
+}
+
+/// An updater entry's open ask, if it carries one: the
+/// handoff question first, then the escalation reason,
+/// both through `public_ask`.
+fn entry_ask(entry: &freshcrab::queue::QueueEntry) -> Option<String> {
+    entry
+        .handoff
+        .as_ref()
+        .map(|handoff| public_ask(&handoff.unknown))
+        .or_else(|| entry.escalation_reason.as_deref().map(public_ask))
+}
+
+/// A batch's ask: its escalation reason through
+/// `public_ask`, or the plain default.
+fn batch_ask(batch: &freshcrab::batch::BatchRecord) -> String {
+    batch
+        .escalation_reason
+        .as_deref()
+        .map(public_ask)
+        .unwrap_or_else(|| "Batch escalated — decide how to proceed".to_string())
+}
+
+/// Whether a record's forward is held for a human: the
+/// shared `forward_withheld` predicate (testing hold,
+/// refused hold, and mapping hold alike) on a non-terminal
+/// record. Home, held section, and item ask all read this
+/// one spelling.
+fn held_forward(record: &freshcrab::review_queue::ReviewRecord) -> bool {
+    record.status != "terminal" && record.forward_withheld()
 }
 
 /// Integration seam for the incoming/prepared queue
@@ -1458,22 +1567,17 @@ fn needs_you_items(
     let mut items: Vec<NeedsYouItem> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut push = |items: &mut Vec<NeedsYouItem>, item: NeedsYouItem| {
-        if seen.insert(item.href.clone()) {
+        if seen.insert(item.identity.clone()) {
             items.push(item);
         }
     };
     for entry in escalated_entries(&snapshot.entries) {
-        let ask = entry
-            .handoff
-            .as_ref()
-            .map(|handoff| {
-                freshcrab::worker::public_escalation_reason(&handoff.unknown).to_string()
-            })
-            .or_else(|| entry.escalation_reason.clone())
-            .unwrap_or_else(|| "Escalated — decide how to proceed".to_string());
+        let ask =
+            entry_ask(entry).unwrap_or_else(|| "Escalated — decide how to proceed".to_string());
         push(
             &mut items,
             NeedsYouItem {
+                identity: format!("updater\0{}\0{}", entry.instance, entry.package),
                 kind: "updater",
                 ask,
                 reference: entry.package.clone(),
@@ -1496,11 +1600,9 @@ fn needs_you_items(
         push(
             &mut items,
             NeedsYouItem {
+                identity: format!("batch\0{}", batch.id),
                 kind: "batch",
-                ask: batch
-                    .escalation_reason
-                    .clone()
-                    .unwrap_or_else(|| "Batch escalated — decide how to proceed".to_string()),
+                ask: batch_ask(batch),
                 reference: format!("batch:{}", batch.id),
                 instance: batch.devel_project.clone(),
                 waiting_since: waiting_since(
@@ -1515,13 +1617,14 @@ fn needs_you_items(
     for record in escalated_records(&snapshot.reviews) {
         let ask = record
             .manual_handling_reason()
-            .map(|reason| freshcrab::worker::public_escalation_reason(&reason).to_string())
+            .map(|reason| public_ask(&reason))
             .unwrap_or_else(|| "Escalated — decide how to proceed".to_string());
         let bulk = freshcrab::api::review_decision_revision(record)
             .map(|revision| (record.instance.clone(), record.reference.clone(), revision));
         push(
             &mut items,
             NeedsYouItem {
+                identity: format!("reviewer\0{}\0{}", record.instance, record.reference),
                 kind: "reviewer",
                 ask,
                 reference: record.reference.clone(),
@@ -1539,6 +1642,7 @@ fn needs_you_items(
         push(
             &mut items,
             NeedsYouItem {
+                identity: format!("updater\0{}\0{}", entry.instance, entry.package),
                 kind: "held filing",
                 ask: format!("Approve held filing for {}?", entry.package),
                 reference: entry.package.clone(),
@@ -1554,6 +1658,7 @@ fn needs_you_items(
         push(
             &mut items,
             NeedsYouItem {
+                identity: format!("batch\0{}", batch.id),
                 kind: "held filing",
                 ask: format!("Approve held batch filing {}?", batch.id),
                 reference: format!("batch:{}", batch.id),
@@ -1566,10 +1671,11 @@ fn needs_you_items(
         );
     }
     for record in &snapshot.reviews {
-        if record.status != "terminal" && (record.testing_held || record.testing_hold_refused) {
+        if held_forward(record) {
             push(
                 &mut items,
                 NeedsYouItem {
+                    identity: format!("reviewer\0{}\0{}", record.instance, record.reference),
                     kind: "held forward",
                     ask: "Approve held forward?".to_string(),
                     reference: record.reference.clone(),
@@ -1585,6 +1691,7 @@ fn needs_you_items(
             push(
                 &mut items,
                 NeedsYouItem {
+                    identity: format!("reviewer\0{}\0{}", record.instance, record.reference),
                     kind: "reviewer",
                     ask: "Cooldown expired — review this self-filed submission".to_string(),
                     reference: record.reference.clone(),
@@ -1607,6 +1714,7 @@ fn needs_you_items(
             push(
                 &mut items,
                 NeedsYouItem {
+                    identity: format!("updater\0{}\0{}", entry.instance, entry.package),
                     kind: "updater",
                     ask: "Blocked — decide how to unblock".to_string(),
                     reference: entry.package.clone(),
@@ -1630,6 +1738,7 @@ fn needs_you_items(
                 push(
                     &mut items,
                     NeedsYouItem {
+                        identity: format!("reviewer\0{}\0{}", record.instance, record.reference),
                         kind: "orphaned",
                         ask: format!(
                             "Instance {} is no longer configured — decide this record's fate",
@@ -1650,27 +1759,26 @@ fn needs_you_items(
         push(
             &mut items,
             NeedsYouItem {
+                identity: format!("unknown\0{}\0{}", item.alias, item.key),
                 kind: "unknown",
                 ask: "Classify this unknown item".to_string(),
                 reference: item.handle().to_string(),
                 instance: item.alias.clone(),
                 waiting_since: waiting_since(&item.first_seen),
-                evidence: format!(
-                    "{} — {}",
-                    item.target,
-                    freshcrab::worker::public_escalation_reason(&item.reason)
-                ),
+                evidence: format!("{} — {}", item.target, public_ask(&item.reason)),
                 href: "/?tab=queue&human=1".to_string(),
                 bulk: None,
             },
         );
     }
-    items.extend(incoming_needs_you_items(snapshot));
+    for item in incoming_needs_you_items(snapshot) {
+        push(&mut items, item);
+    }
     items.sort_by(|a, b| {
         a.waiting_since
             .cmp(&b.waiting_since)
             .then_with(|| a.reference.cmp(&b.reference))
-            .then_with(|| a.href.cmp(&b.href))
+            .then_with(|| a.identity.cmp(&b.identity))
     });
     items
 }
@@ -1744,11 +1852,34 @@ fn render_needs_you(
     snapshot: &QueueSnapshot,
     present: Option<&HashSet<String>>,
     now: u64,
+    healthy: bool,
 ) -> String {
     let items = needs_you_items(snapshot, present, now);
-    let mut out = format!("<h2>Needs you ({})</h2>\n", items.len());
+    let mut out = format!(
+        "<h2>Needs you (<span data-needs-you-count>{}</span>)</h2>\n",
+        items.len()
+    );
+    if present.is_none() {
+        // Orphaned records cannot be judged without the
+        // instance scan: say so beside the list (and in the
+        // count's place), never silently omit the kind.
+        out.push_str(
+            "<p><mark>Warning</mark> Instance scan unavailable — orphaned state unknown; \
+             orphaned records, if any, are not listed or counted.</p>\n",
+        );
+    }
     if items.is_empty() {
-        out.push_str("<p>Nothing needs you. The queue is handling itself.</p>\n");
+        if healthy && present.is_some() {
+            out.push_str("<p>Nothing needs you. The queue is handling itself.</p>\n");
+        } else {
+            // An empty list under a warning or an unknown
+            // kind is not an all-clear and never claims the
+            // queue is handling itself.
+            out.push_str(
+                "<p>Nothing needs you that can be judged right now. \
+                 This is not an all-clear: see the warning above.</p>\n",
+            );
+        }
         return out;
     }
     let bulk_count = items.iter().filter(|item| item.bulk.is_some()).count();
@@ -1804,11 +1935,15 @@ fn render_needs_you(
 
 /// Bulk reviewer decisions: post each selected item to
 /// the revision-bound review-decide endpoint in turn and
-/// report every item's outcome; a partial failure leaves
+/// report every item's outcome with its refusal detail;
+/// the buttons disable in flight, recorded rows leave the
+/// list and count at once, and a partial failure leaves
 /// the failures listed and does not reload over them.
 const BULK_SCRIPT: &str = r#"<script>
 document.querySelectorAll("[data-bulk-decision]").forEach(function (button) {
   button.addEventListener("click", async function () {
+    var buttons = Array.from(document.querySelectorAll("[data-bulk-decision]"));
+    if (buttons.some(function (b) { return b.disabled; })) return;
     var selected = Array.from(document.querySelectorAll("[data-bulk-item]:checked"));
     var results = document.querySelector("[data-bulk-results]");
     results.replaceChildren();
@@ -1822,33 +1957,59 @@ document.querySelectorAll("[data-bulk-decision]").forEach(function (button) {
     var headers = { "Content-Type": "application/json" };
     var csrf = document.querySelector('meta[name="csrf-token"]');
     if (csrf) headers["X-CSRF-Token"] = csrf.content;
+    // In flight: every bulk button disabled, so a second
+    // click cannot double-post the same revision-bound
+    // decisions while the sequential posts run.
+    buttons.forEach(function (button) { button.disabled = true; button.setAttribute("aria-busy", "true"); });
     var failed = 0;
-    for (var box of selected) {
-      var li = document.createElement("li");
-      try {
-        var response = await fetch("/api/review-decide", {
-          method: "POST", headers: headers,
-          body: JSON.stringify({
-            instance: box.dataset.instance,
-            reference: box.dataset.reference,
-            decision_revision: box.dataset.decisionRevision,
-            decision: button.dataset.bulkDecision
-          })
-        });
-        var data = await response.json().catch(function () { return null; });
-        if (response.ok && data && data.recorded === true) {
-          li.textContent = box.dataset.reference + ": recorded.";
-          box.checked = false;
-          box.disabled = true;
-        } else {
+    try {
+      for (var box of selected) {
+        var li = document.createElement("li");
+        try {
+          var response = await fetch("/api/review-decide", {
+            method: "POST", headers: headers,
+            body: JSON.stringify({
+              instance: box.dataset.instance,
+              reference: box.dataset.reference,
+              decision_revision: box.dataset.decisionRevision,
+              decision: button.dataset.bulkDecision
+            })
+          });
+          var data = await response.json().catch(function () { return null; });
+          if (response.ok && data && data.recorded === true) {
+            li.textContent = box.dataset.reference + ": recorded.";
+            // A recorded item leaves the list and the count
+            // at once, even when a sibling fails and the
+            // page does not reload.
+            var row = box.closest("[data-needs-you-item]");
+            if (row) row.remove();
+            var counter = document.querySelector("[data-needs-you-count]");
+            if (counter) counter.textContent = String(Math.max(0, parseInt(counter.textContent, 10) - 1));
+          } else {
+            failed++;
+            // The refusal detail, as the single-decision
+            // script reads it: stale question, namespace
+            // mismatch, and recorded-false outcomes are
+            // distinguishable, never a bare status.
+            var detail = data && (data.kind === "stale_decision" || data.error === "stale decision")
+              ? "stale question — reload to see the current question"
+              : data && data.error && data.error.indexOf("namespace mismatch") !== -1
+                ? "dry-run namespace mismatch — restart the daemon to change mode"
+                : data && data.recorded === false
+                  ? "outcome " + (data.outcome || "unknown") + ", nothing persisted"
+                  : data && data.error
+                    ? data.error
+                    : "HTTP " + response.status;
+            li.textContent = box.dataset.reference + ": not recorded (" + detail + ").";
+          }
+        } catch (error) {
           failed++;
-          li.textContent = box.dataset.reference + ": not recorded (" + response.status + ").";
+          li.textContent = box.dataset.reference + ": unknown — daemon unreachable, check before retrying.";
         }
-      } catch (error) {
-        failed++;
-        li.textContent = box.dataset.reference + ": unknown — daemon unreachable, check before retrying.";
+        results.append(li);
       }
-      results.append(li);
+    } finally {
+      buttons.forEach(function (button) { button.disabled = false; button.removeAttribute("aria-busy"); });
     }
     if (!failed) window.location.reload();
   });
@@ -1865,8 +2026,16 @@ const KEYBOARD_SCRIPT: &str = r#"<script>
 document.addEventListener("keydown", function (event) {
   if (event.metaKey || event.ctrlKey || event.altKey) return;
   var target = event.target;
+  // Only text-like fields guard: a focused bulk checkbox
+  // or decision radio must not kill j/k/a/d (after a
+  // cancelled a/d confirm the radio keeps focus, and the
+  // retry is the same key).
+  var inputType = target && target.tagName === "INPUT"
+    ? (target.type || "text").toLowerCase() : "";
   if (target && (target.isContentEditable ||
-      ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return;
+      target.tagName === "TEXTAREA" || target.tagName === "SELECT" ||
+      (target.tagName === "INPUT" &&
+        !["checkbox", "radio", "button", "submit", "reset"].includes(inputType)))) return;
   var links = Array.from(document.querySelectorAll("[data-needs-you-item] a, [data-next-item]"));
   if (event.key === "j" || event.key === "k") {
     if (!links.length) return;
@@ -1900,6 +2069,7 @@ fn render_queue(
     config: &Config,
     query: &ListQuery,
     loopback_caller: bool,
+    present: Option<&HashSet<String>>,
     queue_warnings: &[String],
 ) {
     // One captured instant for the row builders and the age
@@ -1915,17 +2085,10 @@ fn render_queue(
         .iter()
         .filter(|item| unknown_matches(item, query))
         .collect();
-    let unknown_count = snapshot
-        .unknown_items
-        .iter()
-        .filter(|item| unknown_count_matches(item, query))
-        .count();
-    out.push_str(&status_summary(
-        &rows,
-        unknown_count,
-        query,
-        loopback_caller,
-    ));
+    // The Needs-you preset count is the home aggregation
+    // itself, judged against the same present set.
+    let needs_you_count = needs_you_items(snapshot, present, now).len();
+    out.push_str(&status_summary(&rows, needs_you_count, query));
     render_unknown_items(out, &unknown);
     apply_status_and_sort(&mut rows, query);
     let total = rows.len();
@@ -1972,7 +2135,7 @@ fn render_queue(
         if query.in_progress { " checked" } else { "" }
     ));
     out.push_str(&format!(
-        "<label><input type=\"checkbox\" name=\"human\" value=\"1\"{}> Needs you</label>\n",
+        "<label><input type=\"checkbox\" name=\"human\" value=\"1\"{}> Needs human</label>\n",
         if query.needs_human { " checked" } else { "" }
     ));
     out.push_str(&format!(
@@ -2220,25 +2383,43 @@ pub fn cooldown_text(row: &QueueRow) -> String {
     }
 }
 
-/// The held-filings section: the testing-mode filings the
-/// submitter held for human review, with the pending filing
-/// rendered in full. The predicate is the status view's
-/// (`status::held_filings`), so the two surfaces cannot drift.
+/// The held section: the testing-mode filings the
+/// submitter held for human review (summary first, raw
+/// filing collapsed) and the held forwards beside them.
+/// The filing predicate is the status view's
+/// (`status::held_filings`), so the surfaces cannot drift.
 fn render_held_section(snapshot: &QueueSnapshot) -> String {
     let held = held_filings(&snapshot.entries);
+    // Held forwards stand beside held filings, through the
+    // same `held_forward` predicate the home reads.
+    let forwards: Vec<_> = snapshot
+        .reviews
+        .iter()
+        .filter(|record| held_forward(record))
+        .collect();
     // A testing-held batch filing stands on the batch record:
     // beside the solo held filings, or the section reads
     // "none held" over a held coordinated release.
     let held_batches = held_batch_filings(&snapshot.batches);
+    // The heading counts every held item in the section --
+    // filings, batch filings and forwards -- so a
+    // forwards-only section never reads "Held filings (0)"
+    // above its held forwards.
     let mut out = format!(
-        "<h2>Held filings ({})</h2>\n",
-        held.len() + held_batches.len()
+        "<h2>Held items ({})</h2>\n",
+        held.len() + held_batches.len() + forwards.len()
     );
-    if held.is_empty() && held_batches.is_empty() {
-        out.push_str("<p>No held filings. Nothing is waiting for filing approval.</p>\n");
+    if held.is_empty() && held_batches.is_empty() && forwards.is_empty() {
+        out.push_str("<p>No held items. Nothing is waiting for approval.</p>\n");
         return out;
     }
-    out.push_str("<ul>\n");
+    let filings = !held.is_empty() || !held_batches.is_empty();
+    if filings {
+        out.push_str(&format!(
+            "<h3>Held filings ({})</h3>\n<ul>\n",
+            held.len() + held_batches.len()
+        ));
+    }
     for (entry, filing) in held {
         let filing_json = serde_json::to_string_pretty(filing).unwrap_or_else(|_| "{}".to_string());
         out.push_str(&format!(
@@ -2263,7 +2444,24 @@ fn render_held_section(snapshot: &QueueSnapshot) -> String {
             escape_html(&filing_json),
         ));
     }
-    out.push_str("</ul>\n");
+    if filings {
+        out.push_str("</ul>\n");
+    }
+    if !forwards.is_empty() {
+        out.push_str(&format!(
+            "<h3>Held forwards ({})</h3>\n<ul>\n",
+            forwards.len()
+        ));
+        for record in forwards {
+            out.push_str(&format!(
+                "<li><a href=\"{}\">{}</a> — Approve held forward? {}</li>\n",
+                escape_html(&item_href_reviewer(record)),
+                escape_html(&record.location()),
+                escape_html(&reviewer_evidence_line(record)),
+            ));
+        }
+        out.push_str("</ul>\n");
+    }
     out
 }
 
@@ -2341,7 +2539,7 @@ fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
     for record in &records {
         let reason = record
             .manual_handling_reason()
-            .map(|reason| freshcrab::worker::public_escalation_reason(&reason).to_string())
+            .map(|reason| public_ask(&reason))
             .unwrap_or_else(|| "no reason recorded".to_string());
         let at = record
             .escalated_at
@@ -2361,7 +2559,9 @@ fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
         let reason = batch
             .escalation_reason
             .as_deref()
-            .unwrap_or("no reason recorded");
+            .map(public_ask)
+            .unwrap_or_else(|| "no reason recorded".to_string());
+        let reason = &reason;
         out.push_str(&format!(
             "<li>batch:{} escalated &mdash; {}</li>\n",
             escape_html(&batch.id),
@@ -2558,7 +2758,8 @@ fn render_parked_section(snapshot: &QueueSnapshot) -> String {
                 let reason = record
                     .escalation_reason
                     .as_deref()
-                    .unwrap_or("no reason recorded");
+                    .map(public_ask)
+                    .unwrap_or_else(|| "no reason recorded".to_string());
                 format!("no follow-up intent: {reason}")
             }
         };
@@ -2822,12 +3023,19 @@ fn comparison_html(view: &EntryViewDto) -> String {
 }
 
 /// The next awaiting item after this one, for the
-/// next-item link and the post-decision navigation:
-/// the first Needs-you item that is not this page.
-fn next_needs_you(snapshot: &QueueSnapshot, current_href: &str) -> Option<NeedsYouItem> {
-    needs_you_items(snapshot, None, now_unix())
+/// next-item link and the post-decision navigation: the
+/// first Needs-you item that is not this page, judged
+/// against the same present set as the home — orphaned
+/// records included. Batch and unknown items link to
+/// their section, the page that carries them.
+fn next_needs_you(
+    snapshot: &QueueSnapshot,
+    present: Option<&HashSet<String>>,
+    current_href: &str,
+) -> Option<NeedsYouItem> {
+    needs_you_items(snapshot, present, now_unix())
         .into_iter()
-        .find(|item| item.href != current_href && item.href.starts_with("/item"))
+        .find(|item| item.href != current_href)
 }
 
 /// Reviewer evidence parity from the record main carries:
@@ -2983,6 +3191,7 @@ pub fn render_item(
     entry_view: Option<&EntryViewDto>,
     worker_log: Option<&WorkerLogPageDto>,
     loopback_caller: bool,
+    present: Option<&HashSet<String>>,
 ) -> String {
     let current_href = match &item {
         Item::Updater(entry) => item_href_updater(entry),
@@ -2990,7 +3199,7 @@ pub fn render_item(
     };
     let mut out = page_start("item");
     out.push_str("<p><a href=\"/?tab=needs-you\">← Needs you</a>");
-    if let Some(next) = next_needs_you(snapshot, &current_href) {
+    if let Some(next) = next_needs_you(snapshot, present, &current_href) {
         out.push_str(&format!(
             " · <a data-next-item href=\"{}\">Next needing you: {} →</a>",
             escape_html(&next.href),
@@ -3006,13 +3215,7 @@ pub fn render_item(
                 "<h1 translate=\"no\">{}</h1>\n",
                 escape_html(&entry.package)
             ));
-            let ask = entry
-                .handoff
-                .as_ref()
-                .map(|handoff| {
-                    freshcrab::worker::public_escalation_reason(&handoff.unknown).to_string()
-                })
-                .or_else(|| entry.escalation_reason.clone())
+            let ask = entry_ask(entry)
                 .or_else(|| {
                     entry
                         .pending_filing
@@ -3069,7 +3272,9 @@ pub fn render_item(
                 .and_then(|view| view.decision.as_ref())
                 .filter(|decision| !decision.decision_revision.trim().is_empty());
             match decision {
-                Some(decision) => out.push_str(&updater_decision_html(entry, decision)),
+                Some(decision) => {
+                    out.push_str(&updater_decision_html(entry, decision, loopback_caller))
+                }
                 None if entry.testing && entry.pending_filing.is_some() => {
                     out.push_str(
                         "<p>Held filing: approval binds the exact filing tree and is recorded \
@@ -3158,11 +3363,8 @@ pub fn render_item(
             ));
             let ask = record
                 .manual_handling_reason()
-                .map(|reason| freshcrab::worker::public_escalation_reason(&reason).to_string())
-                .or_else(|| {
-                    (record.testing_held || record.testing_hold_refused)
-                        .then(|| "Approve held forward?".to_string())
-                })
+                .map(|reason| public_ask(&reason))
+                .or_else(|| held_forward(record).then(|| "Approve held forward?".to_string()))
                 .unwrap_or_else(|| {
                     if record.title.is_empty() {
                         record.reference.clone()
@@ -3301,9 +3503,10 @@ fn priority_html(handle: &str, current: Priority, overridden: bool) -> String {
 /// posts (never GETs), and the submit button starts disabled
 /// and is enabled only once this handler is attached —
 /// without the script the form cannot submit at all. A 2xx
-/// is read back: a decision reloads only on
+/// is read back: a decision navigates to the next
+/// Needs-you item (or the home) only on
 /// `recorded: true` (dry-run records into the shadow preview
-/// and reloads the same way; `recorded: false` shows the
+/// and navigates the same way; `recorded: false` shows the
 /// outcome without implying anything was persisted, and a
 /// namespace-mismatch 409 names the restart), a priority
 /// change only when the read-back
@@ -3450,6 +3653,7 @@ var mutationSection = document.currentScript && document.currentScript.closest("
 fn updater_decision_html(
     entry: &freshcrab::queue::QueueEntry,
     decision: &freshcrab_api::DecisionViewDto,
+    loopback_caller: bool,
 ) -> String {
     let mut out = String::from(
         "<section aria-labelledby=\"decision-updater\"><h2 id=\"decision-updater\">Decision</h2>\n",
@@ -3486,9 +3690,20 @@ fn updater_decision_html(
         }
         out.push_str("</fieldset>\n");
     }
-    // Decided-by defaults to the dashboard surface; the
-    // operator never types their own name to decide.
-    out.push_str("<input type=\"hidden\" name=\"decided_by\" value=\"dashboard\">\n");
+    // Decided-by defaults to the dashboard operator; the
+    // operator never types their own name to decide. The
+    // audit value distinguishes the loopback dashboard from
+    // a signed-in remote operator — the identity the UI
+    // actually knows — instead of one indistinguishable
+    // surface name for both.
+    let decided_by = if loopback_caller {
+        "dashboard (loopback)"
+    } else {
+        "dashboard (signed-in operator)"
+    };
+    out.push_str(&format!(
+        "<input type=\"hidden\" name=\"decided_by\" value=\"{decided_by}\">\n"
+    ));
     out.push_str(
         "<button type=\"submit\" disabled>Record decision locally (next cycle acts on it)</button> <span data-result role=\"status\"></span>\n</form>\n",
     );

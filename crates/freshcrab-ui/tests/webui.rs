@@ -991,6 +991,7 @@ fn dashboard_pages_keep_escaped_details_and_empty_states() {
         None,
         None,
         true,
+        None,
     );
     let queue = route_test(&get("/?tab=queue"), &snapshot, &config).body;
     for html in [&item, &queue] {
@@ -1096,6 +1097,7 @@ fn cycle_tab_renders_tool_metrics() {
         },
         true,
         "",
+        true,
         None,
         &[],
     );
@@ -1139,6 +1141,7 @@ fn cycle_tab_renders_tool_metrics() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        true,
         None,
         &[],
     );
@@ -1221,6 +1224,7 @@ fn dashboard_sections_carry_batches_beside_entries() {
             &freshcrab::api_dto::EfficiencyMetricsDto::default(),
             true,
             "",
+            true,
             None,
             &[],
         );
@@ -1250,6 +1254,7 @@ fn expired_cooldown_renders_expired_not_a_dash() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        true,
         None,
         &[],
     );
@@ -1280,6 +1285,7 @@ fn dashboard_tabs_are_shareable_and_only_render_the_selected_section() {
             &freshcrab::api_dto::EfficiencyMetricsDto::default(),
             true,
             "",
+            true,
             None,
             &[],
         )
@@ -1394,6 +1400,7 @@ fn dashboard_rows_with_the_same_updated_at_render_the_same_age() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        true,
         None,
         &[],
     );
@@ -1571,10 +1578,10 @@ fn budget_panel_records_both_stamps() {
     assert_eq!(json["queue_snapshot_at"], 1_700_000_100);
     let response = route_test_with_budget(&get("/"), &snapshot, &budget, &canned_config());
     assert_eq!(response.status, 200);
+    // No poll is recorded in this take: the snapshot stamp
+    // (22:15:00Z) is not labelled a poll time.
     assert!(
-        response
-            .body
-            .contains("last poll <time datetime=\"2023-11-14T22:15:00Z\">"),
+        response.body.contains("no poll recorded") && !response.body.contains("last poll <time"),
         "got: {}",
         response.body
     );
@@ -1664,6 +1671,7 @@ fn dashboard_suppresses_orphaned_section_on_unreadable_config() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        true,
         None,
         &[],
     );
@@ -1690,6 +1698,7 @@ fn dashboard_suppresses_orphaned_section_on_unreadable_config() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        true,
         None,
         &[],
     );
@@ -1799,6 +1808,7 @@ fn dashboard_shows_last_good_config_banner_on_unreadable_config() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         &banner,
+        banner.is_empty(),
         None,
         &[],
     );
@@ -1823,6 +1833,7 @@ fn dashboard_shows_last_good_config_banner_on_unreadable_config() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        true,
         None,
         &[],
     );
@@ -2141,6 +2152,7 @@ fn dashboard_shows_kill_switch_banner() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         &banner,
+        banner.is_empty(),
         None,
         &[],
     );
@@ -2213,6 +2225,7 @@ fn dashboard_escapes_store_values() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        true,
         None,
         &[],
     );
@@ -2273,7 +2286,7 @@ fn item_page_shows_every_field_and_the_forge_link() {
     let item = item_from_query(&snapshot, &parse_query("kind=review&ref=obs:123"))
         .unwrap()
         .unwrap();
-    let html = freshcrab_ui::webui::render_item(&snapshot, &config, item, None, None, true);
+    let html = freshcrab_ui::webui::render_item(&snapshot, &config, item, None, None, true, None);
     assert!(html.contains("← Needs you"), "got: {html}");
     assert!(
         html.contains("https://build.opensuse.org/request/show/123"),
@@ -2286,7 +2299,7 @@ fn item_page_shows_every_field_and_the_forge_link() {
     let item = item_from_query(&snapshot, &parse_query("kind=updater&package=theta"))
         .unwrap()
         .unwrap();
-    let html = freshcrab_ui::webui::render_item(&snapshot, &config, item, None, None, true);
+    let html = freshcrab_ui::webui::render_item(&snapshot, &config, item, None, None, true, None);
     assert!(
         html.contains("https://build.opensuse.org/request/show/456"),
         "got: {html}"
@@ -2335,6 +2348,7 @@ fn dashboard_browser() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        true,
         None,
         &["GitHub queue is not watched: drain warning".to_string()],
     );
@@ -2410,6 +2424,7 @@ fn dashboard_browser() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        true,
         None,
         &[],
     );
@@ -2676,6 +2691,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        true,
         None,
         &[],
     );
@@ -2717,6 +2733,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        true,
         None,
         &[],
     );
@@ -2743,6 +2760,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        true,
         None,
         &[],
     );
@@ -2765,6 +2783,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        true,
         None,
         &[],
     );
@@ -2812,6 +2831,7 @@ fn dashboard_shows_cycle_and_poll_status() {
             &freshcrab::api_dto::EfficiencyMetricsDto::default(),
             true,
             "",
+            true,
             None,
             &[],
         );
@@ -2857,6 +2877,7 @@ fn dashboard_shows_cycle_and_poll_status() {
             &freshcrab::api_dto::EfficiencyMetricsDto::default(),
             true,
             "",
+            true,
             None,
             &[],
         );
@@ -3117,6 +3138,7 @@ fn huge_page_number_does_not_panic_and_renders_empty() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        true,
         None,
         &[],
     );
@@ -4076,6 +4098,7 @@ fn item_page_priority_form_posts_to_the_priority_endpoint() {
                 None,
                 None,
                 true,
+                None,
             ),
             "alpha",
             "routine",
@@ -4088,6 +4111,7 @@ fn item_page_priority_form_posts_to_the_priority_endpoint() {
                 None,
                 None,
                 true,
+                None,
             ),
             "obs:2",
             "hotfix",
@@ -4191,6 +4215,7 @@ fn interactive_review_renders_only_for_escalated_items() {
         Some(&view),
         None,
         true,
+        None,
     );
     assert!(html.contains(">Decision</h2>"), "{html}");
     assert!(html.contains("data-decide=\"/api/decide\""), "{html}");
@@ -4210,10 +4235,11 @@ fn interactive_review_renders_only_for_escalated_items() {
         Some(&view),
         None,
         true,
+        None,
     );
     assert!(!html.contains("dashboard sign-in"), "{html}");
     assert!(
-        html.contains("name=\"decided_by\" value=\"dashboard\""),
+        html.contains("name=\"decided_by\" value=\"dashboard (loopback)\""),
         "decided-by defaulted, not typed: {html}"
     );
     assert!(!html.contains("data-token"), "{html}");
@@ -4227,6 +4253,7 @@ fn interactive_review_renders_only_for_escalated_items() {
         Some(&plain),
         None,
         true,
+        None,
     );
     assert!(!html.contains("data-decide=\""), "{html}");
 
@@ -4243,6 +4270,7 @@ fn interactive_review_renders_only_for_escalated_items() {
             Some(&blank),
             None,
             true,
+            None,
         );
         assert!(!html.contains("data-decide=\""), "{empty:?}: {html}");
     }
@@ -4261,6 +4289,7 @@ fn interactive_review_renders_only_for_escalated_items() {
         None,
         None,
         true,
+        None,
     );
     assert!(
         html.contains("data-decide=\"/api/review-decide\""),
@@ -4276,6 +4305,7 @@ fn interactive_review_renders_only_for_escalated_items() {
         None,
         None,
         true,
+        None,
     );
     assert_decision_form(&html, "/api/review-decide");
     // Two decision sections on one page each carry a scoped,
@@ -4316,6 +4346,7 @@ fn interactive_review_renders_only_for_escalated_items() {
         None,
         None,
         true,
+        None,
     );
     assert!(!html.contains("data-decide=\""), "{html}");
     // An empty or whitespace escalation revision renders no
@@ -4329,6 +4360,7 @@ fn interactive_review_renders_only_for_escalated_items() {
             None,
             None,
             true,
+            None,
         );
         assert!(!html.contains("data-decide=\""), "{empty:?}: {html}");
     }
@@ -4342,6 +4374,7 @@ fn interactive_review_renders_only_for_escalated_items() {
         None,
         None,
         true,
+        None,
     );
     assert!(!html.contains("data-decide=\""), "{html}");
 
@@ -4374,6 +4407,7 @@ fn remote_dashboard_disables_loopback_only_controls() {
             &freshcrab::api_dto::EfficiencyMetricsDto::default(),
             loopback_caller,
             "",
+            true,
             None,
             &[],
         )
@@ -4449,6 +4483,7 @@ fn remote_dashboard_disables_loopback_only_controls() {
             Some(&view),
             None,
             loopback_caller,
+            None,
         )
     };
     let remote_item = item(false);
@@ -4662,23 +4697,24 @@ fn dashboard_shows_unknown_items_and_inconclusive_in_needs_human() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        true,
         None,
         &[],
     );
     assert!(html.contains("Unknown items (1)"), "{html}");
     assert!(html.contains("default:obs:99"), "{html}");
     assert!(html.contains("unjudgeable submission shape"), "{html}");
-    // Canned needs-human rows (escalated entry, escalated
-    // record, expired cooldown) plus the inconclusive record
-    // plus the unknown item.
+    // The preset is the home set: canned escalated entry,
+    // escalated record, held filing and expired cooldown,
+    // plus the inconclusive record and the unknown item
+    // (orphaned unjudged — no present set here).
     assert!(
-        html.contains("Needs you</span> <strong>5</strong>"),
+        html.contains("Needs you</span> <strong>6</strong>"),
         "{html}"
     );
     // A state filter hides the unknown section (unknown items
-    // carry no state) while the Needs Human count keeps it:
-    // the preset replaces the state filter, so the count
-    // predicate is the wider one.
+    // carry no state) while the Needs-you preset count keeps
+    // it: the preset is the home set, not the filtered rows.
     let filtered = ListQuery {
         tab: Some("queue"),
         state: Some("escalated".to_string()),
@@ -4696,12 +4732,13 @@ fn dashboard_shows_unknown_items_and_inconclusive_in_needs_human() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        true,
         None,
         &[],
     );
     assert!(!html.contains("Unknown items ("), "{html}");
     assert!(
-        html.contains("Needs you</span> <strong>5</strong>"),
+        html.contains("Needs you</span> <strong>6</strong>"),
         "{html}"
     );
     // In-progress is the same render-only exclusion as state:
@@ -4723,17 +4760,18 @@ fn dashboard_shows_unknown_items_and_inconclusive_in_needs_human() {
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         true,
         "",
+        true,
         None,
         &[],
     );
     assert!(!html.contains("Unknown items ("), "{html}");
     assert!(
-        html.contains("Needs you</span> <strong>5</strong>"),
+        html.contains("Needs you</span> <strong>6</strong>"),
         "{html}"
     );
     // Queue/kind/day/activity name row properties an unknown
-    // item does not carry: each excludes it from the section
-    // and from the Needs Human count alike.
+    // item does not carry: each excludes it from the section,
+    // while the Needs-you preset count stays the home set.
     for filtered in [
         ListQuery {
             tab: Some("queue"),
@@ -4768,13 +4806,13 @@ fn dashboard_shows_unknown_items_and_inconclusive_in_needs_human() {
             &freshcrab::api_dto::EfficiencyMetricsDto::default(),
             true,
             "",
+            true,
             None,
             &[],
         );
         assert!(!html.contains("Unknown items ("), "{filtered:?}: {html}");
-        // The count is the no-unknown baseline's: the filter
-        // excluded the item from the count, not only the
-        // section (the row filters move the baseline too).
+        // The preset count is the home set either way: the
+        // unknown item counts once in it, filter or not.
         let mut baseline = snapshot.clone();
         baseline.unknown_items.clear();
         let baseline_html = freshcrab_ui::webui::render_dashboard(
@@ -4789,18 +4827,19 @@ fn dashboard_shows_unknown_items_and_inconclusive_in_needs_human() {
             &freshcrab::api_dto::EfficiencyMetricsDto::default(),
             true,
             "",
+            true,
             None,
             &[],
         );
-        let needs_human = |html: &str| {
-            html.split("Needs Human</span> <strong>")
+        let needs_you = |html: &str| {
+            html.split("Needs you</span> <strong>")
                 .nth(1)
                 .and_then(|rest| rest.split('<').next())
-                .map(str::to_string)
+                .and_then(|count| count.parse::<usize>().ok())
         };
         assert_eq!(
-            needs_human(&html),
-            needs_human(&baseline_html),
+            needs_you(&html),
+            needs_you(&baseline_html).map(|count| count + 1),
             "{filtered:?}"
         );
     }
@@ -5039,4 +5078,380 @@ fn trust_strip_marks_holding_surfaces() {
     let html = route_test(&get("/"), &snapshot, &config).body;
     assert!(html.contains("Trust: updater"), "{html}");
     assert!(html.contains("<mark>holding</mark>"), "{html}");
+}
+
+fn batch_record(value: serde_json::Value) -> freshcrab::batch::BatchRecord {
+    serde_json::from_value(value).unwrap()
+}
+
+fn unknown_record(key: &str, first_seen: &str) -> freshcrab::queue::UnknownItemRecord {
+    freshcrab::queue::UnknownItemRecord {
+        key: format!("default:{key}"),
+        alias: "default".to_string(),
+        target: "devel:foo/bar".to_string(),
+        reason: "unjudgeable submission shape".to_string(),
+        first_seen: first_seen.to_string(),
+        last_seen: first_seen.to_string(),
+        notified_reason: None,
+        pending_reason: None,
+    }
+}
+
+#[test]
+fn needs_you_dedup_keys_on_identity_not_generic_href() {
+    let mut snapshot = canned_snapshot();
+    snapshot.entries.clear();
+    snapshot.reviews.clear();
+    snapshot.unknown_items = vec![
+        unknown_record("obs:91", "2026-12-30T00:00:00Z"),
+        unknown_record("obs:92", "2026-12-30T01:00:00Z"),
+    ];
+    let held = |id: &str| {
+        batch_record(serde_json::json!({
+            "id": id, "devel_project": "KDE:Gear", "factory_version": "1.0",
+            "upstream_version": "2.0", "members": ["foo"], "status": "pending",
+            "testing": true,
+            "pending_filing": {"kind": "submit", "source_project": "home:alice",
+                "source_packages": ["foo"], "target_project": "KDE:Gear",
+                "description": "release", "tree": "tree"},
+            "created_at": "100", "updated_at": "100"
+        }))
+    };
+    let escalated = |id: &str| {
+        batch_record(serde_json::json!({
+            "id": id, "devel_project": "KDE:Gear", "factory_version": "1.0",
+            "upstream_version": "2.0", "members": ["foo"], "status": "escalated",
+            "escalation_reason": "OCR NO-GO on tree abc: secret finding detail",
+            "created_at": "100", "updated_at": "100"
+        }))
+    };
+    snapshot.batches = vec![
+        held("held-one"),
+        held("held-two"),
+        escalated("esc-one"),
+        escalated("esc-two"),
+    ];
+    let config = canned_config();
+    let html = freshcrab_ui::webui::render_dashboard(
+        &snapshot,
+        &canned_panel(&snapshot, &config),
+        &config,
+        &ListQuery::default(),
+        Some(&HashSet::from(["default".to_string()])),
+        &CycleStatus::default(),
+        None,
+        &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        true,
+        "",
+        true,
+        None,
+    );
+    assert!(html.contains("data-needs-you-count>6<"), "{html}");
+    for reference in [
+        "obs:91",
+        "obs:92",
+        "batch:held-one",
+        "batch:held-two",
+        "batch:esc-one",
+        "batch:esc-two",
+    ] {
+        assert!(html.contains(reference), "missing {reference}: {html}");
+    }
+    // The batch ask collapses a NO-GO excerpt like every
+    // other ask, never headlining the finding detail.
+    assert!(html.contains("OCR NO-GO (see OCR findings)"), "{html}");
+    assert!(!html.contains("secret finding detail"), "{html}");
+}
+
+#[test]
+fn mapping_held_forward_needs_you_and_asks_on_item_page() {
+    let mut snapshot = canned_snapshot();
+    snapshot.entries.clear();
+    let mut record = test_record("obs:77", "default");
+    record.updated_at = "100".to_string();
+    let mut value = serde_json::to_value(&record).unwrap();
+    value["testing_mapping_hold"] = serde_json::json!(true);
+    record = serde_json::from_value(value).unwrap();
+    assert!(record.forward_withheld());
+    snapshot.reviews = vec![record];
+    let config = canned_config();
+    let html = route_test(&get("/"), &snapshot, &config).body;
+    assert!(html.contains("Approve held forward?"), "{html}");
+    assert!(html.contains("obs:77"), "{html}");
+    let held = route_test(&get("/?tab=held"), &snapshot, &config).body;
+    assert!(held.contains("Held items (1)"), "{held}");
+    assert!(!held.contains("Held filings (0)"), "{held}");
+    assert!(held.contains("Held forwards (1)"), "{held}");
+    assert!(held.contains("obs:77"), "{held}");
+    let item = route_test(
+        &get("/item?kind=review&ref=obs:77&instance=default"),
+        &snapshot,
+        &config,
+    )
+    .body;
+    assert!(item.contains("Approve held forward?"), "{item}");
+}
+
+#[test]
+fn empty_home_never_claims_all_clear_under_warning_or_unknown_orphans() {
+    let mut snapshot = canned_snapshot();
+    snapshot.entries.clear();
+    snapshot.reviews.clear();
+    let config = canned_config();
+    let render = |present: Option<&HashSet<String>>, banner: &str| {
+        freshcrab_ui::webui::render_dashboard(
+            &snapshot,
+            &canned_panel(&snapshot, &config),
+            &config,
+            &ListQuery::default(),
+            present,
+            &CycleStatus::default(),
+            None,
+            &freshcrab::api_dto::ToolMetricsDto::default(),
+            &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+            true,
+            banner,
+            banner.is_empty(),
+            None,
+        )
+    };
+    let present = HashSet::from(["default".to_string()]);
+    let healthy = render(Some(&present), "");
+    assert!(
+        healthy.contains("Nothing needs you. The queue is handling itself."),
+        "{healthy}"
+    );
+    for html in [
+        render(None, ""),
+        render(Some(&present), "<p><mark>Warning</mark> poll failed</p>"),
+    ] {
+        assert!(!html.contains("handling itself"), "{html}");
+        assert!(html.contains("Nothing needs you"), "{html}");
+    }
+    let unknown = render(None, "");
+    assert!(unknown.contains("orphaned state unknown"), "{unknown}");
+}
+
+#[test]
+fn status_line_health_and_last_poll_are_honest_on_every_tab() {
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    let dashboard = dashboard_for(&snapshot, &canned_budget());
+    let mut state = state_dto(
+        &dashboard,
+        &config,
+        None,
+        &mut ScanCache::default(),
+        None,
+        None,
+        false,
+    );
+    state.poll = Some(PollState::from_attempt(PollAttempt::Failed {
+        at: now_unix(),
+        reason: "forge unreachable",
+    }));
+    for tab in ["needs-you", "queue", "activity", "system", "cycle"] {
+        let html = freshcrab_ui::webui::route_html(
+            &get(&format!("/?tab={tab}")),
+            &state,
+            None,
+            None,
+            true,
+        )
+        .body;
+        assert!(
+            html.contains("<strong>Needs attention</strong>"),
+            "tab {tab}: {html}"
+        );
+        assert!(
+            !html.contains("<strong>Healthy</strong>"),
+            "tab {tab}: {html}"
+        );
+    }
+    // No poll recorded: the snapshot stamp is not a poll time.
+    let html = route_test(&get("/"), &snapshot, &config).body;
+    assert!(html.contains("no poll recorded"), "{html}");
+    assert!(!html.contains("last poll <time"), "{html}");
+}
+
+#[test]
+fn trust_strip_releaser_holding_reflects_live_caps() {
+    let snapshot = canned_snapshot();
+    for (name, mutate) in [
+        (
+            "kill switch",
+            (|c: &mut Config| c.kill_switch = true) as fn(&mut Config),
+        ),
+        ("dry-run", |c: &mut Config| c.dry_run = true),
+        ("report-only", |c: &mut Config| c.report_only = true),
+        ("testing", |c: &mut Config| c.testing = true),
+    ] {
+        let mut config = canned_config();
+        config.releaser_mode = freshcrab::releaser::ReleaserMode::Live;
+        config.kill_switch = false;
+        config.dry_run = false;
+        config.report_only = false;
+        config.testing = false;
+        mutate(&mut config);
+        let html = route_test(&get("/"), &snapshot, &config).body;
+        let strip = html
+            .split("id=\"trust-strip\"")
+            .nth(1)
+            .and_then(|rest| rest.split("</p>").next())
+            .unwrap();
+        let releaser = strip.split("releaser").nth(1).unwrap();
+        assert!(
+            releaser.contains("<mark>holding</mark>"),
+            "{name} cap not holding: {strip}"
+        );
+        assert!(releaser.contains(name), "{name} cap unnamed: {strip}");
+    }
+    let mut config = canned_config();
+    config.releaser_mode = freshcrab::releaser::ReleaserMode::Live;
+    config.dry_run = false;
+    config.report_only = false;
+    config.testing = false;
+    let html = route_test(&get("/"), &snapshot, &config).body;
+    let strip = html
+        .split("id=\"trust-strip\"")
+        .nth(1)
+        .and_then(|rest| rest.split("</p>").next())
+        .unwrap();
+    let releaser = strip.split("releaser").nth(1).unwrap();
+    assert!(!releaser.contains("holding"), "uncapped live: {strip}");
+}
+
+#[test]
+fn queue_needs_you_preset_count_matches_home_set() {
+    let mut snapshot = canned_snapshot();
+    snapshot.unknown_items = vec![unknown_record("obs:99", "2026-12-30T00:00:00Z")];
+    let config = canned_config();
+    let present = HashSet::from(["default".to_string()]);
+    let render = |query: &ListQuery| {
+        freshcrab_ui::webui::render_dashboard(
+            &snapshot,
+            &canned_panel(&snapshot, &config),
+            &config,
+            query,
+            Some(&present),
+            &CycleStatus::default(),
+            None,
+            &freshcrab::api_dto::ToolMetricsDto::default(),
+            &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+            true,
+            "",
+            true,
+            None,
+        )
+    };
+    let home = render(&ListQuery::default());
+    let count = home
+        .split("data-needs-you-count>")
+        .nth(1)
+        .and_then(|rest| rest.split('<').next())
+        .unwrap()
+        .to_string();
+    let queue = render(&ListQuery {
+        tab: Some("queue"),
+        ..Default::default()
+    });
+    assert!(
+        queue.contains(&format!("Needs you</span> <strong>{count}</strong>")),
+        "preset count != home count {count}: {queue}"
+    );
+    // The queue-row human filter keeps its own predicate
+    // name, distinct from the home set.
+    assert!(queue.contains("> Needs human</label>"), "{queue}");
+}
+
+#[test]
+fn legacy_filter_only_urls_land_on_queue() {
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    for path in ["/?state=pending", "/?human=1", "/?q=alpha", "/?progress=1"] {
+        let html = route_test(&get(path), &snapshot, &config).body;
+        assert!(html.contains("<section id=\"queue\""), "{path}: {html}");
+    }
+    let html = route_test(&get("/"), &snapshot, &config).body;
+    assert!(html.contains("<section id=\"needs-you\">"), "{html}");
+}
+
+#[test]
+fn next_item_includes_orphaned_and_generic_href_kinds() {
+    let mut snapshot = canned_snapshot();
+    snapshot.entries.clear();
+    let mut current = test_record("obs:1", "default");
+    current.status = "escalated".to_string();
+    current.escalation_reason = Some("decide".to_string());
+    current.updated_at = "500".to_string();
+    let mut orphan = test_record("obs:2", "gone");
+    orphan.updated_at = "100".to_string();
+    snapshot.reviews = vec![current, orphan];
+    let config = canned_config();
+    let dashboard = dashboard_for(&snapshot, &canned_budget());
+    let mut state = state_dto(
+        &dashboard,
+        &config,
+        None,
+        &mut ScanCache::default(),
+        None,
+        None,
+        false,
+    );
+    state.instances.present = Some(std::collections::BTreeSet::from(["default".to_string()]));
+    state.instances.warning = None;
+    let html = freshcrab_ui::webui::route_html(
+        &get("/item?kind=review&ref=obs:1&instance=default"),
+        &state,
+        None,
+        None,
+        true,
+    )
+    .body;
+    assert!(html.contains("data-next-item"), "{html}");
+    assert!(html.contains("Next needing you: obs:2"), "{html}");
+}
+
+#[test]
+fn bulk_and_keyboard_scripts_guard_their_edges() {
+    let mut snapshot = canned_snapshot();
+    snapshot.reviews[1].escalation_revision = Some("b".repeat(64));
+    let config = canned_config();
+    let html = route_test(&get("/"), &snapshot, &config).body;
+    // Bulk: in-flight disable, error detail, recorded rows
+    // leave the list with the count updated.
+    for needle in [
+        "button.disabled = true",
+        "data.error",
+        "stale_decision",
+        ".remove()",
+        "data-needs-you-count",
+    ] {
+        assert!(html.contains(needle), "missing {needle}: {html}");
+    }
+    // Keyboard: checkbox/radio focus does not kill j/k/a/d;
+    // only text-like inputs guard.
+    assert!(html.contains("\"checkbox\""), "{html}");
+    assert!(html.contains("\"radio\""), "{html}");
+}
+
+#[test]
+fn unknown_waiting_since_rejects_impossible_dates_and_reads_fractional() {
+    let mut snapshot = canned_snapshot();
+    snapshot.entries.clear();
+    snapshot.reviews.clear();
+    snapshot.unknown_items = vec![
+        unknown_record("obs:bad", "2026-02-31T00:00:00Z"),
+        unknown_record("obs:frac", "2026-12-30T00:00:00.500Z"),
+    ];
+    let config = canned_config();
+    let html = route_test(&get("/"), &snapshot, &config).body;
+    // The impossible date is unknown (oldest, start unknown);
+    // the fractional-second instant parses to a real wait.
+    let bad = html.find("obs:bad").unwrap();
+    let frac = html.find("obs:frac").unwrap();
+    assert!(bad < frac, "{html}");
+    assert!(html.contains("waiting (start unknown)"), "{html}");
+    assert_eq!(html.matches("waiting (start unknown)").count(), 1, "{html}");
 }
