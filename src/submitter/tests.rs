@@ -471,6 +471,104 @@ fn embargoed_entry_filing_refuses_redacted() {
 }
 
 #[test]
+fn embargo_hold_fires_on_each_single_marking() {
+    // Each embargo marking alone holds the filing: the
+    // entry's own mark, a config marking for the package, an
+    // embargoed queue entry for the same package, and a
+    // shared-devel alias of a marked name. An embargoed
+    // entry for another package holds nothing.
+    let dry = live();
+    let entry_for = |embargoed: bool| {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            crate::queue::UpdateKind::Routine,
+        );
+        entry.embargoed = embargoed;
+        entry
+    };
+    let marked_config = |package: &str| {
+        let mut cfg = config(Some(10));
+        cfg.leap_cves = vec![crate::config::LeapCve {
+            package: package.to_string(),
+            cve: "CVE-2026-12345".to_string(),
+            embargoed: true,
+        }];
+        cfg
+    };
+    // The filing sources `bar`, so the alias leg reads the
+    // gateway aliases, never the source name itself.
+    let filing = submit_filing_for("bar", "tree".to_string());
+    let held = |queue: &mut Queue, cfg: &Config, gateway: &FakeObsGateway, entry: &QueueEntry| {
+        matches!(
+            file_pending_filing(queue, gateway, cfg, entry, &filing, None, &dry),
+            FileOutcome::Held { reason } if reason == crate::queue::EMBARGO_HOLD_REASON
+        )
+    };
+    // The entry's own mark alone.
+    assert!(held(
+        &mut test_queue(),
+        &config(Some(10)),
+        &FakeObsGateway::new(),
+        &entry_for(true)
+    ));
+    // A config marking for the package alone.
+    assert!(held(
+        &mut test_queue(),
+        &marked_config("foo"),
+        &FakeObsGateway::new(),
+        &entry_for(false)
+    ));
+    // An embargoed queue entry for the same package alone
+    // (the Leap sibling of the clean Factory entry).
+    let mut queue = test_queue();
+    let mut sibling = entry_for(true);
+    sibling.target = Target::Leap {
+        version: "15.6".to_string(),
+    };
+    queue.add(sibling, DedupChecks::none(), &dry).unwrap();
+    assert!(held(
+        &mut queue,
+        &config(Some(10)),
+        &FakeObsGateway::new(),
+        &entry_for(false)
+    ));
+    // A shared-devel alias of a marked name alone.
+    let mut gateway = FakeObsGateway::new();
+    gateway.factory_packages_for_devel = Ok(vec!["baz".to_string(), "bar2".to_string()]);
+    assert!(held(
+        &mut test_queue(),
+        &marked_config("baz"),
+        &gateway,
+        &entry_for(false)
+    ));
+    // An embargoed entry for another package holds nothing:
+    // the filing passes the embargo check and stops at the
+    // lock take (the entry is not in the queue).
+    let mut queue = test_queue();
+    let mut other = entry_for(true);
+    other.package = "other".to_string();
+    queue.add(other, DedupChecks::none(), &dry).unwrap();
+    match file_pending_filing(
+        &mut queue,
+        &FakeObsGateway::new(),
+        &config(Some(10)),
+        &entry_for(false),
+        &filing,
+        None,
+        &dry,
+    ) {
+        FileOutcome::Skipped { reason } => {
+            assert!(reason.contains("cannot take the filing lock"), "{reason}");
+        }
+        _ => panic!("expected Skipped past the embargo check"),
+    }
+}
+
+#[test]
 fn renamed_forward_to_embargoed_factory_name_holds() {
     // Candidate construction keys on the devel alias; the
     // resolved Factory name carries the embargo marking.
@@ -8636,6 +8734,44 @@ fn submitter_records_filing_intent_before_post() {
 }
 
 #[test]
+fn filed_outcome_keeps_lock_and_intent_for_the_caller() {
+    // A filed outcome leaves the submitter lock and the
+    // filing intent standing: the caller marks the entry
+    // filed, which drops both with the record. Clearing
+    // either here would lose the residue a crash between
+    // the POST and the caller's mark must reconcile.
+    let dry = live();
+    let mut queue = test_queue();
+    let tree = add_stamped_entry(&mut queue);
+    queue
+        .record_pending_filing("foo", submit_filing(tree), &dry)
+        .expect("record filing");
+    let entry = queue.find("foo").expect("entry").clone();
+    let filing = entry.pending_filing.clone().expect("filing");
+    let mut gateway = FakeObsGateway::new();
+    gateway.source_files = Ok(gate_files());
+    gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+    match file_pending_filing(
+        &mut queue,
+        &gateway,
+        &config(None),
+        &entry,
+        &filing,
+        None,
+        &dry,
+    ) {
+        FileOutcome::Filed(id) => assert_eq!(id, "1400001"),
+        _ => panic!("expected Filed"),
+    }
+    let entry = queue.find("foo").expect("entry");
+    assert_eq!(
+        entry.lock.as_ref().map(|lock| lock.locked_by.as_str()),
+        Some("submitter")
+    );
+    assert_eq!(entry.action_intent.as_deref(), Some("file SR for foo"));
+}
+
+#[test]
 fn submitter_records_no_intent_when_open_sr_check_refuses() {
     // Pre-POST validation runs before the intent is recorded:
     // an open SR refuses the filing, so no durable intent may
@@ -10232,6 +10368,49 @@ fn testing_approved_filing_files_in_testing_mode() {
     assert_eq!(entry.status, "done");
     assert_eq!(entry.sr_id.as_deref(), Some("1400001"));
     assert!(entry.pending_filing.is_none());
+}
+
+#[test]
+fn approved_unproven_filing_held_counts_as_held() {
+    // An approved filing whose evidence cannot file as-is
+    // (here: no verdict recorded) waits for the grading
+    // re-run and counts in `direct_held`, like a testing
+    // hold; it files nothing and the filing stands.
+    let dry = live();
+    let mut queue = test_queue();
+    let tree = add_unjudged_entry(&mut queue);
+    queue
+        .record_pending_filing("foo", submit_filing(tree), &dry)
+        .expect("record filing");
+    queue
+        .mark_testing_for("foo", "", &dry)
+        .expect("mark testing");
+    let fingerprint = queue
+        .find("foo")
+        .unwrap()
+        .testing_review_fingerprint()
+        .expect("filing present");
+    queue
+        .record_handoff_decision(
+            "foo",
+            HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+            &dry,
+        )
+        .expect("record decision");
+    let mut gateway = FakeObsGateway::new();
+    gateway.source_files = Ok(gate_files());
+    gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+    let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, true)
+        .expect("submitter run");
+    assert_eq!(report.direct_filed, 0);
+    assert_eq!(report.direct_held, 1, "{report:?}");
+    assert_eq!(report.outcomes.len(), 1);
+    assert_eq!(report.outcomes[0].outcome, "held");
+    assert_eq!(
+        report.outcomes[0].reason,
+        "approved filing awaiting grading re-run"
+    );
+    assert!(queue.find("foo").unwrap().pending_filing.is_some());
 }
 
 #[test]
