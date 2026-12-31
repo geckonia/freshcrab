@@ -130,6 +130,7 @@ mod tests {
                 srs_filed_today: 4,
                 reserved_sr_slots: 1,
                 hygiene_watched: BTreeSet::from(["tmux".to_string(), "vim".to_string()]),
+                hygiene: Default::default(),
                 snapshot_at: 1_700_000_300,
                 incoming: Vec::new(),
                 incoming_total: 0,

@@ -112,6 +112,7 @@ pub fn dashboard_from_state(state: &StateDto) -> DashboardSnapshot {
             srs_filed_today: state.snapshot.srs_filed_today,
             reserved_sr_slots: state.snapshot.reserved_sr_slots,
             hygiene_watched: state.snapshot.hygiene_watched.iter().cloned().collect(),
+            hygiene: state.snapshot.hygiene.clone(),
             snapshot_at: state.snapshot.snapshot_at,
             incoming: state.snapshot.incoming.clone(),
             incoming_total: state.snapshot.incoming_total,
@@ -630,6 +631,7 @@ fn resolve_tab(query: &ListQuery) -> (&'static str, Option<&'static str>) {
         Some("system") => ("system", None),
         Some("cycle") => ("system", Some("cycle")),
         Some("releaser") => ("system", Some("releaser")),
+        Some("hygiene") => ("queue", Some("hygiene")),
         Some("held") => ("queue", Some("held")),
         Some("escalated") => ("queue", Some("escalated")),
         Some("in-progress") => ("queue", Some("in-progress")),
@@ -814,6 +816,7 @@ pub fn render_dashboard(
         }
         ("system", _) => {
             out.push_str("<h2>System</h2>\n");
+            out.push_str(&system_section_nav(section));
             if loopback_caller {
                 out.push_str("<p><a href=\"/scope\">Updater scope</a></p>\n");
             }
@@ -837,6 +840,7 @@ pub fn render_dashboard(
                 "escalated" => out.push_str(&render_escalated_section(snapshot)),
                 "in-progress" => out.push_str(&render_in_progress_at(snapshot, now_unix())),
                 "parked" => out.push_str(&render_parked_section(snapshot)),
+                "hygiene" => out.push_str(&render_hygiene_section(snapshot, config, now_unix())),
                 _ => out.push_str(&render_orphaned_section(snapshot, present)),
             }
         }
@@ -1049,7 +1053,7 @@ fn trust_strip(config: &Config) -> String {
 }
 
 /// The Queue tab's section nav: the full queue plus the
-/// held/escalated/parked/orphaned/in-progress sections,
+/// held/escalated/parked/orphaned/in-progress/hygiene sections,
 /// reached by their legacy tab ids so old links and the
 /// section URLs stay the same.
 fn queue_section_nav(active: &str) -> String {
@@ -1061,6 +1065,7 @@ fn queue_section_nav(active: &str) -> String {
         ("parked", "Parked"),
         ("orphaned", "Orphaned"),
         ("in-progress", "In progress"),
+        ("hygiene", "Hygiene"),
     ] {
         let href = if id == "all" {
             "/?tab=queue".to_string()
@@ -1079,6 +1084,157 @@ fn queue_section_nav(active: &str) -> String {
         }
     }
     out.push_str("</ol></nav>\n");
+    out
+}
+
+/// The System tab's section nav: cycle, trust/roles, and
+/// the releaser decision surface are sections of one tab,
+/// reached by their section ids, so the four-tab layout
+/// carries them without a tab per surface.
+fn system_section_nav(active: Option<&str>) -> String {
+    let mut out = String::from("<nav aria-label=\"System sections\"><ol>");
+    for (id, label, href) in [
+        ("cycle", "Cycle", "/?tab=cycle"),
+        ("roles", "Trust & roles", "/?tab=system"),
+        ("releaser", "Releaser decisions", "/?tab=releaser"),
+    ] {
+        let current = match (active, id) {
+            (Some(section), _) if section == id => true,
+            (None, "roles") => true,
+            _ => false,
+        };
+        if current {
+            out.push_str(&format!(
+                "<li><a href=\"{href}\" aria-current=\"true\"><strong>{}</strong></a></li>",
+                escape_html(label)
+            ));
+        } else {
+            out.push_str(&format!(
+                "<li><a href=\"{href}\">{}</a></li>",
+                escape_html(label)
+            ));
+        }
+    }
+    out.push_str("</ol></nav>\n");
+    out
+}
+
+/// The Queue tab's hygiene section: what the sweep checks,
+/// when it last ran, every finding still qualifying with
+/// its per-package state, and the finding-to-fix flow.
+/// A finding inside its grace period is the needs-you
+/// window (fix it or object before enforcement); a due
+/// finding is the auto-fix queue (delete the package or
+/// remove the repository at the next sweep, when the live
+/// gate is open and the notification was delivered). A
+/// finding the recheck no longer qualifies is absent:
+/// absence after a sweep is the cleared state. No sweep
+/// yet is unknown, never clean, and a failed sweep's
+/// backoff is stated beside the findings it froze.
+fn render_hygiene_section(snapshot: &QueueSnapshot, config: &Config, now: u64) -> String {
+    let hygiene = &snapshot.hygiene;
+    let grace = freshcrab::cleanup::CLEANUP_GRACE_SECS;
+    let due = hygiene
+        .findings
+        .iter()
+        .filter(|finding| now.saturating_sub(finding.first_seen_unix) >= grace)
+        .count();
+    let in_grace = hygiene.findings.len() - due;
+    let mut out = format!("<h2>Hygiene ({})</h2>\n", hygiene.findings.len());
+    out.push_str(
+        "<p>Checks: obsolete repositories in the maintained devel and home \
+         projects, and packages long-broken in every repository that counts \
+         and never integrated. The sweep itself only reads; enforcement is \
+         the one write, and it is gated below.</p>\n",
+    );
+    match hygiene.last_run_unix {
+        Some(at) => out.push_str(&format!(
+            "<p>Last sweep {} ago ({}).</p>\n",
+            duration_text(now.saturating_sub(at)),
+            format_cycle_time(&at.to_string())
+        )),
+        None => out.push_str(
+            "<p><mark>Warning</mark> No hygiene sweep has run yet — hygiene \
+             state is unknown, not clean.</p>\n",
+        ),
+    }
+    if hygiene.failure_count > 0 {
+        let retry = match hygiene.retry_after_unix {
+            Some(at) if at > now => format!("; retry after {}", format_cycle_time(&at.to_string())),
+            _ => String::new(),
+        };
+        out.push_str(&format!(
+            "<p><mark>Warning</mark> The sweep is failing: {} consecutive \
+             failure(s){retry}. Findings below are as of the last completed \
+             sweep.</p>\n",
+            hygiene.failure_count
+        ));
+    }
+    out.push_str(&format!(
+        "<p>Flow: a finding is notified, then holds for a {}-day grace \
+         period — that window needs you: fix the package or object before \
+         it ends. A finding still qualifying after grace is due and \
+         auto-fixed at the next sweep (package deleted, repository \
+         removed) when the live gate is open and its notification was \
+         delivered; a failed enforcement keeps the finding for retry. \
+         Each sweep rechecks every finding: one that no longer qualifies \
+         clears and leaves this list, and changed evidence re-qualifies \
+         with a fresh notice and grace period.</p>\n",
+        freshcrab::cleanup::CLEANUP_GRACE_DAYS
+    ));
+    let enforcement = if config.kill_switch {
+        "held (kill switch)"
+    } else if config.dry_run {
+        "held (dry-run)"
+    } else if config.report_only {
+        "held (report-only)"
+    } else if config.testing {
+        "held (testing)"
+    } else {
+        "live (due findings are enforced at the next sweep)"
+    };
+    out.push_str(&format!(
+        "<p>Enforcement: {enforcement}. {} finding(s) in grace (needs you), \
+         {} due (auto-fix queued).</p>\n",
+        in_grace, due
+    ));
+    if hygiene.findings.is_empty() {
+        if hygiene.last_run_unix.is_some() && hygiene.failure_count == 0 {
+            out.push_str("<p>No findings. The last sweep found nothing still qualifying.</p>\n");
+        } else {
+            out.push_str(
+                "<p>No findings recorded. Without a completed sweep this is \
+                 not an all-clear.</p>\n",
+            );
+        }
+        return out;
+    }
+    out.push_str("<ol>\n");
+    for finding in &hygiene.findings {
+        let state = if now.saturating_sub(finding.first_seen_unix) >= grace {
+            "due — auto-fix queued for the next sweep".to_string()
+        } else {
+            format!(
+                "in grace until {} — needs you before then",
+                format_cycle_time(&(finding.first_seen_unix + grace).to_string())
+            )
+        };
+        let reason = if finding.reason.trim().is_empty() {
+            "no reason recorded".to_string()
+        } else {
+            escape_html(finding.reason.trim())
+        };
+        out.push_str(&format!(
+            "<li data-hygiene-finding><strong>{} {}/{}</strong> — {state}<br>\
+             <small>first seen {} ({} ago)</small><br>{reason}</li>\n",
+            escape_html(&finding.kind),
+            escape_html(&finding.project),
+            escape_html(&finding.name),
+            format_cycle_time(&finding.first_seen_unix.to_string()),
+            duration_text(now.saturating_sub(finding.first_seen_unix)),
+        ));
+    }
+    out.push_str("</ol>\n");
     out
 }
 
@@ -1127,6 +1283,7 @@ fn render_roles_section(
         trust.unknown.label(),
         trust.mutations.label(),
     ));
+    out.push_str(&render_releaser_decision_surface(config));
     out.push_str(&releaser_mode_switch_html(mode, loopback_caller));
     out.push_str("<h3>Audit</h3>\n");
     let Some(audit) = audit else {
@@ -1156,6 +1313,18 @@ fn render_roles_section(
             audit.total
         ));
     }
+    let (mut executed, mut would_do, mut refused) = (0usize, 0usize, 0usize);
+    for record in &audit.records {
+        match record.outcome {
+            freshcrab::releaser::DecisionOutcome::Executed { .. } => executed += 1,
+            freshcrab::releaser::DecisionOutcome::WouldDo { .. } => would_do += 1,
+            freshcrab::releaser::DecisionOutcome::Refused { .. } => refused += 1,
+        }
+    }
+    out.push_str(&format!(
+        "<p>Shown outcomes: {executed} executed, {would_do} would-do, \
+         {refused} refused.</p>\n"
+    ));
     out.push_str("<ol>\n");
     for record in audit.records.iter().rev() {
         let decision = match &record.decision {
@@ -1219,6 +1388,58 @@ fn render_roles_section(
     }
     out.push_str("</ol>\n");
     out
+}
+
+/// The releaser decision surface: staging accept, decline,
+/// supersede, and rebuild as typed, gate-bound decisions,
+/// rendered audit/read-only. This page records no decision
+/// and writes nothing to a forge; accept and decline are
+/// human-only decisions, taken by the operator through the
+/// typed decision path and judged by their required gates
+/// under the configured mode. A submit target the gates
+/// cannot judge refuses UNJUDGED, stated here rather than
+/// smoothed over, and no external staging normalisation is
+/// assumed: the gates judge the request as served.
+fn render_releaser_decision_surface(config: &Config) -> String {
+    let mode = config.releaser_mode;
+    let cap = releaser_cap(config);
+    let effective = match (mode.label(), cap) {
+        ("live", Some(cap)) => format!("live, capped by {cap}"),
+        (label, _) => label.to_string(),
+    };
+    format!(
+        "<h3>Releaser decisions</h3>\n\
+         <p>Staging decisions, audit/read-only on this page: no decision \
+         form here and no forge write from here. Accept and decline are \
+         human-only decisions; the operator takes each one through the \
+         typed decision path, where its required gates judge it under \
+         the releaser mode (<strong>{}</strong> — {}). The only write on \
+         this page is the loopback mode switch below.</p>\n\
+         <ul>\n\
+         <li><strong>accept</strong> a request in new or review, judged by \
+         the gate set of its single action (a submit carries installcheck, \
+         build-cycles, duplicated-binaries, and downgrade-guard; accept \
+         never forces past open reviews)</li>\n\
+         <li><strong>decline</strong> a request in new or review, with a \
+         required reason</li>\n\
+         <li><strong>supersede</strong> a request with a newer one that is \
+         not settled against it</li>\n\
+         <li><strong>rebuild</strong> a package cell with a known build \
+         status in its repository and arch</li>\n</ul>\n\
+         <p>Flow: the request stands in new or review, its required gates \
+         are judged, the mode judges the outcome — disabled refuses, \
+         dry-run records a would-do line, live executes only a \
+         gate-passing decision — and every judged decision lands in the \
+         audit trail below. A failed, unproven, or missing gate refuses \
+         with its reason and writes nothing.</p>\n\
+         <p>Submit accept judges openSUSE:Factory targets. A submit to \
+         another target refuses UNJUDGED: target-repository derivation is \
+         not wired, so non-Factory staging is not judged here and no \
+         accept is offered for it. No external staging normalisation is \
+         assumed; the gates judge the request as served.</p>\n",
+        escape_html(&effective),
+        freshcrab::releaser::execution_wording(mode),
+    )
 }
 
 /// The releaser mode switch form, loopback caller only:

@@ -346,6 +346,7 @@ fn canned_snapshot() -> QueueSnapshot {
             cap_stopped: 0,
         }),
         hygiene_watched: HashSet::from(["zeta".to_string()]),
+        hygiene: Default::default(),
         srs_filed_today: 0,
         reserved_sr_slots: 0,
         snapshot_at: 1_700_000_000,
@@ -2379,6 +2380,7 @@ fn row_ages_come_from_the_passed_now() {
         srs_filed_today: 0,
         reserved_sr_slots: 0,
         hygiene_watched: HashSet::new(),
+        hygiene: Default::default(),
         snapshot_at: 1_700_000_000,
     };
     let config = canned_config();
@@ -11116,6 +11118,7 @@ fn canned_activity_snapshot(now: u64) -> QueueSnapshot {
         srs_filed_today: 0,
         reserved_sr_slots: 0,
         hygiene_watched: HashSet::new(),
+        hygiene: Default::default(),
         snapshot_at: now,
     }
 }
@@ -11167,6 +11170,7 @@ fn activity_ignores_a_corrupt_action_timestamp() {
         srs_filed_today: 0,
         reserved_sr_slots: 0,
         hygiene_watched: HashSet::new(),
+        hygiene: Default::default(),
         snapshot_at: now,
     };
     let stats = activity_stats(&snapshot, 0, now + DAY_SECS, now, Default::default());
@@ -11501,6 +11505,7 @@ fn activity_stats_cooldown_expired_requires_self_filed_and_not_hotfix() {
         srs_filed_today: 0,
         reserved_sr_slots: 0,
         hygiene_watched: HashSet::new(),
+        hygiene: Default::default(),
         snapshot_at: now,
     };
     let stats = activity_stats(&snapshot, day0, day0 + DAY_SECS, now, Default::default());
@@ -11557,6 +11562,7 @@ fn activity_reviewed_requires_a_decision_not_just_a_timestamp() {
         srs_filed_today: 0,
         reserved_sr_slots: 0,
         hygiene_watched: HashSet::new(),
+        hygiene: Default::default(),
         snapshot_at: now,
     };
     let stats = activity_stats(&snapshot, day0, day0 + DAY_SECS, now, Default::default());
@@ -11662,6 +11668,7 @@ fn activity_stats_srs_filed_requires_sr_id_and_counts_forwards_once() {
         srs_filed_today: 0,
         reserved_sr_slots: 0,
         hygiene_watched: HashSet::new(),
+        hygiene: Default::default(),
         snapshot_at: now,
     };
     let stats = activity_stats(&snapshot, day0, day0 + DAY_SECS, now, Default::default());
@@ -11697,6 +11704,7 @@ fn activity_stats_counts_entry_escalations_too() {
         srs_filed_today: 0,
         reserved_sr_slots: 0,
         hygiene_watched: HashSet::new(),
+        hygiene: Default::default(),
         snapshot_at: now,
     };
     let stats = activity_stats(&snapshot, day0, day0 + DAY_SECS, now, Default::default());
@@ -11788,6 +11796,7 @@ fn activity_stats_empty_range_is_zero() {
         srs_filed_today: 0,
         reserved_sr_slots: 0,
         hygiene_watched: HashSet::new(),
+        hygiene: Default::default(),
         snapshot_at: 0,
     };
     let stats = activity_stats(&snapshot, 0, 7 * DAY_SECS, 0, Default::default());

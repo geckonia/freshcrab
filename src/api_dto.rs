@@ -508,6 +508,15 @@ pub struct SnapshotDto {
     /// Packages the hygiene sweeps watch. A set on the wire is
     /// sorted (`BTreeSet`) so the encoding is deterministic.
     pub hygiene_watched: BTreeSet<String>,
+    /// The hygiene sweep state the dashboard's hygiene
+    /// section renders: when the sweep last ran, the
+    /// failure backoff standing over it, and every finding
+    /// still qualifying (in its grace period or due).
+    /// Defaulted so a state from a daemon that predates
+    /// the field decodes as never-run with no findings,
+    /// which the section states as unknown, not clean.
+    #[serde(default)]
+    pub hygiene: HygieneStateDto,
     /// When the snapshot was taken, epoch seconds.
     pub snapshot_at: u64,
     /// The incoming-queue escalations awaiting the human,
@@ -533,6 +542,48 @@ pub struct SnapshotDto {
     /// The arms the latest incoming poll scanned.
     #[serde(default)]
     pub incoming_arms_scanned: usize,
+}
+
+/// One hygiene finding still qualifying at snapshot time:
+/// a stale package or an obsolete repository, the evidence
+/// it was notified with, and when it first qualified. The
+/// grace period runs from `first_seen_unix`; a finding the
+/// recheck no longer qualifies is absent, which is how a
+/// cleared finding reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HygieneFindingDto {
+    /// `package` or `repository`.
+    pub kind: String,
+    pub project: String,
+    /// The package or repository name.
+    pub name: String,
+    pub first_seen_unix: u64,
+    /// The notified evidence, scrubbed daemon-side like
+    /// every other served reason.
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// The hygiene sweep state as published: the checks are
+/// the obsolete-repository sweep and the long-broken,
+/// never-integrated package sweep over the maintained
+/// devel and home projects.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HygieneStateDto {
+    /// When a sweep last completed, epoch seconds; `None`
+    /// when no sweep has run, which is unknown state,
+    /// never a clean result.
+    #[serde(default)]
+    pub last_run_unix: Option<u64>,
+    /// When a failed sweep may retry, epoch seconds.
+    #[serde(default)]
+    pub retry_after_unix: Option<u64>,
+    /// Consecutive failed sweeps standing in the backoff.
+    #[serde(default)]
+    pub failure_count: u32,
+    /// Findings still qualifying, oldest first-seen first.
+    #[serde(default)]
+    pub findings: Vec<HygieneFindingDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

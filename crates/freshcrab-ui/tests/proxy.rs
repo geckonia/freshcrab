@@ -62,6 +62,7 @@ fn dashboard_with_records(
             srs_filed_today: 0,
             reserved_sr_slots: 0,
             hygiene_watched: HashSet::new(),
+            hygiene: Default::default(),
             snapshot_at: 1_700_000_000,
         }),
         budget: Arc::new(BudgetTake {
