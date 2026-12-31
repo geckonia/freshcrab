@@ -254,6 +254,36 @@ def check(browser, fixtures):
             "/item?kind=incoming&key=key-b&instance=" + first["instance"])
         assert "obs:123" in rows.nth(1).inner_text()
         assert "second finding" in rows.nth(1).inner_text()
+    # No dedupe key (missing, empty or bare-prefix row_id):
+    # the forge page is the row link, and without one the
+    # row links nowhere -- never an item link with an empty
+    # key. The Rust row_href twin pins the same shapes.
+    forge = "https://build.opensuse.org/request/show/"
+    keyless = []
+    for index, row_id in enumerate([None, "", "incoming:"]):
+        linked_row = dict(base, handle=f"obs:{201 + index}",
+                          external_url=forge + str(201 + index),
+                          title=f"keyless linked {index}")
+        plain_row = dict(base, handle=f"obs:{204 + index}",
+                         external_url=None,
+                         title=f"keyless plain {index}")
+        for keyless_row in (linked_row, plain_row):
+            if row_id is None:
+                keyless_row.pop("row_id", None)
+            else:
+                keyless_row["row_id"] = row_id
+        keyless += [linked_row, plain_row]
+    # A missing external_url key reads like None.
+    del keyless[1]["external_url"]
+    incoming.update(rows=keyless, shown=len(keyless), total=len(keyless))
+    tick(incoming)
+    rows = page.locator("#queue tbody tr")
+    assert rows.count() == len(keyless)
+    for index in range(3):
+        assert rows.nth(2 * index).locator("a").get_attribute("href") == (
+            forge + str(201 + index))
+        assert rows.nth(2 * index + 1).locator("a").get_attribute("href") is None
+    incoming.update(rows=[linked, plain], shown=2, total=2)
     decision.update(rows=[], shown=0, total=0)
     tick(decision)
     assert page.evaluate("document.activeElement.id") == "queue-count"

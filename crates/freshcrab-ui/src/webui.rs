@@ -5246,3 +5246,63 @@ mod releaser_tab_tests {
         assert!(raw_present.is_empty(), "raw {raw_present:?} in {section}");
     }
 }
+
+#[cfg(test)]
+mod row_href_tests {
+    use super::*;
+
+    fn incoming(row_id: &str, external_url: Option<&str>) -> QueueRow {
+        QueueRow {
+            row_id: row_id.to_string(),
+            handle: "obs:123".to_string(),
+            entry_index: None,
+            title: "finding".to_string(),
+            author: String::new(),
+            instance: "obs".to_string(),
+            queue: "incoming",
+            is_record: false,
+            state: "escalated".to_string(),
+            phase: String::new(),
+            stale: false,
+            ask: None,
+            kind: "comment".to_string(),
+            priority: Priority::Routine,
+            priority_overridden: false,
+            updated_at: "0".to_string(),
+            cooldown_expired: false,
+            lock_holder: None,
+            lock_step: None,
+            cooldown_remaining_secs: None,
+            grace_remaining_secs: None,
+            obs_build: None,
+            external_url: external_url.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn incoming_empty_key_falls_back_to_external_url() {
+        // No dedupe key (empty row_id, or the bare prefix):
+        // the forge page is the row link, and without one
+        // the row links nowhere. The dashboard JS twin pins
+        // the same shapes plus a missing row_id.
+        let forge = "https://build.opensuse.org/request/show/123";
+        for row_id in ["", "incoming:"] {
+            assert_eq!(
+                row_href(&incoming(row_id, Some(forge))).as_deref(),
+                Some(forge),
+                "{row_id:?} with external_url"
+            );
+            assert_eq!(
+                row_href(&incoming(row_id, None)),
+                None,
+                "{row_id:?} without external_url"
+            );
+        }
+        // A present key links the item page even when the
+        // forge page rides along.
+        assert_eq!(
+            row_href(&incoming("incoming:keya", Some(forge))).as_deref(),
+            Some("/item?kind=incoming&key=keya&instance=obs")
+        );
+    }
+}
