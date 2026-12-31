@@ -1640,7 +1640,8 @@ fn render_roles_section(
         "<h2>Trust &amp; roles</h2>\n<dl><dt>updater</dt><dd>{}</dd>\
          <dt>maintainer</dt><dd>{}</dd>\
          <dt>releaser</dt><dd>{} — {execution}; decisions accept, decline, \
-         supersede, rebuild (typed, gate-bound, audited)</dd></dl>\n",
+         supersede, rebuild, stage, unstage, accept-staging, exclude, \
+         unexclude, register-staging (typed, gate-bound, audited)</dd></dl>\n",
         updater_state(config),
         maintainer_state(config),
         mode.label(),
@@ -1736,6 +1737,60 @@ fn render_roles_section(
                 escape_html(repository),
                 escape_html(arch)
             ),
+            freshcrab::releaser::ReleaserDecision::Stage {
+                workflow_project,
+                staging,
+                request,
+            } => format!(
+                "stage request {} into {} of {}",
+                escape_html(request),
+                escape_html(staging),
+                escape_html(workflow_project)
+            ),
+            freshcrab::releaser::ReleaserDecision::Unstage {
+                workflow_project,
+                staging,
+                request,
+            } => format!(
+                "unstage request {} from {} of {}",
+                escape_html(request),
+                escape_html(staging),
+                escape_html(workflow_project)
+            ),
+            freshcrab::releaser::ReleaserDecision::AcceptStaging {
+                workflow_project,
+                staging,
+            } => format!(
+                "accept staging {} into {}",
+                escape_html(staging),
+                escape_html(workflow_project)
+            ),
+            freshcrab::releaser::ReleaserDecision::Exclude {
+                workflow_project,
+                request,
+                reason,
+            } => format!(
+                "exclude request {} from {}: {}",
+                escape_html(request),
+                escape_html(workflow_project),
+                escape_html(reason.trim())
+            ),
+            freshcrab::releaser::ReleaserDecision::Unexclude {
+                workflow_project,
+                request,
+            } => format!(
+                "unexclude request {} in {}",
+                escape_html(request),
+                escape_html(workflow_project)
+            ),
+            freshcrab::releaser::ReleaserDecision::RegisterStaging {
+                workflow_project,
+                staging,
+            } => format!(
+                "register {} as staging of {}",
+                escape_html(staging),
+                escape_html(workflow_project)
+            ),
         };
         let gates = record
             .gates
@@ -1770,8 +1825,9 @@ fn render_roles_section(
     out
 }
 
-/// The releaser decision surface: staging accept, decline,
-/// supersede, and rebuild as typed, gate-bound decisions,
+/// The releaser decision surface: accept, decline,
+/// supersede, rebuild, and the staging-workflow decisions
+/// as typed, gate-bound decisions,
 /// rendered audit/read-only. This page records no decision
 /// and writes nothing to a forge; accept and decline are
 /// human-only decisions, taken by the operator through the
@@ -1805,20 +1861,36 @@ fn render_releaser_decision_surface(config: &Config) -> String {
          <li><strong>supersede</strong> a request in new, review, or \
          declined with a newer one in new, review, or accepted</li>\n\
          <li><strong>rebuild</strong> a package cell with a known build \
-         status in its repository and arch (no request is involved)</li>\n</ul>\n\
+         status in its repository and arch (no request is involved)</li>\n\
+         <li><strong>stage</strong> / <strong>unstage</strong> a request \
+         into or out of a staging project, judged by request state and \
+         staging membership</li>\n\
+         <li><strong>accept-staging</strong> a staging project judged \
+         acceptable by its status sections (never forced)</li>\n\
+         <li><strong>exclude</strong> / <strong>unexclude</strong> a \
+         request from the staging backlog, exclusion with a required \
+         recorded reason</li>\n\
+         <li><strong>register-staging</strong> an existing project as a \
+         staging project of the workflow</li>\n</ul>\n\
          <p>Flow: the decision's required gates are judged — accept and \
          decline judge a request in new or review, supersede judges both \
-         requests' states, rebuild judges the package cell — the mode \
-         judges the outcome — disabled refuses, \
+         requests' states, rebuild judges the package cell, and the \
+         staging decisions judge request state, staging target and \
+         membership, status sections, exclusion, and registration — \
+         the mode judges the outcome — disabled refuses, \
          dry-run records a would-do line, live executes only a \
          gate-passing decision — and every judged decision lands in the \
          audit trail below. A failed, unproven, or missing gate refuses \
          with its reason and writes nothing.</p>\n\
-         <p>Submit accept judges openSUSE:Factory targets. A submit to \
-         another target refuses UNJUDGED: target-repository derivation is \
-         not wired, so non-Factory staging is not judged here and no \
-         accept is offered for it. No external staging normalisation is \
-         assumed; the gates judge the request as served.</p>\n",
+         <p>Submit accept judges the derived landing cell: a Factory \
+         target keeps its staging derivation, another target derives \
+         its landing repository from its project meta (judged-arch \
+         repositories, download-only ones excluded, grouped by \
+         repository identity: exactly one identity, or the single \
+         standard among several identities), and an ambiguous or \
+         unreadable derivation refuses \
+         UNJUDGED. No external staging normalisation is assumed; the \
+         gates judge the request as served.</p>\n",
         escape_html(&effective),
         freshcrab::releaser::execution_wording(mode),
     )
@@ -4978,7 +5050,7 @@ mod releaser_tab_tests {
         };
         let section = render_roles_section(&config, Some(&empty), false);
         assert!(
-            section.contains("gate-passing accept, decline, supersede, rebuild execute"),
+            section.contains("gate-passing accept, decline, supersede, rebuild, stage, unstage, accept-staging, exclude, unexclude, register-staging execute"),
             "{section}"
         );
     }

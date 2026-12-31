@@ -55,13 +55,15 @@ use std::process::ExitCode;
 /// empty string (the default instance).
 /// The `releaser` subcommand's args (config, instance,
 /// decision kind, request, reason, superseded-by, project,
-/// package, repository, arch), carried from detection to
-/// the releaser arm after the config load and dry-run
-/// resolve.
+/// package, repository, arch, workflow project, staging),
+/// carried from detection to the releaser arm after the
+/// config load and dry-run resolve.
 type ReleaserArgs = (
     Option<String>,
     Option<String>,
     String,
+    Option<String>,
+    Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
@@ -991,6 +993,8 @@ fn main() -> ExitCode {
         package,
         repository,
         arch,
+        workflow_project,
+        staging,
     }) = &cli.command
     {
         if let Some(code) = refuse_operator_unused(
@@ -1014,6 +1018,8 @@ fn main() -> ExitCode {
             package.clone(),
             repository.clone(),
             arch.clone(),
+            workflow_project.clone(),
+            staging.clone(),
         ));
     }
     // The record-verdict subcommand is detected before the hygiene
@@ -3184,6 +3190,8 @@ fn run_releaser_cli(
         package,
         repository,
         arch,
+        workflow_project,
+        staging,
     ) = args;
     let decision = match freshcrab::releaser::operator_decision(
         kind,
@@ -3194,6 +3202,8 @@ fn run_releaser_cli(
         package.as_deref(),
         repository.as_deref(),
         arch.as_deref(),
+        workflow_project.as_deref(),
+        staging.as_deref(),
     ) {
         Ok(decision) => decision,
         Err(message) => {

@@ -1205,7 +1205,7 @@ _freshcrab() {
             return 0
             ;;
         freshcrab__subcmd__releaser)
-            opts="-h --config --instance --request --reason --by --project --package --repository --arch --packages --packages-file --maintainer --help"
+            opts="-h --config --instance --request --reason --by --project --package --repository --arch --workflow-project --staging --packages --packages-file --maintainer --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -1244,6 +1244,14 @@ _freshcrab() {
                     return 0
                     ;;
                 --arch)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --workflow-project)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --staging)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
