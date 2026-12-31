@@ -12,7 +12,8 @@
 # No `docker` entry: the Tumbleweed base floats on `latest`
 # (rolling), and Dependabot's docker ecosystem does not scan
 # `Containerfile`. Tool-version ARGs, compose image pins and
-# quadlet digests are covered by tool-pin-bump/freshness
+# quadlet digests are covered by the maintenance
+# tool-pin bump/freshness jobs
 # (scripts/check-tool-pins.py).
 
 version: 2
@@ -34,8 +35,9 @@ updates:
     open-pull-requests-limit: 100
     # dtolnay/rust-toolchain is pinned to a commit on its stable branch
     # (see test.yml); commits on the toolchain branches are
-    # garbage-collected upstream, so dependabot skips it. A monthly
-    # workflow (.github/workflows/toolchain-pin.yml)
-    # nudges a re-pin before the SHA is GC'd.
+    # garbage-collected upstream, so dependabot skips it. The
+    # maintenance workflow's toolchain-pin job
+    # (.github/workflows/maintenance.yml) nudges a re-pin
+    # before the SHA is GC'd.
     ignore:
       - dependency-name: "dtolnay/rust-toolchain"

@@ -23,7 +23,7 @@
 # and outside this repo; they are fetched at build time from the tagged
 # release of openSUSE/openSUSE-packaging-skill (see the skill stage) and
 # copied into the image at /usr/share/doc/freshcrab/opensuse-packaging-skill/
-# (see docs/runbook.md). The tag is bumped by the weekly skill-tag-bump
+# (see docs/runbook.md). The tag is bumped by the weekly maintenance
 # workflow: Dependabot cannot track a git tag fetched in a build stage.
 # The commit SHA is pinned alongside the tag and the build verifies the
 # clone matches it, so a mutable tag that moves fails the build.
@@ -42,8 +42,8 @@
 # Tumbleweed rebuild must not change tool versions. The Tumbleweed
 # base floats on latest (rolling distro); fixed bases stay
 # digest-pinned. Dependabot cannot see the version ARGs:
-# tool-pin-bump bumps pins behind their registry, freshness fails
-# on a pin differing from registry latest. Registry pins only
+# the maintenance tool-pin bump bumps pins behind their
+# registry, freshness fails on a pin differing from registry latest. Registry pins only
 # where version independence is real; rpm-matching dependencies
 # stay distro-sourced. The agent runtime is not shipped here.
 # spec-cleaner venv uses --system-site-packages so pip uses the
@@ -124,7 +124,7 @@ RUN zypper --non-interactive refresh && \
         https://github.com/openSUSE/openSUSE-packaging-skill /tmp/packaging-skill && \
     actual_sha=$(git -C /tmp/packaging-skill rev-parse HEAD); \
     if [ "${actual_sha}" != "${PACKAGING_SKILL_SHA}" ]; then \
-        echo "skill tag ${PACKAGING_SKILL_TAG} resolved to ${actual_sha}, expected ${PACKAGING_SKILL_SHA} (tag moved? bump it via the skill-tag-bump workflow)" >&2; \
+        echo "skill tag ${PACKAGING_SKILL_TAG} resolved to ${actual_sha}, expected ${PACKAGING_SKILL_SHA} (tag moved? bump it via the maintenance workflow)" >&2; \
         exit 1; \
     fi; \
     cp -r /tmp/packaging-skill/skills/opensuse-packaging /skill && \

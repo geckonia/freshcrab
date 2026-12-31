@@ -17,7 +17,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PIN_BUMP = ROOT / ".github" / "workflows" / "pin-bump.yml"
+PIN_BUMP = ROOT / ".github" / "workflows" / "maintenance.yml"
 OLD_SHA = "a" * 40
 NEW_SHA = "b" * 40
 FAILURES = []
@@ -38,9 +38,9 @@ SCRIPT = ROOT / "scripts" / "pin-bump-shared-ci.py"
 PIN_BUMP_TEXT = PIN_BUMP.read_text(encoding="utf-8")
 check(
     "workflow commands share the parser script",
-    "current-command: python3 scripts/pin-bump-shared-ci.py current"
+    '"current-command": "python3 scripts/pin-bump-shared-ci.py current"'
     in PIN_BUMP_TEXT
-    and "update-command: python3 scripts/pin-bump-shared-ci.py update"
+    and '"update-command": "python3 scripts/pin-bump-shared-ci.py update"'
     in PIN_BUMP_TEXT,
 )
 

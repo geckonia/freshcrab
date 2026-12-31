@@ -2152,9 +2152,9 @@ openSUSE BCI minimal. Distro runtime libraries come
 from zypper; spec-cleaner's rpm-matching dependencies are
 distro-sourced to match the image's rpm. The image build asserts
 the exact pinned versions. Dependabot cannot see the version
-ARGs: the weekly tool-pin-bump workflow bumps pins behind their
-registry and opens a PR; pins ahead of their registry are left
-untouched. Freshness fails on a pin differing from registry
+ARGs: the weekly maintenance workflow's tool-pin bump bumps pins
+behind their registry and opens a PR; pins ahead of their registry
+are left untouched. Freshness fails on a pin differing from registry
 latest, or a digest on the Tumbleweed base.
 The agent invokes the tools by name, except spec-cleaner: cleaning is a daemon step in an isolated container from the configured image, and no worker variant runs it.
 
@@ -2173,8 +2173,8 @@ the build verifies the clone matches the pinned SHA, so a tag that moves
 fails the build) and copied into the image.
 Apart from the pinned tools, they are the only thing in the image
 that is not a distro package.
-The tag is bumped by the weekly skill-tag-bump workflow
-(`.github/workflows/skill-tag-bump.yml`), which opens a PR when a new
+The tag is bumped by the weekly maintenance workflow's skill-tag
+pin bump (`.github/workflows/maintenance.yml`), which opens a PR when a new
 tag is released — Dependabot cannot track a git tag fetched in a
 build stage.
 
