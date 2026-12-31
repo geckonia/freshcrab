@@ -28,16 +28,7 @@
     // The dashboard-only lock filter cannot be applied after API pagination.
     const progress = new URLSearchParams(location.search).getAll("progress").includes("1");
     const body = !progress && queue?.querySelector("tbody");
-    const note = document.createElement("p");
-    section.before(note);
-    if (!body && !cycle) {
-        note.textContent = (queue ? "The filtered queue" : "This tab") +
-            " is a page-load snapshot. Reload to update it.";
-        return;
-    }
-    note.textContent = body
-        ? "Queue rows refresh automatically. Header timestamps, spend, warnings, versions and summary counts are page-load snapshots. Reload to update them."
-        : "Cycle status and poll counters refresh automatically. Header timestamps, spend, warnings and dispatch are page-load snapshots. Reload to update them.";
+    if (!body && !cycle) return;
     const status = document.createElement("div");
     status.id = "refresh-status";
     status.setAttribute("role", "status");
@@ -171,9 +162,6 @@
         }
         if (page > 1) link("Previous", page - 1);
         if ((page - 1) * Number(queue.dataset.pageSize) + shown < total) link("Next", page + 1);
-        const stamp = byId("queue-time").querySelector("time");
-        stamp.dateTime = utc(snapshot_at);
-        stamp.textContent = displayTime(stamp.dateTime);
         const count = byId("queue-count");
         count.textContent = `${shown} of ${total} shown (page ${page})`;
         if (shown) {
