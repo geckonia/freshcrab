@@ -216,7 +216,13 @@ button[type="submit"], button:not([type]) {
   border-color: var(--accent);
 }
 button[data-bulk-decision="declined"],
-button[data-bulk-decision="dismissed"],
+button[data-bulk-decision="dismissed"] {
+  background: var(--panel); color: var(--danger);
+  border-color: var(--danger);
+}
+/* Its own rule: a browser without :has() discards the
+   whole selector list it sits in, which must not take
+   the bulk decline/dismiss styling down with it. */
 form:has(> input[name="action"][value="dismiss"]) button[type="submit"] {
   background: var(--panel); color: var(--danger);
   border-color: var(--danger);
@@ -284,22 +290,30 @@ table {
   border: 1px solid var(--line); border-radius: var(--radius);
   overflow: hidden;
 }
-table > thead:first-of-type > tr:first-child > :first-child,
+table > thead:first-of-type > tr:first-child > :first-child {
+  border-top-left-radius: calc(var(--radius) - 1px);
+}
 table:not(:has(> thead)) > tbody:first-of-type > tr:first-child > :first-child,
 table:not(:has(> thead, > tbody)) > tfoot:first-of-type > tr:first-child > :first-child {
   border-top-left-radius: calc(var(--radius) - 1px);
 }
-table > thead:first-of-type > tr:first-child > :last-child,
+table > thead:first-of-type > tr:first-child > :last-child {
+  border-top-right-radius: calc(var(--radius) - 1px);
+}
 table:not(:has(> thead)) > tbody:first-of-type > tr:first-child > :last-child,
 table:not(:has(> thead, > tbody)) > tfoot:first-of-type > tr:first-child > :last-child {
   border-top-right-radius: calc(var(--radius) - 1px);
 }
-table > tfoot:last-of-type > tr:last-child > :first-child,
+table > tfoot:last-of-type > tr:last-child > :first-child {
+  border-bottom-left-radius: calc(var(--radius) - 1px);
+}
 table:not(:has(> tfoot)) > tbody:last-of-type > tr:last-child > :first-child,
 table:not(:has(> tfoot, > tbody)) > thead:last-of-type > tr:last-child > :first-child {
   border-bottom-left-radius: calc(var(--radius) - 1px);
 }
-table > tfoot:last-of-type > tr:last-child > :last-child,
+table > tfoot:last-of-type > tr:last-child > :last-child {
+  border-bottom-right-radius: calc(var(--radius) - 1px);
+}
 table:not(:has(> tfoot)) > tbody:last-of-type > tr:last-child > :last-child,
 table:not(:has(> tfoot, > tbody)) > thead:last-of-type > tr:last-child > :last-child {
   border-bottom-right-radius: calc(var(--radius) - 1px);
@@ -308,6 +322,16 @@ th, td {
   padding: 10px 14px; text-align: left; vertical-align: top;
   border-top: 1px solid var(--line);
 }
+/* The table border and the first row border stack into
+   a double rule on headerless tables; the headed case
+   is the thead rule below. Own selector list, like the
+   corner rules, so a browser without :has() keeps the
+   rest of the sheet. */
+table:not(:has(> thead, > caption)) > tbody:first-of-type > tr:first-child > *,
+table:not(:has(> thead, > tbody)) > tfoot:first-of-type > tr:first-child > * {
+  border-top: 0;
+}
+thead > tr:first-child > * { border-top: 0; }
 thead th {
   color: var(--muted); border-top: 0; background: var(--inset);
   font-family: "Source Code Pro", ui-monospace, monospace;

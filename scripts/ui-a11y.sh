@@ -108,6 +108,26 @@ stamp_ok() {
 # ^22.22.0 or >=24.8.0; an older node falls
 # through to the podman image instead of failing inside
 # the validator.
+# Probe the installed validator: a failed --version
+# names the validator path and the expected version
+# instead of exiting silently under set -e, and a
+# version mismatch names both versions. The first
+# argument is the path the diagnostic names; the rest
+# is the command that runs the validator.
+check_validator_version() {
+    label="$1"
+    shift
+    if ! have="$("$@" --version)"; then
+        echo "ui-a11y: $label --version failed, want html-validate $want" >&2
+        exit 1
+    fi
+    have="${have#html-validate-}"
+    if [ "$have" != "$want" ]; then
+        echo "ui-a11y: installed html-validate $have at $label, want $want" >&2
+        exit 1
+    fi
+}
+
 node_usable() {
     command -v node >/dev/null 2>&1 || return 1
     command -v npm >/dev/null 2>&1 || return 1
@@ -141,12 +161,9 @@ if node_usable; then
     if [ "$have" != "$want" ] || ! stamp_ok; then
         (cd "$tools" && npm ci --ignore-scripts --no-audit --no-fund)
         printf '%s' "$lock_sha" >"$stamp"
-        have="$("$tools/node_modules/.bin/html-validate" --version)"
-        have="${have#html-validate-}"
-        if [ "$have" != "$want" ]; then
-            echo "ui-a11y: installed html-validate $have, want $want" >&2
-            exit 1
-        fi
+        check_validator_version \
+            "$tools/node_modules/.bin/html-validate" \
+            "$tools/node_modules/.bin/html-validate"
     fi
     "$tools/node_modules/.bin/html-validate" \
         --config "$tools/.htmlvalidate.json" "$dump"/*.html
@@ -175,18 +192,13 @@ elif command -v podman >/dev/null 2>&1; then
             -w /work "$image" \
             sh -c 'npm ci --ignore-scripts --no-audit --no-fund &&
                 printf %s "$LOCK_SHA" >node_modules/.freshcrab-ui-a11y-lock.sha256'
-        have="$(
+        check_validator_version \
+            "./node_modules/.bin/html-validate" \
             podman run --rm --network=none \
-                -v "$tools:/work:ro" \
-                -v "$tools/node_modules:/work/node_modules:ro" \
-                -w /work "$image" \
-                ./node_modules/.bin/html-validate --version
-        )"
-        have="${have#html-validate-}"
-        if [ "$have" != "$want" ]; then
-            echo "ui-a11y: installed html-validate $have, want $want" >&2
-            exit 1
-        fi
+            -v "$tools:/work:ro" \
+            -v "$tools/node_modules:/work/node_modules:ro" \
+            -w /work "$image" \
+            ./node_modules/.bin/html-validate
     fi
     podman run --rm --network=none \
         -v "$tools:/work:ro" \

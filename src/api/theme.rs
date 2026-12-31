@@ -198,9 +198,58 @@ pub(crate) fn css_normalized(css: &str) -> String {
     out
 }
 
+/// No selector list in `css` mixes a `:has()` selector
+/// with a plain one: a browser without `:has()` discards
+/// the whole list, so the plain selectors must stand in
+/// their own rule to survive there. Shared by every
+/// served sheet's tests. Quoted strings are stripped
+/// first (an attribute value naming `:has(` is not a
+/// selector) and matching is case-insensitive, like CSS.
+#[cfg(test)]
+pub(crate) fn assert_has_selectors_stand_alone(css: &str) {
+    let css = css_normalized(css);
+    let mut stripped = String::new();
+    let mut quote = None;
+    for ch in css.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None => stripped.push(ch),
+        }
+    }
+    for rule in stripped.split('{') {
+        let prelude = rule.rsplit(['}', ';']).next().unwrap_or("");
+        let mut depth = 0usize;
+        let mut selectors = vec![String::new()];
+        for ch in prelude.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => selectors.push(String::new()),
+                _ => {}
+            }
+            if !(ch == ',' && depth == 0) {
+                selectors.last_mut().expect("selector").push(ch);
+            }
+        }
+        let has = selectors
+            .iter()
+            .filter(|s| s.to_ascii_lowercase().contains(":has("))
+            .count();
+        assert!(
+            has == 0 || has == selectors.len(),
+            "selector list mixes :has() with plain selectors: {prelude}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{THEME_COLOR_DARK, THEME_COLOR_LIGHT, THEME_CSS, css_normalized, theme_color_meta};
+    use super::{
+        THEME_COLOR_DARK, THEME_COLOR_LIGHT, THEME_CSS, assert_has_selectors_stand_alone,
+        css_normalized, theme_color_meta,
+    };
     use std::collections::{BTreeMap, BTreeSet};
 
     /// Assert the sheet carries `rule`, ignoring formatting
@@ -870,22 +919,42 @@ mod tests {
             !css_normalized(THEME_CSS).contains("border-collapse:collapse"),
             "collapsed borders would square off the table panel"
         );
+        // Each corner is two rules: the supported selector
+        // alone, then the :has guards alone, so a browser
+        // without :has() discards only the guards and keeps
+        // the plain corner (and the rest of the sheet).
         for (rule, corner) in [
             (
-                "table > thead:first-of-type > tr:first-child > :first-child, table:not(:has(> thead)) > tbody:first-of-type > tr:first-child > :first-child, table:not(:has(> thead, > tbody)) > tfoot:first-of-type > tr:first-child > :first-child { border-top-left-radius: calc(var(--radius) - 1px); }",
+                "table > thead:first-of-type > tr:first-child > :first-child { border-top-left-radius: calc(var(--radius) - 1px); }",
                 "top-left",
             ),
             (
-                "table > thead:first-of-type > tr:first-child > :last-child, table:not(:has(> thead)) > tbody:first-of-type > tr:first-child > :last-child, table:not(:has(> thead, > tbody)) > tfoot:first-of-type > tr:first-child > :last-child { border-top-right-radius: calc(var(--radius) - 1px); }",
+                "table:not(:has(> thead)) > tbody:first-of-type > tr:first-child > :first-child, table:not(:has(> thead, > tbody)) > tfoot:first-of-type > tr:first-child > :first-child { border-top-left-radius: calc(var(--radius) - 1px); }",
+                "top-left guarded",
+            ),
+            (
+                "table > thead:first-of-type > tr:first-child > :last-child { border-top-right-radius: calc(var(--radius) - 1px); }",
                 "top-right",
             ),
             (
-                "table > tfoot:last-of-type > tr:last-child > :first-child, table:not(:has(> tfoot)) > tbody:last-of-type > tr:last-child > :first-child, table:not(:has(> tfoot, > tbody)) > thead:last-of-type > tr:last-child > :first-child { border-bottom-left-radius: calc(var(--radius) - 1px); }",
+                "table:not(:has(> thead)) > tbody:first-of-type > tr:first-child > :last-child, table:not(:has(> thead, > tbody)) > tfoot:first-of-type > tr:first-child > :last-child { border-top-right-radius: calc(var(--radius) - 1px); }",
+                "top-right guarded",
+            ),
+            (
+                "table > tfoot:last-of-type > tr:last-child > :first-child { border-bottom-left-radius: calc(var(--radius) - 1px); }",
                 "bottom-left",
             ),
             (
-                "table > tfoot:last-of-type > tr:last-child > :last-child, table:not(:has(> tfoot)) > tbody:last-of-type > tr:last-child > :last-child, table:not(:has(> tfoot, > tbody)) > thead:last-of-type > tr:last-child > :last-child { border-bottom-right-radius: calc(var(--radius) - 1px); }",
+                "table:not(:has(> tfoot)) > tbody:last-of-type > tr:last-child > :first-child, table:not(:has(> tfoot, > tbody)) > thead:last-of-type > tr:last-child > :first-child { border-bottom-left-radius: calc(var(--radius) - 1px); }",
+                "bottom-left guarded",
+            ),
+            (
+                "table > tfoot:last-of-type > tr:last-child > :last-child { border-bottom-right-radius: calc(var(--radius) - 1px); }",
                 "bottom-right",
+            ),
+            (
+                "table:not(:has(> tfoot)) > tbody:last-of-type > tr:last-child > :last-child, table:not(:has(> tfoot, > tbody)) > thead:last-of-type > tr:last-child > :last-child { border-bottom-right-radius: calc(var(--radius) - 1px); }",
+                "bottom-right guarded",
             ),
         ] {
             assert_rule(
@@ -1068,8 +1137,21 @@ mod tests {
             "plain buttons are ghost",
         );
         assert_rule(
-            "button[data-bulk-decision=\"declined\"], button[data-bulk-decision=\"dismissed\"], form:has(> input[name=\"action\"][value=\"dismiss\"]) button[type=\"submit\"] { background: var(--panel); color: var(--danger); border-color: var(--danger); }",
+            "button[data-bulk-decision=\"declined\"], button[data-bulk-decision=\"dismissed\"] { background: var(--panel); color: var(--danger); border-color: var(--danger); }",
             "decline/dismiss decisions are danger-outline",
+        );
+        // The :has form selector stands alone: mixed into
+        // the list above, a browser without :has() would
+        // discard the bulk styling with it.
+        assert_rule(
+            "form:has(> input[name=\"action\"][value=\"dismiss\"]) button[type=\"submit\"] { background: var(--panel); color: var(--danger); border-color: var(--danger); }",
+            "prepared dismiss form is danger-outline",
+        );
+        // Headerless tables draw no double top rule: the
+        // first row border is suppressed without a thead.
+        assert_rule(
+            "table:not(:has(> thead, > caption)) > tbody:first-of-type > tr:first-child > *, table:not(:has(> thead, > tbody)) > tfoot:first-of-type > tr:first-child > * { border-top: 0; }",
+            "headerless first row has no double top border",
         );
         // The neutral status pill, and no dead variant
         // tokens or dead header selectors beside it.
@@ -1082,6 +1164,11 @@ mod tests {
             "status pill uses the neutral pair",
         );
         assert_no_dead_selectors(THEME_CSS);
+    }
+
+    #[test]
+    fn has_selectors_never_share_a_selector_list() {
+        assert_has_selectors_stand_alone(THEME_CSS);
     }
 
     /// A comment naming an external reference or a retired
