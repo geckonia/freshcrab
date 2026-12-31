@@ -942,6 +942,11 @@ impl ContainerGrader {
         // spec failures spend nothing. The spawn is the spend
         // boundary — every outcome past it, timeout included,
         // records the estimate.
+        if let Err(reason) =
+            crate::live_executor::probe_workdir_sockets(workdir.parent().unwrap_or(workdir))
+        {
+            return (GradeOutcome::not_spawned(reason), false);
+        }
         let staged = self.stage(workdir, request).and_then(|()| {
             std::fs::write(
                 workdir.join(crate::live_executor::BRIEF_FILE),

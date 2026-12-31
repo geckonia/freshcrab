@@ -1230,6 +1230,22 @@ fn execute_live_refuses_a_workdir_root_with_a_colon() {
 }
 
 #[test]
+fn probe_workdir_sockets_accepts_local_and_refuses_unhostable() {
+    let dir = crate::test_support::ShortWorkdir::new("probe");
+    probe_workdir_sockets(dir.path()).unwrap();
+    assert!(
+        std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+        "probe leaves no socket files behind"
+    );
+    // A root under a regular file can host nothing: the
+    // refusal names the socket problem and the remedy.
+    let file = dir.path().join("plain");
+    std::fs::write(&file, b"x").unwrap();
+    let err = probe_workdir_sockets(&file.join("runs")).unwrap_err();
+    assert!(err.contains("workdir"), "{err}");
+}
+
+#[test]
 fn execute_live_refuses_an_empty_egress_allowlist() {
     // A hand-built settings value bypasses the config-load
     // requirement: the spawner refuses too, before anything
