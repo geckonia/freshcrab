@@ -1842,7 +1842,7 @@ fn held_filing_summary(filing: &freshcrab::queue::PendingFiling) -> String {
 /// checkboxes bound to their decision revision; bulk
 /// posts each item to the same revision-checked endpoint
 /// and reports per item. Kinds with no decision endpoint
-/// on main (unknown, held) get no invented action.
+/// (unknown, held) get no invented action.
 fn render_needs_you(
     snapshot: &QueueSnapshot,
     present: Option<&HashSet<String>>,
@@ -3033,7 +3033,7 @@ fn next_needs_you(
         .find(|item| item.href != current_href)
 }
 
-/// Reviewer evidence parity from the record main carries:
+/// Reviewer evidence parity from the record fields:
 /// forge link, head/draft/mergeable, check (build) state
 /// with per-check rows, review/approval state with
 /// per-reviewer rows, ruleset tier/rule/version, verdict
