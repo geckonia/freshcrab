@@ -3955,6 +3955,45 @@ fn gate_landed_reads_the_macro_expanded_spec_version() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[test]
+fn gate_landed_judges_devel_epoch() {
+    // Epoch 1 at devel 0.9 has landed past candidate 2.0;
+    // epoch zero at 0.9 has not; a guarded epoch is an
+    // input error, never a dispatch.
+    let path = tmp_path();
+    let queue = Queue::open(&path).unwrap();
+    let entry = gate_entry("0.8", "2.0");
+    for (spec, landed, input_error) in [
+        ("Name: foo\nEpoch: 1\nVersion: 0.9\n", true, false),
+        ("Name: foo\nEpoch: 0\nVersion: 0.9\n", false, false),
+        (
+            "Name: foo\n%if 0%{?suse_version}\nEpoch: 1\n%endif\nVersion: 0.9\n",
+            false,
+            true,
+        ),
+    ] {
+        let source = PipelineGateSource::new(
+            gate_obs_with_spec(spec),
+            InstanceIdentities::new(),
+            Some(empty_discovery_record()),
+            std::collections::HashMap::new(),
+            Some("api".to_string()),
+        );
+        let input = source.gate_input(&queue, "foo", &entry).unwrap();
+        assert_eq!(input.landed, landed, "{spec}: {:?}", input.input_errors);
+        assert_eq!(
+            input
+                .input_errors
+                .iter()
+                .any(|error| error.contains("cannot judge EVR")),
+            input_error,
+            "{spec}: {:?}",
+            input.input_errors
+        );
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
 /// The Gitea identity is scoped per instance: `alice` on `api`
 /// does not prove a record by that login on `other` is the
 /// user's own, and with a scmsync devel project the unproven

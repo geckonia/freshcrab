@@ -971,7 +971,7 @@ impl Queue {
         // journal with it. A done entry is recorded only, and a
         // newer version is never parked by an old decline.
         if self.entries[at].status == "pending"
-            && compare_evr(&filed_version, &self.entries[at].upstream_version) == Ordering::Equal
+            && same_candidate(&filed_version, &self.entries[at].upstream_version)
         {
             // The entry's own identity: the SR source package may
             // be the renamed devel name, which names no entry.

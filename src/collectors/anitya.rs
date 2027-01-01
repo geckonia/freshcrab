@@ -41,6 +41,10 @@ struct AnityaResponse {
     /// is Lost rather than a partial decision.
     #[serde(default)]
     total_items: Option<usize>,
+    /// The page this response claims to be, when it
+    /// carries one. Only page 1 is ever requested.
+    #[serde(default)]
+    page: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -323,6 +327,20 @@ impl AnityaProject {
 pub fn parse_anitya_response(body: &str, package: &str) -> Result<Option<Candidate>, HttpError> {
     let response: AnityaResponse = serde_json::from_str(body)
         .map_err(|e| HttpError::Other(format!("invalid Anitya response: {e}")))?;
+    // Inconsistent page metadata proves nothing about the
+    // requested first page: a short page 2, a page 0, or a
+    // declared zero page size (which the full-page guard
+    // would clamp into a clean miss) all read Lost.
+    if response.page.is_some_and(|page| page != 1)
+        || response.items_per_page == Some(0)
+        || response
+            .items_per_page
+            .is_some_and(|per_page| response.items.len() > per_page)
+    {
+        return Err(HttpError::Other(
+            "invalid Anitya response: inconsistent page metadata".to_string(),
+        ));
+    }
     if response.total_items.is_none()
         && response.items.len()
             >= response
@@ -1133,6 +1151,26 @@ mod tests {
             items.join(",")
         );
         assert!(parse_anitya_response(&body, "foo0").is_err());
+    }
+
+    #[test]
+    fn inconsistent_page_metadata_is_err() {
+        // Page 2 was never requested: a short page 2 proves
+        // nothing about page 1. A declared zero page size
+        // is not a clean miss either.
+        for body in [
+            r#"{"items": [{"name": "foo", "stable_versions": ["2.0"]}], "items_per_page": 250, "page": 2, "total_items": 1}"#,
+            r#"{"items": [], "items_per_page": 0, "page": 1, "total_items": 0}"#,
+            r#"{"items": [], "items_per_page": 250, "page": 0, "total_items": 0}"#,
+        ] {
+            assert!(parse_anitya_response(body, "foo").is_err(), "{body}");
+        }
+        // A valid short first page still decides.
+        let body = r#"{"items": [{"name": "foo", "stable_versions": ["2.0"]}], "items_per_page": 250, "page": 1, "total_items": 1}"#;
+        assert_eq!(
+            parse_anitya_response(body, "foo").unwrap().unwrap().version,
+            "2.0"
+        );
     }
 
     #[test]

@@ -13851,6 +13851,63 @@ fn escalated_entry_stays_parked_for_rpmvercmp_equal_version() {
 }
 
 #[test]
+fn escalated_entry_stays_parked_for_trailing_zero_version() {
+    // Candidate equality folds 1.0 and 1.0.0 together, so
+    // the escalated park must too: neither spelling is
+    // newer, and the same candidate must not miss the park.
+    let path = tmp_path();
+    let mut q = Queue::open(&path).unwrap();
+    q.add(
+        QueueEntry::new(
+            "foo",
+            "0.9",
+            "1.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        ),
+        DedupChecks::none(),
+        &live(),
+    )
+    .unwrap();
+    q.escalate("foo", "no devel project", &live()).unwrap();
+    use std::cell::Cell;
+    let called = Cell::new(false);
+    let devel = |_pkg: &str| {
+        called.set(true);
+        Ok(Some("0.9".to_string()))
+    };
+    let has_open_sr = |_pkg: &str| -> Result<bool, GeectlError> {
+        called.set(true);
+        Ok(false)
+    };
+    assert!(
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "0.9",
+                "1.0.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks {
+                devel_version: Some(&devel),
+                devel_package: None,
+                has_open_sr: Some(&has_open_sr),
+            },
+            &live(),
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(!called.get());
+    assert_eq!(q.find("foo").unwrap().status, "escalated");
+    drop(q);
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
 fn escalated_entry_refreshes_for_newer_version() {
     let path = tmp_path();
     let mut q = Queue::open(&path).unwrap();

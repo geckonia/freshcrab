@@ -553,8 +553,7 @@ impl Queue {
                         && e.kind == UpdateKind::Security
                         && (e.cves != entry.cves || e.embargoed != entry.embargoed)
                         && (e.embargoed != entry.embargoed
-                            || compare_evr(&e.upstream_version, &entry.upstream_version)
-                                == Ordering::Equal)
+                            || same_candidate(&e.upstream_version, &entry.upstream_version))
                         && matches!(
                             e.status.as_str(),
                             "pending" | "in_progress" | "blocked" | "escalated"
@@ -562,8 +561,7 @@ impl Queue {
                         && !(e.embargoed == entry.embargoed
                             && e.status != "escalated"
                             && e.declined_filing.as_ref().is_some_and(|declined| {
-                                compare_evr(&declined.upstream_version, &entry.upstream_version)
-                                    == Ordering::Equal
+                                same_candidate(&declined.upstream_version, &entry.upstream_version)
                             }))
                 })
                 .min_by_key(|(_, e)| {
@@ -673,13 +671,11 @@ impl Queue {
         // shadow an escalated one behind it — otherwise a
         // wildcard refresh refreshes the front entry and re-files the same version the sibling
         // was escalated for.
-        // Same update by rpmvercmp, not by spelling: "1.01" vs
-        // "1.1" stays parked instead of re-escalating.
-        // `compare_evr` (not raw `rpmvercmp`) because it is the
-        // comparator `is_newer` uses below: raw `rpmvercmp`
-        // folds the epoch into the version segments, so it can
-        // call epoch-bearing versions Equal where `compare_evr`
-        // reads them newer.
+        // Same update by candidate ordering, not by
+        // spelling: "1.01" vs "1.1" and "1.0" vs "1.0.0"
+        // stay parked instead of re-escalating — the same
+        // equality `is_newer` reads, so neither spelling
+        // can be newer yet miss the park.
         // Except a Hotfix entry refreshing an escalated
         // Hotfix entry: the dead fix work is replaced by
         // the new grade's — no handoff decision unparks
@@ -688,7 +684,7 @@ impl Queue {
         let parked = self.entries.iter().find(|e| {
             e.matches_work_item_target(&entry.target, &entry.package, &entry.instance)
                 && e.status == "escalated"
-                && compare_evr(&e.upstream_version, &entry.upstream_version) == Ordering::Equal
+                && same_candidate(&e.upstream_version, &entry.upstream_version)
                 && !(e.kind == UpdateKind::Hotfix && entry.kind == UpdateKind::Hotfix)
         });
         // A declined sibling recorded after the escalation still
