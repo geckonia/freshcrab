@@ -47,6 +47,7 @@ FRESHCRAB_A11Y_DUMP_DIR="$dump" cargo test --locked -q \
 expected="activity-tab.html
 activity.html
 budget.html
+cycle.html
 daemon-unreachable.html
 escalated.html
 held.html

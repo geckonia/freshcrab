@@ -86,7 +86,7 @@ pub fn render(stats: &ActivityStats) -> String {
         },
     );
     let mut out = format!(
-        r#"<section class="cohorts" aria-labelledby="outcomes">
+        r#"<section aria-labelledby="outcomes">
 <h2 id="outcomes">Updater &amp; Outgoing Devel Outcomes</h2>
 <p>{coverage}. Dates follow the run start or filing date. Gaps mean no eligible decisions.</p>
 <div class="grid"><article><h3>Updater · Ready to File</h3>

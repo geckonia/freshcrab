@@ -118,9 +118,22 @@ mark {
 }
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
 ::selection { background: var(--accent); color: var(--on-accent); }
+/* The update-check section renders armed or not; its
+   rules live in the sheet every page carries, not in
+   the armed form fragment. */
+.update-check { margin-block: 16px; }
+.update-check form {
+  display: flex; flex-wrap: wrap; gap: 12px;
+  align-items: end; margin-block: 12px;
+}
+.update-check label { min-width: 0; margin: 0; }
+.update-check li { list-style: none; }
 .skip:not(:focus), .visually-hidden {
   position: absolute; clip-path: inset(50%);
   width: 1px; height: 1px; overflow: hidden;
+  /* Nav pill geometry (min-height, padding, border)
+     must not inflate the clipped box. */
+  min-height: 0; padding: 0; border: 0;
 }
 /* Dark chrome bar for the webui site header (the only
    surface with a header element). Geeko Green is signal on
