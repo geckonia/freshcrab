@@ -383,29 +383,51 @@ fn compare_candidate(a: &str, b: &str) -> Ordering {
         }
         (head, tail_start.map(|start| &base[start..]))
     }
+    // Build metadata carries no ordering meaning on
+    // either side; the prerelease split already drops it
+    // there, so the stable side drops it here too.
+    let base_a = base_a.split('+').next().unwrap_or(base_a);
+    let base_b = base_b.split('+').next().unwrap_or(base_b);
     let (head_a, tail_a) = strip_stable_suffix(base_a);
     let (head_b, tail_b) = strip_stable_suffix(base_b);
-    let tails_equal = match (tail_a, tail_b) {
-        (None, None) => true,
-        (Some(tail_a), Some(tail_b)) => {
-            versions_equal(&tail_a.to_ascii_lowercase(), &tail_b.to_ascii_lowercase())
-        }
-        _ => false,
+    // Stripped heads compare first, so the order is a
+    // total order on (head, stable tail, prerelease): a
+    // prerelease of one release (`1.0.0-rc1`) never
+    // outranks a stable-tail spelling of the same
+    // release (`1.0-patch1`) through the trailing-zero
+    // head spelling, which would order rc below plain
+    // below patch below rc. The stable tail is decisive
+    // only when the heads name the same release; a
+    // higher head wins over any tail on a lower one.
+    let head_ordering = if versions_equal(head_a, head_b) {
+        Ordering::Equal
+    } else {
+        rpmvercmp(head_a, head_b)
     };
-    let base_ordering =
-        if versions_equal(base_a, base_b) || (tails_equal && versions_equal(head_a, head_b)) {
-            Ordering::Equal
-        } else {
-            rpmvercmp(base_a, base_b)
-        };
-    match base_ordering {
-        Ordering::Equal => match (pre_a, pre_b) {
-            (None, Some(_)) => Ordering::Greater,
-            (Some(_), None) => Ordering::Less,
-            (Some(suffix_a), Some(suffix_b)) => rpmvercmp(suffix_a, suffix_b),
-            (None, None) => Ordering::Equal,
-        },
-        ordering => ordering,
+    if head_ordering != Ordering::Equal {
+        return head_ordering;
+    }
+    let tail_ordering = match (tail_a, tail_b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+        (Some(tail_a), Some(tail_b)) => {
+            let (tail_a, tail_b) = (tail_a.to_ascii_lowercase(), tail_b.to_ascii_lowercase());
+            if versions_equal(&tail_a, &tail_b) {
+                Ordering::Equal
+            } else {
+                rpmvercmp(&tail_a, &tail_b)
+            }
+        }
+    };
+    if tail_ordering != Ordering::Equal {
+        return tail_ordering;
+    }
+    match (pre_a, pre_b) {
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(suffix_a), Some(suffix_b)) => rpmvercmp(suffix_a, suffix_b),
+        (None, None) => Ordering::Equal,
     }
 }
 
@@ -2417,6 +2439,22 @@ mod tests {
         assert!(!is_newer("2.0.0-lts1-rc1", "2.0-lts1"));
         assert!(!is_newer("2.0.0-LTS-rc1", "2.0-lts"));
         assert!(!is_newer("2.0.0-lts-stable-rc1", "2.0-lts-stable"));
+        // Stripped heads compare first: a prerelease of
+        // the same release never outranks a stable-tail
+        // spelling of it, however the trailing-zero head
+        // is spelled, and the order stays transitive
+        // (rc < plain < patch). A higher head still wins
+        // over a stable tail on a lower release.
+        assert!(!is_newer("1.0.0-rc1", "1.0-patch1"));
+        assert!(is_newer("1.0-patch1", "1.0.0-rc1"));
+        assert!(landed_at_or_past("1.0-patch1", "1.0.0-rc1"));
+        assert!(!landed_at_or_past("1.0.0-rc1", "1.0-patch1"));
+        assert!(!is_newer("1.0.0-rc1", "1.0"));
+        assert!(is_newer("1.0-patch1", "1.0"));
+        assert!(!is_newer("1.0.0-rc1", "1.0-sp1"));
+        assert!(!is_newer("1.0.0-rc1", "1.0-lts"));
+        assert!(is_newer("2.0.0-rc1", "1.0-patch1"));
+        assert!(!is_newer("1.0-patch1", "2.0.0-rc1"));
     }
 
     #[test]

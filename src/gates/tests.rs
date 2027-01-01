@@ -2015,6 +2015,104 @@ fn daemon_spec_notices_proves_only_on_the_daemon_rpmcrab_run() {
         "addFilter(\"no-copyright-comment\")\n",
         &["foo-bar-baz".to_string()],
     ));
+    // Every addFilter call in the untrusted text is
+    // scanned, not only a call starting a trimmed line:
+    // a broad second call, a BOM before the call, code
+    // before the call, and an unreadable trailing call
+    // all read unjudged beside a specific first filter.
+    for text in [
+        "addFilter(\"no-copyright-comment\"); addFilter(\".*\")\n",
+        "\u{feff}addFilter(\".*\")\n",
+        "x = 1; addFilter(\".*\")\n",
+        "addFilter(\"no-copyright-comment\")\naddFilter(pattern)\n",
+        "addFilter(\"no-copyright-comment\"); addFilter(\n",
+        "addFilter(\"no-copyright-comment\" + \".*\")\n",
+        "addFilter\\\n(\".*\")\n",
+        "addFilter(\"no-copyright-comment\"\\\n\".*\")\n",
+        "addFilter(\"no-copyright-comment\" #x\n\".*\")\n",
+        "addFilter(\"no-copyright-comment\" r\".*\")\n",
+        "addFilter\\\r(\".*\")\n",
+        "addFilter(\"no-copyright-comment\" #x\r\".*\"\n)\n",
+    ] {
+        assert!(
+            rpmlintrc_filter_unjudged(text, &["foo".to_string()]),
+            "{text:?}"
+        );
+    }
+    assert!(!rpmlintrc_filter_unjudged(
+        "addFilter(\"no-copyright-comment\"); addFilter('no-documentation')\n",
+        &["foo".to_string()],
+    ));
+    assert!(!rpmlintrc_filter_unjudged(
+        "addFilter(\"no-copyright-comment\" # keep\n)\n",
+        &["foo".to_string()],
+    ));
+    assert!(!rpmlintrc_filter_unjudged(
+        "addFilter(\"no-copyright-comment\" # keep\r)\n",
+        &["foo".to_string()],
+    ));
+    // Scope names use the classifier spellings: an
+    // uppercase spec and a dotted rpmlintrc still put
+    // their package in scope, so a filter naming only
+    // that package is broad, not a specific check.
+    let case_specs = vec![("bar-baz.SPEC".to_string(), "Name: bar-baz\n".to_string())];
+    for filter_name in ["bar-baz.rpmlintrc", "bar-baz-RPMLINTRC"] {
+        let mut case_listing = std::collections::BTreeMap::new();
+        case_listing.insert("bar-baz.SPEC".to_string(), "d".repeat(32));
+        case_listing.insert(filter_name.to_string(), "d".repeat(32));
+        let case_filters = vec![(
+            filter_name.to_string(),
+            "addFilter(\"bar-baz\")\n".to_string(),
+        )];
+        let case = daemon_spec_notices_evidence(
+            &scripted_rpmcrab(filtered_metrics.clone()),
+            &rpms,
+            &case_specs,
+            &case_filters,
+            &tree,
+            &identity,
+            &case_listing,
+        );
+        assert!(
+            matches!(case.outcome, CheckOutcome::Unknown { .. }),
+            "{filter_name}: {case:?}"
+        );
+    }
+    // Proven failures outrank the broad-filter Unknown:
+    // filtering cannot mask a run that also reported
+    // parse failures, errors, or warnings.
+    for dirty in [
+        {
+            let mut m = filtered_metrics.clone();
+            m.parse_failures = 1;
+            m
+        },
+        {
+            let mut m = filtered_metrics.clone();
+            m.findings_error = 1;
+            m
+        },
+        {
+            let mut m = filtered_metrics.clone();
+            m.findings_warning = 1;
+            m
+        },
+    ] {
+        let proven = daemon_spec_notices_evidence(
+            &scripted_rpmcrab(dirty),
+            &rpms,
+            &specs,
+            &broad_filters,
+            &tree,
+            &identity,
+            &filtered_listing,
+        );
+        assert!(
+            matches!(proven.outcome, CheckOutcome::Fail { .. }),
+            "{proven:?}"
+        );
+        assert_eq!(proven.provenance, EvidenceProvenance::Proven);
+    }
     // Off-boundary substrings of an underscore name
     // suppress the same way.
     assert!(rpmlintrc_filter_unjudged(
