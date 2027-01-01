@@ -1370,10 +1370,10 @@ fn confirm_orphan_stopped_within(
     let deadline = std::time::Instant::now() + budget;
     for attempt in 0..REINSPECT_ATTEMPTS {
         if attempt > 0 {
+            std::thread::sleep(REINSPECT_DELAY);
             if std::time::Instant::now() >= deadline {
                 break;
             }
-            std::thread::sleep(REINSPECT_DELAY);
         }
         match inspector.inspect(target) {
             Ok(ContainerState::Gone) => return true,
