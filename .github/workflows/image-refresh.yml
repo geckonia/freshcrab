@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   refresh:
-    uses: geckonia/shared-ci-actions/.github/workflows/image-refresh.yml@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
+    uses: geckonia/shared-ci-actions/.github/workflows/image-refresh.yml@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
     with:
       image: ghcr.io/geckonia/freshcrab
       latest: false
