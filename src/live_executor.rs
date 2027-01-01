@@ -1208,7 +1208,14 @@ fn run_bounded_output(
     for rx in readers {
         let outcome = match rx.recv_timeout(PIPE_READER_GRACE) {
             Ok(outcome) => outcome,
-            Err(_) => {
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                // The reader exited without sending: a reader
+                // failure, not a pipe held past its grace.
+                // Retrying the receive would only fail again
+                // and misname the cause.
+                ReaderOutcome::Failed("pipe reader exited without reporting".to_string())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 // Grace expired: a grandchild holds the pipe
                 // past the child's exit. Kill the child's
                 // process group so the pipe closes and the
@@ -1222,7 +1229,12 @@ fn run_bounded_output(
                 kill_process_group(pid);
                 match rx.recv_timeout(PIPE_READER_GRACE) {
                     Ok(outcome) => outcome,
-                    Err(_) => ReaderOutcome::Failed("pipe held past the reader grace".to_string()),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        ReaderOutcome::Failed("pipe held past the reader grace".to_string())
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        ReaderOutcome::Failed("pipe reader exited without reporting".to_string())
+                    }
                 }
             }
         };
@@ -2796,9 +2808,15 @@ fn run_deleted_workdir_scan(container_id: &str, max_lines: u64) -> Result<String
         .recv_timeout(PIPE_READER_GRACE)
     {
         Ok(delivered) => Some(delivered),
-        Err(_) => {
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             kill_process_group(pid);
             rx.recv_timeout(PIPE_READER_GRACE).ok()
+        }
+        // The reader exited without sending: no retry can
+        // deliver, and the scan reads as a failure.
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            kill_process_group(pid);
+            None
         }
     };
     // The leader is peeked, never reaped, until the

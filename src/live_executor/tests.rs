@@ -3179,8 +3179,8 @@ fn stop_spawn_other_kill_failure_reaches_stderr() {
 
 #[test]
 fn bounded_output_kills_a_wedged_child_and_detaches_a_held_pipe() {
-    let mut command = std::process::Command::new("sh");
-    command.args(["-c", "sleep 30"]);
+    let mut command = std::process::Command::new("sleep");
+    command.arg("30");
     let started = std::time::Instant::now();
     let err = run_bounded_output(
         &mut command,
@@ -3196,8 +3196,11 @@ fn bounded_output_kills_a_wedged_child_and_detaches_a_held_pipe() {
     );
     // Child exits but a grandchild holds stdout: the reader
     // grace bounds the return instead of the pipe lifetime.
-    let mut command = std::process::Command::new("sh");
-    command.args(["-c", "(sleep 30) & echo done"]);
+    let mut command = std::process::Command::new("python3");
+    command.args([
+        "-c",
+        "import subprocess; subprocess.Popen(['sleep', '30']); print('done', flush=True)",
+    ]);
     let started = std::time::Instant::now();
     let output =
         run_bounded_output(&mut command, std::time::Duration::from_secs(10), "test op").unwrap();
@@ -3209,8 +3212,8 @@ fn bounded_output_kills_a_wedged_child_and_detaches_a_held_pipe() {
     );
     // A flooding child is capped, not buffered whole:
     // 3 MiB of stdout keeps the 1 MiB head and drains.
-    let mut command = std::process::Command::new("sh");
-    command.args(["-c", "head -c 3145728 /dev/zero"]);
+    let mut command = std::process::Command::new("head");
+    command.args(["-c", "3145728", "/dev/zero"]);
     let output =
         run_bounded_output(&mut command, std::time::Duration::from_secs(10), "test op").unwrap();
     assert!(output.status.success());
@@ -3224,10 +3227,10 @@ fn bounded_output_capture_failure_is_an_error_not_empty_output() {
     // incomplete, so the operation errors instead of
     // reporting success with empty bytes in place of the
     // partial capture.
-    let mut command = std::process::Command::new("sh");
+    let mut command = std::process::Command::new("python3");
     command.args([
         "-c",
-        "python3 -c 'import os,time; os.setsid(); time.sleep(3)' & echo done",
+        "import subprocess; subprocess.Popen(['python3', '-c', 'import os,time; os.setsid(); time.sleep(3)']); print('done', flush=True)",
     ]);
     let err = run_bounded_output(&mut command, std::time::Duration::from_secs(10), "test op")
         .unwrap_err();
@@ -3283,8 +3286,11 @@ fn bounded_output_reclaims_reader_slot_from_a_pipe_holding_grandchild() {
     // lifetime: repeated wedges would exhaust the global
     // reader budget and refuse every later operation.
     let baseline = PIPE_READER_THREADS.load(std::sync::atomic::Ordering::SeqCst);
-    let mut command = std::process::Command::new("sh");
-    command.args(["-c", "(sleep 10) & echo done"]);
+    let mut command = std::process::Command::new("python3");
+    command.args([
+        "-c",
+        "import subprocess; subprocess.Popen(['sleep', '10']); print('done', flush=True)",
+    ]);
     let output =
         run_bounded_output(&mut command, std::time::Duration::from_secs(10), "test op").unwrap();
     assert!(output.status.success());
