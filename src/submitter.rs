@@ -81,7 +81,7 @@ pub(crate) use filing::{
     AppliedTrust, BoundaryFlip, ExitDecisions, FileOutcome, RETRY_DELAY_SECS,
     VALIDATOR_REFUSAL_ESCALATE_AFTER, auth_error, boundary_flip, drain_hold_and_save,
     effective_gate, effective_updater_trust, flip_cause, record_filing_intent,
-    run_submitter_with_state, save_reviews,
+    run_submitter_with_state, save_reviews, save_reviews_durable,
 };
 pub use filing::{SubmitterEntryOutcome, SubmitterReport};
 pub(crate) use forward::{

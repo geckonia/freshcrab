@@ -1,5 +1,10 @@
 use super::*;
 
+/// The queue store read cap: far past any queue the daemon
+/// itself writes, so a swapped-in or corrupted huge file
+/// refuses instead of allocating without bound.
+const MAX_QUEUE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
 /// The review records prepared for per-candidate questions:
 /// each record's reference identity folds once here, so a
 /// loop asking once per candidate reads one lookup instead
@@ -593,8 +598,11 @@ impl Queue {
             Err(refusal) => return Err(queue_file_refusal(source, refusal)),
         };
         if exists {
-            let text = fs::read_to_string(source)
-                .map_err(|e| QueueError(format!("cannot read queue file {source}: {e}")))?;
+            let text = crate::atomic::read_state_text_bounded(
+                Path::new(source),
+                MAX_QUEUE_FILE_BYTES,
+            )
+            .map_err(|e| QueueError(format!("cannot read queue file {source}: {e}")))?;
             queue.load_from_text_with_comparisons(&text, source)?;
         }
         Ok((queue, !exists))
@@ -759,7 +767,7 @@ impl Queue {
             }
             Err(refusal) => return Err(queue_file_refusal(&self.path, refusal)),
         }
-        fs::read_to_string(&self.path)
+        crate::atomic::read_state_text_bounded(Path::new(&self.path), MAX_QUEUE_FILE_BYTES)
             .map_err(|e| QueueError(format!("cannot read queue file {}: {e}", self.path)))
     }
 
@@ -1118,7 +1126,10 @@ impl Queue {
         // One read: this text is the parse input, so the merge
         // can never approve one version of the file and parse
         // another that landed in between.
-        let text = match fs::read_to_string(&self.path) {
+        let text = match crate::atomic::read_state_text_bounded(
+            Path::new(&self.path),
+            MAX_QUEUE_FILE_BYTES,
+        ) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // Removed or swapped after the presence check:
@@ -2077,8 +2088,45 @@ impl Queue {
         let Some(snapshot) = previous.or(snapshot) else {
             // Created in memory since the load, with a
             // different disk row under the same identity: the
-            // disk write cannot merge onto a row it never saw,
-            // and the drop traces instead of vanishing at the
+            // disk row's safety state carries onto the memory
+            // row whole — embargo, intents, spawn, filing and
+            // escalation union toward safe like compaction, a
+            // CLI claim lock adopts when the memory row holds
+            // none, and the journal unions — instead of the
+            // disk row dropping whole at the overwriting save.
+            let before = entry.clone();
+            super::entry_ops::carry_lock_intent(entry, disk);
+            match (&entry.lock, &disk.lock) {
+                (None, Some(lock)) => entry.lock = Some(lock.clone()),
+                (Some(kept), Some(disk_lock))
+                    if kept.locked_by != disk_lock.locked_by
+                        || kept.locked_at != disk_lock.locked_at =>
+                {
+                    if entry.status != "done" && entry.escalation_reason.is_none() {
+                        entry.escalation_reason = Some(
+                            "duplicate queue entries carry different claim locks".to_string(),
+                        );
+                        entry.escalated_at = Some(now_iso());
+                        entry.status = "escalated".to_string();
+                        entry.pending_filing = None;
+                    }
+                }
+                _ => {}
+            }
+            for event in &disk.events {
+                if !entry.events.contains(event) {
+                    entry.events.push(event.clone());
+                }
+            }
+            if disk.status == "done"
+                && entry.status == "pending"
+                && disk.upstream_version == entry.upstream_version
+            {
+                entry.status = "done".to_string();
+                entry.pending_filing = None;
+            }
+            let carried = *entry != before;
+            // The drop traces instead of vanishing at the
             // save that overwrites it.
             if trace_suppression
                 && disk != entry
@@ -2109,7 +2157,7 @@ impl Queue {
                 entry.events.push(journal);
                 return Ok(true);
             }
-            return Ok(false);
+            return Ok(carried);
         };
         // Only the initial stale requeue needs special treatment. On retry,
         // compare against what we adopted, even if it had already completed.
@@ -2585,6 +2633,25 @@ impl Queue {
         self.save_checks(dry_run, &[])
     }
 
+    /// Save where the caller acts on the record next (a spawn,
+    /// a filing POST, a follow-up write): a live save must
+    /// confirm the directory sync, or the record can revert
+    /// on power loss beside the action it guards. Dry and
+    /// shadow saves keep plain `save` semantics — nothing
+    /// live acts on them.
+    pub(crate) fn save_durable(&mut self, dry_run: &DryRun) -> Result<(), QueueError> {
+        if !dry_run.live() || self.shadow {
+            return self.save(dry_run);
+        }
+        if self.save_with_durability(dry_run, true)? {
+            Ok(())
+        } else {
+            Err(QueueError(
+                "queue directory sync failed; the intent is not durable".to_string(),
+            ))
+        }
+    }
+
     pub(crate) fn begin_discovery(&mut self) -> (Vec<QueueEntry>, Notifier) {
         let staged = self.notifier.staging();
         (
@@ -2839,13 +2906,12 @@ impl Queue {
     /// the caller reloads, re-applies its mutation, and retries, bounded by
     /// `HEARTBEAT_SAVE_ATTEMPTS`. A successful write refreshes the load-time
     /// stamps, so a second guarded save without a reload compares against the
-    /// just-written file. The guard read carries no size cap: the queue load
-    /// reads unbounded, so a cap here would refuse a store the daemon itself
-    /// wrote — a valid queue over the cap would load fine but could never
-    /// heartbeat again, letting live locks go stale. The guard read allocates
-    /// a second full copy of the file (peak 2x the store while the load's
-    /// copy is held); the no-follow, nonblocking and regular-file checks
-    /// still apply.
+    /// just-written file. The guard read carries the queue
+    /// read cap, the same bound the load enforces, so a store
+    /// the load admitted can always heartbeat. The guard read
+    /// allocates a second full copy of the file (peak 2x the
+    /// store while the load's copy is held); the no-follow,
+    /// nonblocking and regular-file checks still apply.
     pub fn save_if_unmodified(&mut self, dry_run: &DryRun) -> Result<GuardedSave, QueueError> {
         self.save_guarded(dry_run).map(|outcome| match outcome {
             crate::atomic::GuardedWrite::Changed => GuardedSave::Changed,
@@ -2891,7 +2957,7 @@ impl Queue {
             &text,
             self.loaded_mtime,
             self.loaded_hash,
-            None,
+            Some(MAX_QUEUE_FILE_BYTES),
             |path| match self.takeover_guard.take() {
                 Some(guard) => Ok(guard),
                 None => crate::atomic::guard_lock(path),
@@ -3529,5 +3595,62 @@ impl Queue {
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
         self.reconcile_stale_assignment(target, package, instance, worker, None, now, dry_run)
+    }
+}
+
+#[cfg(test)]
+mod durable_and_merge_tests {
+    use super::*;
+
+    fn entry() -> QueueEntry {
+        QueueEntry::new("foo", "1.9", "2.0", "repology", &Target::Factory, UpdateKind::Routine)
+    }
+
+    #[test]
+    fn save_durable_refuses_an_unconfirmed_directory_sync() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        queue.add(entry(), DedupChecks::none(), &live).unwrap();
+        crate::atomic::FAIL_DIR_SYNC.replace(Some(path.clone()));
+        assert!(
+            queue.save_durable(&live).is_err(),
+            "live intent save accepted an unconfirmed directory sync"
+        );
+        // Plain save keeps its semantics for non-intent state.
+        queue.save(&live).unwrap();
+    }
+
+    #[test]
+    fn merge_without_snapshot_carries_the_disk_row_state() {
+        let mut memory = entry();
+        let mut disk = entry();
+        disk.embargoed = true;
+        disk.lock = Some(crate::queue::ItemLock::new("cli", 1000));
+        disk.action_intent = Some("file SR for foo".to_string());
+        disk.add_dispatch_intent(DispatchIntent::new("run-a", "1000"));
+        let changed = Queue::merge_entry_fields(
+            &mut memory, None, &disk, false, None, 2000, false, false,
+        )
+        .unwrap();
+        assert!(changed);
+        assert!(memory.embargoed, "disk embargo dropped in merge");
+        assert_eq!(
+            memory.lock.as_ref().map(|lock| lock.locked_by.as_str()),
+            Some("cli"),
+            "CLI claim lock dropped in merge"
+        );
+        assert_eq!(memory.action_intent.as_deref(), Some("file SR for foo"));
+        assert!(memory.has_dispatch_intent(), "disk intent dropped in merge");
+    }
+
+    #[test]
+    fn queue_read_refuses_a_file_over_the_cap() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        std::fs::write(&path, vec![b'x'; 4096]).unwrap();
+        assert!(crate::atomic::read_state_text_bounded(&path, 1024).is_err());
+        assert!(crate::atomic::read_state_text_bounded(&path, 8192).is_ok());
     }
 }

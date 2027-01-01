@@ -2095,7 +2095,7 @@ pub(crate) fn file_forward(
             set_submitter_retry(queue, candidate, &reason, dry_run)?;
             return Ok(ForwardOutcome::Skipped(reason));
         }
-        save_reviews(&mut reviews, dry_run)?;
+        save_reviews_durable(&mut reviews, dry_run)?;
     }
     // Forwards file through the forward entry point: its
     // supersede is scoped to the payload's hop, and a foreign
