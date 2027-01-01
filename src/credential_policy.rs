@@ -1287,33 +1287,17 @@ fn build_cycles_accept_outcome(
         // the landing cell, so a Leap target reads the
         // candidate's Leap entry even when its Factory
         // entry answers first.
-        let specified = crate::scope::specified_repository(target_project);
-        let mut spellings: Vec<&str> = vec![
-            target_repository,
-            "openSUSE_Factory",
-            "openSUSE_Tumbleweed",
-            "16.0",
-            "openSUSE_Leap_16.0",
-            "standard",
-        ];
-        if !spellings.contains(&specified.as_str()) {
-            spellings.push(&specified);
-        }
+        let spellings =
+            crate::scope::candidate_repository_spellings(target_project, target_repository);
         let mut candidate_repositories: Vec<(u8, &str)> = Vec::new();
-        for repository in spellings {
-            if candidate_repositories
-                .iter()
-                .any(|(_, seen)| *seen == repository)
-            {
-                continue;
-            }
+        for repository in &spellings {
             if let Some(rank) = candidate_evidence_rank(
                 source_project,
                 repository,
                 target_project,
                 target_repository,
             ) {
-                candidate_repositories.push((rank, repository));
+                candidate_repositories.push((rank, repository.as_str()));
             }
         }
         candidate_repositories.sort_by_key(|(rank, _)| *rank);
@@ -1439,10 +1423,13 @@ fn candidate_evidence_rank(
 /// [`crate::scope::repository_identity`], so every spelling
 /// of one repository (`openSUSE_Tumbleweed` beside
 /// `openSUSE_Factory`, `Standard` beside `standard`) is one
-/// candidate, read under the exact `standard` spelling when
-/// the group carries it, else its first spelling. Exactly
+/// candidate, read under its `standard` spelling when the
+/// group carries one (the exact spelling preferred over a
+/// case variant), else its first spelling. Exactly
 /// one identity is the landing repository; among several,
-/// a single `standard` is (a release project's own repo
+/// a single `standard` is, matched case-insensitively as
+/// the grouping folds case and returned under the group's
+/// actual spelling (a release project's own repo
 /// beside its download-on-demand and port repositories).
 /// No candidate, or several identities with no single
 /// `standard`, is ambiguous: the caller refuses UNJUDGED
@@ -1471,8 +1458,9 @@ fn landing_repository(
         }
     }
     // Group spellings by identity, keeping candidate order;
-    // a group's read name is its exact `standard` spelling
-    // when it carries one, else its first spelling.
+    // a group's read name is its `standard` spelling when
+    // it carries one (exact preferred over a case variant),
+    // else its first spelling.
     let mut groups: Vec<(String, Vec<&str>)> = Vec::new();
     for name in &candidates {
         let identity = crate::scope::repository_identity(target_project, name);
@@ -1485,6 +1473,11 @@ fn landing_repository(
         names
             .iter()
             .find(|name| **name == "standard")
+            .or_else(|| {
+                names
+                    .iter()
+                    .find(|name| name.eq_ignore_ascii_case("standard"))
+            })
             .copied()
             .unwrap_or(names[0])
     }
@@ -1497,10 +1490,14 @@ fn landing_repository(
             let standard: Vec<&Vec<&str>> = several
                 .iter()
                 .map(|(_, names)| names)
-                .filter(|names| read_name(names) == "standard")
+                .filter(|names| {
+                    names
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case("standard"))
+                })
                 .collect();
             match standard.as_slice() {
-                [_] => Ok("standard".to_string()),
+                [names] => Ok(read_name(names).to_string()),
                 _ => Err(format!(
                     "target {target_project} carries several judged-arch repositories ({}) with no single standard; the landing repository is ambiguous and unjudged",
                     candidates.join(", ")
@@ -3852,6 +3849,31 @@ mod tests {
             .unwrap(),
             "standard"
         );
+        // A lone case variant of `standard` among several
+        // is the single standard, returned under its actual
+        // spelling: grouping folds case, so selection must
+        // too.
+        assert_eq!(
+            landing_repository(
+                "devel:foo",
+                &meta(&[("Standard", &["x86_64"]), ("dod", &["x86_64"])])
+            )
+            .unwrap(),
+            "Standard"
+        );
+        // Grouped with another spelling of its identity, the
+        // case variant is still the group's standard read
+        // name when no exact `standard` is carried.
+        let mut factory_meta = meta(&[
+            ("openSUSE_Tumbleweed", &["x86_64"]),
+            ("Standard", &["x86_64"]),
+            ("dod", &["x86_64"]),
+        ]);
+        factory_meta.name = "openSUSE:Factory".to_string();
+        assert_eq!(
+            landing_repository("openSUSE:Factory", &factory_meta).unwrap(),
+            "Standard"
+        );
         // Several with no standard, and none judged, refuse.
         let ambiguous = landing_repository(
             "devel:foo",
@@ -4505,6 +4527,34 @@ mod tests {
         assert!(
             matches!(outcome, CheckOutcome::Fail { .. }),
             "Leap entry closes the cycle: {outcome:?}"
+        );
+        // A Leap 16.1 landing derives its candidate
+        // spellings from the target: the bare `16.1`
+        // repository is requested and binds before the
+        // prefixed and `standard` entries, exactly as
+        // `16.0` does for a 16.0 landing.
+        assert_eq!(
+            candidate_evidence_rank("devel:foo", "16.1", "openSUSE:Leap:16.1", "standard"),
+            Some(0)
+        );
+        let outcome = build_cycles_accept_outcome(
+            "devel:foo",
+            "foo",
+            "openSUSE:Leap:16.1",
+            "standard",
+            "foo",
+            &[],
+            |project, repository, _arch, package| match package {
+                None => Ok(vec![cycle_pkg("foo", &[]), cycle_pkg("bar", &["foo"])]),
+                Some(_) if project == "devel:foo" && repository == "16.1" => {
+                    Ok(vec![cycle_pkg("foo", &["bar"])])
+                }
+                Some(_) => Ok(vec![cycle_pkg("foo", &["glibc"])]),
+            },
+        );
+        assert!(
+            matches!(outcome, CheckOutcome::Fail { .. }),
+            "Leap 16.1 entry closes the cycle: {outcome:?}"
         );
     }
 
