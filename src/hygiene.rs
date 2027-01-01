@@ -33,7 +33,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 mod core;
 
-pub(crate) use core::git_scope_failure_line;
 #[cfg(test)]
 pub(crate) use core::repo_is_tumbleweed;
 pub use core::{
@@ -49,6 +48,7 @@ pub use core::{
     MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY, ObsoleteRepository, ProjectHygiene,
     RepoFailure, is_branch_of, is_failure_code, is_success_code, is_tumbleweed_path_project,
 };
+pub(crate) use core::{base_package, git_scope_failure_line};
 pub use core::{
     lookup_git_maintained_packages, lookup_maintained_packages, request_integrated_package,
     resolve_hygiene_projects, resolve_hygiene_projects_for_obs, run_hygiene,
@@ -65,7 +65,7 @@ mod tests;
 #[cfg(test)]
 pub(crate) use core::{
     DevelNameCache, GitPassCaches, GitRepoGroup, MetaCache, SearchCache, SettledRepoState,
-    SweepCaches, affected_factory_packages, base_package, cell_is_settled, devel_name_for_factory,
+    SweepCaches, affected_factory_packages, cell_is_settled, devel_name_for_factory,
     ever_integrated, factory_name_for_devel, git_maintained_packages_for_group,
     git_scope_skipped_project_line, lookup_maintained_projects, reject_skipped_auth,
     repo_is_tumbleweed_resolved, require_credentials, resolve_git_repo_groups,

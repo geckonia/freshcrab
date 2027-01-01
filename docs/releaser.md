@@ -70,7 +70,10 @@ Every decision carries required gates, all passing, before
 it may would-do or execute:
 
 - accept: `request-state` (new or review) plus the gate
-  set of the request's single action. A submit carries
+  set of the request's action shape. An accept whose
+  request-state does not pass records that verdict
+  alone; its shape gates were never stated. A submit
+  carries
   the merged-repo inventory — `installcheck`,
   `build-cycles`, `duplicated-binaries`,
   `downgrade-guard` — judged from the candidate build in
@@ -86,32 +89,98 @@ it may would-do or execute:
   count once — exactly one identity, or the single
   `standard` among several identities — and an ambiguous or
   unreadable derivation refuses UNJUDGED, never a guessed
-  cell. A non-Factory pass names the derived cell. A package
-  delete carries `delete-rdeps`: every repository cell
-  of the target project on a judged arch is read through
+  cell. A non-Factory pass names the derived cell. A
+  submit carrying accept effects — updatelink, cleanup
+  of a source that is not a home branch, or
+  makeoriginolder — carries the same four gates plus
+  `accept-effects`: updatelink judges the source
+  exists, is not the target itself or a home source,
+  and names the devel link it moves;
+  cleanup judges the source deletion through the
+  delete-rdeps judge, no package recording the source
+  as devel, and names the project deletion when the
+  source was its last package; cleanup with updatelink
+  fails as conflicting effects, and makeoriginolder
+  judges UNJUDGED, its server effect not judged here.
+  Cleanup of a home branch
+  (`home:<user>:branches:<target...>`) is the plain
+  submit shape; cleanup of any other home source
+  carries `accept-effects` like any other source.
+  A package delete carries `delete-rdeps`: the target
+  package exists, every repository cell of the target
+  project on a judged arch is read through
   `whatdependson` and none may name a dependent of the
-  deleted package. An add-role carries `add-role` and a
-  set-bugowner carries `set-bugowner`: the target
-  project or package exists, exactly one grantee is
-  named, the role is a known OBS role, the grantee is
-  live (a confirmed person, or a group with members),
-  and the grantee does not already hold the role there.
-  A change-devel carries `change-devel`: the source and
-  target packages exist, the source is not the target
-  itself, and the source is not already the target's
-  recorded devel package.
+  deleted package, and no package records it as its
+  devel package. Dependents outside the target project
+  are outside the judged bound. A project delete
+  carries `delete-project`: the project exists and no
+  package in it is the recorded devel package of a
+  package outside it; subprojects and external projects
+  building against its repositories are outside the
+  judged bound, and one accept judges at most 100
+  packages across its project-delete actions. A
+  repository delete carries `delete-repository`: the
+  project meta names the repository and no other
+  repository of the project path-depends on it or
+  releases into it; external projects path-depending
+  on or building against the repository are outside
+  the judged bound. An add-role carries `add-role`
+  and a set-bugowner carries
+  `set-bugowner`: the target project or package exists,
+  exactly one grantee is named, the role is a known OBS
+  role, the grantee is live (a confirmed person, or a
+  group with members), and the grantee does not already
+  hold the role there. A change-devel carries
+  `change-devel`: the source and target packages exist,
+  the source is not the target itself or a home source,
+  and the source is not already the target's recorded
+  devel package.
+  A maintenance incident carries `maintenance-incident`:
+  the source package exists at its pinned revision, the
+  target is a maintenance project, a named target
+  repository stands in its meta, a named release
+  project exists, and the accept effects judge. A
+  maintenance release carries `maintenance-release` and
+  a release carries `release`: the source package
+  exists at its pinned revision and built settled
+  succeeded in the named repository on a judged arch —
+  a dirty or otherwise unsettled cell is not build
+  evidence — with no settled failed, broken, or
+  unresolvable judged cell for the main package or any
+  multibuild flavor status in the cell, the target
+  project and repository stand, the release
+  destination exists
+  (the named release project, plain release included,
+  or the maintenance target's update project, or the
+  target project itself), the downgrade guard judges
+  against the destination package, and the accept
+  effects judge. Several actions (at most 128) all of
+  one non-submit shape judge aggregated in that shape's
+  gate, duplicate and conflicting actions failing it —
+  two actions landing in one release destination, two
+  deletes of one repository, and a cleanup deleting a
+  source or release destination a sibling action uses,
+  included; several submits or mixed shapes judge
+  UNJUDGED, because per-candidate evidence does not
+  judge sibling submits landing together — a Factory
+  group lands through accept-staging instead. The 128
+  cap bounds the group's evidence reads: each action
+  reads its shape gate's fixed evidence set, and the
+  one per-package sweep, the project-delete devel
+  search, is group-budgeted at 100 packages across the
+  group.
   The gate set stated names the judged shape; verdicts
   mixing sets refuse. A request shape the gates cannot
-  judge (several actions, an action outside those
-  shapes, no target, an ambiguous landing repository,
-  an unpinned or moved source revision, updatelink or
-  makeoriginolder, cleanup of a non-home source, a
-  project or repository delete, a role grant naming no
-  or several grantees or an unknown role) or an
-  unreadable evidence read judges UNJUDGED and refuses
-  fail-closed. A proven-absent target, grantee, or
-  source, a grantee already holding the role, and a
-  source already recorded as devel fail their gate.
+  judge (several submits, mixed shapes, no target, an
+  ambiguous landing repository, an unpinned or moved
+  source revision, makeoriginolder, a whole-project
+  maintenance or release action naming no source
+  package, a role grant naming no or several grantees
+  or an unknown role) or an unreadable evidence read
+  judges UNJUDGED and refuses fail-closed. A
+  proven-absent target, grantee, or source, a grantee
+  already holding the role, and a source already
+  recorded as devel fail their gate.
 - decline: `request-state` (new or review).
 - supersede: `request-state` (new, review, or declined)
   and `superseding-request-state` (new, review, or
@@ -237,4 +306,6 @@ switch form.
 
 ## Not wired yet
 
-An autonomous daemon decision source is not wired yet.
+An autonomous daemon decision source is not wired yet:
+accept and decline stay human-only, and the operator
+producer above is the decision source.

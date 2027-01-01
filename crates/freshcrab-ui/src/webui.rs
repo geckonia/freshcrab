@@ -1853,9 +1853,11 @@ fn render_releaser_decision_surface(config: &Config) -> String {
          this page is the loopback mode switch below.</p>\n\
          <ul>\n\
          <li><strong>accept</strong> a request in new or review, judged by \
-         the gate set of its single action (a submit carries installcheck, \
-         build-cycles, duplicated-binaries, and downgrade-guard; accept \
-         never forces past open reviews)</li>\n\
+         the gate set of its action shape (a submit carries installcheck, \
+         build-cycles, duplicated-binaries, and downgrade-guard, plus \
+         accept-effects for its accept effects; deletes, role and devel \
+         changes, and maintenance and release actions carry their shape \
+         gate; accept never forces past open reviews)</li>\n\
          <li><strong>decline</strong> a request in new or review, with a \
          required reason</li>\n\
          <li><strong>supersede</strong> a request in new, review, or \
