@@ -260,51 +260,69 @@ pub(crate) const STABLE_SUFFIXES: &[&str] = &[
 /// stays in the base.
 fn split_prerelease(version: &str) -> (&str, Option<&str>) {
     let judged = version.split('+').next().unwrap_or(version);
-    // Attached/separated marker first, wherever it sits:
-    // a marker in the version proper (`1.0rc1-1`) still
-    // splits even when a numeric or stable hyphen suffix
-    // follows it, and a marker behind a stable suffix
-    // (`1.0-lts-rc1`, `1.0-patch1rc1`) splits there too.
-    // A run that is a marker (or a single-letter marker
-    // with a following digit) splits, provided a digit or
-    // separator precedes it so a leading word (`rc1`
-    // alone) is not a version with an empty base.
-    let bytes = judged.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if !bytes[index].is_ascii_alphabetic() {
-            index += 1;
-            continue;
-        }
-        let start = index;
-        while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
-            index += 1;
-        }
-        let word = judged[start..index].to_ascii_lowercase();
-        let followed_by_digit = index < bytes.len() && bytes[index].is_ascii_digit();
-        if start > 0
-            && (PRERELEASE_MARKERS.contains(&word.as_str())
-                || (matches!(word.as_str(), "a" | "b" | "c" | "m") && followed_by_digit))
-        {
-            let base = judged[..start].trim_end_matches(['.', '_', '-']);
-            if !base.is_empty() {
-                return (base, Some(&judged[start..]));
+    // Attached marker scan inside one segment: a marker
+    // run (or single-letter marker with a following
+    // digit) after the segment's opening word/digits
+    // (`patch1rc1`, `1rc1`, the head's `1.0rc1`).
+    fn attached_marker(segment: &str) -> Option<usize> {
+        let bytes = segment.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            if !bytes[index].is_ascii_alphabetic() {
+                index += 1;
+                continue;
+            }
+            let start = index;
+            while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+                index += 1;
+            }
+            let word = segment[start..index].to_ascii_lowercase();
+            let followed_by_digit = index < bytes.len() && bytes[index].is_ascii_digit();
+            if start > 0
+                && (PRERELEASE_MARKERS.contains(&word.as_str())
+                    || (matches!(word.as_str(), "a" | "b" | "c" | "m") && followed_by_digit))
+            {
+                return Some(start);
             }
         }
+        None
     }
-    // Hyphen suffix carrying a non-stable word
-    // (`2.0-foo`): prerelease-shaped even though the word
-    // is no known marker. A stable or numeric suffix is a
-    // release spelling, judged in `compare_candidate`.
-    if let Some((base, suffix)) = judged.split_once('-') {
-        let word: String = suffix
-            .chars()
-            .take_while(|c| c.is_ascii_alphabetic())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        if !word.is_empty() && !STABLE_SUFFIXES.contains(&word.as_str()) {
-            return (base, Some(suffix));
+    // Hyphen segments judge left to right and the first
+    // prerelease-shaped segment decides: an unknown or
+    // marker word (`1.0-foo-rc1`, `1.0-lts-foo`) is
+    // prerelease even when a marker follows it, while
+    // stable and numeric segments (`-lts`, `-1`) continue
+    // the scan. The head segment judges only attached
+    // markers, so `1.0rc1-1` splits before its numeric
+    // release and a leading word (`rc1` alone) is no
+    // version with an empty base.
+    let mut offset = 0;
+    for (index, segment) in judged.split('-').enumerate() {
+        if index == 0 {
+            if let Some(at) = attached_marker(segment) {
+                let base = judged[..at].trim_end_matches(['.', '_', '-']);
+                if !base.is_empty() {
+                    return (base, Some(&judged[at..]));
+                }
+            }
+        } else {
+            let word: String = segment
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if !word.is_empty() && !STABLE_SUFFIXES.contains(&word.as_str()) {
+                return (&judged[..offset - 1], Some(&judged[offset..]));
+            }
+            if let Some(at) = attached_marker(segment) {
+                let cut = offset + at;
+                return (
+                    judged[..cut].trim_end_matches(['-', '.', '_']),
+                    Some(&judged[cut..]),
+                );
+            }
         }
+        offset += segment.len() + 1;
     }
     (version, None)
 }
@@ -442,10 +460,6 @@ fn compare_candidate(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// True if `candidate` is a newer version than `current`.
-/// Prerelease-aware: stable `2.0` is newer than the
-/// `2.0-rc1` candidate filed before it, and the rc is
-/// never newer than the stable release.
 /// True when two candidate spellings name the same
 /// update under candidate ordering (`1.0` and `1.0.0`
 /// are one update, neither newer): the equality every
@@ -455,6 +469,10 @@ pub(crate) fn same_candidate(a: &str, b: &str) -> bool {
     compare_candidate(a, b) == Ordering::Equal
 }
 
+/// True if `candidate` is a newer version than `current`.
+/// Prerelease-aware: stable `2.0` is newer than the
+/// `2.0-rc1` candidate filed before it, and the rc is
+/// never newer than the stable release.
 pub fn is_newer(candidate: &str, current: &str) -> bool {
     compare_candidate(candidate, current) == Ordering::Greater
 }
@@ -2515,6 +2533,24 @@ mod tests {
         assert!(is_newer("1.0", "1.0rc1-1"));
         assert!(landed_at_or_past("1.0", "1.0rc1-1"));
         assert!(!landed_at_or_past("1.0rc1-1", "1.0"));
+        // Hyphen segments judge left to right: the first
+        // prerelease-shaped segment decides, so an
+        // unknown segment before a marker still orders
+        // below stable, and one behind a stable or
+        // numeric segment below that spelling.
+        for spelling in ["1.0-foo-rc1", "1.0-ubuntu-rc1", "1.0-foo-a1", "1.0-foo1rc1"] {
+            assert!(!is_newer(spelling, "1.0"), "{spelling}");
+            assert!(is_newer("1.0", spelling), "{spelling}");
+        }
+        assert!(!is_newer("1.0-lts-foo", "1.0-lts"));
+        assert!(is_newer("1.0-lts", "1.0-lts-foo"));
+        assert!(!is_newer("1.0-1-foo", "1.0-1"));
+        assert!(!is_newer("1.0-patch-foo", "1.0-patch"));
+        // Same-update equality is candidate equality.
+        assert!(same_candidate("1.0", "1.0.0"));
+        assert!(same_candidate("1.0-sp1", "1.0-sp1.0"));
+        assert!(!same_candidate("1.0-1", "1.0.1"));
+        assert!(!same_candidate("1.0", "1.0-rc1"));
     }
 
     #[test]

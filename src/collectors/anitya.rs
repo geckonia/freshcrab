@@ -1162,6 +1162,7 @@ mod tests {
             r#"{"items": [{"name": "foo", "stable_versions": ["2.0"]}], "items_per_page": 250, "page": 2, "total_items": 1}"#,
             r#"{"items": [], "items_per_page": 0, "page": 1, "total_items": 0}"#,
             r#"{"items": [], "items_per_page": 250, "page": 0, "total_items": 0}"#,
+            r#"{"items": [{"name": "foo", "stable_versions": ["2.0"]}, {"name": "bar", "stable_versions": ["2.0"]}], "items_per_page": 1, "page": 1, "total_items": 2}"#,
         ] {
             assert!(parse_anitya_response(body, "foo").is_err(), "{body}");
         }
