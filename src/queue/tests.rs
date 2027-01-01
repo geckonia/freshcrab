@@ -5951,6 +5951,9 @@ fn still_waiting_treats_unparsable_as_waiting() {
     let now = now_unix();
     assert!(!still_waiting(None, now));
     assert!(!still_waiting(Some(&(now - 60).to_string()), now));
+    // Due at equality: a wait ending exactly now no longer
+    // holds.
+    assert!(!still_waiting(Some(&now.to_string()), now));
     assert!(still_waiting(Some(&(now + 60).to_string()), now));
     assert!(still_waiting(Some("not-a-timestamp"), now));
     assert!(still_waiting(Some(""), now));
@@ -8917,6 +8920,25 @@ fn gitea_handle_is_not_an_obs_sr_under_any_prefix_case() {
 }
 
 #[test]
+fn sr_filed_in_range_reads_the_half_open_window() {
+    // The activity leg: an OBS SR id filed inside [from, to)
+    // counts, edges included/excluded as the window reads; a
+    // missing or unparsable filed_at does not count here (the
+    // display drops what the cap count keeps fail-closed).
+    assert!(sr_filed_in_range("1400001", Some("100"), 0, 200));
+    assert!(sr_filed_in_range("1400001", Some("100"), 100, 200));
+    assert!(!sr_filed_in_range("1400001", Some("200"), 0, 200));
+    assert!(!sr_filed_in_range("1400001", Some("99"), 100, 200));
+    assert!(!sr_filed_in_range("1400001", None, 0, 200));
+    assert!(!sr_filed_in_range(
+        "1400001",
+        Some("not-a-timestamp"),
+        0,
+        200
+    ));
+}
+
+#[test]
 fn is_today_counts_a_future_dated_timestamp() {
     // A parsable future-dated timestamp counts as today's: it
     // is corrupt the same way an unparsable one is, and must
@@ -9595,6 +9617,10 @@ fn day_start_and_day_key_and_parse_day_round_trip() {
         parse_day(&day_key(1_700_000_000)),
         Some(day_start(1_700_000_000))
     );
+    // The epoch day itself is a day: day 0, not refused
+    // with the pre-1970 days.
+    assert_eq!(parse_day("1970-01-01"), Some(0));
+    assert_eq!(parse_day("1969-12-31"), None);
     assert_eq!(parse_day("2026-13-01"), None);
     assert_eq!(parse_day("2026-02-30"), None);
     assert_eq!(parse_day("2024-02-29"), Some(day_start(1_709_164_800)));
@@ -9632,6 +9658,10 @@ fn parse_instant_reads_epoch_and_utc_iso_only() {
         "1960-01-01T00:00:00Z",
         "2023-11-14 22:13:20Z",
         "2023-11-14T22:13:20.Z",
+        // A comma decimal separator is a real ISO fraction
+        // the time parser accepts; the stored form carries
+        // a dot, so the shape refuses it.
+        "2023-11-14T22:13:20,500Z",
         "not-a-time",
     ] {
         assert_eq!(parse_instant(bad), None, "{bad}");
