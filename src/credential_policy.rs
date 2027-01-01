@@ -4313,6 +4313,200 @@ fn staging_workflow(decision: &crate::releaser::ReleaserDecision) -> Option<&str
     }
 }
 
+/// How many verification reads prove (or refute) exact
+/// staging-lock ownership before the outcome is reported
+/// as unknown. The attribute write is not conditional, so
+/// ownership is only ever the exact signature read back.
+const STAGING_LOCK_VERIFY_ATTEMPTS: usize = 3;
+
+/// The written signature of a staging lock, as an operator
+/// reconciling a possibly outstanding lock reads it.
+fn staging_lock_signature(lock: &geectl::obs::StagingLock) -> String {
+    format!("{}#{}@{}", lock.user, lock.reason, lock.timestamp)
+}
+
+/// What verification reads established about the lock we
+/// wrote: the exact signature stands, no lock stands, a
+/// different signature stands, or the reads never answered.
+enum StagingLockObservation {
+    Exact,
+    Absent,
+    Replaced(geectl::obs::StagingLock),
+    Unknown(String),
+}
+
+/// Read the lock back until the exact signature stands, a
+/// different signature proves replacement, or the bounded
+/// attempts run out on absent/error answers (a write not
+/// yet visible reads absent, so absent retries like an
+/// error). A different signature is definitive and never
+/// retries: our write was overwritten.
+fn observe_staging_lock(
+    lock: &geectl::obs::StagingLock,
+    read: &mut dyn FnMut() -> Result<Option<geectl::obs::StagingLock>, String>,
+    pause: &mut dyn FnMut(),
+) -> StagingLockObservation {
+    let mut last = StagingLockObservation::Absent;
+    for attempt in 0..STAGING_LOCK_VERIFY_ATTEMPTS {
+        if attempt > 0 {
+            pause();
+        }
+        match read() {
+            Ok(Some(held)) if held == *lock => return StagingLockObservation::Exact,
+            Ok(Some(held)) => return StagingLockObservation::Replaced(held),
+            Ok(None) => last = StagingLockObservation::Absent,
+            Err(error) => last = StagingLockObservation::Unknown(error),
+        }
+    }
+    last
+}
+
+/// Take the staging lock: re-read immediately before the
+/// unconditional write and refuse any standing lock —
+/// foreign, manual hold, or another invocation under the
+/// acting login — rather than overwriting it, then verify
+/// the exact signature written. The read cannot make the
+/// write conditional, so it narrows the race to the
+/// write itself; a replacement landing after the write
+/// refuses at verification and is never cleared. A failed write or
+/// verification that may have left our signature standing
+/// names the project and signature for reconciliation;
+/// a write that landed despite its error is verified
+/// exact and cleared before the error returns.
+fn acquire_staging_lock(
+    project: &str,
+    lock: &geectl::obs::StagingLock,
+    read: &mut dyn FnMut() -> Result<Option<geectl::obs::StagingLock>, String>,
+    set: &mut dyn FnMut() -> Result<(), String>,
+    clear: &mut dyn FnMut() -> Result<(), String>,
+    pause: &mut dyn FnMut(),
+) -> Result<(), String> {
+    match read() {
+        Ok(None) => {}
+        Ok(Some(existing)) => {
+            return Err(format!(
+                "staging lock on {project} already held by {} ({}) since {}; \
+                 refusing to overwrite it",
+                existing.user, existing.reason, existing.timestamp
+            ));
+        }
+        Err(error) => {
+            return Err(format!(
+                "read staging lock on {project} before taking it: {error}; \
+                 refusing to overwrite an unread lock"
+            ));
+        }
+    }
+    if let Err(set_error) = set() {
+        return Err(match observe_staging_lock(lock, read, pause) {
+            StagingLockObservation::Exact => match clear() {
+                Ok(()) => format!(
+                    "set staging lock on {project}: {set_error}; the written lock \
+                     was verified exact and cleared"
+                ),
+                Err(clear_error) => format!(
+                    "set staging lock on {project}: {set_error}; clearing the \
+                     verified lock failed: {clear_error}; lock {} may still stand \
+                     on {project}",
+                    staging_lock_signature(lock)
+                ),
+            },
+            StagingLockObservation::Absent => format!(
+                "set staging lock on {project}: {set_error}; no lock was standing \
+                 on verification"
+            ),
+            StagingLockObservation::Replaced(held) => format!(
+                "set staging lock on {project}: {set_error}; the lock now standing \
+                 is {} and was not cleared",
+                staging_lock_signature(&held)
+            ),
+            StagingLockObservation::Unknown(error) => format!(
+                "set staging lock on {project}: {set_error}; verification failed: \
+                 {error}; lock {} may stand on {project} and needs reconciliation",
+                staging_lock_signature(lock)
+            ),
+        });
+    }
+    match observe_staging_lock(lock, read, pause) {
+        StagingLockObservation::Exact => Ok(()),
+        StagingLockObservation::Replaced(held) => Err(format!(
+            "staging lock on {project} not owned after taking it: {} stands \
+             instead of {}; the standing lock was not cleared",
+            staging_lock_signature(&held),
+            staging_lock_signature(lock)
+        )),
+        StagingLockObservation::Absent => Err(format!(
+            "staging lock on {project} not visible after taking it; lock {} may \
+             stand on {project} and needs reconciliation",
+            staging_lock_signature(lock)
+        )),
+        StagingLockObservation::Unknown(error) => Err(format!(
+            "verify staging lock on {project} after taking it failed after \
+             {STAGING_LOCK_VERIFY_ATTEMPTS} attempts: {error}; lock {} may stand \
+             on {project} and needs reconciliation",
+            staging_lock_signature(lock)
+        )),
+    }
+}
+
+/// Release the staging lock only while the exact acquired
+/// signature still stands: a replacement holder or hold
+/// is never erased, an unverifiable lock is never cleared
+/// blind, and a lock that vanished during the mutation
+/// surfaces as lost ownership instead of a clean release.
+fn release_staging_lock(
+    project: &str,
+    lock: &geectl::obs::StagingLock,
+    read: &mut dyn FnMut() -> Result<Option<geectl::obs::StagingLock>, String>,
+    clear: &mut dyn FnMut() -> Result<(), String>,
+    pause: &mut dyn FnMut(),
+) -> Result<(), String> {
+    match observe_staging_lock(lock, read, pause) {
+        StagingLockObservation::Exact => clear().map_err(|error| {
+            format!(
+                "clear staging lock on {project}: {error}; lock {} may still stand",
+                staging_lock_signature(lock)
+            )
+        }),
+        StagingLockObservation::Replaced(held) => Err(format!(
+            "staging lock on {project} was replaced by {} during execution; \
+             not clearing another holder's lock",
+            staging_lock_signature(&held)
+        )),
+        StagingLockObservation::Absent => Err(format!(
+            "staging lock on {project} ({}) no longer stands; ownership was \
+             lost during execution",
+            staging_lock_signature(lock)
+        )),
+        StagingLockObservation::Unknown(error) => Err(format!(
+            "verify staging lock on {project} before clearing failed after \
+             {STAGING_LOCK_VERIFY_ATTEMPTS} attempts: {error}; not clearing an \
+             unverified lock, {} may still stand",
+            staging_lock_signature(lock)
+        )),
+    }
+}
+
+/// The mutation outcome with its lock cleanup: neither
+/// error hides the other, and a successful mutation whose
+/// cleanup failed reads as exactly that, never as a failed
+/// mutation.
+fn combine_mutation_and_cleanup(
+    outcome: Result<(), String>,
+    cleanup: Result<(), String>,
+) -> Result<(), String> {
+    match (outcome, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(cleanup)) => Err(format!(
+            "staging mutation succeeded but lock cleanup failed: {cleanup}"
+        )),
+        (Err(outcome), Ok(())) => Err(outcome),
+        (Err(outcome), Err(cleanup)) => {
+            Err(format!("{outcome}; lock cleanup also failed: {cleanup}"))
+        }
+    }
+}
+
 /// One staging gate verdict from a check outcome, in the
 /// accept gates' shape.
 fn staging_verdict(
@@ -4972,7 +5166,11 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
         };
         if let Some(workflow_project) = staging_workflow(decision) {
             let target = staging_lock_target(workflow_project);
-            let acting = self.inner.credentials().username().map(str::to_string);
+            // Any standing lock fails, the acting login's
+            // included: execution takes the lock by exact
+            // signature, so a lock from another invocation
+            // under the same account is another holder, and
+            // a manual hold fails even when it is ours.
             let outcome = match self.staging_lock(&target) {
                 Ok(None) => CheckOutcome::Pass,
                 Ok(Some(lock)) if lock.reason.starts_with("hold") => CheckOutcome::Fail {
@@ -4981,9 +5179,6 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                         target.project, lock.user, lock.reason, lock.timestamp
                     ),
                 },
-                Ok(Some(lock)) if acting.as_deref() == Some(lock.user.as_str()) => {
-                    CheckOutcome::Pass
-                }
                 Ok(Some(lock)) => CheckOutcome::Fail {
                     reason: format!(
                         "staging lock on {} held by {} ({}) since {}",
@@ -4998,62 +5193,97 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
             verdicts.push(staging_verdict(
                 "staging-lock",
                 outcome,
-                format!("no foreign staging lock on {}", target.project),
+                format!("no staging lock on {}", target.project),
             ));
         }
         verdicts
     }
 
     fn execute_decision(&self, decision: &crate::releaser::ReleaserDecision) -> Result<(), String> {
+        // Staging decisions run under a staging lock whose
+        // signature is minted here, once: user, decision
+        // kind, and the taking instant. Ownership through
+        // acquisition, mutation, and release is that exact
+        // signature, never the login alone.
+        let lock = match staging_workflow(decision) {
+            Some(_) => {
+                let user = self
+                    .inner
+                    .credentials()
+                    .username()
+                    .ok_or("staging lock needs an acting login")?
+                    .to_string();
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|error| error.to_string())?;
+                let dt = time::OffsetDateTime::from_unix_timestamp_nanos(
+                    i128::from(now.as_secs()) * 1_000_000_000 + i128::from(now.subsec_nanos()),
+                )
+                .map_err(|error| error.to_string())?;
+                Some(geectl::obs::StagingLock {
+                    user,
+                    reason: format!("freshcrab-{}", decision.kind()),
+                    timestamp: format!(
+                        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}",
+                        dt.year(),
+                        u8::from(dt.month()),
+                        dt.day(),
+                        dt.hour(),
+                        dt.minute(),
+                        dt.second(),
+                        dt.microsecond()
+                    ),
+                })
+            }
+            None => None,
+        };
+        self.execute_decision_with_lock(decision, lock)
+    }
+}
+
+impl SshObsClient<'_> {
+    /// Execute `decision`, taking `lock` first when it is
+    /// a staging decision: re-read and refuse a standing
+    /// lock, write, verify the exact signature, mutate,
+    /// then clear only while that signature still stands.
+    /// The lock is a parameter so the exact-signature
+    /// lifecycle is testable end to end; the trait method
+    /// mints it. A non-staging decision carries no lock.
+    fn execute_decision_with_lock(
+        &self,
+        decision: &crate::releaser::ReleaserDecision,
+        lock: Option<geectl::obs::StagingLock>,
+    ) -> Result<(), String> {
         use crate::releaser::ReleaserDecision;
         let live = geectl::obs::DryRun::new(false);
-        // Staging decisions run under the staging lock:
-        // take it, re-read to prove ownership (the write is
-        // not atomic), mutate, then clear. A foreign lock
-        // appearing between gate and execution refuses.
         let lock_target = staging_workflow(decision).map(staging_lock_target);
-        if let Some(target) = &lock_target {
-            let user = self
-                .inner
-                .credentials()
-                .username()
-                .ok_or("staging lock needs an acting login")?
-                .to_string();
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|error| error.to_string())?;
-            let dt = time::OffsetDateTime::from_unix_timestamp_nanos(
-                i128::from(now.as_secs()) * 1_000_000_000 + i128::from(now.subsec_nanos()),
-            )
-            .map_err(|error| error.to_string())?;
-            let timestamp = format!(
-                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}",
-                dt.year(),
-                u8::from(dt.month()),
-                dt.day(),
-                dt.hour(),
-                dt.minute(),
-                dt.second(),
-                dt.microsecond()
-            );
-            let lock = geectl::obs::StagingLock {
-                user: user.clone(),
-                reason: format!("freshcrab-{}", decision.kind()),
-                timestamp,
-            };
-            self.set_staging_lock(target, &lock, &live)
-                .map_err(|error| error.to_string())?;
-            match self.staging_lock(target) {
-                Ok(Some(held)) if held.user == lock.user => {}
-                Ok(other) => {
-                    return Err(format!(
-                        "staging lock on {} not owned after taking it: {other:?}",
-                        target.project
-                    ));
-                }
-                Err(error) => return Err(error.to_string()),
+        let acquired = match (&lock_target, &lock) {
+            (Some(target), Some(lock)) => {
+                let mut read = || self.staging_lock(target).map_err(|error| error.to_string());
+                let mut set = || {
+                    self.set_staging_lock(target, lock, &live)
+                        .map_err(|error| error.to_string())
+                };
+                let mut clear = || {
+                    self.clear_staging_lock(target, &live)
+                        .map_err(|error| error.to_string())
+                };
+                let mut pause = || std::thread::sleep(std::time::Duration::from_millis(250));
+                acquire_staging_lock(
+                    &target.project,
+                    lock,
+                    &mut read,
+                    &mut set,
+                    &mut clear,
+                    &mut pause,
+                )?;
+                Some((target.clone(), lock.clone()))
             }
-        }
+            (None, None) => None,
+            _ => {
+                return Err("staging lock signature does not match the decision".to_string());
+            }
+        };
         let result = match decision {
             // Accept never forces past open reviews: a
             // request still in review refuses at the server
@@ -5126,11 +5356,23 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
             } => self.register_staging_project(workflow_project, staging, &live),
         };
         let outcome = result.map_err(|error| error.to_string());
-        if let Some(target) = &lock_target {
-            self.clear_staging_lock(target, &live)
-                .map_err(|error| format!("clear staging lock on {}: {error}", target.project))?;
+        match acquired {
+            Some((target, lock)) => {
+                let mut read = || {
+                    self.staging_lock(&target)
+                        .map_err(|error| error.to_string())
+                };
+                let mut clear = || {
+                    self.clear_staging_lock(&target, &live)
+                        .map_err(|error| error.to_string())
+                };
+                let mut pause = || std::thread::sleep(std::time::Duration::from_millis(250));
+                let cleanup =
+                    release_staging_lock(&target.project, &lock, &mut read, &mut clear, &mut pause);
+                combine_mutation_and_cleanup(outcome, cleanup)
+            }
+            None => outcome,
         }
-        outcome
     }
 }
 
@@ -8594,11 +8836,26 @@ mod tests {
                 "https://api.opensuse.org/attribute/openSUSE/LockedBy/_meta",
                 "<attribute name=\"LockedBy\" namespace=\"openSUSE\"/>",
             )
+            // The lock reads in order: gate, then per
+            // execution the pre-write recheck, the exact
+            // signature verification, and the release
+            // verification, with the gate reads between.
             .with_sequence(
                 "https://api.opensuse.org/source/openSUSE:Factory:Staging/_attribute/openSUSE:LockedBy",
                 &[
                     "<attributes/>",
+                    "<attributes/>",
                     "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value>test#freshcrab-accept-staging@2027-01-01T08:00:00.000000</value></attribute></attributes>",
+                    "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value>test#freshcrab-accept-staging@2027-01-01T08:00:00.000000</value></attribute></attributes>",
+                    "<attributes/>",
+                    "<attributes/>",
+                    "<attributes/>",
+                    "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value>test#freshcrab-unstage@2027-01-01T08:00:00.000000</value></attribute></attributes>",
+                    "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value>test#freshcrab-unstage@2027-01-01T08:00:00.000000</value></attribute></attributes>",
+                    "<attributes/>",
+                    "<attributes/>",
+                    "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value>test#freshcrab-unexclude@2027-01-01T08:00:00.000000</value></attribute></attributes>",
+                    "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value>test#freshcrab-unexclude@2027-01-01T08:00:00.000000</value></attribute></attributes>",
                 ],
             )
             .with_post(
@@ -8631,7 +8888,14 @@ mod tests {
             gates.iter().all(|v| v.verdict == GateVerdictKind::Pass),
             "{gates:?}"
         );
-        client.execute_decision(&accept).unwrap();
+        let known_lock = |reason: &str| geectl::obs::StagingLock {
+            user: "test".to_string(),
+            reason: reason.to_string(),
+            timestamp: "2027-01-01T08:00:00.000000".to_string(),
+        };
+        client
+            .execute_decision_with_lock(&accept, Some(known_lock("freshcrab-accept-staging")))
+            .unwrap();
         // Already staged: stage fails its target gate,
         // unstage passes membership and executes the
         // body-carrying DELETE.
@@ -8653,7 +8917,9 @@ mod tests {
             gates.iter().all(|v| v.verdict == GateVerdictKind::Pass),
             "{gates:?}"
         );
-        client.execute_decision(&unstage).unwrap();
+        client
+            .execute_decision_with_lock(&unstage, Some(known_lock("freshcrab-unstage")))
+            .unwrap();
         // Excluded request: exclude fails, unexclude passes
         // and executes.
         let unexclude = ReleaserDecision::Unexclude {
@@ -8665,7 +8931,9 @@ mod tests {
             gates.iter().all(|v| v.verdict == GateVerdictKind::Pass),
             "{gates:?}"
         );
-        client.execute_decision(&unexclude).unwrap();
+        client
+            .execute_decision_with_lock(&unexclude, Some(known_lock("freshcrab-unexclude")))
+            .unwrap();
         let posted: Vec<String> = http.posted().into_iter().map(|(url, _)| url).collect();
         assert!(
             posted.iter().any(|url| url.ends_with("/accept")),
@@ -8793,6 +9061,214 @@ mod tests {
             assert_eq!(gates[0].verdict, expected, "{status}: {gates:?}");
         }
         let _ = crate::error::take_auth_rejection();
+    }
+
+    #[test]
+    fn staging_lock_lifecycle_owns_the_full_signature() {
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+        type Read = Result<Option<geectl::obs::StagingLock>, String>;
+        let lock = |user: &str, reason: &str, timestamp: &str| geectl::obs::StagingLock {
+            user: user.to_string(),
+            reason: reason.to_string(),
+            timestamp: timestamp.to_string(),
+        };
+        let ours = lock("test", "freshcrab-stage", "2027-01-01T08:00:00.000000");
+        let project = "openSUSE:Factory:Staging";
+        // One scripted lifecycle: reads answer in order
+        // (the last repeats), writes and clears record or
+        // fail as scripted, the mutation records and
+        // answers as scripted.
+        struct Script {
+            reads: RefCell<VecDeque<Read>>,
+            read_count: RefCell<usize>,
+            writes: RefCell<Vec<geectl::obs::StagingLock>>,
+            write_error: Option<String>,
+            clears: RefCell<usize>,
+            clear_error: Option<String>,
+            mutated: RefCell<bool>,
+            mutate_error: Option<String>,
+        }
+        let run = |script: &Script| {
+            let mut read = || {
+                *script.read_count.borrow_mut() += 1;
+                let mut reads = script.reads.borrow_mut();
+                if reads.len() > 1 {
+                    reads.pop_front().unwrap()
+                } else {
+                    reads.front().cloned().unwrap_or(Ok(None))
+                }
+            };
+            let mut set = || {
+                script.writes.borrow_mut().push(ours.clone());
+                match &script.write_error {
+                    Some(error) => Err(error.clone()),
+                    None => Ok(()),
+                }
+            };
+            let mut clear = || {
+                *script.clears.borrow_mut() += 1;
+                match &script.clear_error {
+                    Some(error) => Err(error.clone()),
+                    None => Ok(()),
+                }
+            };
+            let mut pause = || {};
+            acquire_staging_lock(project, &ours, &mut read, &mut set, &mut clear, &mut pause)?;
+            *script.mutated.borrow_mut() = true;
+            let outcome = match &script.mutate_error {
+                Some(error) => Err(error.clone()),
+                None => Ok(()),
+            };
+            let cleanup = release_staging_lock(project, &ours, &mut read, &mut clear, &mut pause);
+            combine_mutation_and_cleanup(outcome, cleanup)
+        };
+        let script = |reads: Vec<Read>| Script {
+            reads: RefCell::new(reads.into()),
+            read_count: RefCell::new(0),
+            writes: RefCell::new(Vec::new()),
+            write_error: None,
+            clears: RefCell::new(0),
+            clear_error: None,
+            mutated: RefCell::new(false),
+            mutate_error: None,
+        };
+        // Happy path: unlocked, written, verified by full
+        // signature, mutated, verified again, cleared.
+        let happy = script(vec![
+            Ok(None),
+            Ok(Some(ours.clone())),
+            Ok(Some(ours.clone())),
+        ]);
+        run(&happy).unwrap();
+        assert_eq!(*happy.writes.borrow(), vec![ours.clone()]);
+        assert!(*happy.mutated.borrow());
+        assert_eq!(*happy.clears.borrow(), 1);
+        // A foreign lock or a manual hold appearing after
+        // gate evaluation refuses before any write: the
+        // live recheck never overwrites it. An own hold
+        // and another own invocation refuse too.
+        for existing in [
+            lock("bob", "select", "2027-01-01T08:00:00.000000"),
+            lock("bob", "hold: freeze", "2027-01-01T08:00:00.000000"),
+            lock("test", "hold: freeze", "2027-01-01T08:00:00.000000"),
+            lock("test", "freshcrab-stage", "2027-01-01T07:00:00.000000"),
+        ] {
+            let refused = script(vec![Ok(Some(existing))]);
+            let err = run(&refused).unwrap_err();
+            assert!(err.contains(project), "{err}");
+            assert!(refused.writes.borrow().is_empty(), "{err}");
+            assert!(!*refused.mutated.borrow());
+            assert_eq!(*refused.clears.borrow(), 0);
+        }
+        // An unreadable live lock refuses before any write.
+        let unreadable = script(vec![Err("server error".to_string())]);
+        assert!(run(&unreadable).is_err());
+        assert!(unreadable.writes.borrow().is_empty());
+        // A same-login replacement after the write is not
+        // ownership: the full signature (reason and
+        // timestamp) must match, the mutation does not
+        // run, and the replacement is not cleared.
+        for replacement in [
+            lock("test", "freshcrab-stage", "2027-01-01T09:00:00.000000"),
+            lock("test", "hold: freeze", "2027-01-01T08:00:00.000000"),
+            lock("test", "select", "2027-01-01T08:00:00.000000"),
+        ] {
+            let replaced = script(vec![Ok(None), Ok(Some(replacement))]);
+            let err = run(&replaced).unwrap_err();
+            assert!(err.contains("not owned"), "{err}");
+            assert!(!*replaced.mutated.borrow());
+            assert_eq!(*replaced.clears.borrow(), 0, "{err}");
+        }
+        // Verification reads retry within the bound: two
+        // failures then the exact signature proceeds.
+        let flaky = script(vec![
+            Ok(None),
+            Err("server error".to_string()),
+            Err("server error".to_string()),
+            Ok(Some(ours.clone())),
+            Ok(Some(ours.clone())),
+        ]);
+        run(&flaky).unwrap();
+        assert!(*flaky.mutated.borrow());
+        assert_eq!(*flaky.clears.borrow(), 1);
+        // Verification never confirming ownership: bounded
+        // retries, no mutation, no blind clear, and the
+        // project plus possible outstanding lock named for
+        // operator reconciliation.
+        let unknown = script(vec![Ok(None), Err("server error".to_string())]);
+        let err = run(&unknown).unwrap_err();
+        assert!(err.contains(project), "{err}");
+        assert!(err.contains("may stand"), "{err}");
+        assert!(err.contains("reconciliation"), "{err}");
+        assert!(!*unknown.mutated.borrow());
+        assert_eq!(*unknown.clears.borrow(), 0);
+        assert_eq!(*unknown.read_count.borrow(), 1 + 3, "bounded retries");
+        // A replacement during the mutation is not erased
+        // by the clear, and the successful mutation stays
+        // distinguishable from a failed one.
+        let swapped = script(vec![
+            Ok(None),
+            Ok(Some(ours.clone())),
+            Ok(Some(lock(
+                "bob",
+                "hold: freeze",
+                "2027-01-01T09:00:00.000000",
+            ))),
+        ]);
+        let err = run(&swapped).unwrap_err();
+        assert!(err.contains("succeeded"), "{err}");
+        assert!(err.contains("bob"), "{err}");
+        assert_eq!(*swapped.clears.borrow(), 0);
+        // Double failure preserves the mutation error
+        // beside the cleanup failure.
+        let mut double = script(vec![
+            Ok(None),
+            Ok(Some(ours.clone())),
+            Ok(Some(ours.clone())),
+        ]);
+        double.mutate_error = Some("mutation exploded".to_string());
+        double.clear_error = Some("clear exploded".to_string());
+        let err = run(&double).unwrap_err();
+        assert!(err.contains("mutation exploded"), "{err}");
+        assert!(err.contains("clear exploded"), "{err}");
+        // A failed mutation with a clean release reports
+        // only the mutation error.
+        let mut failed = script(vec![
+            Ok(None),
+            Ok(Some(ours.clone())),
+            Ok(Some(ours.clone())),
+        ]);
+        failed.mutate_error = Some("mutation exploded".to_string());
+        assert_eq!(run(&failed).unwrap_err(), "mutation exploded");
+        assert_eq!(*failed.clears.borrow(), 1);
+        // An unverifiable release read does not clear
+        // blind and names the possible outstanding lock,
+        // preserving the mutation outcome.
+        let release_unknown = script(vec![
+            Ok(None),
+            Ok(Some(ours.clone())),
+            Err("server error".to_string()),
+        ]);
+        let err = run(&release_unknown).unwrap_err();
+        assert!(err.contains("succeeded"), "{err}");
+        assert!(err.contains("may still stand"), "{err}");
+        assert_eq!(*release_unknown.clears.borrow(), 0);
+        // A write that fails after landing is verified and
+        // cleared; a write whose landing is unknown names
+        // the possible outstanding lock.
+        let mut landed = script(vec![Ok(None), Ok(Some(ours.clone()))]);
+        landed.write_error = Some("write exploded".to_string());
+        let err = run(&landed).unwrap_err();
+        assert!(err.contains("write exploded"), "{err}");
+        assert_eq!(*landed.clears.borrow(), 1);
+        assert!(!*landed.mutated.borrow());
+        let mut unlanded = script(vec![Ok(None), Err("server error".to_string())]);
+        unlanded.write_error = Some("write exploded".to_string());
+        let err = run(&unlanded).unwrap_err();
+        assert!(err.contains("write exploded"), "{err}");
+        assert!(err.contains("may stand"), "{err}");
+        assert_eq!(*unlanded.clears.borrow(), 0);
     }
 
     #[test]

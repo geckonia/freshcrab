@@ -797,6 +797,20 @@ pub fn execute(
     decision: &ReleaserDecision,
     gates: &[GateVerdict],
 ) -> Result<ReleaserWouldDo, ReleaserRefusal> {
+    execute_with_gate_sets(mode, decision, gates, decision.required_gate_sets())
+}
+
+/// [`execute`] judged against stated gate sets instead of
+/// the decision's current ones: the historical audit
+/// validation path judges a pre-`staging-lock` record
+/// against the sets in force when it was written. New
+/// decisions never take this path.
+fn execute_with_gate_sets(
+    mode: ReleaserMode,
+    decision: &ReleaserDecision,
+    gates: &[GateVerdict],
+    sets: &[&[&str]],
+) -> Result<ReleaserWouldDo, ReleaserRefusal> {
     decision.validate()?;
     validate_gates(gates)?;
     match mode {
@@ -819,7 +833,6 @@ pub fn execute(
             // no shape and refuses. A stated gate in no set
             // at all is not mixed but outside the judged
             // set, refused below naming it.
-            let sets = decision.required_gate_sets();
             let mixed = gates
                 .iter()
                 .all(|gate| sets.iter().any(|set| set.contains(&gate.gate.as_str())))
@@ -1101,6 +1114,40 @@ pub(crate) const REGISTER_STAGING_REQUIRED_GATES: [&str; 2] =
     ["staging-registration", "staging-lock"];
 const REGISTER_STAGING_REQUIRED_GATE_SETS: [&[&str]; 1] = [&REGISTER_STAGING_REQUIRED_GATES];
 
+/// The staging gate sets as written before the
+/// `staging-lock` gate existed. Audit records carrying
+/// exactly one of these sets are history judged under the
+/// rules of their time and stay readable; new decisions
+/// and new records always require the current sets above,
+/// lock included. Only [`AuditRecord::validate_historical`]
+/// reads these, and only for records already in the trail.
+const STAGE_LEGACY_GATES: [&str; 2] = ["request-state", "staging-target"];
+const STAGE_LEGACY_GATE_SETS: [&[&str]; 1] = [&STAGE_LEGACY_GATES];
+const UNSTAGE_LEGACY_GATES: [&str; 1] = ["staging-membership"];
+const UNSTAGE_LEGACY_GATE_SETS: [&[&str]; 1] = [&UNSTAGE_LEGACY_GATES];
+const ACCEPT_STAGING_LEGACY_GATES: [&str; 1] = ["staging-acceptable"];
+const ACCEPT_STAGING_LEGACY_GATE_SETS: [&[&str]; 1] = [&ACCEPT_STAGING_LEGACY_GATES];
+const EXCLUDE_LEGACY_GATES: [&str; 2] = ["request-state", "staging-exclusion"];
+const EXCLUDE_LEGACY_GATE_SETS: [&[&str]; 1] = [&EXCLUDE_LEGACY_GATES];
+const UNEXCLUDE_LEGACY_GATES: [&str; 1] = ["staging-exclusion"];
+const UNEXCLUDE_LEGACY_GATE_SETS: [&[&str]; 1] = [&UNEXCLUDE_LEGACY_GATES];
+const REGISTER_STAGING_LEGACY_GATES: [&str; 1] = ["staging-registration"];
+const REGISTER_STAGING_LEGACY_GATE_SETS: [&[&str]; 1] = [&REGISTER_STAGING_LEGACY_GATES];
+
+/// The pre-`staging-lock` gate sets for a staging
+/// decision, `None` for every other decision.
+fn legacy_gate_sets(decision: &ReleaserDecision) -> Option<&'static [&'static [&'static str]]> {
+    match decision {
+        ReleaserDecision::Stage { .. } => Some(&STAGE_LEGACY_GATE_SETS),
+        ReleaserDecision::Unstage { .. } => Some(&UNSTAGE_LEGACY_GATE_SETS),
+        ReleaserDecision::AcceptStaging { .. } => Some(&ACCEPT_STAGING_LEGACY_GATE_SETS),
+        ReleaserDecision::Exclude { .. } => Some(&EXCLUDE_LEGACY_GATE_SETS),
+        ReleaserDecision::Unexclude { .. } => Some(&UNEXCLUDE_LEGACY_GATE_SETS),
+        ReleaserDecision::RegisterStaging { .. } => Some(&REGISTER_STAGING_LEGACY_GATE_SETS),
+        _ => None,
+    }
+}
+
 /// One gate's verdict on a decision, as recorded in the
 /// audit trail. [`judge_gates`] produces the verdicts for
 /// the gates it can read; an accept shape or read the
@@ -1245,7 +1292,36 @@ fn mode_cap_consistent(mode: ReleaserMode, mode_cap: Option<ModeCap>) -> bool {
 }
 
 impl AuditRecord {
+    /// Validate a record being written now: the current
+    /// gate sets apply, `staging-lock` included.
     fn validate(&self) -> Result<(), ReleaserRefusal> {
+        self.validate_judged(None)
+    }
+
+    /// Validate a record already in the trail: current
+    /// rules first, so a current refusal for a missing
+    /// `staging-lock` verdict stays the refusal it was
+    /// recorded as. Only a staging record carrying no
+    /// lock verdict whose outcome the current rules
+    /// cannot explain falls back to the pre-lock gate
+    /// sets in force when it was written, so upgrading
+    /// does not make pre-lock history unreadable.
+    fn validate_historical(&self) -> Result<(), ReleaserRefusal> {
+        match self.validate() {
+            Ok(()) => Ok(()),
+            Err(current) => match legacy_gate_sets(&self.decision) {
+                Some(sets)
+                    if !self.gates.iter().any(|gate| gate.gate == "staging-lock")
+                        && self.validate_judged(Some(sets)).is_ok() =>
+                {
+                    Ok(())
+                }
+                _ => Err(current),
+            },
+        }
+    }
+
+    fn validate_judged(&self, legacy_sets: Option<&[&[&str]]>) -> Result<(), ReleaserRefusal> {
         // The outcome must be one the mode, decision, and
         // gate verdicts allow: a would-do only in dry-run
         // with every required gate passing, an executed
@@ -1266,7 +1342,10 @@ impl AuditRecord {
                 "audit mode cap does not match the recorded mode".to_string(),
             ));
         }
-        let judged = execute(self.mode, &self.decision, &self.gates);
+        let judged = match legacy_sets {
+            Some(sets) => execute_with_gate_sets(self.mode, &self.decision, &self.gates, sets),
+            None => execute(self.mode, &self.decision, &self.gates),
+        };
         let allowed = match (&judged, &self.outcome) {
             (Ok(would), DecisionOutcome::WouldDo { line }) => {
                 self.mode == ReleaserMode::DryRun && *line == would.line
@@ -1352,7 +1431,8 @@ pub fn record_decision(
 /// returning: an audit trail that loses its last record to a
 /// crash is worse than none. The file is created `0600` on
 /// Unix and its parent directory fsynced on the first record;
-/// existing content is never rewritten. The existing store
+/// existing content is never rewritten. The record itself
+/// must carry the current gate sets; the existing store
 /// is validated first — a torn, malformed, forged, or
 /// oversized trail refuses the append loud, never an `Ok`
 /// into a store [`load_audit_records`] would refuse whole,
@@ -1460,7 +1540,9 @@ const MAX_AUDIT_BYTES: u64 = 16 * 1024 * 1024;
 /// memory), not a regular file, a torn last line with no
 /// trailing newline, a malformed line, an unknown field, a
 /// record whose outcome does not match its mode and
-/// decision, or records out of recorded order — refuses
+/// decision (a staging record written before the
+/// `staging-lock` gate is judged against the gate sets of
+/// its time), or records out of recorded order — refuses
 /// whole, never a partial history presented as complete.
 /// The outcome check is consistency, not authentication: a
 /// hand-written consistent record or deleted lines are not
@@ -1547,7 +1629,7 @@ fn parse_audit_records(path: &Path, bytes: Vec<u8>) -> Result<Vec<AuditRecord>, 
                 index + 1
             )
         })?;
-        record.validate().map_err(|refusal| {
+        record.validate_historical().map_err(|refusal| {
             format!(
                 "releaser audit {} line {}: {refusal}",
                 path.display(),
@@ -2694,6 +2776,114 @@ mod tests {
         append_audit_record(&path, &dry).unwrap();
         append_audit_record(&path, &refused).unwrap();
         assert_eq!(load_audit_records(&path).unwrap(), vec![dry, refused]);
+    }
+
+    #[test]
+    fn audit_trail_written_before_staging_lock_gate_stays_readable() {
+        // Records for all six staging decisions written
+        // before the staging-lock gate existed carry only
+        // the pre-lock gate set. The trail must still load,
+        // and a new record carrying the lock gate must
+        // append to it; a new record without the lock gate
+        // must still refuse, so history stays readable
+        // without reopening the gate for new executions.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("releaser-audit.jsonl");
+        let staging: Vec<ReleaserDecision> = sample_decisions().into_iter().skip(4).collect();
+        assert_eq!(staging.len(), 6);
+        let mut historical = Vec::new();
+        for (index, decision) in staging.iter().enumerate() {
+            let gates: Vec<GateVerdict> = passing_gates_for(decision)
+                .into_iter()
+                .filter(|gate| gate.gate != "staging-lock")
+                .collect();
+            assert!(!gates.is_empty(), "{}", decision.kind());
+            // Alternate executed and would-do history: both
+            // all-pass shapes replayed the gate set.
+            let (mode, outcome) = if index % 2 == 0 {
+                (
+                    ReleaserMode::Live,
+                    DecisionOutcome::Executed {
+                        line: decision.executed_line(),
+                    },
+                )
+            } else {
+                (
+                    ReleaserMode::DryRun,
+                    DecisionOutcome::WouldDo {
+                        line: decision.plan_line(),
+                    },
+                )
+            };
+            historical.push(AuditRecord {
+                recorded_at: 1_700_000_000 + index as u64,
+                mode,
+                mode_cap: None,
+                decision: decision.clone(),
+                gates,
+                outcome,
+            });
+        }
+        let mut text = String::new();
+        for record in &historical {
+            text.push_str(&serde_json::to_string(record).unwrap());
+            text.push('\n');
+        }
+        std::fs::write(&path, &text).unwrap();
+        assert_eq!(load_audit_records(&path).unwrap(), historical);
+        // A pre-lock shape is history, not a new record:
+        // appending one refuses and writes nothing.
+        let replay = AuditRecord {
+            recorded_at: 1_700_000_100,
+            ..historical[0].clone()
+        };
+        assert!(append_audit_record(&path, &replay).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        // The same decision carrying the lock gate appends.
+        let current = record_decision(
+            1_700_000_100,
+            ReleaserMode::DryRun,
+            staging[0].clone(),
+            passing_gates_for(&staging[0]),
+        )
+        .unwrap();
+        append_audit_record(&path, &current).unwrap();
+        let loaded = load_audit_records(&path).unwrap();
+        assert_eq!(loaded.len(), historical.len() + 1);
+        assert_eq!(loaded.last().unwrap(), &current);
+        // Judging a new decision on the pre-lock gates
+        // refuses for the missing lock verdict.
+        let refused = record_decision(
+            1_700_000_200,
+            ReleaserMode::DryRun,
+            staging[0].clone(),
+            historical[0].gates.clone(),
+        )
+        .unwrap();
+        assert!(
+            matches!(&refused.outcome, DecisionOutcome::Refused { reason }
+                if reason.contains("staging-lock")),
+            "{:?}",
+            refused.outcome
+        );
+        // That refusal is a current record, not history:
+        // it must survive a reload and leave the trail
+        // appendable, not be rejudged as a pre-lock
+        // success the legacy gates would have allowed.
+        append_audit_record(&path, &refused).unwrap();
+        let loaded = load_audit_records(&path).unwrap();
+        assert_eq!(loaded.last().unwrap(), &refused);
+        let after = record_decision(
+            1_700_000_300,
+            ReleaserMode::DryRun,
+            staging[0].clone(),
+            passing_gates_for(&staging[0]),
+        )
+        .unwrap();
+        append_audit_record(&path, &after).unwrap();
+        let loaded = load_audit_records(&path).unwrap();
+        assert_eq!(loaded.len(), historical.len() + 3);
+        assert_eq!(loaded.last().unwrap(), &after);
     }
 
     #[cfg(unix)]
