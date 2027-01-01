@@ -3819,6 +3819,51 @@ mod compaction_carry_tests {
     }
 
     #[test]
+    fn compaction_newer_dropped_differing_state_escalates() {
+        // Newer dropped state the kept row holds a stale
+        // copy of must not vanish either: kept pending
+        // beside a newer row's different pending filing
+        // escalates instead of submitting the stale filing.
+        let mut kept = entry();
+        kept.pending_filing = Some(pending());
+        let mut dropped = entry();
+        dropped.upstream_version = "2.1".to_string();
+        let mut newer_pending = pending();
+        newer_pending.description = "Update foo to 2.1".to_string();
+        dropped.pending_filing = Some(newer_pending);
+        carry_lock_intent(&mut kept, &dropped);
+        assert_eq!(
+            kept.status, "escalated",
+            "newer dropped pending filing vanished behind the stale one"
+        );
+        assert!(kept.pending_filing.is_none());
+        // Newer filed evidence replaces older evidence
+        // instead of vanishing or escalating.
+        let mut kept = entry();
+        kept.filed_filing = Some(FiledFiling {
+            instance: "default".to_string(),
+            sr_id: "111".to_string(),
+            package: "foo".to_string(),
+            upstream_version: "2.0".to_string(),
+        });
+        let mut dropped = entry();
+        dropped.upstream_version = "2.1".to_string();
+        dropped.filed_filing = Some(FiledFiling {
+            instance: "default".to_string(),
+            sr_id: "222".to_string(),
+            package: "foo".to_string(),
+            upstream_version: "2.1".to_string(),
+        });
+        carry_lock_intent(&mut kept, &dropped);
+        assert_eq!(
+            kept.filed_filing.as_ref().map(|f| f.sr_id.as_str()),
+            Some("222"),
+            "newer filed evidence vanished behind older evidence"
+        );
+        assert_ne!(kept.status, "escalated");
+    }
+
+    #[test]
     fn compaction_carries_lock_journal_and_gate_stamp() {
         let mut kept = entry();
         kept.events = vec![QueueEvent::now(
