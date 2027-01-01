@@ -1935,6 +1935,92 @@ fn daemon_spec_notices_proves_only_on_the_daemon_rpmcrab_run() {
     );
     assert_eq!(filtered.outcome, CheckOutcome::Pass, "{filtered:?}");
     assert_ne!(clean.evidence_digest, filtered.evidence_digest);
+    // A broad filter suppressing findings is unjudged,
+    // never a proven Pass; a specific filter with filtered
+    // findings still passes.
+    let mut filtered_metrics = metrics.clone();
+    filtered_metrics.findings_filtered = 3;
+    let specific = daemon_spec_notices_evidence(
+        &scripted_rpmcrab(filtered_metrics.clone()),
+        &rpms,
+        &specs,
+        &filters,
+        &tree,
+        &identity,
+        &filtered_listing,
+    );
+    assert_eq!(specific.outcome, CheckOutcome::Pass, "{specific:?}");
+    let broad_filters = vec![(
+        "foo-rpmlintrc".to_string(),
+        "addFilter(\".*\")\n".to_string(),
+    )];
+    let broad = daemon_spec_notices_evidence(
+        &scripted_rpmcrab(filtered_metrics.clone()),
+        &rpms,
+        &specs,
+        &broad_filters,
+        &tree,
+        &identity,
+        &filtered_listing,
+    );
+    assert!(
+        matches!(broad.outcome, CheckOutcome::Unknown { .. }),
+        "{broad:?}"
+    );
+    // Broad spellings beyond the literal `.*` name no
+    // check and read unjudged the same way.
+    for pattern in [
+        ".*:.*",
+        ": W:",
+        "[\\w\\W]*",
+        "foo.*",
+        ".*|no-copyright-comment",
+        "x86_64",
+        "foobar",
+        "foo-bar",
+        ".*foo-bar.*",
+    ] {
+        let broad_filters = vec![(
+            "foo-rpmlintrc".to_string(),
+            format!("addFilter(\"{pattern}\")\n"),
+        )];
+        let broad = daemon_spec_notices_evidence(
+            &scripted_rpmcrab(filtered_metrics.clone()),
+            &rpms,
+            &specs,
+            &broad_filters,
+            &tree,
+            &identity,
+            &filtered_listing,
+        );
+        assert!(
+            matches!(broad.outcome, CheckOutcome::Unknown { .. }),
+            "{pattern}: {broad:?}"
+        );
+    }
+    // A segment-run of a three-segment package name is a
+    // substring of every rpmlint line for it: unjudged the
+    // same way, judged directly so the pin cannot pass via
+    // a shorter spec name.
+    for pattern in ["foo-bar", "bar-baz", ".*bar-baz.*", "oo-bar"] {
+        assert!(
+            rpmlintrc_filter_unjudged(
+                &format!("addFilter(\"{pattern}\")\n"),
+                &["foo-bar-baz".to_string()],
+            ),
+            "{pattern}"
+        );
+    }
+    assert!(!rpmlintrc_filter_unjudged(
+        "addFilter(\"no-copyright-comment\")\n",
+        &["foo-bar-baz".to_string()],
+    ));
+    // Off-boundary substrings of an underscore name
+    // suppress the same way.
+    assert!(rpmlintrc_filter_unjudged(
+        "addFilter(\"bar-devel\")\n",
+        &["foo_bar-devel".to_string()],
+    ));
     let unstaged = daemon_spec_notices_evidence(
         &scripted_rpmcrab(metrics.clone()),
         &rpms,
@@ -5398,6 +5484,32 @@ fn validate_changelog_snapshots_passes_when_only_upstream_releases_skips() {
             Some(&target),
             &options,
             "1.1",
+            "foo.spec",
+            &ExpectedRefs::default()
+        ),
+        CheckOutcome::Pass
+    );
+    let _ = std::fs::remove_dir_all(&local_dir);
+    let _ = std::fs::remove_dir_all(&target_dir);
+}
+
+#[test]
+fn validate_changelog_snapshots_passes_planned_version_spelling_variant() {
+    // Planned 1.1.0 and spec 1.1 name one release.
+    let (local_dir, target_dir) = changelog_pair(true);
+    let local = PackageSnapshot::from_dir(&local_dir).expect("local snapshot");
+    let target = PackageSnapshot::from_dir(&target_dir).expect("target snapshot");
+    let options = ValidateOptions {
+        entries: 1,
+        expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
+        ..Default::default()
+    };
+    assert_eq!(
+        validate_changelog_snapshots(
+            &local,
+            Some(&target),
+            &options,
+            "1.1.0",
             "foo.spec",
             &ExpectedRefs::default()
         ),

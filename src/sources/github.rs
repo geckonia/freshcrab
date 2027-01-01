@@ -932,10 +932,14 @@ impl<'a> GitHubSource<'a> {
             let raw = response.items.len() as u64;
             scanned += raw;
             for item in response.items {
+                // The first `/repos/` separates the API
+                // prefix from owner/repo: an owner literally
+                // named `repos` keeps its name, where the
+                // last separator would drop it.
                 let repo = item
                     .repository_url
-                    .rsplit("/repos/")
-                    .next()
+                    .split_once("/repos/")
+                    .map(|(_, repo)| repo)
                     .unwrap_or_default()
                     .to_string();
                 if !crate::validate::is_owner_repo(&repo) {
@@ -2982,7 +2986,7 @@ mod tests {
                 &search("is:open org:geckonia"),
                 &page(vec![
                     item("geckonia/freshcrab", 42, true),
-                    item("geckonia/buildcrab", 7, false),
+                    item("repos/buildcrab", 7, false),
                 ]),
             )
             .with(&search("is:open user:geckonia"), &page(vec![]))
@@ -3020,7 +3024,7 @@ mod tests {
             ]
         );
         assert!(!read.items[2].is_pull_request);
-        assert_eq!(read.items[3].repo, "geckonia/buildcrab");
+        assert_eq!(read.items[3].repo, "repos/buildcrab");
 
         // A rejected token fails the read as AuthRejected:
         // the caller latches and never presents it again.

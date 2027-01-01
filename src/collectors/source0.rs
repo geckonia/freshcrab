@@ -334,6 +334,81 @@ fn parse_pypi_name(url: &ParsedUrl) -> Option<String> {
             }
         }
     }
+    // The hashed file form
+    // `packages/<2 hex>/<2 hex>/<64 hex>/<file>`: the
+    // project name rides the filename stem
+    // (`foo-1.0.tar.gz`, `foo_bar-1.0-py3-none-any.whl`,
+    // `foo-%{version}.tar.gz`), never the hash segments.
+    // Without it the registry identity is lost and a
+    // forge tag ahead of PyPI can confirm a version the
+    // registry does not serve.
+    if let Some(rest) = path.strip_prefix("/packages/") {
+        let segments: Vec<&str> = rest.split('/').collect();
+        if segments.len() == 4
+            && segments[..3].iter().all(|segment| {
+                !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            && segments[0].len() == 2
+            && segments[1].len() == 2
+            && segments[2].len() >= 32
+        {
+            let file = percent_decode(segments[3]);
+            let stem = [
+                ".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".txz", ".zip", ".whl",
+            ]
+            .iter()
+            .find_map(|suffix| file.strip_suffix(suffix))
+            .unwrap_or(&file);
+            // Name is everything before the first `-`
+            // that starts a version, macro, or wheel tag
+            // segment; a name carrying `-` itself
+            // (`foo-bar-1.0`) keeps its segments until a
+            // segment starts with a digit or `%`.
+            let mut name_end = stem.len();
+            let mut offset = 0;
+            for segment in stem.split('-') {
+                // A version segment is PEP 440-shaped
+                // (`1.0`, `1.0rc1`, `2!1.0`) or a macro; a
+                // digit-start name segment (`foo-2bar-1.0`)
+                // stays part of the name.
+                let version_shaped = segment.starts_with('%')
+                    || segment.split_once('!').is_some_and(|(epoch, rest)| {
+                        !epoch.is_empty()
+                            && epoch.bytes().all(|b| b.is_ascii_digit())
+                            && rest.starts_with(|c: char| c.is_ascii_digit())
+                    })
+                    || {
+                        let digits_end = segment
+                            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                            .unwrap_or(segment.len());
+                        let (numeric, tail) = segment.split_at(digits_end);
+                        numeric.starts_with(|c: char| c.is_ascii_digit())
+                            && (tail.is_empty()
+                                || [
+                                    "a", "b", "c", "rc", "alpha", "beta", "pre", "preview", "dev",
+                                    "post",
+                                ]
+                                .iter()
+                                .any(|marker| {
+                                    tail.strip_prefix(marker).is_some_and(|rest| {
+                                        rest.bytes().all(|b| b.is_ascii_digit())
+                                    })
+                                }))
+                    };
+                if offset > 0 && version_shaped {
+                    name_end = offset - 1;
+                    break;
+                }
+                offset += segment.len() + 1;
+            }
+            let name = &stem[..name_end];
+            if name.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+                && crate::validate::is_forge_segment(name, false)
+            {
+                return Some(name.to_string());
+            }
+        }
+    }
     for prefix in ["/project/", "/pypi/"] {
         if let Some(rest) = path.strip_prefix(prefix) {
             let end = rest.find('/').unwrap_or(rest.len());
@@ -1601,6 +1676,20 @@ mod tests {
     }
 
     #[test]
+    fn spec_sources_hashed_pythonhosted_name_macro_names_registry() {
+        let spec = "Name: foo\nVersion: 1.0\nSource0: https://files.pythonhosted.org/packages/ab/cd/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/%{name}-%{version}.tar.gz\n";
+        let sources = parse_spec_sources(spec);
+        let resolution = resolve_upstream(sources.url.as_deref(), sources.source0.as_deref());
+        assert_eq!(
+            resolution.registry,
+            Some(Forge::Pypi {
+                name: "foo".to_string()
+            }),
+            "{sources:?}"
+        );
+    }
+
+    #[test]
     fn spec_sources_accept_no_space_after_tag() {
         // Like the spec version reader, the value follows with or
         // without a space: `URL:https://...` reads the same as
@@ -1971,6 +2060,36 @@ mod tests {
         assert_eq!(service_scm_url(no_end), None);
         let revision_value = r#"<services><service name="obs_scm"><param name="url" https://github.com/owner/bad<param name="revision">42</param></service></services>"#;
         assert_eq!(service_scm_url(revision_value), None);
+    }
+
+    #[test]
+    fn hashed_pythonhosted_url_names_pypi_project() {
+        for (url, name) in [
+            (
+                "https://files.pythonhosted.org/packages/ab/cd/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/foo-1.0.tar.gz",
+                "foo",
+            ),
+            (
+                "https://files.pythonhosted.org/packages/ab/cd/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/foo_bar-1.0-py3-none-any.whl",
+                "foo_bar",
+            ),
+            (
+                "https://files.pythonhosted.org/packages/ab/cd/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/foo-%{version}.tar.gz",
+                "foo",
+            ),
+            (
+                "https://files.pythonhosted.org/packages/ab/cd/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/foo-2bar-1.0.tar.gz",
+                "foo-2bar",
+            ),
+        ] {
+            assert_eq!(
+                parse_forge_url(url),
+                Some(Forge::Pypi {
+                    name: name.to_string()
+                }),
+                "{url}"
+            );
+        }
     }
 
     #[test]

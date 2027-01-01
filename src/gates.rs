@@ -751,6 +751,79 @@ fn parse_rpmcrab_report(report: &[u8], exit_code: Option<i32>) -> Result<Rpmcrab
     })
 }
 
+/// True when one rpmlintrc text carries a filter whose
+/// breadth cannot be judged specific: an `addFilter`
+/// pattern that matches everything (`.*`, `.+`, anchored
+/// spellings, a bare alternation of empties), a pattern
+/// too short to name a check, or an `addFilter` line
+/// whose quoted pattern cannot be read at all.
+fn rpmlintrc_filter_unjudged(text: &str, names_in_scope: &[String]) -> bool {
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("addFilter") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('(') else {
+            return true;
+        };
+        let rest = rest.trim_start();
+        let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+            return true;
+        };
+        let Some(end) = rest[1..].find(quote) else {
+            return true;
+        };
+        let pattern = &rest[1..1 + end];
+        // Specificity is judged on the whole pattern,
+        // positively, never by a denylist of broad
+        // spellings and never by a check token sitting
+        // beside regex machinery: the pattern, optionally
+        // anchored or `.*`-wrapped, must be exactly one
+        // hyphenated check name. `.*`, `.*:.*`, `: W:`,
+        // `[\\w\\W]*`, `foo.*`, `.*|no-copyright-comment`
+        // and a bare ubiquitous literal (`x86_64`, the
+        // package name) name no single check and read
+        // unjudged.
+        let core = pattern
+            .strip_prefix('^')
+            .unwrap_or(pattern)
+            .strip_suffix('$')
+            .unwrap_or(pattern.strip_prefix('^').unwrap_or(pattern));
+        let core = core
+            .strip_prefix(".*")
+            .and_then(|rest| rest.strip_suffix(".*"))
+            .unwrap_or(core);
+        let names_check = core.len() >= 5
+            && core.contains('-')
+            && core.split('-').all(|part| {
+                !part.is_empty()
+                    && part
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            });
+        // A hyphenated package/subpackage name is spelled
+        // exactly like a check name and heads every rpmlint
+        // line for it: a core equal to a name in scope,
+        // carrying one as a hyphen segment prefix/suffix, or
+        // itself any substring of one (`foo-bar`, `bar-baz`
+        // or `oo-bar` for package `foo-bar-baz`) is a substring
+        // of every line for that package, suppresses
+        // wholesale and reads unjudged.
+        let names_package = names_in_scope.iter().any(|name| {
+            let name = name.to_ascii_lowercase();
+            core == name
+                || core.starts_with(&format!("{name}-"))
+                || core.ends_with(&format!("-{name}"))
+                || name.contains(core)
+        });
+        if !names_check || names_package {
+            return true;
+        }
+    }
+    false
+}
+
 /// The `spec-notices` leg on daemon evidence: the daemon
 /// downloaded the built RPMs from the judged build cells
 /// and runs the pinned rpmcrab itself over them plus the
@@ -868,6 +941,37 @@ pub fn daemon_spec_notices_evidence(
         Err(reason) => return unknown(reason),
     };
     let metrics = &run.metrics;
+    // Filtered findings beside a broad filter are
+    // unjudged, never a proven Pass: an update adding
+    // `addFilter(".*")` suppresses every warning the leg
+    // exists to judge. A specific filter naming the
+    // findings it suppresses still passes; a filter line
+    // whose pattern cannot be read while findings were
+    // filtered is unjudged the same way.
+    let names_in_scope: Vec<String> = rpms
+        .iter()
+        .map(|rpm| rpm.package.clone())
+        .chain(
+            specs
+                .iter()
+                .filter_map(|(name, _)| name.strip_suffix(".spec").map(str::to_string)),
+        )
+        .chain(
+            filters
+                .iter()
+                .filter_map(|(name, _)| name.strip_suffix("-rpmlintrc").map(str::to_string)),
+        )
+        .collect();
+    if metrics.findings_filtered > 0
+        && filters
+            .iter()
+            .any(|(_, text)| rpmlintrc_filter_unjudged(text, &names_in_scope))
+    {
+        return unknown(format!(
+            "rpmcrab filtered {} finding(s) under a broad or unreadable rpmlintrc filter; the suppressed findings are unjudged",
+            metrics.findings_filtered
+        ));
+    }
     if metrics.parse_failures > 0 || metrics.findings_error > 0 || metrics.findings_warning > 0 {
         return LegEvidence {
             outcome: CheckOutcome::Fail {
@@ -1522,8 +1626,8 @@ pub fn validate_changelog_snapshots(
             .skipped
             .iter()
             .all(|skip| skip.rule == Rule::UpstreamReleases);
-        let version_matches =
-            local_spec_version(local, spec_name).is_some_and(|version| version == planned_version);
+        let version_matches = local_spec_version(local, spec_name)
+            .is_some_and(|version| crate::version::versions_equal(&version, planned_version));
         if only_upstream_releases && version_matches {
             eprintln!(
                 "changelog validate: no findings; skipped {}",
@@ -2493,7 +2597,9 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     // defined services, unread bytes, an inexact spec
     // context, or no filing package named.
     let shape_skipped: Vec<String> = [
-        &PatchesAppliedValidator as &dyn SourceValidator,
+        &CopyrightHolderValidator as &dyn SourceValidator,
+        &SourceFilesValidator,
+        &PatchesAppliedValidator,
         &SpecShapeValidator,
         &ByteContentValidator,
         &StaleChangesValidator,

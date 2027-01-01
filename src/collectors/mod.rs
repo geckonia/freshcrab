@@ -18,7 +18,9 @@
 //! undetermined rather than falling back to a forge tag.
 
 use crate::http::HttpError;
-use crate::version::{compare_versions, strip_version_prefix, versions_equal};
+use crate::version::{
+    PRERELEASE_MARKERS, STABLE_SUFFIXES, compare_versions, strip_version_prefix, versions_equal,
+};
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
@@ -577,27 +579,7 @@ pub fn pypi_name(package: &str) -> Option<String> {
 /// Markers match a whole letter run, so `ea`/`cr` inside a
 /// longer word (`1.0seal1`, `1.0cream1`) are not markers.
 pub(crate) fn is_prerelease_shaped_version(version: &str) -> bool {
-    const MARKERS: &[&str] = &[
-        "alpha",
-        "beta",
-        "candidate",
-        "releasecandidate",
-        "preview",
-        "snapshot",
-        "prerelease",
-        "milestone",
-        "nightly",
-        "earlyaccess",
-        "rc",
-        "cr",
-        "ea",
-        "dev",
-        "pre",
-    ];
-    const STABLE_SUFFIXES: &[&str] = &[
-        "post", "final", "stable", "release", "ga", "lts", "sp", "patch", "hotfix", "bugfix", "r",
-        "rev",
-    ];
+    const MARKERS: &[&str] = PRERELEASE_MARKERS;
     let version = strip_version_prefix(version.trim());
     // An epoch (`1:2.0`, `1!2.0`) is not part of the shape.
     let version = match version.split_once([':', '!']) {
@@ -905,6 +887,20 @@ mod tests {
             "3.8c",
         ] {
             assert!(!is_prerelease_shaped_version(version), "{version}");
+            for version in [
+                "1.0-canary1",
+                "1.0canary1",
+                "1.0-unstable",
+                "1.0unstable1",
+                "1.0-testing2",
+                "1.0testing2",
+                "1.0-experimental1",
+                "1.0experimental1",
+                "1.0-next1",
+                "1.0next1",
+            ] {
+                assert!(is_prerelease_shaped_version(version), "{version}");
+            }
         }
     }
 
