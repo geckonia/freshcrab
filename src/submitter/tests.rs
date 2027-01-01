@@ -3155,6 +3155,119 @@ fn direct_mid_loop_drain_hold_survives_reload_without_forwards() {
 }
 
 #[test]
+fn direct_mid_loop_trust_flip_to_human_drain_holds() {
+    // A trust.updater flip to human landing while the
+    // first filing files drain-holds the remaining
+    // filing mid-loop, like a safe gate flip: the
+    // published restriction binds the running cycle,
+    // not only the next snapshot.
+    let dry = live();
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let path = dir.path().join("queue.json");
+    let path = path.to_str().unwrap().to_string();
+    let mut queue = Queue::open(&path).unwrap();
+    let tree = add_stamped_entry(&mut queue);
+    queue
+        .record_pending_filing("foo", submit_filing(tree), &dry)
+        .expect("record filing");
+    let bar = stamped_entry_for("bar");
+    let bar_tree = bar.gate_stamp.as_ref().unwrap().tree.clone();
+    queue.add(bar, DedupChecks::none(), &dry).expect("add bar");
+    queue
+        .record_pending_filing("bar", submit_filing_for("bar", bar_tree.clone()), &dry)
+        .expect("record bar filing");
+    record_go_verdict(&mut queue, "bar", &bar_tree, &dry);
+    queue.save(&dry).unwrap();
+    let mut gateway = FakeObsGateway::new();
+    gateway.source_files = Ok(gate_files());
+    gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+    let state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
+        crate::live_gate::LiveGate::Live,
+    ));
+    let flip_state = state.clone();
+    *gateway.file_submit_hook.borrow_mut() = Some(std::rc::Rc::new(move || {
+        let trust = crate::config::TrustSettings {
+            updater: crate::config::TrustMode::Human,
+            ..crate::config::TrustSettings::default()
+        };
+        flip_state.tighten(crate::live_gate::LiveGate::Live, trust);
+    }));
+    let report = run_submitter_with_state(
+        &mut queue,
+        &gateway,
+        &config(Some(10)),
+        None,
+        &dry,
+        crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
+        None,
+        Some(&state),
+    )
+    .expect("submitter run");
+    assert_eq!(report.direct_filed, 1, "{report:?}");
+    assert_eq!(report.direct_held, 1, "{report:?}");
+    drop(queue);
+    let queue = Queue::open(&path).unwrap();
+    let bar = queue.find("bar").expect("bar entry");
+    assert!(bar.testing, "mid-loop trust drain hold lost on reload");
+    assert!(bar.pending_filing.is_some(), "held filing stands");
+}
+
+#[test]
+fn direct_mid_loop_trust_flip_to_audit_holds_for_approval() {
+    // A trust.updater flip to audit landing mid-loop
+    // engages the testing hold for the remaining
+    // filing: it prepares for the approval click
+    // instead of filing under the snapshot's agent
+    // trust.
+    let dry = live();
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let path = dir.path().join("queue.json");
+    let path = path.to_str().unwrap().to_string();
+    let mut queue = Queue::open(&path).unwrap();
+    let tree = add_stamped_entry(&mut queue);
+    queue
+        .record_pending_filing("foo", submit_filing(tree), &dry)
+        .expect("record filing");
+    let bar = stamped_entry_for("bar");
+    let bar_tree = bar.gate_stamp.as_ref().unwrap().tree.clone();
+    queue.add(bar, DedupChecks::none(), &dry).expect("add bar");
+    queue
+        .record_pending_filing("bar", submit_filing_for("bar", bar_tree.clone()), &dry)
+        .expect("record bar filing");
+    record_go_verdict(&mut queue, "bar", &bar_tree, &dry);
+    queue.save(&dry).unwrap();
+    let mut gateway = FakeObsGateway::new();
+    gateway.source_files = Ok(gate_files());
+    gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+    let state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
+        crate::live_gate::LiveGate::Live,
+    ));
+    let flip_state = state.clone();
+    *gateway.file_submit_hook.borrow_mut() = Some(std::rc::Rc::new(move || {
+        let trust = crate::config::TrustSettings {
+            updater: crate::config::TrustMode::Audit,
+            ..crate::config::TrustSettings::default()
+        };
+        flip_state.tighten(crate::live_gate::LiveGate::Live, trust);
+    }));
+    let report = run_submitter_with_state(
+        &mut queue,
+        &gateway,
+        &config(Some(10)),
+        None,
+        &dry,
+        crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
+        None,
+        Some(&state),
+    )
+    .expect("submitter run");
+    assert_eq!(report.direct_filed, 1, "{report:?}");
+    assert_eq!(report.direct_held, 1, "{report:?}");
+    let bar = queue.find("bar").expect("bar entry");
+    assert!(bar.pending_filing.is_some(), "held filing stands");
+}
+
+#[test]
 fn direct_mid_loop_flip_beside_auth_latch_still_drain_holds() {
     // A safe flip and an auth latch landing together
     // mid-loop: the flip binds first, so the remaining
@@ -3365,6 +3478,201 @@ fn forward_auth_error_beside_testing_flip_holds_at_exit() {
                 "graduated={graduated} record {record:?}"
             );
         }
+    }
+}
+
+#[test]
+fn auth_error_beside_audit_flip_holds_at_exit() {
+    // A trust.updater flip to audit during an
+    // auth-failing filing: the run exits on the auth
+    // error and never reaches another boundary check,
+    // so the exit sweep holds and persists the
+    // remaining filing for approval, like a testing
+    // flip. Without it a flip back to agent before the
+    // next cycle files it unreviewed.
+    let dry = live();
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let path = dir.path().join("queue.json");
+    let path = path.to_str().unwrap().to_string();
+    let mut queue = Queue::open(&path).unwrap();
+    let tree = add_stamped_entry(&mut queue);
+    queue
+        .record_pending_filing("foo", submit_filing(tree), &dry)
+        .expect("record filing");
+    let bar = stamped_entry_for("bar");
+    let bar_tree = bar.gate_stamp.as_ref().unwrap().tree.clone();
+    queue.add(bar, DedupChecks::none(), &dry).expect("add bar");
+    queue
+        .record_pending_filing("bar", submit_filing_for("bar", bar_tree.clone()), &dry)
+        .expect("record bar filing");
+    record_go_verdict(&mut queue, "bar", &bar_tree, &dry);
+    queue.save(&dry).unwrap();
+    let mut gateway = FakeObsGateway::new();
+    gateway.source_files = Ok(gate_files());
+    gateway.file_submit = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
+    let state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
+        crate::live_gate::LiveGate::Live,
+    ));
+    let flip_state = state.clone();
+    *gateway.file_submit_hook.borrow_mut() = Some(std::rc::Rc::new(move || {
+        let trust = crate::config::TrustSettings {
+            updater: crate::config::TrustMode::Audit,
+            ..crate::config::TrustSettings::default()
+        };
+        flip_state.tighten(crate::live_gate::LiveGate::Live, trust);
+    }));
+    let err = run_submitter_with_state(
+        &mut queue,
+        &gateway,
+        &config(Some(10)),
+        None,
+        &dry,
+        crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
+        None,
+        Some(&state),
+    )
+    .expect_err("auth stops the run");
+    assert!(err.to_string().contains("authentication"), "{err}");
+    let _ = crate::error::take_auth_rejection();
+    drop(queue);
+    let queue = Queue::open(&path).unwrap();
+    let bar = queue.find("bar").expect("bar entry");
+    assert!(bar.testing, "exit audit hold lost on reload");
+    assert!(bar.pending_filing.is_some(), "held filing stands");
+}
+
+#[test]
+fn forward_auth_error_beside_audit_flip_holds_at_exit() {
+    // A trust.updater flip to audit during an
+    // auth-failing forward: the remaining forward is
+    // held at exit, and graduation does not release
+    // it — under audit only the explicit approval
+    // does, unlike a testing flip.
+    for graduated in [false, true] {
+        let dry = live();
+        let mut queue = test_queue();
+        let mut entry = stamped_entry();
+        entry.testing_graduated = graduated;
+        queue.add(entry, DedupChecks::none(), &dry).expect("add");
+        for reference in ["obs:1001", "obs:1002"] {
+            let mut record = forward_record();
+            record.reference = reference.to_string();
+            record.forward_verdict = Some("DUE".to_string());
+            record.signal_snapshot = Some(serde_json::json!({}));
+            queue.reviews_mut().push(record);
+        }
+        let mut gateway = forward_filing_gateway();
+        gateway.file_forward = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
+        let state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
+            crate::live_gate::LiveGate::Live,
+        ));
+        let flip_state = state.clone();
+        *gateway.file_forward_hook.borrow_mut() = Some(std::rc::Rc::new(move || {
+            let trust = crate::config::TrustSettings {
+                updater: crate::config::TrustMode::Audit,
+                ..crate::config::TrustSettings::default()
+            };
+            flip_state.tighten(crate::live_gate::LiveGate::Live, trust);
+        }));
+        let result = run_submitter_with_state(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &dry,
+            crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
+            None,
+            Some(&state),
+        );
+        assert!(result.is_err(), "auth stops the run: {result:?}");
+        let _ = crate::error::take_auth_rejection();
+        for record in queue.reviews() {
+            assert!(
+                record.forward_withheld(),
+                "graduated={graduated} record {record:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn forward_mid_loop_trust_flip_to_audit_holds_remaining() {
+    // A trust.updater flip to audit landing while the
+    // first forward files binds the next candidate at
+    // its boundary, like the direct leg: the remaining
+    // forward holds for approval instead of filing
+    // under the snapshot's agent trust.
+    let dry = live();
+    let mut queue = test_queue();
+    queue
+        .add(stamped_entry(), DedupChecks::none(), &dry)
+        .expect("add");
+    for reference in ["obs:1001", "obs:1002"] {
+        let mut record = forward_record();
+        record.reference = reference.to_string();
+        record.forward_verdict = Some("DUE".to_string());
+        record.signal_snapshot = Some(serde_json::json!({}));
+        queue.reviews_mut().push(record);
+    }
+    let gateway = forward_filing_gateway();
+    let state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
+        crate::live_gate::LiveGate::Live,
+    ));
+    let flip_state = state.clone();
+    *gateway.file_forward_hook.borrow_mut() = Some(std::rc::Rc::new(move || {
+        let trust = crate::config::TrustSettings {
+            updater: crate::config::TrustMode::Audit,
+            ..crate::config::TrustSettings::default()
+        };
+        flip_state.tighten(crate::live_gate::LiveGate::Live, trust);
+    }));
+    let report = run_submitter_with_state(
+        &mut queue,
+        &gateway,
+        &config(Some(10)),
+        Some("default"),
+        &dry,
+        crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
+        None,
+        Some(&state),
+    )
+    .expect("submitter run");
+    assert_eq!(report.forwards_filed, 1, "{report:?}");
+    assert_eq!(report.forwards_held, 1, "{report:?}");
+}
+
+#[test]
+fn exit_sweep_holds_unreached_batch_not_decided_batch() {
+    // The exit partition holds a batch filing the legs
+    // never reached whole, like the batch leg's own
+    // testing hold; a batch the leg already decided
+    // (backoff, embargo, cap) stands as decided and is
+    // not re-counted by the sweep.
+    let dry = live();
+    for decided in [false, true] {
+        let (mut queue, batch_id) = batch_submit_queue(false);
+        assert!(!queue.batch(&batch_id).unwrap().testing);
+        let mut decisions = ExitDecisions::default();
+        if decided {
+            decisions.batch_ineligible.insert(batch_id.clone());
+        }
+        let mut report = SubmitterReport::default();
+        exit_testing_hold(
+            &mut queue,
+            &config(Some(10)),
+            None,
+            &dry,
+            None,
+            &mut report,
+            &decisions,
+        )
+        .expect("exit sweep");
+        assert_eq!(
+            queue.batch(&batch_id).unwrap().testing,
+            !decided,
+            "decided={decided}"
+        );
+        assert_eq!(report.direct_held, usize::from(!decided), "{report:?}");
     }
 }
 
@@ -3665,6 +3973,7 @@ fn submitter_exit_hold_mapping_hold_counts_once() {
     let decisions = ExitDecisions {
         direct_ineligible: std::collections::HashSet::new(),
         forward_ineligible: std::collections::HashSet::new(),
+        batch_ineligible: std::collections::HashSet::new(),
     };
     // A fresh unresolved-forward mapping hold counts one
     // held forward with its outcome row.
@@ -19090,6 +19399,7 @@ fn batch_run_selection_auth_latch_and_gate_hold() {
         crate::live_gate::MayAct::resolve(&cfg, &dry, false),
         None,
         &mut report,
+        &mut ExitDecisions::default(),
     )
     .expect("batch run");
     assert_eq!(report.direct_filed, 0);
@@ -19114,6 +19424,7 @@ fn batch_run_selection_auth_latch_and_gate_hold() {
         crate::live_gate::MayAct::resolve(&cfg, &dry, false),
         Some(&state),
         &mut report,
+        &mut ExitDecisions::default(),
     )
     .expect("batch run");
     assert_eq!(report.direct_filed, 0);
@@ -19135,6 +19446,7 @@ fn batch_run_selection_auth_latch_and_gate_hold() {
         crate::live_gate::MayAct::resolve(&held_cfg, &dry, false),
         None,
         &mut report,
+        &mut ExitDecisions::default(),
     )
     .expect("batch run");
     assert_eq!(report.direct_held, 1);

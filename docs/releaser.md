@@ -150,6 +150,16 @@ one fails. A missing required verdict refuses as
 UNJUDGED, never as judged. Accept never forces past open
 reviews.
 
+Live execution re-judges every gate immediately before
+executing, and the audit record carries the re-read
+verdicts: target state that moved since the first read
+(a higher EVR accepted meanwhile, a new dependent on a
+delete target) refuses as stale instead of landing
+unjudged. The re-read narrows the race to the execute
+call itself — an external accept landing between the
+re-read and the accept still interleaves, and the
+server's settled-request refusal is the bound there.
+
 ## Decisions
 
 Decisions are typed data (`src/releaser.rs`): accept a

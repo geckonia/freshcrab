@@ -666,6 +666,11 @@ pub fn trust_checkpoint(
     dry_run: &DryRun,
 ) -> TrustCheckpoint {
     use crate::config::TrustMode;
+    // The checkpoint is the transport boundary: hold
+    // the caller's snapshot to the published restriction
+    // here, so a trust flip landing mid-stage binds the
+    // next act whichever arm reaches it.
+    let trust = trust.safer(queue.trust().review);
     match trust {
         TrustMode::Agent => TrustCheckpoint::Act,
         TrustMode::Audit if approved => TrustCheckpoint::Act,
@@ -735,6 +740,7 @@ pub fn finish_prepared_after_act(
     approved: bool,
     trust: crate::config::TrustMode,
 ) {
+    let trust = trust.safer(queue.trust().review);
     if approved {
         finish_approved_prepared(queue, instance, record, kind, fingerprint);
     } else if trust == crate::config::TrustMode::Agent {

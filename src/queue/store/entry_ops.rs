@@ -2495,6 +2495,14 @@ pub struct Queue {
     /// release an audit updater hold. Defaults until the
     /// pipeline sets them from config.
     pub(crate) trust: crate::config::TrustSettings,
+    /// The daemon-shared broker state, when this store
+    /// runs inside the daemon cycle: `trust()` holds the
+    /// snapshot above to its published trust restriction,
+    /// so a mid-cycle trust flip binds every surface that
+    /// reads trust through the store. `None` on one-shot
+    /// runs, which judge by their loaded config alone.
+    /// In-memory only, like `trust`.
+    pub(crate) broker_state: Option<std::sync::Arc<crate::worker_broker::BrokerState>>,
 }
 
 /// What one stage boundary publishes beside the queue snapshot:

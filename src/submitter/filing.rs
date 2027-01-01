@@ -246,6 +246,9 @@ pub(crate) fn run_submitter_with_state(
     membership: Option<&std::collections::BTreeSet<String>>,
     broker_state: Option<&std::sync::Arc<crate::worker_broker::BrokerState>>,
 ) -> Result<SubmitterReport, GeectlError> {
+    if let Some(state) = broker_state {
+        queue.set_broker_state(state.clone());
+    }
     queue.set_trust(config.trust);
     let mut report = SubmitterReport::default();
     // The one filing gate, carried in as a token by the
@@ -260,7 +263,7 @@ pub(crate) fn run_submitter_with_state(
     // the testing review. Per-entry testing holds (and
     // graduation) are judged inside, below.
     let may_act = match broker_state {
-        Some(state) => may_act.restrict(state.gate()),
+        Some(state) => state.restrict_may_act(may_act),
         None => may_act,
     };
     let gate = may_act.gate();
@@ -309,6 +312,7 @@ pub(crate) fn run_submitter_with_state(
             may_act,
             broker_state,
             &mut report,
+            &mut decisions,
         )
     })
     .and_then(|()| {
@@ -327,24 +331,34 @@ pub(crate) fn run_submitter_with_state(
     });
     // Exit hold check, covering every leg exit: an auth
     // error (or any early return) beside a safe/testing
-    // flip landing during the run must not leave the
-    // remaining filings/forwards unheld — the per-filing
-    // boundary checks never see another filing, and a
-    // restart lifting the brake before the next cycle's
-    // drain could file the work unreviewed. The hold
-    // persists here; its store failure replaces the leg
-    // result, since a lost hold is the worse outcome.
+    // or trust flip landing during the run must not
+    // leave the remaining filings/forwards unheld — the
+    // per-filing boundary checks never see another
+    // filing, and a restart lifting the brake before
+    // the next cycle's drain could file the work
+    // unreviewed. The hold persists here; its store
+    // failure replaces the leg result, since a lost
+    // hold is the worse outcome.
     {
         let gate_now = effective_gate(may_act, broker_state);
-        // Testing at entry counts too, not only a flip
-        // during the run: a flip landing just before the
-        // submitter resolves snapshot Testing, and an early
-        // exit then leaves the same unmarked remainder a
-        // mid-run flip would. The partition is idempotent,
-        // so a completed testing run re-holds nothing.
-        if boundary_flip(snapshot, gate_now) != BoundaryFlip::DrainHold
+        let trust_now = effective_updater_trust(config, broker_state);
+        let drain = boundary_flip(snapshot, gate_now) == BoundaryFlip::DrainHold
+            || trust_boundary_flip(config.trust.updater, trust_now) == BoundaryFlip::DrainHold;
+        // Testing or audit at entry counts too, not only
+        // a flip during the run: a flip landing just
+        // before the submitter resolves snapshot Testing
+        // (or audit trust), and an early exit then leaves
+        // the same unmarked remainder a mid-run flip
+        // would. The partition is idempotent, so a
+        // completed testing/audit run re-holds nothing.
+        // A drain flip supersedes the partition: the
+        // drain hold below marks everything, graduation
+        // revoked, so partitioning first would only
+        // double-count.
+        if !drain
             && (snapshot == crate::live_gate::LiveGate::Testing
-                || gate_now == crate::live_gate::LiveGate::Testing)
+                || gate_now == crate::live_gate::LiveGate::Testing
+                || trust_now == crate::config::TrustMode::Audit)
         {
             exit_testing_hold(
                 queue,
@@ -356,7 +370,7 @@ pub(crate) fn run_submitter_with_state(
                 &decisions,
             )?;
         }
-        if boundary_flip(snapshot, gate_now) == BoundaryFlip::DrainHold {
+        if drain {
             let (direct, forwards) =
                 drain_hold_and_save(queue, dry_run, filing_instance, &mut report)?;
             if direct + forwards > 0 {
@@ -384,14 +398,19 @@ pub(crate) struct ExitDecisions {
     /// Forwards resolved to an excluded destination:
     /// (instance, reference).
     pub(crate) forward_ineligible: std::collections::HashSet<(String, String)>,
+    /// Batch filings the batch leg already decided
+    /// (backoff, embargo, cap, lock): batch id.
+    pub(crate) batch_ineligible: std::collections::HashSet<String>,
 }
 
-/// Exit testing partition: a Live -> Testing flip landing
-/// during a leg that then exits early (auth error, latch
-/// break) never reaches a boundary partition, so the
-/// remaining work is held here exactly as an initial
-/// testing run holds it — direct filings marked where the
-/// hold applies, forwards with a bound destination through
+/// Exit testing partition: a Live -> Testing or
+/// agent -> audit flip landing during a leg that then
+/// exits early (auth error, latch break) never reaches
+/// a boundary partition, so the remaining work is held
+/// here exactly as an initial testing/audit run holds
+/// it — direct filings marked where the hold applies,
+/// batch filings marked whole, forwards with a bound
+/// destination through
 /// the shared partition, forwards without one under the
 /// mapping hold (never binding an unresolved destination).
 /// Graduation and approved releases stand; already-withheld
@@ -419,7 +438,7 @@ pub(crate) fn exit_testing_hold(
                 && !entry.testing
                 && entry.testing_hold_applies_with(
                     true,
-                    config.trust.updater != crate::config::TrustMode::Agent,
+                    queue.trust().updater != crate::config::TrustMode::Agent,
                 )
                 && !decisions.direct_ineligible.contains(&(
                     entry.target.clone(),
@@ -461,6 +480,61 @@ pub(crate) fn exit_testing_hold(
         queue
             .save(dry_run)
             .map_err(|e| store_error(&format!("cannot save testing hold: {e}")))?;
+    }
+    // Batch filings the legs never reached hold whole,
+    // like the batch leg's own testing hold: the exact
+    // stamp approval releases, graduation releases only
+    // under agent trust (never under audit), and a
+    // batch the leg already decided stands as decided.
+    let batches: Vec<(String, Vec<String>)> = queue
+        .batches()
+        .iter()
+        .filter(|batch| {
+            (batch.status == "pending" || batch.status == "in_progress")
+                && !batch.testing
+                && !decisions.batch_ineligible.contains(&batch.id)
+        })
+        .filter_map(|batch| {
+            let filing = batch.pending_filing.as_ref()?;
+            if batch.testing_approved_stamp.as_deref() == Some(filing.tree.as_str()) {
+                return None;
+            }
+            let member_entries: Vec<_> = queue
+                .entries()
+                .iter()
+                .filter(|e| e.batch_id.as_deref() == Some(batch.id.as_str()))
+                .collect();
+            let graduated = queue.trust().updater == crate::config::TrustMode::Agent
+                && !member_entries.is_empty()
+                && member_entries
+                    .iter()
+                    .all(|e| e.testing_graduated && !e.testing && !e.testing_review_declined());
+            if graduated {
+                return None;
+            }
+            Some((batch.id.clone(), batch.members.clone()))
+        })
+        .collect();
+    for (batch_id, members) in &batches {
+        queue.set_batch_testing(batch_id, true, dry_run);
+        queue.release_sr_slot_batch(batch_id);
+        report.direct_held += 1;
+        for member in members {
+            report.outcomes.push(SubmitterEntryOutcome {
+                package: member.clone(),
+                forge: ForgeKind::Obs.as_str().to_string(),
+                instance: String::new(),
+                outcome: "held".to_string(),
+                reason: "testing mode: coordinated release held for human review".to_string(),
+                sr_id: None,
+                forward: false,
+            });
+        }
+    }
+    if !batches.is_empty() {
+        queue
+            .save(dry_run)
+            .map_err(|e| store_error(&format!("cannot save batch testing hold: {e}")))?;
     }
     let mut reviews = ReviewIndex::prepare(queue);
     let entries = EntryIndex::prepare(queue);
@@ -755,7 +829,7 @@ pub(crate) fn effective_gate(
     broker_state: Option<&std::sync::Arc<crate::worker_broker::BrokerState>>,
 ) -> crate::live_gate::LiveGate {
     match broker_state {
-        Some(state) => may_act.restrict(state.gate()).gate(),
+        Some(state) => state.restrict_may_act(may_act).gate(),
         None => may_act.gate(),
     }
 }
@@ -787,6 +861,44 @@ pub(crate) fn boundary_flip(
     }
 }
 
+/// What a published trust flip binds at a filing
+/// boundary, beside the gate flip: updater trust
+/// reaching human drain-holds and stops (the human
+/// brake), reaching audit engages the testing hold
+/// (filings prepare for the approval click), and an
+/// unchanged surface binds nothing — a snapshot already
+/// at audit/human keeps its own machinery, judged at
+/// entry. `snapshot` is the trust the run started
+/// under; `now` is the snapshot held to the published
+/// restriction at this boundary.
+pub(crate) fn trust_boundary_flip(
+    snapshot: crate::config::TrustMode,
+    now: crate::config::TrustMode,
+) -> BoundaryFlip {
+    use crate::config::TrustMode;
+    if now == TrustMode::Human && snapshot != TrustMode::Human {
+        BoundaryFlip::DrainHold
+    } else if now == TrustMode::Audit && snapshot == TrustMode::Agent {
+        BoundaryFlip::TestingHold
+    } else {
+        BoundaryFlip::None
+    }
+}
+
+/// The updater trust one filing judges by right now:
+/// the run snapshot held to the published restriction,
+/// so a trust flip landing mid-loop binds the next
+/// filing.
+pub(crate) fn effective_updater_trust(
+    config: &Config,
+    broker_state: Option<&std::sync::Arc<crate::worker_broker::BrokerState>>,
+) -> crate::config::TrustMode {
+    match broker_state {
+        Some(state) => state.effective_trust(config.trust).updater,
+        None => config.trust.updater,
+    }
+}
+
 /// Per-member outcome recorder for one batch filing: one
 /// outcome row per filed member, the operation counted once.
 pub(crate) type BatchOutcomes<'a> =
@@ -813,6 +925,7 @@ pub(crate) fn run_batch_filings(
     may_act: crate::live_gate::MayAct,
     broker_state: Option<&std::sync::Arc<crate::worker_broker::BrokerState>>,
     report: &mut SubmitterReport,
+    decisions: &mut ExitDecisions,
 ) -> Result<(), GeectlError> {
     // Pending filings, plus in_progress ones a crashed
     // submitter left locked: the stale lock reclaims in
@@ -832,8 +945,13 @@ pub(crate) fn run_batch_filings(
         {
             break;
         }
-        let testing =
-            effective_gate(may_act, broker_state).holds_filing() || may_act.effective_testing();
+        // A trust flip landing during the direct leg
+        // binds the batch leg at its boundary: human
+        // holds every batch filing (the exit sweep
+        // drain-holds), audit holds for approval.
+        let testing = effective_gate(may_act, broker_state).holds_filing()
+            || may_act.effective_testing()
+            || effective_updater_trust(config, broker_state) != crate::config::TrustMode::Agent;
         file_batch_filing(
             queue,
             gateway,
@@ -844,6 +962,18 @@ pub(crate) fn run_batch_filings(
             &batch_id,
             report,
         )?;
+        // A batch still carrying its filing unheld was
+        // decided this run (backoff, embargo, cap,
+        // lock): the exit sweep must not re-decide it.
+        // A batch the leg never reached, or one whose
+        // filing errored, stays absent and the sweep
+        // holds it fail-closed.
+        if queue
+            .batch(&batch_id)
+            .is_some_and(|batch| batch.pending_filing.is_some() && !batch.testing)
+        {
+            decisions.batch_ineligible.insert(batch_id);
+        }
     }
     Ok(())
 }
@@ -965,7 +1095,7 @@ pub(crate) fn file_batch_filing(
     // flips live and even for graduated members: the stamp
     // is on the member, the approval binds the batch stamp.
     let member_testing = member_entries.iter().any(|e| e.testing);
-    let graduated = config.trust.updater == crate::config::TrustMode::Agent
+    let graduated = queue.trust().updater == crate::config::TrustMode::Agent
         && !member_testing
         && member_entries
             .iter()
@@ -1202,7 +1332,7 @@ pub(crate) fn file_batch_locked(
                 }
             }
             Ok(StampProof::NoGo(reason)) => {
-                if config.trust.unknown != crate::config::TrustMode::Agent {
+                if queue.trust().unknown != crate::config::TrustMode::Agent {
                     // Unknown trust audit/human: no automatic
                     // member re-run, mirroring the dispatcher
                     // batch rule — the batch holds escalated
@@ -1214,7 +1344,7 @@ pub(crate) fn file_batch_locked(
                         &format!("OCR verdict scoped to batch member {member}: {reason}"),
                         batch.attempts,
                         config.handoff_max_respawns,
-                        config.trust.unknown.label(),
+                        queue.trust().unknown.label(),
                     );
                     queue.escalate_batch(batch_id, &cause, Some(member), None, dry_run);
                     report.escalated += 1;
@@ -1956,8 +2086,17 @@ pub(crate) fn run_direct_filings(
         let snapshot = crate::live_gate::LiveGate::resolve(config, dry_run, testing);
         let gate_now = effective_gate(may_act, broker_state);
         if broker_state.is_some() {
-            match boundary_flip(snapshot, gate_now) {
-                BoundaryFlip::DrainHold => {
+            // The trust flip binds beside the gate flip:
+            // updater reaching human drain-holds like a
+            // safe gate, reaching audit engages the
+            // testing hold for this and every later
+            // filing.
+            let trust_flip = trust_boundary_flip(
+                config.trust.updater,
+                effective_updater_trust(config, broker_state),
+            );
+            match (boundary_flip(snapshot, gate_now), trust_flip) {
+                (BoundaryFlip::DrainHold, _) | (_, BoundaryFlip::DrainHold) => {
                     let (direct, forwards) =
                         drain_hold_and_save(queue, dry_run, filing_instance, report)?;
                     eprintln!(
@@ -1966,11 +2105,11 @@ pub(crate) fn run_direct_filings(
                     );
                     break;
                 }
-                BoundaryFlip::TestingHold => {
+                (BoundaryFlip::TestingHold, _) | (_, BoundaryFlip::TestingHold) => {
                     testing = true;
                     effective_testing = true;
                 }
-                BoundaryFlip::None => {}
+                (BoundaryFlip::None, BoundaryFlip::None) => {}
             }
         }
         if crate::error::auth_rejection_noted() {
@@ -2107,7 +2246,7 @@ pub(crate) fn run_direct_filings(
         if dry_run.live()
             && entry.testing_hold_applies_with(
                 effective_testing,
-                config.trust.updater != crate::config::TrustMode::Agent,
+                queue.trust().updater != crate::config::TrustMode::Agent,
             )
         {
             queue
@@ -2483,7 +2622,7 @@ pub(crate) fn run_direct_filings(
                 // fix-loop re-spawn, mirroring the dispatcher
                 // handoff rule — the handoff escalates for a
                 // human with attempts remaining.
-                let respawn = config.trust.unknown == crate::config::TrustMode::Agent
+                let respawn = queue.trust().unknown == crate::config::TrustMode::Agent
                     && handoff.attempt <= OCR_REVIEW_MAX_RESPAWNS
                     && handoff.time_remaining_secs != Some(0)
                     && handoff.tokens_remaining != Some(0)

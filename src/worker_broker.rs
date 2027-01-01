@@ -171,6 +171,18 @@ pub struct BrokerState {
     /// boundary ratchets toward safe for the process
     /// lifetime, so the restriction never loosens either.
     restriction: AtomicU8,
+    /// The trust restriction published beside the gate
+    /// restriction: the boundary's ratcheted trust
+    /// surfaces, tighten-only by the safer-merge, so a
+    /// mid-cycle trust flip toward human/audit binds the
+    /// running cycle's filings and acts the same way a
+    /// gate flip does. Seeded all-agent (the merge
+    /// identity): only a published flip tightens it. The
+    /// releaser surface is never published here — the
+    /// audited operator switch may move it toward live,
+    /// which a tighten-only restriction would strand; it
+    /// keeps its switch-generation mechanism instead.
+    trust_restriction: Mutex<crate::config::TrustSettings>,
     auth: Mutex<BrokerAuth>,
 }
 
@@ -306,6 +318,7 @@ impl BrokerState {
             id: NEXT_ID.fetch_add(1, Ordering::SeqCst),
             cycle_gate: AtomicU8::new(gate.rank()),
             restriction: AtomicU8::new(crate::live_gate::LiveGate::Live.rank()),
+            trust_restriction: Mutex::new(crate::config::TrustSettings::all_agent()),
             auth: Mutex::new(BrokerAuth::default()),
         }
     }
@@ -337,6 +350,55 @@ impl BrokerState {
     /// reset never erases the restriction.
     pub fn tighten_gate(&self, gate: crate::live_gate::LiveGate) {
         self.restriction.fetch_min(gate.rank(), Ordering::SeqCst);
+    }
+
+    /// Publish the boundary restriction whole — gate and
+    /// trust surfaces together, tighten-only: the one
+    /// publication every config-reload path makes, so a
+    /// trust flip toward human/audit binds the running
+    /// cycle beside the gate flip instead of only the
+    /// next cycle's snapshot. The releaser surface is
+    /// held at agent in the restriction (see the field):
+    /// its operator switch moves it both ways under its
+    /// own generation check.
+    pub fn tighten(&self, gate: crate::live_gate::LiveGate, trust: crate::config::TrustSettings) {
+        self.tighten_gate(gate);
+        let mut restriction = self
+            .trust_restriction
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut trust = trust;
+        trust.releaser = crate::config::TrustMode::Agent;
+        *restriction = restriction.safer(trust);
+    }
+
+    /// The published trust restriction: the safer-merge
+    /// of every boundary trust a reload published.
+    pub fn trust_restriction(&self) -> crate::config::TrustSettings {
+        *self
+            .trust_restriction
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A cycle snapshot's trust held to the published
+    /// restriction: the trust a running cycle acts under
+    /// right now, whatever its snapshot says.
+    pub fn effective_trust(
+        &self,
+        snapshot: crate::config::TrustSettings,
+    ) -> crate::config::TrustSettings {
+        snapshot.safer(self.trust_restriction())
+    }
+
+    /// A capability token held to the published gate and
+    /// trust restriction together: the one tightening
+    /// every acting boundary applies, so no boundary can
+    /// bind the gate flip and miss the trust flip.
+    pub fn restrict_may_act(&self, may_act: crate::live_gate::MayAct) -> crate::live_gate::MayAct {
+        may_act
+            .restrict(self.gate())
+            .restrict_trust(self.trust_restriction())
     }
 
     /// The gate a broker authorizes under: the more

@@ -2953,6 +2953,24 @@ impl SharedModeBoundary {
             .unwrap_or(crate::live_gate::LiveGate::KillSwitch)
     }
 
+    /// Publish the boundary restriction — gate and trust
+    /// surfaces read under one lock — to the shared
+    /// broker state, tighten-only. Every config-reload
+    /// path publishes through here, so a safe flip of
+    /// either kind binds the running cycle and no reload
+    /// path can publish the gate and forget the trust.
+    pub fn publish_restriction(&self, broker_state: &crate::worker_broker::BrokerState) {
+        let (gate, trust) = self
+            .0
+            .lock()
+            .map(|boundary| (boundary.gate(), boundary.trust))
+            .unwrap_or((
+                crate::live_gate::LiveGate::KillSwitch,
+                TrustSettings::all_human(),
+            ));
+        broker_state.tighten(gate, trust);
+    }
+
     /// Whether a background writer may write into the
     /// startup namespace (`namespace_shadow` is that
     /// namespace's fork) under the boundary's current

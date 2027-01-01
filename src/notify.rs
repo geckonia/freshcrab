@@ -1402,6 +1402,12 @@ pub struct Notifier {
     /// enforcement then never reads as told), audit sends
     /// with the audit marker, agent sends as before.
     trust_mode: Arc<Mutex<crate::config::TrustMode>>,
+    /// The daemon-shared broker state, when attached:
+    /// `trust_mode()` holds the set mode to its published
+    /// notify restriction, so a mid-cycle `trust.notify`
+    /// flip binds sends already queued. Shared across
+    /// clones like `trust_mode`; `None` on one-shot runs.
+    broker_state: Arc<Mutex<Option<Arc<crate::worker_broker::BrokerState>>>>,
 }
 
 /// A webhook URL as stored: trimmed, empty (or whitespace-only)
@@ -1497,6 +1503,7 @@ impl Notifier {
             retries: Arc::new(Mutex::new(Vec::new())),
             ui_base_url: Arc::new(Mutex::new(None)),
             trust_mode: Arc::new(Mutex::new(crate::config::TrustMode::Agent)),
+            broker_state: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1532,6 +1539,7 @@ impl Notifier {
             retries: Arc::new(Mutex::new(Vec::new())),
             ui_base_url: Arc::new(Mutex::new(None)),
             trust_mode: Arc::new(Mutex::new(crate::config::TrustMode::Agent)),
+            broker_state: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1552,6 +1560,7 @@ impl Notifier {
             retries: Arc::new(Mutex::new(Vec::new())),
             ui_base_url: Arc::new(Mutex::new(None)),
             trust_mode: Arc::new(Mutex::new(crate::config::TrustMode::Agent)),
+            broker_state: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1572,8 +1581,19 @@ impl Notifier {
         *lock_or_recover(&self.trust_mode) = mode;
     }
 
+    /// Attach the daemon-shared broker state: from here
+    /// `trust_mode()` judges by the published notify
+    /// restriction beside the set mode.
+    pub fn set_broker_state(&self, state: Arc<crate::worker_broker::BrokerState>) {
+        *lock_or_recover(&self.broker_state) = Some(state);
+    }
+
     pub fn trust_mode(&self) -> crate::config::TrustMode {
-        *lock_or_recover(&self.trust_mode)
+        let set = *lock_or_recover(&self.trust_mode);
+        match &*lock_or_recover(&self.broker_state) {
+            Some(state) => set.safer(state.trust_restriction().notify),
+            None => set,
+        }
     }
 
     #[cfg(test)]

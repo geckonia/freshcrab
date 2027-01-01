@@ -64,6 +64,27 @@ check("width-equal spelling", pins.pin_action("1.3.0", "1.3") == "spelling")
 check("width-equal spelling reverse", pins.pin_action("2.0", "2.0.0") == "spelling")
 check("prerelease unknown", pins.pin_action("1.0rc1", "1.0") == "unknown")
 check("epoch unknown", pins.pin_action("1:1.0", "2.0") == "unknown")
+check(
+    "geectl series skew behind",
+    pins.geectl_series_skew("0.5.11", '[dependencies]\ngeectl = "0.6.0"\n')
+    is not None,
+)
+check(
+    "geectl series same patch lag ok",
+    pins.geectl_series_skew("0.6.0", '[dependencies]\ngeectl = "0.6.1"\n')
+    is None,
+)
+check(
+    "geectl series table requirement",
+    pins.geectl_series_skew(
+        "0.6.0", '[dependencies]\ngeectl = { version = "0.6.0" }\n'
+    )
+    is None,
+)
+check(
+    "geectl series unreadable fails closed",
+    pins.geectl_series_skew("0.6.0", "not toml = =") is not None,
+)
 
 DOCKERFILE = """\
 ARG GEECTL_VERSION=0.4.1
@@ -143,6 +164,9 @@ def run_fix(
         compose_path = root / "contrib/compose/.env.example"
         ui_a11y_path = root / "scripts/ui-a11y.sh"
         docker_path.write_text(dockerfile)
+        (root / "Cargo.toml").write_text(
+            '[dependencies]\ngeectl = "0.4.0"\n'
+        )
         quadlet_path.write_text(quadlet)
         compose_path.write_text(compose)
         if ui_a11y is not None:
@@ -496,6 +520,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (root / "contrib/compose").mkdir(parents=True)
     (root / "scripts").mkdir(parents=True)
     (root / "Dockerfile").write_text(DOCKERFILE)
+    (root / "Cargo.toml").write_text('[dependencies]\ngeectl = "0.4.0"\n')
     (root / "contrib/quadlet/Containerfile").write_text(QUADLET)
     (root / "contrib/compose/.env.example").write_text(COMPOSE_ENV)
     (root / "scripts/ui-a11y.sh").write_text(UI_A11Y)
@@ -539,6 +564,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (root / "contrib/compose").mkdir(parents=True)
     (root / "scripts").mkdir(parents=True)
     (root / "Dockerfile").write_text(DOCKERFILE)
+    (root / "Cargo.toml").write_text('[dependencies]\ngeectl = "0.4.0"\n')
     (root / "contrib/quadlet/Containerfile").write_text(QUADLET)
     (root / "contrib/compose/.env.example").write_text(COMPOSE_ENV)
     (root / "scripts/ui-a11y.sh").write_text(UI_A11Y)

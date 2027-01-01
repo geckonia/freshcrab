@@ -4474,8 +4474,12 @@ fn collect_safe_flip_between_handover_and_collect_parks_running_worker() {
             "{stage:?} ready live"
         );
         assert!(
-            !crate::review_queue::review_stage_ready(acting_config(&config, true).as_ref(), stage)
-                .unwrap(),
+            !crate::review_queue::review_stage_ready(
+                acting_config(&config, true, &crate::worker_broker::BrokerState::default())
+                    .as_ref(),
+                stage
+            )
+            .unwrap(),
             "{stage:?} ready under the flip"
         );
     }

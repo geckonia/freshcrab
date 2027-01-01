@@ -3612,8 +3612,10 @@ pub fn comment_on(
         // open the gate without any verification. The adoption
         // is deferred to the next run; the record below is
         // skipped by the budget check instead.
-        if adoption_may_record(config.trust.review, approved.is_some())
-            && !budget.canary_pending(ReviewActionKind::Comment, queue)
+        if adoption_may_record(
+            queue.trust().review.safer(config.trust.review),
+            approved.is_some(),
+        ) && !budget.canary_pending(ReviewActionKind::Comment, queue)
             && let Some(existing) = {
                 let prepared_acting = acting.as_deref().map(|login| forge.normalize_login(login));
                 server_comments.iter().find(|c| {
@@ -3645,7 +3647,7 @@ pub fn comment_on(
                 "comment",
                 &fingerprint,
                 approved.is_some(),
-                config.trust.review,
+                queue.trust().review.safer(config.trust.review),
             );
             report.skipped_adopted += 1;
             continue;
@@ -3710,7 +3712,7 @@ pub fn comment_on(
                     None,
                     None,
                     approved.is_some(),
-                    config.trust.review,
+                    queue.trust().review.safer(config.trust.review),
                     ocr,
                     dry_run,
                 ) {
@@ -3759,7 +3761,7 @@ pub fn comment_on(
                         "comment",
                         &fingerprint,
                         approved.is_some(),
-                        config.trust.review,
+                        queue.trust().review.safer(config.trust.review),
                     );
                     return LockFlow::Next;
                 }
@@ -3791,7 +3793,7 @@ pub fn comment_on(
                             "comment",
                             &fingerprint,
                             approved.is_some(),
-                            config.trust.review,
+                            queue.trust().review.safer(config.trust.review),
                         );
                         budget.spend(ReviewActionKind::Comment);
                         report.posted += 1;

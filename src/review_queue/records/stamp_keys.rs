@@ -184,6 +184,14 @@ impl<'a> ReviewQueue<'a> {
         &self.notifier
     }
 
+    /// The trust this view acts under right now: the
+    /// store snapshot held to the published restriction,
+    /// so a mid-cycle review-trust flip binds the next
+    /// transport checkpoint.
+    pub fn trust(&self) -> crate::config::TrustSettings {
+        self.store.trust()
+    }
+
     /// State-mutation gate delegating to the store's namespace:
     /// dry-run mutates only the shadow fork.
     pub(crate) fn state_allowed(&self, dry_run: &DryRun, action: &str) -> bool {

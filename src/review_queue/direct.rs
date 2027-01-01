@@ -887,8 +887,10 @@ pub fn direct_stage(
             // body/head, never while the canary is pending,
             // and never recorded pre-click under audit/human
             // trust (the checkpoint below prepares instead).
-            if adoption_may_record(config.trust.review, approved.is_some())
-                && !budget.canary_pending(kind, queue)
+            if adoption_may_record(
+                queue.trust().review.safer(config.trust.review),
+                approved.is_some(),
+            ) && !budget.canary_pending(kind, queue)
             {
                 match arm.find_own_act(
                     request_changes,
@@ -923,7 +925,7 @@ pub fn direct_stage(
                             action,
                             &fingerprint,
                             approved.is_some(),
-                            config.trust.review,
+                            queue.trust().review.safer(config.trust.review),
                         );
                         skipped += 1;
                         continue;
@@ -981,7 +983,7 @@ pub fn direct_stage(
                         None,
                         None,
                         approved.is_some(),
-                        config.trust.review,
+                        queue.trust().review.safer(config.trust.review),
                         ocr,
                         dry_run,
                     ) {
@@ -1027,7 +1029,7 @@ pub fn direct_stage(
                             action,
                             &fingerprint,
                             approved.is_some(),
-                            config.trust.review,
+                            queue.trust().review.safer(config.trust.review),
                         );
                         return LockFlow::Next;
                     }
@@ -1058,7 +1060,7 @@ pub fn direct_stage(
                                 action,
                                 &fingerprint,
                                 approved.is_some(),
-                                config.trust.review,
+                                queue.trust().review.safer(config.trust.review),
                             );
                             budget.spend(kind);
                             acted += 1;
