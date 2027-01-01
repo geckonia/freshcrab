@@ -757,7 +757,11 @@ fn workdir_usage_breadth_holds_only_ancestor_fds() {
             },
         )
         .unwrap();
-        let usage = measure_workdir(dir.path(), 1 << 20, WORKDIR_MAX_ENTRIES)
+        // Ceiling well past per-entry allocated blocks
+        // (400 entries charge over 1 MiB on 4 KiB-block
+        // filesystems): this test judges fd breadth, not
+        // the disk ceiling.
+        let usage = measure_workdir(dir.path(), 1 << 26, WORKDIR_MAX_ENTRIES)
             .expect("wide tree measures under a low fd limit");
         // 200 dirs + 200 files, plus the tempdir markers.
         assert!(usage.entries >= 400, "{usage:?}");
@@ -780,7 +784,9 @@ fn workdir_usage_depth_is_bounded() {
         deep.push("d");
     }
     std::fs::create_dir_all(&deep).unwrap();
-    let reason = measure_workdir(dir.path(), 1 << 20, WORKDIR_MAX_ENTRIES)
+    // Ceiling past per-directory allocated blocks so
+    // the depth bound, not the disk ceiling, breaches.
+    let reason = measure_workdir(dir.path(), 1 << 26, WORKDIR_MAX_ENTRIES)
         .expect_err("a tree past the depth bound breaches");
     assert!(reason.contains("deep"), "{reason}");
 }
