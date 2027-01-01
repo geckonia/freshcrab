@@ -19,6 +19,11 @@ fn refresh(
 }
 
 #[test]
+fn public_link_needs_a_spawn_record_naming_a_public_target() {
+    assert!(!Observation::public_link_allowed(None));
+}
+
+#[test]
 fn with_build_target_stamps_nothing_for_an_unjudged_sle_plan() {
     // A present sle_incident the judge refuses (end-of-life
     // Leap target, or an unproven update shape beside the

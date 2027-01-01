@@ -674,31 +674,62 @@ pub fn enumerate_instances_with(
             });
         }
     }
-    // An alias naming two different OBS URLs is ambiguous: the
-    // filing alias is picked by URL while the client maps are
-    // keyed by alias, so untagged work could resolve to the
-    // wrong server and credentials. Both colliding entries are
-    // unscannable — keeping either would silently file to the
-    // other URL. The two synthesized defaults share the alias
-    // `default` by design, but they carry different backends'
-    // credentials, so only an alias with two OBS-carrying URLs
-    // collides.
-    let mut ambiguous: std::collections::BTreeMap<String, Vec<String>> =
-        std::collections::BTreeMap::new();
-    for instance in &scan.instances {
-        if instance.obs_credentials.is_some() {
-            let urls = ambiguous.entry(instance.alias.clone()).or_default();
-            if !urls.contains(&instance.url) {
-                urls.push(instance.url.clone());
+    // An alias naming two different URLs for one backend is
+    // ambiguous: the filing alias is picked by URL while the
+    // client maps are keyed by alias, so untagged work could
+    // resolve to the wrong server and credentials. Both
+    // colliding entries are unscannable — keeping either
+    // would silently file to the other URL. The two
+    // synthesized defaults share the alias `default` by
+    // design, but they carry different backends'
+    // credentials, so an alias collides only when two URLs
+    // carry the same backend's credentials.
+    // (alias, backend) -> the colliding URLs for that
+    // backend; an entry is unscannable only for a backend
+    // it carries that collides under its alias.
+    let mut ambiguous: Vec<((String, ForgeKind), Vec<String>)> = Vec::new();
+    for backend in [ForgeKind::Obs, ForgeKind::Gitea] {
+        let mut by_alias: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for instance in &scan.instances {
+            let carries = match backend {
+                ForgeKind::Obs => instance.obs_credentials.is_some(),
+                ForgeKind::Gitea => instance.gitea_credentials.is_some(),
+                _ => false,
+            };
+            if carries {
+                let urls = by_alias.entry(instance.alias.clone()).or_default();
+                if !urls.contains(&instance.url) {
+                    urls.push(instance.url.clone());
+                }
+            }
+        }
+        for (alias, urls) in by_alias {
+            if urls.len() > 1 {
+                ambiguous.push(((alias, backend), urls));
             }
         }
     }
-    ambiguous.retain(|_, urls| urls.len() > 1);
     if !ambiguous.is_empty() {
         let mut kept: Vec<Instance> = Vec::with_capacity(scan.instances.len());
         for instance in scan.instances.drain(..) {
-            match ambiguous.get(&instance.alias) {
-                Some(urls) if instance.obs_credentials.is_some() => {
+            let colliding = [ForgeKind::Obs, ForgeKind::Gitea]
+                .into_iter()
+                .find_map(|backend| {
+                    let carries = match backend {
+                        ForgeKind::Obs => instance.obs_credentials.is_some(),
+                        ForgeKind::Gitea => instance.gitea_credentials.is_some(),
+                        _ => false,
+                    };
+                    carries.then(|| {
+                        ambiguous
+                            .iter()
+                            .find(|((alias, kind), _)| alias == &instance.alias && *kind == backend)
+                            .map(|(_, urls)| urls)
+                    })?
+                });
+            match colliding {
+                Some(urls) => {
                     let synthesized_forge = if instance.alias_configured {
                         None
                     } else if same_api_url(&instance.url, obs_default).unwrap_or(false) {
@@ -716,7 +747,7 @@ pub fn enumerate_instances_with(
                             synthesized_forge,
                             &instance.url,
                             format!(
-                                "instance alias {:?} names two different OBS URLs ({}): resolve the alias to one URL",
+                                "instance alias {:?} names two different URLs for one backend ({}): resolve the alias to one URL",
                                 instance.alias,
                                 urls.join(", ")
                             ),

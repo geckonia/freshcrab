@@ -1934,8 +1934,21 @@ fn excerpt(text: &str) -> String {
     let flat = strip_newlines(text);
     let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() > MAX_EXCERPT_CHARS {
-        let cut: String = flat.chars().take(MAX_EXCERPT_CHARS - 3).collect();
-        format!("{cut}...")
+        // The digest of the whole text rides the truncated
+        // excerpt: dedupe identities built on the excerpt
+        // must not suppress a distinct comment that merely
+        // shares its first 280 characters.
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(flat.as_bytes());
+        let tag: String = digest[..4]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let cut: String = flat
+            .chars()
+            .take(MAX_EXCERPT_CHARS - 3 - tag.len() - 1)
+            .collect();
+        format!("{cut}...#{tag}")
     } else {
         flat
     }
@@ -2100,6 +2113,16 @@ mod tests {
             http.clone(),
         ));
         (path, queue, http)
+    }
+
+    #[test]
+    fn excerpt_truncation_carries_a_digest_of_the_whole_text() {
+        let shared = "x".repeat(400);
+        let one = excerpt(&format!("{shared} first ending"));
+        let two = excerpt(&format!("{shared} second ending"));
+        assert_ne!(one, two);
+        assert_eq!(one, excerpt(&format!("{shared} first ending")));
+        assert!(one.chars().count() <= 280);
     }
 
     #[test]

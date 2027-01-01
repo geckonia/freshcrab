@@ -209,23 +209,19 @@ fn effective_plain_name(
 /// collapsing plain and generated copies to the plain
 /// name in the daemon evidence and in review grading
 /// alike, so differing byte copies read Unknown there.
-/// Returns the plain names read Unknown, so a rule
-/// judging one copy's bytes does not also claim a
-/// finding from it.
 fn judge_duplicate_plain_names(
     kind: ListingKind,
     names: &BTreeSet<String>,
     defined: Option<&BTreeSet<String>>,
     contents: &BTreeMap<String, String>,
     verdict: &mut SourcePolicyVerdict,
-) -> BTreeSet<String> {
+) {
     let mut copies: BTreeMap<String, Vec<&String>> = BTreeMap::new();
     for name in names {
         if let Some(plain) = effective_plain_name(kind, name, defined) {
             copies.entry(plain).or_default().push(name);
         }
     }
-    let mut unknown = BTreeSet::new();
     for (plain, copies) in copies {
         if copies.len() < 2 {
             continue;
@@ -243,10 +239,8 @@ fn judge_duplicate_plain_names(
             verdict.unknown(format!(
                 "duplicate entries carry the plain name {plain} with differing or unread bytes, so which copy the source-policy rules judge is unjudged"
             ));
-            unknown.insert(plain);
         }
     }
-    unknown
 }
 
 /// [`judge_source_policy`] under an unwind guard: a
@@ -294,10 +288,25 @@ pub struct ListingCommitted<'a> {
 
 impl ListingCommitted<'_> {
     fn generated_md5(&self, name: &str) -> Option<String> {
-        self.listing.iter().find_map(|(entry, hash)| {
-            let (_service, file) = generated_service_entry(entry)?;
-            (file == name && is_md5_digest(hash)).then(|| hash.to_ascii_lowercase())
-        })
+        // Generated copies that disagree commit no single
+        // digest: the first copy must not stand in for
+        // bytes another copy contradicts.
+        let mut found: Option<String> = None;
+        for (entry, hash) in self.listing {
+            let Some((_service, file)) = generated_service_entry(entry) else {
+                continue;
+            };
+            if file != name || !is_md5_digest(hash) {
+                continue;
+            }
+            let digest = hash.to_ascii_lowercase();
+            match &found {
+                None => found = Some(digest),
+                Some(existing) if *existing != digest => return None,
+                Some(_) => {}
+            }
+        }
+        found
     }
 }
 
@@ -862,6 +871,23 @@ mod tests {
         assert!(committed.contains("_service"));
         assert!(!committed.contains("missing.tar.gz"));
         assert_eq!(committed.md5("missing.tar.gz").unwrap(), None);
+    }
+
+    #[test]
+    fn listing_committed_disagreeing_generated_copies_commit_no_md5() {
+        let listing = BTreeMap::from([
+            (
+                "_service:download_files:foo-2.0.tar.gz".to_string(),
+                "c".repeat(32),
+            ),
+            (
+                "_service:tar_scm:foo-2.0.tar.gz".to_string(),
+                "d".repeat(32),
+            ),
+        ]);
+        let committed = ListingCommitted { listing: &listing };
+        assert_eq!(committed.md5("foo-2.0.tar.gz").unwrap(), None);
+        assert!(committed.contains("foo-2.0.tar.gz"));
     }
 
     #[test]

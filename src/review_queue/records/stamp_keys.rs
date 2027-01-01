@@ -2627,7 +2627,7 @@ impl<'a> ReviewQueue<'a> {
     /// verdict, grader, and stamp key re-derived from reviewed
     /// content. Own-change verdicts are PASS/BLOCK (FIXABLE refused);
     /// contributor verdicts are PASS/FIXABLE/BLOCK. FIXABLE sets hold
-    /// and hotfix membership, other verdicts clear both; a FIXABLE
+    /// and hotfix membership, other verdicts clear both; any verdict
     /// graded by the submission's author is refused and records
     /// nothing. Becoming a hotfix marks arrival un-notified for the
     /// sweep, once per arrival; terminal records never notify.
@@ -2682,9 +2682,9 @@ impl<'a> ReviewQueue<'a> {
                     }
                     Err(_) => grader == existing.author,
                 };
-                if verdict == "FIXABLE" && self_graded {
+                if self_graded {
                     return Err(ReviewQueueError::new(format!(
-                        "self-graded FIXABLE refused for {reference} ({instance}): the grader {grader:?} is the submission's author; the grade comes from the independent OCR or review"
+                        "self-graded {verdict} refused for {reference} ({instance}): the grader {grader:?} is the submission's author; the grade comes from the independent OCR or review"
                     )));
                 }
                 if let Some(stored) = &existing.stamp_key {

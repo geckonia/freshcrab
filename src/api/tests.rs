@@ -109,7 +109,9 @@ fn obs_build_current_spawn_controls_attribution_and_public_links() {
         "rows":[],"omitted":1,"incomplete":false,"url":"https://build.opensuse.org/package/show/branch/renamed",
         "counts":{"failed":1,"running":0,"pending":0,"unknown":0,"succeeded":0}
     })).unwrap());
-    assert!(builds::package_url(&entry).is_some());
+    // No spawn record binds this observation to a public
+    // target, so its stored URL is not a public link.
+    assert!(builds::package_url(&entry).is_none());
     let mut snapshot = canned_snapshot();
     snapshot.reviews.clear();
     snapshot.entries = (0..=PAGE_SIZE)

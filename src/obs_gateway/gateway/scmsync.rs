@@ -1280,13 +1280,15 @@ impl ObsGateway for GeectlObsGateway<'_> {
             // the guarded wrapper, like every gateway read:
             // an auth failure propagates and stops the run,
             // any other failure unjudges this binary alone.
-            let bytes = match self.obs.download_binary(
-                project,
-                package,
-                repository,
-                &binary.arch,
-                &binary.filename,
-            ) {
+            let bytes = match crate::error::guarded_geectl(|| {
+                self.obs.download_binary(
+                    project,
+                    package,
+                    repository,
+                    &binary.arch,
+                    &binary.filename,
+                )
+            }) {
                 Ok(bytes) => bytes,
                 Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
                 Err(e) => {
@@ -1340,7 +1342,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
         arch: &str,
         package: Option<&str>,
     ) -> Result<Vec<PackageDeps>, GeectlError> {
-        self.obs.dependson(project, repository, arch, package)
+        crate::error::guarded_geectl(|| self.obs.dependson(project, repository, arch, package))
     }
 
     fn candidate_binaries(
@@ -1674,19 +1676,19 @@ impl ObsGateway for GeectlObsGateway<'_> {
     }
 
     fn devel_version(&self, package: &str) -> Result<Option<String>, GeectlError> {
-        self.obs.devel_version(package)
+        crate::error::guarded_geectl(|| self.obs.devel_version(package))
     }
 
     fn has_open_sr(&self, package: &str) -> Result<bool, GeectlError> {
-        self.obs.has_open_sr(package)
+        crate::error::guarded_geectl(|| self.obs.has_open_sr(package))
     }
 
     fn owners(&self, project: &str, package: &str) -> Result<Vec<Owner>, GeectlError> {
-        self.obs.owners(project, package)
+        crate::error::guarded_geectl(|| self.obs.owners(project, package))
     }
 
     fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError> {
-        self.obs.group_members(group)
+        crate::error::guarded_geectl(|| self.obs.group_members(group))
     }
 
     fn person(&self, login: &str) -> Result<Person, GeectlError> {
@@ -1722,7 +1724,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
     }
 
     fn package_scmsync(&self, project: &str, package: &str) -> Result<Option<String>, GeectlError> {
-        self.obs.package_scmsync(None, project, package)
+        crate::error::guarded_geectl(|| self.obs.package_scmsync(None, project, package))
     }
 
     fn maintainership(&self, owner: &str, repo: &str) -> Result<Maintainership, GeectlError> {
@@ -1755,7 +1757,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
     }
 
     fn show_request(&self, id: &str) -> Result<Request, GeectlError> {
-        self.obs.show_request(id)
+        crate::error::guarded_geectl(|| self.obs.show_request(id))
     }
 
     fn open_requests_for_package(
@@ -1763,11 +1765,11 @@ impl ObsGateway for GeectlObsGateway<'_> {
         project: &str,
         package: &str,
     ) -> Result<Vec<String>, GeectlError> {
-        self.obs.open_requests_for_package(project, package)
+        crate::error::guarded_geectl(|| self.obs.open_requests_for_package(project, package))
     }
 
     fn search_requests(&self, search: &RequestSearch) -> Result<Vec<Request>, GeectlError> {
-        self.obs.search_requests(search)
+        crate::error::guarded_geectl(|| self.obs.search_requests(search))
     }
 
     fn source_revision_carries_current(
@@ -1783,7 +1785,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
     }
 
     fn package_log(&self, project: &str, package: &str) -> Result<Vec<HistoryEntry>, GeectlError> {
-        self.obs.package_log(project, package, None, None)
+        crate::error::guarded_geectl(|| self.obs.package_log(project, package, None, None))
     }
 
     fn source_file(
@@ -1793,7 +1795,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
         file: &str,
         rev: Option<RevisionSpec>,
     ) -> Result<String, GeectlError> {
-        self.obs.cat(project, package, file, rev)
+        crate::error::guarded_geectl(|| self.obs.cat(project, package, file, rev))
     }
     fn source_file_bytes(
         &self,
@@ -1833,7 +1835,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
         if crate::error::auth_rejection_noted() {
             return None;
         }
-        self.obs.list_files(project, package, None, false).ok()
+        crate::error::guarded_geectl(|| self.obs.list_files(project, package, None, false)).ok()
     }
     fn public_display_bytes(&self, file: &PublicDisplayFile) -> Option<Vec<u8>> {
         use geectl::http::{HttpClient, Timeout, UreqClient};
@@ -1894,7 +1896,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
         package: &str,
         options: &MaintenanceBranchOptions,
     ) -> Result<Vec<MaintainedInstance>, GeectlError> {
-        self.obs.maintained_instances(package, options)
+        crate::error::guarded_geectl(|| self.obs.maintained_instances(package, options))
     }
 
     fn sle_membership_kind(
@@ -1902,15 +1904,15 @@ impl ObsGateway for GeectlObsGateway<'_> {
         target_project: &str,
         package: &str,
     ) -> Result<SleMembershipKind, GeectlError> {
-        Ok(self.obs.sle_membership(target_project, package)?.kind)
+        Ok(crate::error::guarded_geectl(|| self.obs.sle_membership(target_project, package))?.kind)
     }
 
     fn project_update_project(&self, project: &str) -> Result<Option<String>, GeectlError> {
-        self.obs.project_update_project(project)
+        crate::error::guarded_geectl(|| self.obs.project_update_project(project))
     }
 
     fn factory_devel_membership_allows(&self, source_project: &str) -> Result<bool, GeectlError> {
-        self.obs.factory_devel_membership_allows(source_project)
+        crate::error::guarded_geectl(|| self.obs.factory_devel_membership_allows(source_project))
     }
 
     fn file_submit(
@@ -2102,7 +2104,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
     }
 
     fn list_repositories(&self, project: &str) -> Result<Vec<Repository>, GeectlError> {
-        self.obs.list_repositories(project)
+        crate::error::guarded_geectl(|| self.obs.list_repositories(project))
     }
 
     fn add_repository(
