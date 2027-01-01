@@ -153,7 +153,13 @@ const MAX_BOUNDED_OUTPUT_BYTES: usize = 1024 * 1024;
 /// past its grace (a grandchild holding the pipe) still
 /// counts, so wedged pipes cannot accumulate threads
 /// without bound — past the cap a new reader refuses and
-/// the operation fails instead of spawning another.
+/// the operation fails instead of spawning another. The
+/// count is a backstop, never the reclaim path: bounded
+/// children run in their own process group and a reader
+/// past its grace kills that group, so the pipe closes,
+/// the reader reaches EOF and its slot returns — a
+/// surviving grandchild cannot leak a slot for the pipe's
+/// lifetime and wedge every later operation at the cap.
 const MAX_PIPE_READER_THREADS: usize = 32;
 static PIPE_READER_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -183,6 +189,39 @@ impl PipeReaderGuard {
 impl Drop for PipeReaderGuard {
     fn drop(&mut self) {
         PIPE_READER_THREADS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Put a bounded child in its own process group, so the
+/// whole tree it spawns can be terminated as one when it
+/// wedges or a grandchild holds its pipes past the reader
+/// grace. The group id is the child's pid.
+fn own_process_group(command: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = command;
+    }
+}
+
+/// Kill a bounded child's whole process group: the child
+/// and every grandchild still in its group, so pipes they
+/// hold close and their readers reach EOF. Best effort —
+/// a group already gone is the goal state.
+fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    {
+        if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
     }
 }
 
@@ -1036,6 +1075,7 @@ fn run_bounded_output(
     timeout: std::time::Duration,
     what: &str,
 ) -> Result<std::process::Output, BoundedRunError> {
+    own_process_group(command);
     let mut child = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1081,6 +1121,7 @@ fn run_bounded_output(
         }
         rx
     }
+    let pid = child.id();
     let readers = vec![
         spawn_reader(child.stdout.take()),
         spawn_reader(child.stderr.take()),
@@ -1093,6 +1134,7 @@ fn run_bounded_output(
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             Ok(None) => {
+                kill_process_group(pid);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(BoundedRunError {
@@ -1101,6 +1143,7 @@ fn run_bounded_output(
                 });
             }
             Err(e) => {
+                kill_process_group(pid);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(BoundedRunError {
@@ -1115,15 +1158,26 @@ fn run_bounded_output(
         match rx.recv_timeout(PIPE_READER_GRACE) {
             Ok(Some(buf)) => captured.push(buf),
             Ok(None) => {
+                kill_process_group(pid);
                 return Err(BoundedRunError {
                     message: format!("{what} refused: too many detached pipe readers stand"),
                     started: true,
                 });
             }
-            // Grace expired: the reader detaches (counted
-            // against the thread cap) and this stream
-            // reads empty, as before.
-            Err(_) => captured.push(Vec::new()),
+            Err(_) => {
+                // Grace expired: a grandchild holds the pipe
+                // past the child's exit. Kill the child's
+                // process group so the pipe closes and the
+                // reader reaches EOF and returns its slot,
+                // instead of detaching it for the pipe's
+                // lifetime; then give the reader one more
+                // grace to deliver what it captured.
+                kill_process_group(pid);
+                match rx.recv_timeout(PIPE_READER_GRACE) {
+                    Ok(Some(buf)) => captured.push(buf),
+                    _ => captured.push(Vec::new()),
+                }
+            }
         }
     }
     let mut captured = captured.into_iter();
@@ -2290,7 +2344,13 @@ pub(crate) fn measure_workdir(
 /// the same way, so a directory swapped for a symlink after
 /// its metadata check is never descended into — the swap
 /// itself fails closed. Entries are stat'ed below the held
-/// parent fd without following links.
+/// parent fd without following links. Only ancestor
+/// directory fds stand open: a frame holds its directory's
+/// not-yet-visited subdirectory names and each child opens
+/// by name below its parent when popped, so fd usage tracks
+/// tree depth, never breadth — a wide tree under the entry
+/// ceiling cannot fill the process fd table and break
+/// unrelated daemon work with EMFILE.
 #[cfg(unix)]
 fn measure_workdir_unix(
     workdir: &Path,
@@ -2298,29 +2358,30 @@ fn measure_workdir_unix(
     max_entries: u64,
 ) -> Result<WorkdirUsage, String> {
     use rustix::fd::AsFd as _;
-    use rustix::fs::{AtFlags, FileType, Mode, OFlags};
-    use std::os::unix::ffi::OsStrExt as _;
-    let root = match rustix::fs::open(
-        workdir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(root) => root,
-        Err(e) if e == rustix::io::Errno::NOENT => return Ok(WorkdirUsage::default()),
-        Err(e) => {
-            return Err(format!(
-                "workdir {} cannot prove itself under the disk ceiling: {e}",
-                workdir.display()
-            ));
-        }
-    };
-    let mut usage = WorkdirUsage::default();
-    let mut stack: Vec<(rustix::fd::OwnedFd, std::path::PathBuf)> =
-        vec![(root, workdir.to_path_buf())];
-    while let Some((dir, dir_path)) = stack.pop() {
-        let mut entries = match rustix::fs::Dir::read_from(&dir) {
+    use rustix::fs::{Mode, OFlags};
+
+    struct Frame {
+        dir: rustix::fd::OwnedFd,
+        pending: Vec<(std::ffi::CString, std::path::PathBuf)>,
+    }
+
+    // Count and charge one directory's entries below its
+    // held fd; return its subdirectories by name for the
+    // caller to descend into one at a time.
+    fn scan_dir(
+        dir: &rustix::fd::OwnedFd,
+        dir_path: &Path,
+        usage: &mut WorkdirUsage,
+        ceiling_bytes: u64,
+        max_entries: u64,
+    ) -> Result<Vec<(std::ffi::CString, std::path::PathBuf)>, String> {
+        use rustix::fd::AsFd as _;
+        use rustix::fs::{AtFlags, FileType};
+        use std::os::unix::ffi::OsStrExt as _;
+        let mut subdirs = Vec::new();
+        let mut entries = match rustix::fs::Dir::read_from(dir) {
             Ok(entries) => entries,
-            Err(e) if e == rustix::io::Errno::NOENT => continue,
+            Err(e) if e == rustix::io::Errno::NOENT => return Ok(subdirs),
             Err(e) => {
                 return Err(format!(
                     "workdir subtree {} cannot prove itself under the disk ceiling: {e}",
@@ -2369,21 +2430,59 @@ fn measure_workdir_unix(
                 ));
             }
             if FileType::from_raw_mode(stat.st_mode).is_dir() {
-                match rustix::fs::openat(
-                    dir.as_fd(),
-                    name,
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                ) {
-                    Ok(child) => stack.push((child, entry_path)),
-                    Err(e) if e == rustix::io::Errno::NOENT => continue,
-                    Err(e) => {
-                        return Err(format!(
-                            "workdir subtree {} cannot prove itself under the disk ceiling: {e}",
-                            entry_path.display()
-                        ));
-                    }
-                }
+                subdirs.push((name.to_owned(), entry_path));
+            }
+        }
+        Ok(subdirs)
+    }
+
+    let root = match rustix::fs::open(
+        workdir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(root) => root,
+        Err(e) if e == rustix::io::Errno::NOENT => return Ok(WorkdirUsage::default()),
+        Err(e) => {
+            return Err(format!(
+                "workdir {} cannot prove itself under the disk ceiling: {e}",
+                workdir.display()
+            ));
+        }
+    };
+    let mut usage = WorkdirUsage::default();
+    let pending = scan_dir(&root, workdir, &mut usage, ceiling_bytes, max_entries)?;
+    let mut stack = vec![Frame { dir: root, pending }];
+    while let Some(frame) = stack.last_mut() {
+        let Some((name, entry_path)) = frame.pending.pop() else {
+            stack.pop();
+            continue;
+        };
+        // Open the child by name below the held parent fd
+        // only now, one descent at a time: the frontier is
+        // names, never open fds.
+        let parent = &stack.last().expect("frame stands").dir;
+        let child = rustix::fs::openat(
+            parent.as_fd(),
+            &name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        );
+        match child {
+            Ok(child) => {
+                let pending =
+                    scan_dir(&child, &entry_path, &mut usage, ceiling_bytes, max_entries)?;
+                stack.push(Frame {
+                    dir: child,
+                    pending,
+                });
+            }
+            Err(e) if e == rustix::io::Errno::NOENT => continue,
+            Err(e) => {
+                return Err(format!(
+                    "workdir subtree {} cannot prove itself under the disk ceiling: {e}",
+                    entry_path.display()
+                ));
             }
         }
     }
@@ -2510,7 +2609,9 @@ pub(crate) fn podman_deleted_scan_argv(container_id: &str, max_lines: u64) -> Ve
 /// unprovable, never a wedged watchdog.
 fn run_deleted_workdir_scan(container_id: &str, max_lines: u64) -> Result<String, String> {
     use std::io::Read;
-    let mut child = podman_command()
+    let mut command = podman_command();
+    own_process_group(&mut command);
+    let mut child = command
         .args(podman_deleted_scan_argv(container_id, max_lines))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -2524,7 +2625,9 @@ fn run_deleted_workdir_scan(container_id: &str, max_lines: u64) -> Result<String
     // One scanner line is well under 64 bytes; the byte cap
     // is the line cap at that width, plus the markers.
     let byte_cap = max_lines.saturating_add(2).saturating_mul(64);
+    let pid = child.id();
     let Some(reader_guard) = PipeReaderGuard::claim() else {
+        kill_process_group(pid);
         let _ = child.kill();
         let _ = child.wait();
         return Err(
@@ -2546,10 +2649,19 @@ fn run_deleted_workdir_scan(container_id: &str, max_lines: u64) -> Result<String
     });
     // The reader join is bounded like the wait: a grandchild
     // holding the pipe past the child's exit must not wedge
-    // the watchdog. On expiry the reader detaches and the
-    // scan reads as a failure.
-    let join_reader = |rx: &std::sync::mpsc::Receiver<(std::io::Result<usize>, Vec<u8>)>| {
-        rx.recv_timeout(PIPE_READER_GRACE).ok()
+    // the watchdog. On expiry the child's process group is
+    // killed so the pipe closes and the reader returns its
+    // slot instead of detaching for the pipe's lifetime,
+    // and the scan reads as a failure if it still has not
+    // delivered after one more grace.
+    let join_reader = |rx: &std::sync::mpsc::Receiver<(std::io::Result<usize>, Vec<u8>)>| match rx
+        .recv_timeout(PIPE_READER_GRACE)
+    {
+        Ok(delivered) => Some(delivered),
+        Err(_) => {
+            kill_process_group(pid);
+            rx.recv_timeout(PIPE_READER_GRACE).ok()
+        }
     };
     let deadline = std::time::Instant::now() + WORKDIR_SCAN_TIMEOUT;
     let status = loop {
@@ -2559,6 +2671,7 @@ fn run_deleted_workdir_scan(container_id: &str, max_lines: u64) -> Result<String
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             Ok(None) => {
+                kill_process_group(pid);
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = join_reader(&reader_rx);
@@ -2567,6 +2680,7 @@ fn run_deleted_workdir_scan(container_id: &str, max_lines: u64) -> Result<String
                 ));
             }
             Err(e) => {
+                kill_process_group(pid);
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = join_reader(&reader_rx);

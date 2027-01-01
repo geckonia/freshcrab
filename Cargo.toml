@@ -43,10 +43,8 @@ test-clock = []
 # Test doubles (src/test_support.rs, http::FakeHttpClient):
 # enabled only by dev-dependencies (this package and
 # freshcrab-ui); no shipped binary enables it, so the fakes
-# are absent from the production library. rustix/process is
-# enabled only here: its sole user is the test-temp sweep
-# pid probe in src/test_support.rs.
-test-support = ["rustix/process"]
+# are absent from the production library.
+test-support = []
 
 [dependencies]
 # Scratch checkout dirs for the stage-7b follow-up write
@@ -116,9 +114,10 @@ libc = "0.2"
 # (src/handover.rs): the crate forbids `unsafe` code, so the raw
 # libc calls are out and rustix is what buys `openat`/`O_NOFOLLOW`
 # without them. Already in the lock via tempfile, so this adds no
-# new transitive dependency. The `process` feature (the
-# test-temp sweep pid probe) is enabled only by test-support.
-rustix = { version = "1", features = ["fs"] }
+# new transitive dependency. The `process` feature buys the
+# process-group kill that reclaims bounded pipe readers
+# (src/live_executor.rs) and the test-temp sweep pid probe.
+rustix = { version = "1", features = ["fs", "process"] }
 # RFC 3339 timestamps (GitHub `published_at`): time's parser replaces
 # the hand-rolled parser in src/version.rs, and the status view
 # formats cycle times with it. Default features are off; only

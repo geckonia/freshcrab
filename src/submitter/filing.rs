@@ -2875,6 +2875,12 @@ pub(crate) fn malformed_filing_reason(
             entry.package
         ));
     }
+    if filing.description.trim().is_empty() {
+        return Some(format!(
+            "pending filing for {} names no description",
+            entry.package
+        ));
+    }
     if filing.kind.as_str() == "maintenance-gitea" {
         let head_ok = filing
             .gitea_head
@@ -2890,6 +2896,16 @@ pub(crate) fn malformed_filing_reason(
         if filing.gitea_repo.is_none() {
             return Some(format!(
                 "maintenance-gitea filing for {} names no repo",
+                entry.package
+            ));
+        }
+        if filing
+            .gitea_title
+            .as_deref()
+            .is_none_or(|title| title.trim().is_empty())
+        {
+            return Some(format!(
+                "maintenance-gitea filing for {} names no title",
                 entry.package
             ));
         }

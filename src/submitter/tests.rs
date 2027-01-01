@@ -4787,6 +4787,21 @@ fn malformed_gitea_head_empty_login_or_branch_is_malformed() {
     // does not refuse it; the proof chain judges it.
     let obs = maintenance_obs_filing("tree".to_string());
     assert_eq!(malformed_filing_reason(&entry, &obs), None);
+    // An emptied filing is malformed, never filable: no
+    // description, or a Gitea title present but empty,
+    // must not post an empty SR/PR.
+    let mut emptied = maintenance_gitea_filing("tree".to_string());
+    emptied.description.clear();
+    assert!(
+        malformed_filing_reason(&entry, &emptied).is_some(),
+        "empty description must be malformed"
+    );
+    let mut titleless = maintenance_gitea_filing("tree".to_string());
+    titleless.gitea_title = Some(String::new());
+    assert!(
+        malformed_filing_reason(&entry, &titleless).is_some(),
+        "empty gitea title must be malformed"
+    );
     let mut unknown = maintenance_gitea_filing("tree".to_string());
     unknown.kind = "frobnicate".to_string();
     let reason = malformed_filing_reason(&entry, &unknown).expect("unknown kind must be malformed");

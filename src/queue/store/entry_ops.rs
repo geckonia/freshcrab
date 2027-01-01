@@ -1471,17 +1471,6 @@ pub(crate) fn carry_lock_intent(kept: &mut QueueEntry, dropped: &QueueEntry) {
     carry_compaction_filing_state(kept, dropped);
 }
 
-fn scrub_embargoed_pending(pending: &mut PendingFiling) {
-    // The filing text may name the embargoed CVE/detail the
-    // cves list no longer carries: scrub it with the list.
-    pending.cves.clear();
-    pending.description.clear();
-    pending.changes_entry.clear();
-    if let Some(title) = &mut pending.gitea_title {
-        title.clear();
-    }
-}
-
 /// Merge a duplicate row's claim lock onto the kept row.
 /// Returns true on conflict: locks differing in holder, run
 /// identity, step or recorded progress escalate instead of
@@ -1525,25 +1514,34 @@ pub(crate) fn merge_duplicate_lock(
 
 /// Carry the dropped duplicate's embargo, filing, escalation
 /// and batch state onto the kept entry. The embargo unions
-/// toward safe: either half embargoed holds the kept entry
-/// and strips CVE detail, whatever the kept half recorded.
-/// Filing state carries when the kept entry has none; a
-/// conflict (two different filed SRs, a pending filing beside
-/// a filed SR, two different pending filings, two batch
-/// stamps) escalates instead of choosing a winner, and the
-/// pending filing clears like any escalation, so the
-/// submitter cannot file past the conflict. An escalation on
-/// either half parks the kept entry unless it is done.
+/// toward safe: either half embargoed holds the kept entry,
+/// strips CVE detail and drops any pending filing whole —
+/// an emptied filing kept standing would file an empty SR
+/// description or PR title at disclosure, so the filing is
+/// rebuilt after disclosure instead, like the embargo
+/// transition in `add`. Filing and batch state carry only
+/// between rows of the same upstream version: duplicates
+/// group by identity without version, and a stale row's
+/// SR, filed/declined record, pending filing or batch stamp
+/// belongs to its version, never donated to a newer row.
+/// Within a version, filing state carries when the kept
+/// entry has none; a conflict (two different filed SRs, a
+/// pending filing beside a filed SR for the same version,
+/// two different pending filings, two batch stamps)
+/// escalates instead of choosing a winner, and the pending
+/// filing clears like any escalation, so the submitter
+/// cannot file past the conflict. An escalation on either
+/// half parks the kept entry unless it is done.
 fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
     if dropped.embargoed {
         kept.embargoed = true;
     }
     if kept.embargoed {
         kept.cves.clear();
-        if let Some(pending) = &mut kept.pending_filing {
-            scrub_embargoed_pending(pending);
-        }
+        kept.pending_filing = None;
     }
+    let same_version =
+        compare_evr(&kept.upstream_version, &dropped.upstream_version) == Ordering::Equal;
     let mut conflict: Option<&str> = None;
     // The dropped row's claim lock, journal and gate stamps
     // carry like its filing state: a lock only the dropped
@@ -1565,104 +1563,155 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
         let overflow = kept.events.len() - QUEUE_EVENT_JOURNAL_CAP;
         kept.events.drain(..overflow);
     }
-    match (&kept.gate_stamp, &dropped.gate_stamp) {
-        (None, Some(stamp)) => kept.gate_stamp = Some(stamp.clone()),
-        (Some(kept_stamp), Some(dropped_stamp)) if kept_stamp != dropped_stamp => {
-            conflict = Some("duplicate queue entries carry different gate stamps");
-        }
-        _ => {}
-    }
-    match (&kept.ocr_verdict, &dropped.ocr_verdict) {
-        (None, Some(verdict)) => kept.ocr_verdict = Some(verdict.clone()),
-        (Some(kept_verdict), Some(dropped_verdict)) if kept_verdict != dropped_verdict => {
-            conflict = Some("duplicate queue entries carry different OCR verdicts");
-        }
-        _ => {}
-    }
-    match (&kept.blocked_ocr, &dropped.blocked_ocr) {
-        (None, Some(blocked)) => kept.blocked_ocr = Some(blocked.clone()),
-        (Some(kept_blocked), Some(dropped_blocked)) if kept_blocked != dropped_blocked => {
-            conflict = Some("duplicate queue entries carry different blocked OCR summaries");
-        }
-        _ => {}
-    }
-    match (&kept.handoff_decision, &dropped.handoff_decision) {
-        (None, Some(decision)) => kept.handoff_decision = Some(decision.clone()),
-        (Some(kept_decision), Some(dropped_decision)) if kept_decision != dropped_decision => {
-            conflict = Some("duplicate queue entries carry different handoff decisions");
-        }
-        _ => {}
-    }
-    match (&kept.batch_id, &dropped.batch_id) {
-        (None, Some(batch)) => kept.batch_id = Some(batch.clone()),
-        (Some(kept_batch), Some(dropped_batch)) if kept_batch != dropped_batch => {
-            conflict = Some("duplicate queue entries name different batches");
-        }
-        _ => {}
-    }
-    match (&kept.sr_id, &dropped.sr_id) {
-        (None, Some(sr)) => {
-            kept.sr_id = Some(sr.clone());
-            if kept.filed_at.is_none() {
-                kept.filed_at = dropped.filed_at.clone();
+    // Proof and decision state is version-bound like the
+    // filing state below: a stale row's gate/OCR stamps or
+    // handoff decision belong to its tree/version and must
+    // neither donate to nor conflict with the newer row.
+    // The claim lock and journal above are not version-bound:
+    // a live claim and append-only history carry regardless.
+    if same_version {
+        match (&kept.gate_stamp, &dropped.gate_stamp) {
+            (None, Some(stamp)) => kept.gate_stamp = Some(stamp.clone()),
+            (Some(kept_stamp), Some(dropped_stamp)) if kept_stamp != dropped_stamp => {
+                conflict = Some("duplicate queue entries carry different gate stamps");
             }
+            _ => {}
         }
-        (Some(kept_sr), Some(dropped_sr)) if kept_sr != dropped_sr => {
-            conflict = Some("duplicate queue entries name different filed submit requests");
-        }
-        _ => {}
-    }
-    match (&kept.filed_filing, &dropped.filed_filing) {
-        (None, Some(filed)) => kept.filed_filing = Some(filed.clone()),
-        (Some(kept_filed), Some(dropped_filed)) if kept_filed != dropped_filed => {
-            conflict = Some("duplicate queue entries name different filed submit requests");
-        }
-        _ => {}
-    }
-    match (&kept.declined_filing, &dropped.declined_filing) {
-        (None, Some(declined)) => kept.declined_filing = Some(declined.clone()),
-        (Some(kept_declined), Some(dropped_declined)) if kept_declined != dropped_declined => {
-            conflict = Some("duplicate queue entries name different declined filings");
-        }
-        _ => {}
-    }
-    match (&kept.pending_filing, &dropped.pending_filing) {
-        (None, Some(pending)) => {
-            let mut pending = pending.clone();
-            if kept.embargoed {
-                scrub_embargoed_pending(&mut pending);
+        match (&kept.ocr_verdict, &dropped.ocr_verdict) {
+            (None, Some(verdict)) => kept.ocr_verdict = Some(verdict.clone()),
+            (Some(kept_verdict), Some(dropped_verdict)) if kept_verdict != dropped_verdict => {
+                conflict = Some("duplicate queue entries carry different OCR verdicts");
             }
-            kept.pending_filing = Some(pending);
+            _ => {}
         }
-        (Some(kept_pending), Some(dropped_pending)) if kept_pending != dropped_pending => {
-            conflict = Some("duplicate queue entries carry different pending filings");
+        match (&kept.blocked_ocr, &dropped.blocked_ocr) {
+            (None, Some(blocked)) => kept.blocked_ocr = Some(blocked.clone()),
+            (Some(kept_blocked), Some(dropped_blocked)) if kept_blocked != dropped_blocked => {
+                conflict = Some("duplicate queue entries carry different blocked OCR summaries");
+            }
+            _ => {}
         }
-        _ => {}
+        match (&kept.handoff_decision, &dropped.handoff_decision) {
+            (None, Some(decision)) => kept.handoff_decision = Some(decision.clone()),
+            (Some(kept_decision), Some(dropped_decision)) if kept_decision != dropped_decision => {
+                conflict = Some("duplicate queue entries carry different handoff decisions");
+            }
+            _ => {}
+        }
+
+        match (&kept.batch_id, &dropped.batch_id) {
+            (None, Some(batch)) => kept.batch_id = Some(batch.clone()),
+            (Some(kept_batch), Some(dropped_batch)) if kept_batch != dropped_batch => {
+                conflict = Some("duplicate queue entries name different batches");
+            }
+            _ => {}
+        }
+        match (&kept.sr_id, &dropped.sr_id) {
+            (None, Some(sr)) => {
+                kept.sr_id = Some(sr.clone());
+                if kept.filed_at.is_none() {
+                    kept.filed_at = dropped.filed_at.clone();
+                }
+            }
+            (Some(kept_sr), Some(dropped_sr)) if kept_sr != dropped_sr => {
+                conflict = Some("duplicate queue entries name different filed submit requests");
+            }
+            _ => {}
+        }
+        // Filed/declined evidence proves only its own
+        // version: a record for another version neither
+        // carries nor conflicts, and a record proving this
+        // version replaces older evidence the kept row
+        // retained through refresh.
+        let proves =
+            |version: &str| compare_evr(version, &kept.upstream_version) == Ordering::Equal;
+        match (&kept.filed_filing, &dropped.filed_filing) {
+            (None, Some(filed)) if proves(&filed.upstream_version) => {
+                kept.filed_filing = Some(filed.clone())
+            }
+            (Some(kept_filed), Some(filed))
+                if proves(&filed.upstream_version) && !proves(&kept_filed.upstream_version) =>
+            {
+                kept.filed_filing = Some(filed.clone())
+            }
+            (Some(kept_filed), Some(dropped_filed))
+                if kept_filed != dropped_filed
+                    && proves(&kept_filed.upstream_version)
+                    && proves(&dropped_filed.upstream_version) =>
+            {
+                conflict = Some("duplicate queue entries name different filed submit requests");
+            }
+            _ => {}
+        }
+        match (&kept.declined_filing, &dropped.declined_filing) {
+            (None, Some(declined)) if proves(&declined.upstream_version) => {
+                kept.declined_filing = Some(declined.clone())
+            }
+            (Some(kept_declined), Some(declined))
+                if proves(&declined.upstream_version)
+                    && !proves(&kept_declined.upstream_version) =>
+            {
+                kept.declined_filing = Some(declined.clone())
+            }
+            (Some(kept_declined), Some(dropped_declined))
+                if kept_declined != dropped_declined
+                    && proves(&kept_declined.upstream_version)
+                    && proves(&dropped_declined.upstream_version) =>
+            {
+                conflict = Some("duplicate queue entries name different declined filings");
+            }
+            _ => {}
+        }
+        match (&kept.pending_filing, &dropped.pending_filing) {
+            (None, Some(pending)) => {
+                // Beside an embargo the filing drops whole,
+                // never carried as an emptied husk.
+                if !kept.embargoed {
+                    kept.pending_filing = Some(pending.clone());
+                }
+            }
+            (Some(kept_pending), Some(dropped_pending)) if kept_pending != dropped_pending => {
+                conflict = Some("duplicate queue entries carry different pending filings");
+            }
+            _ => {}
+        }
     }
-    if kept.pending_filing.is_some() && (kept.sr_id.is_some() || kept.filed_filing.is_some()) {
+    // The filed evidence proves only its own version: a
+    // pending filing beside an older version's filed record
+    // is the healthy second cycle (the evidence survives
+    // refresh for decline matching), never a conflict. An
+    // `sr_id` standing beside a pending filing is same-cycle
+    // by construction — refresh clears it.
+    let filed_proves_this_version = kept.filed_filing.as_ref().is_some_and(|filed| {
+        compare_evr(&filed.upstream_version, &kept.upstream_version) == Ordering::Equal
+    });
+    if kept.pending_filing.is_some() && (kept.sr_id.is_some() || filed_proves_this_version) {
         // A filed SR beside a pending filing is the shape
         // `mark_filed` never leaves: one half filed while the
         // other still waits to file the same work.
         conflict =
             Some("duplicate queue entries carry a pending filing beside a filed submit request");
     }
-    if kept.escalation_reason.is_none() && dropped.escalation_reason.is_some() {
-        kept.escalation_reason = dropped.escalation_reason.clone();
-        kept.escalated_at = dropped.escalated_at.clone();
-        if kept.handoff.is_none() {
-            kept.handoff = dropped.handoff.clone();
+    // A stale row's escalation was for its version —
+    // refresh clears it for the new one — so it parks only
+    // a same-version kept row.
+    if same_version {
+        if kept.escalation_reason.is_none() && dropped.escalation_reason.is_some() {
+            kept.escalation_reason = dropped.escalation_reason.clone();
+            kept.escalated_at = dropped.escalated_at.clone();
+            if kept.handoff.is_none() {
+                kept.handoff = dropped.handoff.clone();
+            }
+        }
+        if kept.escalation_notified.is_none() {
+            kept.escalation_notified = dropped.escalation_notified.clone();
+        }
+        if kept.escalation_pending.is_none() {
+            kept.escalation_pending = dropped.escalation_pending.clone();
         }
     }
-    if kept.escalation_notified.is_none() {
-        kept.escalation_notified = dropped.escalation_notified.clone();
-    }
-    if kept.escalation_pending.is_none() {
-        kept.escalation_pending = dropped.escalation_pending.clone();
-    }
-    if kept.embargoed
-        && let Some(pending) = &mut kept.pending_filing
-    {
-        scrub_embargoed_pending(pending);
+    if kept.embargoed {
+        kept.pending_filing = None;
     }
     if let Some(reason) = conflict {
         if kept.escalation_reason.is_none() {
@@ -1672,7 +1721,7 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
         kept.pending_filing = None;
     }
     if kept.status != "done"
-        && (conflict.is_some() || dropped.escalation_reason.is_some())
+        && (conflict.is_some() || (same_version && dropped.escalation_reason.is_some()))
         && kept.escalation_reason.is_some()
     {
         kept.status = "escalated".to_string();
@@ -3571,15 +3620,9 @@ mod compaction_carry_tests {
         carry_lock_intent(&mut kept, &dropped);
         assert!(kept.embargoed, "embargo hold dropped in compaction");
         assert!(kept.cves.is_empty(), "embargoed entry carries CVE detail");
-        assert!(kept.pending_filing.is_some(), "pending filing dropped");
-        let scrubbed = kept.pending_filing.as_ref().unwrap();
         assert!(
-            scrubbed.cves.is_empty(),
-            "embargoed pending carries CVE ids"
-        );
-        assert!(
-            scrubbed.description.is_empty() && scrubbed.changes_entry.is_empty(),
-            "embargoed pending filing text not scrubbed"
+            kept.pending_filing.is_none(),
+            "embargoed pending filing kept as an emptied husk"
         );
         assert_eq!(kept.batch_id.as_deref(), Some("batch-1"));
         // An escalated duplicate parks the kept entry and
@@ -3643,6 +3686,58 @@ mod compaction_carry_tests {
         assert_eq!(kept.sr_id.as_deref(), Some("222"));
         assert_eq!(kept.filed_at.as_deref(), Some("1000"));
         assert!(kept.filed_filing.is_some());
+    }
+
+    #[test]
+    fn compaction_stale_version_filing_state_does_not_donate() {
+        // Duplicates group by identity without version: a
+        // stale row's filed/declined/batch state belongs to
+        // its version and must not land on the newer row,
+        // and a healthy second-cycle pending filing beside
+        // the kept row's older filed evidence (which
+        // survives refresh for decline matching) is no
+        // conflict.
+        let mut kept = entry();
+        kept.upstream_version = "2.1".to_string();
+        kept.pending_filing = Some(pending());
+        kept.filed_filing = Some(FiledFiling {
+            instance: "default".to_string(),
+            sr_id: "111".to_string(),
+            package: "foo".to_string(),
+            upstream_version: "2.0".to_string(),
+        });
+        let mut dropped = entry();
+        dropped.sr_id = Some("222".to_string());
+        dropped.filed_at = Some("1000".to_string());
+        dropped.batch_id = Some("batch-old".to_string());
+        dropped.filed_filing = Some(FiledFiling {
+            instance: "default".to_string(),
+            sr_id: "222".to_string(),
+            package: "foo".to_string(),
+            upstream_version: "2.0".to_string(),
+        });
+        dropped.declined_filing = Some(DeclinedFiling {
+            sr_id: "222".to_string(),
+            decliner: "reviewer".to_string(),
+            comment: "no".to_string(),
+            upstream_version: "2.0".to_string(),
+        });
+        carry_lock_intent(&mut kept, &dropped);
+        assert_eq!(kept.sr_id, None, "stale SR id donated");
+        assert_eq!(kept.filed_at, None, "stale filed-at donated");
+        assert_eq!(kept.batch_id, None, "stale batch stamp donated");
+        assert_eq!(
+            kept.filed_filing.as_ref().map(|f| f.sr_id.as_str()),
+            Some("111"),
+            "stale filed evidence replaced the kept row's"
+        );
+        assert!(kept.declined_filing.is_none(), "stale decline donated");
+        assert!(
+            kept.pending_filing.is_some(),
+            "second-cycle pending filing cleared as a conflict"
+        );
+        assert_ne!(kept.status, "escalated");
+        assert!(kept.escalation_reason.is_none());
     }
 
     #[test]

@@ -478,17 +478,26 @@ pub fn classify_failure(
             .windows(2)
             .any(|pair| pair[0] == first && pair[1] == second)
     };
+    let is_status_code = |token: &str| matches!(token, "429" | "502" | "503");
+    let is_version_token =
+        |token: &str| !token.is_empty() && token.chars().all(|c| c.is_ascii_digit());
     let status_code = tokens.windows(2).any(|pair| {
-        matches!(pair[0].as_str(), "http" | "status" | "error" | "code")
-            && matches!(pair[1].as_str(), "429" | "502" | "503")
+        matches!(
+            pair[0].as_str(),
+            "http" | "status" | "error" | "code" | "returned" | "response"
+        ) && is_status_code(&pair[1])
+    }) || tokens.windows(3).any(|window| {
+        // `HTTP/2 503` tokenizes to http/2/503: one version
+        // token sits between the protocol word and the code.
+        window[0] == "http" && is_version_token(&window[1]) && is_status_code(&window[2])
     }) || tokens.windows(4).any(|window| {
-        // `HTTP/1.1 503` tokenizes to http/1/1/503: the
+        // `HTTP/1.1 503` tokenizes to http/1/1/503: two
         // version tokens sit between the protocol word and
-        // the code, so the pair check above misses it.
+        // the code, so the checks above miss it.
         window[0] == "http"
-            && window[1].chars().all(|c| c.is_ascii_digit())
-            && window[2].chars().all(|c| c.is_ascii_digit())
-            && matches!(window[3].as_str(), "429" | "502" | "503")
+            && is_version_token(&window[1])
+            && is_version_token(&window[2])
+            && is_status_code(&window[3])
     });
     let transient_reason = has_token("network")
         || has_token("transport")
@@ -2249,6 +2258,10 @@ mod tests {
             "request timed out",
             "HTTP 503 from the forge",
             "HTTP/1.1 503 Service Unavailable",
+            "HTTP/2 503 Service Unavailable",
+            "HTTP/3 429 Too Many Requests",
+            "the forge returned 503",
+            "response 502 from the forge",
             "connection error",
             "connection-error from the forge",
             "spawn failed: no container runtime",
