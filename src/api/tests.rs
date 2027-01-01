@@ -8829,7 +8829,7 @@ fn spend_pages_count_full_filtered_totals_before_slicing() {
         "th, td { text-align: right;",
     ] {
         assert!(
-            super::theme::css_normalized(&html).contains(&super::theme::css_normalized(rule)),
+            super::theme::rule_present(&html, rule),
             "spend sheet must carry {rule}"
         );
     }
