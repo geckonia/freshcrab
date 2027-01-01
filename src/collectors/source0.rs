@@ -301,6 +301,7 @@ fn parse_crates_name(url: &ParsedUrl) -> Option<String> {
     let end = rest.find('/').unwrap_or(rest.len());
     let name = percent_decode(&rest[..end]);
     if name.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+        && name.ends_with(|ch: char| ch.is_ascii_alphanumeric())
         && crate::validate::is_forge_segment(&name, false)
     {
         return Some(name);
@@ -345,6 +346,7 @@ fn parse_pypi_name(url: &ParsedUrl) -> Option<String> {
         if let Some(name) = segments.next() {
             let name = percent_decode(name);
             if name.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+                && name.ends_with(|ch: char| ch.is_ascii_alphanumeric())
                 && crate::validate::is_forge_segment(&name, false)
             {
                 return Some(name);
@@ -420,6 +422,7 @@ fn parse_pypi_name(url: &ParsedUrl) -> Option<String> {
             let end = rest.find('/').unwrap_or(rest.len());
             let name = percent_decode(&rest[..end]);
             if name.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+                && name.ends_with(|ch: char| ch.is_ascii_alphanumeric())
                 && crate::validate::is_forge_segment(&name, false)
             {
                 return Some(name);
@@ -2136,6 +2139,14 @@ mod tests {
             // foo- is not a valid project name: a name must
             // end alphanumeric too.
             "https://files.pythonhosted.org/packages/ab/cd/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/foo--1.0.tar.gz",
+            // Wheel boundary: no version in the second
+            // segment, or an empty one, names nothing.
+            "https://files.pythonhosted.org/packages/ab/cd/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/foo-bar-py3-none-any.whl",
+            "https://files.pythonhosted.org/packages/ab/cd/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/foo--1.0-py3-none-any.whl",
+            // A trailing-hyphen name names no project on
+            // the directory or project routes either.
+            "https://files.pythonhosted.org/packages/source/f/foo-/foo--1.0.tar.gz",
+            "https://pypi.org/project/foo-/",
         ] {
             assert_eq!(parse_forge_url(url), None, "{url}");
         }
