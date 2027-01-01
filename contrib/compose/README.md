@@ -447,7 +447,7 @@ passwordless: the UI discovers the bridge hairpin peers
 (gateway and own address on every bridge-shaped default route;
 `--discover-loopback-peers`, each peer logged at start
 with its interface and metric; a 192.168 host-LAN gateway
-is refused unless `FRESHCRAB_UI_LOOPBACK_DISCOVERY_ACK=1` (the shipped compose networks pin 172.31.89.0/24 and 172.31.90.0/24; the silent shapes are those two /24s, the docker default bridge 172.17.0.0/16, and the podman default 10.88.0.0/16 — overriding the compose subnets into one of those shapes attests without the ack, any other shape needs the ack or pinned peers, and a subnet collision on the host is resolved by overriding both networks together; with the ack, discovery attests gateway and own address on every default route — private/link-local IPv4, ULA/link-local IPv6 — and public addresses never attest)
+is refused unless `FRESHCRAB_UI_LOOPBACK_DISCOVERY_ACK=1` (the shipped compose networks pin 172.31.89.0/24 and 172.31.90.0/24; the silent shapes are only those two /24s — every other shape, including the docker default bridge 172.17.0.0/16 and the podman default 10.88.0.0/16, needs the ack or pinned peers, and a subnet collision on the host is resolved by overriding both networks together; with the ack, discovery attests gateway and own address on every default route — private/link-local IPv4, ULA/link-local IPv6 — and public addresses never attest)
 as the loopback-publish source,
 so a local browser needs no sign-in, while every other peer
 — the caddy profile included, whose forwarded headers void

@@ -854,7 +854,7 @@ fn browser_bearer_token_is_refused_never_forwarded() {
 }
 
 #[test]
-fn server_side_token_forwarded_on_authorized_mutations_only() {
+fn server_side_token_forwarded_on_mutations_and_api_reads() {
     let server_token = "0123456789abcdef0123456789abcdef";
     let (daemon, seen, handle) = canned_daemon(
         vec![
@@ -893,20 +893,29 @@ fn server_side_token_forwarded_on_authorized_mutations_only() {
         "token leaked in response headers: {:?}",
         response.headers
     );
-    // A read never forwards the token it does not need.
+    // An API read forwards the token: the bridge hop peer
+    // is not loopback and daemon reads require it there.
     let mut read = get("/api/queue");
     read.authorization = Some(basic_header("operator", "correct horse battery"));
     assert_eq!(server.handle(&read, remote).status, 200);
     handle.join().unwrap();
     let seen = seen.lock().unwrap();
     assert!(seen[0].starts_with("GET /api/state"), "{}", seen[0]);
-    assert!(!seen[0].contains("Authorization:"), "{}", seen[0]);
+    assert!(
+        seen[0].contains(&format!("Authorization: Bearer {server_token}")),
+        "{}",
+        seen[0]
+    );
     assert!(
         seen[1].contains(&format!("Authorization: Bearer {server_token}")),
         "{}",
         seen[1]
     );
-    assert!(!seen[2].contains("Authorization:"), "{}", seen[2]);
+    assert!(
+        seen[2].contains(&format!("Authorization: Bearer {server_token}")),
+        "{}",
+        seen[2]
+    );
     // Combined hops: the forwarded token validates only
     // against the same configured token at the daemon.
     let forwarded = seen[1]
@@ -970,8 +979,14 @@ fn server_side_token_refused_when_daemon_does_not_advertise_validation() {
             "{label}: {}",
             seen[0]
         );
-        assert!(!seen[0].contains("Authorization:"), "{label}: {}", seen[0]);
-        assert!(!seen[0].contains(server_token), "{label}: {}", seen[0]);
+        // The capability read presents the token; a daemon
+        // without it refuses that read, which the edge maps
+        // to the same named mismatch.
+        assert!(
+            seen[0].contains(&format!("Authorization: Bearer {server_token}")),
+            "{label}: {}",
+            seen[0]
+        );
     }
 }
 

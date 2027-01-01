@@ -119,6 +119,8 @@ mod server;
 use server::snapshot_entry_candidates;
 
 #[cfg(test)]
+pub(crate) use dto::read_authorized;
+#[cfg(test)]
 pub(crate) use dto::{get_for_test, watch_test_cycle};
 pub(crate) use dto::{refused_request, route_connection};
 pub use dto::{route_api, state_dto};

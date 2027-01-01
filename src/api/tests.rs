@@ -8190,6 +8190,21 @@ fn mutation_auth_loopback_or_token() {
     assert!(mutation_token_from(Some("short"), None).is_err());
     assert!(mutation_token_from(Some(token), Some("/tmp/token")).is_err());
     assert!(mutation_token_from(None, Some("/nonexistent/token")).is_err());
+    // API reads judge by the same gate: a bridge neighbour
+    // without the token reads nothing.
+    assert!(read_authorized(Some(loopback_addr()), None, Some(token)));
+    assert!(read_authorized(
+        Some(remote_addr()),
+        Some(&header),
+        Some(token)
+    ));
+    assert!(!read_authorized(Some(remote_addr()), None, Some(token)));
+    assert!(!read_authorized(Some(remote_addr()), None, None));
+    assert!(!read_authorized(
+        Some(remote_addr()),
+        Some("Bearer <redacted>"),
+        Some(token)
+    ));
 }
 
 #[test]

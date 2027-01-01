@@ -336,17 +336,17 @@ fn discovery_candidate(peer: IpAddr, ack: bool) -> bool {
             if !(addr.is_private() || addr.is_link_local()) {
                 return false;
             }
-            // Container-bridge shapes attest silently: the
-            // docker default bridge 172.17.0.0/16, the podman
-            // default 10.88.0.0/16, and the shipped compose
-            // pins 172.31.89.0/24 + 172.31.90.0/24. Every other private or
-            // link-local shape (192.168/16, 10/8 LANs,
-            // 169.254/16) is a plausible host LAN gateway
-            // and needs the explicit ack.
+            // Only the shipped compose pins attest silently:
+            // 172.31.89.0/24 + 172.31.90.0/24, networks this
+            // deployment itself creates. The generic docker
+            // 172.17.0.0/16 and podman 10.88.0.0/16 bridges
+            // prove nothing about publish scope — a port
+            // published on all host interfaces forwards LAN
+            // traffic presenting as that gateway — so they
+            // need the explicit ack like every other private
+            // or link-local shape.
             let [a, b, ..] = addr.octets();
-            ack || (a == 172 && b == 17)
-                || (a == 10 && b == 88)
-                || (a == 172 && b == 31 && matches!(addr.octets()[2], 89 | 90))
+            ack || (a == 172 && b == 31 && matches!(addr.octets()[2], 89 | 90))
         }
         IpAddr::V6(addr) => {
             // ULA and link-local both need the ack: ULA is
@@ -1816,8 +1816,12 @@ mod tests {
     #[test]
     fn discovery_candidate_refuses_lan_and_public() {
         let ip = |value: &str| value.parse::<IpAddr>().unwrap();
-        assert!(discovery_candidate(ip("172.17.0.1"), false));
-        assert!(discovery_candidate(ip("10.88.0.1"), false));
+        // Generic docker/podman bridges prove nothing
+        // about publish scope: ack required.
+        assert!(!discovery_candidate(ip("172.17.0.1"), false));
+        assert!(discovery_candidate(ip("172.17.0.1"), true));
+        assert!(!discovery_candidate(ip("10.88.0.1"), false));
+        assert!(discovery_candidate(ip("10.88.0.1"), true));
         assert!(discovery_candidate(ip("172.31.89.1"), false));
         assert!(discovery_candidate(ip("172.31.90.1"), false));
         assert!(!discovery_candidate(ip("172.31.91.1"), false));

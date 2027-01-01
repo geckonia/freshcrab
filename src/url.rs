@@ -377,6 +377,68 @@ pub fn redact_label_for_error(raw: &str) -> String {
     redact_for_error(raw, true)
 }
 
+/// Whether a bare identifier value is shaped like a
+/// credential rather than a label: a known token prefix,
+/// or 32+ characters spanning at least three of
+/// lower/upper/digit/separator with no dot (package and
+/// project labels carry dots or stay short; tokens do
+/// neither).
+fn token_shaped_label(value: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "sk-",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
+    ];
+    let lowered = value.to_ascii_lowercase();
+    if PREFIXES
+        .iter()
+        .any(|prefix| lowered.starts_with(&prefix.to_ascii_lowercase()))
+    {
+        return true;
+    }
+    // JWT shape: three base64url segments, the header
+    // segment opening with the encoded {"alg" prefix.
+    let segments: Vec<&str> = value.split('.').collect();
+    if segments.len() == 3
+        && segments[0].starts_with("eyJ")
+        && segments.iter().all(|segment| {
+            segment.len() >= 8
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+    {
+        return true;
+    }
+    if value.len() < 32 || value.contains('.') {
+        return false;
+    }
+    // Long hex carrying both digits and a-f letters is a
+    // key, not a package name.
+    if value.len() >= 32
+        && value.bytes().all(|b| b.is_ascii_hexdigit())
+        && value.bytes().any(|b| b.is_ascii_digit())
+        && value.bytes().any(|b| b.is_ascii_alphabetic())
+    {
+        return true;
+    }
+    let classes = [
+        value.chars().any(|c| c.is_ascii_lowercase()),
+        value.chars().any(|c| c.is_ascii_uppercase()),
+        value.chars().any(|c| c.is_ascii_digit()),
+        value.chars().any(|c| matches!(c, '-' | '_' | '+')),
+    ];
+    classes.iter().filter(|present| **present).count() >= 3
+}
+
 fn redact_for_error(raw: &str, bare_label: bool) -> String {
     let trimmed = raw.trim();
     // The URL parser strips embedded tab/CR/LF before the
@@ -525,6 +587,13 @@ fn redact_for_error(raw: &str, bare_label: bool) -> String {
             return "<redacted>".to_string();
         }
         if bare_label {
+            // A token-shaped bare value (credential prefix,
+            // or a long mixed-class string) pasted into an
+            // identifier field is a credential, not a label:
+            // it redacts whole instead of echoing.
+            if token_shaped_label(trimmed) {
+                return "<redacted>".to_string();
+            }
             return trimmed.to_string();
         }
         // A bare URL-field value echoes only as a known
@@ -647,6 +716,29 @@ mod tests {
         // The label helper names an identifier as written,
         // while URL/colon forms redact the same way.
         assert_eq!(redact_label_for_error("ffmpeg-4"), "ffmpeg-4");
+        // Token-shaped bare values redact whole.
+        assert_eq!(
+            redact_label_for_error("ghp_0123456789abcdefghij0123456789abcd"),
+            "<redacted>"
+        );
+        assert_eq!(
+            redact_label_for_error("Ab3dEf6hIjKlMnOpQrStUvWxYz0123456789"),
+            "<redacted>"
+        );
+        assert_eq!(
+            redact_label_for_error(
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart"
+            ),
+            "<redacted>"
+        );
+        assert_eq!(
+            redact_label_for_error("0123456789abcdef0123456789abcdef"),
+            "<redacted>"
+        );
+        assert_eq!(
+            redact_label_for_error("python311-base-devel"),
+            "python311-base-devel"
+        );
         assert_eq!(
             redact_label_for_error("https://user:SECRET@api.example/x"),
             "https://api.example"

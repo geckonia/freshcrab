@@ -1808,6 +1808,12 @@ pub fn serve_with_state(
     state: Arc<BrokerState>,
 ) -> Result<BrokerHandle, String> {
     scope.validate()?;
+    if token.trim().is_empty() {
+        return Err(
+            "worker OBS broker token is empty; refusing to serve an unauthenticated broker"
+                .to_string(),
+        );
+    }
     // The checkout, encoded project and download directories
     // are daemon-created before the container starts, so the
     // worker never gets to plant the first entry at any of
@@ -1844,9 +1850,12 @@ pub fn serve_with_state(
             socket_path.display()
         )
     })?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| format!("cannot set the worker OBS broker socket nonblocking: {e}"))?;
+    if let Err(e) = listener.set_nonblocking(true) {
+        let _ = std::fs::remove_file(&socket_path);
+        return Err(format!(
+            "cannot set the worker OBS broker socket nonblocking: {e}"
+        ));
+    }
     // Owner-only: the token is the authorization, and the socket
     // needs no wider reach than the worker's own uid. A chmod
     // failure fails the spawn closed instead of silently
@@ -1895,7 +1904,10 @@ pub fn serve_with_state(
             }
             remove_own_socket(&thread_path, bound_id);
         })
-        .map_err(|e| format!("cannot spawn the worker OBS broker thread: {e}"))?;
+        .map_err(|e| {
+            remove_own_socket(&socket_path, bound_id);
+            format!("cannot spawn the worker OBS broker thread: {e}")
+        })?;
     Ok(BrokerHandle {
         serving,
         socket_path,
@@ -1932,7 +1944,7 @@ fn handle_connection(
     // or would-block read must never run an operation.
     if stream.set_nonblocking(false).is_err()
         || stream
-            .set_read_timeout(Some(Duration::from_secs(30)))
+            .set_read_timeout(Some(Duration::from_millis(250)))
             .is_err()
         || stream
             .set_write_timeout(Some(Duration::from_secs(30)))
@@ -1940,7 +1952,7 @@ fn handle_connection(
     {
         return;
     }
-    let response = match read_request(&stream) {
+    let response = match read_request(&stream, serving, generation, started, deadline) {
         Ok(request) => {
             if !crate::digest::constant_time_eq(request.token.as_bytes(), token.as_bytes()) {
                 BrokerResponse {
@@ -2002,19 +2014,58 @@ fn handle_connection(
     }
 }
 
-fn read_request(stream: &UnixStream) -> Result<BrokerRequest, String> {
-    let mut reader = BufReader::new(stream.take(MAX_REQUEST_BYTES + 1));
-    let mut line = String::new();
-    let read = reader
-        .read_line(&mut line)
-        .map_err(|e| format!("cannot read the broker request: {e}"))?;
-    if read == 0 {
+/// Read one broker request line under the run deadline, the
+/// stop flag and the abandon generation, re-judged between
+/// bounded reads: a slow-drip peer cannot hold the single
+/// broker thread past the deadline, and an abandon during
+/// the read ends it instead of quiescing behind a read that
+/// never completes. The socket read timeout (250 ms) is the
+/// poll cadence; a timeout with no byte is not an error.
+fn read_request(
+    stream: &UnixStream,
+    serving: &BrokerServing,
+    generation: u64,
+    started: Instant,
+    deadline: Duration,
+) -> Result<BrokerRequest, String> {
+    let mut reader = stream;
+    let mut line = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if serving.stop.load(Ordering::SeqCst)
+            || serving.generation.load(Ordering::SeqCst) != generation
+            || started.elapsed() >= deadline
+        {
+            return Err(
+                "broker token expired or broker stopped before the operation started".to_string(),
+            );
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                line.extend_from_slice(&chunk[..read]);
+                if line.len() as u64 > MAX_REQUEST_BYTES {
+                    return Err("broker request exceeds the size bound".to_string());
+                }
+                if line.contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(format!("cannot read the broker request: {e}")),
+        }
+    }
+    if line.is_empty() {
         return Err("empty broker request".to_string());
     }
-    if line.len() as u64 > MAX_REQUEST_BYTES {
-        return Err("broker request exceeds the size bound".to_string());
-    }
-    serde_json::from_str(&line).map_err(|e| format!("broker request does not parse: {e}"))
+    serde_json::from_slice(&line).map_err(|e| format!("broker request does not parse: {e}"))
 }
 
 /// Call the broker from the worker: one operation per
@@ -2036,6 +2087,9 @@ pub fn call(op: &BrokerOp) -> Result<serde_json::Value, String> {
 /// Call the broker at an explicit socket with an explicit
 /// token: the client seam tests drive.
 pub fn call_at(socket: &Path, token: &str, op: &BrokerOp) -> Result<serde_json::Value, String> {
+    if token.trim().is_empty() {
+        return Err("scoped broker credential is empty; refusing to call the broker".to_string());
+    }
     let mut stream = UnixStream::connect(socket).map_err(|e| {
         format!(
             "cannot reach the worker OBS broker at {}: {e}; the daemon broker is gone (restart or run end), so OBS operations fail closed",
@@ -2663,6 +2717,26 @@ fn allowed_git_config_key(key: &str) -> bool {
         || (key.starts_with("branch.") && (key.ends_with(".remote") || key.ends_with(".merge")))
 }
 
+/// The config allowlist alone, judged before any geectl
+/// entry point touches the worker-writable checkout:
+/// `open_for` runs daemon-side git, and a config naming a
+/// filter/diff driver or proxy must refuse before that,
+/// not after. The destination binding re-judges the same
+/// entries through here, so the two cannot drift.
+fn verify_git_config_allowlist(entries: &[(String, String)]) -> Result<(), String> {
+    for (key, value) in entries {
+        if !allowed_git_config_key(key) {
+            return Err(format!(
+                "checkout git config carries {key}, which the broker does not allow in a checkout it commits from; refusing"
+            ));
+        }
+        if key == "core.bare" && value.eq_ignore_ascii_case("true") {
+            return Err("checkout git config is bare; refusing to commit".to_string());
+        }
+    }
+    Ok(())
+}
+
 /// Bind a checkout's git config to the server-derived
 /// destination before a daemon-side commit. For a git-backed
 /// package the only remote is `origin`, its fetch and push
@@ -2684,16 +2758,7 @@ fn verify_git_destination(
     current_branch: Option<&str>,
     expected_scmsync: Option<&str>,
 ) -> Result<(), String> {
-    for (key, value) in entries {
-        if !allowed_git_config_key(key) {
-            return Err(format!(
-                "checkout git config carries {key}, which the broker does not allow in a checkout it commits from; refusing"
-            ));
-        }
-        if key == "core.bare" && value.eq_ignore_ascii_case("true") {
-            return Err("checkout git config is bare; refusing to commit".to_string());
-        }
-    }
+    verify_git_config_allowlist(entries)?;
     let values = |wanted: &str| -> Vec<&str> {
         entries
             .iter()
@@ -2778,7 +2843,12 @@ fn verify_git_destination(
 /// git would follow out of the workdir: a `commondir`/`gitdir`
 /// pointer, an object alternates file (host objects pulled
 /// into the commit), or any symlink under `.git`. The walk is
-/// bounded; a package checkout's `.git` is small.
+/// bounded; a package checkout's `.git` is small. Hooks are
+/// not refused here: a legitimate checkout carries the
+/// operator template's hooks, and every daemon git
+/// invocation pins `core.hooksPath=/dev/null` (the config
+/// allowlist refuses a planted hooksPath before geectl runs),
+/// so a planted hook never executes daemon-side.
 fn verify_git_dir(checkout: &Path) -> Result<(), String> {
     let git_dir = checkout.join(".git");
     for pointer in ["commondir", "gitdir"] {
@@ -3157,6 +3227,13 @@ impl GeectlBrokerOps {
                 verify_contained_dir(&self.workdir_host, &path)?;
                 verify_contained_dir(&self.workdir_host, &path.join(".git"))?;
                 verify_git_dir(&path)?;
+                // Config allowlist before open_for: geectl's
+                // git does not neutralize config-defined
+                // filter/diff drivers or proxy settings, so a
+                // planted executable surface refuses before
+                // any daemon-side git runs over the checkout.
+                let entries = git_config_entries(&path)?;
+                verify_git_config_allowlist(&entries)?;
                 let mut wc = geectl::working_copy::open_for(client.as_obs(), &path)
                     .map_err(|e| note_obs_auth(auth_failed, e))?;
                 if wc.project != branch || wc.package != package {
@@ -3203,7 +3280,6 @@ impl GeectlBrokerOps {
                             .to_string(),
                     );
                 }
-                let entries = git_config_entries(&path)?;
                 let current_branch = match &expected_scmsync {
                     Some(_) => Some(git_current_branch(&path)?),
                     None => None,
@@ -3225,6 +3301,24 @@ impl GeectlBrokerOps {
                     url: t.url.as_str(),
                     ssh_key: t.ssh_key.as_deref(),
                 });
+                // The checkout stayed worker-writable through
+                // the network window: re-read and re-judge
+                // config and branch immediately before
+                // daemon-side git runs.
+                verify_contained_dir(&self.workdir_host, &path)?;
+                verify_contained_dir(&self.workdir_host, &path.join(".git"))?;
+                verify_git_dir(&path)?;
+                let fresh_entries = git_config_entries(&path)?;
+                verify_git_config_allowlist(&fresh_entries)?;
+                let fresh_branch = match &expected_scmsync {
+                    Some(_) => Some(git_current_branch(&path)?),
+                    None => None,
+                };
+                verify_git_destination(
+                    &fresh_entries,
+                    fresh_branch.as_deref(),
+                    expected_scmsync.as_deref(),
+                )?;
                 let report = geectl::working_copy::commit(
                     &mut wc,
                     Some(client.as_obs()),
