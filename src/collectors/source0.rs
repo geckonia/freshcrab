@@ -300,8 +300,9 @@ fn parse_crates_name(url: &ParsedUrl) -> Option<String> {
     };
     let end = rest.find('/').unwrap_or(rest.len());
     let name = percent_decode(&rest[..end]);
+    // Cargo names may end in `-` or `_`, unlike PyPI
+    // project names: only the opening character binds.
     if name.starts_with(|ch: char| ch.is_ascii_alphanumeric())
-        && name.ends_with(|ch: char| ch.is_ascii_alphanumeric())
         && crate::validate::is_forge_segment(&name, false)
     {
         return Some(name);
