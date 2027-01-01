@@ -4125,19 +4125,6 @@ fn confirm_archived_handover(
     })
 }
 
-/// Move a collected handover at `live` into the `done/`
-/// archive beside it, by atomic rename on the same
-/// filesystem. The archive dir must be a real directory — a
-/// symlink or file standing there refuses and leaves the
-/// collected file in place, never archiving through a link
-/// out of the handover dir. An archive already standing at
-/// the target refuses too: the rename must not clobber the
-/// audit record of an earlier collect. The moved file is read
-/// back against the collected bytes the caller validated: a
-/// watcher transition landing between that validation and
-/// the rename is caught after the fact and put back, so the
-/// terminal state it moved to stands at the live path instead
-/// of being archived as collected.
 /// The (device, inode) identity of the file at `path`, when
 /// it can be read: the proof a rollback removes only the
 /// file it linked. `None` off Unix or when unreadable —
@@ -4180,6 +4167,21 @@ fn archive_link_finish(live_gone: bool, archived_is_linked: bool) -> ArchiveLink
     }
 }
 
+/// Move a collected handover at `live` into the `done/`
+/// archive beside it, by hard link on the same filesystem
+/// followed by removing the live name. The archive dir must
+/// be a real directory — a symlink or file standing there
+/// refuses and leaves the collected file in place, never
+/// archiving through a link out of the handover dir. An
+/// archive already standing at the target refuses too
+/// (unless it is the same inode: the link-then-remove
+/// crash window replay finishes): the link must not
+/// clobber the audit record of an earlier collect. The
+/// moved file is read back against the collected bytes the
+/// caller validated: a watcher transition landing between
+/// that validation and the link is caught after the fact
+/// and put back, so the terminal state it moved to stands
+/// at the live path instead of being archived as collected.
 fn archive_collected_handover(
     live: &Path,
     expected_text: &str,
@@ -4337,8 +4339,17 @@ fn archive_collected_handover(
                 // this call made (proven still standing at
                 // the archive name) and leave the fresh
                 // record standing.
-                let _ = std::fs::remove_file(&archived);
-                return Ok(MarkCollectedOutcome::NotCompleted);
+                std::fs::remove_file(&archived).map_err(|e| {
+                    format!(
+                        "cannot roll back archived handover file {}: {e}",
+                        archived.display()
+                    )
+                })?;
+                return if sync_archive_dirs(live, &archived) {
+                    Ok(MarkCollectedOutcome::NotCompleted)
+                } else {
+                    Err("handover directory sync failed".into())
+                };
             }
             ArchiveLinkFinish::LeaveForTriage => {
                 return Err(format!(
