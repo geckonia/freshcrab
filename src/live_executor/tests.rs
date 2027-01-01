@@ -735,6 +735,54 @@ fn workdir_usage_unreadable_subdir_breaches() {
 }
 
 #[test]
+fn workdir_usage_refuses_a_symlinked_root() {
+    // The root swapped for a symlink must not walk the
+    // target tree as the workdir.
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let outside = crate::test_support::test_tempdir().unwrap();
+    std::fs::write(outside.path().join("big"), vec![7u8; 64 * 1024]).unwrap();
+    let link = dir.path().join("workdir");
+    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+    assert!(
+        measure_workdir(&link, 1 << 20, WORKDIR_MAX_ENTRIES).is_err(),
+        "symlinked workdir root measured through the link"
+    );
+}
+
+#[test]
+fn stop_orphan_container_reinspects_after_kill_and_removes_exited() {
+    struct Fake {
+        states: std::cell::RefCell<Vec<Result<ContainerState, String>>>,
+        removed: std::cell::RefCell<Vec<String>>,
+    }
+    impl ContainerInspector for Fake {
+        fn inspect(&self, _id: &str) -> Result<ContainerState, String> {
+            let mut states = self.states.borrow_mut();
+            if states.len() > 1 { states.remove(0) } else { states[0].clone() }
+        }
+        fn kill(&self, _id: &str) -> Result<(), String> { Ok(()) }
+        fn remove(&self, id: &str) -> Result<(), String> {
+            self.removed.borrow_mut().push(id.to_string());
+            Ok(())
+        }
+    }
+    // Kill reports success but the container still runs:
+    // unconfirmed, never cleared on the kill alone.
+    let fake = Fake {
+        states: std::cell::RefCell::new(vec![Ok(ContainerState::Running)]),
+        removed: std::cell::RefCell::new(Vec::new()),
+    };
+    assert!(!stop_orphan_container(&fake, "run-a", None, None, &[]));
+    // Exited orphan is removed, then confirmed.
+    let fake = Fake {
+        states: std::cell::RefCell::new(vec![Ok(ContainerState::Exited { exit_code: 0 })]),
+        removed: std::cell::RefCell::new(Vec::new()),
+    };
+    assert!(stop_orphan_container(&fake, "run-a", None, None, &[]));
+    assert_eq!(fake.removed.borrow().as_slice(), ["freshcrab-worker-run-a"]);
+}
+
+#[test]
 fn watchdog_kills_a_container_over_the_ceiling() {
     let dir = crate::test_support::test_tempdir().unwrap();
     std::fs::write(dir.path().join("big"), vec![7u8; 64 * 1024]).unwrap();
@@ -2211,6 +2259,12 @@ fn stop_orphan_container_is_backend_agnostic_and_fail_closed() {
         }
         fn kill(&self, container_id: &str) -> Result<(), String> {
             self.killed.borrow_mut().push(container_id.to_string());
+            self.state
+                .borrow_mut()
+                .insert(container_id.to_string(), Ok(ContainerState::Gone));
+            Ok(())
+        }
+        fn remove(&self, _container_id: &str) -> Result<(), String> {
             Ok(())
         }
     }
@@ -2945,4 +2999,24 @@ fn stop_spawn_other_kill_failure_reaches_stderr() {
         "stderr was: {stderr}"
     );
     assert!(stderr.contains("permission denied"), "stderr was: {stderr}");
+}
+
+#[test]
+fn bounded_output_kills_a_wedged_child_and_detaches_a_held_pipe() {
+    let mut command = std::process::Command::new("sh");
+    command.args(["-c", "sleep 30"]);
+    let started = std::time::Instant::now();
+    let err = run_bounded_output(&mut command, std::time::Duration::from_millis(200), "test op")
+        .unwrap_err();
+    assert!(err.started);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    // Child exits but a grandchild holds stdout: the reader
+    // grace bounds the return instead of the pipe lifetime.
+    let mut command = std::process::Command::new("sh");
+    command.args(["-c", "(sleep 30) & echo done"]);
+    let started = std::time::Instant::now();
+    let output = run_bounded_output(&mut command, std::time::Duration::from_secs(10), "test op")
+        .unwrap();
+    assert!(output.status.success());
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
 }
