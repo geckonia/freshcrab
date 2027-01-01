@@ -19671,6 +19671,97 @@ fn batch_run_selection_auth_latch_and_gate_hold() {
 }
 
 #[test]
+fn submitter_entry_honours_drain_clone_under_dry_run_restriction() {
+    // The production pipeline shape: a DryRun restriction
+    // published before the submitter boundary makes
+    // pipeline/gate.rs hand the submitter a drain clone
+    // (kill_switch=true) beside a token resolved from the
+    // un-cloned cycle config and the stale live dry_run.
+    // The entry must honour the clone: judging the flip
+    // from the clone resolves KillSwitch, comparing it
+    // with the restricted DryRun gate sees no flip, and an
+    // approved batch files past the restriction. The
+    // report-only clone shape binds the same way.
+    let dry = live();
+    let mut cfg = config(Some(10));
+    cfg.home_project = "home:alice".to_string();
+    for drain in ["kill_switch", "report_only"] {
+        let (mut queue, batch_id) = batch_submit_queue(false);
+        let stamp = queue
+            .batch(&batch_id)
+            .unwrap()
+            .pending_filing
+            .as_ref()
+            .unwrap()
+            .tree
+            .clone();
+        queue.batch_mut(&batch_id).unwrap().testing_approved_stamp = Some(stamp);
+        let gateway = batch_gateway();
+        let state = std::sync::Arc::new(crate::worker_broker::BrokerState::default());
+        state.tighten_gate(crate::live_gate::LiveGate::DryRun);
+        let mut drain_cfg = cfg.clone();
+        if drain == "kill_switch" {
+            drain_cfg.kill_switch = true;
+        } else {
+            drain_cfg.report_only = true;
+        }
+        let report = run_submitter_with_state(
+            &mut queue,
+            &gateway,
+            &drain_cfg,
+            None,
+            &dry,
+            crate::live_gate::MayAct::resolve(&cfg, &dry, false),
+            None,
+            Some(&state),
+        )
+        .expect("submitter run");
+        assert_eq!(report.direct_filed, 0, "{drain}: {:?}", report.outcomes);
+        assert!(
+            gateway.file_create_request_payloads.borrow().is_empty(),
+            "{drain}: nothing posts past the restriction"
+        );
+        let batch = queue.batch(&batch_id).unwrap();
+        assert!(batch.pending_filing.is_some(), "{drain}: filing stands");
+        assert!(batch.testing, "{drain}: drain hold marks the batch");
+    }
+
+    // The trust clone binds the same way: a boundary
+    // config whose updater trust tightened to human
+    // beside an agent token drains at entry, so the
+    // approved stamp cannot release under the testing
+    // hold the legs would otherwise judge from the
+    // clone itself.
+    let (mut queue, batch_id) = batch_submit_queue(false);
+    let stamp = queue
+        .batch(&batch_id)
+        .unwrap()
+        .pending_filing
+        .as_ref()
+        .unwrap()
+        .tree
+        .clone();
+    queue.batch_mut(&batch_id).unwrap().testing_approved_stamp = Some(stamp);
+    let gateway = batch_gateway();
+    let mut human_cfg = cfg.clone();
+    human_cfg.trust.updater = crate::config::TrustMode::Human;
+    let report = run_submitter_with_state(
+        &mut queue,
+        &gateway,
+        &human_cfg,
+        None,
+        &dry,
+        crate::live_gate::MayAct::resolve(&cfg, &dry, false),
+        None,
+        None,
+    )
+    .expect("submitter run");
+    assert_eq!(report.direct_filed, 0, "{:?}", report.outcomes);
+    assert!(gateway.file_create_request_payloads.borrow().is_empty());
+    assert!(queue.batch(&batch_id).unwrap().testing);
+}
+
+#[test]
 fn batch_defer_sets_retry_and_stamp_mismatch_unlocks() {
     let dry = live();
     let (mut queue, batch_id) = batch_submit_queue(false);

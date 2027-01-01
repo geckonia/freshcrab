@@ -296,6 +296,26 @@ impl MayAct {
         }
     }
 
+    /// This token tightened by a boundary config whole:
+    /// its resolved gate, its exact kill/report inputs,
+    /// and its trust, all tighten-only. The exact inputs
+    /// ride beside the resolved gate because resolution
+    /// collapses combinations the drain decision judges
+    /// differently (dry+report resolves DryRun, which
+    /// does not drain, while the report-only brake
+    /// does), so restricting by the resolved gate alone
+    /// would lose the brake whenever the boundary config
+    /// is not the config the token resolved from.
+    pub fn restrict_config(self, config: &Config, dry_run: &DryRun) -> Self {
+        MayAct {
+            kill_switch: self.kill_switch || config.kill_switch,
+            report_only: self.report_only || config.report_only,
+            ..self
+                .restrict(LiveGate::resolve(config, dry_run, self.effective_testing()))
+                .restrict_trust(config.trust)
+        }
+    }
+
     /// A filing may reach the forge without a per-entry hold
     /// decision (see [`LiveGate::may_file`]). The submitter
     /// still judges testing holds per entry: a graduated
@@ -370,14 +390,51 @@ impl MayAct {
     }
 
     /// The drain modes: collect routes outcomes but withholds
-    /// filing (see [`LiveGate::drains`]). A human updater
-    /// drains the same way whatever the gate says: pending
-    /// direct, batch, and forward filings recorded under an
-    /// earlier agent cycle hold instead of filing live, and
-    /// graduation is revoked with the hold so flipping back
-    /// cannot file them unreviewed.
+    /// filing (see [`LiveGate::drains`]). Judged on the
+    /// exact kill/report inputs beside the resolved gate:
+    /// dry-run outranks report-only in resolution but does
+    /// not drain, so a DryRun restriction tightened onto a
+    /// report-only token (or dry+report at resolve) must
+    /// not remove the brake the exact inputs engaged. A
+    /// human updater drains the same way whatever the
+    /// gate says: pending direct, batch, and forward
+    /// filings recorded under an earlier agent cycle hold
+    /// instead of filing live, and graduation is revoked
+    /// with the hold so flipping back cannot file them
+    /// unreviewed.
     pub fn drains(self) -> bool {
-        self.gate.drains() || self.trust_updater == crate::config::TrustMode::Human
+        self.gate.drains()
+            || self.kill_switch
+            || self.report_only
+            || self.trust_updater == crate::config::TrustMode::Human
+    }
+
+    /// How a drain names its cause in the log: every
+    /// exact brake that engaged, so a report-only drain
+    /// collapsed to the DryRun gate never logs as a
+    /// dry-run, and a human-trust drain beside a live
+    /// gate names the trust.
+    pub fn drain_cause(self) -> String {
+        let mut causes: Vec<&str> = Vec::new();
+        if self.kill_switch {
+            causes.push("kill-switch");
+        }
+        if self.report_only {
+            causes.push("report-only");
+        }
+        if self.gate == LiveGate::DryRun {
+            causes.push("dry-run");
+        }
+        if causes.is_empty() && self.gate.drains() {
+            causes.push(self.gate.as_str());
+        }
+        if self.trust_updater == crate::config::TrustMode::Human {
+            causes.push("trust.updater human");
+        }
+        if causes.is_empty() {
+            causes.push(self.gate.as_str());
+        }
+        causes.join(", ")
     }
 
     /// A live run for dispatch/collect purposes: dry-run
@@ -607,6 +664,59 @@ mod tests {
         assert!(MayAct::resolve(&config(true, false), &dry, false).paused_or_report_only());
         assert!(!MayAct::resolve(&config(false, false), &dry, false).paused_or_report_only());
         assert!(!MayAct::resolve(&config(false, false), &live, true).paused_or_report_only());
+        // The drain decision reads the exact inputs too:
+        // dry-run collapses dry+report to a non-draining
+        // gate, but the brake still drains, at resolve and
+        // when a DryRun restriction lands on a report-only
+        // token; dry-run alone never drains.
+        assert!(MayAct::resolve(&config(false, true), &dry, false).drains());
+        assert!(MayAct::resolve(&config(true, false), &dry, false).drains());
+        assert!(!MayAct::resolve(&config(false, false), &dry, false).drains());
+        assert!(
+            MayAct::resolve(&config(false, true), &live, false)
+                .restrict(LiveGate::DryRun)
+                .drains()
+        );
+        assert!(
+            MayAct::resolve(&config(false, false), &dry, false)
+                .restrict(LiveGate::ReportOnly)
+                .drains()
+        );
+        // Restricting by a boundary config carries its
+        // exact inputs, not only its collapsed gate:
+        // report-only beside a genuinely dry dry_run
+        // resolves DryRun, and the brake still drains on
+        // a token resolved from the un-cloned config.
+        assert!(
+            MayAct::resolve(&config(false, false), &dry, false)
+                .restrict_config(&config(false, true), &dry)
+                .drains()
+        );
+        // The drain log names every brake that engaged,
+        // including a DryRun restriction beside the
+        // human-trust cause.
+        let mut human = config(false, false);
+        human.trust.updater = crate::config::TrustMode::Human;
+        assert_eq!(
+            MayAct::resolve(&human, &live, false).drain_cause(),
+            "trust.updater human"
+        );
+        assert_eq!(
+            MayAct::resolve(&human, &live, false)
+                .restrict(LiveGate::DryRun)
+                .drain_cause(),
+            "dry-run, trust.updater human"
+        );
+        assert_eq!(
+            MayAct::resolve(&config(false, true), &live, false)
+                .restrict(LiveGate::DryRun)
+                .drain_cause(),
+            "report-only, dry-run"
+        );
+        assert_eq!(
+            MayAct::resolve(&config(true, false), &live, false).drain_cause(),
+            "kill-switch"
+        );
         // Rebuild triggering is live-only like cleanup
         // enforcement: every brake suppresses it.
         assert!(!testing.may_trigger_rebuilds());

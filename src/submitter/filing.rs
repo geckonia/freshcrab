@@ -252,34 +252,44 @@ pub(crate) fn run_submitter_with_state(
     queue.set_trust(config.trust);
     let mut report = SubmitterReport::default();
     // The one filing gate, carried in as a token by the
-    // caller and tightened by the shared broker gate: kill
-    // switch / report-only file nothing, whatever surface
-    // reached the submitter, and a flip the API published
-    // after the cycle snapshot holds filing here too (a
+    // caller and tightened by the boundary config and the
+    // shared broker gate together: kill switch /
+    // report-only file nothing, whatever surface reached
+    // the submitter, and a flip the API published after
+    // the cycle snapshot holds filing here too (a
     // Live -> Testing flip engages the testing hold via
-    // the restricted token the legs receive). Held filings
-    // stay pending (collect already marked drained runs
-    // testing-held); a flip back does not file them without
-    // the testing review. Per-entry testing holds (and
-    // graduation) are judged inside, below.
+    // the restricted token the legs receive). The config
+    // leg is load-bearing, not redundant: the pipeline
+    // hands a flipped-safe cycle a drain clone
+    // (kill_switch=true) beside a token resolved from the
+    // un-cloned cycle config, so a DryRun restriction
+    // published before this boundary tightens the token
+    // only to DryRun — not a drain gate — and without
+    // honouring the clone the legs resolve their snapshot
+    // from it (KillSwitch), compare it with the
+    // restricted DryRun gate, see no flip, and file an
+    // approved or graduated batch past the restriction
+    // on the stale live dry_run. Tightening by the
+    // config's own gate and trust here, once, binds
+    // every leg below instead of each leg re-deriving
+    // the clone. Held filings stay pending (collect
+    // already marked drained runs testing-held); a flip
+    // back does not file them without the testing
+    // review. Per-entry testing holds (and graduation)
+    // are judged inside, below.
+    let may_act = may_act.restrict_config(config, dry_run);
     let may_act = match broker_state {
         Some(state) => state.restrict_may_act(may_act),
         None => may_act,
     };
-    let gate = may_act.gate();
     if may_act.drains() {
         // Already-recorded filings/forwards get the hold now:
         // the spawn stamp is gone once collected, so without
         // this a flip back would file them unreviewed.
         let (direct, forwards) = drain_hold_and_save(queue, dry_run, filing_instance, &mut report)?;
         eprintln!(
-            "submitter: {} mode{}: nothing filed, {direct} direct + {forwards} forward(s) drain-held",
-            gate.as_str(),
-            if may_act.trust_updater() == crate::config::TrustMode::Human {
-                ", trust.updater human"
-            } else {
-                ""
-            }
+            "submitter: {} mode: nothing filed, {direct} direct + {forwards} forward(s) drain-held",
+            may_act.drain_cause()
         );
         return Ok(report);
     }
@@ -288,7 +298,11 @@ pub(crate) fn run_submitter_with_state(
     // token above was already tightened at entry, so a
     // dry-run restriction published before entry would
     // compare DryRun with itself at exit and leave the
-    // remainder unheld after an early leg error.
+    // remainder unheld after an early leg error. A drain
+    // clone never reaches here — the entry tightening
+    // above drains on its kill switch / report-only —
+    // so this snapshot is the cycle gate, never the
+    // clone's.
     let snapshot =
         crate::live_gate::LiveGate::resolve(config, dry_run, may_act.effective_testing());
     // Eligibility decisions the legs already made, carried to
@@ -1014,11 +1028,13 @@ pub(crate) fn run_batch_filings(
         // the submitter entry already tightened: a
         // dry-run restriction published before that entry
         // is not a drain gate, so the entry check lets
-        // the run through, and judging the restricted
-        // DryRun gate against itself would see no flip
-        // while the stale live dry_run beside an
-        // approved or graduated batch filed past the
-        // restriction.
+        // the run through on an un-cloned config, and
+        // judging the restricted DryRun gate against
+        // itself would see no flip while the stale live
+        // dry_run beside an approved or graduated batch
+        // filed past the restriction. The flipped-safe
+        // drain clone drains at entry instead, so this
+        // snapshot is never the clone's KillSwitch.
         let snapshot =
             crate::live_gate::LiveGate::resolve(config, dry_run, may_act.effective_testing());
         let gate_now = effective_gate(may_act, broker_state);
