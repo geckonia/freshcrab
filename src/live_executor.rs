@@ -1347,12 +1347,32 @@ pub fn stop_orphan_container(
 /// on that first read keeps the orphan record for a whole
 /// extra cycle. Only a gone or exited (then removed)
 /// container confirms; still-running or unanswerable
-/// after the retry is unconfirmed, as before.
+/// after the retry is unconfirmed, as before. The retry
+/// carries a total budget: each production inspect is
+/// itself bounded by `PODMAN_OP_TIMEOUT`, so retrying a
+/// slow (timeout-class) inspect would multiply that bound
+/// in-call; once the budget is spent no further inspect
+/// starts and the stop stays unconfirmed for the next
+/// cycle.
 fn confirm_orphan_stopped(inspector: &dyn ContainerInspector, target: &str, run_id: &str) -> bool {
+    const REINSPECT_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+    confirm_orphan_stopped_within(inspector, target, run_id, REINSPECT_BUDGET)
+}
+
+fn confirm_orphan_stopped_within(
+    inspector: &dyn ContainerInspector,
+    target: &str,
+    run_id: &str,
+    budget: std::time::Duration,
+) -> bool {
     const REINSPECT_ATTEMPTS: usize = 5;
     const REINSPECT_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+    let deadline = std::time::Instant::now() + budget;
     for attempt in 0..REINSPECT_ATTEMPTS {
         if attempt > 0 {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
             std::thread::sleep(REINSPECT_DELAY);
         }
         match inspector.inspect(target) {
@@ -1363,7 +1383,7 @@ fn confirm_orphan_stopped(inspector: &dyn ContainerInspector, target: &str, run_
             Ok(ContainerState::Running) => {}
             Err(e) if reports_missing_container(&e) => return true,
             Err(e) => {
-                if attempt + 1 == REINSPECT_ATTEMPTS {
+                if attempt + 1 == REINSPECT_ATTEMPTS || std::time::Instant::now() >= deadline {
                     eprintln!(
                         "cannot confirm orphan worker container {target} for run {run_id} stopped: {e}"
                     );

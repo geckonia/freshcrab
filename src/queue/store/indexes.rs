@@ -2107,21 +2107,15 @@ impl Queue {
             // disk row dropping whole at the overwriting save.
             let before = entry.clone();
             super::entry_ops::carry_lock_intent(entry, disk);
-            match (&entry.lock, &disk.lock) {
-                (None, Some(lock)) => entry.lock = Some(lock.clone()),
-                (Some(kept), Some(disk_lock))
-                    if (kept.locked_by != disk_lock.locked_by
-                        || kept.locked_at != disk_lock.locked_at)
-                        && entry.status != "done"
-                        && entry.escalation_reason.is_none() =>
-                {
-                    entry.escalation_reason =
-                        Some("duplicate queue entries carry different claim locks".to_string());
-                    entry.escalated_at = Some(now_iso());
-                    entry.status = "escalated".to_string();
-                    entry.pending_filing = None;
-                }
-                _ => {}
+            if super::entry_ops::merge_duplicate_lock(&mut entry.lock, &disk.lock)
+                && entry.status != "done"
+                && entry.escalation_reason.is_none()
+            {
+                entry.escalation_reason =
+                    Some("duplicate queue entries carry different claim locks".to_string());
+                entry.escalated_at = Some(now_iso());
+                entry.status = "escalated".to_string();
+                entry.pending_filing = None;
             }
             for event in &disk.events {
                 if !entry.events.contains(event) {

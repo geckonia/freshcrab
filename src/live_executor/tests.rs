@@ -802,6 +802,45 @@ fn stop_orphan_container_reinspects_after_kill_and_removes_exited() {
 }
 
 #[test]
+fn confirm_orphan_stopped_retry_is_bounded_by_total_budget() {
+    struct SlowErr {
+        calls: std::cell::RefCell<usize>,
+    }
+    impl ContainerInspector for SlowErr {
+        fn inspect(&self, _id: &str) -> Result<ContainerState, String> {
+            let mut calls = self.calls.borrow_mut();
+            *calls += 1;
+            if *calls == 1 {
+                // A timeout-class inspect: slow, then errors.
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                Err("podman inspect timed out".to_string())
+            } else {
+                Ok(ContainerState::Gone)
+            }
+        }
+        fn kill(&self, _id: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn remove(&self, _id: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let fake = SlowErr {
+        calls: std::cell::RefCell::new(0),
+    };
+    assert!(
+        !confirm_orphan_stopped_within(
+            &fake,
+            "freshcrab-worker-run-a",
+            "run-a",
+            std::time::Duration::from_millis(50),
+        ),
+        "slow inspect retried past the total budget"
+    );
+    assert_eq!(*fake.calls.borrow(), 1, "retry started after budget spent");
+}
+
+#[test]
 fn watchdog_kills_a_container_over_the_ceiling() {
     let dir = crate::test_support::test_tempdir().unwrap();
     std::fs::write(dir.path().join("big"), vec![7u8; 64 * 1024]).unwrap();
