@@ -3574,6 +3574,27 @@ fn rpmcrab_exec_judges_the_json_report_and_scrubs_the_environment() {
 
 #[cfg(unix)]
 #[test]
+fn rpmcrab_exec_retries_while_the_tool_is_text_busy() {
+    // A writer still holding the tool open refuses exec
+    // with ETXTBSY; the spawn retries briefly instead of
+    // reading the tool as unable to run on this host.
+    let report = "{\"program\":\"rpmcrab\",\"version\":\"0.4.8\",\"summary\":{\"errors\":0,\"warnings\":0,\"filtered\":0,\"exit_code\":0,\"metrics\":{\"checks_run\":10,\"checks_skipped\":0,\"packages_parsed\":2,\"specfiles_parsed\":1,\"parse_failures\":0,\"findings_error\":0,\"findings_warning\":0,\"findings_info\":0,\"findings_filtered\":0}}}";
+    let (_script_dir, program) = scripted_tool(&format!("printf '%s' '{report}'\nexit 0"));
+    let writer = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&program)
+        .expect("hold tool open for writing");
+    let closer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(writer);
+    });
+    let run = run_rpmcrab(&program, &[]).expect("report after writer closes");
+    assert_eq!(run.tool, "rpmcrab 0.4.8");
+    closer.join().expect("closer");
+}
+
+#[cfg(unix)]
+#[test]
 fn rpmcrab_exec_drains_an_oversized_report() {
     // A report past the bound is refused, but the reader
     // drains the rest of stdout: stopping at the bound
