@@ -945,10 +945,28 @@ pub(crate) fn run_batch_filings(
         {
             break;
         }
-        // A trust flip landing during the direct leg
-        // binds the batch leg at its boundary: human
-        // holds every batch filing (the exit sweep
-        // drain-holds), audit holds for approval.
+        // A drain flip landing during the direct leg
+        // binds the batch leg at its boundary exactly
+        // like direct/forward: human trust or a safe
+        // gate drain-holds everything and stops, so an
+        // approved stamp cannot file past the brake.
+        // An audit/testing flip only engages the
+        // testing hold below, where the approved stamp
+        // still releases its exact batch.
+        let gate_now = effective_gate(may_act, broker_state);
+        if boundary_flip(may_act.gate(), gate_now) == BoundaryFlip::DrainHold
+            || trust_boundary_flip(
+                config.trust.updater,
+                effective_updater_trust(config, broker_state),
+            ) == BoundaryFlip::DrainHold
+        {
+            let (direct, forwards) = drain_hold_and_save(queue, dry_run, filing_instance, report)?;
+            eprintln!(
+                "submitter: mode flipped {} at the batch boundary: {direct} direct + {forwards} forward(s) drain-held",
+                gate_now.as_str()
+            );
+            break;
+        }
         let testing = effective_gate(may_act, broker_state).holds_filing()
             || may_act.effective_testing()
             || effective_updater_trust(config, broker_state) != crate::config::TrustMode::Agent;

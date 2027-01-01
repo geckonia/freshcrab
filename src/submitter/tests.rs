@@ -19452,6 +19452,76 @@ fn batch_run_selection_auth_latch_and_gate_hold() {
     assert_eq!(report.direct_held, 1);
     assert_eq!(report.direct_filed, 0);
     assert!(gateway.file_create_request_payloads.borrow().is_empty());
+
+    // A mid-run human flip drain-holds even an
+    // approved-stamp batch: the stamp releases the
+    // testing hold, never the human brake.
+    let (mut queue, batch_id) = batch_submit_queue(false);
+    let stamp = queue
+        .batch(&batch_id)
+        .unwrap()
+        .pending_filing
+        .as_ref()
+        .unwrap()
+        .tree
+        .clone();
+    queue.batch_mut(&batch_id).unwrap().testing_approved_stamp = Some(stamp);
+    let gateway = batch_gateway();
+    let state = std::sync::Arc::new(crate::worker_broker::BrokerState::default());
+    let mut human = cfg.trust;
+    human.updater = crate::config::TrustMode::Human;
+    state.tighten(crate::live_gate::LiveGate::Live, human);
+    let mut report = SubmitterReport::default();
+    run_batch_filings(
+        &mut queue,
+        &gateway,
+        &cfg,
+        None,
+        &dry,
+        crate::live_gate::MayAct::resolve(&cfg, &dry, false),
+        Some(&state),
+        &mut report,
+        &mut ExitDecisions::default(),
+    )
+    .expect("batch run");
+    assert_eq!(report.direct_filed, 0, "{:?}", report.outcomes);
+    assert!(gateway.file_create_request_payloads.borrow().is_empty());
+    let batch = queue.batch(&batch_id).unwrap();
+    assert!(batch.pending_filing.is_some(), "the filing stands held");
+    assert!(batch.testing, "the drain hold marks the batch");
+
+    // An audit flip keeps the approved-stamp release:
+    // the exact approved batch still files.
+    let (mut queue, batch_id) = batch_submit_queue(false);
+    let stamp = queue
+        .batch(&batch_id)
+        .unwrap()
+        .pending_filing
+        .as_ref()
+        .unwrap()
+        .tree
+        .clone();
+    queue.batch_mut(&batch_id).unwrap().testing_approved_stamp = Some(stamp);
+    let gateway = batch_gateway();
+    let state = std::sync::Arc::new(crate::worker_broker::BrokerState::default());
+    let mut audit = cfg.trust;
+    audit.updater = crate::config::TrustMode::Audit;
+    state.tighten(crate::live_gate::LiveGate::Live, audit);
+    let mut report = SubmitterReport::default();
+    run_batch_filings(
+        &mut queue,
+        &gateway,
+        &cfg,
+        None,
+        &dry,
+        crate::live_gate::MayAct::resolve(&cfg, &dry, false),
+        Some(&state),
+        &mut report,
+        &mut ExitDecisions::default(),
+    )
+    .expect("batch run");
+    assert_eq!(report.direct_filed, 1, "{:?}", report.outcomes);
+    assert_eq!(gateway.file_create_request_payloads.borrow().len(), 1);
 }
 
 #[test]
