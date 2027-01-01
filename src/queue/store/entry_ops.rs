@@ -1483,17 +1483,6 @@ fn scrub_embargoed_pending(pending: &mut PendingFiling) {
     }
 }
 
-/// Carry the dropped duplicate's embargo, filing, escalation
-/// and batch state onto the kept entry. The embargo unions
-/// toward safe: either half embargoed holds the kept entry
-/// and strips CVE detail, whatever the kept half recorded.
-/// Filing state carries when the kept entry has none; a
-/// conflict (two different filed SRs, a pending filing beside
-/// a filed SR, two different pending filings, two batch
-/// stamps) escalates instead of choosing a winner, and the
-/// pending filing clears like any escalation, so the
-/// submitter cannot file past the conflict. An escalation on
-/// either half parks the kept entry unless it is done.
 /// Merge a duplicate row's claim lock onto the kept row.
 /// Returns true on conflict: locks differing in holder, run
 /// identity, step or recorded progress escalate instead of
@@ -1535,6 +1524,17 @@ pub(crate) fn merge_duplicate_lock(
     }
 }
 
+/// Carry the dropped duplicate's embargo, filing, escalation
+/// and batch state onto the kept entry. The embargo unions
+/// toward safe: either half embargoed holds the kept entry
+/// and strips CVE detail, whatever the kept half recorded.
+/// Filing state carries when the kept entry has none; a
+/// conflict (two different filed SRs, a pending filing beside
+/// a filed SR, two different pending filings, two batch
+/// stamps) escalates instead of choosing a winner, and the
+/// pending filing clears like any escalation, so the
+/// submitter cannot file past the conflict. An escalation on
+/// either half parks the kept entry unless it is done.
 fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
     if dropped.embargoed {
         kept.embargoed = true;
