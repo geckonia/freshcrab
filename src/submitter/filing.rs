@@ -375,8 +375,8 @@ pub(crate) fn run_submitter_with_state(
                 drain_hold_and_save(queue, dry_run, filing_instance, &mut report)?;
             if direct + forwards > 0 {
                 eprintln!(
-                    "submitter: mode flipped {} during the run: {direct} direct + {forwards} forward(s) drain-held at exit",
-                    gate_now.as_str()
+                    "submitter: drain flip during the run ({}): {direct} direct + {forwards} forward(s) drain-held at exit",
+                    flip_cause(gate_now, trust_now)
                 );
             }
         }
@@ -899,6 +899,23 @@ pub(crate) fn effective_updater_trust(
     }
 }
 
+/// How a boundary flip names its cause in the log: the
+/// effective gate and the effective updater trust
+/// together, so a drain caused solely by updater trust
+/// reaching human while the gate stays live never logs
+/// as a mode flip to live. Every drain/testing boundary
+/// message shares this one spelling.
+pub(crate) fn flip_cause(
+    gate_now: crate::live_gate::LiveGate,
+    trust_now: crate::config::TrustMode,
+) -> String {
+    format!(
+        "gate {}, trust.updater {}",
+        gate_now.as_str(),
+        trust_now.label()
+    )
+}
+
 /// Per-member outcome recorder for one batch filing: one
 /// outcome row per filed member, the operation counted once.
 pub(crate) type BatchOutcomes<'a> =
@@ -954,16 +971,14 @@ pub(crate) fn run_batch_filings(
         // testing hold below, where the approved stamp
         // still releases its exact batch.
         let gate_now = effective_gate(may_act, broker_state);
+        let trust_now = effective_updater_trust(config, broker_state);
         if boundary_flip(may_act.gate(), gate_now) == BoundaryFlip::DrainHold
-            || trust_boundary_flip(
-                config.trust.updater,
-                effective_updater_trust(config, broker_state),
-            ) == BoundaryFlip::DrainHold
+            || trust_boundary_flip(config.trust.updater, trust_now) == BoundaryFlip::DrainHold
         {
             let (direct, forwards) = drain_hold_and_save(queue, dry_run, filing_instance, report)?;
             eprintln!(
-                "submitter: mode flipped {} at the batch boundary: {direct} direct + {forwards} forward(s) drain-held",
-                gate_now.as_str()
+                "submitter: drain flip at the batch boundary ({}): {direct} direct + {forwards} forward(s) drain-held",
+                flip_cause(gate_now, trust_now)
             );
             break;
         }
@@ -2109,17 +2124,15 @@ pub(crate) fn run_direct_filings(
             // safe gate, reaching audit engages the
             // testing hold for this and every later
             // filing.
-            let trust_flip = trust_boundary_flip(
-                config.trust.updater,
-                effective_updater_trust(config, broker_state),
-            );
+            let trust_now = effective_updater_trust(config, broker_state);
+            let trust_flip = trust_boundary_flip(config.trust.updater, trust_now);
             match (boundary_flip(snapshot, gate_now), trust_flip) {
                 (BoundaryFlip::DrainHold, _) | (_, BoundaryFlip::DrainHold) => {
                     let (direct, forwards) =
                         drain_hold_and_save(queue, dry_run, filing_instance, report)?;
                     eprintln!(
-                        "submitter: mode flipped {} mid-loop: {direct} direct + {forwards} forward(s) drain-held",
-                        gate_now.as_str()
+                        "submitter: drain flip mid-loop ({}): {direct} direct + {forwards} forward(s) drain-held",
+                        flip_cause(gate_now, trust_now)
                     );
                     break;
                 }

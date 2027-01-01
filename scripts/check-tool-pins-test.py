@@ -75,6 +75,21 @@ check(
     is None,
 )
 check(
+    "geectl series caret 1.x minor move ok",
+    pins.geectl_series_skew("1.3.0", '[dependencies]\ngeectl = "1.2"\n')
+    is None,
+)
+check(
+    "geectl series caret major move skew",
+    pins.geectl_series_skew("2.0.0", '[dependencies]\ngeectl = "1.2"\n')
+    is not None,
+)
+check(
+    "geectl series 1.x pin against 0.x requirement skew",
+    pins.geectl_series_skew("1.3.0", '[dependencies]\ngeectl = "0.6.0"\n')
+    is not None,
+)
+check(
     "geectl series table requirement",
     pins.geectl_series_skew(
         "0.6.0", '[dependencies]\ngeectl = { version = "0.6.0" }\n'
@@ -364,6 +379,38 @@ rc, docker, *_ = run_fix(
 check(
     "cross-series check mode fails",
     rc == 1 and docker == skewed_dockerfile,
+    f"rc={rc}",
+)
+# Direct check-mode skew: the registry latest matches
+# the pinned version (rpmcrab latest likewise, so its
+# ahead pin cannot fail freshness either), so only the
+# series skew can fail the run.
+rc, docker, *_ = run_fix(
+    dict(current, geectl="0.5.11", rpmcrab="0.4.7"),
+    dockerfile=skewed_dockerfile,
+    cargo=skewed_cargo,
+    mode=(),
+)
+check(
+    "direct check-mode skew fails at latest pin",
+    rc == 1 and docker == skewed_dockerfile,
+    f"rc={rc}",
+)
+# Caret at or above 1.0 in check mode: a 1.3.0 pin at
+# registry latest satisfies a 1.2 requirement, so no
+# skew stands and the run passes.
+caret_dockerfile = DOCKERFILE.replace(
+    "ARG GEECTL_VERSION=0.4.1", "ARG GEECTL_VERSION=1.3.0"
+)
+rc, docker, *_ = run_fix(
+    dict(current, geectl="1.3.0", rpmcrab="0.4.7"),
+    dockerfile=caret_dockerfile,
+    cargo='[dependencies]\ngeectl = "1.2"\n',
+    mode=(),
+)
+check(
+    "check-mode caret 1.x pin passes",
+    rc == 0 and docker == caret_dockerfile,
     f"rc={rc}",
 )
 

@@ -746,6 +746,26 @@ impl fmt::Display for ReleaserRefusal {
 
 impl std::error::Error for ReleaserRefusal {}
 
+/// The audit reason for a refusal on the pre-execution
+/// re-read: "stale" only when a gate actually failed on
+/// the re-read (the first read passed, the moved target
+/// failed); an unjudged re-read (a forge read error, an
+/// omitted verdict) is unknown, never stale, so it
+/// carries the neutral label. Producer and
+/// validator share this one derivation, so the record
+/// the writer emits is exactly the record the reader
+/// accepts.
+fn reread_refusal_reason(refusal: &ReleaserRefusal) -> String {
+    match refusal {
+        ReleaserRefusal::GateFailed(_) => {
+            format!("stale gate verdict on re-read before execution: {refusal}")
+        }
+        _ => {
+            format!("gate verdict not proven on re-read before execution: {refusal}")
+        }
+    }
+}
+
 /// A dry-run outcome: the would-do line, and nothing
 /// written. The type carries no forge result because no
 /// forge was touched. Construction is crate-private —
@@ -1164,14 +1184,16 @@ impl AuditRecord {
                 return Err(ReleaserRefusal::Invalid(detail.clone()));
             }
             (Err(refusal), DecisionOutcome::Refused { reason }) => {
-                // The plain refusal, or the live stale
+                // The plain refusal, or the live re-read
                 // refusal: gates passed on the first read
-                // and failed the pre-execution re-read,
-                // whose verdicts the record carries.
+                // and refused the pre-execution re-read,
+                // whose verdicts the record carries. The
+                // shared derivation labels a failed
+                // re-read stale and an unjudged one
+                // neutrally, never stale.
                 *reason == refusal.to_string()
                     || (self.mode == ReleaserMode::Live
-                        && *reason
-                            == format!("stale gate verdict on re-read before execution: {refusal}"))
+                        && *reason == reread_refusal_reason(refusal))
             }
             _ => false,
         };
@@ -1866,7 +1888,7 @@ pub fn run_decision(
             // must not bind an accept the moved target
             // never judged. The audit record carries the
             // re-read verdicts, the ones the act (or the
-            // stale refusal) actually judged. The re-read
+            // re-read refusal) actually judged. The re-read
             // narrows the race to the execute call itself;
             // it cannot close it (see docs/releaser.md).
             gates = judge_gates(Some(forge), &decision);
@@ -1880,7 +1902,7 @@ pub fn run_decision(
                     },
                 },
                 Err(refusal) => DecisionOutcome::Refused {
-                    reason: format!("stale gate verdict on re-read before execution: {refusal}"),
+                    reason: reread_refusal_reason(&refusal),
                 },
             }
         }
@@ -3049,6 +3071,55 @@ mod tests {
             record.outcome
         );
         assert_eq!(forge.accept_reads.get(), 1, "dry-run reads gates once");
+        // An unjudged re-read is unknown, not stale: the
+        // forge read fails on the second read, so the
+        // audit reason carries the neutral
+        // label and the validator rejects the stale
+        // spelling for the same verdicts.
+        let mut forge = forge_with(&[("123", "review")]);
+        forge.accept_after_first = Some(
+            SUBMIT_ACCEPT_GATES
+                .iter()
+                .map(|gate| GateVerdict {
+                    gate: gate.to_string(),
+                    verdict: if *gate == "downgrade-guard" {
+                        GateVerdictKind::Unjudged
+                    } else {
+                        GateVerdictKind::Pass
+                    },
+                    detail: "forge read failed".to_string(),
+                })
+                .collect(),
+        );
+        let record = run_decision(
+            &path,
+            220,
+            ReleaserMode::Live,
+            None,
+            sample_decisions().remove(0),
+            Some(&forge),
+        )
+        .unwrap();
+        assert!(
+            matches!(&record.outcome, DecisionOutcome::Refused { reason }
+                if reason.contains("gate verdict not proven on re-read")
+                    && !reason.contains("stale")),
+            "{:?}",
+            record.outcome
+        );
+        assert!(forge.executed.borrow().is_empty(), "nothing executed");
+        let mut forged = record.clone();
+        forged.outcome = DecisionOutcome::Refused {
+            reason: format!(
+                "stale gate verdict on re-read before execution: {}",
+                ReleaserRefusal::GateUnjudged("downgrade-guard: forge read failed".to_string())
+            ),
+        };
+        assert!(
+            forged.validate().is_err(),
+            "stale label on an unjudged re-read must not validate"
+        );
+        assert_eq!(load_audit_records(&path).unwrap().len(), 3);
     }
 
     #[test]

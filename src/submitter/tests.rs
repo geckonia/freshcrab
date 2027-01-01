@@ -3155,6 +3155,36 @@ fn direct_mid_loop_drain_hold_survives_reload_without_forwards() {
 }
 
 #[test]
+fn flip_cause_names_gate_and_updater_trust() {
+    // A drain caused solely by updater trust reaching
+    // human while the gate stays live names both, so
+    // the log never reads as a mode flip to live; a
+    // gate-only drain and an audit testing flip name
+    // the trust beside the gate the same way.
+    assert_eq!(
+        flip_cause(
+            crate::live_gate::LiveGate::Live,
+            crate::config::TrustMode::Human
+        ),
+        "gate live, trust.updater human"
+    );
+    assert_eq!(
+        flip_cause(
+            crate::live_gate::LiveGate::KillSwitch,
+            crate::config::TrustMode::Agent
+        ),
+        "gate kill-switch, trust.updater agent"
+    );
+    assert_eq!(
+        flip_cause(
+            crate::live_gate::LiveGate::Live,
+            crate::config::TrustMode::Audit
+        ),
+        "gate live, trust.updater audit"
+    );
+}
+
+#[test]
 fn direct_mid_loop_trust_flip_to_human_drain_holds() {
     // A trust.updater flip to human landing while the
     // first filing files drain-holds the remaining

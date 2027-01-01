@@ -434,7 +434,7 @@ def htmx_content_ok(label, pinned, vendored, webui_text, failures):
 def geectl_series_skew(pinned, cargo_text):
     """Failure text when the worker-image geectl pin and
     the daemon's Cargo.toml geectl requirement sit in
-    different minor series, else None.
+    different Cargo caret series, else None.
 
     Registry freshness alone misses the skew window: a
     dependency series bump lands in Cargo.toml before
@@ -453,7 +453,14 @@ def geectl_series_skew(pinned, cargo_text):
         return f"geectl series skew: cannot read Cargo.toml geectl requirement: {error}"
     def series(version):
         match = re.fullmatch(r"(\d+)\.(\d+)(?:\.\d+)?", str(version).strip())
-        return match.groups() if match else None
+        if match is None:
+            return None
+        major, minor = (int(part) for part in match.groups())
+        # Cargo caret: at or above 1.0 the major series
+        # is locked (a 1.2 requirement admits 1.3); for
+        # 0.x the minor series is locked (0.5 admits no
+        # 0.6).
+        return (str(major),) if major >= 1 else (str(major), str(minor))
     pinned_series = series(pinned)
     required_series = series(requirement)
     if pinned_series is None or required_series is None:

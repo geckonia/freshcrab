@@ -2793,17 +2793,15 @@ pub(crate) fn run_forward_evaluations(
     if broker_state.is_some() {
         // The trust flip binds beside the gate flip,
         // like the direct leg.
-        let trust_flip = trust_boundary_flip(
-            config.trust.updater,
-            effective_updater_trust(config, broker_state),
-        );
+        let trust_now = effective_updater_trust(config, broker_state);
+        let trust_flip = trust_boundary_flip(config.trust.updater, trust_now);
         match (boundary_flip(snapshot, gate_now), trust_flip) {
             (BoundaryFlip::DrainHold, _) | (_, BoundaryFlip::DrainHold) => {
                 let (direct, forwards) =
                     drain_hold_and_save(queue, dry_run, filing_instance, report)?;
                 eprintln!(
-                    "submitter: mode flipped {}: {direct} direct + {forwards} forward(s) drain-held",
-                    gate_now.as_str()
+                    "submitter: drain flip ({}): {direct} direct + {forwards} forward(s) drain-held",
+                    flip_cause(gate_now, trust_now)
                 );
                 return Ok(());
             }
@@ -3138,13 +3136,11 @@ pub(crate) fn run_forward_evaluations(
         // like the direct leg and this leg's entry:
         // human drain-holds, audit partitions the
         // remaining candidates into the approval hold.
+        let trust_now = effective_updater_trust(config, broker_state);
         let flip = if broker_state.is_some() {
             match (
                 boundary_flip(snapshot, gate_now),
-                trust_boundary_flip(
-                    config.trust.updater,
-                    effective_updater_trust(config, broker_state),
-                ),
+                trust_boundary_flip(config.trust.updater, trust_now),
             ) {
                 (BoundaryFlip::DrainHold, _) | (_, BoundaryFlip::DrainHold) => {
                     BoundaryFlip::DrainHold
@@ -3160,8 +3156,8 @@ pub(crate) fn run_forward_evaluations(
         if flip == BoundaryFlip::DrainHold {
             drain_hold_and_save(queue, dry_run, filing_instance, report)?;
             eprintln!(
-                "submitter: mode flipped {} mid-loop: forward evaluations held",
-                gate_now.as_str()
+                "submitter: drain flip mid-loop ({}): forward evaluations held",
+                flip_cause(gate_now, trust_now)
             );
             break;
         }
@@ -3195,8 +3191,8 @@ pub(crate) fn run_forward_evaluations(
             testing = true;
             candidates = kept.into_iter().peekable();
             eprintln!(
-                "submitter: mode flipped {} mid-loop: forward evaluations held",
-                gate_now.as_str()
+                "submitter: testing flip mid-loop ({}): forward evaluations held",
+                flip_cause(gate_now, trust_now)
             );
             continue;
         }
