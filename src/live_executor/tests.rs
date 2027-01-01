@@ -786,6 +786,19 @@ fn stop_orphan_container_reinspects_after_kill_and_removes_exited() {
     };
     assert!(stop_orphan_container(&fake, "run-a", None, None, &[]));
     assert_eq!(fake.removed.borrow().as_slice(), ["freshcrab-worker-run-a"]);
+    // Still running on the first post-kill re-inspect,
+    // exited on the retry: the in-call retry confirms in
+    // the same stop instead of keeping the record a cycle.
+    let fake = Fake {
+        states: std::cell::RefCell::new(vec![
+            Ok(ContainerState::Running),
+            Ok(ContainerState::Running),
+            Ok(ContainerState::Exited { exit_code: 137 }),
+        ]),
+        removed: std::cell::RefCell::new(Vec::new()),
+    };
+    assert!(stop_orphan_container(&fake, "run-a", None, None, &[]));
+    assert_eq!(fake.removed.borrow().as_slice(), ["freshcrab-worker-run-a"]);
 }
 
 #[test]
@@ -1099,6 +1112,19 @@ fn deleted_scan_argv_is_the_fixed_scanner() {
     assert_eq!(argv[2], "/bin/sh");
     assert_eq!(argv[3], "-c");
     assert!(argv[4].contains("/proc/[0-9]*"), "{}", argv[4]);
+    // Scanner snapshot: the fail-closed guards the parse
+    // side relies on stand in the fixed script — a
+    // standing-but-unreadable fd/maps is UNPROVABLE, the
+    // line cap emits OVER, and END marks a complete scan.
+    for guard in [
+        "[ -L \"$fd\" ] && unprovable",
+        "exec 3<\"$proc/maps\"",
+        "echo OVER",
+        "echo UNPROVABLE",
+        "echo END",
+    ] {
+        assert!(argv[4].contains(guard), "scanner guard {guard:?} missing");
+    }
     assert_eq!(argv[5], "freshcrab-workdir-scan");
     assert_eq!(argv[6], "1000000");
     assert_eq!(argv.len(), 7);
@@ -3037,4 +3063,12 @@ fn bounded_output_kills_a_wedged_child_and_detaches_a_held_pipe() {
         "{:?}",
         started.elapsed()
     );
+    // A flooding child is capped, not buffered whole:
+    // 3 MiB of stdout keeps the 1 MiB head and drains.
+    let mut command = std::process::Command::new("sh");
+    command.args(["-c", "head -c 3145728 /dev/zero"]);
+    let output =
+        run_bounded_output(&mut command, std::time::Duration::from_secs(10), "test op").unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout.len(), MAX_BOUNDED_OUTPUT_BYTES);
 }

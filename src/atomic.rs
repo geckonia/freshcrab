@@ -261,28 +261,61 @@ pub(crate) fn atomic_write_private_with_durability(
 /// fails the link instead of being overwritten. The tmp name
 /// is removed either way; the parent directory is fsynced on
 /// success like the rename path.
+/// True when both paths name the same file (device+inode
+/// on Unix; identical bytes elsewhere): the rollback
+/// identity check, so taking a publish back never removes
+/// a replacement another writer landed meanwhile.
+pub(crate) fn same_file_identity(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match (std::fs::read(a), std::fs::read(b)) {
+            (Ok(left), Ok(right)) => left == right,
+            _ => false,
+        }
+    }
+}
+
 pub(crate) fn atomic_write_private_exclusive(path: &Path, text: &str) -> Result<(), String> {
     let tmp = write_tmp_file(path, text, ModePolicy::Private)?;
     let linked = std::fs::hard_link(&tmp, path);
-    let _ = std::fs::remove_file(&tmp);
     match linked {
         Ok(()) => {
             if sync_parent(path) {
+                let _ = std::fs::remove_file(&tmp);
                 Ok(())
             } else {
                 // The publish is not durable: take the file
                 // back rather than report a handover a power
                 // loss can silently unpublish beside a spawn
-                // that already acted on it.
-                let _ = std::fs::remove_file(path);
-                let _ = sync_parent(path);
+                // that already acted on it. Only the file
+                // this call linked goes: a replacement (or an
+                // in-place edit) landed meanwhile is another
+                // writer's state, never rollback fodder.
+                if same_file_identity(&tmp, path)
+                    && std::fs::read_to_string(path).is_ok_and(|standing| standing == text)
+                {
+                    let _ = std::fs::remove_file(path);
+                    let _ = sync_parent(path);
+                }
+                let _ = std::fs::remove_file(&tmp);
                 Err(format!(
                     "cannot write {} exclusively: directory sync failed",
                     path.display()
                 ))
             }
         }
-        Err(e) => Err(format!("cannot write {} exclusively: {e}", path.display())),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(format!("cannot write {} exclusively: {e}", path.display()))
+        }
     }
 }
 

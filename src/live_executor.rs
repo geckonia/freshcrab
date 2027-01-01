@@ -144,6 +144,47 @@ const PODMAN_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30
 /// a grandchild holding the pipe open must not extend the
 /// operation past its bound.
 const PIPE_READER_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+/// The most a bounded podman operation's stdout/stderr
+/// keeps: inspect/log/kill output is small, and a flooding
+/// child drains past the cap instead of allocating without
+/// bound in the reader thread.
+const MAX_BOUNDED_OUTPUT_BYTES: usize = 1024 * 1024;
+/// Live pipe-reader threads, bounded: a reader detached
+/// past its grace (a grandchild holding the pipe) still
+/// counts, so wedged pipes cannot accumulate threads
+/// without bound — past the cap a new reader refuses and
+/// the operation fails instead of spawning another.
+const MAX_PIPE_READER_THREADS: usize = 32;
+static PIPE_READER_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct PipeReaderGuard;
+
+impl PipeReaderGuard {
+    fn claim() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        let mut live = PIPE_READER_THREADS.load(Ordering::SeqCst);
+        loop {
+            if live >= MAX_PIPE_READER_THREADS {
+                return None;
+            }
+            match PIPE_READER_THREADS.compare_exchange_weak(
+                live,
+                live + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(current) => live = current,
+            }
+        }
+    }
+}
+
+impl Drop for PipeReaderGuard {
+    fn drop(&mut self) {
+        PIPE_READER_THREADS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 /// The brief file name inside the per-run workdir.
 pub const BRIEF_FILE: &str = "brief.md";
@@ -1006,18 +1047,36 @@ fn run_bounded_output(
         })?;
     fn spawn_reader(
         pipe: Option<impl std::io::Read + Send + 'static>,
-    ) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    ) -> std::sync::mpsc::Receiver<Option<Vec<u8>>> {
+        use std::io::Read as _;
         let (tx, rx) = std::sync::mpsc::channel();
         match pipe {
-            Some(mut pipe) => {
-                std::thread::spawn(move || {
-                    let mut buf = Vec::new();
-                    let _ = pipe.read_to_end(&mut buf);
-                    let _ = tx.send(buf);
-                });
-            }
+            Some(mut pipe) => match PipeReaderGuard::claim() {
+                Some(guard) => {
+                    std::thread::spawn(move || {
+                        let _guard = guard;
+                        // Keep the head, drain the rest: the
+                        // allocation is capped and a flooding
+                        // child never blocks on a full pipe.
+                        let mut buf = Vec::new();
+                        let _ = pipe
+                            .by_ref()
+                            .take(MAX_BOUNDED_OUTPUT_BYTES as u64)
+                            .read_to_end(&mut buf);
+                        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+                        let _ = tx.send(Some(buf));
+                    });
+                }
+                None => {
+                    // Reader-thread cap reached by detached
+                    // readers: drop the pipe (the child sees
+                    // EPIPE) and refuse, never spawn another.
+                    drop(pipe);
+                    let _ = tx.send(None);
+                }
+            },
             None => {
-                let _ = tx.send(Vec::new());
+                let _ = tx.send(Some(Vec::new()));
             }
         }
         rx
@@ -1051,9 +1110,23 @@ fn run_bounded_output(
             }
         }
     };
-    let mut captured = readers
-        .into_iter()
-        .map(|rx| rx.recv_timeout(PIPE_READER_GRACE).unwrap_or_default());
+    let mut captured = Vec::new();
+    for rx in readers {
+        match rx.recv_timeout(PIPE_READER_GRACE) {
+            Ok(Some(buf)) => captured.push(buf),
+            Ok(None) => {
+                return Err(BoundedRunError {
+                    message: format!("{what} refused: too many detached pipe readers stand"),
+                    started: true,
+                });
+            }
+            // Grace expired: the reader detaches (counted
+            // against the thread cap) and this stream
+            // reads empty, as before.
+            Err(_) => captured.push(Vec::new()),
+        }
+    }
+    let mut captured = captured.into_iter();
     Ok(std::process::Output {
         status,
         stdout: captured.next().unwrap_or_default(),
@@ -1245,31 +1318,7 @@ pub fn stop_orphan_container(
             Ok(ContainerState::Gone) => true,
             Ok(ContainerState::Exited { .. }) => remove_exited_orphan(inspector, target, run_id),
             Ok(ContainerState::Running) => match inspector.kill_force(target) {
-                Ok(()) => {
-                    // A kill that reports success is not proof
-                    // the container stopped: re-inspect, and
-                    // only a gone or exited (then removed)
-                    // container confirms.
-                    match inspector.inspect(target) {
-                        Ok(ContainerState::Gone) => true,
-                        Ok(ContainerState::Exited { .. }) => {
-                            remove_exited_orphan(inspector, target, run_id)
-                        }
-                        Ok(ContainerState::Running) => {
-                            eprintln!(
-                                "orphan worker container {target} for run {run_id} still running after kill"
-                            );
-                            false
-                        }
-                        Err(e) if reports_missing_container(&e) => true,
-                        Err(e) => {
-                            eprintln!(
-                                "cannot confirm orphan worker container {target} for run {run_id} stopped: {e}"
-                            );
-                            false
-                        }
-                    }
-                }
+                Ok(()) => confirm_orphan_stopped(inspector, target, run_id),
                 Err(e) if reports_missing_container(&e) => true,
                 Err(e) => {
                     eprintln!(
@@ -1288,6 +1337,43 @@ pub fn stop_orphan_container(
         stopped &= target_stopped;
     }
     stopped
+}
+
+/// Confirm a killed orphan actually stopped: a kill that
+/// reports success is not proof, so re-inspect — with a
+/// short in-call retry, because the container commonly
+/// reads still-running (or inspect transiently errors) for
+/// a beat after SIGKILL lands, and returning unconfirmed
+/// on that first read keeps the orphan record for a whole
+/// extra cycle. Only a gone or exited (then removed)
+/// container confirms; still-running or unanswerable
+/// after the retry is unconfirmed, as before.
+fn confirm_orphan_stopped(inspector: &dyn ContainerInspector, target: &str, run_id: &str) -> bool {
+    const REINSPECT_ATTEMPTS: usize = 5;
+    const REINSPECT_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+    for attempt in 0..REINSPECT_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(REINSPECT_DELAY);
+        }
+        match inspector.inspect(target) {
+            Ok(ContainerState::Gone) => return true,
+            Ok(ContainerState::Exited { .. }) => {
+                return remove_exited_orphan(inspector, target, run_id);
+            }
+            Ok(ContainerState::Running) => {}
+            Err(e) if reports_missing_container(&e) => return true,
+            Err(e) => {
+                if attempt + 1 == REINSPECT_ATTEMPTS {
+                    eprintln!(
+                        "cannot confirm orphan worker container {target} for run {run_id} stopped: {e}"
+                    );
+                    return false;
+                }
+            }
+        }
+    }
+    eprintln!("orphan worker container {target} for run {run_id} still running after kill");
+    false
 }
 
 /// Remove an exited orphan container so it does not stand
@@ -2418,8 +2504,16 @@ fn run_deleted_workdir_scan(container_id: &str, max_lines: u64) -> Result<String
     // One scanner line is well under 64 bytes; the byte cap
     // is the line cap at that width, plus the markers.
     let byte_cap = max_lines.saturating_add(2).saturating_mul(64);
+    let Some(reader_guard) = PipeReaderGuard::claim() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(
+            "deleted-workdir scan refused: too many detached pipe readers stand".to_string(),
+        );
+    };
     let (reader_tx, reader_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        let _guard = reader_guard;
         let mut report = Vec::new();
         let read = stdout.by_ref().take(byte_cap + 1).read_to_end(&mut report);
         let read = match read {

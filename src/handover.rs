@@ -4201,6 +4201,31 @@ fn archive_collected_handover(
     }
     match std::fs::symlink_metadata(&archived) {
         Ok(_) => {
+            // The link-then-remove crash window: a prior
+            // archive linked the collected file into done/
+            // and died before removing the live name, so
+            // both names stand with identical bytes. That
+            // replay finishes the move instead of wedging
+            // on "already stands" forever. A differing
+            // archive, or a live file that moved on, is
+            // still triage below.
+            let identical = read_bounded_handover(&archived)
+                .is_ok_and(|text| text == expected_text)
+                && read_bounded_handover(live).is_ok_and(|text| text == expected_text);
+            if identical {
+                std::fs::remove_file(live).map_err(|e| {
+                    format!(
+                        "cannot finish archiving collected handover file {} to {}: {e}",
+                        live.display(),
+                        archived.display()
+                    )
+                })?;
+                return if sync_archive_dirs(live, &archived) {
+                    Ok(MarkCollectedOutcome::Marked)
+                } else {
+                    Err("handover directory sync failed".into())
+                };
+            }
             return Err(format!(
                 "archived handover file {} already stands; collected file {} left in place",
                 archived.display(),
@@ -4228,7 +4253,11 @@ fn archive_collected_handover(
         )
     })?;
     if let Err(e) = std::fs::remove_file(live) {
-        let _ = std::fs::remove_file(&archived);
+        // Roll back only the link this call made: an
+        // archive replaced meanwhile is not ours to remove.
+        if crate::atomic::same_file_identity(live, &archived) {
+            let _ = std::fs::remove_file(&archived);
+        }
         return Err(format!(
             "cannot archive collected handover file {} to {}: {e}",
             live.display(),
