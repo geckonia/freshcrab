@@ -282,6 +282,10 @@ const CSAF_CHANGES_URL: &str = "https://ftp.suse.com/pub/projects/security/csaf-
 /// walk unboundedly. A backlog prefix past the cap reports
 /// incomplete with the watermark kept, never a silent skip.
 const MAX_DISCOVERY_DOCS_PER_SWEEP: usize = 64;
+/// Unjudgeable retries per sweep, count-bounded beside
+/// the byte bound so small unchanged documents cannot
+/// exhaust the fetched-document budget every sweep.
+const MAX_DISCOVERY_RETRIES_PER_SWEEP: usize = 8;
 const MAX_DISCOVERY_BYTES_PER_SWEEP: usize = 16 * 1024 * 1024;
 const MAX_DISCOVERY_INDEX_BYTES: usize = 32 * 1024 * 1024;
 
@@ -800,6 +804,16 @@ fn load_discovery_state(path: &Path) -> Result<DiscoveryState, String> {
         // rescans once under the refusal. With no interval
         // and no surviving cache entry the only honest
         // rewind is a full rescan.
+        let interval_oldest = state
+            .compacted
+            .iter()
+            .map(|interval| interval.after.clone())
+            .min();
+        let cache_oldest = state
+            .cache
+            .values()
+            .map(|entry| entry.changed.clone())
+            .min();
         let oldest_claimed = state
             .compacted
             .iter()
@@ -811,6 +825,24 @@ fn load_discovery_state(path: &Path) -> Result<DiscoveryState, String> {
             None
         } else {
             match (state.watermark.take(), oldest_claimed) {
+                // Only the newest record retained (oldest
+                // at or above the watermark) proves nothing
+                // about coverage below it: a completed
+                // legacy scan pruned the older segment,
+                // unjudgeable records included. Clear for
+                // a full rescan instead of keeping a
+                // watermark the older record can never
+                // re-enter under.
+                (Some(watermark), Some(_))
+                    if cache_oldest
+                        .as_deref()
+                        .is_some_and(|oldest| oldest >= watermark.as_str())
+                        && interval_oldest
+                            .as_deref()
+                            .is_none_or(|after| after >= watermark.as_str()) =>
+                {
+                    None
+                }
                 (Some(watermark), Some(oldest)) => Some(watermark.min(oldest)),
                 (Some(_), None) => None,
                 // A repaired watermark rewinds to the
@@ -1102,6 +1134,8 @@ pub fn discover(
     let mut lines = BufReader::new(reader.take((MAX_DISCOVERY_INDEX_BYTES + 1) as u64));
     let mut index_bytes = 0usize;
     let mut fetched_bytes = 0usize;
+    let mut retry_bytes = 0usize;
+    let mut retry_count = 0usize;
     let mut newest: Option<String> = None;
     let mut previous: Option<String> = None;
     let mut oldest_judged: Option<String> = None;
@@ -1235,6 +1269,33 @@ pub fn discover(
                 entry
             }
             None => {
+                // Unjudgeable retries are bounded separately:
+                // unchanged oversized documents charge the
+                // full cap on every refetch, so a few near
+                // the top would consume the whole sweep
+                // budget and later records would never be
+                // fetched. One maximum-size retry per sweep;
+                // further unjudgeable entries stay as gaps
+                // (run split, watermark held) and the scan
+                // continues past them.
+                let is_retry = state
+                    .cache
+                    .get(&path)
+                    .is_some_and(|entry| entry.changed == changed && entry.unjudgeable);
+                if is_retry
+                    && (retry_bytes >= MAX_CSAF_BYTES
+                        || retry_count >= MAX_DISCOVERY_RETRIES_PER_SWEEP)
+                {
+                    report.unjudgeable += 1;
+                    report.budget_exhausted = true;
+                    close_run_for_gap(
+                        &mut runs,
+                        &mut current_run,
+                        &mut pending_gap_above,
+                        &changed,
+                    );
+                    continue;
+                }
                 // Strict byte bound: a fetch starts only
                 // when a whole maximum-size document still
                 // fits the budget, so fetched bytes never
@@ -1288,12 +1349,18 @@ pub fn discover(
                         }
                     }
                 }
+                if is_retry {
+                    retry_count += 1;
+                }
                 report.scanned += 1;
                 let url = format!("{CSAF_VEX_BASE}/{path}");
                 report.fetched += 1;
                 match http.get_bounded(&url, MAX_CSAF_BYTES) {
                     Ok(body) => {
                         fetched_bytes += body.len();
+                        if is_retry {
+                            retry_bytes += body.len();
+                        }
                         match judge_discovery_document(&body, &cve) {
                             Ok(hits) => CacheEntry {
                                 changed: changed.clone(),
@@ -1312,6 +1379,9 @@ pub fn discover(
                         // deterministic, cached unjudgeable,
                         // charged at the cap.
                         fetched_bytes += MAX_CSAF_BYTES;
+                        if is_retry {
+                            retry_bytes += MAX_CSAF_BYTES;
+                        }
                         CacheEntry {
                             changed: changed.clone(),
                             hits: Vec::new(),
@@ -1348,12 +1418,26 @@ pub fn discover(
                 cve: cve.as_str().to_string(),
             });
         }
+        let unjudgeable = entry.unjudgeable;
         if state.cache.get(&path) != Some(&entry) {
             state.cache.insert(path, entry);
             state_dirty = true;
         }
-        extend_run(&mut current_run, &mut pending_gap_above, &changed);
-        oldest_judged = Some(changed);
+        if unjudgeable {
+            // Split the judged run at the gap: judged
+            // spans above and below stay independently
+            // compactable instead of one persistent bad
+            // record rejecting the whole span.
+            close_run_for_gap(
+                &mut runs,
+                &mut current_run,
+                &mut pending_gap_above,
+                &changed,
+            );
+        } else {
+            extend_run(&mut current_run, &mut pending_gap_above, &changed);
+            oldest_judged = Some(changed);
+        }
     }
     close_run(&mut runs, &mut current_run);
     report.hits.sort();
@@ -2140,6 +2224,53 @@ mod tests {
     }
 
     #[test]
+    fn discover_oversized_retries_do_not_starve_later_records() {
+        // Four unchanged oversized documents near the top
+        // must not consume the whole sweep budget on
+        // retries: one bounded retry, the rest stay gaps,
+        // and the judged record below them still fetches.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let state = dir.path().join("csaf.json");
+        let mut cache = String::new();
+        let mut index = String::new();
+        let big = "x".repeat(MAX_CSAF_BYTES + 1);
+        let mut http = FakeHttpClient::new();
+        for n in 0..4 {
+            let cve = 40000 + n;
+            let changed = format!("2026-12-27T00:43:3{}Z", 9 - n);
+            if n > 0 {
+                cache.push(',');
+            }
+            cache.push_str(&format!(
+                "\"2026/cve-2026-{cve}.json\":{{\"changed\":\"{changed}\",\"unjudgeable\":true,\"hits\":[]}}"
+            ));
+            index.push_str(&format!("\"2026/cve-2026-{cve}.json\",\"{changed}\"\n"));
+            http = http.with(
+                &format!(
+                    "https://ftp.suse.com/pub/projects/security/csaf-vex/2026/cve-2026-{cve}.json"
+                ),
+                &big,
+            );
+        }
+        index.push_str("\"2026/cve-2026-22222.json\",\"2026-12-27T00:43:33Z\"\n");
+        let http = http.with(CSAF_CHANGES_URL, &index).with(
+            "https://ftp.suse.com/pub/projects/security/csaf-vex/2026/cve-2026-22222.json",
+            &discovery_document("CVE-2026-22222", "foo", "known_affected"),
+        );
+        std::fs::write(
+            &state,
+            format!("{{\"version\":3,\"watermark\":null,\"cache\":{{{cache}}},\"compacted\":[]}}"),
+        )
+        .unwrap();
+        let report = discover(&http, &state, &BTreeSet::new());
+        assert_eq!(report.unjudgeable, 4, "{report:?}");
+        assert_eq!(report.fetched, 2, "{report:?}");
+        assert_eq!(report.hits.len(), 1, "{report:?}");
+        assert!(!report.complete, "{report:?}");
+        assert!(report.watermark_after.is_none(), "{report:?}");
+    }
+
+    #[test]
     fn valid_timestamp_rejects_impossible_calendar_and_future() {
         assert!(valid_timestamp("2026-12-27T00:43:33Z"));
         assert!(!valid_timestamp("9999-99-99T99:99:99Z"));
@@ -2264,7 +2395,7 @@ mod tests {
         std::fs::write(
             &state,
             format!(
-                "{{\"version\":1,\"watermark\":\"2026-12-26T00:00:00Z\",\"cache\":{{{cache}}}}}"
+                "{{\"version\":3,\"watermark\":\"2026-12-26T00:00:00Z\",\"cache\":{{{cache}}},\"compacted\":[]}}"
             ),
         )
         .unwrap();
@@ -2358,7 +2489,7 @@ mod tests {
             ));
         }
         let state = format!(
-            "{{\"version\":1,\"watermark\":\"2026-12-20T00:00:00Z\",\"cache\":{{{cache}}}}}"
+            "{{\"version\":3,\"watermark\":\"2026-12-20T00:00:00Z\",\"cache\":{{{cache}}},\"compacted\":[]}}"
         );
         let mut http = FakeHttpClient::new();
         for n in docs {
@@ -2605,7 +2736,7 @@ mod tests {
         std::fs::write(
             &state,
             format!(
-                "{{\"version\":1,\"watermark\":\"2026-12-20T00:00:00Z\",\"cache\":{{{cache}}}}}"
+                "{{\"version\":3,\"watermark\":\"2026-12-20T00:00:00Z\",\"cache\":{{{cache}}},\"compacted\":[]}}"
             ),
         )
         .unwrap();
@@ -2667,7 +2798,7 @@ mod tests {
             );
         }
         let seed = format!(
-            "{{\"version\":1,\"watermark\":\"2026-12-20T00:00:00Z\",\"cache\":{{{cache}}}}}"
+            "{{\"version\":3,\"watermark\":\"2026-12-20T00:00:00Z\",\"cache\":{{{cache}}},\"compacted\":[]}}"
         );
         (seed, http.with(CSAF_CHANGES_URL, &index))
     }
@@ -2978,7 +3109,7 @@ mod tests {
         // nothing survives to rewind to.
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("csaf.json");
-        let cases: [(&str, Option<&str>); 5] = [
+        let cases: [(&str, Option<&str>); 7] = [
             // Watermark below the interval: kept, not raised
             // to interval.after.
             (
@@ -3005,6 +3136,19 @@ mod tests {
             (
                 r#"{"version":2,"watermark":"2026-12-28T00:00:00Z","cache":{"2026/cve-2026-0001.json":{"changed":"2026-12-25T00:00:00Z","unjudgeable":true,"hits":[]}},"compacted":[]}"#,
                 Some("2026-12-25T00:00:00Z"),
+            ),
+            // Only the newest record retained at the
+            // watermark: coverage below it cannot be
+            // established, full rescan.
+            (
+                r#"{"version":2,"watermark":"2026-12-28T00:00:00Z","cache":{"2026/cve-2026-0001.json":{"changed":"2026-12-28T00:00:00Z","unjudgeable":false,"hits":[]}},"compacted":[]}"#,
+                None,
+            ),
+            // Sole surviving entry above the watermark:
+            // same unestablished coverage below it.
+            (
+                r#"{"version":2,"watermark":"2026-12-28T00:00:00Z","cache":{"2026/cve-2026-0001.json":{"changed":"2026-12-29T00:00:00Z","unjudgeable":false,"hits":[]}},"compacted":[]}"#,
+                None,
             ),
         ];
         for (seed, expected) in cases {

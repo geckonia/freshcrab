@@ -345,10 +345,11 @@ fn split_prerelease(version: &str) -> (&str, Option<&str>) {
 }
 
 /// Compare two candidate/current spellings prerelease-
-/// aware: epoch first, then base version, then a stable
-/// spelling above its prerelease (`2.0` > `2.0-rc1` >
-/// `2.0-rc0`), prerelease suffixes ordering between
-/// themselves. Two stable spellings keep EVR order, so a
+/// aware: epoch first, then one shared total order on
+/// (normalized head, stable tail, prerelease) for stable
+/// and mixed pairs alike: a stable spelling above its
+/// prerelease (`2.0` > `2.0-rc1` > `2.0-rc0`), trailing
+/// zero head segments folded (`1.0.0` == `1.0`), and a
 /// release suffix still orders (`1.0-2` > `1.0-1`).
 fn compare_candidate(a: &str, b: &str) -> Ordering {
     let (epoch_a, rest_a) = parse_epoch(a);
@@ -358,9 +359,6 @@ fn compare_candidate(a: &str, b: &str) -> Ordering {
     }
     let (base_a, pre_a) = split_prerelease(rest_a);
     let (base_b, pre_b) = split_prerelease(rest_b);
-    if pre_a.is_none() && pre_b.is_none() {
-        return compare_evr(a, b);
-    }
     // Trailing zero segments before a stable suffix are
     // the same base too (`2.0.0-lts` == `2.0-lts`).
     fn strip_stable_suffix(base: &str) -> (&str, Option<&str>) {
@@ -399,11 +397,48 @@ fn compare_candidate(a: &str, b: &str) -> Ordering {
     // below patch below rc. The stable tail is decisive
     // only when the heads name the same release; a
     // higher head wins over any tail on a lower one.
-    let head_ordering = if versions_equal(head_a, head_b) {
-        Ordering::Equal
-    } else {
-        rpmvercmp(head_a, head_b)
-    };
+    // Fold trailing zero segments before comparing heads:
+    // equality alone is intransitive against letter or
+    // snapshot suffixes (`1.0` == `1.0.0` yet
+    // `1.0` < `1.0a` < `1.0.0` under raw rpmvercmp).
+    fn normalize_head(head: &str) -> String {
+        // Drop zero segments that precede only a suffix
+        // (`1.0.0` -> `1`, `1.0a`/`1.0.a` -> `1a`/`1.a`,
+        // `1.0~rc1` -> `1~rc1`), never a zero segment
+        // before a later numeric segment (`1.0.1` stays).
+        let mut head = head.to_string();
+        loop {
+            let bytes = head.as_bytes();
+            let mut cut = None;
+            for index in 0..bytes.len() {
+                if !matches!(bytes[index], b'.' | b'_' | b'-') || index == 0 {
+                    continue;
+                }
+                let mut end = index + 1;
+                while end < bytes.len() && bytes[end] == b'0' {
+                    end += 1;
+                }
+                let suffix = if end < bytes.len() && matches!(bytes[end], b'.' | b'_' | b'-') {
+                    end + 1
+                } else {
+                    end
+                };
+                if end > index + 1
+                    && (suffix >= bytes.len()
+                        || matches!(bytes[suffix], b'~' | b'^')
+                        || bytes[suffix].is_ascii_alphabetic())
+                {
+                    cut = Some((index, end));
+                    break;
+                }
+            }
+            match cut {
+                Some((index, end)) => head.replace_range(index..end, ""),
+                None => return head,
+            }
+        }
+    }
+    let head_ordering = rpmvercmp(&normalize_head(head_a), &normalize_head(head_b));
     if head_ordering != Ordering::Equal {
         return head_ordering;
     }
@@ -2454,6 +2489,21 @@ mod tests {
         assert!(!is_newer("1.0.0-rc1", "1.0-sp1"));
         assert!(!is_newer("1.0.0-rc1", "1.0-lts"));
         assert!(is_newer("2.0.0-rc1", "1.0-patch1"));
+        // Stable-only and mixed paths share head/tail
+        // ordering: no cycle through trailing zeroes.
+        assert!(is_newer("1.0-lts-rc1", "1.0.0"));
+        assert!(is_newer("1.0-lts", "1.0-lts-rc1"));
+        assert!(is_newer("1.0-lts", "1.0.0"));
+        assert!(!is_newer("1.0.0", "1.0-lts"));
+        // Letter/snapshot heads order the same against
+        // either trailing-zero spelling.
+        assert!(is_newer("1.0a", "1.0"));
+        assert!(is_newer("1.0a", "1.0.0"));
+        assert!(is_newer("1.0^git1", "1.0"));
+        assert!(is_newer("1.0^git1", "1.0.0"));
+        assert!(is_newer("1.0.a", "1.0"));
+        assert!(is_newer("1.0.a", "1.0.0"));
+        assert!(is_newer("1.0.m", "1.0.0"));
         assert!(!is_newer("1.0-patch1", "2.0.0-rc1"));
     }
 

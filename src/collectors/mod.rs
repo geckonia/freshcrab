@@ -887,20 +887,20 @@ mod tests {
             "3.8c",
         ] {
             assert!(!is_prerelease_shaped_version(version), "{version}");
-            for version in [
-                "1.0-canary1",
-                "1.0canary1",
-                "1.0-unstable",
-                "1.0unstable1",
-                "1.0-testing2",
-                "1.0testing2",
-                "1.0-experimental1",
-                "1.0experimental1",
-                "1.0-next1",
-                "1.0next1",
-            ] {
-                assert!(is_prerelease_shaped_version(version), "{version}");
-            }
+        }
+        for version in [
+            "1.0-canary1",
+            "1.0canary1",
+            "1.0-unstable",
+            "1.0unstable1",
+            "1.0-testing2",
+            "1.0testing2",
+            "1.0-experimental1",
+            "1.0experimental1",
+            "1.0-next1",
+            "1.0next1",
+        ] {
+            assert!(is_prerelease_shaped_version(version), "{version}");
         }
     }
 
