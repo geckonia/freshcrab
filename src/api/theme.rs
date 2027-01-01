@@ -1,6 +1,6 @@
 //! The one design-token sheet every HTML surface inlines:
-//! dashboard, item, activity, scope, spend, the 404 pages and
-//! the daemon-unreachable page render the same
+//! dashboard, item, activity, scope, spend, sign-in, the 404
+//! pages and the daemon-unreachable page render the same
 //! vendored CSS, so the UI is self-contained (no CDN, no
 //! webfont) and light/dark come from one token set.
 
@@ -26,6 +26,26 @@ pub fn theme_color_meta() -> String {
          <meta name=\"theme-color\" media=\"(prefers-color-scheme: dark)\" content=\"{THEME_COLOR_DARK}\">"
     )
 }
+
+/// The head meta every full HTML page carries: a data-URI
+/// favicon, so the browser never requests `/favicon.ico`
+/// only to 404 it, beside the shared theme-color pair. One
+/// builder for every renderer -- dashboard, scope, spend,
+/// sign-in, 404 and daemon-unreachable alike -- so a page
+/// cannot quietly drop the favicon its neighbours carry.
+pub fn page_head_meta() -> String {
+    format!(
+        "<link rel=\"icon\" href=\"data:,\">\n{}",
+        theme_color_meta()
+    )
+}
+
+/// The skip link every full HTML page carries as its first
+/// focusable element, clipped by the sheet until focus and
+/// pointing at the page's `<main id="main">`. One spelling
+/// for every renderer, so the class the sheet clips cannot
+/// be lost on one page while its neighbours keep it.
+pub const SKIP_LINK: &str = "<a class=\"skip\" href=\"#main\">Skip to Content</a>";
 
 /// Whitespace-normalized CSS for test assertions: runs of
 /// whitespace collapse to one space and spaces around
@@ -280,8 +300,9 @@ pub(crate) fn assert_has_selectors_stand_alone(css: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        THEME_COLOR_DARK, THEME_COLOR_LIGHT, THEME_CSS, assert_has_selectors_stand_alone,
-        css_normalized, rule_present, theme_color_meta,
+        SKIP_LINK, THEME_COLOR_DARK, THEME_COLOR_LIGHT, THEME_CSS,
+        assert_has_selectors_stand_alone, css_normalized, page_head_meta, rule_present,
+        theme_color_meta,
     };
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -747,6 +768,26 @@ mod tests {
             assert_eq!(meta.matches(&tag).count(), 1, "meta pair lacks {tag}");
         }
         assert_eq!(meta.matches("theme-color").count(), 2);
+        // The shared head meta is the data-URI favicon beside
+        // that pair, exactly once each: every full page
+        // renders it, so no page 404s /favicon.ico.
+        let head = page_head_meta();
+        assert_eq!(
+            head.matches(r#"<link rel="icon" href="data:,">"#).count(),
+            1
+        );
+        assert!(head.contains(&meta), "{head}");
+        assert_eq!(head.matches("theme-color").count(), 2);
+        // The shared skip link carries the class the sheet
+        // clips until focus and points at the main landmark.
+        assert_eq!(
+            SKIP_LINK,
+            r##"<a class="skip" href="#main">Skip to Content</a>"##
+        );
+        assert_rule(
+            ".skip:not(:focus), .visually-hidden { position: absolute; clip-path: inset(50%);",
+            "skip link clipped until focus",
+        );
     }
 
     #[test]

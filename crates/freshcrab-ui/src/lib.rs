@@ -1610,9 +1610,10 @@ impl UiServer {
             ""
         };
         let head = sign_in_head();
+        let skip = freshcrab::api::theme::SKIP_LINK;
         let body = format!(
             "{head}\
-             <body><main><h1>freshcrab</h1>\n{error_html}{tls_warning}\
+             <body>{skip}<main id=\"main\" tabindex=\"-1\"><h1>freshcrab</h1>\n{error_html}{tls_warning}\
              <form method=\"post\" action=\"/login\">\n\
              <input type=\"hidden\" name=\"csrf_token\" value=\"{csrf_token}\">\n\
              <input type=\"hidden\" name=\"next\" value=\"{}\">\n\
@@ -2510,9 +2511,10 @@ fn locked(request: &HttpRequest, retry: Duration) -> RawResponse {
 /// native prompt is one explicit submit away.
 fn basic_login_page() -> RawResponse {
     let head = sign_in_head();
+    let skip = freshcrab::api::theme::SKIP_LINK;
     let body = format!(
         "{head}\
-             <body><main><h1>freshcrab</h1>\n\
+             <body>{skip}<main id=\"main\" tabindex=\"-1\"><h1>freshcrab</h1>\n\
              <form method=\"post\" action=\"/login/basic\">\n\
              <button type=\"submit\">Sign in with the browser Basic prompt</button>\n</form>\n\
              <p><a href=\"/login\">Use the sign-in form</a></p>\n\
@@ -2544,10 +2546,10 @@ fn sign_in_head() -> String {
     format!(
         "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-         <meta name=\"color-scheme\" content=\"light dark\">\n<link rel=\"icon\" href=\"data:,\">\n{theme_color}\
+         <meta name=\"color-scheme\" content=\"light dark\">\n{theme_color}\
          <title>freshcrab sign in</title>\n<style>{theme}</style></head>\n",
         theme = freshcrab::api::theme::THEME_CSS,
-        theme_color = freshcrab::api::theme::theme_color_meta()
+        theme_color = freshcrab::api::theme::page_head_meta()
     )
 }
 
@@ -2566,13 +2568,14 @@ pub fn unreachable_page(
     let body = format!(
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <meta name=\"color-scheme\" content=\"light dark\"><link rel=\"icon\" href=\"data:,\">{}\
+         <meta name=\"color-scheme\" content=\"light dark\">{}\
          <title>freshcrab daemon unreachable</title><style>{}</style></head>\
-         <body><main><h1>Daemon unreachable</h1><p>The freshcrab daemon API at {} could not be used: {}.</p>{last}</main></body></html>",
-        freshcrab::api::theme::theme_color_meta(),
+         <body>{skip}<main id=\"main\" tabindex=\"-1\"><h1>Daemon unreachable</h1><p>The freshcrab daemon API at {} could not be used: {}.</p>{last}</main></body></html>",
+        freshcrab::api::theme::page_head_meta(),
         freshcrab::api::theme::THEME_CSS,
         escape_html(&daemon.display()),
-        escape_html(&error.to_string())
+        escape_html(&error.to_string()),
+        skip = freshcrab::api::theme::SKIP_LINK
     );
     Response {
         status: 503,

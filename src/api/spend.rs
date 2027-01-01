@@ -260,13 +260,14 @@ pub fn render(panel: &BudgetPanel, params: &[(String, String)]) -> String {
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <meta name=\"color-scheme\" content=\"light dark\">{}\
          <title>Package Spend · freshcrab</title>\
-         <style>{}{}</style></head><body><a href=\"/?tab=activity#budget-spend\">← Activity &amp; budget</a><main>\
+         <style>{}{}</style></head><body>{skip}<a href=\"/?tab=activity#budget-spend\">← Activity &amp; budget</a><main id=\"main\" tabindex=\"-1\">\
          <h1>Package spend</h1><p>{} · as of {}</p>",
-        crate::api::theme::theme_color_meta(),
+        crate::api::theme::page_head_meta(),
         crate::api::theme::THEME_CSS,
         SPEND_CSS,
         escape_html(&snapshot.month),
         escape_html(&format_cycle_time(&panel.snapshot_at.to_string())),
+        skip = crate::api::theme::SKIP_LINK
     );
     for warning in [&panel.degraded, &panel.config_warning]
         .into_iter()

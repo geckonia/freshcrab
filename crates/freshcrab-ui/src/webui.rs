@@ -693,8 +693,8 @@ pub fn route_html(
                 include_str!("scope.html")
                     .replacen("/*__THEME__*/", freshcrab::api::theme::THEME_CSS, 1)
                     .replacen(
-                        "<!--__THEME_COLOR__-->",
-                        &freshcrab::api::theme::theme_color_meta(),
+                        "<!--__PAGE_HEAD_META__-->",
+                        &freshcrab::api::theme::page_head_meta(),
                         1,
                     ),
                 &banner,
@@ -782,7 +782,6 @@ fn page_start(title: &str) -> String {
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<link rel="icon" href="data:,">
 {theme_color}
 <title>freshcrab {title}</title>
 <meta name="htmx-config" content='{{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"selfRequestsOnly":true,"historyCacheSize":0,"responseHandling":[{{"code":"204","swap":false}},{{"code":"[23]..","swap":true}},{{"code":"[45]..","swap":false,"error":true}}]}}'>
@@ -790,7 +789,7 @@ fn page_start(title: &str) -> String {
 <script src="{islands}" integrity="{islands_integrity}" defer></script>
 <style>{theme}</style></head>
 <body><header id="top"><nav aria-label="Site"><div>
-<a class="skip" href="#main">Skip to Content</a><a href="/" aria-label="freshcrab dashboard"><strong translate="no">
+{skip}<a href="/" aria-label="freshcrab dashboard"><strong translate="no">
 <svg width="32" height="26" viewBox="0 0 48 38" aria-hidden="true" fill="currentColor">
 <path d="M12 17C5 19 0 13 3 4l5 6 6-7c3 6 2 10-2 14Zm24 0c7 2 12-4 9-13l-5 6-6-7c-3 6-2 10 2 14Z"/>
 <path d="M13 21 6 20l-4 4m12 2-7 1-3 5m15-3-6 3-1 4m23-15 7-1 4 4m-12 2 7 1 3 5m-15-3 6 3 1 4" stroke="currentColor" fill="none" stroke-width="3" stroke-linecap="round"/>
@@ -800,7 +799,8 @@ fn page_start(title: &str) -> String {
 <main id="main" tabindex="-1">
 "##,
         theme = freshcrab::api::theme::THEME_CSS,
-        theme_color = freshcrab::api::theme::theme_color_meta(),
+        theme_color = freshcrab::api::theme::page_head_meta(),
+        skip = freshcrab::api::theme::SKIP_LINK,
         htmx = htmx_asset_url(),
         islands = islands_asset_url(),
         htmx_integrity = asset_integrity(HTMX_JS),
