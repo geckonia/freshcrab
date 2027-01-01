@@ -690,10 +690,15 @@ pub fn operator_decision(
             workflow_project: workflow_project.expect("required checked").to_string(),
             request: request.expect("required checked").to_string(),
         },
-        _ => ReleaserDecision::RegisterStaging {
+        "register-staging" => ReleaserDecision::RegisterStaging {
             workflow_project: workflow_project.expect("required checked").to_string(),
             staging: staging.expect("required checked").to_string(),
         },
+        other => {
+            return Err(format!(
+                "unknown releaser decision {other:?}: expected accept, decline, supersede, rebuild, stage, unstage, accept-staging, exclude, unexclude, or register-staging"
+            ));
+        }
     };
     decision.validate().map_err(|refusal| refusal.to_string())?;
     Ok(decision)
@@ -1980,6 +1985,33 @@ mod tests {
                 repository: "standard".to_string(),
                 arch: "x86_64".to_string(),
             },
+            ReleaserDecision::Stage {
+                workflow_project: "openSUSE:Factory".to_string(),
+                staging: "openSUSE:Factory:Staging:A".to_string(),
+                request: "123".to_string(),
+            },
+            ReleaserDecision::Unstage {
+                workflow_project: "openSUSE:Factory".to_string(),
+                staging: "openSUSE:Factory:Staging:A".to_string(),
+                request: "123".to_string(),
+            },
+            ReleaserDecision::AcceptStaging {
+                workflow_project: "openSUSE:Factory".to_string(),
+                staging: "openSUSE:Factory:Staging:A".to_string(),
+            },
+            ReleaserDecision::Exclude {
+                workflow_project: "openSUSE:Factory".to_string(),
+                request: "123".to_string(),
+                reason: "broken".to_string(),
+            },
+            ReleaserDecision::Unexclude {
+                workflow_project: "openSUSE:Factory".to_string(),
+                request: "123".to_string(),
+            },
+            ReleaserDecision::RegisterStaging {
+                workflow_project: "openSUSE:Factory".to_string(),
+                staging: "openSUSE:Factory:Staging:B".to_string(),
+            },
         ]
     }
 
@@ -2082,7 +2114,7 @@ mod tests {
             assert!(would.line.starts_with("releaser would "), "{}", would.line);
             dry.note(&would.line);
         }
-        assert_eq!(dry.plan().len(), 4);
+        assert_eq!(dry.plan().len(), sample_decisions().len());
         assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "untouched");
         assert_eq!(entries(dir.path()), before, "dry-run created a file");
     }
@@ -2918,27 +2950,31 @@ mod tests {
     fn run_decision_executes_gate_passing_live_and_audits_it() {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("releaser-audit.jsonl");
-        let forge = forge_with(&[("123", "review"), ("124", "new")]);
-        // All four decisions execute live gate-passing.
-        for (at, decision) in [
-            (100, sample_decisions().remove(1)),
-            (160, sample_decisions().remove(2)),
-            (220, sample_decisions().remove(3)),
-            (280, sample_decisions().remove(0)),
-        ] {
-            let record =
-                run_decision(&path, at, ReleaserMode::Live, None, decision, Some(&forge)).unwrap();
+        let mut forge = forge_with(&[("123", "review"), ("124", "new")]);
+        // Every decision kind executes live gate-passing,
+        // staging kinds included: the fake states exactly
+        // the decision's required staging verdicts.
+        let samples = sample_decisions();
+        let kinds: Vec<&str> = samples.iter().map(|decision| decision.kind()).collect();
+        for (index, decision) in samples.into_iter().enumerate() {
+            forge.staging = passing_gates_for(&decision);
+            let record = run_decision(
+                &path,
+                100 + index as u64 * 60,
+                ReleaserMode::Live,
+                None,
+                decision,
+                Some(&forge),
+            )
+            .unwrap();
             assert!(
                 matches!(record.outcome, DecisionOutcome::Executed { .. }),
                 "{:?}",
                 record.outcome
             );
         }
-        assert_eq!(
-            *forge.executed.borrow(),
-            vec!["decline", "supersede", "rebuild", "accept"]
-        );
-        assert_eq!(load_audit_records(&path).unwrap().len(), 4);
+        assert_eq!(*forge.executed.borrow(), kinds);
+        assert_eq!(load_audit_records(&path).unwrap().len(), kinds.len());
         // A forge stating no, duplicate, or failing
         // merged-repo verdicts refuses accept: the
         // normalization never invents a pass.
@@ -2967,7 +3003,7 @@ mod tests {
             forge.accept = accept;
             let record = run_decision(
                 &path,
-                340,
+                700,
                 ReleaserMode::Live,
                 None,
                 sample_decisions().remove(0),
@@ -2977,6 +3013,94 @@ mod tests {
             assert!(
                 matches!(record.outcome, DecisionOutcome::Refused { .. }),
                 "{:?}",
+                record.outcome
+            );
+            assert!(forge.executed.borrow().is_empty());
+        }
+        // The same normalization binds every staging kind:
+        // no, duplicate, unknown, or failing stated staging
+        // verdicts refuse live and execute nothing.
+        let mut at = 760;
+        for decision in sample_decisions().into_iter().skip(4) {
+            let required = decision.required_gate_sets()[0][0];
+            for staging in [
+                Vec::new(),
+                vec![
+                    GateVerdict {
+                        gate: required.to_string(),
+                        verdict: GateVerdictKind::Pass,
+                        detail: "clean".to_string(),
+                    };
+                    2
+                ],
+                vec![GateVerdict {
+                    gate: "bogus-gate".to_string(),
+                    verdict: GateVerdictKind::Pass,
+                    detail: "clean".to_string(),
+                }],
+                vec![GateVerdict {
+                    gate: required.to_string(),
+                    verdict: GateVerdictKind::Fail,
+                    detail: "absent".to_string(),
+                }],
+            ] {
+                let mut forge = forge_with(&[("123", "review")]);
+                forge.staging = staging;
+                let record = run_decision(
+                    &path,
+                    {
+                        at += 60;
+                        at
+                    },
+                    ReleaserMode::Live,
+                    None,
+                    decision.clone(),
+                    Some(&forge),
+                )
+                .unwrap();
+                assert!(
+                    matches!(record.outcome, DecisionOutcome::Refused { .. }),
+                    "{}: {:?}",
+                    decision.kind(),
+                    record.outcome
+                );
+                assert!(forge.executed.borrow().is_empty());
+            }
+            // Disabled refuses a staging kind without forge
+            // contact; dry-run would-does it gate-passing
+            // and writes nothing.
+            let mut forge = forge_with(&[("123", "review")]);
+            forge.staging = passing_gates_for(&decision);
+            let record = run_decision(
+                &path,
+                {
+                    at += 60;
+                    at
+                },
+                ReleaserMode::Disabled,
+                None,
+                decision.clone(),
+                Some(&forge),
+            )
+            .unwrap();
+            assert!(matches!(record.outcome, DecisionOutcome::Refused { .. }));
+            assert_eq!(forge.reads.get(), 0);
+            let record = run_decision(
+                &path,
+                {
+                    at += 60;
+                    at
+                },
+                ReleaserMode::DryRun,
+                None,
+                decision.clone(),
+                Some(&forge),
+            )
+            .unwrap();
+            assert!(
+                matches!(record.outcome, DecisionOutcome::WouldDo { .. }),
+                "{}: {:?}",
+                decision.kind(),
                 record.outcome
             );
             assert!(forge.executed.borrow().is_empty());
@@ -3505,6 +3629,21 @@ mod tests {
             .unwrap_err()
             .contains("--reason")
         );
+        assert!(matches!(
+            operator_decision(
+                "register-staging",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("openSUSE:Factory"),
+                Some("openSUSE:Factory:Staging:B")
+            ),
+            Ok(ReleaserDecision::RegisterStaging { .. })
+        ));
         // The global dry-run boundary caps live only.
         assert_eq!(ReleaserMode::Live.effective(true), ReleaserMode::DryRun);
         assert_eq!(ReleaserMode::Live.effective(false), ReleaserMode::Live);

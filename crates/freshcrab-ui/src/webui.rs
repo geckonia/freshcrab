@@ -1862,9 +1862,11 @@ fn render_releaser_decision_surface(config: &Config) -> String {
          declined with a newer one in new, review, or accepted</li>\n\
          <li><strong>rebuild</strong> a package cell with a known build \
          status in its repository and arch (no request is involved)</li>\n\
-         <li><strong>stage</strong> / <strong>unstage</strong> a request \
-         into or out of a staging project, judged by request state and \
-         staging membership</li>\n\
+         <li><strong>stage</strong> a request into a staging project, \
+         judged by request state and the staging target; \
+         <strong>unstage</strong> a request out of a staging project, \
+         judged by staging membership alone (the undo needs no open \
+         request state)</li>\n\
          <li><strong>accept-staging</strong> a staging project judged \
          acceptable by its status sections (never forced)</li>\n\
          <li><strong>exclude</strong> / <strong>unexclude</strong> a \

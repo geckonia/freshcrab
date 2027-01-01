@@ -922,7 +922,7 @@ const KNOWN_ROLES: [&str; 5] = ["maintainer", "bugowner", "reviewer", "downloade
 
 /// A proven-absent read fails its gate; any other failed
 /// read judges UNJUDGED, never absent and never present.
-fn accept_read_outcome(
+fn proven_absent_read_outcome(
     what: &str,
     error: &geectl::error::GeectlError,
 ) -> crate::gates::CheckOutcome {
@@ -992,7 +992,7 @@ fn role_grant_accept_outcome(
             }
             Err(error) => {
                 return (
-                    accept_read_outcome(&format!("target {target}"), &error),
+                    proven_absent_read_outcome(&format!("target {target}"), &error),
                     None,
                 );
             }
@@ -1009,7 +1009,7 @@ fn role_grant_accept_outcome(
             }
             Err(error) => {
                 return (
-                    accept_read_outcome(&format!("target {target}"), &error),
+                    proven_absent_read_outcome(&format!("target {target}"), &error),
                     None,
                 );
             }
@@ -1040,7 +1040,7 @@ fn role_grant_accept_outcome(
             Ok(person) => CheckOutcome::Fail {
                 reason: format!("person {login} is not confirmed (state {})", person.state),
             },
-            Err(error) => accept_read_outcome(&format!("person {login}"), &error),
+            Err(error) => proven_absent_read_outcome(&format!("person {login}"), &error),
         },
         AcceptGrantee::Group(group) => match client.group_members(group) {
             Ok(members) if members.iter().all(|member| member.trim().is_empty()) => {
@@ -1049,7 +1049,7 @@ fn role_grant_accept_outcome(
                 }
             }
             Ok(_) => CheckOutcome::Pass,
-            Err(error) => accept_read_outcome(&format!("group {group}"), &error),
+            Err(error) => proven_absent_read_outcome(&format!("group {group}"), &error),
         },
     };
     let pass_detail = matches!(live, CheckOutcome::Pass).then(|| {
@@ -1101,7 +1101,7 @@ fn change_devel_accept_outcome(
                     None,
                 );
             }
-            Err(error) => return (accept_read_outcome(&what, &error), None),
+            Err(error) => return (proven_absent_read_outcome(&what, &error), None),
         }
     }
     match client.devel_project(target_project, target_package) {
@@ -2443,9 +2443,7 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                         shown.state.name.as_str()
                     ),
                 },
-                Err(error) => CheckOutcome::Unknown {
-                    reason: format!("request {request} unreadable: {error}"),
-                },
+                Err(error) => proven_absent_read_outcome(&format!("request {request}"), &error),
             };
             staging_verdict(
                 "request-state",
@@ -2492,16 +2490,13 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                                 }
                             }
                             Ok(_) => CheckOutcome::Pass,
-                            Err(error) => CheckOutcome::Unknown {
-                                reason: format!(
-                                    "excluded requests of {workflow_project} unreadable: {error}"
-                                ),
-                            },
+                            Err(error) => proven_absent_read_outcome(
+                                &format!("excluded requests of {workflow_project}"),
+                                &error,
+                            ),
                         },
                     },
-                    Err(error) => CheckOutcome::Unknown {
-                        reason: format!("staging {staging} unreadable: {error}"),
-                    },
+                    Err(error) => proven_absent_read_outcome(&format!("staging {staging}"), &error),
                 };
                 vec![
                     request_state_gate(request),
@@ -2543,9 +2538,7 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                             reason: format!("request {request} is not staged in {staging}"),
                         },
                     },
-                    Err(error) => CheckOutcome::Unknown {
-                        reason: format!("staging {staging} unreadable: {error}"),
-                    },
+                    Err(error) => proven_absent_read_outcome(&format!("staging {staging}"), &error),
                 };
                 vec![staging_verdict(
                     "staging-membership",
@@ -2559,9 +2552,7 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
             } => {
                 let outcome = match self.staging_project(workflow_project, staging) {
                     Ok(project) => staging_acceptable_outcome(&project, staging),
-                    Err(error) => CheckOutcome::Unknown {
-                        reason: format!("staging {staging} unreadable: {error}"),
-                    },
+                    Err(error) => proven_absent_read_outcome(&format!("staging {staging}"), &error),
                 };
                 vec![staging_verdict(
                     "staging-acceptable",
@@ -2589,11 +2580,10 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                         }
                     }
                     Ok(_) => CheckOutcome::Pass,
-                    Err(error) => CheckOutcome::Unknown {
-                        reason: format!(
-                            "excluded requests of {workflow_project} unreadable: {error}"
-                        ),
-                    },
+                    Err(error) => proven_absent_read_outcome(
+                        &format!("excluded requests of {workflow_project}"),
+                        &error,
+                    ),
                 };
                 vec![
                     request_state_gate(request),
@@ -2623,11 +2613,10 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                             "request {request} is not excluded from {workflow_project}"
                         ),
                     },
-                    Err(error) => CheckOutcome::Unknown {
-                        reason: format!(
-                            "excluded requests of {workflow_project} unreadable: {error}"
-                        ),
-                    },
+                    Err(error) => proven_absent_read_outcome(
+                        &format!("excluded requests of {workflow_project}"),
+                        &error,
+                    ),
                 };
                 vec![staging_verdict(
                     "staging-exclusion",
@@ -2655,15 +2644,14 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                                 meta.name
                             ),
                         },
-                        Err(error) => CheckOutcome::Unknown {
-                            reason: format!("project {staging} unreadable: {error}"),
-                        },
+                        Err(error) => {
+                            proven_absent_read_outcome(&format!("project {staging}"), &error)
+                        }
                     },
-                    Err(error) => CheckOutcome::Unknown {
-                        reason: format!(
-                            "staging projects of {workflow_project} unreadable: {error}"
-                        ),
-                    },
+                    Err(error) => proven_absent_read_outcome(
+                        &format!("staging projects of {workflow_project}"),
+                        &error,
+                    ),
                 };
                 vec![staging_verdict(
                     "staging-registration",
@@ -4643,6 +4631,61 @@ mod tests {
         let client = crate::test_support::test_obs_client(&http);
         let gates = client.staging_gates(&accept);
         assert_eq!(gates[0].verdict, GateVerdictKind::Unjudged, "{gates:?}");
+        // A proven-absent staging project fails its gate,
+        // never UNJUDGED: stage, unstage, and accept-staging
+        // alike. A server error stays UNJUDGED.
+        for (status, expected) in [
+            (404, GateVerdictKind::Fail),
+            (500, GateVerdictKind::Unjudged),
+        ] {
+            let http = crate::http::FakeHttpClient::new()
+                .with_status(staging_url, status, "")
+                .with(
+                    "https://api.opensuse.org/request/123?withhistory=1",
+                    request,
+                );
+            let client = crate::test_support::test_obs_client(&http);
+            for decision in [&stage, &unstage, &accept] {
+                let gates = client.staging_gates(decision);
+                assert!(
+                    gates.iter().any(|v| v.verdict == expected),
+                    "{status} {decision:?}: {gates:?}"
+                );
+                assert!(
+                    !gates.iter().any(|v| v.verdict
+                        == if expected == GateVerdictKind::Fail {
+                            GateVerdictKind::Unjudged
+                        } else {
+                            GateVerdictKind::Fail
+                        }),
+                    "{status} {decision:?}: {gates:?}"
+                );
+            }
+        }
+        // Register-staging: a proven-absent project fails
+        // registration; a server error stays UNJUDGED.
+        let register = ReleaserDecision::RegisterStaging {
+            workflow_project: workflow.to_string(),
+            staging: staging.to_string(),
+        };
+        for (status, expected) in [
+            (404, GateVerdictKind::Fail),
+            (500, GateVerdictKind::Unjudged),
+        ] {
+            let http = crate::http::FakeHttpClient::new()
+                .with(
+                    "https://api.opensuse.org/staging/openSUSE:Factory/staging_projects?requests=1&status=1",
+                    "<staging_projects/>",
+                )
+                .with_status(
+                    "https://api.opensuse.org/source/openSUSE:Factory:Staging:A/_meta",
+                    status,
+                    "",
+                );
+            let client = crate::test_support::test_obs_client(&http);
+            let gates = client.staging_gates(&register);
+            assert_eq!(gates[0].verdict, expected, "{status}: {gates:?}");
+        }
         let _ = crate::error::take_auth_rejection();
     }
 
