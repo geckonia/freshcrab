@@ -2666,7 +2666,7 @@ impl<'a> Dispatcher<'a> {
                         entry.package
                     )));
                 }
-                if let Err(e) = queue.save(self.dry_run) {
+                if let Err(e) = queue.save_durable(self.dry_run) {
                     queue.clear_dispatch_intent_run_for(
                         &entry.target,
                         &entry.package,

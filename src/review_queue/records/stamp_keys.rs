@@ -273,6 +273,14 @@ impl<'a> ReviewQueue<'a> {
         self.store.save(dry_run).map_err(ReviewQueueError::from)
     }
 
+    /// `save` for a record the caller acts on next (a filing
+    /// or follow-up intent): the live directory sync must
+    /// confirm, like `Queue::save_durable`.
+    pub fn save_durable(&mut self, dry_run: &DryRun) -> Result<(), ReviewQueueError> {
+        self.write_back();
+        self.store.save_durable(dry_run).map_err(ReviewQueueError::from)
+    }
+
     /// Copy the view's records back into the store and save it guarded by
     /// the load-time mtime (see `Queue::save_if_unmodified`): the
     /// heartbeat's guarded save for review records, which land through

@@ -389,6 +389,61 @@ pub(crate) fn present_or_unverifiable(path: &Path) -> bool {
     }
 }
 
+/// Read a state file's text under a byte cap: the open is
+/// nonblocking and the opened fd is re-validated as a regular
+/// file before the bounded read, so a path swapped after a
+/// presence check for a FIFO cannot block the read and a
+/// swapped-in huge file cannot allocate past the cap. The
+/// open follows links: an operator-symlinked live state file
+/// is legitimate, and the checks apply to the opened file.
+pub(crate) fn read_state_text_bounded(
+    path: &Path,
+    cap: u64,
+) -> Result<String, std::io::Error> {
+    use std::io::Read as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("cannot read file {path:?}: not a regular file"),
+        ));
+    }
+    if opened.len() > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "cannot read file {path:?}: {} bytes, over the {cap}-byte cap",
+                opened.len()
+            ),
+        ));
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file).take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "cannot read file {path:?}: {} bytes, over the {cap}-byte cap",
+                bytes.len()
+            ),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("cannot read file {path:?}: not UTF-8"),
+        )
+    })
+}
+
 /// Write `bytes` to `path` in place, refusing a symlink or any
 /// other non-regular file at `path`: the open carries
 /// `O_NOFOLLOW` and `O_NONBLOCK`, and the opened fd is

@@ -3052,7 +3052,7 @@ pub fn follow_up_trivial_on(
                     report.skipped_other += 1;
                     return LockFlow::Next;
                 }
-                if queue.save(dry_run).is_err() {
+                if queue.save_durable(dry_run).is_err() {
                     eprintln!(
                         "warning: cannot persist the follow-up intent for {} on {instance_alias}; skipping (no write without a durable intent)",
                         record.reference

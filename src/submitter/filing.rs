@@ -36,6 +36,17 @@ pub(crate) fn save_reviews(reviews: &mut ReviewQueue, dry_run: &DryRun) -> Resul
         .map_err(|e| store_error(&format!("cannot save the review queue: {e}")))
 }
 
+/// `save_reviews` for an intent the caller POSTs behind: the
+/// live directory sync must confirm before the write goes out.
+pub(crate) fn save_reviews_durable(
+    reviews: &mut ReviewQueue,
+    dry_run: &DryRun,
+) -> Result<(), GeectlError> {
+    reviews
+        .save_durable(dry_run)
+        .map_err(|e| store_error(&format!("cannot save the review queue: {e}")))
+}
+
 /// An authentication failure as a loud submitter error: the run
 /// stops, nothing further files, and the message names the forge
 /// and the remediation — the token is expired or rotated, so a
@@ -1764,7 +1775,7 @@ pub(crate) fn file_batch_locked(
         ),
         dry_run,
     );
-    if let Err(err) = queue.save(dry_run) {
+    if let Err(err) = queue.save_durable(dry_run) {
         queue.clear_batch_action_intent(batch_id, dry_run);
         defer_batch_filing(queue, batch_id, filing, dry_run);
         report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
@@ -2948,7 +2959,7 @@ pub(crate) fn record_filing_intent(
             entry.package
         ));
     }
-    if let Err(err) = queue.save(dry_run) {
+    if let Err(err) = queue.save_durable(dry_run) {
         eprintln!(
             "warning: cannot persist the filing intent for {}; skipping (no write without a durable intent)",
             entry.package
