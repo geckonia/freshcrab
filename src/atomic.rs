@@ -255,12 +255,6 @@ pub(crate) fn atomic_write_private_with_durability(
     rename_tmp_file(&tmp, path)
 }
 
-/// Atomic write that refuses to replace an existing file: the
-/// tmp file is hard-linked onto the target, so an existing
-/// target (a claimed or completed handover, a planted symlink)
-/// fails the link instead of being overwritten. The tmp name
-/// is removed either way; the parent directory is fsynced on
-/// success like the rename path.
 /// True when both paths name the same file (device+inode
 /// on Unix; identical bytes elsewhere): the rollback
 /// identity check, so taking a publish back never removes
@@ -283,6 +277,12 @@ pub(crate) fn same_file_identity(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Atomic write that refuses to replace an existing file: the
+/// tmp file is hard-linked onto the target, so an existing
+/// target (a claimed or completed handover, a planted symlink)
+/// fails the link instead of being overwritten. The tmp name
+/// is removed either way; the parent directory is fsynced on
+/// success like the rename path.
 pub(crate) fn atomic_write_private_exclusive(path: &Path, text: &str) -> Result<(), String> {
     let tmp = write_tmp_file(path, text, ModePolicy::Private)?;
     let linked = std::fs::hard_link(&tmp, path);

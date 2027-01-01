@@ -1471,6 +1471,17 @@ pub(crate) fn carry_lock_intent(kept: &mut QueueEntry, dropped: &QueueEntry) {
     carry_compaction_filing_state(kept, dropped);
 }
 
+fn scrub_embargoed_pending(pending: &mut PendingFiling) {
+    // The filing text may name the embargoed CVE/detail the
+    // cves list no longer carries: scrub it with the list.
+    pending.cves.clear();
+    pending.description.clear();
+    pending.changes_entry.clear();
+    if let Some(title) = &mut pending.gitea_title {
+        title.clear();
+    }
+}
+
 /// Carry the dropped duplicate's embargo, filing, escalation
 /// and batch state onto the kept entry. The embargo unions
 /// toward safe: either half embargoed holds the kept entry
@@ -1482,14 +1493,44 @@ pub(crate) fn carry_lock_intent(kept: &mut QueueEntry, dropped: &QueueEntry) {
 /// pending filing clears like any escalation, so the
 /// submitter cannot file past the conflict. An escalation on
 /// either half parks the kept entry unless it is done.
-fn scrub_embargoed_pending(pending: &mut PendingFiling) {
-    // The filing text may name the embargoed CVE/detail the
-    // cves list no longer carries: scrub it with the list.
-    pending.cves.clear();
-    pending.description.clear();
-    pending.changes_entry.clear();
-    if let Some(title) = &mut pending.gitea_title {
-        title.clear();
+/// Merge a duplicate row's claim lock onto the kept row.
+/// Returns true on conflict: locks differing in holder, run
+/// identity, step or recorded progress escalate instead of
+/// choosing a winner and discarding the other half's run.
+/// A heartbeat-only difference is the same lock seen later,
+/// so the newer progress stamps union onto the kept lock.
+pub(crate) fn merge_duplicate_lock(
+    kept: &mut Option<ItemLock>,
+    dropped: &Option<ItemLock>,
+) -> bool {
+    match (kept.as_mut(), dropped) {
+        (None, Some(lock)) => {
+            *kept = Some(lock.clone());
+            false
+        }
+        (Some(kept_lock), Some(dropped_lock)) if kept_lock != dropped_lock => {
+            let mut normalised = dropped_lock.clone();
+            normalised.last_progress_at = kept_lock.last_progress_at.clone();
+            normalised.progress_at = kept_lock.progress_at.clone();
+            if normalised != *kept_lock {
+                return true;
+            }
+            let newer = |a: &str, b: &str| match (a.parse::<u64>(), b.parse::<u64>()) {
+                (Ok(left), Ok(right)) => {
+                    if right > left {
+                        b.to_string()
+                    } else {
+                        a.to_string()
+                    }
+                }
+                _ => a.max(b).to_string(),
+            };
+            kept_lock.last_progress_at =
+                newer(&kept_lock.last_progress_at, &dropped_lock.last_progress_at);
+            kept_lock.progress_at = newer(&kept_lock.progress_at, &dropped_lock.progress_at);
+            false
+        }
+        _ => false,
     }
 }
 
@@ -1511,15 +1552,8 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
     // dropped row carries is the proof the kept row files
     // against. Differing locks/stamps conflict instead of
     // choosing a winner.
-    match (&kept.lock, &dropped.lock) {
-        (None, Some(lock)) => kept.lock = Some(lock.clone()),
-        (Some(kept_lock), Some(dropped_lock))
-            if kept_lock.locked_by != dropped_lock.locked_by
-                || kept_lock.locked_at != dropped_lock.locked_at =>
-        {
-            conflict = Some("duplicate queue entries carry different claim locks");
-        }
-        _ => {}
+    if merge_duplicate_lock(&mut kept.lock, &dropped.lock) {
+        conflict = Some("duplicate queue entries carry different claim locks");
     }
     for event in &dropped.events {
         if !kept.events.contains(event) {
@@ -1552,8 +1586,12 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
         }
         _ => {}
     }
-    if kept.handoff_decision.is_none() {
-        kept.handoff_decision = dropped.handoff_decision.clone();
+    match (&kept.handoff_decision, &dropped.handoff_decision) {
+        (None, Some(decision)) => kept.handoff_decision = Some(decision.clone()),
+        (Some(kept_decision), Some(dropped_decision)) if kept_decision != dropped_decision => {
+            conflict = Some("duplicate queue entries carry different handoff decisions");
+        }
+        _ => {}
     }
     match (&kept.batch_id, &dropped.batch_id) {
         (None, Some(batch)) => kept.batch_id = Some(batch.clone()),
@@ -3646,5 +3684,60 @@ mod compaction_carry_tests {
         carry_lock_intent(&mut kept, &dropped);
         assert_eq!(kept.status, "escalated");
         assert!(kept.escalation_reason.is_some());
+    }
+
+    #[test]
+    fn compaction_conflicting_handoff_decision_escalates() {
+        let decision = |answer: &str| HandoffDecision {
+            fingerprint: "fp-1".to_string(),
+            decision: answer.to_string(),
+            decided_by: "tom".to_string(),
+            decided_at: "1000".to_string(),
+            review_event_id: None,
+            snapshot_hash: None,
+        };
+        let mut kept = entry();
+        kept.handoff_decision = Some(decision("approve"));
+        let mut dropped = entry();
+        dropped.handoff_decision = Some(decision("decline"));
+        carry_lock_intent(&mut kept, &dropped);
+        assert_eq!(
+            kept.status, "escalated",
+            "differing handoff decisions silently kept one winner"
+        );
+        assert!(kept.escalation_reason.is_some());
+    }
+
+    #[test]
+    fn compaction_same_holder_lock_identity_or_progress_conflict_escalates() {
+        // Same holder and take time, different run identity:
+        // the dropped lock's run must not vanish silently.
+        let mut kept = entry();
+        kept.lock = Some(ItemLock::new("worker-1", 1000));
+        let mut dropped = entry();
+        let mut lock = ItemLock::new("worker-1", 1000);
+        lock.external_run = Some("run-b".to_string());
+        lock.step = Some("build".to_string());
+        dropped.lock = Some(lock);
+        carry_lock_intent(&mut kept, &dropped);
+        assert_eq!(
+            kept.status, "escalated",
+            "same-holder lock with differing run identity/progress discarded"
+        );
+        assert!(kept.escalation_reason.is_some());
+        // Heartbeat-only difference is the same lock later:
+        // the newer progress stamps union, no escalation.
+        let mut kept = entry();
+        kept.lock = Some(ItemLock::new("worker-1", 1000));
+        let mut dropped = entry();
+        let mut lock = ItemLock::new("worker-1", 1000);
+        lock.last_progress_at = "1500".to_string();
+        lock.progress_at = "1400".to_string();
+        dropped.lock = Some(lock);
+        carry_lock_intent(&mut kept, &dropped);
+        assert_ne!(kept.status, "escalated");
+        let lock = kept.lock.as_ref().unwrap();
+        assert_eq!(lock.last_progress_at, "1500");
+        assert_eq!(lock.progress_at, "1400");
     }
 }
