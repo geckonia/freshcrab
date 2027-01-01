@@ -105,7 +105,7 @@ jobs:
       # matching-version tag on a feature branch or a stale commit
       # never publishes, and the post-release bump assumes main.
       # Dispatch runs build only, so the tip check is off for them.
-      - uses: geckonia/shared-ci-actions/check-version@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
+      - uses: geckonia/shared-ci-actions/check-version@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
         id: version
         with:
           version: ${{ steps.derive.outputs.version }}
@@ -155,7 +155,7 @@ jobs:
       # read-rust-version step, which also exports RUSTUP_TOOLCHAIN
       # so the derived version outranks the `stable` channel in
       # rust-toolchain.toml. The assert below proves it is in use.
-      - uses: geckonia/shared-ci-actions/read-rust-version@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
         id: toolchain
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
@@ -178,7 +178,7 @@ jobs:
       # freshcrab-<version>-<target>.tar.gz with its per-asset
       # .sha256 beside it; a missing binary or file fails the leg.
       - id: package
-        uses: geckonia/shared-ci-actions/release-package@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
+        uses: geckonia/shared-ci-actions/release-package@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
         with:
           name: freshcrab
           version: ${{ needs.check-version.outputs.version }}
@@ -228,7 +228,7 @@ jobs:
       # leg must never publish a single-arch release, so the exact
       # tarball count and checksum coverage are asserted before
       # anything is signed, attested, or published.
-      - uses: geckonia/shared-ci-actions/release-checksums@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
+      - uses: geckonia/shared-ci-actions/release-checksums@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
         with:
           expected-count: "2"
 
@@ -238,7 +238,7 @@ jobs:
       # shipping unsigned artifacts. Every published file (tarballs,
       # their per-asset checksums, the combined checksums) gets a
       # detached `.asc` signature.
-      - uses: geckonia/shared-ci-actions/sign-artifacts@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
+      - uses: geckonia/shared-ci-actions/sign-artifacts@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
         with:
           private-key: ${{ secrets.GPG_PRIVATE_KEY }}
           passphrase: ${{ secrets.GPG_PASSPHRASE }}
@@ -260,7 +260,7 @@ jobs:
       # release with the exact intended set is left alone on a
       # re-run; any other published set fails. The release stays
       # untitled with GitHub-generated notes.
-      - uses: geckonia/shared-ci-actions/release-publish@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
+      - uses: geckonia/shared-ci-actions/release-publish@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
         with:
           token: ${{ github.token }}
           tag: ${{ github.ref_name }}
@@ -290,7 +290,7 @@ jobs:
       # not exist.
       - name: Refuse to package while a temporary dependency source is active
         run: python3 scripts/check-release-sources.py
-      - uses: geckonia/shared-ci-actions/read-rust-version@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
         id: toolchain
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
@@ -326,7 +326,7 @@ jobs:
       # requiring a registry version that may not exist.
       - name: Refuse to publish while a temporary dependency source is active
         run: python3 scripts/check-release-sources.py
-      - uses: geckonia/shared-ci-actions/read-rust-version@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
         id: toolchain
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
@@ -365,7 +365,7 @@ jobs:
       # registry state. --no-verify: verify-crate-package already
       # built and verified this revision without publishing
       # authority. The token reaches only this step.
-      - uses: geckonia/shared-ci-actions/crates-publish@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
+      - uses: geckonia/shared-ci-actions/crates-publish@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
         with:
           crates: freshcrab
           version: ${{ needs.check-version.outputs.version }}
@@ -400,12 +400,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       # The lockfile the bump writes must come from the release toolchain.
-      - uses: geckonia/shared-ci-actions/read-rust-version@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
         id: toolchain
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: ${{ steps.toolchain.outputs.value }}
-      - uses: geckonia/shared-ci-actions/post-release-bump@4a6e0d576f709d6d1c0916d3c447e1639836c3d6 # v3.7.0
+      - uses: geckonia/shared-ci-actions/post-release-bump@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
         with:
           token: ${{ secrets.SKILL_TAG_BUMP_PAT }}
           released: ${{ needs.check-version.outputs.version }}
