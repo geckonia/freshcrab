@@ -216,9 +216,205 @@ pub fn versions_equal(a: &str, b: &str) -> bool {
     segments(a) == segments(b)
 }
 
+/// Prerelease marker words, shared by the collectors'
+/// shape classifier and the candidate ordering below: one
+/// list, so a spelling classified prerelease there orders
+/// below its stable release here.
+pub(crate) const PRERELEASE_MARKERS: &[&str] = &[
+    "alpha",
+    "beta",
+    "candidate",
+    "releasecandidate",
+    "preview",
+    "snapshot",
+    "prerelease",
+    "milestone",
+    "nightly",
+    "earlyaccess",
+    "canary",
+    "unstable",
+    "testing",
+    "experimental",
+    "next",
+    "rc",
+    "cr",
+    "ea",
+    "dev",
+    "pre",
+];
+
+/// Hyphen suffix words that name a post/final release, not
+/// a prerelease (`1.0-final`, `1.0-sp1`).
+pub(crate) const STABLE_SUFFIXES: &[&str] = &[
+    "post", "final", "stable", "release", "ga", "lts", "sp", "patch", "hotfix", "bugfix", "r",
+    "rev",
+];
+
+/// Split a candidate version into its base and prerelease
+/// suffix when it is prerelease-shaped: a hyphen suffix
+/// carrying a non-stable word (`2.0-rc1`), or a marker
+/// letter run attached or separated (`2.0rc1`,
+/// `2.0.canary1`, `2.0a1`). `None` suffix for a stable
+/// spelling; the base then is the whole version. Build
+/// metadata after `+` carries no prerelease meaning and
+/// stays in the base.
+fn split_prerelease(version: &str) -> (&str, Option<&str>) {
+    let judged = version.split('+').next().unwrap_or(version);
+    if let Some((base, suffix)) = judged.split_once('-') {
+        let word: String = suffix
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if !word.is_empty() && !STABLE_SUFFIXES.contains(&word.as_str()) {
+            return (base, Some(suffix));
+        }
+        // A stable or numeric hyphen suffix is a release
+        // spelling; a prerelease behind it still splits:
+        // hyphen-separated (`1.0-lts-rc1`,
+        // `1.0-release-candidate`) or attached after the
+        // stable word's digits (`1.0-patch1rc1`).
+        if let Some((_, rest)) = suffix.split_once('-') {
+            let rest_word: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if !rest_word.is_empty() && !STABLE_SUFFIXES.contains(&rest_word.as_str()) {
+                let cut = judged.len() - rest.len() - 1;
+                return (&judged[..cut], Some(rest));
+            }
+        }
+        let suffix_bytes = suffix.as_bytes();
+        let mut index = 0;
+        while index < suffix_bytes.len() {
+            if !suffix_bytes[index].is_ascii_alphabetic() {
+                index += 1;
+                continue;
+            }
+            let start = index;
+            while index < suffix_bytes.len() && suffix_bytes[index].is_ascii_alphabetic() {
+                index += 1;
+            }
+            if start > 0 {
+                let run = suffix[start..index].to_ascii_lowercase();
+                let followed_by_digit =
+                    index < suffix_bytes.len() && suffix_bytes[index].is_ascii_digit();
+                if PRERELEASE_MARKERS.contains(&run.as_str())
+                    || (matches!(run.as_str(), "a" | "b" | "c" | "m") && followed_by_digit)
+                {
+                    let cut = judged.len() - suffix.len() + start;
+                    return (
+                        judged[..cut].trim_end_matches(['-', '.', '_']),
+                        Some(&judged[cut..]),
+                    );
+                }
+            }
+        }
+        return (version, None);
+    }
+    // Attached/separated marker: scan letter runs; a run
+    // that is a marker (or a single-letter marker with a
+    // following digit) splits there, provided a digit or
+    // separator precedes it so a leading word (`rc1`
+    // alone) is not a version with an empty base.
+    let bytes = judged.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if !bytes[index].is_ascii_alphabetic() {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+            index += 1;
+        }
+        let word = judged[start..index].to_ascii_lowercase();
+        let followed_by_digit = index < bytes.len() && bytes[index].is_ascii_digit();
+        if start > 0
+            && (PRERELEASE_MARKERS.contains(&word.as_str())
+                || (matches!(word.as_str(), "a" | "b" | "c" | "m") && followed_by_digit))
+        {
+            let base = judged[..start].trim_end_matches(['.', '_', '-']);
+            if !base.is_empty() {
+                return (base, Some(&judged[start..]));
+            }
+        }
+    }
+    (version, None)
+}
+
+/// Compare two candidate/current spellings prerelease-
+/// aware: epoch first, then base version, then a stable
+/// spelling above its prerelease (`2.0` > `2.0-rc1` >
+/// `2.0-rc0`), prerelease suffixes ordering between
+/// themselves. Two stable spellings keep EVR order, so a
+/// release suffix still orders (`1.0-2` > `1.0-1`).
+fn compare_candidate(a: &str, b: &str) -> Ordering {
+    let (epoch_a, rest_a) = parse_epoch(a);
+    let (epoch_b, rest_b) = parse_epoch(b);
+    if epoch_a != epoch_b {
+        return epoch_a.cmp(&epoch_b);
+    }
+    let (base_a, pre_a) = split_prerelease(rest_a);
+    let (base_b, pre_b) = split_prerelease(rest_b);
+    if pre_a.is_none() && pre_b.is_none() {
+        return compare_evr(a, b);
+    }
+    // Trailing zero segments before a stable suffix are
+    // the same base too (`2.0.0-lts` == `2.0-lts`).
+    fn strip_stable_suffix(base: &str) -> (&str, Option<&str>) {
+        // Strip a trailing run of stable-suffix segments
+        // (`-lts-stable`, `-lts1`), returning the whole run
+        // as the tail.
+        let mut head = base;
+        let mut tail_start = None;
+        while let Some((rest, tail)) = head.rsplit_once('-') {
+            let word = tail
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if !STABLE_SUFFIXES.contains(&word.as_str()) {
+                break;
+            }
+            tail_start = Some(rest.len() + 1);
+            head = rest;
+        }
+        (head, tail_start.map(|start| &base[start..]))
+    }
+    let (head_a, tail_a) = strip_stable_suffix(base_a);
+    let (head_b, tail_b) = strip_stable_suffix(base_b);
+    let tails_equal = match (tail_a, tail_b) {
+        (None, None) => true,
+        (Some(tail_a), Some(tail_b)) => {
+            versions_equal(&tail_a.to_ascii_lowercase(), &tail_b.to_ascii_lowercase())
+        }
+        _ => false,
+    };
+    let base_ordering =
+        if versions_equal(base_a, base_b) || (tails_equal && versions_equal(head_a, head_b)) {
+            Ordering::Equal
+        } else {
+            rpmvercmp(base_a, base_b)
+        };
+    match base_ordering {
+        Ordering::Equal => match (pre_a, pre_b) {
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            (Some(suffix_a), Some(suffix_b)) => rpmvercmp(suffix_a, suffix_b),
+            (None, None) => Ordering::Equal,
+        },
+        ordering => ordering,
+    }
+}
+
 /// True if `candidate` is a newer version than `current`.
+/// Prerelease-aware: stable `2.0` is newer than the
+/// `2.0-rc1` candidate filed before it, and the rc is
+/// never newer than the stable release.
 pub fn is_newer(candidate: &str, current: &str) -> bool {
-    compare_evr(candidate, current) == Ordering::Greater
+    compare_candidate(candidate, current) == Ordering::Greater
 }
 
 /// True when `current` has landed at or past `candidate`:
@@ -229,7 +425,7 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 /// a 0.9 candidate has landed past it, and filing the
 /// candidate would be a downgrade.
 pub fn landed_at_or_past(current: &str, candidate: &str) -> bool {
-    compare_evr(current, candidate) != Ordering::Less
+    compare_candidate(current, candidate) != Ordering::Less
 }
 
 /// `version` without a leading `v`/`V` tag prefix: a
@@ -2191,6 +2387,36 @@ mod tests {
         assert!(is_newer("1.10", "1.9"));
         assert!(!is_newer("1.0~rc1", "1.0"));
         assert!(!is_newer("1.0", "1.0"));
+    }
+
+    #[test]
+    fn prerelease_shaped_candidate_orders_below_stable() {
+        assert!(is_newer("2.0", "2.0-rc1"));
+        assert!(!is_newer("2.0-rc1", "2.0"));
+        assert!(landed_at_or_past("2.0", "2.0-rc1"));
+        assert!(!landed_at_or_past("2.0-rc1", "2.0"));
+        assert!(is_newer("2.0", "2.0rc1"));
+        assert!(!is_newer("2.0canary1", "2.0"));
+        assert!(is_newer("2.0.1-rc1", "2.0"));
+        assert!(is_newer("2.0-rc2", "2.0-rc1"));
+        // A prerelease behind a stable suffix still orders
+        // below that stable spelling.
+        assert!(landed_at_or_past("1.0-lts", "1.0-lts-rc1"));
+        assert!(!is_newer("1.0-lts-rc1", "1.0-lts"));
+        assert!(!is_newer("1.0-release-candidate", "1.0-release"));
+        assert!(!is_newer("1.0-patch1rc1", "1.0-patch1"));
+        // Trailing-zero base spellings are the same base.
+        assert!(is_newer("2.0", "2.0.0-rc1"));
+        assert!(!is_newer("2.0.0-rc1", "2.0"));
+        assert!(!is_newer("1.0-patch1a1", "1.0-patch1"));
+        assert!(!is_newer("1.0-lts.a1", "1.0-lts"));
+        assert!(!is_newer("1.0-lts-rc1+build", "1.0-lts"));
+        assert!(!is_newer("1.0-patch1rc1+build", "1.0-patch1"));
+        assert!(is_newer("2.0-lts", "2.0.0-lts-rc1"));
+        assert!(!is_newer("2.0.0-lts-rc1", "2.0-lts"));
+        assert!(!is_newer("2.0.0-lts1-rc1", "2.0-lts1"));
+        assert!(!is_newer("2.0.0-LTS-rc1", "2.0-lts"));
+        assert!(!is_newer("2.0.0-lts-stable-rc1", "2.0-lts-stable"));
     }
 
     #[test]

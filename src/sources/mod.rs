@@ -989,10 +989,33 @@ pub(crate) fn tokens_for_hosts(
     hosts: &[String],
     read: &dyn Fn(&str) -> Option<String>,
 ) -> HostTokens {
+    // Distinct hosts spelling one credential variable
+    // (punctuation-only difference) must never share a
+    // token: config load rejects the pair, and a directly
+    // constructed host list reads unconfigured for both
+    // rather than presenting one host's token to the other.
+    let mut var_hosts: HashMap<String, Vec<&String>> = HashMap::new();
+    for host in hosts {
+        var_hosts
+            .entry(token_var_for_host(base, default_host, host))
+            .or_default()
+            .push(host);
+    }
+    let collided: std::collections::HashSet<&String> = var_hosts
+        .values()
+        .filter(|hosts| hosts.iter().collect::<std::collections::HashSet<_>>().len() > 1)
+        .flat_map(|hosts| hosts.iter().copied())
+        .collect();
     let mut tokens = HostTokens::new();
     for host in hosts {
         let var = token_var_for_host(base, default_host, host);
-        tokens.entry(host.clone()).or_insert_with(|| read(&var));
+        tokens.entry(host.clone()).or_insert_with(|| {
+            if collided.contains(host) {
+                None
+            } else {
+                read(&var)
+            }
+        });
     }
     tokens
 }
@@ -2024,6 +2047,21 @@ mod tests {
         );
         assert_eq!(tokens.get("other.example.com"), Some(&None));
     }
+    #[test]
+    fn tokens_for_hosts_refuses_suffix_collision() {
+        // Distinct hosts spelling one credential variable
+        // must not share a token when constructed directly,
+        // bypassing config-load validation.
+        let read = |var: &str| match var {
+            "GITHUB_TOKEN_GHE_EXAMPLE_COM" => Some("tok".to_string()),
+            _ => None,
+        };
+        let hosts = ["ghe.example.com".to_string(), "ghe-example.com".to_string()];
+        let tokens = tokens_for_hosts("GITHUB_TOKEN", "github.com", &hosts, &read);
+        assert_eq!(tokens.get("ghe.example.com"), Some(&None));
+        assert_eq!(tokens.get("ghe-example.com"), Some(&None));
+    }
+
     #[test]
     fn source_item_new_defaults_the_unread_fields_empty() {
         let item = SourceItem::new(

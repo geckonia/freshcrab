@@ -24,6 +24,11 @@ struct AnityaResponse {
     /// not an empty result — `{}` must read Lost, never a clean
     /// miss.
     items: Vec<AnityaProject>,
+    /// Page size the response declares, when it carries
+    /// one; the full-page truncation guard judges against
+    /// it rather than assuming the requested size.
+    #[serde(default)]
+    items_per_page: Option<usize>,
     /// The full result count across pages, when the response
     /// carries it. More items than the page returned means the
     /// page is truncated: a matching project, or a disagreeing
@@ -313,6 +318,16 @@ impl AnityaProject {
 pub fn parse_anitya_response(body: &str, package: &str) -> Result<Option<Candidate>, HttpError> {
     let response: AnityaResponse = serde_json::from_str(body)
         .map_err(|e| HttpError::Other(format!("invalid Anitya response: {e}")))?;
+    if response.total_items.is_none()
+        && response.items.len() >= response.items_per_page.unwrap_or(250).max(1)
+    {
+        // A full page with no total may be truncated; the
+        // truncation guard must not depend on the optional
+        // field being present.
+        return Err(HttpError::Other(
+            "invalid Anitya response: full page without total_items".to_string(),
+        ));
+    }
     if let Some(total_items) = response.total_items
         && total_items != response.items.len()
     {
@@ -1080,6 +1095,17 @@ mod tests {
         // read is Lost, never a partial decision.
         let body = r#"{"items": [{"name": "foo", "stable_versions": ["2.0"]}], "items_per_page": 250, "page": 1, "total_items": 251}"#;
         assert!(parse_anitya_response(body, "foo").is_err());
+    }
+
+    #[test]
+    fn full_page_without_total_items_is_err() {
+        // A full page with no total_items may be truncated:
+        // the guard must not depend on the optional field.
+        let items: Vec<String> = (0..250)
+            .map(|i| format!(r#"{{"name": "foo{i}", "stable_versions": ["2.0"]}}"#))
+            .collect();
+        let body = format!(r#"{{"items": [{}]}}"#, items.join(","));
+        assert!(parse_anitya_response(&body, "foo0").is_err());
     }
 
     #[test]

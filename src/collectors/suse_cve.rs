@@ -301,7 +301,7 @@ const MAX_DISCOVERY_CACHE_ENTRIES: usize = 16384;
 const MAX_DISCOVERY_COMPACTED_INTERVALS: usize = 1024;
 const MAX_DISCOVERY_HITS_PER_DOC: usize = 512;
 const MAX_DISCOVERY_STATE_BYTES: u64 = 8 * 1024 * 1024;
-const DISCOVERY_STATE_VERSION: u32 = 2;
+const DISCOVERY_STATE_VERSION: u32 = 3;
 
 /// One discovered exact Leap `known_affected` hit: the
 /// package, the Leap release, and the public CVE whose
@@ -526,6 +526,16 @@ fn compact_judged_run(state: &mut DiscoveryState, run: &JudgedRun, after: &str) 
     if claim_through.as_str() <= after {
         return None;
     }
+    // A segment carrying an unjudgeable entry never
+    // compacts: the interval would claim it judged and
+    // evict the only record that it was not.
+    if state.cache.values().any(|entry| {
+        entry.unjudgeable
+            && after < entry.changed.as_str()
+            && entry.changed.as_str() <= claim_through.as_str()
+    }) {
+        return None;
+    }
     let interval = CompactedInterval {
         after: after.to_string(),
         through: claim_through.clone(),
@@ -558,7 +568,7 @@ struct CachedHit {
 /// shape, so anything else is unjudgeable, never compared.
 fn valid_timestamp(value: &str) -> bool {
     let bytes = value.as_bytes();
-    bytes.len() == 20
+    if !(bytes.len() == 20
         && bytes[4] == b'-'
         && bytes[7] == b'-'
         && bytes[10] == b'T'
@@ -567,7 +577,44 @@ fn valid_timestamp(value: &str) -> bool {
         && bytes[19] == b'Z'
         && bytes.iter().enumerate().all(|(index, byte)| {
             matches!(index, 4 | 7 | 10 | 13 | 16 | 19) || byte.is_ascii_digit()
-        })
+        }))
+    {
+        return false;
+    }
+    // Calendar ranges, not just shape: an impossible date
+    // (`9999-99-99T99:99:99Z`) sorts first, becomes the
+    // watermark, and wedges discovery until manual state
+    // surgery.
+    let field = |range: std::ops::Range<usize>| value[range].parse::<u32>().unwrap_or(u32::MAX);
+    let (year, month, day) = (field(0..4), field(5..7), field(8..10));
+    let (hour, minute, second) = (field(11..13), field(14..16), field(17..19));
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return false;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if leap => 29,
+        _ => 28,
+    };
+    (1..=days_in_month).contains(&day)
+}
+
+/// A timestamp implausibly far in the future is
+/// unjudgeable, never a watermark: a valid-calendar
+/// `9999-01-01` entry would otherwise sort first and
+/// wedge discovery the same way. One day of clock skew
+/// is tolerated.
+fn timestamp_not_future(value: &str) -> bool {
+    let Some(epoch) = crate::version::parse_rfc3339_to_epoch(value) else {
+        return false;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    epoch <= now + 86_400
 }
 
 /// A `changes.csv` document path (`<year>/cve-<...>.json`)
@@ -593,7 +640,7 @@ fn parse_changes_line(line: &str) -> Option<(String, String, CveId)> {
     let (path, changed) = line.split_once("\",\"")?;
     let path = path.strip_prefix('"')?;
     let changed = changed.strip_suffix('"')?;
-    if !valid_timestamp(changed) {
+    if !valid_timestamp(changed) || !timestamp_not_future(changed) {
         return None;
     }
     let cve = parse_changes_path(path)?;
@@ -633,7 +680,9 @@ fn discovery_state_shape_valid(state: &DiscoveryState) -> bool {
                 .iter()
                 .any(|interval| interval.contains(&entry.changed))
         });
-    ((state.version == 1 && state.compacted.is_empty()) || state.version == DISCOVERY_STATE_VERSION)
+    ((state.version == 1 && state.compacted.is_empty())
+        || state.version == 2
+        || state.version == DISCOVERY_STATE_VERSION)
         && intervals_valid
         && state.watermark.as_deref().is_none_or(valid_timestamp)
         && state.cache.len() <= MAX_DISCOVERY_CACHE_ENTRIES
@@ -693,6 +742,39 @@ fn load_discovery_state(path: &Path) -> Result<DiscoveryState, String> {
             path.display()
         )
     })?;
+    let mut state = state;
+    if !discovery_state_shape_valid(&state) {
+        return Err(format!(
+            "CSAF discovery state {} has an unjudgeable shape; discovery refused, state not reset",
+            path.display()
+        ));
+    }
+    if state.version < DISCOVERY_STATE_VERSION {
+        // Pre-fix state may claim history nobody judged:
+        // compacted intervals could evict unjudgeable
+        // entries, and a complete scan could advance the
+        // watermark past one and prune its cache entry.
+        // Drop the intervals and rewind the watermark to
+        // the oldest claimed segment or surviving cache
+        // entry — never raise it, and a bootstrap (None)
+        // watermark stays None — so the claimed history
+        // rescans once under the refusal. With no interval
+        // and no surviving cache entry the only honest
+        // rewind is a full rescan.
+        let oldest_claimed = state
+            .compacted
+            .iter()
+            .map(|interval| interval.after.clone())
+            .chain(state.cache.values().map(|entry| entry.changed.clone()))
+            .min();
+        state.compacted.clear();
+        state.watermark = match (state.watermark.take(), oldest_claimed) {
+            (Some(watermark), Some(oldest)) => Some(watermark.min(oldest)),
+            (Some(_), None) => None,
+            (None, _) => None,
+        };
+    }
+    state.version = DISCOVERY_STATE_VERSION;
     let valid = discovery_state_shape_valid(&state);
     if !valid {
         return Err(format!(
@@ -1085,10 +1167,14 @@ pub fn discover(
             oldest_judged = Some(changed);
             continue;
         }
+        // An unjudgeable entry is never trusted from
+        // cache: it refetches every sweep, so a parser
+        // fix judges it without state surgery, and the
+        // wedge stays visible until it does.
         let cached = state
             .cache
             .get(&path)
-            .filter(|entry| entry.changed == changed)
+            .filter(|entry| entry.changed == changed && !entry.unjudgeable)
             .cloned();
         let entry = match cached {
             Some(entry) => {
@@ -1255,9 +1341,21 @@ pub fn discover(
         report.error = Some("CSAF changes index is empty; nothing judged".to_string());
         reached_watermark = false;
     }
+    if report.unjudgeable > 0 && report.error.is_none() {
+        // An unjudgeable document was never judged: the
+        // watermark must not advance past it, or its CVE
+        // is silently skipped forever once the cache entry
+        // prunes — even after a parser fix. Hits judged
+        // beside it still stand.
+        report.error = Some(format!(
+            "{} CSAF document(s) unjudgeable; scan incomplete, watermark not advanced past them",
+            report.unjudgeable
+        ));
+    }
     report.complete = reached_watermark
         && fetch_failures == 0
         && deferred == 0
+        && report.unjudgeable == 0
         && report.error.is_none()
         && newest.is_some();
     if report.complete {
@@ -1770,7 +1868,7 @@ mod tests {
         let state = dir.path().join("csaf.json");
         std::fs::write(
             &state,
-            r#"{"version":1,"watermark":"2026-12-25T00:00:00Z","cache":{}}"#,
+            r#"{"version":3,"watermark":"2026-12-25T00:00:00Z","cache":{}}"#,
         )
         .unwrap();
         let http = FakeHttpClient::new().with(
@@ -1919,7 +2017,7 @@ mod tests {
         let state = dir.path().join("csaf.json");
         std::fs::write(
             &state,
-            r#"{"version":1,"watermark":"2026-12-26T00:00:00Z","cache":{}}"#,
+            r#"{"version":3,"watermark":"2026-12-26T00:00:00Z","cache":{}}"#,
         )
         .unwrap();
         let total = MAX_DISCOVERY_DOCS_PER_SWEEP + 5;
@@ -1967,8 +2065,8 @@ mod tests {
     fn discover_oversized_document_is_cached_unjudgeable() {
         // A document past the per-document cap is
         // deterministic at its changed timestamp: cached
-        // unjudgeable and counted, never a fetch failure
-        // blocking the watermark forever.
+        // unjudgeable and counted; the watermark does not
+        // advance past a document nobody judged.
         let dir = crate::test_support::test_tempdir().unwrap();
         let state = dir.path().join("csaf.json");
         let big = "x".repeat(MAX_CSAF_BYTES + 1);
@@ -1982,9 +2080,28 @@ mod tests {
                 &big,
             );
         let report = discover(&http, &state, &BTreeSet::new());
-        assert!(report.complete, "{report:?}");
+        assert!(!report.complete, "{report:?}");
         assert_eq!(report.unjudgeable, 1, "{report:?}");
-        assert!(report.error.is_none(), "{report:?}");
+        assert!(report.watermark_after.is_none(), "{report:?}");
+        assert!(
+            report
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("unjudgeable")),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn valid_timestamp_rejects_impossible_calendar_and_future() {
+        assert!(valid_timestamp("2026-12-27T00:43:33Z"));
+        assert!(!valid_timestamp("9999-99-99T99:99:99Z"));
+        assert!(!valid_timestamp("2026-02-30T00:00:00Z"));
+        assert!(!valid_timestamp("2026-13-01T00:00:00Z"));
+        assert!(!valid_timestamp("2026-01-01T24:00:00Z"));
+        assert!(
+            parse_changes_line("\"2026/cve-2026-22222.json\",\"9999-01-01T00:00:00Z\"").is_none()
+        );
     }
 
     #[test]
@@ -2000,7 +2117,7 @@ mod tests {
         let state = dir.path().join("csaf.json");
         std::fs::write(
             &state,
-            r#"{"version":1,"watermark":"2026-12-25T00:00:00Z","cache":{}}"#,
+            r#"{"version":3,"watermark":"2026-12-25T00:00:00Z","cache":{}}"#,
         )
         .unwrap();
         let http = FakeHttpClient::new()
@@ -2126,7 +2243,7 @@ mod tests {
         let state = dir.path().join("csaf.json");
         std::fs::write(
             &state,
-            r#"{"version":1,"watermark":"2026-12-27T00:00:00Z","cache":{}}"#,
+            r#"{"version":3,"watermark":"2026-12-27T00:00:00Z","cache":{}}"#,
         )
         .unwrap();
         let http = FakeHttpClient::new().with(
@@ -2398,7 +2515,7 @@ mod tests {
         std::fs::write(
             &state,
             format!(
-                "{{\"version\":2,\"watermark\":\"2026-12-20T00:00:00Z\",\"cache\":{{}},\"compacted\":[{{\"after\":\"{}\",\"through\":\"{}\"}}]}}",
+                "{{\"version\":3,\"watermark\":\"2026-12-20T00:00:00Z\",\"cache\":{{}},\"compacted\":[{{\"after\":\"{}\",\"through\":\"{}\"}}]}}",
                 backlog_ts(compacted),
                 backlog_ts(0)
             ),
@@ -2598,7 +2715,7 @@ mod tests {
         let state = dir.path().join("csaf.json");
         std::fs::write(
             &state,
-            r#"{"version":2,"watermark":null,"cache":{},"compacted":[{"after":"2026-12-26T00:00:00Z","through":"2026-12-27T00:00:00Z"}]}"#,
+            r#"{"version":3,"watermark":null,"cache":{},"compacted":[{"after":"2026-12-26T00:00:00Z","through":"2026-12-27T00:00:00Z"}]}"#,
         )
         .unwrap();
         let mut index = String::new();
@@ -2801,6 +2918,54 @@ mod tests {
             assert!(report.hits.is_empty());
             assert!(http.gets().is_empty(), "{:?}", http.gets());
             assert_eq!(std::fs::read_to_string(&state).unwrap(), seed);
+        }
+    }
+
+    #[test]
+    fn pre_fix_state_migration_rewinds_never_raises_watermark() {
+        // v1/v2 state may claim history nobody judged: the
+        // migration drops compacted intervals and rewinds
+        // the watermark to the oldest claimed segment or
+        // surviving cache entry, never raises it, keeps a
+        // bootstrap None, and resets to a full rescan when
+        // nothing survives to rewind to.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("csaf.json");
+        let cases: [(&str, Option<&str>); 5] = [
+            // Watermark below the interval: kept, not raised
+            // to interval.after.
+            (
+                r#"{"version":2,"watermark":"2026-12-20T00:00:00Z","cache":{},"compacted":[{"after":"2026-12-26T00:00:00Z","through":"2026-12-27T00:00:00Z"}]}"#,
+                Some("2026-12-20T00:00:00Z"),
+            ),
+            // Bootstrap watermark with intervals: stays None,
+            // intervals dropped.
+            (
+                r#"{"version":2,"watermark":null,"cache":{},"compacted":[{"after":"2026-12-26T00:00:00Z","through":"2026-12-27T00:00:00Z"}]}"#,
+                None,
+            ),
+            // Watermark with no interval/cache: full rescan.
+            (
+                r#"{"version":2,"watermark":"2026-12-20T00:00:00Z","cache":{},"compacted":[]}"#,
+                None,
+            ),
+            // v1 watermark claims the same unjudged history.
+            (
+                r#"{"version":1,"watermark":"2026-12-20T00:00:00Z","cache":{},"compacted":[]}"#,
+                None,
+            ),
+            // Surviving cache entry bounds the rewind.
+            (
+                r#"{"version":2,"watermark":"2026-12-28T00:00:00Z","cache":{"2026/cve-2026-0001.json":{"changed":"2026-12-25T00:00:00Z","unjudgeable":true,"hits":[]}},"compacted":[]}"#,
+                Some("2026-12-25T00:00:00Z"),
+            ),
+        ];
+        for (seed, expected) in cases {
+            std::fs::write(&path, seed).unwrap();
+            let state = load_discovery_state(&path).unwrap();
+            assert_eq!(state.version, DISCOVERY_STATE_VERSION, "{seed}");
+            assert!(state.compacted.is_empty(), "{seed}: {state:?}");
+            assert_eq!(state.watermark.as_deref(), expected, "{seed}");
         }
     }
 }
