@@ -1057,6 +1057,26 @@ fn dashboard_pages_keep_escaped_details_and_empty_states() {
 }
 
 #[test]
+fn dashboard_skip_link_is_visually_hidden_until_focus() {
+    // The theme sheet hides `.skip:not(:focus)`; the header
+    // skip link must carry that class or it renders as a
+    // visible header link on every dashboard page.
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    for path in ["/?tab=queue", "/?tab=system"] {
+        let html = route_test(&get(path), &snapshot, &config).body;
+        assert!(
+            html.contains("class=\"skip\" href=\"#main\""),
+            "{path} skip link must carry the skip class"
+        );
+    }
+    let queue = route_test(&get("/?tab=queue"), &snapshot, &config).body;
+    assert!(queue.contains("aria-label=\"Queue sections\""));
+    let system = route_test(&get("/?tab=system"), &snapshot, &config).body;
+    assert!(system.contains("aria-label=\"System sections\""));
+}
+
+#[test]
 fn cycle_tab_renders_tool_metrics() {
     let snapshot = canned_snapshot();
     let config = canned_config();
