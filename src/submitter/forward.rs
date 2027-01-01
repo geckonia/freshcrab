@@ -2784,6 +2784,11 @@ pub(crate) fn run_forward_evaluations(
     // A flip to Testing sets both, binding every hold path.
     let mut testing = may_act.effective_testing();
     let mut effective_testing = testing;
+    // The applied trust snapshot advances when a flip is
+    // taken at entry or mid-loop, so the candidates a
+    // testing partition releases are evaluated once
+    // instead of repartitioning on the same flip forever.
+    let mut applied_trust = AppliedTrust::new(config.trust.updater);
     // Boundary recheck before the forward leg: a flip or an
     // auth latch landing during the direct leg binds here.
     // The flip binds first, like the direct leg: a drain
@@ -2794,7 +2799,7 @@ pub(crate) fn run_forward_evaluations(
         // The trust flip binds beside the gate flip,
         // like the direct leg.
         let trust_now = effective_updater_trust(config, broker_state);
-        let trust_flip = trust_boundary_flip(config.trust.updater, trust_now);
+        let trust_flip = applied_trust.observe(trust_now);
         match (boundary_flip(snapshot, gate_now), trust_flip) {
             (BoundaryFlip::DrainHold, _) | (_, BoundaryFlip::DrainHold) => {
                 let (direct, forwards) =
@@ -3140,7 +3145,7 @@ pub(crate) fn run_forward_evaluations(
         let flip = if broker_state.is_some() {
             match (
                 boundary_flip(snapshot, gate_now),
-                trust_boundary_flip(config.trust.updater, trust_now),
+                applied_trust.observe(trust_now),
             ) {
                 (BoundaryFlip::DrainHold, _) | (_, BoundaryFlip::DrainHold) => {
                     BoundaryFlip::DrainHold
