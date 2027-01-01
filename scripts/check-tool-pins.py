@@ -579,27 +579,23 @@ def main(argv=None):
                 )
     for arg in sorted(set(pins) - checked):
         failures.append(f"ARG {arg} has no registry check in this script; add one")
-    for arg, value in sorted(quadlet_pins.items()):
+    for arg in sorted(quadlet_pins):
         if arg not in checked:
             failures.append(
                 f"quadlet ARG {arg} has no registry check in this script; add one"
             )
-        elif pins.get(arg) != value:
-            failures.append(
-                f"quadlet ARG {arg}={value} diverges from Dockerfile pin"
-                f" {pins.get(arg)}"
-            )
     # The geectl image pin must sit in the daemon
     # library's series even before registry-latest moves.
+    # Judged after the pin loop, against the effective
+    # pins (below).
     cargo_path = DOCKERFILE.parent / "Cargo.toml"
     try:
         cargo_text = cargo_path.read_text()
+        cargo_error = None
     except OSError as error:
-        failures.append(f"geectl series skew: cannot read Cargo.toml: {error}")
-    else:
-        skew = geectl_series_skew(pins.get("GEECTL_VERSION", ""), cargo_text)
-        if skew is not None:
-            failures.append(skew)
+        cargo_text = None
+        cargo_error = error
+    rewritten_pins = {}
     for arg, label, latest in checks:
         pinned = pins.get(arg)
         if pinned is None:
@@ -673,12 +669,43 @@ def main(argv=None):
                     )
                     continue
             bumps.append((label, pinned, current))
+            rewritten_pins[arg] = current
         else:
             print(f"STALE: {label} pinned {pinned}, registry latest {current}")
             failures.append(
                 f"{label}: pinned {pinned} != registry latest {current};"
                 " bump the pin in a PR or publish the declared version"
             )
+
+    # Consistency checks judge the effective pins: in
+    # --fix mode a bump rewrites the Dockerfile pin (and
+    # the quadlet pin, where present) to the registry
+    # latest, so a pre-fix series skew or quadlet
+    # divergence the rewrite resolves must not block the
+    # write it is repaired by. One the rewrite does not
+    # resolve still fails here, and no partial bump
+    # reaches disk.
+    for arg, value in sorted(quadlet_pins.items()):
+        if arg not in checked:
+            continue
+        effective_quadlet = rewritten_pins.get(arg, value)
+        effective_pin = rewritten_pins.get(arg, pins.get(arg))
+        if effective_quadlet != effective_pin:
+            failures.append(
+                f"quadlet ARG {arg}={effective_quadlet} diverges from"
+                f" Dockerfile pin {effective_pin}"
+            )
+    if cargo_error is not None:
+        failures.append(
+            f"geectl series skew: cannot read Cargo.toml: {cargo_error}"
+        )
+    else:
+        skew = geectl_series_skew(
+            rewritten_pins.get("GEECTL_VERSION", pins.get("GEECTL_VERSION", "")),
+            cargo_text,
+        )
+        if skew is not None:
+            failures.append(skew)
 
     compose_checked = {var for var, _, _, _, _ in compose_checks}
     for var in sorted(set(compose_assignments)):

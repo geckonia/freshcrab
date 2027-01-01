@@ -147,6 +147,7 @@ def run_fix(
     htmx_content=None,
     htmx_tamper=None,
     htmx_mutate=None,
+    cargo='[dependencies]\ngeectl = "0.4.0"\n',
 ):
     """Run main(mode) against fixtures.
 
@@ -164,9 +165,7 @@ def run_fix(
         compose_path = root / "contrib/compose/.env.example"
         ui_a11y_path = root / "scripts/ui-a11y.sh"
         docker_path.write_text(dockerfile)
-        (root / "Cargo.toml").write_text(
-            '[dependencies]\ngeectl = "0.4.0"\n'
-        )
+        (root / "Cargo.toml").write_text(cargo)
         quadlet_path.write_text(quadlet)
         compose_path.write_text(compose)
         if ui_a11y is not None:
@@ -324,6 +323,71 @@ check(
     LAST_MODES["docker"] == 0o640,
     f"mode={oct(LAST_MODES['docker'])}",
 )
+
+# Cross-series geectl skew: --fix judges the series
+# against the rewritten pin, so a registry latest in the
+# daemon series repairs the skew (and unrelated bumps
+# land with it) instead of the pre-fix skew blocking
+# every write. A latest still out of series, and check
+# mode, keep failing with no partial writes.
+skewed_dockerfile = DOCKERFILE.replace(
+    "ARG GEECTL_VERSION=0.4.1", "ARG GEECTL_VERSION=0.5.11"
+)
+skewed_cargo = '[dependencies]\ngeectl = "0.6.0"\n'
+cross_series = dict(
+    current, geectl="0.6.0", **{"@alibaba-group/open-code-review": "1.15.0"}
+)
+rc, docker, quad, compose, ui_a11y = run_fix(
+    cross_series, dockerfile=skewed_dockerfile, cargo=skewed_cargo
+)
+check("cross-series fix rc", rc == 0, f"rc={rc}")
+check("cross-series fix rewrites geectl", "ARG GEECTL_VERSION=0.6.0" in docker)
+check(
+    "cross-series fix lands unrelated bump",
+    "ARG OPEN_CODE_REVIEW_VERSION=1.15.0" in docker,
+)
+unresolved = dict(cross_series, geectl="0.5.12")
+rc, docker, quad, compose, ui_a11y = run_fix(
+    unresolved, dockerfile=skewed_dockerfile, cargo=skewed_cargo
+)
+check("unresolved skew fix fails", rc == 1, f"rc={rc}")
+check(
+    "unresolved skew writes nothing",
+    docker == skewed_dockerfile and compose == COMPOSE_ENV,
+)
+rc, docker, *_ = run_fix(
+    cross_series,
+    dockerfile=skewed_dockerfile,
+    cargo=skewed_cargo,
+    mode=(),
+)
+check(
+    "cross-series check mode fails",
+    rc == 1 and docker == skewed_dockerfile,
+    f"rc={rc}",
+)
+
+# Quadlet divergence is the same class: a bump rewrites
+# both files to the registry latest, so --fix repairs a
+# diverged quadlet pin; with nothing to bump the
+# divergence stands and nothing is written.
+diverged_quadlet = QUADLET + "ARG GEECTL_VERSION=0.4.0\n"
+rc, docker, quad, *_ = run_fix(
+    dict(current, geectl="0.4.2"), quadlet=diverged_quadlet
+)
+check("diverged quadlet fix rc", rc == 0, f"rc={rc}")
+check(
+    "diverged quadlet fix rewrites both",
+    "ARG GEECTL_VERSION=0.4.2" in docker
+    and "ARG GEECTL_VERSION=0.4.2" in quad,
+)
+rc, docker, quad, *_ = run_fix(current, quadlet=diverged_quadlet)
+check(
+    "diverged quadlet without bump fails",
+    rc == 1 and docker == DOCKERFILE and quad == diverged_quadlet,
+    f"rc={rc}",
+)
+
 # A stale vendored htmx pin fails in fix mode too: the file
 # and the version move together in a reviewed vendoring
 # change, never by rewriting the pin alone.
