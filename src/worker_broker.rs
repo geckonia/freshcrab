@@ -49,6 +49,11 @@ pub const RPMS_DIR: &str = "rpms";
 /// generous headroom and bounds what a worker can make the
 /// daemon allocate.
 const MAX_REQUEST_BYTES: u64 = 1_048_576;
+/// The total bound on reading one broker request line. The
+/// worker writes its one request immediately on connect, so
+/// a peer that sends nothing (or drips) must not hold the
+/// single serial broker thread until the run deadline.
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// The largest broker response the client reads. A build log
 /// tail is capped at 4 MiB by geectl; 8 MiB covers its JSON
 /// escaping.
@@ -1890,7 +1895,14 @@ fn handle_connection(
     {
         return;
     }
-    let response = match read_request(&stream, serving, generation, started, deadline) {
+    let response = match read_request(
+        &stream,
+        serving,
+        generation,
+        started,
+        deadline,
+        REQUEST_READ_TIMEOUT,
+    ) {
         Ok(request) => {
             if !crate::digest::constant_time_eq(request.token.as_bytes(), token.as_bytes()) {
                 BrokerResponse {
@@ -1953,23 +1965,30 @@ fn handle_connection(
 }
 
 /// Read one broker request line under the run deadline, the
-/// stop flag and the abandon generation, re-judged between
-/// bounded reads: a slow-drip peer cannot hold the single
-/// broker thread past the deadline, and an abandon during
-/// the read ends it instead of quiescing behind a read that
-/// never completes. The socket read timeout (250 ms) is the
-/// poll cadence; a timeout with no byte is not an error.
+/// stop flag, the abandon generation and a dedicated total
+/// read bound, re-judged between bounded reads: a silent or
+/// slow-drip peer cannot hold the single broker thread past
+/// the read bound (let alone the run deadline), and an
+/// abandon during the read ends it instead of quiescing
+/// behind a read that never completes. The socket read
+/// timeout (250 ms) is the poll cadence; a timeout with no
+/// byte is not an error until the total bound expires.
 fn read_request(
     stream: &UnixStream,
     serving: &BrokerServing,
     generation: u64,
     started: Instant,
     deadline: Duration,
+    read_timeout: Duration,
 ) -> Result<BrokerRequest, String> {
+    let read_started = Instant::now();
     let mut reader = stream;
     let mut line = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
+        if read_started.elapsed() >= read_timeout {
+            return Err("broker request read timed out".to_string());
+        }
         if serving.stop.load(Ordering::SeqCst)
             || serving.generation.load(Ordering::SeqCst) != generation
             || started.elapsed() >= deadline
