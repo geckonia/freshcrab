@@ -129,9 +129,10 @@ impl QueueEntry {
             && !self.cancelling()
             && !self.cancelled()
             && !(self.kind == UpdateKind::Hotfix && kind == UpdateKind::Hotfix)
-            && self.declined_filing.as_ref().is_some_and(|declined| {
-                compare_evr(&declined.upstream_version, version) == Ordering::Equal
-            })
+            && self
+                .declined_filing
+                .as_ref()
+                .is_some_and(|declined| same_candidate(&declined.upstream_version, version))
     }
 
     /// Whether this entry is exactly the (package, instance) pair:

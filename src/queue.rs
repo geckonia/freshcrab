@@ -44,7 +44,7 @@ use crate::review_queue::{
 };
 use crate::sources::ForgeKind;
 use crate::target::Target;
-use crate::version::{compare_evr, is_newer, landed_at_or_past};
+use crate::version::{is_newer, landed_at_or_past, same_candidate};
 pub(crate) mod checks;
 pub use crate::waits::{BuildWaitVerdict, WaitState};
 use crate::worker::{OcrSummary, OcrVerdict, OcrVerdictKind};
@@ -54,7 +54,6 @@ use geectl::obs_name::valid_obs_name;
 use percent_encoding::{AsciiSet, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;

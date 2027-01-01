@@ -370,37 +370,45 @@ fn parse_pypi_name(url: &ParsedUrl) -> Option<String> {
             && segments[2].len() >= 32
         {
             let file = percent_decode(segments[3]);
-            let stem = [
+            let (stem, wheel) = [
                 ".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".txz", ".zip", ".whl",
             ]
             .iter()
-            .find_map(|suffix| file.strip_suffix(suffix))
-            .unwrap_or(&file);
-            // Name is everything before the first `-`
-            // that starts a version, macro, or wheel tag
-            // segment; a name carrying `-` itself
-            // (`foo-bar-1.0`) keeps its segments until a
-            // version-shaped or macro segment.
-            let mut name_end = None;
-            let mut offset = 0;
-            for segment in stem.split('-') {
-                // A version segment is PEP 440-shaped
-                // (`1.0`, `1.0rc1`, `1.0rc1.post1`,
-                // `2!1.0`) or a macro; a digit-start name
-                // segment (`foo-2bar-1.0`) stays part of
-                // the name.
-                let version_shaped = segment.starts_with('%') || is_pep440_version_segment(segment);
-                if offset > 0 && version_shaped {
-                    name_end = Some(offset - 1);
-                    break;
+            .find_map(|suffix| {
+                file.strip_suffix(suffix)
+                    .map(|stem| (stem, *suffix == ".whl"))
+            })
+            .unwrap_or((&file, false));
+            // The version boundary follows the archive
+            // format, never the first version-shaped
+            // segment: an sdist stem is
+            // `<name>-<version>` with the version last
+            // (`foo-2-1.0` names foo-2, not foo), and a
+            // wheel stem is
+            // `<name>-<version>-<tags...>` with the name
+            // first (wheel names carry no hyphen). A macro
+            // segment stands in for the version in either
+            // position. No version at the format's boundary
+            // means no registry identity can be read.
+            let version_shaped =
+                |segment: &str| segment.starts_with('%') || is_pep440_version_segment(segment);
+            let name = if wheel {
+                let mut parts = stem.splitn(3, '-');
+                match (parts.next(), parts.next()) {
+                    (Some(name), Some(version)) if version_shaped(version) => Some(name),
+                    _ => None,
                 }
-                offset += segment.len() + 1;
-            }
-            // No version segment identified: no registry
-            // identity can be read from the stem, and the
-            // whole stem is never the project name.
-            let name = &stem[..name_end?];
-            if name.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+            } else {
+                stem.rsplit_once('-')
+                    .filter(|(_, version)| version_shaped(version))
+                    .map(|(name, _)| name)
+            };
+            // A PyPI project name starts and ends
+            // alphanumeric: `foo-` (from `foo--1.0`) is no
+            // project, however forge-shaped its middle is.
+            if let Some(name) = name
+                && name.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+                && name.ends_with(|ch: char| ch.is_ascii_alphanumeric())
                 && crate::validate::is_forge_segment(name, false)
             {
                 return Some(name.to_string());
@@ -2099,6 +2107,13 @@ mod tests {
                 "https://files.pythonhosted.org/packages/ab/cd/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/python-v8-1.0.tar.gz",
                 "python-v8",
             ),
+            // A numeric name segment is not the version
+            // boundary in an sdist stem: the version is the
+            // final segment, so this names foo-2, never foo.
+            (
+                "https://files.pythonhosted.org/packages/ab/cd/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/foo-2-1.0.tar.gz",
+                "foo-2",
+            ),
         ] {
             assert_eq!(
                 parse_forge_url(url),
@@ -2118,6 +2133,9 @@ mod tests {
         for url in [
             "https://files.pythonhosted.org/packages/ab/cd/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/foo.tar.gz",
             "https://files.pythonhosted.org/packages/ab/cd/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/foo-2bar.tar.gz",
+            // foo- is not a valid project name: a name must
+            // end alphanumeric too.
+            "https://files.pythonhosted.org/packages/ab/cd/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/foo--1.0.tar.gz",
         ] {
             assert_eq!(parse_forge_url(url), None, "{url}");
         }

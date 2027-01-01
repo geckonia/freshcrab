@@ -260,62 +260,13 @@ pub(crate) const STABLE_SUFFIXES: &[&str] = &[
 /// stays in the base.
 fn split_prerelease(version: &str) -> (&str, Option<&str>) {
     let judged = version.split('+').next().unwrap_or(version);
-    if let Some((base, suffix)) = judged.split_once('-') {
-        let word: String = suffix
-            .chars()
-            .take_while(|c| c.is_ascii_alphabetic())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        if !word.is_empty() && !STABLE_SUFFIXES.contains(&word.as_str()) {
-            return (base, Some(suffix));
-        }
-        // A stable or numeric hyphen suffix is a release
-        // spelling; a prerelease behind it still splits:
-        // hyphen-separated (`1.0-lts-rc1`,
-        // `1.0-release-candidate`) or attached after the
-        // stable word's digits (`1.0-patch1rc1`).
-        if let Some((_, rest)) = suffix.split_once('-') {
-            let rest_word: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphabetic())
-                .collect::<String>()
-                .to_ascii_lowercase();
-            if !rest_word.is_empty() && !STABLE_SUFFIXES.contains(&rest_word.as_str()) {
-                let cut = judged.len() - rest.len() - 1;
-                return (&judged[..cut], Some(rest));
-            }
-        }
-        let suffix_bytes = suffix.as_bytes();
-        let mut index = 0;
-        while index < suffix_bytes.len() {
-            if !suffix_bytes[index].is_ascii_alphabetic() {
-                index += 1;
-                continue;
-            }
-            let start = index;
-            while index < suffix_bytes.len() && suffix_bytes[index].is_ascii_alphabetic() {
-                index += 1;
-            }
-            if start > 0 {
-                let run = suffix[start..index].to_ascii_lowercase();
-                let followed_by_digit =
-                    index < suffix_bytes.len() && suffix_bytes[index].is_ascii_digit();
-                if PRERELEASE_MARKERS.contains(&run.as_str())
-                    || (matches!(run.as_str(), "a" | "b" | "c" | "m") && followed_by_digit)
-                {
-                    let cut = judged.len() - suffix.len() + start;
-                    return (
-                        judged[..cut].trim_end_matches(['-', '.', '_']),
-                        Some(&judged[cut..]),
-                    );
-                }
-            }
-        }
-        return (version, None);
-    }
-    // Attached/separated marker: scan letter runs; a run
-    // that is a marker (or a single-letter marker with a
-    // following digit) splits there, provided a digit or
+    // Attached/separated marker first, wherever it sits:
+    // a marker in the version proper (`1.0rc1-1`) still
+    // splits even when a numeric or stable hyphen suffix
+    // follows it, and a marker behind a stable suffix
+    // (`1.0-lts-rc1`, `1.0-patch1rc1`) splits there too.
+    // A run that is a marker (or a single-letter marker
+    // with a following digit) splits, provided a digit or
     // separator precedes it so a leading word (`rc1`
     // alone) is not a version with an empty base.
     let bytes = judged.as_bytes();
@@ -341,6 +292,20 @@ fn split_prerelease(version: &str) -> (&str, Option<&str>) {
             }
         }
     }
+    // Hyphen suffix carrying a non-stable word
+    // (`2.0-foo`): prerelease-shaped even though the word
+    // is no known marker. A stable or numeric suffix is a
+    // release spelling, judged in `compare_candidate`.
+    if let Some((base, suffix)) = judged.split_once('-') {
+        let word: String = suffix
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if !word.is_empty() && !STABLE_SUFFIXES.contains(&word.as_str()) {
+            return (base, Some(suffix));
+        }
+    }
     (version, None)
 }
 
@@ -361,10 +326,14 @@ fn compare_candidate(a: &str, b: &str) -> Ordering {
     let (base_b, pre_b) = split_prerelease(rest_b);
     // Trailing zero segments before a stable suffix are
     // the same base too (`2.0.0-lts` == `2.0-lts`).
-    fn strip_stable_suffix(base: &str) -> (&str, Option<&str>) {
-        // Strip a trailing run of stable-suffix segments
-        // (`-lts-stable`, `-lts1`), returning the whole run
-        // as the tail.
+    fn strip_release_tail(base: &str) -> (&str, Option<&str>) {
+        // Strip a trailing run of release segments
+        // (`-lts-stable`, `-lts1`, `-1`, `-2-1`), returning
+        // the whole run as the tail. A digit-start segment
+        // is a release component, separate from the
+        // version: `1.0-1` keeps its `1` out of the head,
+        // so it never reads equal to `1.0.1` through
+        // rpmvercmp's separator skipping.
         let mut head = base;
         let mut tail_start = None;
         while let Some((rest, tail)) = head.rsplit_once('-') {
@@ -373,7 +342,9 @@ fn compare_candidate(a: &str, b: &str) -> Ordering {
                 .take_while(|c| c.is_ascii_alphabetic())
                 .collect::<String>()
                 .to_ascii_lowercase();
-            if !STABLE_SUFFIXES.contains(&word.as_str()) {
+            if !STABLE_SUFFIXES.contains(&word.as_str())
+                && !tail.starts_with(|c: char| c.is_ascii_digit())
+            {
                 break;
             }
             tail_start = Some(rest.len() + 1);
@@ -386,8 +357,8 @@ fn compare_candidate(a: &str, b: &str) -> Ordering {
     // there, so the stable side drops it here too.
     let base_a = base_a.split('+').next().unwrap_or(base_a);
     let base_b = base_b.split('+').next().unwrap_or(base_b);
-    let (head_a, tail_a) = strip_stable_suffix(base_a);
-    let (head_b, tail_b) = strip_stable_suffix(base_b);
+    let (head_a, tail_a) = strip_release_tail(base_a);
+    let (head_b, tail_b) = strip_release_tail(base_b);
     // Stripped heads compare first, so the order is a
     // total order on (head, stable tail, prerelease): a
     // prerelease of one release (`1.0.0-rc1`) never
@@ -447,12 +418,13 @@ fn compare_candidate(a: &str, b: &str) -> Ordering {
         (None, Some(_)) => Ordering::Less,
         (Some(_), None) => Ordering::Greater,
         (Some(tail_a), Some(tail_b)) => {
-            let (tail_a, tail_b) = (tail_a.to_ascii_lowercase(), tail_b.to_ascii_lowercase());
-            if versions_equal(&tail_a, &tail_b) {
-                Ordering::Equal
-            } else {
-                rpmvercmp(&tail_a, &tail_b)
-            }
+            // One normalized ordering for tails, as for
+            // heads: zero-folded equality beside raw
+            // rpmvercmp cycles (`sp1` == `sp1.0`, yet only
+            // one of them sorts below `sp1.final`).
+            let tail_a = normalize_head(&tail_a.to_ascii_lowercase());
+            let tail_b = normalize_head(&tail_b.to_ascii_lowercase());
+            rpmvercmp(&tail_a, &tail_b)
         }
     };
     if tail_ordering != Ordering::Equal {
@@ -461,7 +433,11 @@ fn compare_candidate(a: &str, b: &str) -> Ordering {
     match (pre_a, pre_b) {
         (None, Some(_)) => Ordering::Greater,
         (Some(_), None) => Ordering::Less,
-        (Some(suffix_a), Some(suffix_b)) => rpmvercmp(suffix_a, suffix_b),
+        (Some(suffix_a), Some(suffix_b)) => {
+            let suffix_a = normalize_head(&suffix_a.to_ascii_lowercase());
+            let suffix_b = normalize_head(&suffix_b.to_ascii_lowercase());
+            rpmvercmp(&suffix_a, &suffix_b)
+        }
         (None, None) => Ordering::Equal,
     }
 }
@@ -470,6 +446,15 @@ fn compare_candidate(a: &str, b: &str) -> Ordering {
 /// Prerelease-aware: stable `2.0` is newer than the
 /// `2.0-rc1` candidate filed before it, and the rc is
 /// never newer than the stable release.
+/// True when two candidate spellings name the same
+/// update under candidate ordering (`1.0` and `1.0.0`
+/// are one update, neither newer): the equality every
+/// same-update park/decline check reads, so it can
+/// never disagree with `is_newer`.
+pub(crate) fn same_candidate(a: &str, b: &str) -> bool {
+    compare_candidate(a, b) == Ordering::Equal
+}
+
 pub fn is_newer(candidate: &str, current: &str) -> bool {
     compare_candidate(candidate, current) == Ordering::Greater
 }
@@ -2505,6 +2490,31 @@ mod tests {
         assert!(is_newer("1.0.a", "1.0.0"));
         assert!(is_newer("1.0.m", "1.0.0"));
         assert!(!is_newer("1.0-patch1", "2.0.0-rc1"));
+        // Stable tails use the same normalized ordering as
+        // heads: all three pairs among sp1, sp1.0 and
+        // sp1.final agree (zero-folded equality must not
+        // cycle against the alpha segment).
+        assert!(!is_newer("1.0-sp1", "1.0-sp1.0"));
+        assert!(!is_newer("1.0-sp1.0", "1.0-sp1"));
+        assert!(landed_at_or_past("1.0-sp1", "1.0-sp1.0"));
+        assert!(landed_at_or_past("1.0-sp1.0", "1.0-sp1"));
+        assert!(is_newer("1.0-sp1.final", "1.0-sp1"));
+        assert!(is_newer("1.0-sp1.final", "1.0-sp1.0"));
+        assert!(!is_newer("1.0-sp1", "1.0-sp1.final"));
+        assert!(!is_newer("1.0-sp1.0", "1.0-sp1.final"));
+        // A numeric hyphen component is a release, separate
+        // from the version: 1.0-1 is not 1.0.1.
+        assert!(!landed_at_or_past("1.0-1", "1.0.1"));
+        assert!(!is_newer("1.0-1", "1.0.1"));
+        assert!(is_newer("1.0.1", "1.0-1"));
+        assert!(is_newer("1.0-2", "1.0-1"));
+        assert!(landed_at_or_past("1.0-1", "1.0-1"));
+        // An attached prerelease marker before a numeric
+        // release still orders below stable.
+        assert!(!is_newer("1.0rc1-1", "1.0"));
+        assert!(is_newer("1.0", "1.0rc1-1"));
+        assert!(landed_at_or_past("1.0", "1.0rc1-1"));
+        assert!(!landed_at_or_past("1.0rc1-1", "1.0"));
     }
 
     #[test]

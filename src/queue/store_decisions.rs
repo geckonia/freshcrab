@@ -1254,7 +1254,7 @@ impl Queue {
                 if self.entries.iter().any(|e| {
                     e.matches_work_item_target(target, package, instance)
                         && e.status == "escalated"
-                        && compare_evr(&e.upstream_version, upstream) == Ordering::Equal
+                        && same_candidate(&e.upstream_version, upstream)
                 }) {
                     // No Hotfix exception, unlike `add`: event
                     // creation is always Routine, so a Hotfix

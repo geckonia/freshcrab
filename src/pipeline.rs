@@ -38,7 +38,6 @@ use crate::dispatcher::{
 use crate::dry_run::DryRun;
 use crate::factory::FACTORY_PROJECT;
 use crate::factory::FactoryClient;
-use crate::factory::parse_spec_version;
 use crate::forward::ForwardVerdict;
 mod cancellation;
 mod maintenance_gitea;

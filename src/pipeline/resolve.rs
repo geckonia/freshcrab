@@ -2592,12 +2592,10 @@ impl GateSource for PipelineGateSource<'_, '_> {
         // is unjudgeable and never landed.
         let landed = match spec.as_deref() {
             Some(spec) => match crate::version::parse_spec_evr(spec) {
-                Ok(evr) => parse_spec_version(spec).is_some_and(|version| {
-                    crate::version::landed_at_or_past(
-                        &format!("{}:{version}", evr.epoch),
-                        &entry.upstream_version,
-                    )
-                }),
+                Ok(evr) => crate::version::landed_at_or_past(
+                    &format!("{}:{}", evr.epoch, evr.version),
+                    &entry.upstream_version,
+                ),
                 Err(error) => {
                     // An unjudgeable devel EVR (conditional
                     // or malformed Epoch/Version tag) may

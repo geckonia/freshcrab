@@ -148,7 +148,7 @@ impl QueueEntry {
             RunAction::Retry(max_respawns)
                 if self.status == "cancelled"
                     && self.declined_filing.as_ref().is_none_or(|d| {
-                        compare_evr(&d.upstream_version, &self.upstream_version) != Ordering::Equal
+                        !same_candidate(&d.upstream_version, &self.upstream_version)
                     })
                     && self.lock.is_none()
                     && self.spawn_record.is_none()
@@ -298,9 +298,10 @@ impl Queue {
                 .is_some_and(|b| b.filing_unresolved(&f.instance, &f.sr_id))
         }) || any_for_package(&|other: &QueueEntry| {
             other.matches_work_item_target(&entry.target, &entry.package, &entry.instance)
-                && other.declined_filing.as_ref().is_some_and(|d| {
-                    compare_evr(&d.upstream_version, &entry.upstream_version) == Ordering::Equal
-                })
+                && other
+                    .declined_filing
+                    .as_ref()
+                    .is_some_and(|d| same_candidate(&d.upstream_version, &entry.upstream_version))
         })
     }
 

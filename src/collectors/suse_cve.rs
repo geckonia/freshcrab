@@ -804,16 +804,6 @@ fn load_discovery_state(path: &Path) -> Result<DiscoveryState, String> {
         // rescans once under the refusal. With no interval
         // and no surviving cache entry the only honest
         // rewind is a full rescan.
-        let interval_oldest = state
-            .compacted
-            .iter()
-            .map(|interval| interval.after.clone())
-            .min();
-        let cache_oldest = state
-            .cache
-            .values()
-            .map(|entry| entry.changed.clone())
-            .min();
         let oldest_claimed = state
             .compacted
             .iter()
@@ -825,24 +815,16 @@ fn load_discovery_state(path: &Path) -> Result<DiscoveryState, String> {
             None
         } else {
             match (state.watermark.take(), oldest_claimed) {
-                // Only the newest record retained (oldest
-                // at or above the watermark) proves nothing
-                // about coverage below it: a completed
-                // legacy scan pruned the older segment,
-                // unjudgeable records included. Clear for
-                // a full rescan instead of keeping a
-                // watermark the older record can never
+                // The oldest surviving claim at or above
+                // the watermark — interval or cache entry,
+                // whichever source survives — proves
+                // nothing about pruned history below it: a
+                // completed legacy scan pruned the older
+                // segment, unjudgeable records included.
+                // Clear for a full rescan instead of keeping
+                // a watermark the older record can never
                 // re-enter under.
-                (Some(watermark), Some(_))
-                    if cache_oldest
-                        .as_deref()
-                        .is_some_and(|oldest| oldest >= watermark.as_str())
-                        && interval_oldest
-                            .as_deref()
-                            .is_none_or(|after| after >= watermark.as_str()) =>
-                {
-                    None
-                }
+                (Some(watermark), Some(oldest)) if oldest >= watermark => None,
                 (Some(watermark), Some(oldest)) => Some(watermark.min(oldest)),
                 (Some(_), None) => None,
                 // A repaired watermark rewinds to the
@@ -3110,11 +3092,13 @@ mod tests {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("csaf.json");
         let cases: [(&str, Option<&str>); 7] = [
-            // Watermark below the interval: kept, not raised
-            // to interval.after.
+            // Empty cache, surviving interval above the
+            // watermark: the interval proves nothing about
+            // pruned history below it, so the unproven
+            // boundary resets to a full rescan.
             (
                 r#"{"version":2,"watermark":"2026-12-20T00:00:00Z","cache":{},"compacted":[{"after":"2026-12-26T00:00:00Z","through":"2026-12-27T00:00:00Z"}]}"#,
-                Some("2026-12-20T00:00:00Z"),
+                None,
             ),
             // Bootstrap watermark with intervals: stays None,
             // intervals dropped.
