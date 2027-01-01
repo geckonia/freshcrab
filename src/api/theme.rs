@@ -198,6 +198,39 @@ pub(crate) fn css_normalized(css: &str) -> String {
     out
 }
 
+/// Where `css` carries `rule` as complete selector text
+/// (or a declaration), ignoring formatting whitespace.
+/// Both ends must sit on a boundary: a plain substring
+/// check lets `header nav ol` satisfy a `nav ol` rule
+/// and `nav a[aria-current="true"] span` satisfy the
+/// current-link pin, which is how the Queue/System
+/// section navs lost their styling unnoticed. This is a
+/// text pin, not a CSS parser: it does not judge the
+/// enclosing context (@media, nesting, :where()).
+#[cfg(test)]
+pub(crate) fn rule_at(css: &str, rule: &str) -> Option<usize> {
+    let sheet = css_normalized(css);
+    let needle = css_normalized(rule);
+    if needle.is_empty() {
+        return None;
+    }
+    sheet.match_indices(&needle).find_map(|(at, _)| {
+        let before_ok = matches!(
+            sheet[..at].chars().next_back(),
+            None | Some('}' | ',' | '{' | ';')
+        ) || sheet[..at].ends_with("<style>");
+        let after = sheet[at + needle.len()..].chars().next();
+        let after_ok = needle.ends_with('}') || matches!(after, None | Some(',' | '{' | ';' | '}'));
+        (before_ok && after_ok).then_some(at)
+    })
+}
+
+/// Whether `css` carries `rule`; see [`rule_at`].
+#[cfg(test)]
+pub(crate) fn rule_present(css: &str, rule: &str) -> bool {
+    rule_at(css, rule).is_some()
+}
+
 /// No selector list in `css` mixes a `:has()` selector
 /// with a plain one: a browser without `:has()` discards
 /// the whole list, so the plain selectors must stand in
@@ -248,17 +281,14 @@ pub(crate) fn assert_has_selectors_stand_alone(css: &str) {
 mod tests {
     use super::{
         THEME_COLOR_DARK, THEME_COLOR_LIGHT, THEME_CSS, assert_has_selectors_stand_alone,
-        css_normalized, theme_color_meta,
+        css_normalized, rule_present, theme_color_meta,
     };
     use std::collections::{BTreeMap, BTreeSet};
 
     /// Assert the sheet carries `rule`, ignoring formatting
     /// whitespace on both sides.
     fn assert_rule(rule: &str, why: &str) {
-        assert!(
-            css_normalized(THEME_CSS).contains(&css_normalized(rule)),
-            "{why}: sheet lacks {rule}"
-        );
+        assert!(rule_present(THEME_CSS, rule), "{why}: sheet lacks {rule}");
     }
 
     /// `css` with every `/* ... */` comment removed (an
@@ -1186,6 +1216,44 @@ mod tests {
             "nav a[aria-current=\"true\"]",
             "current-link rule must cover section navs",
         );
+        // A header-only sheet must not satisfy any of the
+        // checks above: `header nav ol` contains `nav ol`
+        // as a substring but styles no section nav.
+        let header_only = "header nav ol { display: flex; flex-wrap: wrap; gap: 4px 8px; } \
+            header nav a { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; } \
+            header nav a[aria-current=\"true\"] { color: red; }";
+        for rule in [
+            "nav ol { display: flex; flex-wrap: wrap; gap: 4px 8px;",
+            "nav a { display: inline-flex; align-items: center; gap: 8px; min-height: 44px;",
+            "nav a[aria-current=\"true\"]",
+        ] {
+            assert!(
+                !rule_present(header_only, rule),
+                "header-only rule must not satisfy {rule}"
+            );
+        }
+        // The same selectors in a list or after another
+        // rule are complete selectors and do satisfy it.
+        assert!(rule_present(
+            "header nav, nav ol { display: flex; }",
+            "nav ol { display: flex;"
+        ));
+        assert!(rule_present(
+            "p { color: red; } nav ol { display: flex; }",
+            "nav ol { display: flex;"
+        ));
+        // A descendant or pseudo variant of the pinned
+        // selector is not the pinned rule either.
+        for variant in [
+            "nav a[aria-current=\"true\"] span { color: red; }",
+            "nav a[aria-current=\"true\"]:hover { color: red; }",
+        ] {
+            assert!(
+                !rule_present(variant, "nav a[aria-current=\"true\"]"),
+                "variant must not satisfy the current-link pin: {variant}"
+            );
+        }
+        assert!(!rule_present("nav ol { display: flex; }", ""));
     }
 
     #[test]

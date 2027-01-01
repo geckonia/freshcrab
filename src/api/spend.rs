@@ -440,7 +440,7 @@ pub fn render(panel: &BudgetPanel, params: &[(String, String)]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::api::theme::{assert_has_selectors_stand_alone, css_normalized};
+    use crate::api::theme::{assert_has_selectors_stand_alone, css_normalized, rule_present};
 
     #[test]
     fn spend_sheet_does_not_reset_section_hover() {
@@ -460,9 +460,10 @@ mod tests {
             "spend sheet must carry one section.overflow-auto rule"
         );
         assert!(
-            sheet.contains(&css_normalized(
+            rule_present(
+                include_str!("spend.css"),
                 "section.overflow-auto { border-radius: var(--radius-s); }"
-            )),
+            ),
             "spend scroller keeps only its radius over the theme section rule"
         );
     }
@@ -474,11 +475,11 @@ mod tests {
 
     #[test]
     fn spend_nav_links_keep_touch_target_minimum() {
-        let sheet = css_normalized(include_str!("spend.css"));
         assert!(
-            sheet.contains(&css_normalized(
+            rule_present(
+                include_str!("spend.css"),
                 "nav[aria-label=\"Spend period\"] a, nav[aria-label=\"Spend pages\"] a { display: inline-flex; align-items: center; min-height: 44px;"
-            )),
+            ),
             "spend nav links must keep the 44px touch-target minimum"
         );
     }

@@ -196,7 +196,7 @@ fn obs_build_renders_from_served_state_with_safe_links_and_wrapping() {
     )
     .body;
     assert!(html.contains("<h2>OBS Branch Build</h2>"));
-    assert!(css_normalized(&html).contains(&css_normalized("overflow-wrap: anywhere")));
+    assert!(rule_present(&html, "overflow-wrap: anywhere"));
     assert!(html.contains("translate=\"no\">default · home:me:branch/renamed"));
     assert!(html.contains("translate=\"no\">&lt;script&gt; / x86_64"));
     assert!(html.contains("worker-reported, revision unverified"));
@@ -571,6 +571,32 @@ fn css_normalized(css: &str) -> String {
     out
 }
 
+/// Where `css` carries `rule` as complete selector text
+/// (or a declaration): both ends on a boundary, so an
+/// ancestor-narrowed or descendant variant cannot satisfy
+/// the pin. Mirrors the theme tests' helper; this crate
+/// cannot reach it (test-only in the daemon crate).
+fn rule_at(css: &str, rule: &str) -> Option<usize> {
+    let sheet = css_normalized(css);
+    let needle = css_normalized(rule);
+    if needle.is_empty() {
+        return None;
+    }
+    sheet.match_indices(&needle).find_map(|(at, _)| {
+        let before_ok = matches!(
+            sheet[..at].chars().next_back(),
+            None | Some('}' | ',' | '{' | ';')
+        ) || sheet[..at].ends_with("<style>");
+        let after = sheet[at + needle.len()..].chars().next();
+        let after_ok = needle.ends_with('}') || matches!(after, None | Some(',' | '{' | ';' | '}'));
+        (before_ok && after_ok).then_some(at)
+    })
+}
+
+fn rule_present(css: &str, rule: &str) -> bool {
+    rule_at(css, rule).is_some()
+}
+
 #[test]
 fn scope_page_renders_shared_theme_and_theme_color() {
     let response = route_test(&get("/scope"), &canned_snapshot(), &canned_config());
@@ -604,7 +630,7 @@ fn scope_page_renders_shared_theme_and_theme_color() {
         "#apply[aria-busy=\"true\"]::before",
     ] {
         assert!(
-            sheet.contains(&css_normalized(rule)),
+            rule_present(html, rule),
             "scope spinner must key on aria-busy: {rule}"
         );
     }
@@ -662,7 +688,7 @@ fn component_fragments_distinguish_disabled_from_busy() {
     ] {
         let sheet = css_normalized(fragment);
         for rule in rules {
-            assert!(sheet.contains(&css_normalized(rule)), "{name} lacks {rule}");
+            assert!(rule_present(fragment, rule), "{name} lacks {rule}");
         }
         for unguarded in [
             "button:hover{",
@@ -688,20 +714,19 @@ fn component_fragments_distinguish_disabled_from_busy() {
     // included, so the later equal-specificity rule must win)
     // darkens it. An active rule that only repeats the hover
     // background reads as no press at all.
-    let sheet = css_normalized(run_controls);
-    let hover = css_normalized(
+    let hover_at = rule_at(
+        run_controls,
         "#worker-control button:hover:not(:disabled) \
          { border-color: var(--link); background: var(--inset); filter: none; }",
-    );
-    let pressed = css_normalized(
+    )
+    .expect("run_controls lacks hover rule");
+    let pressed_at = rule_at(
+        run_controls,
         "#worker-control button:active:not(:disabled) \
          { border-color: var(--link); background: var(--inset); \
            filter: brightness(.92); }",
-    );
-    let hover_at = sheet.find(&hover).expect("run_controls lacks hover rule");
-    let pressed_at = sheet
-        .find(&pressed)
-        .expect("run_controls lacks pressed rule");
+    )
+    .expect("run_controls lacks pressed rule");
     assert!(
         pressed_at > hover_at,
         "pressed rule must follow hover at equal specificity, \
@@ -1070,10 +1095,30 @@ fn dashboard_skip_link_is_visually_hidden_until_focus() {
             "{path} skip link must carry the skip class"
         );
     }
-    let queue = route_test(&get("/?tab=queue"), &snapshot, &config).body;
-    assert!(queue.contains("aria-label=\"Queue sections\""));
-    let system = route_test(&get("/?tab=system"), &snapshot, &config).body;
-    assert!(system.contains("aria-label=\"System sections\""));
+    // Each section nav must carry the <ol> the `nav ol`
+    // rule styles and mark its active section, inside the
+    // labelled nav itself: a label alone would pass with
+    // the list or the current marker gone.
+    for (path, label) in [
+        ("/?tab=queue", "Queue sections"),
+        ("/?tab=held", "Queue sections"),
+        ("/?tab=system", "System sections"),
+        ("/?tab=cycle", "System sections"),
+    ] {
+        let html = route_test(&get(path), &snapshot, &config).body;
+        let nav = html
+            .split(&format!("<nav aria-label=\"{label}\"><ol>"))
+            .nth(1)
+            .unwrap_or_else(|| panic!("{path} {label} nav must open with an <ol>"));
+        let nav = nav
+            .split("</ol></nav>")
+            .next()
+            .expect("section nav closes its list");
+        assert!(
+            nav.contains(&format!("<a href=\"{path}\" aria-current=\"true\">")),
+            "{path} {label} nav must mark its active section link"
+        );
+    }
 }
 
 #[test]
