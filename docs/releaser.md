@@ -219,10 +219,28 @@ it may would-do or execute:
   workflow).
 
 Every staging decision also carries `staging-lock`: no
-foreign lock and no manual hold on the workflow staging
-container (`<workflow>:Staging`, `LockedBy` attribute).
-Live execution takes the lock, re-reads to prove
-ownership, mutates, and clears it.
+standing lock on the workflow staging container
+(`<workflow>:Staging`, `LockedBy` attribute) — a foreign
+lock, a manual hold, and another invocation under the
+acting login all fail. Live execution re-reads the lock
+immediately before taking it and refuses any standing
+lock unwritten, verifies the exact signature it wrote
+(user, reason, and timestamp) before mutating, and
+clears only while that signature still stands, so a
+replacement standing at verification or release is
+never erased. The lock write is not conditional — the
+attribute surface offers no compare-and-swap — so the
+re-read narrows the race to the write itself: a lock
+placed in that remaining window can still be
+overwritten, and a replacement landing after the write
+refuses the mutation at verification. Verification reads retry within a bound; when
+ownership cannot be proven, nothing is cleared blind and
+the error names the project and signature that may still
+stand for operator reconciliation, without hiding the
+mutation outcome. Audit records written before this gate
+existed validate against the gate sets of their time, so
+a pre-upgrade trail stays readable and appendable; the
+lock verdict is mandatory for new decisions and records.
 
 Staging decisions judge and execute through geectl's
 typed staging surface; candidate evidence for a submit
