@@ -143,7 +143,14 @@ it may would-do or execute:
   maintenance release carries `maintenance-release` and
   a release carries `release`: the source package
   exists at its pinned revision and built settled
-  succeeded in the named repository on a judged arch —
+  succeeded on a judged arch in the releasing
+  repository derived from the source meta (the
+  repository whose release target names the
+  destination, or the source project's one judged
+  repository; several with no such release target
+  judge UNJUDGED — the action's target repository
+  names a repository of the target project, never of
+  the source) —
   a dirty or otherwise unsettled cell is not build
   evidence — with no settled failed, broken, or
   unresolvable judged cell for the main package or any
@@ -156,7 +163,10 @@ it may would-do or execute:
   against the destination package, and the accept
   effects judge. Several actions (at most 128) all of
   one non-submit shape judge aggregated in that shape's
-  gate, duplicate and conflicting actions failing it —
+  gate, aggregated deletes judging their deletion set
+  together (a sibling-deleted dependent is no
+  dependent), duplicate and conflicting actions
+  failing it —
   two actions landing in one release destination, two
   deletes of one repository, and a cleanup deleting a
   source or release destination a sibling action uses,

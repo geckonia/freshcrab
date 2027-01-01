@@ -163,6 +163,40 @@ impl RdepsCells {
         self.judge_excluding(obs, project, package, package, "delete-rdeps")
     }
 
+    /// Judge deleting `package` from `project` against
+    /// these resolved cells, excluding dependents deleted
+    /// with it: an aggregated delete judges its deletion
+    /// set together, so a sibling-deleted dependent (or
+    /// one of its multibuild flavors) is no dependent.
+    /// `exclude_sources` names the base packages deleted
+    /// from this project, the judged package included.
+    pub(crate) fn judge_excluding_sources(
+        &self,
+        obs: &SshObsClient,
+        project: &str,
+        package: &str,
+        exclude_sources: &BTreeSet<String>,
+    ) -> Result<DeleteRdepsOutcome, GeectlError> {
+        let judged = self.judge_names(
+            obs,
+            project,
+            &[package.to_string()],
+            exclude_sources,
+            "delete-rdeps",
+        )?;
+        if !judged.failures.is_empty() {
+            return Ok(DeleteRdepsOutcome::Dependent {
+                reason: judged.failures.join("; "),
+            });
+        }
+        if !judged.unknowns.is_empty() {
+            return Ok(DeleteRdepsOutcome::Unknown {
+                reason: judged.unknowns.join("; "),
+            });
+        }
+        Ok(DeleteRdepsOutcome::Clear)
+    }
+
     /// Judge one name against these resolved cells, excluding
     /// dependents whose name or source is `exclude_source`
     /// (the submitted package's own flavors: their build
@@ -182,8 +216,13 @@ impl RdepsCells {
         exclude_source: &str,
         label: &str,
     ) -> Result<DeleteRdepsOutcome, GeectlError> {
-        let judged =
-            self.judge_names(obs, project, &[package.to_string()], exclude_source, label)?;
+        let judged = self.judge_names(
+            obs,
+            project,
+            &[package.to_string()],
+            &BTreeSet::from([exclude_source.to_string()]),
+            label,
+        )?;
         if !judged.failures.is_empty() {
             return Ok(DeleteRdepsOutcome::Dependent {
                 reason: judged.failures.join("; "),
@@ -199,7 +238,9 @@ impl RdepsCells {
 
     /// Judge every name in `names` against these resolved
     /// cells, excluding dependents whose name or source is
-    /// `exclude_source`. A proven dependent is a failure naming
+    /// in `exclude_sources` (base names; a flavor of an
+    /// excluded base is excluded with it). A proven
+    /// dependent is a failure naming
     /// it; a project whose cells cannot be resolved and each
     /// unread cell are reported once for the whole name set
     /// with a bounded name summary, never once per name. `Err`
@@ -209,7 +250,7 @@ impl RdepsCells {
         obs: &SshObsClient,
         project: &str,
         names: &[String],
-        exclude_source: &str,
+        exclude_sources: &BTreeSet<String>,
         label: &str,
     ) -> Result<JudgedNames, GeectlError> {
         if let Some(reason) = self.unknown_reason(project, label, names) {
@@ -238,9 +279,11 @@ impl RdepsCells {
                             // the candidate. A dependent merely named
                             // like the dropped name, from another
                             // source, still breaks.
-                            if dep.name == exclude_source
-                                || dep.source.as_deref() == Some(exclude_source)
-                            {
+                            let excluded = |name: &str| {
+                                exclude_sources.contains(name)
+                                    || exclude_sources.contains(crate::hygiene::base_package(name))
+                            };
+                            if excluded(&dep.name) || dep.source.as_deref().is_some_and(excluded) {
                                 continue;
                             }
                             dependents.insert(format!("{} ({repository}/{arch})", dep.name));
@@ -455,7 +498,13 @@ pub(crate) fn dropped_names_outcome(
             continue;
         }
         let cells = resolve_rdeps_cells(obs, project)?;
-        let judged = cells.judge_names(obs, project, dropped, submitted, "rdeps")?;
+        let judged = cells.judge_names(
+            obs,
+            project,
+            dropped,
+            &BTreeSet::from([submitted.to_string()]),
+            "rdeps",
+        )?;
         failures.extend(judged.failures);
         unknowns.extend(judged.unknowns);
     }
