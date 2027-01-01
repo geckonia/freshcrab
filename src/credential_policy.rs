@@ -1951,6 +1951,61 @@ fn downgrade_accept_outcome(
     }
 }
 
+/// The judged-arch repository candidates of a project
+/// meta, grouped by [`crate::scope::repository_identity`]:
+/// download-only repositories (downloads with no rebuild
+/// paths) are excluded — they mirror another cell and
+/// build nothing here — and every spelling of one
+/// repository (`standard` beside `Standard`,
+/// `openSUSE_Tumbleweed` beside `openSUSE_Factory`) is one
+/// candidate group, in first-spelling order. Derivations
+/// that pick a single candidate from a meta group here, so
+/// exact-name deduplication cannot split one repository
+/// into two candidates and refuse it as ambiguous.
+fn grouped_repository_candidates<'a>(
+    project: &str,
+    meta: &'a geectl::obs::ProjectMeta,
+) -> Vec<Vec<&'a geectl::obs::Repository>> {
+    let mut groups: Vec<(String, Vec<&geectl::obs::Repository>)> = Vec::new();
+    for repository in &meta.repositories {
+        let download_only = !repository.downloads.is_empty() && repository.paths.is_empty();
+        if download_only
+            || !repository
+                .arch
+                .iter()
+                .any(|arch| crate::scope::is_default_arch(arch))
+        {
+            continue;
+        }
+        let identity = crate::scope::repository_identity(project, &repository.name);
+        match groups.iter_mut().find(|(group, _)| *group == identity) {
+            Some((_, members)) => {
+                if !members.iter().any(|member| member.name == repository.name) {
+                    members.push(repository);
+                }
+            }
+            None => groups.push((identity, vec![repository])),
+        }
+    }
+    groups.into_iter().map(|(_, members)| members).collect()
+}
+
+/// The spelling a candidate group is read under: the exact
+/// `standard` spelling where present, else a case variant
+/// of it, else the group's first spelling.
+fn preferred_repository<'a>(group: &[&'a geectl::obs::Repository]) -> &'a geectl::obs::Repository {
+    group
+        .iter()
+        .find(|repository| repository.name == "standard")
+        .or_else(|| {
+            group
+                .iter()
+                .find(|repository| repository.name.eq_ignore_ascii_case("standard"))
+        })
+        .copied()
+        .unwrap_or(group[0])
+}
+
 /// Judge the build evidence of a release-shaped accept:
 /// the source package's build cells in the releasing
 /// repository on every judged arch that repository
@@ -1991,40 +2046,33 @@ fn release_build_outcome(
     // repository is; several with no such release target
     // leave the cell ambiguous and unjudged, never a
     // guessed cell.
-    let mut candidates: Vec<&geectl::obs::Repository> = Vec::new();
-    for repository in &meta.repositories {
-        let download_only = !repository.downloads.is_empty() && repository.paths.is_empty();
-        if !download_only
-            && repository
-                .arch
-                .iter()
-                .any(|arch| crate::scope::is_default_arch(arch))
-            && !candidates
-                .iter()
-                .any(|candidate| candidate.name == repository.name)
-        {
-            candidates.push(repository);
-        }
-    }
+    // Candidates group by repository identity, so two
+    // spellings of one repository are one candidate, read
+    // under the exact `standard` spelling where present.
+    let candidates = grouped_repository_candidates(source_project, &meta);
     // A release target binds the destination repository
     // too when the destination is the target project
     // (the action names that repository); a distinct
     // release project leaves the destination repository
     // unnamed, so the project alone establishes it.
+    // A release target on any spelling establishes its
+    // identity group; the group is still read under its
+    // preferred spelling.
     let releasing =
-        |project: Option<&str>, repository: Option<&str>| -> Vec<&geectl::obs::Repository> {
+        |project: Option<&str>, repository: Option<&str>| -> Vec<&Vec<&geectl::obs::Repository>> {
             let Some(project) = project else {
                 return Vec::new();
             };
             candidates
                 .iter()
-                .filter(|candidate| {
-                    candidate.release_targets.iter().any(|target| {
-                        target.project == project
-                            && repository.is_none_or(|name| target.repository == name)
+                .filter(|group| {
+                    group.iter().any(|candidate| {
+                        candidate.release_targets.iter().any(|target| {
+                            target.project == project
+                                && repository.is_none_or(|name| target.repository == name)
+                        })
                     })
                 })
-                .copied()
                 .collect()
         };
     let named = releasing(
@@ -2037,8 +2085,8 @@ fn release_build_outcome(
         named
     };
     let cell = match (named.as_slice(), candidates.as_slice()) {
-        ([only], _) => *only,
-        ([], [only]) => *only,
+        ([only], _) => preferred_repository(only),
+        ([], [only]) => preferred_repository(only),
         ([], []) => {
             return (
                 CheckOutcome::Unknown {
@@ -2052,6 +2100,7 @@ fn release_build_outcome(
         _ => {
             let names: Vec<&str> = candidates
                 .iter()
+                .flatten()
                 .map(|repository| repository.name.as_str())
                 .collect();
             return (
@@ -3336,63 +3385,31 @@ fn landing_repository(
             meta.name
         ));
     }
-    let mut candidates: Vec<&str> = Vec::new();
-    for repository in &meta.repositories {
-        let download_only = !repository.downloads.is_empty() && repository.paths.is_empty();
-        if !download_only
-            && repository
-                .arch
-                .iter()
-                .any(|arch| crate::scope::is_default_arch(arch))
-            && !candidates.contains(&repository.name.as_str())
-        {
-            candidates.push(repository.name.as_str());
-        }
-    }
-    // Group spellings by identity, keeping candidate order;
-    // a group's read name is its `standard` spelling when
-    // it carries one (exact preferred over a case variant),
-    // else its first spelling.
-    let mut groups: Vec<(String, Vec<&str>)> = Vec::new();
-    for name in &candidates {
-        let identity = crate::scope::repository_identity(target_project, name);
-        match groups.iter_mut().find(|(group, _)| *group == identity) {
-            Some((_, names)) => names.push(name),
-            None => groups.push((identity, vec![name])),
-        }
-    }
-    fn read_name<'a>(names: &[&'a str]) -> &'a str {
-        names
-            .iter()
-            .find(|name| **name == "standard")
-            .or_else(|| {
-                names
-                    .iter()
-                    .find(|name| name.eq_ignore_ascii_case("standard"))
-            })
-            .copied()
-            .unwrap_or(names[0])
-    }
+    let groups = grouped_repository_candidates(target_project, meta);
     match groups.as_slice() {
-        [(_, names)] => Ok(read_name(names).to_string()),
+        [only] => Ok(preferred_repository(only).name.clone()),
         [] => Err(format!(
             "target {target_project} carries no repository on a judged arch; the landing repository is unjudged"
         )),
         several => {
-            let standard: Vec<&Vec<&str>> = several
+            let standard: Vec<&Vec<&geectl::obs::Repository>> = several
                 .iter()
-                .map(|(_, names)| names)
-                .filter(|names| {
-                    names
+                .filter(|group| {
+                    group
                         .iter()
-                        .any(|name| name.eq_ignore_ascii_case("standard"))
+                        .any(|repository| repository.name.eq_ignore_ascii_case("standard"))
                 })
                 .collect();
             match standard.as_slice() {
-                [names] => Ok(read_name(names).to_string()),
+                [only] => Ok(preferred_repository(only).name.clone()),
                 _ => Err(format!(
                     "target {target_project} carries several judged-arch repositories ({}) with no single standard; the landing repository is ambiguous and unjudged",
-                    candidates.join(", ")
+                    several
+                        .iter()
+                        .flatten()
+                        .map(|repository| repository.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )),
             }
         }
@@ -6999,6 +7016,54 @@ mod tests {
             verdict.detail
         );
         assert!(verdict.detail.contains("ambiguous"), "{}", verdict.detail);
+        // Spellings of one repository identity are one
+        // releasing candidate, read under the exact
+        // `standard` spelling: `Standard` beside `standard`
+        // does not make the cell ambiguous, and the failed
+        // case-variant cell does not judge.
+        let verdict = judged(&renamed(
+            "<project name=\"devel:foo\">\
+             <repository name=\"Standard\"><arch>x86_64</arch></repository>\
+             <repository name=\"standard\"><arch>x86_64</arch></repository></project>",
+            "<resultlist state=\"abc\">\
+             <result project=\"devel:foo\" repository=\"Standard\" arch=\"x86_64\" \
+             code=\"published\" state=\"published\">\
+             <status package=\"foo\" code=\"failed\"/></result>\
+             <result project=\"devel:foo\" repository=\"standard\" arch=\"x86_64\" \
+             code=\"published\" state=\"published\">\
+             <status package=\"foo\" code=\"succeeded\"/></result></resultlist>",
+        ));
+        assert_eq!(
+            verdict.verdict,
+            crate::releaser::GateVerdictKind::Pass,
+            "{}",
+            verdict.detail
+        );
+        // A release target carried by a case-variant
+        // spelling establishes its identity group among
+        // several, still read under the exact `standard`
+        // spelling.
+        let verdict = judged(&renamed(
+            "<project name=\"devel:foo\">\
+             <repository name=\"Standard\">\
+             <releasetarget project=\"openSUSE:Leap:16.0:Update\" repository=\"update\"/>\
+             <arch>x86_64</arch></repository>\
+             <repository name=\"standard\"><arch>x86_64</arch></repository>\
+             <repository name=\"images\"><arch>x86_64</arch></repository></project>",
+            "<resultlist state=\"abc\">\
+             <result project=\"devel:foo\" repository=\"standard\" arch=\"x86_64\" \
+             code=\"published\" state=\"published\">\
+             <status package=\"foo\" code=\"succeeded\"/></result>\
+             <result project=\"devel:foo\" repository=\"images\" arch=\"x86_64\" \
+             code=\"published\" state=\"published\">\
+             <status package=\"foo\" code=\"failed\"/></result></resultlist>",
+        ));
+        assert_eq!(
+            verdict.verdict,
+            crate::releaser::GateVerdictKind::Pass,
+            "{}",
+            verdict.detail
+        );
         // A release target naming the destination
         // establishes the releasing cell among several:
         // that cell judges, a failed sibling cell does
