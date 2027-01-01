@@ -2594,6 +2594,14 @@ pub(crate) fn read_signals_prepared(
         }
     };
     let pr = match source.show(&reference) {
+        Ok(pr) if pr.reference != reference => {
+            let mut snapshot = SignalSnapshot::unknown(vec![format!(
+                "show: answer names {:?}, not the stored review ref {:?}",
+                pr.reference, reference
+            )]);
+            snapshot.freshness = freshness.to_string();
+            return snapshot;
+        }
         Ok(pr) => pr,
         Err(e) => {
             crate::error::note_geectl_auth_rejection(&e);

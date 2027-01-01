@@ -860,10 +860,9 @@ pub fn execute(
                     )));
                 }
             }
-            if sets.len() > 1
-                && let Some(extra) = gates
-                    .iter()
-                    .find(|gate| !stated.contains(&gate.gate.as_str()))
+            if let Some(extra) = gates
+                .iter()
+                .find(|gate| !stated.contains(&gate.gate.as_str()))
             {
                 return Err(ReleaserRefusal::GateUnjudged(format!(
                     "{}: gate verdict outside the judged gate set",
@@ -1141,6 +1140,19 @@ pub struct AuditRecord {
     pub outcome: DecisionOutcome,
 }
 
+/// Whether a mode cap can stand under `mode`: the kill
+/// switch only under disabled, every other cap never
+/// under live. Shared by the audit record and the
+/// pre-execution check, so an inconsistent cap refuses
+/// before forge contact instead of after execution.
+fn mode_cap_consistent(mode: ReleaserMode, mode_cap: Option<ModeCap>) -> bool {
+    match mode_cap {
+        Some(ModeCap::KillSwitch) => mode == ReleaserMode::Disabled,
+        Some(_) => mode != ReleaserMode::Live,
+        None => true,
+    }
+}
+
 impl AuditRecord {
     fn validate(&self) -> Result<(), ReleaserRefusal> {
         // The outcome must be one the mode, decision, and
@@ -1157,11 +1169,7 @@ impl AuditRecord {
         // produces: the kill switch only under disabled,
         // every other cap never under live. Anything else
         // mislabels why the decision was held.
-        let cap_consistent = match self.mode_cap {
-            Some(ModeCap::KillSwitch) => self.mode == ReleaserMode::Disabled,
-            Some(_) => self.mode != ReleaserMode::Live,
-            None => true,
-        };
+        let cap_consistent = mode_cap_consistent(self.mode, self.mode_cap);
         if !cap_consistent {
             return Err(ReleaserRefusal::Invalid(
                 "audit mode cap does not match the recorded mode".to_string(),
@@ -1812,6 +1820,61 @@ fn audit_append_reserve_ok(existing_len: u64) -> bool {
     existing_len + 64 * 1024 <= MAX_AUDIT_BYTES
 }
 
+/// Whether the trail can take the record this decision
+/// will append, judged on the serialized worst-case
+/// outcome for the judged gates: gate details are
+/// char-bounded, not byte-bounded, so a fixed reserve
+/// under-counts multibyte and escaped text. Checked
+/// after judging and before execution, so a record
+/// that cannot fit refuses instead of executing
+/// unaudited.
+fn audit_record_fits(
+    existing_len: u64,
+    recorded_at: u64,
+    mode: ReleaserMode,
+    mode_cap: Option<ModeCap>,
+    decision: &ReleaserDecision,
+    gates: &[GateVerdict],
+) -> bool {
+    let outcomes = [
+        DecisionOutcome::Executed {
+            line: decision.executed_line(),
+        },
+        DecisionOutcome::WouldDo {
+            line: decision.plan_line(),
+        },
+        // The refusal reason repeats a judged gate detail
+        // (char-bounded, multibyte) or a forge error bounded
+        // to 512 chars; model both at their widest so the
+        // fit check never passes a record that then refuses
+        // to append after execution.
+        DecisionOutcome::Refused {
+            reason: format!(
+                "releaser forge execution failed: {} {}",
+                gates
+                    .iter()
+                    .map(|gate| gate.detail.as_str())
+                    .max_by_key(|detail| detail.len())
+                    .unwrap_or_default(),
+                "\u{10000}".repeat(512)
+            ),
+        },
+    ];
+    outcomes.iter().all(|outcome| {
+        let record = AuditRecord {
+            recorded_at,
+            mode,
+            mode_cap,
+            decision: decision.clone(),
+            gates: gates.to_vec(),
+            outcome: outcome.clone(),
+        };
+        serde_json::to_string(&record)
+            .map(|line| existing_len + (line.len() as u64) < MAX_AUDIT_BYTES)
+            .unwrap_or(false)
+    })
+}
+
 /// Run one operator decision end to end: judge its gates,
 /// act under `mode`, and append the audit record at
 /// `path`, returning the record persisted. Disabled
@@ -1835,6 +1898,12 @@ pub fn run_decision(
     forge: Option<&dyn ReleaserForge>,
 ) -> Result<AuditRecord, String> {
     decision.validate().map_err(|refusal| refusal.to_string())?;
+    if !mode_cap_consistent(mode, mode_cap) {
+        return Err(
+            "audit mode cap does not match the recorded mode; refusing before execution"
+                .to_string(),
+        );
+    }
     // Serialize judge, execute, and append across processes
     // and preflight the trail before any forge contact: a
     // torn, forged, oversized, or out-of-order trail refuses
@@ -1865,6 +1934,12 @@ pub fn run_decision(
         },
         &decision,
     );
+    if !audit_record_fits(existing_len, recorded_at, mode, mode_cap, &decision, &gates) {
+        return Err(format!(
+            "releaser audit {} has no room for this decision's record within {MAX_AUDIT_BYTES} bytes; refusing before execution",
+            path.display()
+        ));
+    }
     let judged = execute(mode, &decision, &gates);
     let outcome = match judged {
         Ok(would) if mode == ReleaserMode::DryRun => DecisionOutcome::WouldDo { line: would.line },
@@ -2866,14 +2941,15 @@ mod tests {
         // A validated decline reason may carry U+2028/U+2029
         // (neither control nor format), so the last outcome
         // flattens them too, would-do and refused alike.
+        let decline_decision = ReleaserDecision::Decline {
+            request: "123".to_string(),
+            reason: "not\u{2028}ready\u{2029}yet".to_string(),
+        };
         let decline = record_decision(
             100,
             ReleaserMode::DryRun,
-            ReleaserDecision::Decline {
-                request: "123".to_string(),
-                reason: "not\u{2028}ready\u{2029}yet".to_string(),
-            },
-            passing_gates(),
+            decline_decision.clone(),
+            passing_gates_for(&decline_decision),
         )
         .unwrap();
         assert_eq!(
@@ -3305,6 +3381,60 @@ mod tests {
         assert!(audit_append_reserve_ok(MAX_AUDIT_BYTES - 64 * 1024));
         assert!(!audit_append_reserve_ok(MAX_AUDIT_BYTES - 64 * 1024 + 1));
         assert!(!audit_append_reserve_ok(MAX_AUDIT_BYTES - 100));
+        // An inconsistent mode cap refuses before any forge
+        // contact, never after a live execution.
+        let forge = forge_with(&[("123", "review")]);
+        let err = run_decision(
+            &path,
+            100,
+            ReleaserMode::Live,
+            Some(ModeCap::KillSwitch),
+            sample_decisions().remove(1),
+            Some(&forge),
+        )
+        .unwrap_err();
+        assert!(err.contains("mode cap"), "{err}");
+        assert!(forge.executed.borrow().is_empty());
+        assert_eq!(forge.reads.get(), 0);
+        // The exact-fit check counts serialized bytes:
+        // multibyte gate details past the fixed reserve
+        // refuse where the reserve alone would pass.
+        let decision = sample_decisions().remove(1);
+        let gates: Vec<GateVerdict> = (0..MAX_GATE_VERDICTS)
+            .map(|index| GateVerdict {
+                gate: format!("gate-{index}"),
+                verdict: GateVerdictKind::Pass,
+                detail: "é".repeat(MAX_TEXT_CHARS),
+            })
+            .collect();
+        assert!(!audit_record_fits(
+            MAX_AUDIT_BYTES - 64 * 1024,
+            100,
+            ReleaserMode::Live,
+            None,
+            &decision,
+            &gates,
+        ));
+        assert!(audit_record_fits(
+            0,
+            100,
+            ReleaserMode::Live,
+            None,
+            &decision,
+            &gates,
+        ));
+        // An unknown extra passing gate refuses even for a
+        // single-gate-set decision.
+        let mut gates = passing_gates_for(&decision);
+        gates.push(GateVerdict {
+            gate: "unknown-gate".to_string(),
+            verdict: GateVerdictKind::Pass,
+            detail: "judged clean".to_string(),
+        });
+        assert!(matches!(
+            execute(ReleaserMode::Live, &decision, &gates),
+            Err(ReleaserRefusal::GateUnjudged(_))
+        ));
     }
 
     #[test]

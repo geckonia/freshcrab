@@ -616,6 +616,7 @@ pub(super) fn parse_diff(text: &str) -> DiffSignal {
                     );
                     record_capped(&mut seen_new_files, &mut new_files, new, &mut truncated);
                 } else if let Some(deleted) = marker.strip_suffix(" (deleted)") {
+                    record_capped(&mut seen_files, &mut files, deleted, &mut truncated);
                     record_capped(
                         &mut seen_deleted_files,
                         &mut deleted_files,
@@ -874,6 +875,7 @@ pub(super) fn parse_diff(text: &str) -> DiffSignal {
     // have been truncated at the parse cap (the uninspected tail
     // may hold anything).
     let version_bump_only = !files.is_empty()
+        && deleted_files.is_empty()
         && spec_changed
         && version_changed
         && !tarball_changed
@@ -903,6 +905,7 @@ pub(super) fn parse_diff(text: &str) -> DiffSignal {
     // (its content is new, not a wording tweak of existing
     // entries).
     let trivial_only = changelog_changed
+        && deleted_files.is_empty()
         && !files.is_empty()
         && files.iter().all(|f| is_changes_file(f))
         && !new_files.iter().any(|f| is_changes_file(f))
@@ -1290,7 +1293,10 @@ fn is_tarball_marker(marker: &str) -> bool {
     // A new archive is still an archive. No lowercasing: OBS's
     // regex is case-sensitive, so an uppercase extension is a
     // plain filediff there too.
-    let name = name.strip_suffix(" (new)").unwrap_or(name);
+    let name = name
+        .strip_suffix(" (new)")
+        .or_else(|| name.strip_suffix(" (deleted)"))
+        .unwrap_or(name);
     name.ends_with(".tar")
         || name.ends_with(".tgz")
         || name.ends_with(".tar.gz")

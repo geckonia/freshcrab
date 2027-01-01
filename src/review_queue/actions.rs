@@ -552,46 +552,12 @@ pub fn notify_expired_cooldowns(
     dry_run: &DryRun,
     now: u64,
 ) -> Result<usize, ReviewQueueError> {
-    let mut queue = ReviewQueue::new(queue);
-    let keys: Vec<(String, String)> = queue
-        .entries()
-        .iter()
-        .map(|r| (r.instance.clone(), r.reference.clone()))
-        .collect();
-    let mut notified = 0;
-    let mut marked: Vec<(String, String)> = Vec::new();
-    for (instance, reference) in &keys {
-        if queue.notify_cooldown_expired_for(instance, reference, now) {
-            marked.push((instance.clone(), reference.clone()));
-            notified += 1;
-        }
-    }
-    if notified == 0 {
-        // Nothing new expired, but a retry from an earlier
-        // failed send may still be queued: flush it instead of
-        // leaving it a full poll interval, like the dispatcher
-        // failure-path flush. A flush that delivered a pending
-        // notification (requeued after a restart) must persist
-        // the delivery marker, or the next run re-sends it.
-        queue.notifier().flush(dry_run);
-        if queue.promote_delivered_notifications(dry_run)
-            && let Err(e) = queue.save(dry_run)
-        {
-            eprintln!(
-                "could not persist delivered-notification markers ({e}): the next run may re-send once"
-            );
-        }
-        return Ok(0);
-    }
-    if let Err(e) = queue.save_and_flush(dry_run) {
-        // The save failed: the markers were already copied into
-        // the store (see `save`), so clear them there and here —
-        // a later stage's successful save would otherwise persist
-        // markers for events that were discarded.
-        queue.clear_cooldown_expired_notified(&marked);
-        return Err(e);
-    }
-    Ok(notified)
+    notify_sweep(
+        queue,
+        dry_run,
+        |queue, instance, reference| queue.notify_cooldown_expired_for(instance, reference, now),
+        |queue, marked| queue.clear_cooldown_expired_notified(marked),
+    )
 }
 
 /// Notify once for every hotfix arrival not yet notified (see
@@ -611,6 +577,31 @@ pub fn notify_hotfix_arrivals(
     queue: &mut Queue,
     dry_run: &DryRun,
 ) -> Result<usize, ReviewQueueError> {
+    notify_sweep(
+        queue,
+        dry_run,
+        |queue, instance, reference| queue.notify_hotfix_arrival_for(instance, reference),
+        |queue, marked| queue.clear_hotfix_arrival_notified(marked),
+    )
+}
+
+/// One notify sweep over every record: `mark` records the
+/// notification for a due record and sets its marker, `clear`
+/// removes the markers again when the save fails. The
+/// save-then-flush contract is the classification one: a
+/// failed save drops the recorded events and clears the
+/// markers the sweep set, a successful save sends them. The
+/// sweep takes the store and builds its view internally, so
+/// it always reads fresh state: a caller-owned view could be
+/// stale, and a stale view's save would overwrite the store
+/// and clobber just-persisted markers. Returns the number of
+/// records notified.
+fn notify_sweep(
+    queue: &mut Queue,
+    dry_run: &DryRun,
+    mark: impl Fn(&mut ReviewQueue<'_>, &str, &str) -> bool,
+    clear: impl Fn(&mut ReviewQueue<'_>, &[(String, String)]),
+) -> Result<usize, ReviewQueueError> {
     let mut queue = ReviewQueue::new(queue);
     let keys: Vec<(String, String)> = queue
         .entries()
@@ -620,13 +611,13 @@ pub fn notify_hotfix_arrivals(
     let mut notified = 0;
     let mut marked: Vec<(String, String)> = Vec::new();
     for (instance, reference) in &keys {
-        if queue.notify_hotfix_arrival_for(instance, reference) {
+        if mark(&mut queue, instance, reference) {
             marked.push((instance.clone(), reference.clone()));
             notified += 1;
         }
     }
     if notified == 0 {
-        // Nothing new arrived, but a retry from an earlier
+        // Nothing new due, but a retry from an earlier
         // failed send may still be queued: flush it instead of
         // leaving it a full poll interval, like the dispatcher
         // failure-path flush. A flush that delivered a pending
@@ -647,7 +638,7 @@ pub fn notify_hotfix_arrivals(
         // the store (see `save`), so clear them there and here —
         // a later stage's successful save would otherwise persist
         // markers for events that were discarded.
-        queue.clear_hotfix_arrival_notified(&marked);
+        clear(&mut queue, &marked);
         return Err(e);
     }
     Ok(notified)

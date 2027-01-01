@@ -483,7 +483,7 @@ impl Observation {
     }
 
     pub(crate) fn public_link_allowed(spawn: Option<&SpawnRecord>) -> bool {
-        spawn.is_none_or(|s| s.build_target.as_ref().is_some_and(Target::public))
+        spawn.is_some_and(|s| s.build_target.as_ref().is_some_and(Target::public))
     }
 
     pub fn package_url(&self) -> Option<&str> {
@@ -865,9 +865,9 @@ pub(crate) fn stored<'de, D: serde::Deserializer<'de>>(
 /// else proves nothing and answers `None`.
 fn expanded_md5(client: &SshObsClient, target: &Target, revision: &str) -> Option<String> {
     let rev = RevisionSpec::parse(revision).ok()?;
-    let listing = client
-        .list_files_expanded(&target.project, &target.package, Some(&rev))
-        .ok()?;
+    let listing =
+        guarded_geectl(|| client.list_files_expanded(&target.project, &target.package, Some(&rev)))
+            .ok()?;
     let settled = service_settled(&listing);
     let md5 = listing.srcmd5?;
     (listing.link_error.is_none()
@@ -910,11 +910,8 @@ fn inspect(
     if server(base) != target.server {
         return None;
     }
-    let head = || {
-        client
-            .list_files(&target.project, &target.package, None, false)
-            .ok()
-    };
+    let head =
+        || guarded_geectl(|| client.list_files(&target.project, &target.package, None, false)).ok();
     let source = head()?;
     if !source
         .srcmd5

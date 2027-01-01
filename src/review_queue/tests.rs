@@ -5988,9 +5988,9 @@ fn record_verdict_records_grader_with_the_verdict() {
     assert_eq!(record.verdict.as_deref(), Some("PASS"));
     assert_eq!(record.verdict_grader, "bob");
     assert!(!record.hotfix);
-    // The refusal is FIXABLE-only: a self-graded PASS is
-    // accepted — the grade that carries hotfix membership is
-    // the one that must come from an independent grader.
+    // Every self-graded verdict is refused, PASS included:
+    // a self PASS would clear hotfix membership and hold
+    // on the author's own say-so. The prior grade stands.
     assert!(
         queue
             .record_verdict(
@@ -6001,11 +6001,11 @@ fn record_verdict_records_grader_with_the_verdict() {
                 "someone",
                 &"a".repeat(64)
             )
-            .unwrap()
+            .is_err()
     );
     let record = queue.find("default", "obs:42").unwrap();
     assert_eq!(record.verdict.as_deref(), Some("PASS"));
-    assert_eq!(record.verdict_grader, "someone");
+    assert_eq!(record.verdict_grader, "bob");
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(format!("{path}.lock"));
 }
@@ -9899,6 +9899,67 @@ fn enumerate_marks_separator_alias_unscannable() {
 }
 
 #[test]
+fn enumerate_rejects_an_alias_naming_two_gitea_urls() {
+    // The Gitea arm of the alias collision: a configured
+    // `default` on its own Gitea URL plus the synthesized
+    // Gitea default name two Gitea URLs under one alias.
+    // Both are unscannable; the OBS default shares the
+    // alias but carries no Gitea credentials, so it scans.
+    let file_config = geectl_config::Config {
+        instances: vec![(
+            "default".to_string(),
+            "https://git.other.example.org".to_string(),
+        )],
+        ..geectl_config::Config::default()
+    };
+    let scan = enumerate_instances_with(
+        &file_config,
+        "https://api.opensuse.org",
+        "https://src.opensuse.org",
+        &|url| {
+            if url == "https://api.opensuse.org" {
+                Ok(Some((
+                    Credentials::Signature {
+                        username: "u".to_string(),
+                        key: geectl::auth::SignatureKey::File("id_ed25519".into()),
+                    },
+                    obs_signature_descriptor(),
+                )))
+            } else {
+                Ok(None)
+            }
+        },
+        &|url| {
+            if url == "https://git.other.example.org" || url == "https://src.opensuse.org" {
+                Ok(Some((
+                    Credentials::Bearer { token: "t".into() },
+                    gitea_bearer_descriptor(),
+                )))
+            } else {
+                Ok(None)
+            }
+        },
+    );
+    assert_eq!(scan.instances.len(), 1);
+    assert_eq!(scan.instances[0].url, "https://api.opensuse.org");
+    let collisions: Vec<&UnscannableInstance> = scan
+        .unscannable
+        .iter()
+        .filter(|entry| entry.alias == "default")
+        .collect();
+    assert_eq!(collisions.len(), 2);
+    for entry in &collisions {
+        assert!(
+            entry
+                .reason
+                .contains("names two different URLs for one backend"),
+            "{}",
+            entry.reason
+        );
+    }
+}
+
+#[test]
 fn enumerate_rejects_an_alias_naming_two_obs_urls() {
     // A configured `default` on its own URL plus the
     // synthesized OBS default: the alias names two different
@@ -9956,7 +10017,10 @@ fn enumerate_rejects_an_alias_naming_two_obs_urls() {
     assert_eq!(collisions.len(), 2);
     for entry in &collisions {
         let reason = &entry.reason;
-        assert!(reason.contains("names two different OBS URLs"), "{reason}");
+        assert!(
+            reason.contains("names two different URLs for one backend"),
+            "{reason}"
+        );
         assert!(reason.contains("https://api.other.example.org"), "{reason}");
         assert!(reason.contains("https://api.opensuse.org"), "{reason}");
     }
@@ -15893,6 +15957,28 @@ fn parse_diff_trivial_only_needs_changes_only() {
     assert!(!parse_diff(OBS_MODIFY_DIFF).trivial_only);
     assert!(!parse_diff(BUMP_DIFF).trivial_only);
     assert!(!parse_diff("").trivial_only);
+}
+
+#[test]
+fn parse_diff_deleted_marker_defeats_trivial_and_bump() {
+    // An OBS deleted-file marker beside a changelog addition
+    // is a deletion, not a wording tweak: it records in
+    // files and deleted_files and defeats trivial-only. A
+    // deleted tarball marker is tarball contents, not a
+    // plain file.
+    let diff = parse_diff(
+        "changes files:\n++++++ foo.changes\n--- foo.changes\n+++ foo.changes\n@@ -1,3 +1,6 @@\n+-------------------------------------------------------------------\n+Tue Nov 24 2026 someone@example.com\n+\n+- Fix a typo.\n other changes:\n++++++ fix.patch (deleted)\n",
+    );
+    assert!(
+        diff.files.contains(&"fix.patch".to_string()),
+        "{:?}",
+        diff.files
+    );
+    assert!(!diff.trivial_only);
+    assert!(!diff.version_bump_only);
+    let tarball = parse_diff("other changes:\n++++++ foo-1.0.tar.gz (deleted)\n");
+    assert!(tarball.tarball_changed);
+    assert!(!tarball.trivial_only);
 }
 
 #[test]
