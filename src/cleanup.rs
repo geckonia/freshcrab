@@ -700,6 +700,24 @@ pub fn partition_qualified(
             partition.stale_keys.push(key.clone());
         }
     }
+    // A key listed newly qualified on changed evidence is
+    // never also due on the old evidence, whatever order the
+    // duplicate plan entries stood in: re-qualification
+    // restarts the grace period for the whole key.
+    if !partition.newly_qualified.is_empty() {
+        let requalified: std::collections::HashSet<&str> = partition
+            .newly_qualified
+            .iter()
+            .map(|entry| entry.key.as_str())
+            .collect();
+        partition
+            .due_packages
+            .retain(|stale| !requalified.contains(stale_package_key(&stale.project, &stale.package).as_str()));
+        partition.due_repositories.retain(|obsolete| {
+            !requalified
+                .contains(obsolete_repository_key(&obsolete.project, &obsolete.repository).as_str())
+        });
+    }
     partition
 }
 
@@ -1401,6 +1419,43 @@ mod tests {
         );
         assert!(partition.newly_qualified.is_empty());
         assert!(partition.stale_keys.is_empty());
+    }
+
+    #[test]
+    fn partition_duplicate_key_with_changed_evidence_is_not_due() {
+        // The same key twice in one plan, once on the notified
+        // evidence (grace elapsed) and once on changed evidence:
+        // the changed evidence re-qualifies, so the key must not
+        // also stand due on the old telling.
+        let mut plan = plan_with_broken_and_obsolete();
+        let now = 1_700_000_000;
+        let reason = stale_reason(&plan.stale_packages.qualified[0]);
+        let mut changed = plan.stale_packages.qualified[0].clone();
+        changed.failures[0].codes = vec!["unresolvable".to_string()];
+        plan.stale_packages.qualified.push(changed);
+        let mut first_seen = BTreeMap::new();
+        first_seen.insert(
+            "pkg:home:alice/broken".to_string(),
+            HygieneFirstSeen {
+                first_seen: now - CLEANUP_GRACE_SECS - 1,
+                notified_reason: reason,
+                held_never_enforce: false,
+            },
+        );
+        let partition = partition_qualified(&plan, &first_seen, now);
+        assert!(
+            partition.due_packages.is_empty(),
+            "key due and newly qualified at once: {:?}",
+            partition.due_packages
+        );
+        assert_eq!(
+            partition
+                .newly_qualified
+                .iter()
+                .filter(|e| e.key == "pkg:home:alice/broken")
+                .count(),
+            1
+        );
     }
 
     #[test]

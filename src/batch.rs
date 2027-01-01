@@ -462,22 +462,37 @@ pub fn classify_failure(
     {
         return BatchFailureClass::AlreadyLanded;
     }
-    let lower = reason.to_lowercase();
-    let transient_reason = [
-        "network",
-        "transport",
-        "timed out",
-        "timeout",
-        "connection",
-        "temporarily",
-        "backend stopped",
-        "spawn failed",
-        "502",
-        "503",
-        "429",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker));
+    // Token-bounded markers: a marker substring inside
+    // another word (a package name, a version number) is not
+    // transport evidence. Status codes count only beside an
+    // HTTP/status word, never as a bare number.
+    let tokens: Vec<String> = reason
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+        .collect();
+    let has_token = |marker: &str| tokens.iter().any(|token| token == marker);
+    let has_phrase = |first: &str, second: &str| {
+        tokens
+            .windows(2)
+            .any(|pair| pair[0] == first && pair[1] == second)
+    };
+    let status_code = tokens.windows(2).any(|pair| {
+        matches!(pair[0].as_str(), "http" | "status" | "error" | "code")
+            && matches!(pair[1].as_str(), "429" | "502" | "503")
+    });
+    let transient_reason = has_token("network")
+        || has_token("transport")
+        || has_token("timeout")
+        || has_token("temporarily")
+        || has_phrase("timed", "out")
+        || has_phrase("connection", "refused")
+        || has_phrase("connection", "reset")
+        || has_phrase("connection", "closed")
+        || has_phrase("backend", "stopped")
+        || has_phrase("spawn", "failed")
+        || status_code;
     if transient_reason
         || (stuck && handoff.is_some_and(|h| h.kind == crate::queue::HandoffKind::Llm))
     {
@@ -2228,6 +2243,36 @@ mod tests {
             classify_failure(None, "open submit request already targets it", false),
             BatchFailureClass::AlreadyLanded
         );
+    }
+
+    #[test]
+    fn classify_failure_transient_markers_are_token_bounded() {
+        // Marker substrings inside other words or version
+        // numbers are not transport evidence.
+        for reason in [
+            "networkmanager build failed: spec error",
+            "version 502.1 does not parse",
+            "connectionpool test failed",
+            "the timeouts table is wrong",
+        ] {
+            assert_eq!(
+                classify_failure(None, reason, false),
+                BatchFailureClass::Deterministic,
+                "{reason}"
+            );
+        }
+        for reason in [
+            "connection refused by the forge",
+            "request timed out",
+            "HTTP 503 from the forge",
+            "spawn failed: no container runtime",
+        ] {
+            assert_eq!(
+                classify_failure(None, reason, false),
+                BatchFailureClass::Transient,
+                "{reason}"
+            );
+        }
     }
 
     #[test]
