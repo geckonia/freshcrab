@@ -887,10 +887,12 @@ pub fn direct_stage(
             // body/head, never while the canary is pending,
             // and never recorded pre-click under audit/human
             // trust (the checkpoint below prepares instead).
-            if adoption_may_record(
-                queue.trust().review.safer(config.trust.review),
-                approved.is_some(),
-            ) && !budget.canary_pending(kind, queue)
+            // One bound review trust for the adoption
+            // check and the recording finish, like the
+            // request-changes adoption.
+            let review_trust = queue.trust().review.safer(config.trust.review);
+            if adoption_may_record(review_trust, approved.is_some())
+                && !budget.canary_pending(kind, queue)
             {
                 match arm.find_own_act(
                     request_changes,
@@ -901,34 +903,46 @@ pub fn direct_stage(
                     &acting,
                 ) {
                     Ok(Some(existing)) => {
-                        queue.record_action(
-                            &record.instance,
-                            &record.reference,
-                            action,
-                            &existing.to_string(),
-                            &fingerprint,
-                        );
-                        audit_autonomous_act(
-                            queue,
-                            &record.instance,
-                            record,
-                            action,
-                            &existing.to_string(),
-                            verdict.rule.as_deref(),
-                            ocr,
-                            dry_run,
-                        );
-                        finish_prepared_after_act(
-                            queue,
-                            &record.instance,
-                            record,
-                            action,
-                            &fingerprint,
-                            approved.is_some(),
-                            queue.trust().review.safer(config.trust.review),
-                        );
-                        skipped += 1;
-                        continue;
+                        // The bound trust ratchets tighter
+                        // across the fetch, like the sibling
+                        // adoption sites that bind after
+                        // theirs: a reload tightening agent
+                        // to audit/human while the fetch was
+                        // in flight records no adoption
+                        // pre-click; the checkpoint below
+                        // prepares instead.
+                        let review_trust =
+                            review_trust.safer(queue.trust().review.safer(config.trust.review));
+                        if adoption_may_record(review_trust, approved.is_some()) {
+                            queue.record_action(
+                                &record.instance,
+                                &record.reference,
+                                action,
+                                &existing.to_string(),
+                                &fingerprint,
+                            );
+                            audit_autonomous_act(
+                                queue,
+                                &record.instance,
+                                record,
+                                action,
+                                &existing.to_string(),
+                                verdict.rule.as_deref(),
+                                ocr,
+                                dry_run,
+                            );
+                            finish_prepared_after_act(
+                                queue,
+                                &record.instance,
+                                record,
+                                action,
+                                &fingerprint,
+                                approved.is_some(),
+                                review_trust,
+                            );
+                            skipped += 1;
+                            continue;
+                        }
                     }
                     Ok(None) => {}
                     Err(error) => {

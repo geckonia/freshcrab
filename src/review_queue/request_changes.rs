@@ -509,11 +509,16 @@ pub fn request_changes_on(
             // verification. The record is skipped either way
             // (already requested on the server); only the
             // recording is deferred to the next run.
+            // The effective review trust binds once for
+            // this target: the record branch and the
+            // prepare/escalate branch below are one
+            // decision, so a reload tightening agent to
+            // audit/human between two re-reads must not
+            // record the adoption and then also prepare
+            // or escalate the action just recorded.
+            let review_trust = queue.trust().review.safer(config.trust.review);
             if adopted
-                && adoption_may_record(
-                    queue.trust().review.safer(config.trust.review),
-                    approved.is_some(),
-                )
+                && adoption_may_record(review_trust, approved.is_some())
                 && !budget.canary_pending(ReviewActionKind::RequestChanges, queue)
             {
                 let reviewer = asked_reviewer_for(backend, acting.as_deref().unwrap_or_default());
@@ -541,15 +546,10 @@ pub fn request_changes_on(
                     "request-changes",
                     &fingerprint,
                     approved.is_some(),
-                    queue.trust().review.safer(config.trust.review),
+                    review_trust,
                 );
             }
-            if adopted
-                && !adoption_may_record(
-                    queue.trust().review.safer(config.trust.review),
-                    approved.is_some(),
-                )
-            {
+            if adopted && !adoption_may_record(review_trust, approved.is_some()) {
                 // Already requested on the server, but audit
                 // or human trust records no adoption without
                 // the click: prepare (or escalate) the exact
@@ -576,7 +576,7 @@ pub fn request_changes_on(
                     None,
                     None,
                     false,
-                    queue.trust().review.safer(config.trust.review),
+                    review_trust,
                     ocr,
                     dry_run,
                 ) {

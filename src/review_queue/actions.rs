@@ -3612,10 +3612,14 @@ pub fn comment_on(
         // open the gate without any verification. The adoption
         // is deferred to the next run; the record below is
         // skipped by the budget check instead.
-        if adoption_may_record(
-            queue.trust().review.safer(config.trust.review),
-            approved.is_some(),
-        ) && !budget.canary_pending(ReviewActionKind::Comment, queue)
+        // One bound review trust for the adoption check
+        // and the recording finish, like the
+        // request-changes adoption: a reload tightening
+        // trust between the two must not judge the same
+        // adoption by two values.
+        let review_trust = queue.trust().review.safer(config.trust.review);
+        if adoption_may_record(review_trust, approved.is_some())
+            && !budget.canary_pending(ReviewActionKind::Comment, queue)
             && let Some(existing) = {
                 let prepared_acting = acting.as_deref().map(|login| forge.normalize_login(login));
                 server_comments.iter().find(|c| {
@@ -3647,7 +3651,7 @@ pub fn comment_on(
                 "comment",
                 &fingerprint,
                 approved.is_some(),
-                queue.trust().review.safer(config.trust.review),
+                review_trust,
             );
             report.skipped_adopted += 1;
             continue;
