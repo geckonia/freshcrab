@@ -2590,19 +2590,28 @@ impl GateSource for PipelineGateSource<'_, '_> {
         // landed past a `2.0` candidate. The version read
         // stays the macro-expanded one; a malformed epoch
         // is unjudgeable and never landed.
-        let landed = spec.as_deref().is_some_and(|spec| {
-            let epoch = match crate::version::parse_spec_evr(spec) {
-                Ok(evr) => evr.epoch,
-                Err(crate::version::SpecEvrError::MalformedEpoch) => return false,
-                Err(_) => 0,
-            };
-            parse_spec_version(spec).is_some_and(|version| {
-                crate::version::landed_at_or_past(
-                    &format!("{epoch}:{version}"),
-                    &entry.upstream_version,
-                )
-            })
-        });
+        let landed = match spec.as_deref() {
+            Some(spec) => match crate::version::parse_spec_evr(spec) {
+                Ok(evr) => parse_spec_version(spec).is_some_and(|version| {
+                    crate::version::landed_at_or_past(
+                        &format!("{}:{version}", evr.epoch),
+                        &entry.upstream_version,
+                    )
+                }),
+                Err(error) => {
+                    // An unjudgeable devel EVR (conditional
+                    // or malformed Epoch/Version tag) may
+                    // already sit past the candidate:
+                    // dispatch must not proceed on an empty
+                    // input-error set.
+                    input_errors.push(format!(
+                        "cannot judge EVR in {devel_project}/{devel_package}/{spec_file}: {error}"
+                    ));
+                    false
+                }
+            },
+            None => false,
+        };
         // .changes readability (preflight check 1): a failed read
         // fails the gate closed; a 404 is a fact (the package is
         // not in devel yet), never an error.
