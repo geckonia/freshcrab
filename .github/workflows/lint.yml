@@ -127,3 +127,33 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: scripts/ui-a11y-test.sh
       - run: scripts/ui-a11y.sh
+
+  # Generic interactive-controls browser gate: render
+  # every operator page from the canned fixtures and
+  # prove in Chromium that each discovered control moves
+  # (enabled submit, clickable radio/checkbox/select,
+  # posting mutation forms) under the served CSP. Drafts
+  # run it too: a dead switch must fail before review,
+  # not after.
+  ui-controls:
+    name: ui-controls
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install Playwright and Chromium
+        run: |
+          python3 -m pip install --user playwright==1.66.1
+          python3 -m playwright install --with-deps chromium
+      - name: Run the generic controls browser gate
+        # Assert exactly one test ran: a renamed or removed
+        # gate test must fail here, never green on 0 tests.
+        run: |
+          cargo test --locked -p freshcrab-ui --test webui \
+            controls_browser -- --ignored --nocapture 2>&1 | tee /tmp/ui-controls.log
+          grep -q "test result: ok. 1 passed" /tmp/ui-controls.log
