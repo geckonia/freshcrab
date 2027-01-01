@@ -90,10 +90,11 @@ pub(crate) use branch::{
     changes_entry_for, cleanup_source_refusal, description_for, filing_for_maintenance_gitea,
     filing_for_maintenance_obs, filing_for_submit, gate_verdict_reason, gitea_blob_sha,
     gitea_fix_branch_name, grader_text_file, has_stem_changes, installcheck_leg,
-    installcheck_mappings, listing_text_files, maintenance_incident_payload_from_plan,
-    obs_content_md5, own_home_project, payload_from_plan, pending_filing_mismatch,
-    read_byte_evidence, read_target_signing_state, signing_state_from_target_listing,
-    snapshot_mismatch, snapshot_read_names, target_snapshot_mismatch,
+    installcheck_mappings, is_home_branch_project, listing_text_files,
+    maintenance_incident_payload_from_plan, obs_content_md5, own_home_project, payload_from_plan,
+    pending_filing_mismatch, read_byte_evidence, read_target_signing_state,
+    signing_state_from_target_listing, snapshot_mismatch, snapshot_read_names,
+    target_snapshot_mismatch,
 };
 pub use executor::{AuthForge, GraderBudget, GraderSpend, Worker, WorkerError, WorkerOutcome};
 pub(crate) use executor::{

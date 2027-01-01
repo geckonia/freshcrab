@@ -38,6 +38,41 @@ use crate::test_support::{
 };
 use geectl::obs::SourceUpdate;
 
+#[test]
+fn cleanup_source_refusal_requires_the_full_home_branch_shape() {
+    // Cleanup deletes the source on acceptance, so only
+    // the full home branch shape
+    // (`home:<user>:branches:<target...>`) may carry it:
+    // a top-level or other home project, an empty user
+    // or target segment, and a maintained project all
+    // refuse, the same shape the releaser accept
+    // cleanup gate judges.
+    for source in [
+        "home:alice",
+        "home:alice:myproject",
+        "home:alice:branches",
+        "home:alice:branches:",
+        "home:alice:branches::devel:foo",
+        "home:alice:branches:devel:",
+        "home:alice:branches:devel::foo",
+        "home::branches:devel:foo",
+        "devel:foo",
+    ] {
+        assert!(
+            cleanup_source_refusal(source, None).is_some(),
+            "cleanup from {source} refuses"
+        );
+    }
+    assert_eq!(
+        cleanup_source_refusal("home:alice:branches:devel:foo", None),
+        None
+    );
+    assert!(
+        cleanup_source_refusal("home:bob:branches:devel:foo", Some("home:alice")).is_some(),
+        "another user's branch refuses under an own-home caller"
+    );
+}
+
 fn entry(package: &str) -> QueueEntry {
     QueueEntry::new(
         package,
