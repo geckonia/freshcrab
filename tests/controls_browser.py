@@ -213,6 +213,47 @@ def form_snapshot(locator):
     )
 
 
+def decode_urlencoded(data):
+    """Urlencoded fields as posted, blank values included.
+
+    `expected_submission` retains every native entry, so
+    the decoder must too: without `keep_blank_values`,
+    `key=a&key=` decodes as `{"key": "a"}`, rejecting a
+    correct submission and hiding an unexpected blank
+    field. Repeated names arrive as a list, in order.
+    """
+    return {
+        key: values[0] if len(values) == 1 else values
+        for key, values in parse_qs(
+            data, keep_blank_values=True
+        ).items()
+    }
+
+
+def check_submission_decoding():
+    """Pin the native decoder against the expected side.
+
+    A repeated name with a blank second value must decode
+    to both values, exactly as `expected_submission`
+    retains both entries; a lone blank field is present
+    with an empty value, never dropped.
+    """
+    snapshot = {
+        "editor": None,
+        "entries": [["key", "a"], ["key", ""]],
+        "mutation": False,
+        "prepared": False,
+        "native": True,
+        "bodyDefault": None,
+        "submitter": None,
+    }
+    assert decode_urlencoded("key=a&key=") == {"key": ["a", ""]}
+    assert decode_urlencoded("key=a&key=") == expected_submission(
+        snapshot
+    )
+    assert decode_urlencoded("key=") == {"key": ""}
+
+
 def request_payload(request):
     """Decode a posted body by its content type.
 
@@ -225,10 +266,7 @@ def request_payload(request):
     content_type = request.headers.get("content-type", "")
     if "application/json" in content_type:
         return json.loads(data) if data else None
-    return {
-        key: values[0] if len(values) == 1 else values
-        for key, values in parse_qs(data).items()
-    }
+    return decode_urlencoded(data)
 
 
 def assert_posted(page, before, endpoint, expected, label,
@@ -337,12 +375,16 @@ class Page:
             elif parts.path == "/api/scope":
                 route.fulfill(json=SCOPE)
             elif parts.path == "/api/item/log":
-                query = parse_qs(parts.query)
+                query = parse_qs(
+                    parts.query, keep_blank_values=True
+                )
                 route.fulfill(json={
                     "run_id": query.get("run_id", [""])[0],
                     "source": "OpenCode",
                     "events": [],
-                    "next": int(query.get("after", ["0"])[0]) + 1,
+                    "next": int(
+                        query.get("after", ["0"])[0] or "0"
+                    ) + 1,
                     "gap": False,
                     "terminal": False,
                     "more": True,
@@ -961,6 +1003,7 @@ def exercise(page):
 def main():
     if not __debug__:
         sys.exit("controls checks require Python assertions")
+    check_submission_decoding()
     if len(sys.argv) != 2 or not (fixtures := Path(sys.argv[1])).is_dir():
         sys.exit("Usage: controls_browser.py FIXTURE_DIRECTORY")
     manifest = json.loads((fixtures / "manifest.json").read_text())

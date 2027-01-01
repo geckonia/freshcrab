@@ -17,7 +17,9 @@ def check(browser, base, day, width):
     page.goto(f"{base}/activity?range=7")
     panel = page.locator('section[aria-labelledby="outcomes"]')
     first_json = page.get_by_role("link", name="JSON", exact=True).get_attribute("href")
-    assert parse_qs(urlparse(first_json).query)["sample"] == ["50-3"]
+    assert parse_qs(
+        urlparse(first_json).query, keep_blank_values=True
+    )["sample"] == ["50-3"]
     assert panel.locator("strong").all_text_contents() == ["50.0%", "50.0%"]
     assert panel.locator(".history-row").count() == 50
     assert (
@@ -54,7 +56,9 @@ def check(browser, base, day, width):
     panel.get_by_text("Daily Counts (UTC)").press("Enter")
     assert "Partial coverage" in panel.locator("details").inner_text()
     panel.get_by_role("link", name=day).click()
-    assert parse_qs(urlparse(page.url).query) == {
+    assert parse_qs(
+        urlparse(page.url).query, keep_blank_values=True
+    ) == {
         "from": [day],
         "to": [day],
         "sample": ["50-3"],
