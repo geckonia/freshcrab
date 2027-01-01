@@ -1645,6 +1645,9 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
             (Some(kept_sr), Some(dropped_sr)) if kept_sr != dropped_sr => {
                 conflict = Some("duplicate queue entries name different filed submit requests");
             }
+            (Some(_), Some(_)) if kept.filed_at.is_none() => {
+                kept.filed_at = dropped.filed_at.clone();
+            }
             _ => {}
         }
         match (&kept.declined_filing, &dropped.declined_filing) {

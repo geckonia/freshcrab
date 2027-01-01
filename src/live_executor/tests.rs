@@ -3175,6 +3175,7 @@ fn bounded_output_reclaims_reader_slot_from_a_pipe_holding_grandchild() {
     let output =
         run_bounded_output(&mut command, std::time::Duration::from_secs(10), "test op").unwrap();
     assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "done");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while PIPE_READER_THREADS.load(std::sync::atomic::Ordering::SeqCst) > baseline
         && std::time::Instant::now() < deadline
