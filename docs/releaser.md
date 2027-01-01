@@ -218,6 +218,12 @@ it may would-do or execute:
   exists and is not already a staging project of the
   workflow).
 
+Every staging decision also carries `staging-lock`: no
+foreign lock and no manual hold on the workflow staging
+container (`<workflow>:Staging`, `LockedBy` attribute).
+Live execution takes the lock, re-reads to prove
+ownership, mutates, and clears it.
+
 Staging decisions judge and execute through geectl's
 typed staging surface; candidate evidence for a submit
 accept binds to the derived landing identity, so a
