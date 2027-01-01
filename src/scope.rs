@@ -256,6 +256,49 @@ pub fn repository_identity(project: &str, repository: &str) -> String {
     repository.to_ascii_lowercase()
 }
 
+/// Every canonical spelling under which a candidate
+/// repository can carry evidence for the landing cell
+/// `project`/`repository`, in read order: the landing
+/// repository itself, the Factory spellings, the Leap 16
+/// spellings derived from the landing cell, `standard`,
+/// and the specified repository of the project. The Leap
+/// version comes from the landing cell's canonical
+/// identity, never a hardcoded release: a Leap 16.1
+/// release project's `standard` derives `16.1` beside
+/// `openSUSE_Leap_16.1`, a devel `16.2` repository derives
+/// the same pair for 16.2, and a landing cell with no Leap
+/// 16 identity derives no Leap spelling at all. One
+/// enumeration at the shared layer, so the spellings a
+/// caller requests cannot drift from the identities
+/// [`repository_identity`] binds. Duplicates are removed,
+/// first occurrence kept; which spellings actually bind
+/// to the landing cell is the caller's judgement.
+pub fn candidate_repository_spellings(project: &str, repository: &str) -> Vec<String> {
+    let mut spellings: Vec<String> = vec![
+        repository.to_string(),
+        "openSUSE_Factory".to_string(),
+        "openSUSE_Tumbleweed".to_string(),
+    ];
+    if let Some(version) =
+        canonical_repository(project, repository).filter(|identity| is_leap16_repo(identity))
+    {
+        spellings.push(version.clone());
+        spellings.push(format!("openSUSE_Leap_{version}"));
+    }
+    spellings.push("standard".to_string());
+    spellings.push(specified_repository(project));
+    let mut seen: Vec<String> = Vec::new();
+    spellings.retain(|spelling| {
+        if seen.contains(spelling) {
+            false
+        } else {
+            seen.push(spelling.clone());
+            true
+        }
+    });
+    spellings
+}
+
 /// The specified repository name for a release project: the
 /// project name with `:` folded to `_`
 /// (`openSUSE:Leap:15.6:Update` builds its maintenance
@@ -1133,6 +1176,50 @@ mod tests {
         assert_eq!(
             specified_repository("openSUSE:Leap:16.0"),
             "openSUSE_Leap_16.0"
+        );
+        // Candidate spellings derive the Leap version from
+        // the landing cell: every 16.x release derives its
+        // own bare and prefixed pair, never a hardcoded
+        // 16.0, and a non-Leap landing derives no Leap
+        // spelling.
+        assert_eq!(
+            candidate_repository_spellings("openSUSE:Leap:16.1", "standard"),
+            [
+                "standard",
+                "openSUSE_Factory",
+                "openSUSE_Tumbleweed",
+                "16.1",
+                "openSUSE_Leap_16.1",
+            ]
+        );
+        assert_eq!(
+            candidate_repository_spellings("devel:foo", "16.2"),
+            [
+                "16.2",
+                "openSUSE_Factory",
+                "openSUSE_Tumbleweed",
+                "openSUSE_Leap_16.2",
+                "standard",
+                "devel_foo",
+            ]
+        );
+        assert_eq!(
+            candidate_repository_spellings("devel:foo", "openSUSE_Tumbleweed"),
+            [
+                "openSUSE_Tumbleweed",
+                "openSUSE_Factory",
+                "standard",
+                "devel_foo",
+            ]
+        );
+        assert_eq!(
+            candidate_repository_spellings("openSUSE:Leap:15.6:Update", "standard"),
+            [
+                "standard",
+                "openSUSE_Factory",
+                "openSUSE_Tumbleweed",
+                "openSUSE_Leap_15.6_Update",
+            ]
         );
     }
 
