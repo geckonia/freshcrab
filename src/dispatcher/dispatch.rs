@@ -613,7 +613,8 @@ pub(crate) fn route_handoff(
 ) -> Result<(), QueueError> {
     // Unknown trust audit/human: no autonomous re-spawn;
     // the unknown escalates now with its handoff record.
-    let respawn = config.trust.unknown == crate::config::TrustMode::Agent
+    let respawn = queue.trust().unknown.safer(config.trust.unknown)
+        == crate::config::TrustMode::Agent
         && handoff.can_respawn(config.handoff_max_respawns);
     if respawn {
         queue.record_stuck_handoff_for_target(target, package, instance, handoff, dry_run)?;
@@ -862,7 +863,7 @@ pub(crate) fn route_ready_to_file(
     if !drain
         && !entry.testing_hold_applies_with(
             testing,
-            config.trust.updater != crate::config::TrustMode::Agent,
+            queue.trust().updater.safer(config.trust.updater) != crate::config::TrustMode::Agent,
         )
     {
         // Reserve the filing's cap slot in the store gate: the

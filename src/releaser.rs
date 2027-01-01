@@ -1163,7 +1163,16 @@ impl AuditRecord {
             (Err(ReleaserRefusal::Invalid(detail)), _) => {
                 return Err(ReleaserRefusal::Invalid(detail.clone()));
             }
-            (Err(refusal), DecisionOutcome::Refused { reason }) => *reason == refusal.to_string(),
+            (Err(refusal), DecisionOutcome::Refused { reason }) => {
+                // The plain refusal, or the live stale
+                // refusal: gates passed on the first read
+                // and failed the pre-execution re-read,
+                // whose verdicts the record carries.
+                *reason == refusal.to_string()
+                    || (self.mode == ReleaserMode::Live
+                        && *reason
+                            == format!("stale gate verdict on re-read before execution: {refusal}"))
+            }
             _ => false,
         };
         if !allowed {
@@ -1826,7 +1835,7 @@ pub fn run_decision(
             last.recorded_at
         ));
     }
-    let gates = judge_gates(
+    let mut gates = judge_gates(
         if mode == ReleaserMode::Disabled {
             None
         } else {
@@ -1849,12 +1858,29 @@ pub fn run_decision(
                     "releaser gates passed without a forge; refusing to execute".to_string()
                 );
             };
-            match forge.execute_decision(&decision) {
-                Ok(()) => DecisionOutcome::Executed {
-                    line: decision.executed_line(),
+            // Re-judge immediately before executing: the
+            // request's own action and pinned source are
+            // fixed, but the target side moves — another
+            // accept landing a higher EVR, a package
+            // gaining a dependent — and the first read
+            // must not bind an accept the moved target
+            // never judged. The audit record carries the
+            // re-read verdicts, the ones the act (or the
+            // stale refusal) actually judged. The re-read
+            // narrows the race to the execute call itself;
+            // it cannot close it (see docs/releaser.md).
+            gates = judge_gates(Some(forge), &decision);
+            match execute(mode, &decision, &gates) {
+                Ok(_) => match forge.execute_decision(&decision) {
+                    Ok(()) => DecisionOutcome::Executed {
+                        line: decision.executed_line(),
+                    },
+                    Err(error) => DecisionOutcome::Refused {
+                        reason: ReleaserRefusal::ForgeFailed(clean_forge_error(&error)).to_string(),
+                    },
                 },
-                Err(error) => DecisionOutcome::Refused {
-                    reason: ReleaserRefusal::ForgeFailed(clean_forge_error(&error)).to_string(),
+                Err(refusal) => DecisionOutcome::Refused {
+                    reason: format!("stale gate verdict on re-read before execution: {refusal}"),
                 },
             }
         }
@@ -2889,6 +2915,11 @@ mod tests {
         execute_error: Option<String>,
         accept: Vec<GateVerdict>,
         staging: Vec<GateVerdict>,
+        /// Accept verdicts from the second read on: the
+        /// target moved between the first judge and the
+        /// pre-execution re-read.
+        accept_after_first: Option<Vec<GateVerdict>>,
+        accept_reads: std::cell::Cell<usize>,
         reads: std::cell::Cell<usize>,
     }
 
@@ -2912,6 +2943,13 @@ mod tests {
         }
         fn accept_gates(&self, _request: &str) -> Vec<GateVerdict> {
             self.reads.set(self.reads.get() + 1);
+            let read = self.accept_reads.get();
+            self.accept_reads.set(read + 1);
+            if read > 0
+                && let Some(moved) = &self.accept_after_first
+            {
+                return moved.clone();
+            }
             self.accept.clone()
         }
         fn staging_gates(&self, _decision: &ReleaserDecision) -> Vec<GateVerdict> {
@@ -2944,6 +2982,73 @@ mod tests {
                 .collect(),
             ..FakeForge::default()
         }
+    }
+
+    #[test]
+    fn run_decision_rejudges_before_live_execution() {
+        // The target moves between the first judge and
+        // execution (a higher EVR accepted meanwhile):
+        // the pre-execution re-read refuses stale, the
+        // forge never executes, and the audit record
+        // carries the re-read verdicts.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("releaser-audit.jsonl");
+        let mut forge = forge_with(&[("123", "review")]);
+        forge.accept_after_first = Some(
+            SUBMIT_ACCEPT_GATES
+                .iter()
+                .map(|gate| GateVerdict {
+                    gate: gate.to_string(),
+                    verdict: if *gate == "downgrade-guard" {
+                        GateVerdictKind::Fail
+                    } else {
+                        GateVerdictKind::Pass
+                    },
+                    detail: "target moved".to_string(),
+                })
+                .collect(),
+        );
+        let record = run_decision(
+            &path,
+            100,
+            ReleaserMode::Live,
+            None,
+            sample_decisions().remove(0),
+            Some(&forge),
+        )
+        .unwrap();
+        assert!(
+            matches!(&record.outcome, DecisionOutcome::Refused { reason }
+                if reason.contains("stale gate verdict on re-read")),
+            "{:?}",
+            record.outcome
+        );
+        assert!(forge.executed.borrow().is_empty(), "nothing executed");
+        assert!(
+            record.gates.iter().any(|gate| {
+                gate.gate == "downgrade-guard" && gate.verdict == GateVerdictKind::Fail
+            }),
+            "audit carries the re-read verdicts: {:?}",
+            record.gates
+        );
+        // Dry-run judges once: no act to bind, no re-read.
+        let mut forge = forge_with(&[("123", "review")]);
+        forge.accept_after_first = Some(Vec::new());
+        let record = run_decision(
+            &path,
+            160,
+            ReleaserMode::DryRun,
+            None,
+            sample_decisions().remove(0),
+            Some(&forge),
+        )
+        .unwrap();
+        assert!(
+            matches!(record.outcome, DecisionOutcome::WouldDo { .. }),
+            "{:?}",
+            record.outcome
+        );
+        assert_eq!(forge.accept_reads.get(), 1, "dry-run reads gates once");
     }
 
     #[test]

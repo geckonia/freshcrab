@@ -547,37 +547,61 @@ pub fn run_pipeline_once(
     )
 }
 
+/// The config clone one stage boundary judges by: the
+/// cycle snapshot held to the published trust
+/// restriction, cloned only when the restriction
+/// actually tightens a surface (or a safe flip forces
+/// the boundary flag), so a mid-cycle trust flip binds
+/// the stage through the same effective-config
+/// machinery a startup safe mode uses.
+fn boundary_config<'a>(
+    config: &'a Config,
+    broker_state: Option<&crate::worker_broker::BrokerState>,
+    force: Option<fn(&mut Config)>,
+) -> std::borrow::Cow<'a, Config> {
+    let trust = broker_state.map_or(config.trust, |state| state.effective_trust(config.trust));
+    if force.is_none() && trust == config.trust {
+        return std::borrow::Cow::Borrowed(config);
+    }
+    let mut flipped = config.clone();
+    flipped.trust = trust;
+    if let Some(force) = force {
+        force(&mut flipped);
+    }
+    std::borrow::Cow::Owned(flipped)
+}
+
 /// The acting clone for review stages: a safe flip binds
-/// through report-only, and readiness, timers and execution
-/// all judge this one effective config.
+/// through report-only, a trust flip through the
+/// tightened trust surfaces, and readiness, timers and
+/// execution all judge this one effective config.
 pub(crate) fn acting_config<'a>(
     config: &'a Config,
     flipped_safe: bool,
+    broker_state: &crate::worker_broker::BrokerState,
 ) -> std::borrow::Cow<'a, Config> {
-    if flipped_safe {
-        let mut flipped = config.clone();
-        flipped.report_only = true;
-        std::borrow::Cow::Owned(flipped)
-    } else {
-        std::borrow::Cow::Borrowed(config)
-    }
+    boundary_config(
+        config,
+        Some(broker_state),
+        flipped_safe.then_some(|config: &mut Config| config.report_only = true),
+    )
 }
 
 /// The drain clone for collect/dispatch/filing boundaries:
 /// a safe flip binds through the kill switch, so in-flight
 /// runs park into the hold and recorded filings drain-hold,
-/// never the stale live snapshot.
+/// never the stale live snapshot; a trust flip tightens
+/// the surfaces on the same clone.
 pub(crate) fn drain_config<'a>(
     config: &'a Config,
     flipped_safe: bool,
+    broker_state: Option<&crate::worker_broker::BrokerState>,
 ) -> std::borrow::Cow<'a, Config> {
-    if flipped_safe {
-        let mut flipped = config.clone();
-        flipped.kill_switch = true;
-        std::borrow::Cow::Owned(flipped)
-    } else {
-        std::borrow::Cow::Borrowed(config)
-    }
+    boundary_config(
+        config,
+        broker_state,
+        flipped_safe.then_some(|config: &mut Config| config.kill_switch = true),
+    )
 }
 
 /// One collection boundary's effective mode, bound from the
@@ -605,7 +629,7 @@ pub(crate) fn collect_binding<'a>(
     let flipped_safe = crate::live_gate::LiveGate::flipped_safe(snapshot, current);
     let effective = crate::live_gate::LiveGate::most_restrictive(snapshot, current);
     CollectBinding {
-        config: drain_config(config, flipped_safe),
+        config: drain_config(config, flipped_safe, Some(broker_state)),
         // The drain clone's gate on a safe flip, so collect
         // error handling and the cap pre-check judge the
         // drain decision, never the stale snapshot. A
@@ -660,6 +684,7 @@ pub fn run_pipeline_once_with_state(
     review_classification_out: &mut Option<crate::api_dto::ReviewClassificationHealthDto>,
 ) -> Result<PipelineReport, String> {
     queue.clear_stage_coverage();
+    queue.set_broker_state(broker_state.clone());
     queue.set_trust(config.trust);
     queue.notifier().set_trust_mode(config.trust.notify);
     // A mid-cycle safe flip: the shared gate no longer
@@ -1658,7 +1683,7 @@ pub fn run_pipeline_once_with_state(
     // and execution judge the same flipped snapshot, so a
     // suppressed stage records no near-zero observation.
     action_budget.add_live_arms(&direct_live_arms(&github, &gitlab));
-    let stage_config = acting_config(config, flipped_safe(config));
+    let stage_config = acting_config(config, flipped_safe(config), broker_state);
     if stage_config.report_only && stage_config.review_comment_stage {
         eprintln!("review queue: comment stage skipped: report_only suppresses reviewer writes");
     }
@@ -1763,7 +1788,7 @@ pub fn run_pipeline_once_with_state(
     // in `request_changes` below instead of logging a skip it
     // never took. The comment stage needs no such gate: its
     // readiness can never Err (`earlier_on` is hardcoded true).
-    let stage_config = acting_config(config, flipped_safe(config));
+    let stage_config = acting_config(config, flipped_safe(config), broker_state);
     if stage_config.report_only
         && stage_config.review_request_changes_stage
         && review_stage_ready(stage_config.as_ref(), ReviewStage::RequestChanges).is_ok()
@@ -1870,7 +1895,7 @@ pub fn run_pipeline_once_with_state(
     // `report_only` check, so a misordered stage errors in
     // `act_accept_trivial` below instead of logging a skip it
     // never took.
-    let stage_config = acting_config(config, flipped_safe(config));
+    let stage_config = acting_config(config, flipped_safe(config), broker_state);
     if stage_config.report_only
         && stage_config.review_accept_stage
         && review_stage_ready(stage_config.as_ref(), ReviewStage::Accept).is_ok()
@@ -1981,7 +2006,7 @@ pub fn run_pipeline_once_with_state(
     // ordering check runs before the `report_only` check, so a
     // misordered stage errors in `act_follow_up` below instead
     // of logging a skip it never took.
-    let stage_config = acting_config(config, flipped_safe(config));
+    let stage_config = acting_config(config, flipped_safe(config), broker_state);
     if stage_config.report_only
         && stage_config.review_follow_up_stage
         && review_stage_ready(stage_config.as_ref(), ReviewStage::FollowUp).is_ok()
@@ -2080,7 +2105,7 @@ pub fn run_pipeline_once_with_state(
     // waiting on a human, and a provably absent write requeues.
     // The pass only reads; it writes nothing to the forge. A
     // failure is logged loudly and the run continues.
-    let stage_config = acting_config(config, flipped_safe(config));
+    let stage_config = acting_config(config, flipped_safe(config), broker_state);
     if stage_config.report_only
         && stage_config.review_follow_up_stage
         && review_stage_ready(stage_config.as_ref(), ReviewStage::FollowUp).is_ok()
@@ -2187,16 +2212,20 @@ pub fn run_pipeline_once_with_state(
     // boundary diagnostic is lost.
     let cycle_config = config;
     let dispatch_config;
-    // Updater trust: human dispatches and files nothing
-    // (entries queue and report; review/incoming already
-    // ran under the real config); audit dispatches and
-    // prepares, holding every filing for the human click
-    // through the testing hold below.
-    let updater_audit = cycle_config.trust.updater == crate::config::TrustMode::Audit;
+    // Updater trust, judged at this boundary against the
+    // published restriction: a mid-cycle flip to human
+    // dispatches and files nothing (entries queue and
+    // report; review/incoming already ran under the real
+    // config); a flip to audit dispatches and prepares,
+    // holding every filing for the human click through
+    // the testing hold below. The dispatch config is the
+    // boundary clone either way, so dispatcher trust
+    // reads (unknown re-spawn, updater holds) judge the
+    // tightened surfaces, never the stale snapshot.
+    let boundary_trust = broker_state.effective_trust(cycle_config.trust);
+    let updater_audit = boundary_trust.updater == crate::config::TrustMode::Audit;
     let flipped_safe_now = flipped_safe(cycle_config);
-    let config = if flipped_safe_now
-        || cycle_config.trust.updater == crate::config::TrustMode::Human
-    {
+    let config = if flipped_safe_now || boundary_trust.updater == crate::config::TrustMode::Human {
         if flipped_safe_now {
             eprintln!(
                 "mode flipped safe mid-cycle ({}): dispatch and filing held this cycle",
@@ -2205,7 +2234,7 @@ pub fn run_pipeline_once_with_state(
         } else {
             eprintln!("trust.updater is human: dispatch and filing held");
         }
-        dispatch_config = drain_config(cycle_config, true).into_owned();
+        dispatch_config = drain_config(cycle_config, true, Some(broker_state)).into_owned();
         &dispatch_config
     } else {
         if flipped_testing(cycle_config) {
@@ -2213,7 +2242,8 @@ pub fn run_pipeline_once_with_state(
                 "mode flipped to testing mid-cycle: dispatch stamps testing and filing is held; broker mutations stand"
             );
         }
-        config
+        dispatch_config = drain_config(cycle_config, false, Some(broker_state)).into_owned();
+        &dispatch_config
     };
     let executor = match executor_for_dispatch_with_state(config, queue, dry_run, now, broker_state)
     {
@@ -2473,13 +2503,20 @@ pub fn run_pipeline_once_with_state(
     // The submitter fails the run loudly on an auth failure or
     // a failed queue save: a partial report must not fold into an
     // Ok pipeline report with a green exit.
+    // The submitter boundary re-judges trust: a flip
+    // during dispatch binds filing here (human drains
+    // through the submitter's restricted token, audit
+    // through the testing hold), and the submitter
+    // config carries the tightened surfaces.
+    let submitter_updater_audit =
+        broker_state.effective_trust(cycle_config.trust).updater == crate::config::TrustMode::Audit;
     let submitter_config;
     let submitter_config_ref = if flipped_safe(cycle_config) {
         eprintln!(
             "mode flipped safe mid-cycle ({}): filing held this cycle",
             broker_state.gate().as_str()
         );
-        submitter_config = drain_config(cycle_config, true).into_owned();
+        submitter_config = drain_config(cycle_config, true, Some(broker_state)).into_owned();
         &submitter_config
     } else {
         if flipped_testing(cycle_config) {
@@ -2487,7 +2524,8 @@ pub fn run_pipeline_once_with_state(
                 "mode flipped to testing mid-cycle: filing held this cycle; broker mutations stand"
             );
         }
-        config
+        submitter_config = drain_config(cycle_config, false, Some(broker_state)).into_owned();
+        &submitter_config
     };
     let submitter_report = crate::submitter::run_submitter_with_state(
         &mut *queue,
@@ -2498,7 +2536,7 @@ pub fn run_pipeline_once_with_state(
         crate::live_gate::MayAct::resolve(
             cycle_config,
             dry_run,
-            testing.enabled() || flipped_testing(cycle_config) || updater_audit,
+            testing.enabled() || flipped_testing(cycle_config) || submitter_updater_audit,
         ),
         maintained,
         Some(broker_state),

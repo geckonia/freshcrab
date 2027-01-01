@@ -61,7 +61,7 @@ pub(crate) fn clamp_cycle_config(
             false
         }
     };
-    broker_state.tighten_gate(boundary.gate());
+    boundary.publish_restriction(broker_state);
     config_current
 }
 
@@ -888,7 +888,7 @@ pub(crate) fn cycle_with_state(
             queue,
             queue_path,
             now,
-            may_act.restrict(broker_state.gate()),
+            broker_state.restrict_may_act(may_act),
             dry_run,
         )
     };
@@ -1599,8 +1599,8 @@ pub fn run_daemon(
                 testing.enabled(),
             ));
         api_state
-            .broker_state
-            .tighten_gate(api_state.mode_boundary.gate());
+            .mode_boundary
+            .publish_restriction(&api_state.broker_state);
         let cycle_started = now_unix();
         api_state.mark_cycle_started(cycle_started);
         // Rebuild the OBS client from the current credential

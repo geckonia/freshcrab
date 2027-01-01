@@ -280,6 +280,22 @@ impl MayAct {
         }
     }
 
+    /// This token tightened by a published trust
+    /// restriction (a mid-cycle trust flip toward
+    /// human/audit): the carried updater and mutations
+    /// trust become the safer of snapshot and restriction,
+    /// so a flip the reload published binds filings,
+    /// cleanup enforcement and rebuild triggering already
+    /// in flight. Restricting by a looser trust changes
+    /// nothing.
+    pub fn restrict_trust(self, trust: crate::config::TrustSettings) -> Self {
+        MayAct {
+            trust_mutations: self.trust_mutations.safer(trust.mutations),
+            trust_updater: self.trust_updater.safer(trust.updater),
+            ..self
+        }
+    }
+
     /// A filing may reach the forge without a per-entry hold
     /// decision (see [`LiveGate::may_file`]). The submitter
     /// still judges testing holds per entry: a graduated

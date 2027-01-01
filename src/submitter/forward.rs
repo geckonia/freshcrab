@@ -2791,8 +2791,14 @@ pub(crate) fn run_forward_evaluations(
     let snapshot = crate::live_gate::LiveGate::resolve(config, dry_run, testing);
     let gate_now = effective_gate(may_act, broker_state);
     if broker_state.is_some() {
-        match boundary_flip(snapshot, gate_now) {
-            BoundaryFlip::DrainHold => {
+        // The trust flip binds beside the gate flip,
+        // like the direct leg.
+        let trust_flip = trust_boundary_flip(
+            config.trust.updater,
+            effective_updater_trust(config, broker_state),
+        );
+        match (boundary_flip(snapshot, gate_now), trust_flip) {
+            (BoundaryFlip::DrainHold, _) | (_, BoundaryFlip::DrainHold) => {
                 let (direct, forwards) =
                     drain_hold_and_save(queue, dry_run, filing_instance, report)?;
                 eprintln!(
@@ -2801,11 +2807,11 @@ pub(crate) fn run_forward_evaluations(
                 );
                 return Ok(());
             }
-            BoundaryFlip::TestingHold => {
+            (BoundaryFlip::TestingHold, _) | (_, BoundaryFlip::TestingHold) => {
                 testing = true;
                 effective_testing = true;
             }
-            BoundaryFlip::None => {}
+            (BoundaryFlip::None, BoundaryFlip::None) => {}
         }
     }
     if broker_state.is_some_and(|state| state.auth_latched()) {
@@ -3128,8 +3134,26 @@ pub(crate) fn run_forward_evaluations(
         // like an initial testing run.
         let snapshot = crate::live_gate::LiveGate::resolve(config, dry_run, testing);
         let gate_now = effective_gate(may_act, broker_state);
+        // The trust flip binds beside the gate flip,
+        // like the direct leg and this leg's entry:
+        // human drain-holds, audit partitions the
+        // remaining candidates into the approval hold.
         let flip = if broker_state.is_some() {
-            boundary_flip(snapshot, gate_now)
+            match (
+                boundary_flip(snapshot, gate_now),
+                trust_boundary_flip(
+                    config.trust.updater,
+                    effective_updater_trust(config, broker_state),
+                ),
+            ) {
+                (BoundaryFlip::DrainHold, _) | (_, BoundaryFlip::DrainHold) => {
+                    BoundaryFlip::DrainHold
+                }
+                (BoundaryFlip::TestingHold, _) | (_, BoundaryFlip::TestingHold) => {
+                    BoundaryFlip::TestingHold
+                }
+                (BoundaryFlip::None, BoundaryFlip::None) => BoundaryFlip::None,
+            }
         } else {
             BoundaryFlip::None
         };

@@ -201,7 +201,7 @@ fn post(
         // queue I/O below: the router reload published
         // what it observed, this per-attempt reload may
         // observe a newer flip.
-        broker_state.tighten_gate(mode_boundary.gate());
+        mode_boundary.publish_restriction(broker_state);
         let resolved = resolve();
         // Dry-run manual checks queue into the shadow fork and
         // run discovery there; the disk fork follows the mode.

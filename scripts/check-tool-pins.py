@@ -41,6 +41,7 @@ import os
 import re
 import stat
 import sys
+import tomllib
 import urllib.request
 from pathlib import Path
 
@@ -430,6 +431,46 @@ def htmx_content_ok(label, pinned, vendored, webui_text, failures):
     return True
 
 
+def geectl_series_skew(pinned, cargo_text):
+    """Failure text when the worker-image geectl pin and
+    the daemon's Cargo.toml geectl requirement sit in
+    different minor series, else None.
+
+    Registry freshness alone misses the skew window: a
+    dependency series bump lands in Cargo.toml before
+    the pin-bump automation moves the image pin, and
+    worker-side grammar judgements then run a series
+    behind the daemon gate. Same-series patch lag is
+    the freshness check's job, not this one's. An
+    unreadable requirement fails closed.
+    """
+    try:
+        manifest = tomllib.loads(cargo_text)
+        requirement = manifest["dependencies"]["geectl"]
+        if isinstance(requirement, dict):
+            requirement = requirement["version"]
+    except Exception as error:
+        return f"geectl series skew: cannot read Cargo.toml geectl requirement: {error}"
+    def series(version):
+        match = re.fullmatch(r"(\d+)\.(\d+)(?:\.\d+)?", str(version).strip())
+        return match.groups() if match else None
+    pinned_series = series(pinned)
+    required_series = series(requirement)
+    if pinned_series is None or required_series is None:
+        return (
+            f"geectl series skew: cannot order pin {pinned!r} against"
+            f" Cargo.toml requirement {requirement!r}"
+        )
+    if pinned_series != required_series:
+        return (
+            f"geectl series skew: Dockerfile GEECTL_VERSION={pinned} is"
+            f" series {'.'.join(pinned_series)} but Cargo.toml requires"
+            f" geectl {requirement} (series {'.'.join(required_series)});"
+            " bump the image pin to the daemon series"
+        )
+    return None
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv not in ([], ["--fix"]):
@@ -548,6 +589,17 @@ def main(argv=None):
                 f"quadlet ARG {arg}={value} diverges from Dockerfile pin"
                 f" {pins.get(arg)}"
             )
+    # The geectl image pin must sit in the daemon
+    # library's series even before registry-latest moves.
+    cargo_path = DOCKERFILE.parent / "Cargo.toml"
+    try:
+        cargo_text = cargo_path.read_text()
+    except OSError as error:
+        failures.append(f"geectl series skew: cannot read Cargo.toml: {error}")
+    else:
+        skew = geectl_series_skew(pins.get("GEECTL_VERSION", ""), cargo_text)
+        if skew is not None:
+            failures.append(skew)
     for arg, label, latest in checks:
         pinned = pins.get(arg)
         if pinned is None:

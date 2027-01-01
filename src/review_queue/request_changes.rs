@@ -510,7 +510,10 @@ pub fn request_changes_on(
             // (already requested on the server); only the
             // recording is deferred to the next run.
             if adopted
-                && adoption_may_record(config.trust.review, approved.is_some())
+                && adoption_may_record(
+                    queue.trust().review.safer(config.trust.review),
+                    approved.is_some(),
+                )
                 && !budget.canary_pending(ReviewActionKind::RequestChanges, queue)
             {
                 let reviewer = asked_reviewer_for(backend, acting.as_deref().unwrap_or_default());
@@ -538,10 +541,15 @@ pub fn request_changes_on(
                     "request-changes",
                     &fingerprint,
                     approved.is_some(),
-                    config.trust.review,
+                    queue.trust().review.safer(config.trust.review),
                 );
             }
-            if adopted && !adoption_may_record(config.trust.review, approved.is_some()) {
+            if adopted
+                && !adoption_may_record(
+                    queue.trust().review.safer(config.trust.review),
+                    approved.is_some(),
+                )
+            {
                 // Already requested on the server, but audit
                 // or human trust records no adoption without
                 // the click: prepare (or escalate) the exact
@@ -568,7 +576,7 @@ pub fn request_changes_on(
                     None,
                     None,
                     false,
-                    config.trust.review,
+                    queue.trust().review.safer(config.trust.review),
                     ocr,
                     dry_run,
                 ) {
@@ -676,7 +684,7 @@ pub fn request_changes_on(
                     None,
                     None,
                     approved.is_some(),
-                    config.trust.review,
+                    queue.trust().review.safer(config.trust.review),
                     ocr,
                     dry_run,
                 ) {
@@ -725,7 +733,7 @@ pub fn request_changes_on(
                         "request-changes",
                         &fingerprint,
                         approved.is_some(),
-                        config.trust.review,
+                        queue.trust().review.safer(config.trust.review),
                     );
                     return LockFlow::Next;
                 }
@@ -787,7 +795,7 @@ pub fn request_changes_on(
                                         "request-changes",
                                         &fingerprint,
                                         approved.is_some(),
-                                        config.trust.review,
+                                        queue.trust().review.safer(config.trust.review),
                                     );
                                     budget.spend(ReviewActionKind::RequestChanges);
                                     report.requested += 1;
@@ -1863,8 +1871,10 @@ pub fn accept_trivial_on(
             // verification. The adoption is deferred to the next
             // run; the record below is skipped by the budget
             // check instead.
-            if adoption_may_record(config.trust.review, approved.is_some())
-                && !budget.canary_pending(ReviewActionKind::Accept, queue)
+            if adoption_may_record(
+                queue.trust().review.safer(config.trust.review),
+                approved.is_some(),
+            ) && !budget.canary_pending(ReviewActionKind::Accept, queue)
                 && let Some(existing) = {
                     let prepared_acting =
                         acting.as_deref().map(|login| forge.normalize_login(login));
@@ -1957,7 +1967,7 @@ pub fn accept_trivial_on(
                         Some((tier, days)),
                         None,
                         approved.is_some(),
-                        config.trust.review,
+                        queue.trust().review.safer(config.trust.review),
                         ocr,
                         dry_run,
                     ) {
@@ -2022,7 +2032,7 @@ pub fn accept_trivial_on(
                             "accept-trivial",
                             &fingerprint,
                             approved.is_some(),
-                            config.trust.review,
+                            queue.trust().review.safer(config.trust.review),
                         );
                         return LockFlow::Next;
                     }
@@ -2053,7 +2063,7 @@ pub fn accept_trivial_on(
                                 "accept-trivial",
                                 &fingerprint,
                                 approved.is_some(),
-                                config.trust.review,
+                                queue.trust().review.safer(config.trust.review),
                             );
                             budget.spend(ReviewActionKind::Accept);
                             report.posted += 1;
@@ -2109,11 +2119,16 @@ pub fn accept_trivial_on(
                         "accept-trivial",
                         &fingerprint,
                         approved.is_some(),
-                        config.trust.review,
+                        queue.trust().review.safer(config.trust.review),
                     );
                     return LockFlow::Next;
                 }
-                if accept_done && !adoption_may_record(config.trust.review, approved.is_some()) {
+                if accept_done
+                    && !adoption_may_record(
+                        queue.trust().review.safer(config.trust.review),
+                        approved.is_some(),
+                    )
+                {
                     // The grace comment is already recorded,
                     // but audit/human trust seeds no grace
                     // without the click: prepare (or escalate)
@@ -2140,7 +2155,7 @@ pub fn accept_trivial_on(
                         Some((tier, days)),
                         None,
                         false,
-                        config.trust.review,
+                        queue.trust().review.safer(config.trust.review),
                         ocr,
                         dry_run,
                     ) {
@@ -2187,7 +2202,7 @@ pub fn accept_trivial_on(
                     "accept-trivial",
                     &fingerprint,
                     approved.is_some(),
-                    config.trust.review,
+                    queue.trust().review.safer(config.trust.review),
                 );
                 report.graces_started += 1;
                 LockFlow::Next
@@ -2801,7 +2816,7 @@ pub fn follow_up_trivial_on(
                     None,
                     Some(&approver.reviewer),
                     approved.is_some(),
-                    config.trust.review,
+                    queue.trust().review.safer(config.trust.review),
                     ocr_state(record, &snapshot),
                     dry_run,
                 ) {
@@ -2850,7 +2865,7 @@ pub fn follow_up_trivial_on(
                         "follow-up",
                         &grace_fingerprint,
                         approved.is_some(),
-                        config.trust.review,
+                        queue.trust().review.safer(config.trust.review),
                     );
                     return LockFlow::Next;
                 }
@@ -3114,7 +3129,7 @@ pub fn follow_up_trivial_on(
                             "follow-up",
                             &grace_fingerprint,
                             approved.is_some(),
-                            config.trust.review,
+                            queue.trust().review.safer(config.trust.review),
                         );
                         // Record the approval evidence for the landed
                         // write only: the approval was read from the fresh

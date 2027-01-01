@@ -79,8 +79,8 @@ pub use filing::run_submitter;
 pub(crate) use filing::run_submitter_in_scope;
 pub(crate) use filing::{
     BoundaryFlip, ExitDecisions, FileOutcome, RETRY_DELAY_SECS, VALIDATOR_REFUSAL_ESCALATE_AFTER,
-    auth_error, boundary_flip, drain_hold_and_save, effective_gate, record_filing_intent,
-    run_submitter_with_state, save_reviews,
+    auth_error, boundary_flip, drain_hold_and_save, effective_gate, effective_updater_trust,
+    record_filing_intent, run_submitter_with_state, save_reviews, trust_boundary_flip,
 };
 pub use filing::{SubmitterEntryOutcome, SubmitterReport};
 pub(crate) use forward::{

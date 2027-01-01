@@ -658,6 +658,7 @@ impl Queue {
             takeover_guard: None,
             notifier: Notifier::disabled(),
             trust: crate::config::TrustSettings::default(),
+            broker_state: None,
         }
     }
 
@@ -681,19 +682,40 @@ impl Queue {
     /// them without a new escalation or sweep trigger.
     pub fn set_notifier(&mut self, notifier: Notifier) {
         self.notifier = notifier;
+        if let Some(state) = &self.broker_state {
+            self.notifier.set_broker_state(state.clone());
+        }
         self.requeue_pending_notifications();
     }
 
+    /// The trust this store acts under right now: the
+    /// run snapshot held to the daemon's published trust
+    /// restriction, so a mid-cycle flip toward
+    /// human/audit binds incoming, decide, review and
+    /// graduation reads through the store instead of
+    /// only the next cycle's snapshot.
     pub fn trust(&self) -> crate::config::TrustSettings {
-        self.trust
+        match &self.broker_state {
+            Some(state) => state.effective_trust(self.trust),
+            None => self.trust,
+        }
     }
 
     pub fn set_trust(&mut self, trust: crate::config::TrustSettings) {
         self.trust = trust;
     }
 
+    /// Attach the daemon-shared broker state (and hand
+    /// it to the notifier): from here `trust()` and the
+    /// notify surface judge by the published restriction
+    /// beside the snapshot.
+    pub fn set_broker_state(&mut self, state: std::sync::Arc<crate::worker_broker::BrokerState>) {
+        self.notifier.set_broker_state(state.clone());
+        self.broker_state = Some(state);
+    }
+
     pub fn trust_review(&self) -> crate::config::TrustMode {
-        self.trust.review
+        self.trust().review
     }
 
     pub fn set_trust_review(&mut self, mode: crate::config::TrustMode) {
@@ -701,7 +723,7 @@ impl Queue {
     }
 
     pub fn trust_decide(&self) -> crate::config::TrustMode {
-        self.trust.decide
+        self.trust().decide
     }
 
     /// Load the queue state file: the store object (`entries` plus

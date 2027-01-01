@@ -263,7 +263,13 @@ still win where more restrictive: kill switch, dry-run,
 report-only, testing, stage switches, caps, and canary are
 unchanged. A reload may move a surface only toward `human`
 (`agent` to `audit` to `human`); moving toward `agent` takes a
-restart. Unknown surfaces and values fail config load.
+restart. Unknown surfaces and values fail config load. A
+reload toward `human`/`audit` binds the running cycle at
+its next act boundary — filings, review transports,
+cleanup/rebuild enforcement, notify sends, and unknown
+re-spawns judge the tightened surface, not the cycle
+snapshot — the same way a kill-switch flip does. The
+releaser surface keeps its operator-switch mechanism.
 
 | Surface | agent | audit | human |
 |---|---|---|---|

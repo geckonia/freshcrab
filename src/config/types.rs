@@ -242,6 +242,37 @@ impl Default for TrustSettings {
 }
 
 impl TrustSettings {
+    /// Every surface at `agent`: the identity for the
+    /// safer-merge, and the published restriction's seed
+    /// before any reload publishes a tighter surface.
+    pub(crate) fn all_agent() -> Self {
+        TrustSettings {
+            updater: TrustMode::Agent,
+            review: TrustMode::Agent,
+            releaser: TrustMode::Agent,
+            notify: TrustMode::Agent,
+            incoming: TrustMode::Agent,
+            decide: TrustMode::Agent,
+            unknown: TrustMode::Agent,
+            mutations: TrustMode::Agent,
+        }
+    }
+
+    /// Every surface at `human`: the fail-closed reading
+    /// when the ratcheted trust cannot be read at all.
+    pub(crate) fn all_human() -> Self {
+        TrustSettings {
+            updater: TrustMode::Human,
+            review: TrustMode::Human,
+            releaser: TrustMode::Human,
+            notify: TrustMode::Human,
+            incoming: TrustMode::Human,
+            decide: TrustMode::Human,
+            unknown: TrustMode::Human,
+            mutations: TrustMode::Human,
+        }
+    }
+
     pub(crate) fn safer(self, other: Self) -> Self {
         TrustSettings {
             updater: self.updater.safer(other.updater),

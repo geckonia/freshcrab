@@ -773,6 +773,60 @@ fn cycle_reset_never_loosens_a_published_restriction() {
 }
 
 #[test]
+fn trust_restriction_tightens_only_and_binds_the_snapshot() {
+    // A published trust flip binds the running cycle:
+    // the snapshot token drains under human updater and
+    // holds cleanup under audit mutations, a later
+    // looser publication never loosens it, and the
+    // releaser surface is never restricted here (its
+    // operator switch moves it both ways).
+    use crate::config::{TrustMode, TrustSettings};
+    use crate::live_gate::LiveGate;
+    let state = BrokerState::new(LiveGate::Live);
+    let snapshot = TrustSettings::default();
+    assert_eq!(state.effective_trust(snapshot), snapshot);
+    let mut flipped = snapshot;
+    flipped.updater = TrustMode::Human;
+    flipped.mutations = TrustMode::Audit;
+    flipped.review = TrustMode::Human;
+    flipped.notify = TrustMode::Human;
+    flipped.unknown = TrustMode::Audit;
+    flipped.releaser = TrustMode::Human;
+    state.tighten(LiveGate::Live, flipped);
+    let effective = state.effective_trust(snapshot);
+    assert_eq!(effective.updater, TrustMode::Human);
+    assert_eq!(effective.mutations, TrustMode::Audit);
+    assert_eq!(effective.review, TrustMode::Human);
+    assert_eq!(effective.notify, TrustMode::Human);
+    assert_eq!(effective.unknown, TrustMode::Audit);
+    assert_eq!(
+        effective.releaser, snapshot.releaser,
+        "releaser keeps its switch mechanism, never the restriction"
+    );
+    // A looser republication (a stale boundary read)
+    // never loosens the restriction.
+    state.tighten(LiveGate::Live, TrustSettings::all_agent());
+    assert_eq!(state.effective_trust(snapshot), effective);
+    // The capability token binds through the same
+    // restriction: human updater drains, audit
+    // mutations hold cleanup and rebuilds.
+    let config = crate::config::Config {
+        kill_switch: false,
+        report_only: false,
+        dry_run: false,
+        ..crate::config::Config::default()
+    };
+    let may_act =
+        crate::live_gate::MayAct::resolve(&config, &crate::dry_run::DryRun::new(false), false);
+    assert!(may_act.may_file());
+    let restricted = state.restrict_may_act(may_act);
+    assert!(restricted.drains(), "human updater flip drains");
+    assert!(!restricted.may_file(), "human updater flip files nothing");
+    assert!(!restricted.may_enforce_cleanup());
+    assert!(!restricted.may_trigger_rebuilds());
+}
+
+#[test]
 fn abandon_waits_for_an_in_flight_operation() {
     struct SlowOps {
         started: Arc<Mutex<bool>>,

@@ -3563,7 +3563,7 @@ pub(crate) fn handle_connection(
                     .mode_boundary
                     .clamp_reload(snapshot_generation, &mut on_disk);
             }
-            state.broker_state.tighten_gate(state.mode_boundary.gate());
+            state.mode_boundary.publish_restriction(&state.broker_state);
             let mut replaced = false;
             let response = scope::handle(
                 &request,

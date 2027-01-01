@@ -46,7 +46,8 @@ pub(crate) fn route_batch_failure(
     );
     match class {
         crate::batch::BatchFailureClass::Transient
-            if config.trust.unknown == crate::config::TrustMode::Agent
+            if queue.trust().unknown.safer(config.trust.unknown)
+                == crate::config::TrustMode::Agent
                 && batch.attempts <= config.handoff_max_respawns =>
         {
             // Retry next cycle as one item; the handoff
@@ -72,7 +73,8 @@ pub(crate) fn route_batch_failure(
             Ok(())
         }
         crate::batch::BatchFailureClass::OcrNoGo
-            if config.trust.unknown == crate::config::TrustMode::Agent
+            if queue.trust().unknown.safer(config.trust.unknown)
+                == crate::config::TrustMode::Agent
                 && batch.attempts <= config.handoff_max_respawns =>
         {
             // Scoped fix round: only the named member's
@@ -227,7 +229,7 @@ pub(crate) fn route_batch_failure(
                 reason,
                 batch.attempts,
                 config.handoff_max_respawns,
-                config.trust.unknown.label(),
+                queue.trust().unknown.safer(config.trust.unknown).label(),
             );
             queue.escalate_batch(batch_id, &cause, Some(member), handoff, dry_run);
             report.escalated += 1;
@@ -892,7 +894,8 @@ impl<'a> Dispatcher<'a> {
                 && !entry.testing_review_declined()
                 && entry.testing_hold_applies_with(
                     gate.is_testing(),
-                    self.config.trust.updater != crate::config::TrustMode::Agent,
+                    queue.trust().updater.safer(self.config.trust.updater)
+                        != crate::config::TrustMode::Agent,
                 );
             // An approved held filing whose evidence is
             // deferred (report-only drain collect stamps
@@ -952,7 +955,8 @@ impl<'a> Dispatcher<'a> {
                 && Queue::sr_bound(entry)
                 && !entry.testing_hold_applies_with(
                     gate.is_testing(),
-                    self.config.trust.updater != crate::config::TrustMode::Agent,
+                    queue.trust().updater.safer(self.config.trust.updater)
+                        != crate::config::TrustMode::Agent,
                 )
             {
                 report.count_cap_stopped(ForgeKind::Obs.as_str(), &entry.instance);

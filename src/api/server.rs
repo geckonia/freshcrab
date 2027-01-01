@@ -984,7 +984,7 @@ impl ConfigCache {
             self.gate.note_unchanged();
             self.config_error = None;
             self.mode_boundary.enforce(config);
-            self.broker_state.tighten_gate(self.mode_boundary.gate());
+            self.mode_boundary.publish_restriction(&self.broker_state);
             return;
         }
         // Capture the switch generation before reading the
@@ -998,7 +998,7 @@ impl ConfigCache {
                 // Publish the ratcheted gate: a safe flip
                 // observed here binds running brokers now,
                 // not at the daemon's next reload.
-                self.broker_state.tighten_gate(self.mode_boundary.gate());
+                self.mode_boundary.publish_restriction(&self.broker_state);
                 *config = reloaded;
                 self.gate.note_success(stamp);
                 self.config_error = None;
@@ -1008,7 +1008,7 @@ impl ConfigCache {
                 // the boundary the daemon may have ratcheted
                 // since it loaded.
                 self.mode_boundary.enforce(config);
-                self.broker_state.tighten_gate(self.mode_boundary.gate());
+                self.mode_boundary.publish_restriction(&self.broker_state);
                 let message = e.to_string();
                 if self.gate.note_failure(&message) {
                     audit_log_background(format!(
