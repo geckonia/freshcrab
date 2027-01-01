@@ -352,9 +352,12 @@ def check_pager(browser, fixtures, case, label):
         links.every((link, i) => link === document.querySelectorAll('#queue-pages a')[i])"""), (
         case
     )
-    expected = parse_qs(query)
+    expected = parse_qs(query, keep_blank_values=True)
     if case == "duplicate":
-        params = parse_qs(urlsplit(page.evaluate("pager.href")).query)
+        params = parse_qs(
+            urlsplit(page.evaluate("pager.href")).query,
+            keep_blank_values=True,
+        )
         assert params["q"] == ["zzz", "pkg"]
         assert params["tab"] == ["queue", "cycle"]
         data.update(page=3, total=440)
@@ -368,7 +371,9 @@ def check_pager(browser, fixtures, case, label):
     expected["page"] = [str(data["page"] + (1 if label == "Next" else -1))]
     with page.expect_navigation(timeout=5000):
         page.keyboard.press("Enter")
-    actual = parse_qs(urlsplit(page.url).query)
+    actual = parse_qs(
+        urlsplit(page.url).query, keep_blank_values=True
+    )
     assert actual == expected
     page.close()
 
