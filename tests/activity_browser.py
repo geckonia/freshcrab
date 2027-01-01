@@ -15,7 +15,7 @@ from playwright.sync_api import sync_playwright
 def check(browser, base, day, width):
     page = browser.new_page(viewport={"width": width, "height": 850})
     page.goto(f"{base}/activity?range=7")
-    panel = page.locator(".cohorts")
+    panel = page.locator('section[aria-labelledby="outcomes"]')
     first_json = page.get_by_role("link", name="JSON", exact=True).get_attribute("href")
     assert parse_qs(urlparse(first_json).query)["sample"] == ["50-3"]
     assert panel.locator("strong").all_text_contents() == ["50.0%", "50.0%"]
