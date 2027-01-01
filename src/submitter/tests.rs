@@ -5,6 +5,7 @@ use super::filing::{exit_testing_hold, record_direct_filed};
 use super::forward::is_open_maintenance_incident_duplicate;
 use super::*;
 use crate::obs_gateway::FakeObsGateway;
+use crate::queue::EntryMembership;
 use crate::queue::{DedupChecks, HandoffDecision, HandoffKind, HandoffProgress, HandoffRecord};
 use crate::target::Target;
 use crate::worker::{OcrFinding, OcrGrade};
@@ -1240,7 +1241,10 @@ fn deferred_routed_fix_checks_factory_scope_before_retry() {
             Some("default"),
             &live(),
             crate::live_gate::MayAct::resolve(cfg, &live(), false),
-            names.as_ref(),
+            match names.as_ref() {
+                Some(set) => EntryMembership::Maintained(set),
+                None => EntryMembership::Unbounded,
+            },
             None,
             &mut report,
             &mut ExitDecisions::default(),
@@ -1292,7 +1296,7 @@ fn excluded_direct_filing_waits_without_holding_a_slot() {
         None,
         &dry,
         crate::live_gate::MayAct::resolve(&cfg, &dry, false),
-        Some(&Default::default()),
+        EntryMembership::Maintained(&Default::default()),
     )
     .unwrap();
     assert_eq!(report.direct_skipped, 1);
@@ -2989,7 +2993,7 @@ fn direct_testing_flip_on_shared_gate_holds_filing() {
         None,
         &dry,
         crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
-        None,
+        EntryMembership::Unbounded,
         Some(&state),
     )
     .expect("submitter run");
@@ -3030,7 +3034,7 @@ fn direct_graduated_testing_entry_stops_on_safe_flip() {
             None,
             &dry,
             crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, true),
-            None,
+            EntryMembership::Unbounded,
             Some(&state),
         )
         .expect("submitter run");
@@ -3063,7 +3067,7 @@ fn direct_graduated_testing_entry_stops_on_safe_flip() {
         None,
         &dry,
         crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, true),
-        None,
+        EntryMembership::Unbounded,
         Some(&state),
     )
     .expect("submitter run");
@@ -3091,7 +3095,7 @@ fn direct_auth_latch_on_shared_gate_stops_filing() {
         None,
         &dry,
         crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
-        None,
+        EntryMembership::Unbounded,
         Some(&state),
     )
     .expect("submitter run");
@@ -3140,7 +3144,7 @@ fn direct_mid_loop_drain_hold_survives_reload_without_forwards() {
         None,
         &dry,
         crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
-        None,
+        EntryMembership::Unbounded,
         Some(&state),
     )
     .expect("submitter run");
@@ -3229,7 +3233,7 @@ fn direct_mid_loop_trust_flip_to_human_drain_holds() {
         None,
         &dry,
         crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
-        None,
+        EntryMembership::Unbounded,
         Some(&state),
     )
     .expect("submitter run");
@@ -3287,7 +3291,7 @@ fn direct_mid_loop_trust_flip_to_audit_holds_for_approval() {
         None,
         &dry,
         crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
-        None,
+        EntryMembership::Unbounded,
         Some(&state),
     )
     .expect("submitter run");
@@ -3340,7 +3344,7 @@ fn direct_mid_loop_flip_beside_auth_latch_still_drain_holds() {
         None,
         &dry,
         crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
-        None,
+        EntryMembership::Unbounded,
         Some(&state),
     )
     .expect("submitter run");
@@ -3395,7 +3399,7 @@ fn auth_error_beside_flip_drain_holds_at_exit() {
         None,
         &dry,
         crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
-        None,
+        EntryMembership::Unbounded,
         Some(&state),
     )
     .expect_err("auth stops the run");
@@ -3449,7 +3453,7 @@ fn auth_error_beside_testing_flip_holds_at_exit() {
         None,
         &dry,
         crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
-        None,
+        EntryMembership::Unbounded,
         Some(&state),
     )
     .expect_err("auth stops the run");
@@ -3496,7 +3500,7 @@ fn forward_auth_error_beside_testing_flip_holds_at_exit() {
             Some("default"),
             &dry,
             crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
-            None,
+            EntryMembership::Unbounded,
             Some(&state),
         );
         assert!(result.is_err(), "auth stops the run: {result:?}");
@@ -3558,7 +3562,7 @@ fn auth_error_beside_audit_flip_holds_at_exit() {
         None,
         &dry,
         crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
-        None,
+        EntryMembership::Unbounded,
         Some(&state),
     )
     .expect_err("auth stops the run");
@@ -3611,7 +3615,7 @@ fn forward_auth_error_beside_audit_flip_holds_at_exit() {
             Some("default"),
             &dry,
             crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
-            None,
+            EntryMembership::Unbounded,
             Some(&state),
         );
         assert!(result.is_err(), "auth stops the run: {result:?}");
@@ -3663,7 +3667,7 @@ fn forward_mid_loop_trust_flip_to_audit_holds_remaining() {
         Some("default"),
         &dry,
         crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
-        None,
+        EntryMembership::Unbounded,
         Some(&state),
     )
     .expect("submitter run");
@@ -3712,7 +3716,7 @@ fn forward_mid_loop_audit_flip_holds_graduated_candidate_once() {
         Some("default"),
         &dry,
         crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
-        None,
+        EntryMembership::Unbounded,
         Some(&state),
     )
     .expect("submitter run");
@@ -3809,7 +3813,7 @@ fn start_testing_latch_break_holds_at_exit() {
         None,
         &dry,
         crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, true),
-        None,
+        EntryMembership::Unbounded,
         Some(&state),
     )
     .expect("submitter run");
@@ -3941,7 +3945,7 @@ fn testing_exit_sweep_skips_unresolved_bound_excluded_forward() {
         Some("default"),
         &dry,
         crate::live_gate::MayAct::resolve(&cfg, &dry, false),
-        None,
+        EntryMembership::Unbounded,
         Some(&state),
     )
     .expect("submitter run");
@@ -3981,7 +3985,7 @@ fn exit_testing_hold_releases_reserved_slot() {
         None,
         &dry,
         crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, true),
-        None,
+        EntryMembership::Unbounded,
         Some(&state),
     )
     .expect("submitter run");
@@ -4231,7 +4235,7 @@ fn direct_mid_loop_drain_hold_store_failure_names_the_drain() {
         None,
         &dry,
         crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
-        None,
+        EntryMembership::Unbounded,
         Some(&state),
     )
     .expect_err("the drain hold cannot persist to a broken store");
@@ -9596,7 +9600,7 @@ fn direct_filings_skip_non_pending_cancelling_and_batch_entries() {
         Some("default"),
         &dry,
         crate::live_gate::MayAct::resolve(&cfg, &dry, false),
-        None,
+        EntryMembership::Unbounded,
         None,
         &mut report,
         &mut ExitDecisions::default(),
@@ -10750,7 +10754,7 @@ fn submitter_loops_judge_testing_by_the_token_alone() {
         None,
         &dry,
         crate::live_gate::MayAct::resolve(&cfg, &dry, true),
-        None,
+        EntryMembership::Unbounded,
     )
     .unwrap();
     assert_eq!(report.direct_held, 1, "{report:?}");
@@ -10773,7 +10777,7 @@ fn submitter_loops_judge_testing_by_the_token_alone() {
             Some("default"),
             &dry_run,
             crate::live_gate::MayAct::resolve(&cfg, &dry_run, testing),
-            None,
+            EntryMembership::Unbounded,
         )
         .unwrap();
         assert_eq!(report.forwards_skipped, skipped, "{report:?}");
@@ -11440,7 +11444,7 @@ fn deferred_forward_waits_for_repository_and_pass_membership() {
             Some("default"),
             &live(),
             crate::live_gate::MayAct::resolve(&cfg, &live(), false),
-            membership,
+            EntryMembership::maintained(membership),
         )
         .unwrap();
         assert_eq!(report.forwards_filed, 0);
@@ -11457,7 +11461,7 @@ fn deferred_forward_waits_for_repository_and_pass_membership() {
         Some("default"),
         &live(),
         crate::live_gate::MayAct::resolve(&cfg, &live(), false),
-        Some(&names),
+        EntryMembership::maintained(Some(&names)),
     )
     .unwrap();
     assert_eq!(report.forwards_filed, 1);
@@ -11540,7 +11544,7 @@ fn renamed_forward_without_queue_entry_requires_exact_devel_mapping() {
             Some("default"),
             &live(),
             crate::live_gate::MayAct::resolve(&cfg, &live(), false),
-            Some(&names),
+            EntryMembership::maintained(Some(&names)),
         )
         .unwrap();
         assert_eq!(report.forwards_filed, filed);
@@ -11922,7 +11926,7 @@ fn large_membership_does_not_probe_unrelated_factory_packages() {
         Some("default"),
         &live(),
         crate::live_gate::MayAct::resolve(&config(Some(10)), &live(), false),
-        Some(&names),
+        EntryMembership::maintained(Some(&names)),
     )
     .unwrap();
     assert_eq!(report.forwards_filed, 1);
@@ -11968,7 +11972,7 @@ fn filtered_factory_destination_never_redirects_to_the_devel_name() {
                 Some("default"),
                 &live(),
                 crate::live_gate::MayAct::resolve(&cfg, &live(), false),
-                membership,
+                EntryMembership::maintained(membership),
             )
             .unwrap();
             assert!(gateway.file_forward_payloads.borrow().is_empty());
@@ -12023,7 +12027,7 @@ fn explicit_forward_mapping_beats_unmapped_same_name() {
             Some("default"),
             &live(),
             crate::live_gate::MayAct::resolve(&cfg, &live(), false),
-            (!configured).then_some(&names),
+            EntryMembership::maintained((!configured).then_some(&names)),
         )
         .unwrap();
         let payloads = gateway.file_forward_payloads.borrow();
@@ -12253,7 +12257,7 @@ fn testing_mapping_failure_requires_review_after_live_recovery() {
                 Some("default"),
                 &dry,
                 crate::live_gate::MayAct::resolve(&cfg, &dry, true),
-                membership.as_ref(),
+                EntryMembership::maintained(membership.as_ref()),
             )
             .unwrap();
             assert_eq!(queue.reviews()[0], original);
@@ -12426,7 +12430,7 @@ fn testing_graduated_forward_stops_on_safe_flip() {
             Some("default"),
             &dry,
             crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, true),
-            None,
+            EntryMembership::Unbounded,
             Some(&state),
         )
         .expect("submitter run");
@@ -12491,7 +12495,7 @@ fn graduated_forward_files_when_testing_flip_lands_between_candidates() {
         Some("default"),
         &dry,
         crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
-        None,
+        EntryMembership::Unbounded,
         Some(&state),
     )
     .expect("submitter run");
@@ -12563,7 +12567,7 @@ fn testing_flip_hold_binds_the_alias_destination() {
         Some("default"),
         &dry,
         crate::live_gate::MayAct::resolve(&cfg, &dry, false),
-        None,
+        EntryMembership::Unbounded,
         Some(&state),
     )
     .expect("submitter run");
@@ -17193,7 +17197,7 @@ fn excluded_cap_stopped_alias_cannot_hide_a_new_destination_during_client_loss()
         Some("default"),
         &live(),
         crate::live_gate::MayAct::resolve(&cfg, &live(), true),
-        Some(&excluded),
+        EntryMembership::maintained(Some(&excluded)),
     )
     .unwrap();
     assert_eq!(queue.reviews()[0], cached);
@@ -17287,7 +17291,7 @@ fn testing_basename_supersedes_cap_held_alias_when_client_is_missing() {
             Some("default"),
             &live(),
             crate::live_gate::MayAct::resolve(&cfg, &live(), false),
-            Some(&names),
+            EntryMembership::maintained(Some(&names)),
         )
         .unwrap();
         assert_eq!(report.escalated, 0);
@@ -18214,7 +18218,7 @@ fn direct_blocked_when_forward_becomes_due_under_renamed_devel_package() {
         Some("default"),
         &dry,
         crate::live_gate::MayAct::resolve(&cfg, &dry, false),
-        Some(&names),
+        EntryMembership::maintained(Some(&names)),
     )
     .expect("submitter run");
     assert_eq!(report.direct_filed, 0);
@@ -19727,7 +19731,7 @@ fn submitter_entry_honours_drain_clone_under_dry_run_restriction() {
             None,
             &dry,
             crate::live_gate::MayAct::resolve(&cfg, &dry, false),
-            None,
+            EntryMembership::Unbounded,
             Some(&state),
         )
         .expect("submitter run");
@@ -19767,7 +19771,7 @@ fn submitter_entry_honours_drain_clone_under_dry_run_restriction() {
         None,
         &dry,
         crate::live_gate::MayAct::resolve(&cfg, &dry, false),
-        None,
+        EntryMembership::Unbounded,
         None,
     )
     .expect("submitter run");

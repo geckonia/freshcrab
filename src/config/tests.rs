@@ -1393,6 +1393,106 @@ fn watch_scope_warning_names_bare_only_watch_list() {
     assert!(cfg.watch_scope_warning().is_some());
     let cfg = load_config_text("watch_all_packages: true\n").unwrap();
     assert_eq!(cfg.watch_scope_warning(), None);
+    // A configured GitHub repo/org watches beside the bare
+    // package list: the warning must not claim the review
+    // queue watches nothing.
+    for text in [
+        "packages:\n  - foo\nforges:\n  - github\ngithub_repos:\n  - geckonia/freshcrab\n",
+        "packages:\n  - foo\nforges:\n  - github\ngithub_queue_orgs:\n  - geckonia\n",
+        "packages:\n  - foo\nforges:\n  - github\ngithub_queue_repos:\n  - geckonia/freshcrab\n",
+    ] {
+        let cfg = load_config_text(text).unwrap();
+        let warning = cfg.watch_scope_warning().expect("bare list still warns");
+        assert!(!warning.contains("watches nothing"), "{text}: {warning}");
+        assert!(warning.contains("GitHub"), "{text}: {warning}");
+    }
+    // The GitHub watch is per configured host: a list for a
+    // host no `forges:` entry builds polls nothing, so it
+    // never scopes the warning. Only the enterprise host
+    // configured, with only the default host's base lists
+    // set, still watches nothing; the enterprise host's own
+    // suffixed lists watch, and a default-host entry beside
+    // it makes the base lists watch again.
+    for text in [
+        "packages:\n  - foo\nforges:\n  - github:ghe.example.com\ngithub_repos:\n  - org/repo\n",
+        "packages:\n  - foo\nforges:\n  - github:ghe.example.com\ngithub_queue_orgs:\n  - org\n",
+        "packages:\n  - foo\nforges:\n  - github:ghe.example.com\ngithub_queue_repos:\n  - org/repo\n",
+    ] {
+        let cfg = load_config_text(text).unwrap();
+        let warning = cfg.watch_scope_warning().expect("bare list still warns");
+        assert!(warning.contains("watches nothing"), "{text}: {warning}");
+        assert!(!warning.contains("GitHub"), "{text}: {warning}");
+    }
+    for text in [
+        "packages:\n  - foo\nforges:\n  - github:ghe.example.com\ngithub_repos_GHE_EXAMPLE_COM:\n  - org/repo\n",
+        "packages:\n  - foo\nforges:\n  - github:ghe.example.com\ngithub_queue_orgs_GHE_EXAMPLE_COM:\n  - org\n",
+        "packages:\n  - foo\nforges:\n  - github:ghe.example.com\ngithub_queue_repos_GHE_EXAMPLE_COM:\n  - org/repo\n",
+        "packages:\n  - foo\nforges:\n  - github\n  - github:ghe.example.com\ngithub_repos:\n  - org/repo\n",
+    ] {
+        let cfg = load_config_text(text).unwrap();
+        let warning = cfg.watch_scope_warning().expect("bare list still warns");
+        assert!(!warning.contains("watches nothing"), "{text}: {warning}");
+        assert!(warning.contains("GitHub"), "{text}: {warning}");
+    }
+    // A configured Bugzilla/Jira/Redmine watch beside the
+    // bare list likewise means the queue does not watch
+    // nothing: the warning scopes itself to repositories
+    // and names the tracker watch that still applies.
+    for (text, name) in [
+        (
+            "packages:\n  - foo\nforges:\n  - bugwarden\nbugzilla_search: product:openSUSE Tumbleweed\nbugzilla_assignees:\n  - alice@example.com\n",
+            "Bugzilla",
+        ),
+        (
+            "packages:\n  - foo\nforges:\n  - jira\njira_search: issuetype = Bug\njira_assignees:\n  - 557058:f14b7e17-b5c0-4a14-bbae-37296b8c50a0\njira_projects:\n  - FACTORY\njira_base_url: https://example.atlassian.net\n",
+            "Jira",
+        ),
+        (
+            "packages:\n  - foo\nforges:\n  - redmine\nredmine_assignees:\n  - '7'\nredmine_base_url: https://progress.example.org\n",
+            "Redmine",
+        ),
+    ] {
+        let cfg = load_config_text(text).unwrap();
+        let warning = cfg.watch_scope_warning().expect("bare list still warns");
+        assert!(!warning.contains("watches nothing"), "{text}: {warning}");
+        assert!(warning.contains(name), "{text}: {warning}");
+    }
+    // A partial tracker selection polls nothing, so it
+    // never scopes the warning: each tracker needs its
+    // full selection before it counts as a watch.
+    for text in [
+        "packages:\n  - foo\nforges:\n  - bugwarden\nbugzilla_search: product:openSUSE Tumbleweed\n",
+        "packages:\n  - foo\nforges:\n  - jira\njira_projects:\n  - FACTORY\n",
+        "packages:\n  - foo\nforges:\n  - jira\njira_search: issuetype = Bug\njira_assignees:\n  - 557058:f14b7e17-b5c0-4a14-bbae-37296b8c50a0\njira_projects:\n  - FACTORY\n",
+        "packages:\n  - foo\nforges:\n  - redmine\nredmine_assignees:\n  - '7'\n",
+        "packages:\n  - foo\nforges:\n  - redmine\nredmine_base_url: https://progress.example.org\n",
+    ] {
+        let cfg = load_config_text(text).unwrap();
+        let warning = cfg.watch_scope_warning().expect("bare list still warns");
+        assert!(warning.contains("watches nothing"), "{text}: {warning}");
+    }
+    // A retained selection with no `forges:` entry builds
+    // no source and polls nothing, so it never scopes the
+    // warning either, however complete the selection is.
+    for text in [
+        "packages:\n  - foo\ngithub_repos:\n  - geckonia/freshcrab\n",
+        "packages:\n  - foo\nbugzilla_search: product:openSUSE Tumbleweed\nbugzilla_assignees:\n  - alice@example.com\n",
+        "packages:\n  - foo\njira_search: issuetype = Bug\njira_assignees:\n  - 557058:f14b7e17-b5c0-4a14-bbae-37296b8c50a0\njira_projects:\n  - FACTORY\njira_base_url: https://example.atlassian.net\n",
+        "packages:\n  - foo\nredmine_assignees:\n  - '7'\nredmine_base_url: https://progress.example.org\n",
+    ] {
+        let cfg = load_config_text(text).unwrap();
+        let warning = cfg.watch_scope_warning().expect("bare list still warns");
+        assert!(warning.contains("watches nothing"), "{text}: {warning}");
+    }
+    // The all-excluded warning scopes the same way beside
+    // a configured tracker watch.
+    let cfg = load_config_text(
+        "packages:\n  - devel:foo/foo\nexclusions:\n  - foo\nforges:\n  - redmine\nredmine_assignees:\n  - '7'\nredmine_base_url: https://progress.example.org\n",
+    )
+    .unwrap();
+    let warning = cfg.watch_scope_warning().expect("all-excluded list warns");
+    assert!(!warning.contains("watches nothing"), "{warning}");
+    assert!(warning.contains("Redmine"), "{warning}");
 }
 
 #[test]
@@ -1602,9 +1702,9 @@ fn watched() {
 
 #[test]
 fn watched_repository() {
-    // An empty watch list is the broad default: any
-    // repository that names a package is in scope.
-    let cfg = load_config_text("exclusions:\n  - gcc\n").unwrap();
+    // The explicit broad opt-in: any repository that names
+    // a package is in scope.
+    let cfg = load_config_text("watch_all_packages: true\nexclusions:\n  - gcc\n").unwrap();
     assert!(cfg.watched_repository("devel:foo/foo"));
     assert!(cfg.watched_repository("home:alice/foo"));
     assert!(!cfg.watched_repository("devel:gcc/gcc"));
@@ -1632,6 +1732,55 @@ fn watched_repository() {
     // A bare entry matches no repository.
     let cfg = load_config_text("packages:\n  - foo\n").unwrap();
     assert!(!cfg.watched_repository("devel:foo/foo"));
+}
+
+#[test]
+fn empty_packages_admits_no_repository_without_watch_all() {
+    // Empty `packages` is the maintained/involvement scope,
+    // never all of Factory: repository admission (queue
+    // ingest, review discovery) fails closed until the
+    // operator explicitly opts into the broad sweep.
+    let cfg = load_config_text("exclusions:\n  - gcc\n").unwrap();
+    assert!(!cfg.watched_repository("devel:foo/foo"));
+    assert!(!cfg.admits_target(ForgeKind::Obs, "devel:foo/foo"));
+    assert!(!cfg.admits_target(ForgeKind::Gitea, "owner/foo"));
+    // GitHub polls only its configured repos, so its admission
+    // is exclusions-only: involvement is the configured list,
+    // not the OBS package list. GitLab polls globally, so the
+    // shared watch scope is its filter: an empty list admits
+    // no GitLab project either.
+    assert!(cfg.admits_target(ForgeKind::GitHub, "geckonia/freshcrab"));
+    assert!(!cfg.admits_target(ForgeKind::GitHub, "geckonia/gcc"));
+    assert!(!cfg.admits_target(ForgeKind::GitLab, "group/project"));
+    assert!(!cfg.admits_target(ForgeKind::GitLab, "group/sub/project"));
+    // The explicit opt-in restores the broad sweep.
+    let cfg = load_config_text("watch_all_packages: true\nexclusions:\n  - gcc\n").unwrap();
+    assert!(cfg.watched_repository("devel:foo/foo"));
+    assert!(cfg.admits_target(ForgeKind::Obs, "devel:foo/foo"));
+    assert!(!cfg.admits_target(ForgeKind::Obs, "devel:gcc/gcc"));
+    assert!(cfg.admits_target(ForgeKind::GitLab, "group/project"));
+    assert!(!cfg.admits_target(ForgeKind::GitLab, "group/gcc"));
+}
+
+#[test]
+fn watch_all_packages_without_factory_target_fails_load() {
+    let err = load_config_text(
+        "targets:\n  - leap-16.0\nleap_cves:\n  - curl:CVE-2026-12345\nwatch_all_packages: true\n",
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("needs a factory target; remove it or add factory to targets"),
+        "{err}"
+    );
+    // Beside a non-empty package list the flag is inert — it
+    // scans nothing — so the factory requirement does not bind.
+    let cfg = load_config_text(
+        "packages:\n  - foo\ntargets:\n  - leap-16.0\nleap_cves:\n  - curl:CVE-2026-12345\nwatch_all_packages: true\n",
+    )
+    .unwrap();
+    assert!(cfg.watch_all_packages);
+    assert!(!cfg.admits_target(ForgeKind::Obs, "devel:bar/bar"));
 }
 
 #[test]
@@ -1682,12 +1831,15 @@ fn admits_target_folds_gitea_case_only() {
     let cfg = load_config_text("packages:\n  - openSUSE/foo\nexclusions:\n  - FOO\n").unwrap();
     assert!(!cfg.admits_target(ForgeKind::Gitea, "openSUSE/foo"));
     assert!(!cfg.admits_target(ForgeKind::GitHub, "openSUSE/foo"));
-    // Broad default: a folded exclusion excludes on a
-    // folding forge and stays exact on OBS.
-    let cfg = load_config_text("exclusions:\n  - FOO\n").unwrap();
+    // Broad opt-in: a folded exclusion excludes on a
+    // folding forge and stays exact on OBS. Without the
+    // opt-in the OBS arm admits nothing by name.
+    let cfg = load_config_text("watch_all_packages: true\nexclusions:\n  - FOO\n").unwrap();
     assert!(!cfg.admits_target(ForgeKind::GitHub, "owner/foo"));
     assert!(!cfg.admits_target(ForgeKind::GitLab, "group/foo"));
     assert!(cfg.admits_target(ForgeKind::Obs, "devel:bar/foo"));
+    let cfg = load_config_text("exclusions:\n  - FOO\n").unwrap();
+    assert!(!cfg.admits_target(ForgeKind::Obs, "devel:bar/foo"));
 }
 
 #[test]
@@ -1785,9 +1937,10 @@ fn prepared_watch_scope_reads_packages_and_exclusions() {
 #[test]
 fn admits_target_dispatches_per_forge() {
     // The one per-forge scope rule: Jira admits only its
-    // configured keys, Bugwarden only the exclusions, every
-    // other forge the shared watch scope — the poll scope and
-    // the ingest filter both read this, so the dispatch is
+    // configured keys, Bugwarden/GitHub/Redmine only the
+    // exclusions (their configured lists are the scope),
+    // OBS/Gitea/GitLab the shared watch scope — the poll scope
+    // and the ingest filter both read this, so the dispatch is
     // pinned here, not in either half.
     let cfg = load_config_text(
         "packages:\n  - devel:foo/foo\nexclusions:\n  - gcc\njira_projects:\n  - FACTORY\n",
@@ -1808,10 +1961,28 @@ fn admits_target_dispatches_per_forge() {
     assert!(!cfg.admits_target(ForgeKind::Bugwarden, "openSUSE Tumbleweed/gcc"));
     assert!(cfg.admits_target(ForgeKind::Obs, "devel:foo/foo"));
     assert!(!cfg.admits_target(ForgeKind::Obs, "home:alice/foo"));
-    assert!(!cfg.admits_target(ForgeKind::GitHub, "owner/repo"));
-    // The broad default: with no `packages:` list the shared
-    // forges admit any repository that names a package.
+    // GitHub admission is exclusions-only: the configured
+    // repos are the scope, never the OBS package list.
+    assert!(cfg.admits_target(ForgeKind::GitHub, "owner/repo"));
+    assert!(!cfg.admits_target(ForgeKind::GitHub, "owner/gcc"));
+    // GitLab admission is the shared watch scope: the
+    // qualified entry admits, another project does not.
+    assert!(!cfg.admits_target(ForgeKind::GitLab, "group/project"));
+    let cfg_gitlab = load_config_text("packages:\n  - group/sub/project\n").unwrap();
+    assert!(cfg_gitlab.admits_target(ForgeKind::GitLab, "group/sub/project"));
+    assert!(!cfg_gitlab.admits_target(ForgeKind::GitLab, "group/other/project"));
+    // The involvement scope: with no `packages:` list and no
+    // broad opt-in, OBS/Gitea/GitLab admit no repository by name.
     let cfg = load_config_text("exclusions:\n  - gcc\njira_projects:\n  - FACTORY\n").unwrap();
+    assert!(!cfg.admits_target(ForgeKind::Obs, "devel:foo/foo"));
+    assert!(!cfg.admits_target(ForgeKind::Gitea, "owner/foo"));
+    assert!(!cfg.admits_target(ForgeKind::GitLab, "group/project"));
+    // The explicit broad opt-in admits any repository that
+    // names an unexcluded package.
+    let cfg = load_config_text(
+        "watch_all_packages: true\nexclusions:\n  - gcc\njira_projects:\n  - FACTORY\n",
+    )
+    .unwrap();
     assert!(cfg.admits_target(ForgeKind::Obs, "devel:foo/foo"));
     assert!(!cfg.admits_target(ForgeKind::Obs, "devel:gcc/gcc"));
     assert!(cfg.admits_target(ForgeKind::Jira, "FACTORY"));

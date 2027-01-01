@@ -101,10 +101,11 @@ pub use entry_types::{
 pub use entry_types::{WORKER_LIMIT_SECS, testing_graduation_fingerprint_for};
 pub use store::now_unix;
 pub(crate) use store::{
-    ClaimStart, DecisionTarget, EntryIndex, EntryMergeBaseline, LegacyAssignment, PendingScan,
-    PendingScanBounds, PendingScanEntry, PendingScanResult, PreparedEntryScope, ReviewIndex,
-    SpawnClear, SpawnTake, StatusQueue, entry_binding_moved, graduation_releases, is_routine_phase,
-    now_epoch, now_iso, record_binding_moved, testing_hold_withholds,
+    ClaimStart, DecisionTarget, EntryIndex, EntryMembership, EntryMergeBaseline, LegacyAssignment,
+    OwnedEntryMembership, PendingScan, PendingScanBounds, PendingScanEntry, PendingScanResult,
+    PreparedEntryScope, ReviewIndex, SpawnClear, SpawnTake, StatusQueue, entry_binding_moved,
+    graduation_releases, is_routine_phase, now_epoch, now_iso, record_binding_moved,
+    testing_hold_withholds,
 };
 pub use store::{
     CleanupBackoff, ClearWaitsOutcome, ClearedWait, CoordinatedError, DAILY_SR_CAP_REASON,

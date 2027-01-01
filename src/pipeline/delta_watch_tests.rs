@@ -1,6 +1,7 @@
 use super::*;
 use crate::http::FakeHttpClient;
 use crate::obs_gateway::ObsGateway;
+use crate::queue::EntryMembership;
 use crate::queue::HandoffDecision;
 use crate::review_queue::{ReviewBinding, ReviewRecord};
 use crate::worker::{CompletedSteps, Execution, UpdatePlan};
@@ -3246,7 +3247,7 @@ fn scoped_dispatch_routes_a_verified_renamed_obs_fix() {
             Some("devel:tools/bar")
         );
         let report = Dispatcher::new(&worker, &cfg, &live, false, &AllowGate)
-            .with_membership(Some(&membership), &gateway)
+            .with_membership(EntryMembership::Maintained(&membership), &gateway)
             .dispatch(&mut queue, None)
             .unwrap();
         assert_eq!(report.stuck, 1, "{report:?}");

@@ -324,6 +324,19 @@ pub struct ReviewRecord {
     /// `terminal`).
     #[serde(default)]
     pub bugzilla_status: String,
+    /// The target the poll named at ingest (`project/package`
+    /// on OBS, `owner/repo` on Gitea/GitHub, the project path
+    /// on GitLab, `product/component` on Bugzilla, the
+    /// project key on Jira, the project name on Redmine),
+    /// retained so scope can judge a record with no binding
+    /// or snapshot yet — tracker records never gain either,
+    /// and their references name no target (Jira's key names
+    /// its project, the others name only an id). Empty for
+    /// records written before the field existed; the next
+    /// ingest re-fills it, and an empty incoming target never
+    /// clobbers a known one (see `upsert`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ingest_target: String,
     /// The head commit SHA of the pull or merge request, when
     /// the poll carries it (GitHub list `head.sha`, GitLab list
     /// `sha`); empty when the poll carries none and for records
@@ -981,6 +994,7 @@ impl ReviewRecord {
             author: author.to_string(),
             status: "open".to_string(),
             bugzilla_status: String::new(),
+            ingest_target: String::new(),
             head: String::new(),
             review_state: String::new(),
             reviews: Vec::new(),
@@ -1252,12 +1266,21 @@ impl ReviewRecord {
             || self.status == "terminal"
             || self.verdict.as_deref() != Some("FIXABLE")
             || self.fix_work_routed_key != self.stamp_key
-            || !stamp_key_revalidates(self)
+            // A backend stamp validation never accepts defers
+            // before the snapshot decode, not after it.
+            || !matches!(self.backend.as_str(), "gitea" | "github" | "gitlab" | "obs")
         {
             return None;
         }
+        // Decode the stored snapshot once: the stamp
+        // re-validation and the package/target reads below
+        // share the borrowed snapshot instead of each cloning
+        // and deserializing the full stored value.
         let snapshot: SignalSnapshot =
             serde_json::from_value(self.signal_snapshot.clone()?).ok()?;
+        if !stamp_key_revalidates(self, Some(&snapshot)) {
+            return None;
+        }
         let target = &self.binding.as_ref()?.target_repository;
         (snapshot.package.package == package
             && (snapshot.target_repository.is_empty() || snapshot.target_repository == *target))

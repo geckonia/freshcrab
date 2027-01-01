@@ -6,7 +6,7 @@ impl Queue {
         config: &crate::config::Config,
         now: u64,
         urgent_cap: usize,
-        membership: Option<&BTreeSet<String>>,
+        membership: EntryMembership<'_>,
     ) -> Vec<&QueueEntry> {
         let scope = PreparedEntryScope::new(config).with_queue(self);
         self.pending_matching(config, now, urgent_cap, |entry| {

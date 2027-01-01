@@ -1,5 +1,6 @@
 use super::*;
 use crate::http::FakeHttpClient;
+use crate::queue::EntryMembership;
 use crate::review_queue::ReviewQueue;
 use crate::worker::OcrVerdictKind;
 use std::sync::Arc;
@@ -6414,7 +6415,10 @@ fn legacy_maintenance_forge_orphans_never_dispatch() {
             packages: vec!["foo".into()],
             ..Default::default()
         };
-        assert!(q.pending_in_scope(&cfg, 0, 1, None).is_empty());
+        assert!(
+            q.pending_in_scope(&cfg, 0, 1, EntryMembership::Unbounded)
+                .is_empty()
+        );
         assert_eq!(q.escalate_stale_fixes(&live()).unwrap(), 1);
         assert_eq!(q.find("foo").unwrap().status, "escalated");
     }
@@ -22160,6 +22164,70 @@ fn merge_suppresses_disk_pending_grade_onto_moved_record() {
             .iter()
             .any(|line| line.contains("pending grade staged")),
         "audit claims the suppressed grade staged: {:?}",
+        record.audit_log
+    );
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
+fn merge_adopts_disk_ingest_refresh_fill_onto_moved_head() {
+    // An ingest refresh filling the retained target (and
+    // the other poll-derived display fields) on a legacy
+    // record is discovery refresh, not an operator act:
+    // when the head moved in memory since the load, the
+    // fill still adopts and no suppression trace is logged.
+    let path = tmp_path();
+    let mut daemon = Queue::open(&path).unwrap();
+    let mut record = ReviewRecord::new("redmine:101", "redmine", "redmine", "fix", "someone", None);
+    record.head = "head-1".to_string();
+    daemon.reviews_mut().push(record);
+    daemon.save(&live()).unwrap();
+    let mut cli = Queue::open_read(&path).unwrap();
+    {
+        let record = &mut cli.reviews_mut()[0];
+        record.ingest_target = "widgets".to_string();
+        record.assignees = vec!["alice".to_string()];
+        record.draft = Some(false);
+        record.mergeable = Some(true);
+        // Daemon-written grade/notification markers ride
+        // the same refresh: verdict-derived hotfix state
+        // and the cooldown/arrival notification flags are
+        // lifecycle, not operator acts (the cooldown
+        // itself stays act-classified: clearing it is the
+        // clear-backoff act).
+        record.hotfix = true;
+        record.hotfix_arrivals = 1;
+        record.hotfix_arrival_notified = true;
+        record.hotfix_arrival_pending = Some("widgets".to_string());
+        record.cooldown_expired_notified = true;
+        record.cooldown_expired_pending = true;
+    }
+    assert_eq!(
+        cli.save_if_unmodified(&live()).unwrap(),
+        GuardedSave::Written
+    );
+    drop(cli);
+    daemon.reviews_mut()[0].head = "head-2".to_string();
+    daemon.save(&live()).unwrap();
+    let record = daemon.find_review("redmine", "redmine:101").unwrap();
+    assert_eq!(record.ingest_target, "widgets");
+    assert_eq!(record.assignees, vec!["alice".to_string()]);
+    assert_eq!(record.draft, Some(false));
+    assert_eq!(record.mergeable, Some(true));
+    assert!(record.hotfix);
+    assert_eq!(record.hotfix_arrivals, 1);
+    assert!(record.hotfix_arrival_notified);
+    assert_eq!(record.hotfix_arrival_pending.as_deref(), Some("widgets"));
+    assert!(record.cooldown_expired_notified);
+    assert!(record.cooldown_expired_pending);
+    assert_eq!(record.head, "head-2");
+    assert!(
+        !record
+            .audit_log
+            .iter()
+            .any(|line| line.contains("suppressed")),
+        "spurious suppression audit: {:?}",
         record.audit_log
     );
     let _ = fs::remove_file(&path);

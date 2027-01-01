@@ -832,10 +832,13 @@ pub struct Config {
     pub packages: Vec<String>,
     pub exclusions: Vec<String>,
     /// Scan all of Factory when the `packages` list is empty:
-    /// `true` restores the broad default. Default `false`:
-    /// with an empty `packages` list the poll admits only the
-    /// packages the acting user maintains on OBS (direct or
-    /// through a group); see
+    /// `true` is the explicit broad opt-in, for the update
+    /// poll, queue ingestion, and review discovery alike.
+    /// Default `false`: with an empty `packages` list the
+    /// scope is everything the acting user is involved in —
+    /// maintained packages (direct or through a group), the
+    /// incoming/review/declined queues, queued work, and the
+    /// configured forge lists; see
     /// `crate::pipeline::resolve_poll_maintained_packages_for_obs`.
     pub watch_all_packages: bool,
     /// Distributions to watch. Several targets run together
@@ -1314,6 +1317,7 @@ pub struct PreparedWatchScope {
     pub(crate) packages: IdentityMembership,
     pub(crate) exclusions: IdentityMembership,
     pub(crate) jira_projects: std::collections::BTreeSet<String>,
+    pub(crate) watch_all_packages: bool,
 }
 
 impl PreparedWatchScope {
@@ -1323,10 +1327,20 @@ impl PreparedWatchScope {
     }
 
     /// True when the configured package list is empty: the
-    /// broad default, which watches everything the exclusions
-    /// do not name.
+    /// maintained/involvement scope. Empty alone admits no
+    /// repository; involvement enters through the maintained
+    /// resolution, the incoming poll, queued work, and the
+    /// configured forge lists.
     pub fn packages_empty(&self) -> bool {
         self.packages.is_empty()
+    }
+
+    /// True only on the explicit broad opt-in: an empty
+    /// `packages` list with `watch_all_packages: true` watches
+    /// every repository the exclusions do not name. Without
+    /// the opt-in an empty list is never all of Factory.
+    pub fn broad(&self) -> bool {
+        self.packages.is_empty() && self.watch_all_packages
     }
 
     /// True when the package list names `name` under the
@@ -1348,8 +1362,12 @@ impl PreparedWatchScope {
         self.exclusions.contains(name)
     }
 
-    /// True if the bare package is in scope: watched and not
-    /// excluded. The bare package is an OBS package name, so
+    /// True if the bare package is a watch candidate: not
+    /// excluded, and listed or the list is empty. An empty
+    /// list leaves the candidate set to the maintained
+    /// resolution (or the broad opt-in), so callers admitting
+    /// work on this reading alone must narrow by membership
+    /// first. The bare package is an OBS package name, so
     /// the prepared scope for this reading is the OBS one and
     /// the match stays exact.
     pub fn watched(&self, package: &str) -> bool {
@@ -1376,10 +1394,13 @@ impl PreparedWatchScope {
     /// repository, never on the bare package name — a watched
     /// `foo` must not admit `attacker/foo`. Only already-bound
     /// work may also match its bare package (`work_package`).
-    /// The broad default (an empty package list) watches
-    /// everything except the exclusions, matched on the bare
-    /// package name. A GitHub/Gitea/GitLab owner/repo folds
-    /// case; OBS names stay exact.
+    /// Only the explicit broad opt-in (an empty package list
+    /// with `watch_all_packages: true`) watches everything
+    /// except the exclusions; an empty list without it admits
+    /// no repository, so queue ingestion and review discovery
+    /// fail closed to the involvement scope. A
+    /// GitHub/Gitea/GitLab owner/repo folds case; OBS names
+    /// stay exact.
     pub fn repository_in_scope(&self, repository: &str, work_package: Option<&str>) -> bool {
         if work_package.is_some_and(|name| name.is_empty() || name.contains('/'))
             || !self.repository_target_admissible(repository)
@@ -1389,9 +1410,30 @@ impl PreparedWatchScope {
         if work_package.is_some_and(|name| self.excludes_name(name)) {
             return false;
         }
-        self.packages_empty()
+        self.broad()
             || self.packages.contains(repository)
             || work_package.is_some_and(|name| self.packages.contains(name))
+    }
+
+    /// True when already-bound work targeting `repository`
+    /// is in scope: `repository_in_scope`, or the
+    /// maintained/involvement scope (empty `packages`, no
+    /// broad opt-in) where the caller has already established
+    /// involvement — maintained membership, a queued entry —
+    /// and only the exclusions remain to judge. New targets
+    /// never enter through this reading; admission of a
+    /// repository nobody is bound to is
+    /// `repository_in_scope` / `admits_target`.
+    pub fn bound_repository_in_scope(&self, repository: &str, work_package: Option<&str>) -> bool {
+        if self.repository_in_scope(repository, work_package) {
+            return true;
+        }
+        self.packages_empty()
+            && !self.watch_all_packages
+            && self.repository_target_admissible(repository)
+            && work_package.is_some_and(|name| {
+                !name.is_empty() && !name.contains('/') && !self.excludes_name(name)
+            })
     }
 
     /// True when a bug target is in scope: bugs carry a
@@ -1418,12 +1460,151 @@ impl PreparedWatchScope {
             // A Listed scope admits exactly its keys; an empty
             // list admits nothing, unlike the broad default.
             ForgeKind::Jira => !target.is_empty() && self.jira_projects.contains(target),
+            // GitHub polls only its configured repos, so that
+            // configured list is the involvement scope and
+            // admission judges the exclusions only — the OBS
+            // package list must not starve a configured repo,
+            // and an unconfigured repo never polls. GitLab
+            // polls globally, so the shared watch scope is
+            // its filter, like OBS/Gitea.
+            ForgeKind::GitHub => self.repository_target_admissible(target),
             // Admission reads the forge's identity rule, the
             // same fold discovery identity keys on:
-            // GitHub/Gitea/GitLab fold, OBS stays exact.
+            // Gitea/GitLab fold, OBS stays exact.
             _ => self.repository_in_scope(target, None),
         }
     }
+
+    /// True when a repository `target` is in scope counting
+    /// bound work: `admits_target`'s repository reading, or
+    /// a pending or in-progress queue entry binding the
+    /// target's package under the involvement scope (an empty
+    /// list) or a bare package selector. The one bound-work
+    /// predicate: ingest admission and the acting scope both
+    /// read it, so a listed target the acting stage would
+    /// process never retires at ingest. The acting stage
+    /// still applies its own maintenance and pool refusals
+    /// before this reading. Exclusions
+    /// always win. Repository forges only — GitHub's
+    /// configured list is its scope (`admits_target`), and
+    /// the trackers name no repository target.
+    pub fn admits_bound_target(&self, target: &str, active_packages: &IdentityMembership) -> bool {
+        if !self.repository_target_admissible(target) {
+            return false;
+        }
+        if self.broad() || self.packages_contain(target) {
+            return true;
+        }
+        let package = last_segment_package(target);
+        active_packages.contains(package)
+            && (self.packages_empty() || self.packages_contain(package))
+    }
+}
+
+/// The host-aware GitHub involvement scope, prepared once:
+/// repositories the operator configured (`github_repos` /
+/// `github_queue_repos`) and owners whose whole queue the
+/// operator configured (`github_queue_orgs`), keyed by
+/// normalized host. Per-host lists exist to keep hosts
+/// apart, so a repo configured on one host never admits a
+/// same-named record on another. The acting stage and the
+/// routed-entry scope both read this one preparation, so a
+/// record admitted for routing stays selectable as routed
+/// work under the same configuration. Exclusions are the
+/// caller's half, judged on the prepared watch scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreparedGitHubScope {
+    targets: BTreeMap<String, IdentityMembership>,
+    orgs: BTreeMap<String, std::collections::BTreeSet<String>>,
+}
+
+impl PreparedGitHubScope {
+    pub(crate) fn new(config: &Config) -> Self {
+        // Every host any per-host list names, plus the
+        // default host the base lists serve. The per-host
+        // accessors own which list a host reads; this only
+        // folds them once per host.
+        let hosts: std::collections::BTreeSet<String> =
+            std::iter::once(crate::sources::github::DEFAULT_HOST.to_string())
+                .chain(config.github_repos_by_host.keys().cloned())
+                .chain(config.github_queue_repos_by_host.keys().cloned())
+                .chain(config.github_queue_orgs_by_host.keys().cloned())
+                .map(|host| ForgeKind::GitHub.normalize_host(&host))
+                .collect();
+        Self {
+            targets: hosts
+                .iter()
+                .map(|host| {
+                    (
+                        host.clone(),
+                        IdentityMembership::prepare(
+                            ForgeKind::GitHub,
+                            config
+                                .github_repos_for_host(host)
+                                .iter()
+                                .chain(config.github_queue_repos_for_host(host).iter())
+                                .map(String::as_str),
+                        ),
+                    )
+                })
+                .collect(),
+            orgs: hosts
+                .iter()
+                .map(|host| {
+                    (
+                        host.clone(),
+                        config
+                            .github_queue_orgs_for_host(host)
+                            .iter()
+                            .map(|org| ForgeKind::GitHub.normalize_login(org))
+                            .collect(),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// True when `target` (`owner/repo`) is configured on
+    /// the record's own host: a configured repository, or
+    /// any repository under a configured queue org. The
+    /// record's instance is its host label; a legacy
+    /// `default`/empty instance falls back to the instance
+    /// URL, and with neither the record names no host and
+    /// matches no configured list — never the default
+    /// host's.
+    pub(crate) fn admits(&self, instance: &str, instance_url: &str, target: &str) -> bool {
+        let Some(host) = github_record_host(instance, instance_url) else {
+            return false;
+        };
+        let configured_repo = self
+            .targets
+            .get(&host)
+            .is_some_and(|targets| targets.contains(target));
+        let configured_org = target.split_once('/').is_some_and(|(owner, _)| {
+            self.orgs
+                .get(&host)
+                .is_some_and(|orgs| orgs.contains(&ForgeKind::GitHub.normalize_login(owner)))
+        });
+        configured_repo || configured_org
+    }
+}
+
+/// The normalized GitHub host a record belongs to: its
+/// instance is the host label the poll keyed it under. A
+/// legacy `default` or empty instance names no host, so the
+/// instance URL decides then; with neither, the record
+/// names no host at all — `None`, never the default host,
+/// so it matches no configured list.
+fn github_record_host(instance: &str, instance_url: &str) -> Option<String> {
+    let instance = instance.trim();
+    if instance.is_empty() || instance.eq_ignore_ascii_case("default") {
+        let url = instance_url.trim();
+        if url.is_empty() {
+            return None;
+        }
+        return Some(ForgeKind::GitHub.normalize_host(url));
+    }
+    Some(ForgeKind::GitHub.normalize_host(instance))
 }
 
 /// The effective operating mode on the wire: the API config
@@ -1799,6 +1980,7 @@ impl Config {
                 self.exclusions.iter().map(String::as_str),
             ),
             jira_projects: self.jira_projects.iter().cloned().collect(),
+            watch_all_packages: self.watch_all_packages,
         }
     }
 
@@ -1817,27 +1999,92 @@ impl Config {
     /// repository, never on the bare package name: a watched
     /// `foo` must not admit `attacker/foo` or `home:alice/foo`.
     /// A `packages` entry matches only when it names the full
-    /// repository; the broad default (an empty `packages` list)
-    /// watches everything except the exclusions, which are still
+    /// repository; only the explicit broad opt-in (an empty
+    /// `packages` list with `watch_all_packages: true`) watches
+    /// everything except the exclusions, which are still
     /// matched on the bare package name.
     pub fn watched_repository(&self, repository: &str) -> bool {
         self.repository_in_scope(repository, None)
     }
 
-    /// Why the review queue watches nothing, when it does:
-    /// a non-empty `packages` list whose entries admit no
-    /// repository on any forge — bare names only, or
+    /// Why the package list admits no repository, when it
+    /// does: a non-empty `packages` list whose entries admit
+    /// no repository on any forge — bare names only, or
     /// qualified entries whose packages are all excluded.
+    /// Configured watches beside the list (GitHub
+    /// repos/orgs, and fully configured Bugzilla, Jira, or
+    /// Redmine selections, each with its `forges:` entry)
+    /// still watch, so with any set the warning scopes
+    /// itself to the repository forges instead of claiming
+    /// nothing is watched. A partial tracker selection, or
+    /// a retained selection with no `forges:` entry, polls
+    /// nothing and never scopes the warning.
     /// The warning names the actual cause and fix; `None`
     /// when a qualified entry admits or the list is empty
-    /// (the broad default). `watch_all_packages` broadens
-    /// the OBS update poll only for an empty list; with a
-    /// non-empty bare-only list it admits no repository,
-    /// so it never suppresses this warning.
+    /// (the maintained/involvement scope, where the incoming
+    /// poll and queued work carry the queue).
+    /// `watch_all_packages` broadens the scope only for an
+    /// empty list; with a non-empty bare-only list it admits
+    /// no repository, so it never suppresses this warning.
     pub fn watch_scope_warning(&self) -> Option<String> {
         if self.packages.is_empty() {
             return None;
         }
+        // Watches beside the package list: configured
+        // GitHub repos/orgs on their own hosts, and the
+        // tracker selections (Bugzilla, Jira, Redmine) once
+        // fully configured — the same completeness each
+        // source's health check requires. Every leg also
+        // needs its `forges:` entry: a retained selection
+        // with no entry builds no source and polls nothing,
+        // so neither shape ever counts. With any leg set,
+        // the queue does not watch nothing, and the warning
+        // names what still watches instead.
+        let mut beside: Vec<&str> = Vec::new();
+        // Per configured host, the same normalized host the
+        // registry builds its source for: a list naming a
+        // host no entry builds (the base lists beside only
+        // an enterprise entry, say) polls nothing and never
+        // counts as a watch.
+        let github_watched = self.forges.iter().any(|entry| {
+            entry.kind() == Some(ForgeKind::GitHub) && {
+                let host = ForgeKind::GitHub.normalize_host(&entry.instance);
+                !self.github_repos_for_host(&host).is_empty()
+                    || !self.github_queue_repos_for_host(&host).is_empty()
+                    || !self.github_queue_orgs_for_host(&host).is_empty()
+            }
+        });
+        if github_watched {
+            beside.push("configured GitHub repos/orgs");
+        }
+        if self.has_forge(ForgeKind::Bugwarden)
+            && !self.bugzilla_search.trim().is_empty()
+            && !self.bugzilla_assignees.is_empty()
+        {
+            beside.push("configured Bugzilla bugs");
+        }
+        if self.has_forge(ForgeKind::Jira)
+            && !self.jira_search.trim().is_empty()
+            && !self.jira_projects.is_empty()
+            && !self.jira_assignees.is_empty()
+            && !self.jira_base_url.trim().is_empty()
+        {
+            beside.push("configured Jira issues");
+        }
+        if self.has_forge(ForgeKind::Redmine)
+            && !self.redmine_assignees.is_empty()
+            && !self.redmine_base_url.trim().is_empty()
+        {
+            beside.push("configured Redmine issues");
+        }
+        let nothing = if beside.is_empty() {
+            "the review queue watches nothing".to_string()
+        } else {
+            format!(
+                "the review queue watches no OBS, Gitea, or GitLab repository, but still watches {}",
+                beside.join(", ")
+            )
+        };
         let forges = [
             ForgeKind::Obs,
             ForgeKind::Gitea,
@@ -1856,7 +2103,7 @@ impl Config {
             .collect();
         if qualified.is_empty() {
             return Some(format!(
-                "watch list carries only bare package names ({}): the review queue watches nothing — qualify entries as project/package or owner/repo, or clear the list to watch everything",
+                "watch list carries only bare package names ({}): {nothing} — qualify entries as project/package or owner/repo, or clear the list for the maintained scope",
                 self.packages.join(", ")
             ));
         }
@@ -1864,7 +2111,7 @@ impl Config {
         qualified.sort_unstable();
         qualified.dedup();
         Some(format!(
-            "watch list entries are qualified ({}) but every qualified entry is excluded ({}): the review queue watches nothing — clear the exclusion or qualify an entry that is not excluded",
+            "watch list entries are qualified ({}) but every qualified entry is excluded ({}): {nothing} — clear the exclusion or qualify an entry that is not excluded",
             qualified.join(", "),
             self.exclusions.join(", ")
         ))
@@ -1919,6 +2166,9 @@ impl Config {
             ForgeKind::Bugwarden => ForgeScope::ExclusionsOnly,
             ForgeKind::Redmine => ForgeScope::ExclusionsOnlyWholeName,
             ForgeKind::Jira => ForgeScope::Listed(&self.jira_projects),
+            // The configured repos are the scope; the poll
+            // listing never leaves them.
+            ForgeKind::GitHub => ForgeScope::ExclusionsOnly,
             _ => ForgeScope::Shared,
         }
     }
@@ -1997,14 +2247,21 @@ impl Config {
 /// Which scope rule governs one forge: the single per-forge
 /// scope mapping the poll scope and the ingest filter both read.
 /// A bug target is a `product/component` the package list cannot
-/// name, so only the exclusions apply; a Jira target is a bare
-/// project key, so only the configured key list admits it; every
-/// other forge polls and ingests in the shared watch scope.
+/// name, so only the exclusions apply; a Redmine target is a
+/// project name, exclusions on the whole name; a Jira target is
+/// a bare project key, so only the configured key list admits
+/// it; GitHub polls only its configured repos, so admission is
+/// exclusions-only over that list; OBS, Gitea, and GitLab poll
+/// and ingest in the shared watch scope (GitLab globally, with
+/// ingest as the filter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ForgeScope<'a> {
-    /// Exclusions only (Bugwarden): the poll is broad, the
-    /// ingest filter is `watched_bug`, on the component (last
-    /// segment) of a `product/component` target.
+    /// Exclusions only (Bugwarden, GitHub): the poll is broad
+    /// over its own configured list or quicksearch, and the
+    /// ingest filter judges the exclusions — `watched_bug` on
+    /// the component (last segment) of a `product/component`
+    /// target for Bugwarden, the repository's package segment
+    /// for GitHub.
     ExclusionsOnly,
     /// Exclusions only on the whole target name (Redmine): the
     /// target is a project name, which may itself contain `/`,
@@ -3106,6 +3363,21 @@ pub(crate) fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError>
     }
     let packages = validate_packages(require_list(map, "packages")?)?;
     let exclusions = validate_exclusions(require_list(map, "exclusions")?)?;
+    let targets = require_targets(map)?;
+    // The broad opt-in only takes effect on an empty package
+    // list; beside a non-empty list it is inert, so the
+    // factory-target requirement binds only where it scans.
+    if packages.is_empty()
+        && require_bool(map, "watch_all_packages", false)?
+        && !targets
+            .iter()
+            .any(|target| matches!(target, Target::Factory))
+    {
+        return Err(ConfigError(
+            "watch_all_packages: true scans all of Factory and needs a factory target; remove it or add factory to targets"
+                .to_string(),
+        ));
+    }
     let package_overrides = validate_package_overrides(map, &packages, &exclusions)?;
     let (mut trust, trust_releaser) = require_trust(map)?;
     let releaser_mode = require_releaser_mode(map)?;
@@ -3127,7 +3399,7 @@ pub(crate) fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError>
     Ok(Config {
         packages,
         exclusions,
-        targets: require_targets(map)?,
+        targets,
         leap_cves: validate_leap_cves(require_list(map, "leap_cves")?)?,
         concurrency: require_int(map, "concurrency", 1, u32::MAX as i64)? as u32,
         daily_sr_cap: require_capped_u32(map, "daily_sr_cap", 10)?,

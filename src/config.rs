@@ -37,6 +37,7 @@ use std::fs;
 mod types;
 mod validate;
 
+pub(crate) use types::PreparedGitHubScope;
 pub use types::{
     AgentBackend, AgentSettings, Config, ConfigError, DEFAULT_AGENT_COMMAND,
     DEFAULT_AGENT_MAX_RUN_SECS, DEFAULT_API_BIND, DEFAULT_API_PORT,

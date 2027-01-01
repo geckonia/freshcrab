@@ -665,6 +665,54 @@ pub fn run_pipeline_once_with_state(
     review_ruleset_path: &str,
     dry_run: &DryRun,
     testing: &Testing,
+    observer: Option<&mut Observer>,
+    sweep: Sweep,
+    down_set: DownSet,
+    metrics: &Metrics,
+    scope_git_failures: &[crate::hygiene::GitScopeFailure],
+    broker_state: &std::sync::Arc<crate::worker_broker::BrokerState>,
+    review_classification_out: &mut Option<crate::api_dto::ReviewClassificationHealthDto>,
+) -> Result<PipelineReport, String> {
+    run_pipeline_once_with_state_and_tokens(
+        geectl_http,
+        http,
+        obs,
+        factory,
+        watcher,
+        config,
+        queue,
+        packages,
+        review_ruleset_path,
+        dry_run,
+        testing,
+        observer,
+        sweep,
+        down_set,
+        metrics,
+        scope_git_failures,
+        broker_state,
+        review_classification_out,
+        &env_token,
+    )
+}
+
+/// [`run_pipeline_once_with_state`] with the forge token
+/// reader injected, like `github_discovery_sources_with`:
+/// production passes the process environment, so a test can
+/// pin a canned token instead of touching process env vars.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_pipeline_once_with_state_and_tokens(
+    geectl_http: &geectl::http::UreqClient,
+    http: &dyn crate::http::HttpClient,
+    obs: &crate::credential_policy::SshObsClient,
+    factory: &FactoryClient,
+    watcher: &Watcher,
+    config: &Config,
+    queue: &mut Queue,
+    packages: Option<&[String]>,
+    review_ruleset_path: &str,
+    dry_run: &DryRun,
+    testing: &Testing,
     mut observer: Option<&mut Observer>,
     sweep: Sweep,
     down_set: DownSet,
@@ -682,6 +730,7 @@ pub fn run_pipeline_once_with_state(
     // of a retained seed or a loadability reload masking a
     // classification failure.
     review_classification_out: &mut Option<crate::api_dto::ReviewClassificationHealthDto>,
+    read_token: &dyn Fn(&str) -> Option<String>,
 ) -> Result<PipelineReport, String> {
     queue.clear_stage_coverage();
     queue.set_broker_state(broker_state.clone());
@@ -826,6 +875,80 @@ pub fn run_pipeline_once_with_state(
     // observer: both paths carry a budget observer now, and a
     // one-shot run must not consume the daemon's pending update
     // checks the way a scheduled cycle does.
+    // The GitHub sources for the incoming poll and reviewer
+    // discovery, built once from the config's forges entries
+    // and the environment tokens (see
+    // `github_discovery_sources_with`): one source per configured
+    // host, so they live in this scope and both stages below
+    // borrow them.
+    let github = github_discovery_sources_with(http, config, read_token);
+    // The incoming poll: once per run, before update
+    // discovery, read everything the acting login owns — the
+    // OBS incoming queue and unread notifications, and the
+    // GitHub authored/review-requested/assigned/org queue —
+    // and escalate every new item to the human in the UI
+    // with a proposed action. Queue scope is ownership,
+    // never the update watch list. Escalate-only: it
+    // accepts, declines, comments on, marks read, merges,
+    // and reviews nothing, so it runs in report-only
+    // mode and defaults on (`incoming_poll` in the config);
+    // the kill switch pauses it like every stage. It runs
+    // first so the owned queue populates promptly and never
+    // waits behind the maintained-scope crawl or the
+    // Repology sweep. A scoped pass is a feed read, not a
+    // queue cycle, and skips it. A failure is logged loudly
+    // and the run continues; an auth rejection is carried
+    // into update discovery's auth stop below, inside
+    // `poll_or_reconcile`, so a pending cancellation still
+    // collects and discovery never presents the same
+    // credential again.
+    if packages.is_some() {
+        eprintln!("incoming poll: skipped: scoped pass");
+    } else if !config.incoming_poll {
+        eprintln!("incoming poll: skipped: incoming_poll is off");
+    } else if config.kill_switch {
+        eprintln!("incoming poll: skipped: kill switch");
+    } else {
+        let incoming_timer = metrics.timer(STAGE_INCOMING_POLL);
+        match poll_incoming(geectl_http, &mut *queue, dry_run, config, &github) {
+            Ok(report) => {
+                // Skipped arms and read errors already ride
+                // in the warnings; log each failure once,
+                // keeping only the auth classification here.
+                for (_alias, error) in &report.errors {
+                    auth_rejected =
+                        auth_rejected.or_else(|| crate::error::auth_rejection_reason(error));
+                }
+                for warning in &report.warnings {
+                    eprintln!("incoming poll: warning: {}", strip_newlines(warning));
+                }
+                for escalation in &report.new_escalations {
+                    eprintln!(
+                        "incoming poll: escalated {} {}: {} Proposed: {}",
+                        strip_newlines(&escalation.instance),
+                        strip_newlines(&escalation.reference),
+                        strip_newlines(&escalation.summary),
+                        strip_newlines(&escalation.proposed_action)
+                    );
+                }
+                if report.arms_scanned > 0 || !report.new_escalations.is_empty() {
+                    eprintln!(
+                        "incoming poll: {} instance arm(s) scanned, {} new escalation(s), {} deferred",
+                        report.arms_scanned,
+                        report.new_escalations.len(),
+                        report.deferred
+                    );
+                }
+            }
+            Err(e) => {
+                auth_rejected =
+                    auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
+                eprintln!("incoming poll failed: {e}");
+            }
+        }
+        drop(incoming_timer);
+    }
+
     let UpdateDiscovery {
         entries,
         coverage,
@@ -870,7 +993,7 @@ pub fn run_pipeline_once_with_state(
         poll: None,
         coverage: Some(coverage_health.clone()),
     });
-    let maintained = maintained.as_ref();
+    let maintained = maintained.as_entry_membership();
     if packages.is_none() && config.packages.is_empty() && !config.watch_all_packages {
         queue
             .retry_scope
@@ -1006,13 +1129,7 @@ pub fn run_pipeline_once_with_state(
     // A discovery failure is logged loudly and the run continues,
     // like the review queue steps above: the buckets inform the
     // gate, they never break the update pipeline.
-    // The GitHub/GitLab sources for reviewer discovery, built
-    // from the config's forges entries and the environment tokens
-    // (see `github_discovery_sources`): one source per configured
-    // host, so they live in this scope and the discovery call
-    // below borrows them.
-    let github = github_discovery_sources(http, config);
-    let gitlab = gitlab_discovery_sources(http, config);
+    let gitlab = gitlab_discovery_sources_with(http, config, read_token);
     let reviewer_discovery_timer = metrics.timer(STAGE_REVIEWER_DISCOVERY);
     let ReviewerDiscoveryRun {
         identities,
@@ -1427,65 +1544,6 @@ pub fn run_pipeline_once_with_state(
                 auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
             eprintln!("review queue handoff report failed: {e}");
         }
-    }
-
-    // The incoming poll: once per run, after the human
-    // handoff, read everything the acting login owns — the
-    // OBS incoming queue and unread notifications, and the
-    // GitHub authored/review-requested/assigned/org queue —
-    // and escalate every new item to the human in the UI
-    // with a proposed action. Queue scope is ownership,
-    // never the update watch list. Escalate-only: it
-    // accepts, declines, comments on, marks read, merges,
-    // and reviews nothing, so it runs in report-only
-    // mode and defaults on (`incoming_poll` in the config);
-    // the kill switch pauses it like every stage. A failure
-    // is logged loudly and the run continues, like the other
-    // review stages; an auth rejection stops here through
-    // the shared auth stop below.
-    if !config.incoming_poll {
-        eprintln!("incoming poll: skipped: incoming_poll is off");
-    } else if config.kill_switch {
-        eprintln!("incoming poll: skipped: kill switch");
-    } else {
-        let incoming_timer = metrics.timer(STAGE_INCOMING_POLL);
-        match poll_incoming(geectl_http, &mut *queue, dry_run, config, &github) {
-            Ok(report) => {
-                // Skipped arms and read errors already ride
-                // in the warnings; log each failure once,
-                // keeping only the auth classification here.
-                for (_alias, error) in &report.errors {
-                    auth_rejected =
-                        auth_rejected.or_else(|| crate::error::auth_rejection_reason(error));
-                }
-                for warning in &report.warnings {
-                    eprintln!("incoming poll: warning: {}", strip_newlines(warning));
-                }
-                for escalation in &report.new_escalations {
-                    eprintln!(
-                        "incoming poll: escalated {} {}: {} Proposed: {}",
-                        strip_newlines(&escalation.instance),
-                        strip_newlines(&escalation.reference),
-                        strip_newlines(&escalation.summary),
-                        strip_newlines(&escalation.proposed_action)
-                    );
-                }
-                if report.arms_scanned > 0 || !report.new_escalations.is_empty() {
-                    eprintln!(
-                        "incoming poll: {} instance arm(s) scanned, {} new escalation(s), {} deferred",
-                        report.arms_scanned,
-                        report.new_escalations.len(),
-                        report.deferred
-                    );
-                }
-            }
-            Err(e) => {
-                auth_rejected =
-                    auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
-                eprintln!("incoming poll failed: {e}");
-            }
-        }
-        drop(incoming_timer);
     }
 
     // Handover/fix-work/notify auth stops here, before
@@ -3130,22 +3188,6 @@ pub(crate) fn poll_forge_rows<S: ForgeSource>(
     Some(polled)
 }
 
-/// The GitHub sources reviewer discovery polls, when the config
-/// lists GitHub forges: one source per configured host — a host
-/// spelled twice in forges polls once, first spelling wins — on
-/// its instance host, over that host's `github_repos` list. Empty
-/// when no GitHub forge is configured: the legs stay at their
-/// default `Known`, it is not an arm of this deployment. A listed
-/// forge without a token still builds: its poll reads
-/// `NotConfigured` and the leg reads UNKNOWN, never "nothing
-/// pending".
-pub(crate) fn github_discovery_sources<'a>(
-    http: &'a dyn crate::http::HttpClient,
-    config: &Config,
-) -> Vec<GitHubSource<'a>> {
-    github_discovery_sources_with(http, config, &env_token)
-}
-
 /// One generic discovery-source builder: the GitHub and GitLab
 /// builders are the same loop — one source per configured host,
 /// first spelling wins, the host's own token variable — differing
@@ -3182,10 +3224,18 @@ pub(crate) fn discovery_sources_with<'a, S>(
     sources
 }
 
-/// The injectable half of `github_discovery_sources`: `read` is the
-/// token reader — production passes the process environment — so
-/// tests pin the per-host variable with a canned map instead of
-/// the process environment. The token is the host's own variable:
+/// The GitHub sources reviewer discovery polls, when the config
+/// lists GitHub forges: one source per configured host — a host
+/// spelled twice in forges polls once, first spelling wins — on
+/// its instance host, over that host's `github_repos` list. Empty
+/// when no GitHub forge is configured: the legs stay at their
+/// default `Known`, it is not an arm of this deployment. A listed
+/// forge without a token still builds: its poll reads
+/// `NotConfigured` and the leg reads UNKNOWN, never "nothing
+/// pending". `read` is the token reader — production passes the
+/// process environment — so tests pin the per-host variable with
+/// a canned map instead of the process environment. The token is
+/// the host's own variable:
 /// the plain variable on the default host, the host-suffixed
 /// variable otherwise — the same variable the daemon poll and the
 /// credential reference read, so a second host never polls on the
@@ -3213,18 +3263,10 @@ pub(crate) fn github_discovery_sources_with<'a>(
 /// spelled twice in forges polls once, first spelling wins — on
 /// its instance host. Empty when no GitLab forge is configured,
 /// and a listed forge without a token still builds, like GitHub.
-pub(crate) fn gitlab_discovery_sources<'a>(
-    http: &'a dyn crate::http::HttpClient,
-    config: &Config,
-) -> Vec<GitLabSource<'a>> {
-    gitlab_discovery_sources_with(http, config, &env_token)
-}
-
-/// The injectable half of `gitlab_discovery_sources`: `read` is the
-/// token reader — production passes the process environment — so
-/// tests pin the per-host variable with a canned map instead of
-/// the process environment. The token is the host's own variable,
-/// as for GitHub above.
+/// `read` is the token reader — production passes the process
+/// environment — so tests pin the per-host variable with a canned
+/// map instead of the process environment. The token is the
+/// host's own variable, as for GitHub above.
 pub(crate) fn gitlab_discovery_sources_with<'a>(
     http: &'a dyn crate::http::HttpClient,
     config: &Config,

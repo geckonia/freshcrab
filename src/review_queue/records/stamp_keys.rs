@@ -606,6 +606,12 @@ impl<'a> ReviewQueue<'a> {
                     if !record.bugzilla_status.is_empty() {
                         existing.bugzilla_status = record.bugzilla_status;
                     }
+                    // The retained ingest target refreshes the
+                    // same way: server-derived scope evidence,
+                    // not triage.
+                    if !record.ingest_target.is_empty() {
+                        existing.ingest_target = record.ingest_target;
+                    }
                     existing.last_checked = now.clone();
                     existing.updated_at = now;
                     return false;
@@ -912,6 +918,13 @@ impl<'a> ReviewQueue<'a> {
                 // rule) is never reset here.
                 if !record.bugzilla_status.is_empty() {
                     existing.bugzilla_status = record.bugzilla_status;
+                }
+                // The retained ingest target refreshes the
+                // same way, so scope judges the target the
+                // latest poll named; an empty incoming
+                // target never clobbers a known one.
+                if !record.ingest_target.is_empty() {
+                    existing.ingest_target = record.ingest_target;
                 }
                 existing.last_checked = now.clone();
                 existing.updated_at = now.clone();

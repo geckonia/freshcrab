@@ -42,8 +42,10 @@ fn tmp_path(suffix: &str) -> String {
 }
 
 fn test_config() -> Config {
+    // Review-mechanics fixture: explicit broad opt-in.
     Config {
         packages: Vec::new(),
+        watch_all_packages: true,
         exclusions: vec!["gcc".to_string()],
         ..Config::default()
     }
@@ -135,6 +137,7 @@ fn discovery_persists_and_reloads() {
             &mut queue,
             &dry(),
             &BTreeSet::new(),
+            true,
         );
         assert_eq!(report.new_records, 1);
         queue.save(&live_run).unwrap();
@@ -168,6 +171,7 @@ fn discovery_dry_run_on_live_store_writes_nothing() {
         &mut queue,
         &dry_run,
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.new_records, 1);
     queue.save(&dry_run).unwrap();
@@ -193,6 +197,7 @@ fn discovery_marks_merged_records_terminal_across_runs() {
             &mut queue,
             &dry(),
             &BTreeSet::new(),
+            true,
         );
         queue.save(&live_run).unwrap();
     }
@@ -214,6 +219,7 @@ fn discovery_marks_merged_records_terminal_across_runs() {
             &mut queue,
             &dry(),
             &BTreeSet::new(),
+            true,
         );
         assert_eq!(report.terminal_marked, 1);
         queue.save(&live_run).unwrap();
@@ -323,7 +329,7 @@ fn comment_stage_posts_once_across_runs() {
     {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -460,14 +466,7 @@ fn request_changes_stage_posts_once_across_runs() {
     }
     {
         let mut store = Queue::open(&path).unwrap();
-        classify_records(
-            &Config::default(),
-            &ruleset_path,
-            &mut store,
-            &live_run,
-            None,
-        )
-        .unwrap();
+        classify_records(&test_config(), &ruleset_path, &mut store, &live_run, None).unwrap();
     }
     let ruleset = Ruleset::load(&ruleset_path).unwrap();
     let mut show = PullRequest {

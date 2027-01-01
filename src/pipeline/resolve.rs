@@ -1671,7 +1671,13 @@ pub enum Sweep {
 pub(crate) struct UpdateDiscovery {
     pub(crate) entries: Vec<crate::watcher::QueueEntry>,
     pub(crate) coverage: WatchCoverage,
-    pub(crate) maintained: Option<BTreeSet<String>>,
+    /// The pass's entry membership with provenance: an
+    /// explicit bound (a CLI package list, or a requested
+    /// wake with nothing pending) admits nothing outside
+    /// it, GitHub configured involvement included; the
+    /// maintained set admits configured involvement
+    /// beside it.
+    pub(crate) maintained: crate::queue::OwnedEntryMembership,
 }
 
 /// The packages a set of git-scope failures affects,
@@ -1742,7 +1748,7 @@ pub(crate) fn discover_updates(
         return Ok(UpdateDiscovery {
             entries,
             coverage,
-            maintained: Some(BTreeSet::new()),
+            maintained: crate::queue::OwnedEntryMembership::Explicit(BTreeSet::new()),
         });
     }
     let stop_discovery = |queue: &mut Queue, message: String, results: Vec<(u64, Outcome)>| {
@@ -2211,7 +2217,15 @@ pub(crate) fn discover_updates(
     Ok(UpdateDiscovery {
         entries,
         coverage,
-        maintained: scope.maintained,
+        // A CLI list bounds the pass; a requested wake
+        // resolves the normal maintained scope instead.
+        maintained: match scope.maintained {
+            None => crate::queue::OwnedEntryMembership::Unbounded,
+            Some(set) if sweep != Sweep::Requested && packages.is_some() => {
+                crate::queue::OwnedEntryMembership::Explicit(set)
+            }
+            Some(set) => crate::queue::OwnedEntryMembership::Maintained(set),
+        },
     })
 }
 

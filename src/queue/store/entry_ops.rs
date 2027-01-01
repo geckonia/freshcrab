@@ -3161,8 +3161,10 @@ pub(crate) fn entry_disk_diff_lifecycle(key: &str) -> bool {
 }
 
 /// The record half of [`entry_disk_diff_lifecycle`]:
-/// discovery refresh (head, binding, reviews, checks,
-/// escalation and approval evidence), verdict consumption
+/// discovery refresh (head, binding, reviews, checks, the
+/// retained ingest target and the other poll-derived
+/// display fields, escalation and approval evidence),
+/// verdict consumption
 /// and forward evaluation, grace and self-filed state, and
 /// a bare status transition are lifecycle; a human or
 /// testing-review decision, a staged pending grade, and a
@@ -3177,12 +3179,16 @@ pub(crate) fn record_disk_diff_lifecycle(key: &str) -> bool {
             | "title"
             | "author"
             | "bugzilla_status"
+            | "ingest_target"
             | "head"
             | "review_state"
             | "reviews"
             | "review_sha"
             | "asked_reviewers"
             | "asked_teams"
+            | "assignees"
+            | "draft"
+            | "mergeable"
             | "check_state"
             | "checks"
             | "check_sha"
@@ -3209,6 +3215,12 @@ pub(crate) fn record_disk_diff_lifecycle(key: &str) -> bool {
             | "stamp_key"
             | "fix_work_routed_key"
             | "hold"
+            | "hotfix"
+            | "hotfix_arrivals"
+            | "hotfix_arrival_notified"
+            | "hotfix_arrival_pending"
+            | "cooldown_expired_notified"
+            | "cooldown_expired_pending"
             | "forward_verdict"
             | "forward_factory_package"
             | "forward_decided_at"
@@ -3536,6 +3548,65 @@ impl StatusQueue {
     }
 }
 
+/// The membership set narrowing one pass's entry scope,
+/// with its provenance: the maintained set names OBS
+/// packages, so configured forge involvement (a GitHub
+/// repo/org) admits beside it; an explicit CLI package
+/// list bounds the pass itself, empty included, so no
+/// entry dispatches or files outside it. `Unbounded` is
+/// the configured scope alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryMembership<'a> {
+    Unbounded,
+    Maintained(&'a BTreeSet<String>),
+    Explicit(&'a BTreeSet<String>),
+}
+
+impl<'a> EntryMembership<'a> {
+    /// The maintained reading of an optional set: `None`
+    /// is unbounded, `Some` is the maintained set.
+    #[cfg(test)]
+    pub(crate) fn maintained(set: Option<&'a BTreeSet<String>>) -> Self {
+        match set {
+            None => EntryMembership::Unbounded,
+            Some(set) => EntryMembership::Maintained(set),
+        }
+    }
+
+    /// The narrowing set, when the pass carries one.
+    pub(crate) fn set(self) -> Option<&'a BTreeSet<String>> {
+        match self {
+            EntryMembership::Unbounded => None,
+            EntryMembership::Maintained(set) | EntryMembership::Explicit(set) => Some(set),
+        }
+    }
+
+    /// True when `name` passes the narrowing: unbounded
+    /// passes everything, a set passes its members.
+    pub(crate) fn contains(self, name: &str) -> bool {
+        self.set().is_none_or(|set| set.contains(name))
+    }
+}
+
+/// The owned form of [`EntryMembership`], for a pass
+/// that resolves and carries its own narrowing set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OwnedEntryMembership {
+    Unbounded,
+    Maintained(BTreeSet<String>),
+    Explicit(BTreeSet<String>),
+}
+
+impl OwnedEntryMembership {
+    pub(crate) fn as_entry_membership(&self) -> EntryMembership<'_> {
+        match self {
+            OwnedEntryMembership::Unbounded => EntryMembership::Unbounded,
+            OwnedEntryMembership::Maintained(set) => EntryMembership::Maintained(set),
+            OwnedEntryMembership::Explicit(set) => EntryMembership::Explicit(set),
+        }
+    }
+}
+
 /// The entry watch scope prepared for per-entry questions:
 /// every forge's watch scope folds once here, so a dispatch
 /// scan asking once per entry reads set membership instead
@@ -3545,6 +3616,11 @@ impl StatusQueue {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PreparedEntryScope {
     pub(crate) scopes: std::collections::HashMap<ForgeKind, PreparedWatchScope>,
+    /// GitHub involvement by configuration, per host: the
+    /// shared preparation the acting scope reads, so routed
+    /// GitHub work stays selectable under the configuration
+    /// that admitted it.
+    pub(crate) github_scope: crate::config::PreparedGitHubScope,
     /// True when the package list names a bare selector: an
     /// alias destination can only match one of those.
     pub(crate) has_bare_selector: bool,
@@ -3560,6 +3636,7 @@ impl PreparedEntryScope {
                 .into_iter()
                 .map(|forge| (forge, config.prepare_scope(forge)))
                 .collect(),
+            github_scope: crate::config::PreparedGitHubScope::new(config),
             has_bare_selector: config.packages.iter().any(|p| !p.contains('/')),
             reviews: None,
         }
@@ -3584,7 +3661,7 @@ impl PreparedEntryScope {
         &self,
         queue: &Queue,
         entry: &QueueEntry,
-        membership: Option<&BTreeSet<String>>,
+        membership: EntryMembership<'_>,
         gateway: Option<&dyn crate::obs_gateway::ObsGateway>,
     ) -> bool {
         self.watches_indexed(queue, entry, membership, gateway, self.reviews.as_ref())
@@ -3597,12 +3674,12 @@ impl PreparedEntryScope {
         &self,
         queue: &Queue,
         entry: &QueueEntry,
-        membership: Option<&BTreeSet<String>>,
+        membership: EntryMembership<'_>,
         gateway: Option<&dyn crate::obs_gateway::ObsGateway>,
         reviews: Option<&ReviewIndex>,
     ) -> bool {
         use crate::factory::FACTORY_PROJECT;
-        let member = |name: &str| membership.is_none_or(|names| names.contains(name));
+        let member = |name: &str| membership.contains(name);
         let (target, record) = match queue.entry_scope_indexed(entry, reviews) {
             EntryScope::Package => {
                 return member(&entry.package)
@@ -3612,14 +3689,37 @@ impl PreparedEntryScope {
             EntryScope::Repository(target, record) => (target, record),
         };
         if record.backend != "obs" {
+            let forge = forge_of_backend(&record.backend);
+            let scope = self.scope(forge);
+            // GitHub involvement is configuration on the
+            // record's own host, the same scope the acting
+            // stage admitted the record under: a configured
+            // repo or queue org keeps the routed entry
+            // selectable beside an unrelated OBS selector and
+            // a maintained membership naming only OBS
+            // packages. An explicit CLI package list bounds
+            // the pass itself, so it narrows this arm too:
+            // the entry's package must be named, and an
+            // empty list admits nothing. Exclusions still
+            // win.
+            if forge == ForgeKind::GitHub
+                && scope.repository_target_admissible(target)
+                && !scope.excludes_name(&entry.package)
+                && (!matches!(membership, EntryMembership::Explicit(_))
+                    || member(&entry.package)
+                    || member(crate::ident::last_segment_package(target)))
+                && self
+                    .github_scope
+                    .admits(&record.instance, &record.instance_url, target)
+            {
+                return true;
+            }
             // Bound fix work admits on its package: maintained
             // or CLI membership of the repository basename, the
             // bare package, or the full repository selector.
             // Exclusions on either name still win.
             return member(crate::ident::last_segment_package(target))
-                && self
-                    .scope(forge_of_backend(&record.backend))
-                    .repository_in_scope(target, Some(&entry.package));
+                && scope.bound_repository_in_scope(target, Some(&entry.package));
         }
         let Some(gateway) = gateway else {
             // Offline selection binds the bare package to this
@@ -3628,7 +3728,7 @@ impl PreparedEntryScope {
             return member(&entry.package)
                 && self
                     .scope(ForgeKind::Obs)
-                    .repository_in_scope(target, Some(&entry.package));
+                    .bound_repository_in_scope(target, Some(&entry.package));
         };
         let Some((project, package)) = crate::ident::split_repository(ForgeKind::Obs, target)
         else {
@@ -3636,7 +3736,7 @@ impl PreparedEntryScope {
         };
         if package != entry.package
             || self.scope(ForgeKind::Obs).excludes_name(&entry.package)
-            || membership.is_some_and(BTreeSet::is_empty)
+            || membership.set().is_some_and(BTreeSet::is_empty)
             || crate::error::auth_rejection_noted()
             || !gateway
                 .resolve_instance(&entry.instance)
@@ -3695,7 +3795,7 @@ impl PreparedEntryScope {
             member(name)
                 && self
                     .scope(ForgeKind::Obs)
-                    .repository_in_scope(target, Some(name))
+                    .bound_repository_in_scope(target, Some(name))
         };
         // A new package has no Factory destination and no
         // confirmed same-name mapping yet: the forward leg
