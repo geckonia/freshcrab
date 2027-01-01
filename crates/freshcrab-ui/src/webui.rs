@@ -105,13 +105,13 @@ fn content_hash(text: &str) -> u32 {
 /// content-security-policy hash list. Extracted from the
 /// sources themselves, never from a rendered response: a
 /// hash computed over response bytes would bless whatever
-/// a rendering bug injected. The mutation script and the
-/// dashboard, scope, item-log, update-check and
+/// a rendering bug injected. The dashboard, scope,
+/// item-log, update-check and
 /// run-controls fragments are the remaining inline islands;
 /// new inline blocks must join this list or the CSP test
 /// that hashes every rendered page fails.
 pub(crate) fn inline_script_bodies() -> Vec<String> {
-    let mut bodies = vec![inline_body(MUTATION_SCRIPT, "script")];
+    let mut bodies = Vec::new();
     for source in [
         include_str!("dashboard.html"),
         include_str!("scope.html"),
@@ -139,13 +139,6 @@ pub(crate) fn inline_style_bodies() -> Vec<String> {
         bodies.extend(inline_bodies(source, "style"));
     }
     bodies
-}
-
-fn inline_body(source: &str, tag: &str) -> String {
-    inline_bodies(source, tag)
-        .into_iter()
-        .next()
-        .unwrap_or_default()
 }
 
 /// Bodies of every inline `<tag>` block in `source`,
@@ -1955,7 +1948,6 @@ fn releaser_mode_switch_html(
     out.push_str(
         "<button type=\"submit\" disabled>Switch mode</button> <span data-result role=\"status\"></span>\n</form>\n",
     );
-    out.push_str(MUTATION_SCRIPT);
     out.push_str("</section>\n");
     out
 }
@@ -4298,161 +4290,9 @@ fn priority_html(handle: &str, current: Priority, overridden: bool) -> String {
     out.push_str(
         "<button type=\"submit\" disabled>Save priority locally</button> <span data-result role=\"status\"></span>\n</form>\n",
     );
-    out.push_str(MUTATION_SCRIPT);
     out.push_str("</section>\n");
     out
 }
-
-/// The submit script shared by the mutation forms (the
-/// decision forms, the priority form, and the releaser
-/// mode switch form): POST the form
-/// fields as JSON to the form's endpoint, with the session
-/// CSRF token header when the page carries one. The form
-/// posts (never GETs), and the submit button starts disabled
-/// and is enabled only once this handler is attached —
-/// without the script the form cannot submit at all. A 2xx
-/// is read back: a decision navigates to the next
-/// Needs-you item (or the home) only on
-/// `recorded: true` (dry-run records into the shadow preview
-/// and navigates the same way; `recorded: false` shows the
-/// outcome without implying anything was persisted, and a
-/// namespace-mismatch 409 names the restart), a priority
-/// change only when the read-back
-/// `effective` priority is the one submitted and no warning
-/// rides along. A network error is unknown, never a
-/// refusal: the daemon may have acted before the answer
-/// was lost, so the wording says to reload and check
-/// before retrying. An unconfirmed 503 from the UI proxy
-/// is the same unknown — the daemon may have committed
-/// before its response became unreadable — and reads the
-/// same way for every form, never as a definite refusal. A decision form whose revision is missing
-/// or empty never submits: empty fields drop out of the
-/// serialized body, so posting would record the decision
-/// without its binding. Each section binds only its own
-/// form and marks it bound, so the mutation sections on one
-/// page cannot attach duplicate submit handlers.
-const MUTATION_SCRIPT: &str = r#"<script>
-var mutationSection = document.currentScript && document.currentScript.closest("section");
-(mutationSection ? mutationSection.querySelectorAll("form[data-decide], form[data-priority], form[data-role-mode], form[data-prepared]") : []).forEach(function (form) {
-  if (form.dataset.mutationBound) return;
-  form.dataset.mutationBound = "true";
-  form.addEventListener("submit", function (event) {
-    event.preventDefault();
-    var result = form.querySelector("[data-result]");
-    var button = form.querySelector("button[type=submit]");
-    var priority = form.dataset.priority;
-    var roleMode = form.dataset.roleMode;
-    var prepared = form.dataset.prepared;
-    if (!priority && !roleMode) {
-      var revisionInput = form.querySelector(prepared ? "[name=prepared_revision]" : "[name=decision_revision]");
-      if (!revisionInput || !revisionInput.value.trim()) {
-        result.textContent = "This form carries no decision binding; the decision was not recorded. Reload the page to see the current question.";
-        return;
-      }
-    }
-    var fields = new FormData(form);
-    var body = {};
-    var bodyField = form.querySelector("textarea[name=body]");
-    fields.forEach(function (value, key) {
-      if (prepared && key === "body") {
-        // The textarea previews the prepared body scrubbed
-        // where private content stands. Untouched, omit it:
-        // approval posts the original exactly. Changed --
-        // including cleared to empty -- send the edit so
-        // validation judges it instead of approving the
-        // original by omission.
-        if (bodyField && value.replace(/\r\n/g, "\n") !== bodyField.defaultValue.replace(/\r\n/g, "\n")) body[key] = value;
-      } else if (value || key === "instance") body[key] = value;
-    });
-    var headers = { "Content-Type": "application/json" };
-    var csrf = document.querySelector('meta[name="csrf-token"]');
-    if (csrf) headers["X-CSRF-Token"] = csrf.content;
-    result.textContent = priority || roleMode ? "Saving…" : "Recording…";
-    button.disabled = true;
-    button.setAttribute("aria-busy", "true");
-    fetch(priority || roleMode || prepared || form.dataset.decide, {
-      method: "POST",
-      headers: headers,
-      body: JSON.stringify(body)
-    }).then(function (response) {
-      return response.json().catch(function () { return null; }).then(function (data) {
-        if (roleMode) {
-          if (response.ok && data && data.mode === body.mode) { window.location.reload(); return; }
-          button.removeAttribute("aria-busy");
-          button.disabled = false;
-          result.textContent = response.ok
-            ? "The daemon answered without confirming the mode switch; reload the page to check."
-            : response.status === 503
-              ? "The daemon response could not be confirmed (503); whether the releaser mode changed is unknown. Reload the page to check before retrying."
-              : "Refused (" + response.status + "): the releaser mode was not changed. Reload the page and try again.";
-          return;
-        }
-        if (priority) {
-          if (response.ok && data && data.effective === body.priority && !data.warning) { window.location.reload(); return; }
-          button.removeAttribute("aria-busy");
-          button.disabled = false;
-          if (response.ok && data && data.warning) {
-            result.textContent = "Priority stored, but the daemon warns: " + data.warning + ". Reload the page to check.";
-            return;
-          }
-          if (response.ok) {
-            result.textContent = "The daemon answered without confirming the priority was stored; reload the page to check.";
-            return;
-          }
-          if (response.status === 503) {
-            result.textContent = "The daemon response could not be confirmed (503); whether the priority changed is unknown. Reload the page to check before retrying.";
-            return;
-          }
-          result.textContent = "Refused (" + response.status + "): the priority was not changed. Reload the page and try again.";
-          return;
-        }
-        if (response.ok && data && data.recorded === true) {
-          var next = document.querySelector("[data-next-item]");
-          window.location.assign(next ? next.href : "/?tab=needs-you");
-          return;
-        }
-        button.removeAttribute("aria-busy");
-        button.disabled = false;
-        if (response.ok && data && data.recorded === false) {
-          result.textContent = "Not recorded: outcome " + (data.outcome || "unknown") + " — nothing was persisted.";
-          return;
-        }
-        if (response.ok) {
-          result.textContent = "The daemon answered without confirming the decision was recorded; reload the page to check.";
-          return;
-        }
-        if (response.status === 503) {
-          result.textContent = "The daemon response could not be confirmed (503); whether the decision was recorded is unknown. Reload the page to check before retrying.";
-          return;
-        }
-        if (data && data.error && data.error.indexOf("namespace mismatch") !== -1) {
-          result.textContent = "Dry-run namespace mismatch: the decision was not recorded. Restart the daemon to change mode, then reload.";
-          return;
-        }
-        if (data && (data.kind === "stale_decision" || data.error === "stale decision")) {
-          result.textContent = "Stale question: this escalation changed since this page loaded; the decision was not recorded. Reload the page to see the current question.";
-          return;
-        }
-        if (response.status === 404) {
-          result.textContent = "This item no longer exists; the decision was not recorded. Reload the page.";
-          return;
-        }
-        result.textContent = "Refused (" + response.status + "): the decision was not recorded. Reload the page and check the escalation is still current.";
-      });
-    }).catch(function () {
-      button.removeAttribute("aria-busy");
-      button.disabled = false;
-      result.textContent = roleMode
-        ? "The daemon could not be reached; whether the releaser mode changed is unknown. Reload the page to check before retrying."
-        : priority
-          ? "The daemon could not be reached; whether the priority changed is unknown. Reload the page to check before retrying."
-          : "The daemon could not be reached; whether the decision was recorded is unknown. Reload the page to check before retrying.";
-    });
-  });
-  form.querySelector("button[type=submit]").disabled = false;
-});
-</script>
-"#;
 
 /// Interactive review for one escalated updater entry: the
 /// escalation reason and time, the handoff options as choices
@@ -4515,7 +4355,6 @@ fn updater_decision_html(
     out.push_str(
         "<button type=\"submit\" disabled>Record decision locally (next cycle acts on it)</button> <span data-result role=\"status\"></span>\n</form>\n",
     );
-    out.push_str(MUTATION_SCRIPT);
     out.push_str("</section>\n");
     out
 }
@@ -4569,7 +4408,6 @@ fn prepared_action_html(record: &freshcrab::review_queue::ReviewRecord) -> Strin
         out.push_str(
             "<button type=\"submit\" disabled>Approve prepared action</button> <span data-result role=\"status\"></span>\n</form>\n",
         );
-        out.push_str(MUTATION_SCRIPT);
     } else if prepared.is_executable() {
         out.push_str(&format!(
             "<pre>{}</pre>\n<p>Approved; execution runs next cycle after revalidation.</p>\n",
@@ -4582,7 +4420,6 @@ fn prepared_action_html(record: &freshcrab::review_queue::ReviewRecord) -> Strin
     out.push_str(
         "<button type=\"submit\" disabled>Dismiss prepared action</button> <span data-result role=\"status\"></span>\n</form>\n",
     );
-    out.push_str(MUTATION_SCRIPT);
     out.push_str("</section>\n");
     out
 }
@@ -4634,7 +4471,6 @@ fn review_decision_html(record: &freshcrab::review_queue::ReviewRecord) -> Strin
     out.push_str(
         "<button type=\"submit\" disabled>Record decision locally (no forge write)</button> <span data-result role=\"status\"></span>\n</form>\n",
     );
-    out.push_str(MUTATION_SCRIPT);
     out.push_str("</section>\n");
     out
 }
@@ -5323,20 +5159,21 @@ mod releaser_tab_tests {
         }
         // A network error can land after the daemon acted:
         // the outcome is unknown, never "was not changed".
+        // The wording lives in the islands mutation handler.
         assert!(
-            section.contains("whether the releaser mode changed is unknown"),
+            ISLANDS_JS.contains("whether the releaser mode changed is unknown"),
             "{section}"
         );
         assert!(
-            !section.contains("could not be reached; the releaser mode was not changed"),
+            !ISLANDS_JS.contains("could not be reached; the releaser mode was not changed"),
             "{section}"
         );
         assert!(
-            section.contains("whether the priority changed is unknown"),
+            ISLANDS_JS.contains("whether the priority changed is unknown"),
             "{section}"
         );
         assert!(
-            section.contains("whether the decision was recorded is unknown"),
+            ISLANDS_JS.contains("whether the decision was recorded is unknown"),
             "{section}"
         );
         // An unconfirmed proxy 503 is the same unknown for
@@ -5349,7 +5186,7 @@ mod releaser_tab_tests {
             "whether the priority changed is unknown. Reload the page to check before retrying.",
             "whether the decision was recorded is unknown. Reload the page to check before retrying.",
         ] {
-            assert!(section.contains(needle), "missing {needle} in {section}");
+            assert!(ISLANDS_JS.contains(needle), "missing {needle} in islands");
         }
     }
 

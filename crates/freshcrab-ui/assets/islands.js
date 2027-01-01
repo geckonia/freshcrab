@@ -1,5 +1,6 @@
 // Vanilla islands for the operator UI: keyboard navigation,
-// bulk reviewer decisions, and the liveness stream trigger.
+// bulk reviewer decisions, the mutation forms, and the
+// liveness stream trigger.
 // Server-rendered markup is the truth; these islands never
 // render domain content or hold domain state. Liveness
 // events only ask htmx to re-fetch server-rendered
@@ -159,6 +160,165 @@ document.addEventListener("click", async function (event) {
     document.body.dispatchEvent(new Event("liveness"));
   }
 });
+
+// Mutation forms (decision, priority, prepared action and
+// the releaser mode switch): one delegated submit handler,
+// like bulk decisions above, so a form swapped in by htmx
+// works without rebinding and no per-section inline script
+// has to run before the submit can move. The submit button
+// starts disabled in the markup and is enabled here, on
+// load and after every htmx swap, only once this handler
+// is attached -- without the script the form cannot submit
+// at all. A submit already in flight (aria-busy) is skipped
+// by the enable pass and refused by the handler, so an htmx
+// swap elsewhere, or a keyboard resubmit, cannot post the
+// same mutation twice. The handler POSTs the form
+// fields as JSON to the form's endpoint, with the
+// session CSRF token header when the page carries one, and reads the 2xx back before
+// navigating or reloading: a decision only on
+// `recorded: true`, a priority only when the read-back
+// `effective` priority is the one submitted, a releaser
+// mode only when the read-back mode matches. A network
+// error or an unconfirmed 503 is unknown, never a refusal:
+// the daemon may have acted before the answer was lost, so
+// the wording says to reload and check before retrying. A
+// decision form whose revision is missing or empty never
+// submits: empty fields drop out of the serialized body,
+// so posting would record the decision without its binding.
+var MUTATION_FORM_SELECTOR =
+  "form[data-decide], form[data-priority], form[data-role-mode], form[data-prepared]";
+function enableMutationForms(root) {
+  var scope = root && root.querySelectorAll ? root : document;
+  var forms = Array.from(scope.querySelectorAll(MUTATION_FORM_SELECTOR));
+  if (scope.matches && scope.matches(MUTATION_FORM_SELECTOR)) forms.push(scope);
+  forms.forEach(function (form) {
+    var button = form.querySelector("button[type=submit]");
+    if (button && button.getAttribute("aria-busy") !== "true") button.disabled = false;
+  });
+}
+document.addEventListener("submit", function (event) {
+  var form = event.target;
+  if (!form.matches || !form.matches(MUTATION_FORM_SELECTOR)) return;
+  event.preventDefault();
+  var result = form.querySelector("[data-result]");
+  var button = form.querySelector("button[type=submit]");
+  if (button && button.getAttribute("aria-busy") === "true") return;
+  var priority = form.dataset.priority;
+  var roleMode = form.dataset.roleMode;
+  var prepared = form.dataset.prepared;
+  if (!priority && !roleMode) {
+    var revisionInput = form.querySelector(prepared ? "[name=prepared_revision]" : "[name=decision_revision]");
+    if (!revisionInput || !revisionInput.value.trim()) {
+      result.textContent = "This form carries no decision binding; the decision was not recorded. Reload the page to see the current question.";
+      return;
+    }
+  }
+  var fields = new FormData(form);
+  var body = {};
+  var bodyField = form.querySelector("textarea[name=body]");
+  fields.forEach(function (value, key) {
+    if (prepared && key === "body") {
+      // The textarea previews the prepared body scrubbed
+      // where private content stands. Untouched, omit it:
+      // approval posts the original exactly. Changed --
+      // including cleared to empty -- send the edit so
+      // validation judges it instead of approving the
+      // original by omission.
+      if (bodyField && value.replace(/\r\n/g, "\n") !== bodyField.defaultValue.replace(/\r\n/g, "\n")) body[key] = value;
+    } else if (value || key === "instance") body[key] = value;
+  });
+  var headers = { "Content-Type": "application/json" };
+  var csrf = document.querySelector('meta[name="csrf-token"]');
+  if (csrf) headers["X-CSRF-Token"] = csrf.content;
+  result.textContent = priority || roleMode ? "Saving…" : "Recording…";
+  button.disabled = true;
+  button.setAttribute("aria-busy", "true");
+  fetch(priority || roleMode || prepared || form.dataset.decide, {
+    method: "POST",
+    headers: headers,
+    body: JSON.stringify(body)
+  }).then(function (response) {
+    return response.json().catch(function () { return null; }).then(function (data) {
+      if (roleMode) {
+        if (response.ok && data && data.mode === body.mode) { window.location.reload(); return; }
+        button.removeAttribute("aria-busy");
+        button.disabled = false;
+        result.textContent = response.ok
+          ? "The daemon answered without confirming the mode switch; reload the page to check."
+          : response.status === 503
+            ? "The daemon response could not be confirmed (503); whether the releaser mode changed is unknown. Reload the page to check before retrying."
+            : "Refused (" + response.status + "): the releaser mode was not changed. Reload the page and try again.";
+        return;
+      }
+      if (priority) {
+        if (response.ok && data && data.effective === body.priority && !data.warning) { window.location.reload(); return; }
+        button.removeAttribute("aria-busy");
+        button.disabled = false;
+        if (response.ok && data && data.warning) {
+          result.textContent = "Priority stored, but the daemon warns: " + data.warning + ". Reload the page to check.";
+          return;
+        }
+        if (response.ok) {
+          result.textContent = "The daemon answered without confirming the priority was stored; reload the page to check.";
+          return;
+        }
+        if (response.status === 503) {
+          result.textContent = "The daemon response could not be confirmed (503); whether the priority changed is unknown. Reload the page to check before retrying.";
+          return;
+        }
+        result.textContent = "Refused (" + response.status + "): the priority was not changed. Reload the page and try again.";
+        return;
+      }
+      if (response.ok && data && data.recorded === true) {
+        var next = document.querySelector("[data-next-item]");
+        window.location.assign(next ? next.href : "/?tab=needs-you");
+        return;
+      }
+      button.removeAttribute("aria-busy");
+      button.disabled = false;
+      if (response.ok && data && data.recorded === false) {
+        result.textContent = "Not recorded: outcome " + (data.outcome || "unknown") + " — nothing was persisted.";
+        return;
+      }
+      if (response.ok) {
+        result.textContent = "The daemon answered without confirming the decision was recorded; reload the page to check.";
+        return;
+      }
+      if (response.status === 503) {
+        result.textContent = "The daemon response could not be confirmed (503); whether the decision was recorded is unknown. Reload the page to check before retrying.";
+        return;
+      }
+      if (data && data.error && data.error.indexOf("namespace mismatch") !== -1) {
+        result.textContent = "Dry-run namespace mismatch: the decision was not recorded. Restart the daemon to change mode, then reload.";
+        return;
+      }
+      if (data && (data.kind === "stale_decision" || data.error === "stale decision")) {
+        result.textContent = "Stale question: this escalation changed since this page loaded; the decision was not recorded. Reload the page to see the current question.";
+        return;
+      }
+      if (response.status === 404) {
+        result.textContent = "This item no longer exists; the decision was not recorded. Reload the page.";
+        return;
+      }
+      result.textContent = "Refused (" + response.status + "): the decision was not recorded. Reload the page and check the escalation is still current.";
+    });
+  }).catch(function () {
+    button.removeAttribute("aria-busy");
+    button.disabled = false;
+    result.textContent = roleMode
+      ? "The daemon could not be reached; whether the releaser mode changed is unknown. Reload the page to check before retrying."
+      : priority
+        ? "The daemon could not be reached; whether the priority changed is unknown. Reload the page to check before retrying."
+        : "The daemon could not be reached; whether the decision was recorded is unknown. Reload the page to check before retrying.";
+  });
+});
+document.addEventListener("htmx:afterSwap", function () {
+  // Document-wide: an outerHTML swap detaches the target
+  // the event names, and the replacement is what needs
+  // its submit enabled.
+  enableMutationForms(document);
+});
+enableMutationForms(document);
 
 // Liveness: the server pushes a bare needs-you count when
 // the needs-you set or the trust strip changes. The island

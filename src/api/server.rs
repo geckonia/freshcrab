@@ -3147,6 +3147,19 @@ pub fn is_forwarded_identity_header(name: &str) -> bool {
         "content-length",
         "x-csrf-token",
         "x-requested-with",
+        // htmx fragment requests from this UI itself: the
+        // headers htmx sets on its GETs. Treating them as
+        // proxy identity voids loopback attestation and
+        // 401s every live fragment (trust strip, needs-you)
+        // for the passwordless loopback operator.
+        "hx-request",
+        "hx-trigger",
+        "hx-trigger-name",
+        "hx-target",
+        "hx-current-url",
+        "hx-boosted",
+        "hx-history-restore-request",
+        "hx-prompt",
         "priority",
         "te",
         "expect",

@@ -1956,6 +1956,18 @@ fn forwarded_identity_matrix_covers_the_list() {
         "sec-ch-ua-mobile",
         "sec-ch-ua-platform",
         "x-requested-with",
+        // htmx request headers: first-party fragment
+        // requests, not proxy identity. Voiding loopback
+        // attestation on these 401s every live fragment
+        // for the passwordless loopback operator.
+        "hx-request",
+        "hx-trigger",
+        "hx-trigger-name",
+        "hx-target",
+        "hx-current-url",
+        "hx-boosted",
+        "hx-history-restore-request",
+        "hx-prompt",
         "priority",
         "if-none-match",
         "if-modified-since",
