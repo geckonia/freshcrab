@@ -758,9 +758,15 @@ fn stop_orphan_container_reinspects_after_kill_and_removes_exited() {
     impl ContainerInspector for Fake {
         fn inspect(&self, _id: &str) -> Result<ContainerState, String> {
             let mut states = self.states.borrow_mut();
-            if states.len() > 1 { states.remove(0) } else { states[0].clone() }
+            if states.len() > 1 {
+                states.remove(0)
+            } else {
+                states[0].clone()
+            }
         }
-        fn kill(&self, _id: &str) -> Result<(), String> { Ok(()) }
+        fn kill(&self, _id: &str) -> Result<(), String> {
+            Ok(())
+        }
         fn remove(&self, id: &str) -> Result<(), String> {
             self.removed.borrow_mut().push(id.to_string());
             Ok(())
@@ -3006,17 +3012,29 @@ fn bounded_output_kills_a_wedged_child_and_detaches_a_held_pipe() {
     let mut command = std::process::Command::new("sh");
     command.args(["-c", "sleep 30"]);
     let started = std::time::Instant::now();
-    let err = run_bounded_output(&mut command, std::time::Duration::from_millis(200), "test op")
-        .unwrap_err();
+    let err = run_bounded_output(
+        &mut command,
+        std::time::Duration::from_millis(200),
+        "test op",
+    )
+    .unwrap_err();
     assert!(err.started);
-    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
     // Child exits but a grandchild holds stdout: the reader
     // grace bounds the return instead of the pipe lifetime.
     let mut command = std::process::Command::new("sh");
     command.args(["-c", "(sleep 30) & echo done"]);
     let started = std::time::Instant::now();
-    let output = run_bounded_output(&mut command, std::time::Duration::from_secs(10), "test op")
-        .unwrap();
+    let output =
+        run_bounded_output(&mut command, std::time::Duration::from_secs(10), "test op").unwrap();
     assert!(output.status.success());
-    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
 }

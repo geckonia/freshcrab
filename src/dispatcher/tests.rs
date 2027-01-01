@@ -13468,7 +13468,9 @@ fn batch_member_wrong_run_spawn_is_stopped_and_both_runs_resolved() {
     }
     impl WorkerRunner for WrongRunBatchWorker {
         fn run(&self, _entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
-            WorkerOutcome::Skipped { reason: "solo stub".to_string() }
+            WorkerOutcome::Skipped {
+                reason: "solo stub".to_string(),
+            }
         }
         fn run_batch_member(
             &self,
@@ -13524,7 +13526,9 @@ fn batch_member_wrong_run_spawn_is_stopped_and_both_runs_resolved() {
     let (mut queue, _path) = batch_queue();
     let live = DryRun::new(false);
     let killed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    let worker = WrongRunBatchWorker { killed: killed.clone() };
+    let worker = WrongRunBatchWorker {
+        killed: killed.clone(),
+    };
     let cfg = config(4, Some(1));
     let gate = allow_gate();
     let err = Dispatcher::new(&worker, &cfg, &live, false, &gate)

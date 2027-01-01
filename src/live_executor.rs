@@ -325,9 +325,7 @@ impl std::fmt::Display for WorkdirReadError {
         match self {
             WorkdirReadError::NotFound(message)
             | WorkdirReadError::Permanent(message)
-            | WorkdirReadError::Other(message) => {
-                f.write_str(message)
-            }
+            | WorkdirReadError::Other(message) => f.write_str(message),
         }
     }
 }
@@ -980,7 +978,6 @@ fn podman_binary_available_from(path: Option<&std::ffi::OsStr>) -> bool {
     })
 }
 
-
 /// Run a command to completion under a time bound, capturing
 /// stdout and stderr: on expiry the child is killed and the
 /// pipe readers are given a short grace before being detached,
@@ -1054,10 +1051,9 @@ fn run_bounded_output(
             }
         }
     };
-    let mut captured = readers.into_iter().map(|rx| {
-        rx.recv_timeout(PIPE_READER_GRACE)
-            .unwrap_or_default()
-    });
+    let mut captured = readers
+        .into_iter()
+        .map(|rx| rx.recv_timeout(PIPE_READER_GRACE).unwrap_or_default());
     Ok(std::process::Output {
         status,
         stdout: captured.next().unwrap_or_default(),
@@ -1067,8 +1063,7 @@ fn run_bounded_output(
 
 /// One bounded podman client operation.
 fn podman_output(args: &[&str], what: &str) -> Result<std::process::Output, String> {
-    run_bounded_output(podman_command().args(args), PODMAN_OP_TIMEOUT, what)
-        .map_err(|e| e.message)
+    run_bounded_output(podman_command().args(args), PODMAN_OP_TIMEOUT, what).map_err(|e| e.message)
 }
 
 /// Whether a podman failure means the container is gone,
@@ -1298,11 +1293,7 @@ pub fn stop_orphan_container(
 /// Remove an exited orphan container so it does not stand
 /// forever: confirmed only when the removal lands or the
 /// container is already gone.
-fn remove_exited_orphan(
-    inspector: &dyn ContainerInspector,
-    target: &str,
-    run_id: &str,
-) -> bool {
+fn remove_exited_orphan(inspector: &dyn ContainerInspector, target: &str, run_id: &str) -> bool {
     match inspector.remove(target) {
         Ok(()) => true,
         Err(e) if reports_missing_container(&e) => true,
@@ -2049,8 +2040,8 @@ impl ContainerSpawner for PodmanSpawner {
                 command.env(name, value);
             }
         }
-        let output = run_bounded_output(&mut command, PODMAN_OP_TIMEOUT, "podman run")
-            .map_err(|e| {
+        let output =
+            run_bounded_output(&mut command, PODMAN_OP_TIMEOUT, "podman run").map_err(|e| {
                 if e.started {
                     SpawnError::Uncertain(e.message)
                 } else {
@@ -2201,8 +2192,8 @@ fn measure_workdir_unix(
     max_entries: u64,
 ) -> Result<WorkdirUsage, String> {
     use rustix::fd::AsFd as _;
-    use std::os::unix::ffi::OsStrExt as _;
     use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+    use std::os::unix::ffi::OsStrExt as _;
     let root = match rustix::fs::open(
         workdir,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -2253,7 +2244,7 @@ fn measure_workdir_unix(
                 ));
             }
             let entry_path = dir_path.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
-            let stat = match rustix::fs::statat(&dir.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW) {
+            let stat = match rustix::fs::statat(dir.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(stat) => stat,
                 Err(e) if e == rustix::io::Errno::NOENT => continue,
                 Err(e) => {
@@ -2273,7 +2264,7 @@ fn measure_workdir_unix(
             }
             if FileType::from_raw_mode(stat.st_mode).is_dir() {
                 match rustix::fs::openat(
-                    &dir.as_fd(),
+                    dir.as_fd(),
                     name,
                     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                     Mode::empty(),
@@ -2443,10 +2434,7 @@ fn run_deleted_workdir_scan(container_id: &str, max_lines: u64) -> Result<String
     // holding the pipe past the child's exit must not wedge
     // the watchdog. On expiry the reader detaches and the
     // scan reads as a failure.
-    let join_reader = |rx: &std::sync::mpsc::Receiver<(
-        std::io::Result<usize>,
-        Vec<u8>,
-    )>| {
+    let join_reader = |rx: &std::sync::mpsc::Receiver<(std::io::Result<usize>, Vec<u8>)>| {
         rx.recv_timeout(PIPE_READER_GRACE).ok()
     };
     let deadline = std::time::Instant::now() + WORKDIR_SCAN_TIMEOUT;

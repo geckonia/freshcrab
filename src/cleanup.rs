@@ -710,9 +710,9 @@ pub fn partition_qualified(
             .iter()
             .map(|entry| entry.key.as_str())
             .collect();
-        partition
-            .due_packages
-            .retain(|stale| !requalified.contains(stale_package_key(&stale.project, &stale.package).as_str()));
+        partition.due_packages.retain(|stale| {
+            !requalified.contains(stale_package_key(&stale.project, &stale.package).as_str())
+        });
         partition.due_repositories.retain(|obsolete| {
             !requalified
                 .contains(obsolete_repository_key(&obsolete.project, &obsolete.repository).as_str())
