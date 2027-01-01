@@ -408,10 +408,7 @@ pub(crate) fn present_or_unverifiable(path: &Path) -> bool {
 /// swapped-in huge file cannot allocate past the cap. The
 /// open follows links: an operator-symlinked live state file
 /// is legitimate, and the checks apply to the opened file.
-pub(crate) fn read_state_text_bounded(
-    path: &Path,
-    cap: u64,
-) -> Result<String, std::io::Error> {
+pub(crate) fn read_state_text_bounded(path: &Path, cap: u64) -> Result<String, std::io::Error> {
     use std::io::Read as _;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -438,7 +435,9 @@ pub(crate) fn read_state_text_bounded(
         ));
     }
     let mut bytes = Vec::new();
-    std::io::Read::by_ref(&mut file).take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
+    std::io::Read::by_ref(&mut file)
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > cap {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -578,10 +577,16 @@ pub(crate) struct GuardedError {
 
 impl GuardedError {
     fn transient(message: String) -> Self {
-        GuardedError { message, permanent: false }
+        GuardedError {
+            message,
+            permanent: false,
+        }
     }
     fn permanent(message: String) -> Self {
-        GuardedError { message, permanent: true }
+        GuardedError {
+            message,
+            permanent: true,
+        }
     }
 }
 
@@ -638,13 +643,11 @@ pub(crate) fn read_guarded_bytes_typed(
     };
     let opened = file
         .metadata()
-        .map_err(|e| {
-            GuardedError::transient(format!("cannot read metadata for {path:?}: {e}"))
-        })?;
+        .map_err(|e| GuardedError::transient(format!("cannot read metadata for {path:?}: {e}")))?;
     if !opened.is_file() {
         return Err(GuardedError::permanent(format!(
-                "cannot read file {path:?}: not a regular file"
-            )));
+            "cannot read file {path:?}: not a regular file"
+        )));
     }
     if let Some(cap) = max_bytes
         && opened.len() > cap
@@ -656,9 +659,7 @@ pub(crate) fn read_guarded_bytes_typed(
     }
     let mtime = opened
         .modified()
-        .map_err(|e| {
-            GuardedError::transient(format!("cannot read metadata for {path:?}: {e}"))
-        })?;
+        .map_err(|e| GuardedError::transient(format!("cannot read metadata for {path:?}: {e}")))?;
     let mut bytes = Vec::new();
     {
         use std::io::Read as _;

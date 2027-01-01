@@ -16,8 +16,8 @@
 //! completion file `completed` instead of dropping it.
 
 use crate::atomic::{
-    atomic_write_if_unchanged_private_typed, atomic_write_private_exclusive,
-    hash_bytes, is_symlink_loop,
+    atomic_write_if_unchanged_private_typed, atomic_write_private_exclusive, hash_bytes,
+    is_symlink_loop,
 };
 use crate::config::{AgentBackend, AgentSettings};
 use crate::digest::is_stamp_key;
@@ -459,7 +459,10 @@ pub fn review_handover_path(
 /// would name a different file to the watcher.
 fn strict_path_string(path: &Path, what: &str) -> Result<String, String> {
     path.to_str().map(str::to_string).ok_or_else(|| {
-        format!("{what} path {} is not valid UTF-8; refusing to hand over a lossy path", path.display())
+        format!(
+            "{what} path {} is not valid UTF-8; refusing to hand over a lossy path",
+            path.display()
+        )
     })
 }
 
@@ -1205,7 +1208,10 @@ fn render_variant_brief(
         )
     })?;
     let step_7 = variant_subsection(&appendix, variant.step_7_heading).ok_or_else(|| {
-        format!("{} variant appendix has no Step 7 subsection", variant.label)
+        format!(
+            "{} variant appendix has no Step 7 subsection",
+            variant.label
+        )
     })?;
     let completion =
         variant_subsection(&appendix, variant.completion_heading).ok_or_else(|| {
@@ -1238,10 +1244,8 @@ fn render_variant_brief(
     let completion_end = section_end(&brief, completion_start);
     let other_appendix = find_heading_line(&brief, variant.other_appendix_heading)
         .map(|start| (start, section_end(&brief, start)));
-    let tools = substitute_brief_tokens_once(
-        &format!("{}\n\n{tools}", variant.tools_title),
-        tokens,
-    );
+    let tools =
+        substitute_brief_tokens_once(&format!("{}\n\n{tools}", variant.tools_title), tokens);
     let completion = format!("## Completion file\n\n{completion}");
     let mut splices: Vec<(&str, usize, usize, String)> = vec![
         (
@@ -2351,10 +2355,7 @@ impl UpdateExecutor for HandoverExecutor {
             handoff_decision: handoff_decision.cloned(),
             workdir: strict_path_string(&workdir, "workdir")?,
             worktree: None,
-            completion_path: strict_path_string(
-                &workdir.join("completion.json"),
-                "completion",
-            )?,
+            completion_path: strict_path_string(&workdir.join("completion.json"), "completion")?,
             verdict_path: strict_path_string(&workdir.join("verdict.json"), "verdict")?,
             log_path: strict_path_string(&workdir.join("agent-log.txt"), "log")?,
             heartbeat: HandoverHeartbeat {
@@ -2393,9 +2394,7 @@ impl UpdateExecutor for HandoverExecutor {
         let handover_path_str = strict_path_string(&handover_path, "handover")?;
         let workdir_str = strict_path_string(&workdir, "workdir")?;
         let spawn = match self.backend {
-            AgentBackend::Muse => {
-                SpawnRecord::new_muse(&run_id, &handover_path_str, &workdir_str)
-            }
+            AgentBackend::Muse => SpawnRecord::new_muse(&run_id, &handover_path_str, &workdir_str),
             AgentBackend::External => {
                 SpawnRecord::new_external(&run_id, &handover_path_str, &workdir_str)
             }

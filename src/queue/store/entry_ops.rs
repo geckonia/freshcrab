@@ -1544,7 +1544,8 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
         // A filed SR beside a pending filing is the shape
         // `mark_filed` never leaves: one half filed while the
         // other still waits to file the same work.
-        conflict = Some("duplicate queue entries carry a pending filing beside a filed submit request");
+        conflict =
+            Some("duplicate queue entries carry a pending filing beside a filed submit request");
     }
     if kept.escalation_reason.is_none() && dropped.escalation_reason.is_some() {
         kept.escalation_reason = dropped.escalation_reason.clone();
@@ -3419,7 +3420,14 @@ mod compaction_carry_tests {
     use super::*;
 
     fn entry() -> QueueEntry {
-        QueueEntry::new("foo", "1.9", "2.0", "repology", &Target::Factory, UpdateKind::Routine)
+        QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        )
     }
     fn pending() -> PendingFiling {
         PendingFiling {
@@ -3490,8 +3498,14 @@ mod compaction_carry_tests {
             upstream_version: "2.0".to_string(),
         });
         carry_lock_intent(&mut kept, &dropped);
-        assert_eq!(kept.status, "escalated", "conflicting filing state not escalated");
-        assert!(kept.pending_filing.is_none(), "pending filing stands beside a filed SR");
+        assert_eq!(
+            kept.status, "escalated",
+            "conflicting filing state not escalated"
+        );
+        assert!(
+            kept.pending_filing.is_none(),
+            "pending filing stands beside a filed SR"
+        );
         assert!(kept.declined_filing.is_some(), "declined filing dropped");
         assert!(kept.escalation_reason.is_some());
     }

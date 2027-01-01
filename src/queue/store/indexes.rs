@@ -598,11 +598,9 @@ impl Queue {
             Err(refusal) => return Err(queue_file_refusal(source, refusal)),
         };
         if exists {
-            let text = crate::atomic::read_state_text_bounded(
-                Path::new(source),
-                MAX_QUEUE_FILE_BYTES,
-            )
-            .map_err(|e| QueueError(format!("cannot read queue file {source}: {e}")))?;
+            let text =
+                crate::atomic::read_state_text_bounded(Path::new(source), MAX_QUEUE_FILE_BYTES)
+                    .map_err(|e| QueueError(format!("cannot read queue file {source}: {e}")))?;
             queue.load_from_text_with_comparisons(&text, source)?;
         }
         Ok((queue, !exists))
@@ -2099,17 +2097,16 @@ impl Queue {
             match (&entry.lock, &disk.lock) {
                 (None, Some(lock)) => entry.lock = Some(lock.clone()),
                 (Some(kept), Some(disk_lock))
-                    if kept.locked_by != disk_lock.locked_by
-                        || kept.locked_at != disk_lock.locked_at =>
+                    if (kept.locked_by != disk_lock.locked_by
+                        || kept.locked_at != disk_lock.locked_at)
+                        && entry.status != "done"
+                        && entry.escalation_reason.is_none() =>
                 {
-                    if entry.status != "done" && entry.escalation_reason.is_none() {
-                        entry.escalation_reason = Some(
-                            "duplicate queue entries carry different claim locks".to_string(),
-                        );
-                        entry.escalated_at = Some(now_iso());
-                        entry.status = "escalated".to_string();
-                        entry.pending_filing = None;
-                    }
+                    entry.escalation_reason =
+                        Some("duplicate queue entries carry different claim locks".to_string());
+                    entry.escalated_at = Some(now_iso());
+                    entry.status = "escalated".to_string();
+                    entry.pending_filing = None;
                 }
                 _ => {}
             }
@@ -3603,7 +3600,14 @@ mod durable_and_merge_tests {
     use super::*;
 
     fn entry() -> QueueEntry {
-        QueueEntry::new("foo", "1.9", "2.0", "repology", &Target::Factory, UpdateKind::Routine)
+        QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        )
     }
 
     #[test]
@@ -3630,10 +3634,9 @@ mod durable_and_merge_tests {
         disk.lock = Some(crate::queue::ItemLock::new("cli", 1000));
         disk.action_intent = Some("file SR for foo".to_string());
         disk.add_dispatch_intent(DispatchIntent::new("run-a", "1000"));
-        let changed = Queue::merge_entry_fields(
-            &mut memory, None, &disk, false, None, 2000, false, false,
-        )
-        .unwrap();
+        let changed =
+            Queue::merge_entry_fields(&mut memory, None, &disk, false, None, 2000, false, false)
+                .unwrap();
         assert!(changed);
         assert!(memory.embargoed, "disk embargo dropped in merge");
         assert_eq!(

@@ -278,7 +278,9 @@ impl<'a> ReviewQueue<'a> {
     /// confirm, like `Queue::save_durable`.
     pub fn save_durable(&mut self, dry_run: &DryRun) -> Result<(), ReviewQueueError> {
         self.write_back();
-        self.store.save_durable(dry_run).map_err(ReviewQueueError::from)
+        self.store
+            .save_durable(dry_run)
+            .map_err(ReviewQueueError::from)
     }
 
     /// Copy the view's records back into the store and save it guarded by
