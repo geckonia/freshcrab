@@ -898,6 +898,54 @@ fn confirm_orphan_stopped_retry_is_bounded_by_total_budget() {
 }
 
 #[test]
+fn confirm_orphan_stopped_preserves_the_last_inspect_error() {
+    // An inspect error just before the deadline, with the
+    // retry sleep crossing it, is an unconfirmed stop —
+    // the log line must not claim the container is still
+    // running when the last observation was an error.
+    struct ErrThenGone {
+        calls: std::cell::RefCell<usize>,
+    }
+    impl ContainerInspector for ErrThenGone {
+        fn inspect(&self, _id: &str) -> Result<ContainerState, String> {
+            let mut calls = self.calls.borrow_mut();
+            *calls += 1;
+            if *calls == 1 {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                Err("podman inspect exploded".to_string())
+            } else {
+                Ok(ContainerState::Gone)
+            }
+        }
+        fn kill(&self, _id: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn remove(&self, _id: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let fake = ErrThenGone {
+        calls: std::cell::RefCell::new(0),
+    };
+    let (stopped, message) = confirm_orphan_stopped_outcome(
+        &fake,
+        "freshcrab-worker-run-a",
+        "run-a",
+        std::time::Duration::from_millis(150),
+    );
+    assert!(!stopped);
+    let message = message.unwrap_or_default();
+    assert!(
+        message.contains("cannot confirm") && message.contains("podman inspect exploded"),
+        "last inspect error lost: {message}"
+    );
+    assert!(
+        !message.contains("still running"),
+        "error reported as running: {message}"
+    );
+}
+
+#[test]
 fn watchdog_kills_a_container_over_the_ceiling() {
     let dir = crate::test_support::test_tempdir().unwrap();
     std::fs::write(dir.path().join("big"), vec![7u8; 64 * 1024]).unwrap();
@@ -3167,6 +3215,65 @@ fn bounded_output_kills_a_wedged_child_and_detaches_a_held_pipe() {
         run_bounded_output(&mut command, std::time::Duration::from_secs(10), "test op").unwrap();
     assert!(output.status.success());
     assert_eq!(output.stdout.len(), MAX_BOUNDED_OUTPUT_BYTES);
+}
+
+#[test]
+fn bounded_output_capture_failure_is_an_error_not_empty_output() {
+    // A grandchild that left the process group and holds
+    // stdout past both reader graces: the capture is
+    // incomplete, so the operation errors instead of
+    // reporting success with empty bytes in place of the
+    // partial capture.
+    let mut command = std::process::Command::new("sh");
+    command.args([
+        "-c",
+        "python3 -c 'import os,time; os.setsid(); time.sleep(3)' & echo done",
+    ]);
+    let err = run_bounded_output(&mut command, std::time::Duration::from_secs(10), "test op")
+        .unwrap_err();
+    assert!(err.started);
+    assert!(
+        err.message.contains("capture"),
+        "unexpected error: {}",
+        err.message
+    );
+}
+
+#[test]
+fn read_capped_propagates_read_errors_instead_of_partial_capture() {
+    // A read failing after partial bytes — in the kept
+    // head or in the drained tail — is an error, never a
+    // successful partial capture.
+    struct FailAfter {
+        bytes: std::io::Cursor<Vec<u8>>,
+        fail_at: u64,
+        read: u64,
+    }
+    impl std::io::Read for FailAfter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.read >= self.fail_at {
+                return Err(std::io::Error::other("pipe read exploded"));
+            }
+            let limit = ((self.fail_at - self.read) as usize).min(buf.len());
+            let count = self.bytes.read(&mut buf[..limit])?;
+            self.read += count as u64;
+            Ok(count)
+        }
+    }
+    let mut head_failure = FailAfter {
+        bytes: std::io::Cursor::new(b"partial-container-id".to_vec()),
+        fail_at: 7,
+        read: 0,
+    };
+    assert!(read_capped(&mut head_failure, 1024).is_err());
+    let mut drain_failure = FailAfter {
+        bytes: std::io::Cursor::new(vec![b'x'; 4096]),
+        fail_at: 2048,
+        read: 0,
+    };
+    assert!(read_capped(&mut drain_failure, 1024).is_err());
+    let mut whole = std::io::Cursor::new(vec![b'x'; 4096]);
+    assert_eq!(read_capped(&mut whole, 1024).unwrap().len(), 1024);
 }
 
 #[test]

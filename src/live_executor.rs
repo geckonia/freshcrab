@@ -220,7 +220,11 @@ fn own_process_group(command: &mut std::process::Command) {
 /// Kill a bounded child's whole process group: the child
 /// and every grandchild still in its group, so pipes they
 /// hold close and their readers reach EOF. Best effort —
-/// a group already gone is the goal state.
+/// a group already gone is the goal state. Only ever
+/// signalled while the leader is unreaped (see
+/// [`child_exited_unreaped`]): a reaped leader whose group
+/// has emptied frees the numeric group id for reuse, and
+/// a late signal could land on an unrelated group.
 fn kill_process_group(pid: u32) {
     #[cfg(unix)]
     {
@@ -231,6 +235,35 @@ fn kill_process_group(pid: u32) {
     #[cfg(not(unix))]
     {
         let _ = pid;
+    }
+}
+
+/// Whether `child` has exited, without reaping it: the
+/// leader stays a zombie until the caller reaps it with
+/// `wait` after reader cleanup, and a zombie still stands
+/// in its process group, so the group id cannot be
+/// recycled under a late [`kill_process_group`]. Off Unix
+/// there is no process group to signal, so the ordinary
+/// reaping check stands and `wait` returns its cached
+/// status.
+fn child_exited_unreaped(child: &mut std::process::Child) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) else {
+            return Ok(false);
+        };
+        rustix::process::waitid(
+            rustix::process::WaitId::Pid(pid),
+            rustix::process::WaitIdOptions::EXITED
+                | rustix::process::WaitIdOptions::NOHANG
+                | rustix::process::WaitIdOptions::NOWAIT,
+        )
+        .map(|status| status.is_some())
+        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
+    }
+    #[cfg(not(unix))]
+    {
+        child.try_wait().map(|status| status.is_some())
     }
 }
 
@@ -1094,26 +1127,29 @@ fn run_bounded_output(
             message: format!("cannot run {what} (failed to start: {e})"),
             started: false,
         })?;
+    /// One pipe reader's delivery: the captured head, a
+    /// refusal at the reader-thread cap, or the read
+    /// failure that cut the capture short. A failed read
+    /// is never a successful partial capture.
+    enum ReaderOutcome {
+        Captured(Vec<u8>),
+        Refused,
+        Failed(String),
+    }
     fn spawn_reader(
         pipe: Option<impl std::io::Read + Send + 'static>,
-    ) -> std::sync::mpsc::Receiver<Option<Vec<u8>>> {
-        use std::io::Read as _;
+    ) -> std::sync::mpsc::Receiver<ReaderOutcome> {
         let (tx, rx) = std::sync::mpsc::channel();
         match pipe {
             Some(mut pipe) => match PipeReaderGuard::claim() {
                 Some(guard) => {
                     std::thread::spawn(move || {
                         let _guard = guard;
-                        // Keep the head, drain the rest: the
-                        // allocation is capped and a flooding
-                        // child never blocks on a full pipe.
-                        let mut buf = Vec::new();
-                        let _ = pipe
-                            .by_ref()
-                            .take(MAX_BOUNDED_OUTPUT_BYTES as u64)
-                            .read_to_end(&mut buf);
-                        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
-                        let _ = tx.send(Some(buf));
+                        let outcome = match read_capped(&mut pipe, MAX_BOUNDED_OUTPUT_BYTES) {
+                            Ok(buf) => ReaderOutcome::Captured(buf),
+                            Err(e) => ReaderOutcome::Failed(e.to_string()),
+                        };
+                        let _ = tx.send(outcome);
                     });
                 }
                 None => {
@@ -1121,11 +1157,11 @@ fn run_bounded_output(
                     // readers: drop the pipe (the child sees
                     // EPIPE) and refuse, never spawn another.
                     drop(pipe);
-                    let _ = tx.send(None);
+                    let _ = tx.send(ReaderOutcome::Refused);
                 }
             },
             None => {
-                let _ = tx.send(Some(Vec::new()));
+                let _ = tx.send(ReaderOutcome::Captured(Vec::new()));
             }
         }
         rx
@@ -1136,13 +1172,18 @@ fn run_bounded_output(
         spawn_reader(child.stderr.take()),
     ];
     let deadline = std::time::Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() < deadline => {
+    // The leader is peeked, never reaped, until reader
+    // cleanup completes below: a zombie leader pins its
+    // process group id, so the reader-grace group kill
+    // cannot land on a recycled group. Every signalling
+    // path runs before the reap; nothing signals after it.
+    loop {
+        match child_exited_unreaped(&mut child) {
+            Ok(true) => break,
+            Ok(false) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            Ok(None) => {
+            Ok(false) => {
                 kill_process_group(pid);
                 let _ = child.kill();
                 let _ = child.wait();
@@ -1161,18 +1202,12 @@ fn run_bounded_output(
                 });
             }
         }
-    };
+    }
     let mut captured = Vec::new();
+    let mut failure: Option<String> = None;
     for rx in readers {
-        match rx.recv_timeout(PIPE_READER_GRACE) {
-            Ok(Some(buf)) => captured.push(buf),
-            Ok(None) => {
-                kill_process_group(pid);
-                return Err(BoundedRunError {
-                    message: format!("{what} refused: too many detached pipe readers stand"),
-                    started: true,
-                });
-            }
+        let outcome = match rx.recv_timeout(PIPE_READER_GRACE) {
+            Ok(outcome) => outcome,
             Err(_) => {
                 // Grace expired: a grandchild holds the pipe
                 // past the child's exit. Kill the child's
@@ -1180,21 +1215,65 @@ fn run_bounded_output(
                 // reader reaches EOF and returns its slot,
                 // instead of detaching it for the pipe's
                 // lifetime; then give the reader one more
-                // grace to deliver what it captured.
+                // grace to deliver what it captured. A pipe
+                // still held after that (a grandchild that
+                // left the group) is an incomplete capture,
+                // never empty bytes standing in for it.
                 kill_process_group(pid);
                 match rx.recv_timeout(PIPE_READER_GRACE) {
-                    Ok(Some(buf)) => captured.push(buf),
-                    _ => captured.push(Vec::new()),
+                    Ok(outcome) => outcome,
+                    Err(_) => ReaderOutcome::Failed("pipe held past the reader grace".to_string()),
                 }
+            }
+        };
+        match outcome {
+            ReaderOutcome::Captured(buf) => captured.push(buf),
+            ReaderOutcome::Refused => {
+                kill_process_group(pid);
+                captured.push(Vec::new());
+                failure.get_or_insert_with(|| {
+                    format!("{what} refused: too many detached pipe readers stand")
+                });
+            }
+            ReaderOutcome::Failed(e) => {
+                kill_process_group(pid);
+                captured.push(Vec::new());
+                failure.get_or_insert_with(|| format!("{what} capture failed: {e}"));
             }
         }
     }
+    // Reader cleanup is done; only now reap the leader.
+    let status = match child.wait() {
+        Ok(status) => Some(status),
+        Err(e) => {
+            failure.get_or_insert_with(|| format!("{what} wait failed: {e}"));
+            None
+        }
+    };
+    if let Some(message) = failure {
+        return Err(BoundedRunError {
+            message,
+            started: true,
+        });
+    }
     let mut captured = captured.into_iter();
     Ok(std::process::Output {
-        status,
+        status: status.expect("status stands when no failure was recorded"),
         stdout: captured.next().unwrap_or_default(),
         stderr: captured.next().unwrap_or_default(),
     })
+}
+
+/// Read a pipe keeping at most `cap` bytes, draining the
+/// rest so a flooding child never blocks on a full pipe.
+/// Either read failing is an error: the head alone is a
+/// partial capture, not a result.
+fn read_capped(pipe: &mut impl std::io::Read, cap: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    pipe.by_ref().take(cap as u64).read_to_end(&mut buf)?;
+    std::io::copy(pipe, &mut std::io::sink())?;
+    Ok(buf)
 }
 
 /// One bounded podman client operation.
@@ -1428,9 +1507,28 @@ fn confirm_orphan_stopped_within(
     run_id: &str,
     budget: std::time::Duration,
 ) -> bool {
+    let (stopped, message) = confirm_orphan_stopped_outcome(inspector, target, run_id, budget);
+    if let Some(message) = message {
+        eprintln!("{message}");
+    }
+    stopped
+}
+
+/// The confirmation outcome and the log line it carries:
+/// the last observation decides the line, so an inspect
+/// error just before the deadline — with the next retry
+/// sleep crossing it — reports that the stop could not be
+/// confirmed, never that the container is still running.
+fn confirm_orphan_stopped_outcome(
+    inspector: &dyn ContainerInspector,
+    target: &str,
+    run_id: &str,
+    budget: std::time::Duration,
+) -> (bool, Option<String>) {
     const REINSPECT_ATTEMPTS: usize = 5;
     const REINSPECT_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
     let deadline = std::time::Instant::now() + budget;
+    let mut last_error: Option<String> = None;
     for attempt in 0..REINSPECT_ATTEMPTS {
         if attempt > 0 {
             std::thread::sleep(REINSPECT_DELAY);
@@ -1439,24 +1537,40 @@ fn confirm_orphan_stopped_within(
             }
         }
         match inspector.inspect(target) {
-            Ok(ContainerState::Gone) => return true,
+            Ok(ContainerState::Gone) => return (true, None),
             Ok(ContainerState::Exited { .. }) => {
-                return remove_exited_orphan(inspector, target, run_id);
+                // The removal logs its own failure line.
+                return (remove_exited_orphan(inspector, target, run_id), None);
             }
-            Ok(ContainerState::Running) => {}
-            Err(e) if reports_missing_container(&e) => return true,
+            Ok(ContainerState::Running) => last_error = None,
+            Err(e) if reports_missing_container(&e) => return (true, None),
             Err(e) => {
                 if attempt + 1 == REINSPECT_ATTEMPTS || std::time::Instant::now() >= deadline {
-                    eprintln!(
-                        "cannot confirm orphan worker container {target} for run {run_id} stopped: {e}"
+                    return (
+                        false,
+                        Some(format!(
+                            "cannot confirm orphan worker container {target} for run {run_id} stopped: {e}"
+                        )),
                     );
-                    return false;
                 }
+                last_error = Some(e);
             }
         }
     }
-    eprintln!("orphan worker container {target} for run {run_id} still running after kill");
-    false
+    match last_error {
+        Some(e) => (
+            false,
+            Some(format!(
+                "cannot confirm orphan worker container {target} for run {run_id} stopped: {e}"
+            )),
+        ),
+        None => (
+            false,
+            Some(format!(
+                "orphan worker container {target} for run {run_id} still running after kill"
+            )),
+        ),
+    }
 }
 
 /// Remove an exited orphan container so it does not stand
@@ -2687,18 +2801,23 @@ fn run_deleted_workdir_scan(container_id: &str, max_lines: u64) -> Result<String
             rx.recv_timeout(PIPE_READER_GRACE).ok()
         }
     };
+    // The leader is peeked, never reaped, until the
+    // reader join completes: the join's grace-expiry
+    // group kill signals a group the zombie leader still
+    // pins, never a recycled group id. The timeout paths
+    // join before reaping for the same reason.
     let deadline = std::time::Instant::now() + WORKDIR_SCAN_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() < deadline => {
+    loop {
+        match child_exited_unreaped(&mut child) {
+            Ok(true) => break,
+            Ok(false) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            Ok(None) => {
+            Ok(false) => {
                 kill_process_group(pid);
                 let _ = child.kill();
-                let _ = child.wait();
                 let _ = join_reader(&reader_rx);
+                let _ = child.wait();
                 return Err(format!(
                     "deleted-workdir scan did not finish within {WORKDIR_SCAN_TIMEOUT:?}"
                 ));
@@ -2706,14 +2825,18 @@ fn run_deleted_workdir_scan(container_id: &str, max_lines: u64) -> Result<String
             Err(e) => {
                 kill_process_group(pid);
                 let _ = child.kill();
-                let _ = child.wait();
                 let _ = join_reader(&reader_rx);
+                let _ = child.wait();
                 return Err(format!("deleted-workdir scan wait failed: {e}"));
             }
         }
-    };
-    let (read, report) = join_reader(&reader_rx)
-        .ok_or_else(|| "deleted-workdir scan reader did not finish".to_string())?;
+    }
+    let joined = join_reader(&reader_rx);
+    let status = child
+        .wait()
+        .map_err(|e| format!("deleted-workdir scan wait failed: {e}"))?;
+    let (read, report) =
+        joined.ok_or_else(|| "deleted-workdir scan reader did not finish".to_string())?;
     read.map_err(|e| format!("cannot read deleted-workdir scan: {e}"))?;
     if report.len() as u64 > byte_cap {
         return Err(format!(

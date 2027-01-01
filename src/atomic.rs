@@ -255,10 +255,15 @@ pub(crate) fn atomic_write_private_with_durability(
     rename_tmp_file(&tmp, path)
 }
 
-/// True when both paths name the same file (device+inode
-/// on Unix; identical bytes elsewhere): the rollback
-/// identity check, so taking a publish back never removes
-/// a replacement another writer landed meanwhile.
+/// True when both paths provably name the same file
+/// (device+inode on Unix): the rollback identity check,
+/// so taking a publish back never removes a replacement
+/// another writer landed meanwhile. Off Unix there is no
+/// stable file identity in std, and equal bytes do not
+/// establish one — a separately created identical copy is
+/// a distinct record — so identity is unprovable and the
+/// answer is false: callers refuse the removal instead
+/// of deleting a file they cannot prove is theirs.
 pub(crate) fn same_file_identity(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -270,10 +275,40 @@ pub(crate) fn same_file_identity(a: &Path, b: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        match (std::fs::read(a), std::fs::read(b)) {
-            (Ok(left), Ok(right)) => left == right,
-            _ => false,
-        }
+        let _ = (a, b);
+        false
+    }
+}
+
+/// Read at most `max_bytes` from `path`: a rollback proof
+/// read never allocates past the bytes it compares
+/// against, whatever a replacement landed at the path.
+fn read_bounded_bytes(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(max_bytes)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static REPLACE_DURING_ROLLBACK_READ: std::cell::RefCell<Option<(PathBuf, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test hook: replace the file at `path` with a fresh file
+/// carrying the armed bytes, between the rollback identity
+/// check and its read — the replacement window the
+/// post-read identity recheck exists to refuse.
+#[cfg(test)]
+fn replace_during_rollback_read(path: &Path) {
+    if let Some((_, text)) = REPLACE_DURING_ROLLBACK_READ
+        .with_borrow_mut(|slot| slot.take_if(|(armed, _)| armed == path))
+    {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::write(path, text);
     }
 }
 
@@ -298,12 +333,29 @@ pub(crate) fn atomic_write_private_exclusive(path: &Path, text: &str) -> Result<
                 // that already acted on it. Only the file
                 // this call linked goes: a replacement (or an
                 // in-place edit) landed meanwhile is another
-                // writer's state, never rollback fodder.
-                if same_file_identity(&tmp, path)
-                    && std::fs::read_to_string(path).is_ok_and(|standing| standing == text)
-                {
-                    let _ = std::fs::remove_file(path);
-                    let _ = sync_parent(path);
+                // writer's state, never rollback fodder. The
+                // guard lock serializes the check-plus-remove
+                // against guarded replacement writers, and
+                // identity is rechecked after the bounded
+                // read, so a replacement landing during the
+                // read — old bytes on the open descriptor,
+                // a new record at the path — is never the
+                // file removed. A lock that cannot be taken
+                // leaves the publish standing: unproven
+                // ownership removes nothing.
+                if let Ok(_guard) = guard_lock(path) {
+                    let ours = same_file_identity(&tmp, path)
+                        && {
+                            #[cfg(test)]
+                            replace_during_rollback_read(path);
+                            read_bounded_bytes(path, text.len() as u64 + 1)
+                                .is_ok_and(|standing| standing == text.as_bytes())
+                        }
+                        && same_file_identity(&tmp, path);
+                    if ours {
+                        let _ = std::fs::remove_file(path);
+                        let _ = sync_parent(path);
+                    }
                 }
                 let _ = std::fs::remove_file(&tmp);
                 Err(format!(
@@ -1108,11 +1160,57 @@ mod tests {
         let path = dir.path().join("handover.json");
         FAIL_DIR_SYNC.set(Some(path.clone()));
         assert!(atomic_write_private_exclusive(&path, "{}\n").is_err());
+        // Off Unix the rollback cannot prove the standing
+        // file is the one it linked, so it removes nothing.
+        #[cfg(unix)]
         assert!(!path.exists(), "unconfirmed publish left standing");
+        #[cfg(not(unix))]
+        assert!(path.exists(), "unprovable rollback removed the file");
+        let _ = std::fs::remove_file(&path);
         // A standing file refuses the exclusive write whole.
         std::fs::write(&path, "standing\n").unwrap();
         assert!(atomic_write_private_exclusive(&path, "new\n").is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "standing\n");
+    }
+
+    #[test]
+    fn same_file_identity_needs_the_same_file_not_equal_bytes() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let a = dir.path().join("a");
+        let copy = dir.path().join("copy");
+        let link = dir.path().join("link");
+        std::fs::write(&a, "same bytes\n").unwrap();
+        std::fs::write(&copy, "same bytes\n").unwrap();
+        std::fs::hard_link(&a, &link).unwrap();
+        assert!(
+            !same_file_identity(&a, &copy),
+            "identical copy read as the same file"
+        );
+        #[cfg(unix)]
+        assert!(same_file_identity(&a, &link), "hard link not recognised");
+        #[cfg(not(unix))]
+        assert!(
+            !same_file_identity(&a, &link),
+            "identity claimed where it cannot be proved"
+        );
+    }
+
+    #[test]
+    fn exclusive_rollback_never_removes_a_replacement_landed_during_the_read() {
+        // The replacement carries identical bytes at a new
+        // inode, landing between the identity check and
+        // the read: only the post-read recheck keeps the
+        // rollback from removing the new record.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("handover.json");
+        FAIL_DIR_SYNC.set(Some(path.clone()));
+        REPLACE_DURING_ROLLBACK_READ.set(Some((path.clone(), "{}\n".to_string())));
+        assert!(atomic_write_private_exclusive(&path, "{}\n").is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{}\n",
+            "rollback removed the replacement record"
+        );
     }
 
     #[test]
