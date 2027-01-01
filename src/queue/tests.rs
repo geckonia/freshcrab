@@ -25577,6 +25577,779 @@ fn cancellation_rejects_pending_filing_stale_generation_and_failed_save() {
 }
 
 #[test]
+fn needs_cancel_collection_requires_every_leg() {
+    // Collection stands only when status, run, generation
+    // and phase all agree: any one leg failing parks the
+    // cancellation instead of collecting beside it.
+    let base = || {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        entry.status = "in_progress".into();
+        entry.run_generation = 2;
+        entry.spawn_record = Some(SpawnRecord::new("run-a", "cid", "name", "/srv/work"));
+        entry.cancellation = Some(Cancellation {
+            run_id: "run-a".into(),
+            generation: 2,
+            phase: CancelPhase::Requested,
+            requested_at: 1000,
+            reconciled_at: None,
+            updated_at: 1000,
+            kill: Default::default(),
+        });
+        entry
+    };
+    assert!(base().needs_cancel_collection());
+    let mut entry = base();
+    entry.status = "pending".into();
+    assert!(entry.needs_cancel_collection());
+    // A settled phase collects only once reconciled.
+    let mut entry = base();
+    let c = entry.cancellation.as_mut().unwrap();
+    c.phase = CancelPhase::Completed;
+    c.reconciled_at = Some(2000);
+    assert!(entry.needs_cancel_collection());
+    let mut entry = base();
+    entry.status = "done".into();
+    assert!(!entry.needs_cancel_collection(), "status leg alone");
+    let mut entry = base();
+    entry.cancellation.as_mut().unwrap().run_id = "run-b".into();
+    assert!(!entry.needs_cancel_collection(), "run leg alone");
+    let mut entry = base();
+    entry.cancellation.as_mut().unwrap().generation = 3;
+    assert!(!entry.needs_cancel_collection(), "generation leg alone");
+    // Reconciled and settled-phase are both required: either
+    // one alone is not collectable.
+    let mut entry = base();
+    entry.cancellation.as_mut().unwrap().phase = CancelPhase::Completed;
+    assert!(
+        !entry.needs_cancel_collection(),
+        "settled phase without reconciliation"
+    );
+    let mut entry = base();
+    let c = entry.cancellation.as_mut().unwrap();
+    c.phase = CancelPhase::Cancelled;
+    c.reconciled_at = Some(2000);
+    assert!(
+        !entry.needs_cancel_collection(),
+        "reconciled but parked phase"
+    );
+}
+
+#[test]
+fn run_request_cancel_requires_status_lock_and_standing_identity() {
+    let base = || {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        entry.status = "in_progress".into();
+        entry.lock = Some(ItemLock::new("worker-1", 1000));
+        entry.run_generation = 2;
+        entry.spawn_record = Some(SpawnRecord::new("run-a", "cid", "name", "/srv/work"));
+        entry
+    };
+    let body = base().run_request(RunAction::Cancel).unwrap();
+    assert_eq!(body.package, "foo");
+    assert_eq!(body.expected_run_id, "run-a");
+    assert_eq!(body.expected_generation, 2);
+    let mut entry = base();
+    entry.status = "pending".into();
+    assert!(entry.run_request(RunAction::Cancel).is_none(), "status leg");
+    let mut entry = base();
+    entry.lock = None;
+    assert!(entry.run_request(RunAction::Cancel).is_none(), "lock leg");
+    // An escalated entry refuses even when every other
+    // guard leg is clear.
+    let mut entry = base();
+    entry.escalation_reason = Some("needs a human".into());
+    assert!(
+        entry.run_request(RunAction::Cancel).is_none(),
+        "escalation leg alone"
+    );
+    // A standing cancellation re-requests only for the same
+    // run and generation.
+    let standing = |run: &str, generation: u64, phase: CancelPhase| {
+        let mut entry = base();
+        entry.cancellation = Some(Cancellation {
+            run_id: run.into(),
+            generation,
+            phase,
+            requested_at: 1000,
+            reconciled_at: None,
+            updated_at: 1000,
+            kill: Default::default(),
+        });
+        entry
+    };
+    assert!(
+        standing("run-a", 2, CancelPhase::Requested)
+            .run_request(RunAction::Cancel)
+            .is_some()
+    );
+    assert!(
+        standing("run-b", 2, CancelPhase::Requested)
+            .run_request(RunAction::Cancel)
+            .is_none(),
+        "standing run mismatch alone"
+    );
+    assert!(
+        standing("run-a", 3, CancelPhase::Requested)
+            .run_request(RunAction::Cancel)
+            .is_none(),
+        "standing generation mismatch alone"
+    );
+    assert!(
+        standing("run-a", 2, CancelPhase::Cancelled)
+            .run_request(RunAction::Cancel)
+            .is_none(),
+        "settled standing cancellation"
+    );
+}
+
+#[test]
+fn run_request_cancel_identity_must_be_one_whole_identity() {
+    // Cancellation stops exactly one identity whole: the
+    // backend and the recorded identity must agree, either
+    // leg alone refuses.
+    let base = |spawn: SpawnRecord| {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        entry.status = "in_progress".into();
+        entry.lock = Some(ItemLock::new("worker-1", 1000));
+        entry.spawn_record = Some(spawn);
+        entry
+    };
+    assert!(
+        base(SpawnRecord::new_muse(
+            "run-a",
+            "/srv/handover/run-a.json",
+            "/srv/work"
+        ))
+        .run_request(RunAction::Cancel)
+        .is_some(),
+        "plain handover spawn cancels"
+    );
+    // Handover identity on a container backend.
+    let mut spawn = SpawnRecord::new("run-a", "cid", "name", "/srv/work");
+    spawn.container_id = None;
+    spawn.container_name = None;
+    spawn.handover_path = Some("/srv/handover/run-a.json".into());
+    assert!(
+        base(spawn).run_request(RunAction::Cancel).is_none(),
+        "handover path without a handover backend"
+    );
+    // Handover backend whose primary slot is empty: the
+    // resolved path stands only in the extra set.
+    let mut spawn = SpawnRecord::new_muse("run-a", "/srv/handover/run-a.json", "/srv/work");
+    spawn.extra_handover_paths = vec![spawn.handover_path.take().unwrap()];
+    assert!(
+        base(spawn).run_request(RunAction::Cancel).is_none(),
+        "extra-only handover path"
+    );
+    // Container backend naming only a container name: no
+    // recorded id to stop.
+    let mut spawn = SpawnRecord::new("run-a", "cid", "name", "/srv/work");
+    spawn.container_id = None;
+    assert!(
+        base(spawn).run_request(RunAction::Cancel).is_none(),
+        "name-only container identity"
+    );
+    // Container id on a handover backend.
+    let mut spawn = SpawnRecord::new_muse("run-a", "/srv/handover/run-a.json", "/srv/work");
+    spawn.handover_path = None;
+    spawn.container_id = Some("cid".into());
+    assert!(
+        base(spawn).run_request(RunAction::Cancel).is_none(),
+        "container id without a container backend"
+    );
+}
+
+#[test]
+fn run_request_retry_requires_declined_wait_and_reconciled_identity() {
+    let base = || {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        entry.status = "cancelled".into();
+        entry.run_generation = 2;
+        entry.cancellation = Some(Cancellation {
+            run_id: "run-a".into(),
+            generation: 2,
+            phase: CancelPhase::Cancelled,
+            requested_at: 1000,
+            reconciled_at: Some(2000),
+            updated_at: 2000,
+            kill: Default::default(),
+        });
+        entry
+    };
+    assert!(base().run_request(RunAction::Retry(1)).is_some());
+    // A decline for this version blocks; an older decline
+    // does not.
+    let declined = |version: &str| {
+        let mut entry = base();
+        entry.declined_filing = Some(DeclinedFiling {
+            sr_id: "1400001".into(),
+            decliner: "carol".into(),
+            comment: "please fix the spec".into(),
+            upstream_version: version.into(),
+        });
+        entry
+    };
+    assert!(declined("2.0").run_request(RunAction::Retry(1)).is_none());
+    assert!(declined("1.9").run_request(RunAction::Retry(1)).is_some());
+    // A wait still running blocks; a due wait does not.
+    let waiting = |next_check_at: u64| {
+        let mut entry = base();
+        entry.wait = Some(crate::waits::WaitState {
+            verdict: crate::waits::BuildWaitVerdict::QueuedStuck,
+            next_check_at,
+            reason: "waiting".into(),
+            recorded_at: 1000,
+        });
+        entry
+    };
+    assert!(
+        waiting(now_unix() + 3600)
+            .run_request(RunAction::Retry(1))
+            .is_none()
+    );
+    assert!(waiting(1).run_request(RunAction::Retry(1)).is_some());
+    // Reconciled, generation and phase each stand alone.
+    let mut entry = base();
+    entry.cancellation.as_mut().unwrap().reconciled_at = None;
+    assert!(
+        entry.run_request(RunAction::Retry(1)).is_none(),
+        "unreconciled alone"
+    );
+    let mut entry = base();
+    entry.cancellation.as_mut().unwrap().generation = 3;
+    assert!(
+        entry.run_request(RunAction::Retry(1)).is_none(),
+        "generation mismatch alone"
+    );
+    let mut entry = base();
+    entry.cancellation.as_mut().unwrap().phase = CancelPhase::Retried;
+    assert!(
+        entry.run_request(RunAction::Retry(1)).is_none(),
+        "already retried"
+    );
+}
+
+#[test]
+fn confirm_run_sync_only_clears_after_sync() {
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let path = dir.path().join("queue.json");
+    let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+    q.run_sync_pending = true;
+    crate::atomic::FAIL_DIR_SYNC.replace(Some(path.clone()));
+    assert!(q.confirm_run_sync().is_err());
+    assert!(crate::atomic::FAIL_DIR_SYNC.take().is_none());
+    assert!(q.run_sync_pending, "failed sync keeps the checkpoint due");
+    q.confirm_run_sync().unwrap();
+    assert!(!q.run_sync_pending, "landed sync clears the checkpoint");
+    q.confirm_run_sync().unwrap();
+}
+
+#[test]
+fn retry_watched_requires_scope_and_a_retry_leg() {
+    // Watched scope alone is not enough, and a retry leg
+    // alone is not enough: both must hold.
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let path = dir.path().join("queue.json");
+    let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+    let watched = |q: &Queue, config: &crate::config::Config| {
+        let prepared = q.retry_watched_prepared(
+            &config.prepare_scope(crate::sources::ForgeKind::Obs),
+            config,
+            "foo",
+        );
+        assert_eq!(prepared, q.retry_watched(config, "foo"));
+        prepared
+    };
+    let mut config = crate::config::Config::default();
+    assert!(!watched(&q, &config), "broad scope, no retry leg");
+    config.watch_all_packages = true;
+    assert!(watched(&q, &config), "watch-all leg");
+    config.watch_all_packages = false;
+    config.packages = vec!["foo".into()];
+    assert!(watched(&q, &config), "named package leg");
+    config.packages = vec!["bar".into()];
+    assert!(!watched(&q, &config), "retry leg without scope");
+    config.packages.clear();
+    config.watch_all_packages = true;
+    config.exclusions = vec!["foo".into()];
+    assert!(!watched(&q, &config), "excluded despite watch-all");
+    config.exclusions.clear();
+    config.watch_all_packages = false;
+    q.retry_scope.insert("foo".into());
+    assert!(watched(&q, &config), "retry-scope leg alone");
+}
+
+#[test]
+fn retry_filing_blocked_each_leg_alone_blocks() {
+    // An unresolved filed filing and a same-version
+    // decline beside the entry each block a retry alone;
+    // resolved or older-version records do not.
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let path = dir.path().join("queue.json");
+    let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+    add_foo(&mut q);
+    let blocked = |q: &Queue| {
+        let entry = q.entries[0].clone();
+        let plain = q.retry_filing_blocked(&entry);
+        let indexed = q.retry_filing_blocked_indexed(&entry, &EntryIndex::prepare(q));
+        assert_eq!(plain, indexed);
+        plain
+    };
+    assert!(!blocked(&q), "clean entry");
+    q.entries[0].filed_filing = Some(FiledFiling {
+        instance: String::new(),
+        sr_id: "1400001".into(),
+        package: "foo".into(),
+        upstream_version: "2.0".into(),
+    });
+    assert!(!blocked(&q), "filed filing without a baseline");
+    let baseline = |unresolved: bool| SubmissionBaseline {
+        unresolved_obs: if unresolved {
+            [SubmissionBaseline::obs_handle("", "1400001")]
+                .into_iter()
+                .collect()
+        } else {
+            Default::default()
+        },
+        ..Default::default()
+    };
+    q.set_submission_baseline(baseline(false), &live());
+    assert!(!blocked(&q), "resolved filed filing");
+    q.set_submission_baseline(baseline(true), &live());
+    assert!(blocked(&q), "unresolved filed filing alone");
+    q.entries[0].filed_filing = None;
+    q.set_submission_baseline(baseline(false), &live());
+    assert!(!blocked(&q));
+    let mut other = q.entries[0].clone();
+    other.declined_filing = Some(DeclinedFiling {
+        sr_id: "1400002".into(),
+        decliner: "carol".into(),
+        comment: "please fix the spec".into(),
+        upstream_version: "1.9".into(),
+    });
+    q.entries.push(other);
+    assert!(!blocked(&q), "older-version decline beside the entry");
+    q.entries[1]
+        .declined_filing
+        .as_mut()
+        .unwrap()
+        .upstream_version = "2.0".into();
+    assert!(blocked(&q), "same-version decline alone");
+}
+
+#[test]
+fn retry_eligible_requires_the_exact_body() {
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let path = dir.path().join("queue.json");
+    let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+    add_foo(&mut q);
+    q.entries[0].status = "cancelled".into();
+    q.entries[0].run_generation = 2;
+    q.entries[0].cancellation = Some(Cancellation {
+        run_id: "run-a".into(),
+        generation: 2,
+        phase: CancelPhase::Cancelled,
+        requested_at: 1000,
+        reconciled_at: Some(2000),
+        updated_at: 2000,
+        kill: Default::default(),
+    });
+    let body = q.entries[0].run_request(RunAction::Retry(1)).unwrap();
+    assert!(q.retry_eligible(RunAction::Retry(1), &body));
+    let mut stale = body.clone();
+    stale.expected_run_id = "run-b".into();
+    assert!(
+        !q.retry_eligible(RunAction::Retry(1), &stale),
+        "not in flight is not eligible on its own"
+    );
+}
+
+#[test]
+fn retry_blocked_on_one_side_only_refuses() {
+    // The disk state and the in-memory state must both
+    // admit a retry: a filing block standing on either
+    // side alone refuses, never applies on the other
+    // side's reading.
+    let setup = |blocked_on_disk: bool| {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        add_foo(&mut q);
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new("run-a", "cid", "name", "/srv/work"),
+            &live(),
+        )
+        .unwrap();
+        q.save(&live()).unwrap();
+        let body = q.entries[0].run_request(RunAction::Cancel).unwrap();
+        assert!(
+            q.request_run_action(RunAction::Cancel, &body, &live())
+                .unwrap()
+        );
+        q.reconcile_cancel(
+            &q.entries[0].clone(),
+            CancelPhase::Cancelled,
+            now_unix(),
+            &live(),
+        )
+        .unwrap();
+        let block = |q: &mut Queue| {
+            q.entries[0].filed_filing = Some(FiledFiling {
+                instance: String::new(),
+                sr_id: "1400001".into(),
+                package: "foo".into(),
+                upstream_version: "2.0".into(),
+            });
+            q.set_submission_baseline(
+                SubmissionBaseline {
+                    unresolved_obs: [SubmissionBaseline::obs_handle("", "1400001")]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+                &live(),
+            );
+        };
+        if blocked_on_disk {
+            block(&mut q);
+            q.save(&live()).unwrap();
+            q.entries[0].filed_filing = None;
+            q.set_submission_baseline(SubmissionBaseline::default(), &live());
+        } else {
+            q.save(&live()).unwrap();
+            block(&mut q);
+        }
+        (dir, q, body)
+    };
+    for blocked_on_disk in [false, true] {
+        let (_dir, mut q, body) = setup(blocked_on_disk);
+        assert!(
+            !q.request_run_action(RunAction::Retry(1), &body, &live())
+                .unwrap(),
+            "blocked_on_disk={blocked_on_disk}"
+        );
+        assert_eq!(q.entries[0].status, "cancelled");
+        assert_eq!(
+            q.entries[0].cancellation.as_ref().unwrap().phase,
+            CancelPhase::Cancelled
+        );
+    }
+}
+
+#[test]
+fn cancel_standing_in_memory_only_preserves_and_persists() {
+    // A cancellation standing in memory beside a persisted
+    // entry without one is the standing act: re-requesting
+    // it preserves its phase and stamps and persists it,
+    // never restarts it as a fresh request or drops it.
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let path = dir.path().join("queue.json");
+    let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+    add_foo(&mut q);
+    q.set_status("foo", "in_progress", &live()).unwrap();
+    q.lock_entry("foo", "worker", 1000, &live()).unwrap();
+    q.record_spawn_for(
+        "foo",
+        "",
+        SpawnRecord::new("run-a", "cid", "name", "/srv/work"),
+        &live(),
+    )
+    .unwrap();
+    q.save(&live()).unwrap();
+    let generation = q.entries[0].run_generation;
+    q.entries[0].cancellation = Some(Cancellation {
+        run_id: "run-a".into(),
+        generation,
+        phase: CancelPhase::Uncertain,
+        requested_at: 12345,
+        reconciled_at: None,
+        updated_at: 12345,
+        kill: Default::default(),
+    });
+    let body = q.entries[0].run_request(RunAction::Cancel).unwrap();
+    assert!(
+        q.request_run_action(RunAction::Cancel, &body, &live())
+            .unwrap()
+    );
+    let disk = Queue::open_read(path.to_str().unwrap()).unwrap();
+    let standing = disk.entries[0].cancellation.as_ref().unwrap();
+    assert_eq!(standing.phase, CancelPhase::Uncertain);
+    assert_eq!(standing.requested_at, 12345);
+}
+
+#[test]
+fn save_kill_progress_stale_legs_refuse() {
+    // Kill progress records only against the standing
+    // cancelling run: a stale generation, a stale spawn
+    // or a settled phase each refuse alone.
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let path = dir.path().join("queue.json");
+    let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+    add_foo(&mut q);
+    q.entries[0].status = "in_progress".into();
+    q.entries[0].spawn_record = Some(SpawnRecord::new("run-a", "cid", "name", "/srv/work"));
+    let generation = q.entries[0].run_generation;
+    q.entries[0].cancellation = Some(Cancellation {
+        run_id: "run-a".into(),
+        generation,
+        phase: CancelPhase::Requested,
+        requested_at: 1000,
+        reconciled_at: None,
+        updated_at: 1000,
+        kill: Default::default(),
+    });
+    q.save(&live()).unwrap();
+    let item = q.entries[0].clone();
+    let mut stale = item.clone();
+    stale.run_generation += 1;
+    assert!(
+        q.save_kill_progress(&stale, KillProgress::Attempting, &live())
+            .is_err(),
+        "generation leg alone"
+    );
+    let mut stale = item.clone();
+    stale.spawn_record = Some(SpawnRecord::new("run-b", "cid", "name", "/srv/work"));
+    assert!(
+        q.save_kill_progress(&stale, KillProgress::Attempting, &live())
+            .is_err(),
+        "spawn leg alone"
+    );
+    assert_eq!(
+        q.entries[0].cancellation.as_ref().unwrap().kill,
+        KillProgress::Unsent
+    );
+    q.save_kill_progress(&item, KillProgress::Attempting, &live())
+        .unwrap();
+    assert_eq!(
+        q.entries[0].cancellation.as_ref().unwrap().kill,
+        KillProgress::Attempting
+    );
+    q.entries[0].cancellation.as_mut().unwrap().phase = CancelPhase::Cancelled;
+    assert!(
+        q.save_kill_progress(&item, KillProgress::Accepted, &live())
+            .is_err(),
+        "settled phase alone"
+    );
+    assert_eq!(
+        q.entries[0].cancellation.as_ref().unwrap().kill,
+        KillProgress::Attempting
+    );
+}
+
+#[test]
+fn reconcile_cancel_stale_spawn_refuses() {
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let path = dir.path().join("queue.json");
+    let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+    add_foo(&mut q);
+    q.entries[0].status = "in_progress".into();
+    q.entries[0].spawn_record = Some(SpawnRecord::new("run-a", "cid", "name", "/srv/work"));
+    let generation = q.entries[0].run_generation;
+    q.entries[0].cancellation = Some(Cancellation {
+        run_id: "run-a".into(),
+        generation,
+        phase: CancelPhase::Requested,
+        requested_at: 1000,
+        reconciled_at: None,
+        updated_at: 1000,
+        kill: Default::default(),
+    });
+    let mut stale = q.entries[0].clone();
+    stale.spawn_record = Some(SpawnRecord::new("run-b", "cid", "name", "/srv/work"));
+    assert!(
+        q.reconcile_cancel(&stale, CancelPhase::Uncertain, 2000, &live())
+            .is_err(),
+        "spawn leg alone"
+    );
+    assert_eq!(
+        q.entries[0].cancellation.as_ref().unwrap().phase,
+        CancelPhase::Requested
+    );
+    let item = q.entries[0].clone();
+    assert!(
+        q.reconcile_cancel(&item, CancelPhase::Uncertain, 2000, &live())
+            .unwrap()
+    );
+    let standing = q.entries[0].cancellation.as_ref().unwrap();
+    assert_eq!(standing.phase, CancelPhase::Uncertain);
+    assert_eq!(standing.reconciled_at, None);
+}
+
+#[test]
+fn reconcile_cancel_broker_quiesce_only_for_cancelled() {
+    // The broker quiesce gates the terminal phase only: a
+    // non-terminal reconcile proceeds beside an in-flight
+    // broker operation without abandoning it, and a
+    // terminal reconcile whose operation lands inside the
+    // quiesce bound commits instead of staying retryable.
+    struct GatedOps {
+        started: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+    impl crate::worker_broker::BrokerOps for GatedOps {
+        fn execute(
+            &mut self,
+            _scope: &crate::worker_broker::BrokerScope,
+            op: &crate::worker_broker::BrokerOp,
+        ) -> Result<serde_json::Value, String> {
+            let _ = self.started.send(());
+            let _ = self.release.recv();
+            Ok(serde_json::json!({"op": op.name()}))
+        }
+    }
+    let gated = |label: &str| {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let run_id = format!("run-cancel-quiesce-{label}-{}-{stamp}", std::process::id());
+        let workdir = crate::test_support::ShortWorkdir::new("cancel-quiesce");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let scope = crate::worker_broker::BrokerScope {
+            run_id: run_id.clone(),
+            package: "foo".to_string(),
+            arm: crate::worker_broker::BrokerArm::Factory,
+            devel_project: Some("devel:languages:python".to_string()),
+            devel_package: Some("foo".to_string()),
+            branch_project: "home:me:branches:foo-2.0".to_string(),
+            branch_package: "foo".to_string(),
+            gitea_fork: None,
+            release_project: None,
+            instance_alias: "default".to_string(),
+            instance_alias_configured: false,
+            instance_is_default: true,
+            obs_url: "https://api.opensuse.org".to_string(),
+            mode: Some(crate::live_gate::LiveGate::Live),
+        };
+        let handle = crate::worker_broker::serve(
+            workdir.path(),
+            scope,
+            "token-1".to_string(),
+            std::time::Duration::from_secs(60),
+            Box::new(GatedOps {
+                started: started_tx,
+                release: release_rx,
+            }),
+        )
+        .unwrap();
+        crate::worker_broker::register(&run_id, &handle);
+        let socket = workdir
+            .path()
+            .join(crate::worker_broker::BROKER_SOCKET_FILE);
+        let caller = std::thread::spawn(move || {
+            crate::worker_broker::call_at(
+                &socket,
+                "token-1",
+                &crate::worker_broker::BrokerOp::Branch,
+            )
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        (run_id, workdir, handle, caller, release_tx)
+    };
+    let queue = |run_id: &str, workdir: &std::path::Path| {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        add_foo(&mut q);
+        q.entries[0].status = "in_progress".into();
+        q.entries[0].spawn_record = Some(SpawnRecord::new(
+            run_id,
+            "cid",
+            "name",
+            workdir.to_str().unwrap(),
+        ));
+        let generation = q.entries[0].run_generation;
+        q.entries[0].cancellation = Some(Cancellation {
+            run_id: run_id.into(),
+            generation,
+            phase: CancelPhase::Requested,
+            requested_at: 1000,
+            reconciled_at: None,
+            updated_at: 1000,
+            kill: Default::default(),
+        });
+        (dir, q)
+    };
+    // Non-terminal: proceeds beside the in-flight operation.
+    let (run_id, workdir, handle, caller, release) = gated("uncertain");
+    let (_dir, mut q) = queue(&run_id, workdir.path());
+    let item = q.entries[0].clone();
+    assert!(
+        q.reconcile_cancel(&item, CancelPhase::Uncertain, 2000, &live())
+            .unwrap(),
+        "non-terminal reconcile must not quiesce the broker"
+    );
+    assert_eq!(
+        q.entries[0].cancellation.as_ref().unwrap().phase,
+        CancelPhase::Uncertain
+    );
+    release.send(()).unwrap();
+    assert!(caller.join().unwrap().is_ok());
+    crate::worker_broker::abandon(&run_id);
+    handle.stop();
+    drop(workdir);
+    // Terminal: the operation lands inside the quiesce
+    // bound, so the cancellation commits.
+    let (run_id, workdir, handle, caller, release) = gated("cancelled");
+    let (_dir, mut q) = queue(&run_id, workdir.path());
+    let item = q.entries[0].clone();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let _ = release.send(());
+    });
+    assert!(
+        q.reconcile_cancel(&item, CancelPhase::Cancelled, 2000, &live())
+            .unwrap(),
+        "quiesced terminal reconcile commits"
+    );
+    assert_eq!(q.entries[0].status, "cancelled");
+    assert_eq!(
+        q.entries[0].cancellation.as_ref().unwrap().phase,
+        CancelPhase::Cancelled
+    );
+    releaser.join().unwrap();
+    let _ = caller.join().unwrap();
+    crate::worker_broker::abandon(&run_id);
+    handle.stop();
+    drop(workdir);
+}
+
+#[test]
 fn mark_filed_for_clears_intent() {
     // The success path: the filed id is marked, the lock
     // drops, and the intent clears as reconciled — the SR
