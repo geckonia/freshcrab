@@ -9500,9 +9500,18 @@ fn check_collect_rollback(muse: Option<&str>, kind: RollbackRetry) {
     // `collect_crash_route_save_failure_keeps_the_cleared_spawn`).
     let _clock = crate::observer::PinnedToday::pin_at_instant(5000);
     let dir = test_dir("route-clear-rollback");
-    let workdir = dir.join("route-rollback-run");
+    // Unique per invocation: the worker_log registry is
+    // process-global and the tests sharing this helper run
+    // in parallel, so a fixed run id races between them.
+    static ROLLBACK_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let run_id = format!(
+        "route-rollback-run-{}-{}",
+        std::process::id(),
+        ROLLBACK_RUN.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
+    let workdir = dir.join(&run_id);
     std::fs::create_dir_all(&workdir).unwrap();
-    let target = crate::handover::muse_worktree_path(&dir, "route-rollback-run").join("target");
+    let target = crate::handover::muse_worktree_path(&dir, &run_id).join("target");
     let mut queue = tmp_queue(&dir);
     let dry = DryRun::new(false);
     let config = test_config();
@@ -9517,23 +9526,19 @@ fn check_collect_rollback(muse: Option<&str>, kind: RollbackRetry) {
     let (receiver, sender) = std::os::unix::net::UnixDatagram::pair().unwrap();
     receiver.set_nonblocking(true).unwrap();
     assert!(crate::worker_log::register(
-        "route-rollback-run",
+        &run_id,
         crate::worker_log::ReportSockets::test(receiver)
     ));
     let mut spawn = if let Some(state) = muse {
         std::fs::create_dir_all(&target).unwrap();
-        let path = write_muse_handover(&dir.join("handover"), "route-rollback-run");
+        let path = write_muse_handover(&dir.join("handover"), &run_id);
         let mut value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         value["state"] = state.into();
         std::fs::write(&path, value.to_string()).unwrap();
-        SpawnRecord::new_muse(
-            "route-rollback-run",
-            path.to_str().unwrap(),
-            workdir.to_str().unwrap(),
-        )
+        SpawnRecord::new_muse(&run_id, path.to_str().unwrap(), workdir.to_str().unwrap())
     } else {
-        SpawnRecord::new("route-rollback-run", "c1", "c1", workdir.to_str().unwrap())
+        SpawnRecord::new(&run_id, "c1", "c1", workdir.to_str().unwrap())
     };
     spawn.started_at = "110".into();
     spawn.build_target = Some(
@@ -9549,7 +9554,7 @@ fn check_collect_rollback(muse: Option<&str>, kind: RollbackRetry) {
     // fresh one.
     entry.revoked_at = Some("4600".to_string());
     std::fs::write(workdir.join("obs-build.json"),serde_json::json!({
-        "run_id":"route-rollback-run","instance":"default","project":"home:me","package":"foo",
+        "run_id":run_id,"instance":"default","project":"home:me","package":"foo",
         "revision":"a".repeat(32),"observed_at":120,
         "rows":[{"repository":"standard","arch":"x86_64","state":"failed","revision_bound":true}]
     }).to_string()).unwrap();
@@ -9684,7 +9689,7 @@ fn check_collect_rollback(muse: Option<&str>, kind: RollbackRetry) {
     assert!(
         crate::worker_log::samples()
             .iter()
-            .any(|(id, s)| id == "route-rollback-run" && !s.stopped && s.finished_for.is_none())
+            .any(|(id, s)| id == &run_id && !s.stopped && s.finished_for.is_none())
     );
     // The restored receiver must still accept reports until the definitive clear.
     sender.send(b"build").unwrap();
@@ -9770,12 +9775,12 @@ fn check_collect_rollback(muse: Option<&str>, kind: RollbackRetry) {
     assert!(queue.find("foo").unwrap().revoked_at.is_none());
     let (_, sample) = crate::worker_log::samples()
         .into_iter()
-        .find(|(id, _)| id == "route-rollback-run")
+        .find(|(id, _)| id == &run_id)
         .unwrap();
     assert!(sample.stopped);
     assert!(sample.finished_for.is_some());
     assert_eq!(sample.events.back().map(|e| e.step), Some("build"));
-    crate::worker_log::abandon("route-rollback-run");
+    crate::worker_log::abandon(&run_id);
     queue.load().unwrap();
     let cleared = queue.find("foo").unwrap();
     assert!(cleared.spawn_record.is_none() && cleared.revoked_at.is_none());
