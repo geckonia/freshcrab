@@ -279,11 +279,22 @@ impl RdepsCells {
                             // the candidate. A dependent merely named
                             // like the dropped name, from another
                             // source, still breaks.
-                            let excluded = |name: &str| {
-                                exclude_sources.contains(name)
-                                    || exclude_sources.contains(crate::hygiene::base_package(name))
-                            };
-                            if excluded(&dep.name) || dep.source.as_deref().is_some_and(excluded) {
+                            // A flavor name alone does not
+                            // exclude: its source must be
+                            // the excluded base (or unstated),
+                            // never a different package
+                            // wearing the flavor name.
+                            let source_excluded = dep.source.as_deref().is_some_and(|source| {
+                                exclude_sources.contains(source)
+                                    || exclude_sources
+                                        .contains(crate::hygiene::base_package(source))
+                            });
+                            if exclude_sources.contains(&dep.name)
+                                || source_excluded
+                                || (dep.source.is_none()
+                                    && exclude_sources
+                                        .contains(crate::hygiene::base_package(&dep.name)))
+                            {
                                 continue;
                             }
                             dependents.insert(format!("{} ({repository}/{arch})", dep.name));
