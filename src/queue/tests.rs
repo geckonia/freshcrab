@@ -30903,3 +30903,466 @@ fn handoff_decision_dry_run_on_live_store_journals_nothing() {
     assert_eq!(entry.events.len(), 1);
     let _ = fs::remove_file(&path);
 }
+
+// ---- store_work mutant pins (pending_prioritized / regroup /
+// batch membership / batch lock) ----
+
+fn store_work_queue(names: &[&str]) -> (Queue, crate::test_support::TestTempDir) {
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let mut q = crate::test_support::tmp_queue(dir.path());
+    for name in names {
+        add_entry(&mut q, name, UpdateKind::Routine);
+    }
+    (q, dir)
+}
+
+fn regroup_gear(q: &mut Queue, min_size: u32) -> crate::batch::BatchRegroupReport {
+    q.regroup_batches(min_size, &live(), &BTreeSet::new(), |_| {
+        crate::batch::DevelResolution::Resolved("KDE:Gear".into())
+    })
+}
+
+#[test]
+fn pending_prioritized_retried_cancellation_needs_watched_and_unblocked() {
+    // A settled (non-retried) cancellation dispatches like a
+    // plain entry; a retried one dispatches only when the
+    // package is watched and no filing blocks the retry.
+    // Either leg alone holds it back.
+    let (mut q, _dir) = store_work_queue(&["plain", "settled", "retried"]);
+    let cancellation = |phase| Cancellation {
+        run_id: "run-1".into(),
+        generation: 0,
+        phase,
+        requested_at: 1,
+        reconciled_at: None,
+        updated_at: 1,
+        kill: Default::default(),
+    };
+    q.entries[1].cancellation = Some(cancellation(CancelPhase::Completed));
+    q.entries[2].cancellation = Some(cancellation(CancelPhase::Retried));
+    let names = |q: &Queue, config: &crate::config::Config| {
+        q.pending_prioritized(config, 0)
+            .iter()
+            .map(|e| e.package.clone())
+            .collect::<Vec<_>>()
+    };
+    let config = crate::config::Config::default();
+    assert_eq!(names(&q, &config), ["plain", "settled"], "unwatched retry");
+    let watched = crate::config::Config {
+        watch_all_packages: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        names(&q, &watched),
+        ["plain", "settled", "retried"],
+        "watched and unblocked retry"
+    );
+    // A same-version decline beside the retried entry blocks
+    // its filing: watched alone no longer dispatches it.
+    let mut declined = q.entries[2].clone();
+    declined.status = "done".into();
+    declined.declined_filing = Some(DeclinedFiling {
+        sr_id: "1400002".into(),
+        decliner: "carol".into(),
+        comment: "please fix the spec".into(),
+        upstream_version: "2.0".into(),
+    });
+    q.entries.push(declined);
+    assert_eq!(
+        names(&q, &watched),
+        ["plain", "settled"],
+        "watched but filing-blocked retry"
+    );
+}
+
+#[test]
+fn pending_prioritized_attempted_entries_dispatch_first() {
+    // Within a priority rank an already-attempted entry goes
+    // before a fresh one, whatever the insertion order.
+    let (mut q, _dir) = store_work_queue(&["fresh", "attempted"]);
+    q.entries[1].attempts = 1;
+    let order: Vec<&str> = q
+        .pending_prioritized(&crate::config::Config::default(), 0)
+        .iter()
+        .map(|e| e.package.as_str())
+        .collect();
+    assert_eq!(order, ["attempted", "fresh"]);
+}
+
+#[test]
+fn regroup_skipped_report_counts_standing_members() {
+    // A skipped pass (auth rejection standing, or a dry run
+    // against the live store) mutates nothing and reports the
+    // standing member count, not an empty report. Either
+    // reason alone skips the pass.
+    let (mut q, _dir) = store_work_queue(&["a", "b", "c"]);
+    let report = regroup_gear(&mut q, 3);
+    assert_eq!(report.members, 3);
+    let id = q.batches()[0].id.clone();
+    crate::error::note_auth_rejection("probe".into());
+    let report = regroup_gear(&mut q, 9);
+    let _ = crate::error::take_auth_rejection();
+    assert_eq!(report.members, 3, "auth-skipped report");
+    assert_eq!(report.formed, 0);
+    assert_eq!(report.dissolved, 0);
+    assert_eq!(report.frozen, 0);
+    assert!(!report.changed);
+    assert_eq!(q.batches().len(), 1);
+    assert_eq!(q.batches()[0].id, id);
+    assert!(q.entries().iter().all(|e| e.batch_id.is_some()));
+    let report = q.regroup_batches(9, &dry(), &BTreeSet::new(), |_| {
+        crate::batch::DevelResolution::Resolved("KDE:Gear".into())
+    });
+    assert_eq!(report.members, 3, "dry-skipped report");
+    assert!(!report.changed);
+    assert_eq!(q.batches().len(), 1);
+    assert_eq!(q.batches()[0].id, id);
+    assert!(q.entries().iter().all(|e| e.batch_id.is_some()));
+}
+
+#[test]
+fn regroup_resolves_only_eligible_unembargoed_packages() {
+    // The devel read is spent only on packages that can
+    // group: a config-marked package, an ineligible entry
+    // and an embargoed entry are never resolved.
+    let (mut q, _dir) = store_work_queue(&["a", "b", "c", "marked"]);
+    add_entry(&mut q, "sec", UpdateKind::Security);
+    add_entry(&mut q, "held", UpdateKind::Routine);
+    q.entries[5].embargoed = true;
+    let calls = std::cell::RefCell::new(Vec::new());
+    let marked: BTreeSet<&str> = ["marked"].into_iter().collect();
+    let report = q.regroup_batches(3, &live(), &marked, |e| {
+        calls.borrow_mut().push(e.package.clone());
+        crate::batch::DevelResolution::Resolved("KDE:Gear".into())
+    });
+    assert_eq!(calls.into_inner(), ["a", "b", "c"]);
+    assert_eq!(report.members, 3);
+    assert_eq!(q.batches()[0].members, ["a", "b", "c"]);
+}
+
+#[test]
+fn regroup_minimum_two_forms_and_one_dissolves() {
+    // Two is a real minimum: a pair groups at min_size 2.
+    // Below 2 grouping is disabled and the standing batch
+    // dissolves back to solo entries.
+    let (mut q, _dir) = store_work_queue(&["a", "b"]);
+    let report = regroup_gear(&mut q, 2);
+    assert_eq!(report.formed, 1);
+    assert_eq!(report.members, 2);
+    assert_eq!(q.batches().len(), 1);
+    assert!(q.entries().iter().all(|e| e.batch_id.is_some()));
+    let report = regroup_gear(&mut q, 1);
+    assert_eq!(report.dissolved, 1);
+    assert_eq!(report.members, 0);
+    assert!(q.batches().is_empty());
+    assert!(q.entries().iter().all(|e| e.batch_id.is_none()));
+}
+
+#[test]
+fn regroup_unknown_joiner_requires_every_leg() {
+    // A below-minimum standing batch freezes only for a
+    // candidate that could actually join it: eligible,
+    // unembargoed, same version pair and unresolved. A
+    // candidate failing any one leg does not hold the
+    // standing members; a resolved joiner re-forms the
+    // batch instead.
+    for decoy in ["resolved", "security", "marked", "factory", "upstream"] {
+        let (mut q, _dir) = store_work_queue(&["a", "b", "c"]);
+        regroup_gear(&mut q, 3);
+        q.entries[2].escalation_reason = Some("broken".into());
+        let mut entry = QueueEntry::new(
+            "decoy",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        match decoy {
+            "security" => entry.kind = UpdateKind::Security,
+            "factory" => entry.factory_version = "1.8".into(),
+            "upstream" => entry.upstream_version = "2.1".into(),
+            _ => {}
+        }
+        q.entries.push(entry);
+        let marked: BTreeSet<&str> = if decoy == "marked" {
+            ["decoy"].into_iter().collect()
+        } else {
+            BTreeSet::new()
+        };
+        let report = q.regroup_batches(3, &live(), &marked, |e| {
+            if e.package == "decoy" && decoy != "resolved" {
+                crate::batch::DevelResolution::Unknown
+            } else {
+                crate::batch::DevelResolution::Resolved("KDE:Gear".into())
+            }
+        });
+        assert_eq!(report.frozen, 0, "{decoy} must not freeze the batch");
+        if decoy == "resolved" {
+            assert_eq!(report.members, 3, "{decoy}");
+            assert_eq!(q.batches().len(), 1, "{decoy}");
+            assert_eq!(q.batches()[0].members, ["a", "b", "decoy"], "{decoy}");
+        } else {
+            assert_eq!(report.dissolved, 1, "{decoy}");
+            assert_eq!(report.members, 0, "{decoy}");
+            assert!(q.batches().is_empty(), "{decoy}");
+        }
+    }
+}
+
+#[test]
+fn regroup_at_minimum_unknown_joiner_does_not_freeze() {
+    // A batch standing exactly at the minimum needs no
+    // joiner: an unresolved same-pair candidate beside it
+    // neither freezes nor joins it.
+    let (mut q, _dir) = store_work_queue(&["a", "b", "c"]);
+    regroup_gear(&mut q, 3);
+    let id = q.batches()[0].id.clone();
+    add_entry(&mut q, "decoy", UpdateKind::Routine);
+    let report = q.regroup_batches(3, &live(), &BTreeSet::new(), |e| {
+        if e.package == "decoy" {
+            crate::batch::DevelResolution::Unknown
+        } else {
+            crate::batch::DevelResolution::Resolved("KDE:Gear".into())
+        }
+    });
+    assert_eq!(report.frozen, 0);
+    assert_eq!(report.formed, 0);
+    assert_eq!(report.dissolved, 0);
+    assert_eq!(report.members, 3);
+    assert_eq!(q.batches().len(), 1);
+    assert_eq!(q.batches()[0].id, id);
+    assert_eq!(q.batches()[0].members, ["a", "b", "c"]);
+    assert!(q.find("decoy").unwrap().batch_id.is_none());
+}
+
+#[test]
+fn regroup_residue_only_from_overlapping_same_release_regroupable() {
+    // Branch residue carries into a re-formed batch only
+    // from a regroupable batch for the same devel project
+    // and version pair that shares a member. Residue from
+    // any other standing record stays out.
+    let (mut q, _dir) = store_work_queue(&["a", "b", "c"]);
+    regroup_gear(&mut q, 3);
+    let template = q.batches()[0].clone();
+    let decoys = [
+        // Regroupable, but another release entirely.
+        (
+            "batch-decoy-1",
+            "Other:Project",
+            "9.9",
+            "9.10",
+            "zzz1",
+            "pending",
+            "decoy-regroupable",
+        ),
+        // Same devel project, another version pair.
+        (
+            "batch-decoy-2",
+            "KDE:Gear",
+            "9.9",
+            "9.10",
+            "zzz2",
+            "pending",
+            "decoy-same-devel",
+        ),
+        // Same release, but no shared member.
+        (
+            "batch-decoy-3",
+            "KDE:Gear",
+            "1.9",
+            "2.0",
+            "zzz3",
+            "pending",
+            "decoy-no-overlap",
+        ),
+        // Same release with a shared member, but dispatched:
+        // not regroupable, so its residue does not carry.
+        (
+            "batch-decoy-4",
+            "KDE:Gear",
+            "1.9",
+            "2.0",
+            "a",
+            "in_progress",
+            "decoy-not-regroupable",
+        ),
+    ];
+    for (id, devel, factory, upstream, member, status, residue) in decoys {
+        let mut decoy = template.clone();
+        decoy.id = id.into();
+        decoy.devel_project = devel.into();
+        decoy.factory_version = factory.into();
+        decoy.upstream_version = upstream.into();
+        decoy.members = vec![member.into()];
+        decoy.status = status.into();
+        decoy.lock = None;
+        decoy.branch_residue = vec![residue.into()];
+        q.batches.push(decoy);
+    }
+    add_entry(&mut q, "d", UpdateKind::Routine);
+    let report = regroup_gear(&mut q, 3);
+    assert_eq!(report.members, 4);
+    assert_eq!(q.batches().len(), 1);
+    let batch = &q.batches()[0];
+    assert_eq!(batch.members, ["a", "b", "c", "d"]);
+    assert!(
+        batch.branch_residue.iter().any(|name| name == "a"),
+        "legitimate residue carries: {:?}",
+        batch.branch_residue
+    );
+    for (_, _, _, _, _, _, residue) in decoys {
+        assert!(
+            !batch.branch_residue.iter().any(|name| name == residue),
+            "{residue} must not carry into {:?}",
+            batch.branch_residue
+        );
+        assert!(
+            !batch
+                .known_branch_packages()
+                .iter()
+                .any(|name| name == residue),
+            "{residue} must not read as the batch's own"
+        );
+    }
+}
+
+#[test]
+fn regroup_dissolved_counts_dropped_preserved_batches() {
+    // Dissolved counts regroupable batches that did not
+    // re-form plus dispatched batches the repair dropped;
+    // dispatched batches that survive are preserved, not
+    // dissolved, and their members still count.
+    let (mut q, _dir) = store_work_queue(&["r1", "r2", "r3"]);
+    regroup_gear(&mut q, 3);
+    let template = q.batches()[0].clone();
+    for (package, batch_id) in [
+        ("p1a", "batch-p1"),
+        ("p1b", "batch-p1"),
+        ("p2a", "batch-p2"),
+        ("p2b", "batch-p2"),
+    ] {
+        let mut entry = QueueEntry::new(
+            package,
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        entry.batch_id = Some(batch_id.into());
+        q.entries.push(entry);
+    }
+    for (id, members, status) in [
+        ("batch-p1", vec!["p1a", "p1b"], "in_progress"),
+        ("batch-p2", vec!["p2a", "p2b"], "in_progress"),
+        ("batch-ghost", vec!["ghost"], "done"),
+    ] {
+        let mut record = template.clone();
+        record.id = id.into();
+        record.members = members.iter().map(|m| m.to_string()).collect();
+        record.status = status.into();
+        record.lock = None;
+        q.batches.push(record);
+    }
+    q.entries[2].escalation_reason = Some("broken".into());
+    let report = regroup_gear(&mut q, 3);
+    assert_eq!(report.formed, 0);
+    assert_eq!(report.frozen, 0);
+    // One regroupable batch dissolved, one dispatched
+    // ghost dropped; the two surviving dispatched batches
+    // are not dissolved.
+    assert_eq!(report.dissolved, 2);
+    assert_eq!(report.members, 4);
+    let ids: Vec<&str> = q.batches().iter().map(|b| b.id.as_str()).collect();
+    assert_eq!(ids, ["batch-p1", "batch-p2"]);
+    assert!(
+        q.entries()
+            .iter()
+            .filter(|e| e.package.starts_with('r'))
+            .all(|e| e.batch_id.is_none())
+    );
+    assert!(
+        q.entries()
+            .iter()
+            .filter(|e| e.package.starts_with('p'))
+            .all(|e| e.batch_id.is_some())
+    );
+}
+
+#[test]
+fn regroup_stamp_skips_ineligible_same_package_sibling() {
+    // The stamp lands only on the entry that grouped: a
+    // same-package instance sibling that stayed out never
+    // takes the batch stamp by package name alone.
+    let (mut q, _dir) = store_work_queue(&["a", "b", "c"]);
+    let mut sibling = q.entries[0].clone();
+    sibling.instance = "github:example".into();
+    q.entries.push(sibling);
+    let report = regroup_gear(&mut q, 3);
+    assert_eq!(report.members, 3);
+    assert_eq!(q.batches()[0].members, ["a", "b", "c"]);
+    assert!(
+        q.entries()
+            .iter()
+            .filter(|e| e.instance.is_empty())
+            .all(|e| e.batch_id.is_some())
+    );
+    let sibling = q.entries().iter().find(|e| !e.instance.is_empty()).unwrap();
+    assert!(sibling.batch_id.is_none());
+}
+
+#[test]
+fn batch_member_entries_matches_package_and_stamp_in_member_order() {
+    // Member entries come back in member order, matching
+    // both the package name and this batch's stamp: a
+    // same-package sibling without the stamp, a member
+    // stamped by another batch and a non-member carrying
+    // the stamp all stay out.
+    let (mut q, _dir) = store_work_queue(&["a", "b", "c"]);
+    regroup_gear(&mut q, 3);
+    let mut record = q.batches()[0].clone();
+    record.id = "batch-x".into();
+    record.members = vec!["c".into(), "a".into(), "b".into()];
+    q.entries.clear();
+    q.batches.clear();
+    let entry = |package: &str, instance: &str, batch_id: Option<&str>| {
+        let mut entry = QueueEntry::new(
+            package,
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        entry.instance = instance.into();
+        entry.batch_id = batch_id.map(str::to_string);
+        entry
+    };
+    q.entries.push(entry("a", "github:example", None));
+    q.entries.push(entry("d", "", Some("batch-x")));
+    q.entries.push(entry("a", "", Some("batch-x")));
+    q.entries.push(entry("b", "", Some("batch-other")));
+    q.entries.push(entry("c", "", Some("batch-x")));
+    q.batches.push(record);
+    let batch = q.batches()[0].clone();
+    let members = q.batch_member_entries(&batch);
+    let packages: Vec<&str> = members.iter().map(|e| e.package.as_str()).collect();
+    assert_eq!(packages, ["c", "a"]);
+    assert!(members.iter().all(|e| e.instance.is_empty()));
+}
+
+#[test]
+fn lock_batch_tracks_external_run() {
+    // A batch lock tracks the external run it dispatches,
+    // unlike a plain entry lock.
+    let (mut q, _dir) = store_work_queue(&["a", "b", "c"]);
+    regroup_gear(&mut q, 3);
+    let id = q.batches()[0].id.clone();
+    q.lock_batch(&id, "dispatcher", 1000, &live()).unwrap();
+    let batch = q.batch(&id).unwrap();
+    assert_eq!(batch.status, "in_progress");
+    let lock = batch.lock.as_ref().unwrap();
+    assert_eq!(lock.locked_by, "dispatcher");
+    assert!(lock.tracks_external_run);
+}
