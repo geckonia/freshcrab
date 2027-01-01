@@ -1,5 +1,16 @@
 use super::*;
 
+/// API read authorization: loopback peer, or the configured
+/// daemon token presented as a bearer; a presented header
+/// must validate even from loopback, as mutations judge.
+pub(crate) fn read_authorized(
+    peer: Option<SocketAddr>,
+    authorization: Option<&str>,
+    token: Option<&str>,
+) -> bool {
+    mutation_authorized(peer, authorization, token).is_some()
+}
+
 /// Route one parsed request to its response, without writing
 /// it: the caller owns the socket write, outside the request
 /// timer. `None` drops the connection with no response (the
@@ -16,6 +27,22 @@ pub(crate) fn route_connection(
     scan_cache: &mut ScanCache,
     request: &HttpRequest,
 ) -> Option<Response> {
+    // API reads carry the queue, logs and spend: a
+    // non-loopback peer must present the configured daemon
+    // token (the UI forwards its server-side token on the
+    // bridge hop), so a bridge neighbour or wrongly published
+    // port cannot read them unauthenticated. Loopback
+    // without a presented header keeps the local shape; a
+    // presented header must validate, exactly as mutations.
+    if matches!(route_class(&request.path), Some(RouteClass::ApiRead))
+        && !read_authorized(
+            attested_peer(request, stream.peer_addr().ok()),
+            request.authorization.as_deref(),
+            state.mutation_token.as_deref(),
+        )
+    {
+        return Some(Response::forbidden(true));
+    }
     let published = state.read_published();
     if request.path == "/api/item/log" {
         if stream.set_nonblocking(true).is_err() {

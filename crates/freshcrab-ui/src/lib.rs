@@ -351,6 +351,7 @@ pub enum HandleOutcome {
 /// against while it runs.
 pub struct LivenessPlan {
     daemon: DaemonUrl,
+    daemon_token: Option<String>,
     request: HttpRequest,
     remote: Option<SocketAddr>,
     /// The session to re-judge each poll, when the caller
@@ -400,8 +401,9 @@ fn daemon_request(
     {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
-    // Forwarded for authorized mutations only: the token is
-    // the server-side configured one, never a browser value.
+    // Forwarded for authorized mutations and API reads: the
+    // token is the server-side configured one, never a
+    // browser value.
     if let Some(authorization) = authorization {
         if authorization.chars().any(|c| c.is_control()) {
             return Err(std::io::Error::new(
@@ -596,12 +598,32 @@ impl std::error::Error for StateError {}
 /// a compatible second value render as live state. Only a
 /// body with no readable `api_version` at all is unreachable.
 pub fn fetch_state(daemon: &DaemonUrl) -> Result<StateDto, StateError> {
-    fetch_state_at(daemon, "/api/state")
+    fetch_state_at(daemon, "/api/state", None)
 }
 
-fn fetch_state_at(daemon: &DaemonUrl, target: &str) -> Result<StateDto, StateError> {
-    let response = daemon_request(daemon, "GET", target, None, &[], false, None)
-        .map_err(|e| StateError::Unreachable(e.to_string()))?;
+/// `fetch_state` carrying the server-side daemon token:
+/// the bridge hop peer is not loopback, and daemon reads
+/// require the token from such a peer.
+fn fetch_state_token(daemon: &DaemonUrl, token: Option<&str>) -> Result<StateDto, StateError> {
+    fetch_state_at(daemon, "/api/state", token)
+}
+
+fn fetch_state_at(
+    daemon: &DaemonUrl,
+    target: &str,
+    token: Option<&str>,
+) -> Result<StateDto, StateError> {
+    let authorization = token.map(|token| format!("Bearer {token}"));
+    let response = daemon_request(
+        daemon,
+        "GET",
+        target,
+        None,
+        &[],
+        false,
+        authorization.as_deref(),
+    )
+    .map_err(|e| StateError::Unreachable(e.to_string()))?;
     if response.status != 200 {
         return Err(StateError::Unreachable(format!(
             "daemon answered {} for /api/state",
@@ -755,6 +777,7 @@ pub fn fetch_worker_log(
     package: &str,
     instance: &str,
     created_at: &str,
+    token: Option<&str>,
 ) -> Option<WorkerLogPageDto> {
     let target = format!(
         "/api/worker-log?package={}&instance={}&created_at={}",
@@ -762,7 +785,17 @@ pub fn fetch_worker_log(
         encode_query_value(instance),
         encode_query_value(created_at)
     );
-    let response = daemon_request(daemon, "GET", &target, None, &[], false, None).ok()?;
+    let authorization = token.map(|token| format!("Bearer {token}"));
+    let response = daemon_request(
+        daemon,
+        "GET",
+        &target,
+        None,
+        &[],
+        false,
+        authorization.as_deref(),
+    )
+    .ok()?;
     if response.status != 200 {
         return None;
     }
@@ -780,6 +813,7 @@ pub fn fetch_entry_view(
     package: &str,
     instance: &str,
     created_at: &str,
+    token: Option<&str>,
 ) -> Option<EntryViewDto> {
     let target = format!(
         "/api/entry-view?package={}&instance={}&created_at={}",
@@ -787,7 +821,17 @@ pub fn fetch_entry_view(
         encode_query_value(instance),
         encode_query_value(created_at)
     );
-    let response = daemon_request(daemon, "GET", &target, None, &[], false, None).ok()?;
+    let authorization = token.map(|token| format!("Bearer {token}"));
+    let response = daemon_request(
+        daemon,
+        "GET",
+        &target,
+        None,
+        &[],
+        false,
+        authorization.as_deref(),
+    )
+    .ok()?;
     if response.status != 200 {
         return None;
     }
@@ -1051,6 +1095,7 @@ impl UiServer {
                 };
                 return HandleOutcome::Liveness(Box::new(LivenessPlan {
                     daemon: self.daemon.clone(),
+                    daemon_token: self.daemon_token.clone(),
                     request: request.clone(),
                     remote,
                     session_id,
@@ -1119,7 +1164,7 @@ impl UiServer {
                 target.push_str(&format!("&{key}={}", encode_query_value(&value)));
             }
         }
-        let response = match fetch_state_at(&self.daemon, &target) {
+        let response = match fetch_state_at(&self.daemon, &target, self.daemon_token.as_deref()) {
             Ok(state) => {
                 self.store_state(&target, &state);
                 RawResponse::from_response(&self.render(request, &state, None, &caller, remote))
@@ -1218,7 +1263,7 @@ impl UiServer {
             body: b"fragment unavailable\n".to_vec(),
             headers: Vec::new(),
         };
-        match fetch_state_at(&self.daemon, "/api/state") {
+        match fetch_state_at(&self.daemon, "/api/state", self.daemon_token.as_deref()) {
             Ok(state) => {
                 // Plain slot only: a fragment refresh must
                 // not downgrade the activity cache.
@@ -1883,6 +1928,7 @@ impl UiServer {
             &entry.package,
             &entry.instance,
             &entry.created_at,
+            self.daemon_token.as_deref(),
         )
     }
 
@@ -1917,6 +1963,7 @@ impl UiServer {
             &entry.package,
             &entry.instance,
             &entry.created_at,
+            self.daemon_token.as_deref(),
         )
     }
 
@@ -1934,7 +1981,7 @@ impl UiServer {
     /// mutation arm and the loopback-attestation arm share.
     fn token_advertised_refusal(&self, loopback_only: bool) -> Option<RawResponse> {
         self.daemon_token.as_ref()?;
-        match fetch_state(&self.daemon) {
+        match fetch_state_token(&self.daemon, self.daemon_token.as_deref()) {
             Ok(state) if state.mutation_token_configured => None,
             Ok(_) => Some(RawResponse::from_response(&Response::forbidden_message(
                 true,
@@ -1944,6 +1991,20 @@ impl UiServer {
                     freshcrab::api::MUTATION_TOKEN_CONFIG_MESSAGE
                 },
             ))),
+            // The capability read presents the token: a 403
+            // is the daemon refusing that token on reads,
+            // which is the same mismatch named above, not an
+            // unreachable daemon.
+            Err(StateError::Unreachable(message)) if message.contains("answered 403") => {
+                Some(RawResponse::from_response(&Response::forbidden_message(
+                    true,
+                    if loopback_only {
+                        freshcrab::api::LOOPBACK_TOKEN_CONFIG_MESSAGE
+                    } else {
+                        freshcrab::api::MUTATION_TOKEN_CONFIG_MESSAGE
+                    },
+                )))
+            }
             Err(error) => Some(RawResponse::from_response(&Response::service_unavailable(
                 true,
                 &format!("daemon unreachable: {error}"),
@@ -2174,7 +2235,15 @@ impl UiServer {
             );
             return refusal;
         }
-        let authorization = ((mutation && !loopback_only) || attest_loopback)
+        // API reads forward the token too: on the bridge
+        // hop this process is not a loopback peer, and the
+        // daemon requires the token for reads from such a
+        // peer. No browser credential ever rides along.
+        let api_read = matches!(
+            freshcrab::api::route_class(&request.path),
+            Some(freshcrab::api::RouteClass::ApiRead)
+        );
+        let authorization = ((mutation && !loopback_only) || attest_loopback || api_read)
             .then(|| {
                 self.daemon_token
                     .as_ref()
@@ -2775,7 +2844,7 @@ fn handle_connection(
                 // The stream writes its own head and events;
                 // the outcome line records it when it ends.
                 let mut fetch = || {
-                    fetch_state(&plan.daemon)
+                    fetch_state_token(&plan.daemon, plan.daemon_token.as_deref())
                         .ok()
                         .map(|state| webui::liveness_payload(&state))
                 };
@@ -3181,6 +3250,7 @@ mod tests {
     fn liveness_stream_events_heartbeat_and_bounds() {
         let plan = LivenessPlan {
             daemon: DaemonUrl::parse("http://127.0.0.1:1").unwrap(),
+            daemon_token: None,
             request: test_request("GET", "/events/liveness"),
             remote: None,
             session_id: None,

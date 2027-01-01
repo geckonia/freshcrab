@@ -1062,6 +1062,147 @@ pub trait HttpClient {
     }
 }
 
+/// Whether a credential may be presented to `url`: https
+/// anywhere, http only to a loopback host. The presenting
+/// seam judges it, so no caller can aim a token at a
+/// plaintext or downgraded endpoint by configuration.
+fn credential_url_allowed(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() == "https" {
+        return parsed.host_str().is_some();
+    }
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(host)) => {
+            // Bare localhost only: a localhost subdomain is
+            // not proof of loopback on every resolver.
+            host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+        }
+        Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
+        Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
+        None => false,
+    }
+}
+
+fn refuse_credential_url(url: &str) -> Result<(), HttpError> {
+    if credential_url_allowed(url) {
+        Ok(())
+    } else {
+        Err(HttpError::Other(
+            "refusing to present a credential to a non-https, non-loopback URL".to_string(),
+        ))
+    }
+}
+
+/// Whether a redirect target names a private, loopback,
+/// link-local or unspecified literal address (or the
+/// localhost name): an unauthenticated public read must
+/// never be re-aimed inside the network by a redirect.
+/// A target on the very host the caller named is the
+/// caller's own choice and stays allowed.
+fn redirect_target_refused(initial: &str, target: &url::Url) -> bool {
+    // Same origin only: host alone would let a downgrade or
+    // a different port re-aim at another service on the host.
+    if let Ok(initial) = url::Url::parse(initial) {
+        let downgrade = initial.scheme() == "https" && target.scheme() != "https";
+        if initial.host_str() == target.host_str()
+            && initial.port_or_known_default() == target.port_or_known_default()
+            && !downgrade
+        {
+            return false;
+        }
+    }
+    match target.host() {
+        Some(url::Host::Domain(host)) => {
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            host == "localhost" || host.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(addr)) => {
+            addr.is_private()
+                || addr.is_loopback()
+                || addr.is_link_local()
+                || addr.is_unspecified()
+                || addr.is_broadcast()
+        }
+        Some(url::Host::Ipv6(addr)) => match addr.to_ipv4_mapped() {
+            // ::ffff:a.b.c.d is the IPv4 address in v6
+            // spelling; judge the address, not the family.
+            Some(v4) => {
+                v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+            }
+            None => {
+                addr.is_loopback()
+                    || addr.is_unspecified()
+                    || addr.is_unique_local()
+                    || addr.is_unicast_link_local()
+            }
+        },
+        None => true,
+    }
+}
+
+/// Follow one unauthenticated GET-shaped request manually,
+/// judging every redirect target before following it:
+/// ureq's internal following would re-aim a public read at
+/// a private address with no judgement. At most five hops,
+/// http/https only, a refused target is an error.
+fn get_following_redirects(
+    agent: &ureq::Agent,
+    url: &str,
+    range_from: Option<u64>,
+    stream_timeouts: Option<(std::time::Duration, std::time::Duration)>,
+) -> Result<(ureq::http::Response<ureq::Body>, bool), HttpError> {
+    let mut current = url.to_string();
+    let mut redirected = false;
+    for _ in 0..=5 {
+        let mut request = agent.get(&current).header("User-Agent", USER_AGENT);
+        if let Some(from) = range_from {
+            request = request.header("Range", format!("bytes={from}-"));
+        }
+        let mut config = request
+            .config()
+            .max_redirects(0)
+            .http_status_as_error(false);
+        if let Some((global, per_read)) = stream_timeouts {
+            config = config
+                .timeout_global(Some(global))
+                .timeout_per_read(Some(per_read));
+        }
+        let response = config.build().call().map_err(map_ureq_error)?;
+        if !response.status().is_redirection() {
+            return Ok((response, redirected));
+        }
+        let Some(location) = response
+            .headers()
+            .get("location")
+            .and_then(|value| value.to_str().ok())
+        else {
+            return Ok((response, redirected));
+        };
+        let base = url::Url::parse(&current)
+            .map_err(|e| HttpError::Other(format!("unparsable request URL: {e}")))?;
+        let target = base
+            .join(location)
+            .map_err(|e| HttpError::Other(format!("unparsable redirect target: {e}")))?;
+        if !matches!(target.scheme(), "http" | "https") || redirect_target_refused(url, &target) {
+            return Err(HttpError::Other(
+                "refusing redirect to a private or non-http target".to_string(),
+            ));
+        }
+        redirected = true;
+        current = target.to_string();
+    }
+    Err(HttpError::Other("too many redirects".to_string()))
+}
+
 fn public_pypi(url: &str) -> bool {
     // The origin (scheme, host, port) and the no-userinfo /
     // no-query / no-fragment policy come from the `url` crate:
@@ -1264,21 +1405,15 @@ impl UreqClient {
     fn get_pypi(&self, url: &str, max_bytes: usize) -> Result<String, HttpError> {
         self.stats.lock().unwrap().requests += 1;
         let request = || self.agent.get(url).header("User-Agent", USER_AGENT);
-        let unconditional = || {
-            request()
-                .config()
-                .save_redirect_history(true)
-                .http_status_as_error(false)
-                .build()
-                .call()
-                .map_err(map_ureq_error)
-        };
+        // Redirects judged like every unauthenticated read:
+        // a public PyPI URL must not re-aim inside.
+        let unconditional = || get_following_redirects(&self.agent, url, None, None);
         let cached = self.pypi.lock().unwrap().remove(url);
         // A conditional 2xx replaces the cached body, but only once
         // that body has been read — counting at the match arm below
         // would also count a 200 whose body never arrives.
         let mut stale_pending = false;
-        let mut response = if let Some(entry) = cached {
+        let (mut response, redirected) = if let Some(entry) = cached {
             // ureq forwards custom headers across redirects. Restart bare instead.
             match request()
                 .header(entry.header, entry.validator.as_str())
@@ -1315,7 +1450,7 @@ impl UreqClient {
                 }
                 Ok(r) => {
                     stale_pending = true;
-                    r
+                    (r, false)
                 }
                 Err(e) => return Err(map_ureq_error(e)),
             }
@@ -1342,8 +1477,8 @@ impl UreqClient {
             self.stats.lock().unwrap().stale += 1;
         }
         if response.status() == 200
+            && !redirected
             && body.len() <= 128 * 1024
-            && response.get_redirect_history().is_none_or(|h| h.len() == 1)
             && fixed_variant(response.headers())
             && storable(response.headers())
             && let Some((header, value)) = validator(response.headers())
@@ -1385,15 +1520,7 @@ impl HttpClient for UreqClient {
         if public_pypi(url) {
             return self.get_pypi(url, DEFAULT_BODY_LIMIT);
         }
-        let resp = self
-            .agent
-            .get(url)
-            .header("User-Agent", USER_AGENT)
-            .config()
-            .http_status_as_error(false)
-            .build()
-            .call()
-            .map_err(map_ureq_error)?;
+        let (resp, _) = get_following_redirects(&self.agent, url, None, None)?;
         public_body(resp, None)
     }
 
@@ -1408,19 +1535,12 @@ impl HttpClient for UreqClient {
         // a bounded collector read, not a streamed transfer, so it
         // does not take the stream budget. The cap counts decoded
         // bytes and a body past it errors instead of truncating.
-        let resp = self
-            .agent
-            .get(url)
-            .header("User-Agent", USER_AGENT)
-            .config()
-            .http_status_as_error(false)
-            .build()
-            .call()
-            .map_err(map_ureq_error)?;
+        let (resp, _) = get_following_redirects(&self.agent, url, None, None)?;
         public_body(resp, Some(max_bytes))
     }
 
     fn get_keyed(&self, url: &str) -> Result<String, HttpError> {
+        refuse_credential_url(url)?;
         // The credential travels in the URL query: refuse
         // redirects like the header-credentialed paths, so a
         // 3xx can never carry the request (or a Location
@@ -1439,24 +1559,20 @@ impl HttpClient for UreqClient {
     }
 
     fn get_stream(&self, url: &str, range_from: Option<u64>) -> Result<StreamedGet, HttpError> {
-        let mut request = self.agent.get(url).header("User-Agent", USER_AGENT);
-        if let Some(from) = range_from {
-            request = request.header("Range", format!("bytes={from}-"));
-        }
         // Streams carry their own timeouts, not the agent's 30 s
         // global deadline: a multi-GB dump transfer runs far past
         // it, so this request replaces it with the stream transfer
         // budget, and each transport read is bounded by the stall
         // cap — a slow progressing body completes, a stalled one
         // fails as a timeout instead of hanging the sweep.
-        let mut response = request
-            .config()
-            .timeout_global(Some(self.stream_transfer_budget))
-            .timeout_per_read(Some(self.stream_stall_cap))
-            .http_status_as_error(false)
-            .build()
-            .call()
-            .map_err(map_ureq_error)?;
+        // Redirects are followed manually so a public dump URL
+        // cannot be re-aimed at a private address.
+        let (mut response, _) = get_following_redirects(
+            &self.agent,
+            url,
+            range_from,
+            Some((self.stream_transfer_budget, self.stream_stall_cap)),
+        )?;
         if !response.status().is_success() {
             return Err(map_error_response(&mut response, false));
         }
@@ -1468,6 +1584,7 @@ impl HttpClient for UreqClient {
     }
 
     fn get_auth(&self, url: &str, username: &str, password: &str) -> Result<String, HttpError> {
+        refuse_credential_url(url)?;
         let resp = self
             .agent
             .get(url)
@@ -1485,6 +1602,7 @@ impl HttpClient for UreqClient {
     }
 
     fn get_bearer(&self, url: &str, token: &str) -> Result<String, HttpError> {
+        refuse_credential_url(url)?;
         let resp = self
             .agent
             .get(url)
@@ -1500,6 +1618,7 @@ impl HttpClient for UreqClient {
     }
 
     fn get_header(&self, url: &str, name: &str, value: &str) -> Result<String, HttpError> {
+        refuse_credential_url(url)?;
         let resp = self
             .agent
             .get(url)
@@ -1535,6 +1654,7 @@ impl HttpClient for UreqClient {
         // a rate-limit signal maps to a rate limit, never an auth
         // rejection.
         if auth.is_some() {
+            refuse_credential_url(url)?;
             let resp = req
                 .config()
                 .max_redirects(0)
@@ -1544,8 +1664,12 @@ impl HttpClient for UreqClient {
                 .map_err(map_ureq_auth_error)?;
             return credentialed_body(resp);
         }
+        // Unauthenticated POSTs do not follow redirects:
+        // following one could re-aim the send at a private
+        // address, and no caller relies on a POST redirect.
         let resp = req
             .config()
+            .max_redirects(0)
             .http_status_as_error(false)
             .build()
             .send(body)
@@ -1554,6 +1678,7 @@ impl HttpClient for UreqClient {
     }
 
     fn post_json(&self, url: &str, body: &str) -> Result<String, HttpError> {
+        refuse_credential_url(url)?;
         // The webhook secret travels in the URL path: refuse
         // redirects, so the send can never be re-aimed at
         // another host. The caller validates the URL is
@@ -1574,6 +1699,7 @@ impl HttpClient for UreqClient {
     }
 
     fn post_json_bearer(&self, url: &str, body: &str, token: &str) -> Result<String, HttpError> {
+        refuse_credential_url(url)?;
         // A credentialed send refuses redirects, like the
         // credentialed GETs: ureq forwards custom headers across
         // redirects, so following one would deliver the token to
@@ -2435,6 +2561,7 @@ impl HttpClient for DefaultCappedHttpClient {
 #[cfg(any(test, feature = "test-support"))]
 impl HttpClient for FakeHttpClient {
     fn post_json(&self, url: &str, body: &str) -> Result<String, HttpError> {
+        refuse_credential_url(url)?;
         // The JSON path is recorded apart from `post`: a send that
         // regresses to the XML `post` (which the real client sends
         // as `application/xml`, rejected by webhooks) must not pass
@@ -2452,6 +2579,7 @@ impl HttpClient for FakeHttpClient {
     }
 
     fn post_json_bearer(&self, url: &str, body: &str, token: &str) -> Result<String, HttpError> {
+        refuse_credential_url(url)?;
         // Only the (url, body) pair is recorded, never the token.
         // The status mapping is the credentialed one with the
         // freshcrab 403 rule, like the real client.
@@ -2468,6 +2596,7 @@ impl HttpClient for FakeHttpClient {
     }
 
     fn get_keyed(&self, url: &str) -> Result<String, HttpError> {
+        refuse_credential_url(url)?;
         self.stall_if_stalled(url);
         self.gets.lock().unwrap().push(url.to_string());
         self.check_header_required(url, None)?;
@@ -2556,11 +2685,13 @@ impl HttpClient for FakeHttpClient {
     }
 
     fn get_auth(&self, url: &str, username: &str, password: &str) -> Result<String, HttpError> {
+        refuse_credential_url(url)?;
         let _ = (username, password);
         self.get_authed_canned(url, true)
     }
 
     fn get_bearer(&self, url: &str, token: &str) -> Result<String, HttpError> {
+        refuse_credential_url(url)?;
         // Only the URL is recorded, never the token: the token is a
         // credential, and a recorded token would leak into test
         // output on a failure. The canned status mapping is the
@@ -2573,6 +2704,7 @@ impl HttpClient for FakeHttpClient {
     }
 
     fn get_header(&self, url: &str, name: &str, value: &str) -> Result<String, HttpError> {
+        refuse_credential_url(url)?;
         // Only the (url, header name) pair is recorded, never the
         // value: the value is a credential. The canned status
         // mapping is the credentialed one, like `get_auth`.
@@ -2597,6 +2729,9 @@ impl HttpClient for FakeHttpClient {
     }
 
     fn post(&self, url: &str, body: &str, auth: Option<(&str, &str)>) -> Result<String, HttpError> {
+        if auth.is_some() {
+            refuse_credential_url(url)?;
+        }
         self.post_canned(url, body, auth.is_some(), true)
     }
 }

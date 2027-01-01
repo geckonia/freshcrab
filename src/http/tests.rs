@@ -3545,3 +3545,57 @@ fn geectl_impl_signature_authenticates_like_basic() {
     );
     assert_eq!(http.posted_auth(), vec![true]);
 }
+
+#[test]
+fn credential_url_requires_https_or_loopback() {
+    assert!(credential_url_allowed("https://api.example/x"));
+    assert!(credential_url_allowed("http://127.0.0.1:8080/x"));
+    assert!(credential_url_allowed("http://localhost/x"));
+    assert!(credential_url_allowed("http://[::1]/x"));
+    assert!(!credential_url_allowed("http://foo.localhost/x"));
+    assert!(!credential_url_allowed("http://api.example/x"));
+    assert!(!credential_url_allowed("http://192.168.1.1/x"));
+    assert!(!credential_url_allowed("ftp://api.example/x"));
+    assert!(!credential_url_allowed("not a url"));
+}
+
+#[test]
+fn redirect_to_private_target_refused() {
+    let initial = "https://example.com/dump";
+    for target in [
+        "http://127.0.0.1/admin",
+        "http://10.0.0.5/",
+        "http://192.168.1.1/",
+        "http://169.254.169.254/latest",
+        "http://[::1]/",
+        "http://localhost/admin",
+        "http://localhost./admin",
+        "http://foo.localhost/admin",
+        "http://[::ffff:127.0.0.1]/admin",
+        "http://[::ffff:169.254.169.254]/latest",
+    ] {
+        assert!(
+            redirect_target_refused(initial, &url::Url::parse(target).unwrap()),
+            "{target}"
+        );
+    }
+    assert!(!redirect_target_refused(
+        initial,
+        &url::Url::parse("https://cdn.example.net/dump").unwrap()
+    ));
+    // The host the caller named stays reachable.
+    assert!(!redirect_target_refused(
+        "http://127.0.0.1:8080/x",
+        &url::Url::parse("http://127.0.0.1:8080/y").unwrap()
+    ));
+    // Same host, different service: another port or a scheme
+    // downgrade refuses.
+    assert!(redirect_target_refused(
+        "http://127.0.0.1:8080/x",
+        &url::Url::parse("http://127.0.0.1:2375/version").unwrap()
+    ));
+    assert!(redirect_target_refused(
+        "https://127.0.0.1/x",
+        &url::Url::parse("http://127.0.0.1/y").unwrap()
+    ));
+}

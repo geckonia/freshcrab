@@ -160,8 +160,11 @@ podman run --rm --network host --entrypoint freshcrab-ui freshcrab \
 
 On a bridge network instead, set `api_bind: 0.0.0.0` in the
 daemon config, run the UI with `--bind 0.0.0.0` and a
-`--daemon-url` naming the daemon container, and publish only
-the dashboard port (`-p 127.0.0.1:8080:8080`). A
+`--daemon-url` naming the daemon container, publish only
+the dashboard port (`-p 127.0.0.1:8080:8080`), and set the
+same `FRESHCRAB_API_TOKEN` in both processes: daemon reads
+and mutations from a non-loopback peer require that token,
+so a bridge neighbour cannot read the queue directly. A
 non-loopback dashboard bind requires a UI password and
 refuses to start without one: generate an argon2id hash with
 `printf %s "$PASSWORD" | freshcrab-ui --hash-password`
@@ -1979,7 +1982,7 @@ container port (`FRESHCRAB_UI_LOOPBACK_PEERS`, or the
 compose UI's `--discover-loopback-peers` default-route
 discovery; only container-bridge-shaped peers attest, a
 192.168 host-LAN gateway needs
-`FRESHCRAB_UI_LOOPBACK_DISCOVERY_ACK=1` (the shipped compose networks pin 172.31.89.0/24 and 172.31.90.0/24; the silent shapes are those two /24s, the docker default bridge 172.17.0.0/16, and the podman default 10.88.0.0/16 — overriding the compose subnets into one of those shapes attests without the ack, any other shape needs the ack or pinned peers, and a subnet collision on the host is resolved by overriding both networks together; with the ack, discovery attests gateway and own address on every default route — private/link-local IPv4, ULA/link-local IPv6 — and public addresses never attest), and each
+`FRESHCRAB_UI_LOOPBACK_DISCOVERY_ACK=1` (the shipped compose networks pin 172.31.89.0/24 and 172.31.90.0/24; the silent shapes are only those two /24s — every other shape, including the docker default bridge 172.17.0.0/16 and the podman default 10.88.0.0/16, needs the ack or pinned peers, and a subnet collision on the host is resolved by overriding both networks together; with the ack, discovery attests gateway and own address on every default route — private/link-local IPv4, ULA/link-local IPv6 — and public addresses never attest), and each
 candidate logs its interface and metric) — with a local `Host` (`localhost`, `127.0.0.1`
 or `[::1]`, with optional port) and no forwarded headers: a DNS-rebound
 site reaching loopback under its own name is refused, and a reverse

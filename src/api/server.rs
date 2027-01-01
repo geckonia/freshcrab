@@ -2959,7 +2959,7 @@ pub(crate) fn origin_null_read_path(path: &str) -> bool {
 /// Browser reads: a loopback (or unknown) peer carrying browser
 /// headers must name this loopback UI, or a DNS-rebound site
 /// reads state through the victim's browser. A non-loopback
-/// peer keeps the unauthenticated LAN/bridge read behaviour,
+/// peer is judged by the daemon-token read gate instead,
 /// and a headerless client (CLI, the UI's daemon fetch) passes.
 pub(crate) fn read_origin_allowed(
     host: Option<&str>,

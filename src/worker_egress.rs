@@ -1290,7 +1290,7 @@ impl PumpStream for UnixStream {
     }
     fn set_pump_timeouts(&self) {
         let _ = self.set_read_timeout(Some(PUMP_POLL));
-        let _ = self.set_write_timeout(Some(IDLE_TIMEOUT));
+        let _ = self.set_write_timeout(Some(PUMP_POLL));
     }
     fn try_clone_stream(&self) -> std::io::Result<Self> {
         self.try_clone()
@@ -1303,7 +1303,7 @@ impl PumpStream for TcpStream {
     }
     fn set_pump_timeouts(&self) {
         let _ = self.set_read_timeout(Some(PUMP_POLL));
-        let _ = self.set_write_timeout(Some(IDLE_TIMEOUT));
+        let _ = self.set_write_timeout(Some(PUMP_POLL));
     }
     fn try_clone_stream(&self) -> std::io::Result<Self> {
         self.try_clone()
@@ -1320,6 +1320,39 @@ impl PumpStream for TcpStream {
 /// first malformed framing byte — and half-closes upstream:
 /// anything pipelined past the body is dropped, never
 /// forwarded to the judged address.
+/// Write one chunk in bounded slices, re-judging the stop
+/// flag and deadline between them: a chunk blocked in a
+/// single `write_all` could otherwise land whole after
+/// either fired. The write timeout is the poll cadence;
+/// bytes already accepted by the peer before the stop are
+/// the peer's, the remainder is dropped.
+fn write_bounded<W: PumpStream>(
+    to: &mut W,
+    mut bytes: &[u8],
+    stop: &AtomicBool,
+    deadline: Instant,
+) -> bool {
+    while !bytes.is_empty() {
+        if stop.load(Ordering::SeqCst) || Instant::now() >= deadline {
+            return false;
+        }
+        match to.write(bytes) {
+            Ok(0) => return false,
+            Ok(written) => bytes = &bytes[written..],
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 fn pump_direction<R: PumpStream, W: PumpStream>(
     mut from: R,
     mut to: W,
@@ -1368,13 +1401,15 @@ fn pump_direction<R: PumpStream, W: PumpStream>(
                 let ok = match &mut limiter {
                     Some(limiter) => {
                         let (forwarded, ok) = limiter.feed(&buf[..read]);
-                        if !forwarded.is_empty() && to.write_all(&forwarded).is_err() {
+                        if !forwarded.is_empty()
+                            && !write_bounded(&mut to, &forwarded, stop, deadline)
+                        {
                             break;
                         }
                         ok
                     }
                     None => {
-                        if to.write_all(&buf[..read]).is_err() {
+                        if !write_bounded(&mut to, &buf[..read], stop, deadline) {
                             break;
                         }
                         true
@@ -1467,9 +1502,11 @@ fn pump_both<C: PumpStream, U: PumpStream>(
         let written = match &mut limiter {
             Some(limiter) => {
                 let (forwarded, ok) = limiter.feed(initial);
-                (forwarded.is_empty() || upstream_write.write_all(&forwarded).is_ok()) && ok
+                (forwarded.is_empty()
+                    || write_bounded(&mut upstream_write, &forwarded, stop, deadline))
+                    && ok
             }
-            None => upstream_write.write_all(initial).is_ok(),
+            None => write_bounded(&mut upstream_write, initial, stop, deadline),
         };
         if !written {
             upstream_write.shutdown_write();

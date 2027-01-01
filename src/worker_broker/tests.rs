@@ -1760,3 +1760,18 @@ fn executor_commit_binds_scmsync_shapes() {
     let err = execute_broker(&mut ops, &scope(), &http, &commit).unwrap_err();
     assert!(err.contains("pins commit"), "{err}");
 }
+
+#[test]
+fn empty_broker_token_refuses_serve_and_call() {
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let err = call_at(&dir.path().join("sock"), "", &BrokerOp::Checkout).unwrap_err();
+    assert!(err.contains("empty"), "{err}");
+    // The config allowlist judges alone, before open_for.
+    let entries = vec![(
+        "filter.evil.clean".to_string(),
+        "touch /tmp/pwned".to_string(),
+    )];
+    assert!(verify_git_config_allowlist(&entries).is_err());
+    let entries = vec![("core.bare".to_string(), "false".to_string())];
+    assert!(verify_git_config_allowlist(&entries).is_ok());
+}

@@ -3408,8 +3408,8 @@ pub fn activity_stats(
 /// optional (disable it explicitly with `api_port: 0`). The
 /// bind is parsed as an IP literal (config load already
 /// rejects non-IP binds; this parse is the defence for any
-/// other caller), and a non-loopback bind warns loudly: the
-/// API has no authentication for reads.
+/// other caller), and a non-loopback bind warns loudly:
+/// reads and mutations then require the daemon token.
 pub(crate) fn spawn_api_server(
     state: Arc<ApiState>,
     bind: &str,
@@ -3423,7 +3423,7 @@ pub(crate) fn spawn_api_server(
     let listener = TcpListener::bind(addr)?;
     if !ip_is_loopback(ip) {
         eprintln!(
-            "freshcrab-api: WARNING: listening on {addr}, which is not loopback — there is no authentication, so anyone who can reach it can read the queue"
+            "freshcrab-api: WARNING: listening on {addr}, which is not loopback — reads and mutations require the daemon token (FRESHCRAB_API_TOKEN) from non-loopback peers"
         );
     }
     eprintln!("freshcrab-api: listening on {addr}");
