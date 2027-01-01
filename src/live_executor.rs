@@ -136,6 +136,14 @@ const WORKDIR_WATCHDOG_MAX_UNPROVABLE_SCANS: usize = 3;
 /// agent stopped must not wedge the watchdog thread past
 /// a couple of poll intervals.
 const WORKDIR_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// The bound on one podman client operation (inspect, kill,
+/// remove, logs, run): a wedged podman must not wedge the
+/// daemon cycle or the watchdog thread behind it.
+const PODMAN_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Grace for pipe readers after the child exits or is killed:
+/// a grandchild holding the pipe open must not extend the
+/// operation past its bound.
+const PIPE_READER_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The brief file name inside the per-run workdir.
 pub const BRIEF_FILE: &str = "brief.md";
@@ -967,6 +975,97 @@ fn podman_binary_available_from(path: Option<&std::ffi::OsStr>) -> bool {
     })
 }
 
+
+/// Run a command to completion under a time bound, capturing
+/// stdout and stderr: on expiry the child is killed and the
+/// pipe readers are given a short grace before being detached,
+/// so a grandchild holding a pipe cannot extend the bound.
+/// `what` names the operation in the timeout error.
+#[derive(Debug)]
+pub(crate) struct BoundedRunError {
+    pub message: String,
+    /// False only when the child never started.
+    pub started: bool,
+}
+
+fn run_bounded_output(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+    what: &str,
+) -> Result<std::process::Output, BoundedRunError> {
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| BoundedRunError {
+            message: format!("cannot run {what} (failed to start: {e})"),
+            started: false,
+        })?;
+    fn spawn_reader(
+        pipe: Option<impl std::io::Read + Send + 'static>,
+    ) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        match pipe {
+            Some(mut pipe) => {
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = pipe.read_to_end(&mut buf);
+                    let _ = tx.send(buf);
+                });
+            }
+            None => {
+                let _ = tx.send(Vec::new());
+            }
+        }
+        rx
+    }
+    let readers = vec![
+        spawn_reader(child.stdout.take()),
+        spawn_reader(child.stderr.take()),
+    ];
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(BoundedRunError {
+                    message: format!("{what} did not finish within {timeout:?}"),
+                    started: true,
+                });
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(BoundedRunError {
+                    message: format!("{what} wait failed: {e}"),
+                    started: true,
+                });
+            }
+        }
+    };
+    let mut captured = readers.into_iter().map(|rx| {
+        rx.recv_timeout(PIPE_READER_GRACE)
+            .unwrap_or_default()
+    });
+    Ok(std::process::Output {
+        status,
+        stdout: captured.next().unwrap_or_default(),
+        stderr: captured.next().unwrap_or_default(),
+    })
+}
+
+/// One bounded podman client operation.
+fn podman_output(args: &[&str], what: &str) -> Result<std::process::Output, String> {
+    run_bounded_output(podman_command().args(args), PODMAN_OP_TIMEOUT, what)
+        .map_err(|e| e.message)
+}
+
 /// Whether a podman failure means the container is gone,
 /// rather than podman itself failing. Podman reports a missing
 /// container as `no such container` (`podman kill`) or `no such
@@ -987,15 +1086,15 @@ pub struct PodmanInspector;
 
 impl ContainerInspector for PodmanInspector {
     fn inspect_identity(&self, container_id: &str) -> Result<Option<ContainerIdentity>, String> {
-        let output = podman_command()
-            .args([
+        let output = podman_output(
+            &[
                 "inspect",
                 "--format",
                 "{{.Id}} {{.State.Running}} {{.State.ExitCode}}",
                 container_id,
-            ])
-            .output()
-            .map_err(|e| format!("cannot run podman inspect (failed to start: {e})"))?;
+            ],
+            "podman inspect",
+        )?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             if reports_missing_container(&stderr) {
@@ -1011,15 +1110,15 @@ impl ContainerInspector for PodmanInspector {
     }
 
     fn inspect(&self, container_id: &str) -> Result<ContainerState, String> {
-        let output = podman_command()
-            .args([
+        let output = podman_output(
+            &[
                 "inspect",
                 "--format",
                 "{{.State.Running}} {{.State.ExitCode}}",
                 container_id,
-            ])
-            .output()
-            .map_err(|e| format!("cannot run podman inspect (failed to start: {e})"))?;
+            ],
+            "podman inspect",
+        )?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             if reports_missing_container(&stderr) {
@@ -1035,10 +1134,7 @@ impl ContainerInspector for PodmanInspector {
     }
 
     fn log_tail(&self, container_id: &str) -> Result<String, String> {
-        let output = podman_command()
-            .args(["logs", "--tail", "20", container_id])
-            .output()
-            .map_err(|e| format!("cannot run podman logs (failed to start: {e})"))?;
+        let output = podman_output(&["logs", "--tail", "20", container_id], "podman logs")?;
         if !output.status.success() {
             return Err(format!(
                 "podman logs failed ({}): {}",
@@ -1060,10 +1156,7 @@ impl ContainerInspector for PodmanInspector {
     }
 
     fn remove(&self, container_id: &str) -> Result<(), String> {
-        let output = podman_command()
-            .args(["rm", "--force", container_id])
-            .output()
-            .map_err(|e| format!("cannot run podman rm (failed to start: {e})"))?;
+        let output = podman_output(&["rm", "--force", container_id], "podman rm")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             if reports_missing_container(&stderr) {
@@ -1098,10 +1191,7 @@ fn podman_kill(container_id: &str, force: bool) -> Result<(), String> {
         args.extend(["--signal", "KILL"]);
     }
     args.push(container_id);
-    let output = podman_command()
-        .args(&args)
-        .output()
-        .map_err(|e| format!("cannot run podman kill (failed to start: {e})"))?;
+    let output = podman_output(&args, "podman kill")?;
     if !output.status.success() {
         return Err(format!(
             "podman kill failed ({}): {}",
@@ -1152,9 +1242,34 @@ pub fn stop_orphan_container(
     let mut stopped = true;
     for target in &targets {
         let target_stopped = match inspector.inspect(target) {
-            Ok(ContainerState::Gone | ContainerState::Exited { .. }) => true,
+            Ok(ContainerState::Gone) => true,
+            Ok(ContainerState::Exited { .. }) => remove_exited_orphan(inspector, target, run_id),
             Ok(ContainerState::Running) => match inspector.kill_force(target) {
-                Ok(()) => true,
+                Ok(()) => {
+                    // A kill that reports success is not proof
+                    // the container stopped: re-inspect, and
+                    // only a gone or exited (then removed)
+                    // container confirms.
+                    match inspector.inspect(target) {
+                        Ok(ContainerState::Gone) => true,
+                        Ok(ContainerState::Exited { .. }) => {
+                            remove_exited_orphan(inspector, target, run_id)
+                        }
+                        Ok(ContainerState::Running) => {
+                            eprintln!(
+                                "orphan worker container {target} for run {run_id} still running after kill"
+                            );
+                            false
+                        }
+                        Err(e) if reports_missing_container(&e) => true,
+                        Err(e) => {
+                            eprintln!(
+                                "cannot confirm orphan worker container {target} for run {run_id} stopped: {e}"
+                            );
+                            false
+                        }
+                    }
+                }
                 Err(e) if reports_missing_container(&e) => true,
                 Err(e) => {
                     eprintln!(
@@ -1173,6 +1288,26 @@ pub fn stop_orphan_container(
         stopped &= target_stopped;
     }
     stopped
+}
+
+/// Remove an exited orphan container so it does not stand
+/// forever: confirmed only when the removal lands or the
+/// container is already gone.
+fn remove_exited_orphan(
+    inspector: &dyn ContainerInspector,
+    target: &str,
+    run_id: &str,
+) -> bool {
+    match inspector.remove(target) {
+        Ok(()) => true,
+        Err(e) if reports_missing_container(&e) => true,
+        Err(e) => {
+            eprintln!(
+                "cannot remove exited orphan worker container {target} for run {run_id}: {e}"
+            );
+            false
+        }
+    }
 }
 
 /// Stop a spawn's possible container through the production
@@ -1909,12 +2044,14 @@ impl ContainerSpawner for PodmanSpawner {
                 command.env(name, value);
             }
         }
-        let child = command.spawn().map_err(|e| {
-            SpawnError::NotLaunched(format!("cannot run podman (failed to start: {e})"))
-        })?;
-        let output = child
-            .wait_with_output()
-            .map_err(|e| SpawnError::Uncertain(format!("cannot wait for podman run: {e}")))?;
+        let output = run_bounded_output(&mut command, PODMAN_OP_TIMEOUT, "podman run")
+            .map_err(|e| {
+                if e.started {
+                    SpawnError::Uncertain(e.message)
+                } else {
+                    SpawnError::NotLaunched(e.message)
+                }
+            })?;
         if !output.status.success() {
             return Err(SpawnError::Uncertain(format!(
                 "podman run failed ({}): {}",
@@ -1990,10 +2127,8 @@ impl ContainerSpawner for PodmanSpawner {
 }
 
 fn podman_kill_via_argv(argv: Vec<String>) -> Result<(), String> {
-    let output = podman_command()
-        .args(argv)
-        .output()
-        .map_err(|e| format!("cannot run podman (failed to start: {e})"))?;
+    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let output = podman_output(&argv, "podman kill")?;
     if !output.status.success() {
         return Err(format!(
             "podman kill failed ({}): {}",
@@ -2036,60 +2171,117 @@ pub(crate) fn measure_workdir(
     ceiling_bytes: u64,
     max_entries: u64,
 ) -> Result<WorkdirUsage, String> {
-    use std::os::unix::fs::MetadataExt;
+    #[cfg(unix)]
+    {
+        measure_workdir_unix(workdir, ceiling_bytes, max_entries)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (workdir, ceiling_bytes, max_entries);
+        Err("workdir measurement is unavailable on this platform".to_string())
+    }
+}
+
+/// The fd-anchored walk: the root opens with `O_NOFOLLOW`
+/// (a symlinked root refuses instead of walking its target)
+/// and every subdirectory opens below its parent's held fd
+/// the same way, so a directory swapped for a symlink after
+/// its metadata check is never descended into — the swap
+/// itself fails closed. Entries are stat'ed below the held
+/// parent fd without following links.
+#[cfg(unix)]
+fn measure_workdir_unix(
+    workdir: &Path,
+    ceiling_bytes: u64,
+    max_entries: u64,
+) -> Result<WorkdirUsage, String> {
+    use rustix::fd::AsFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+    let root = match rustix::fs::open(
+        workdir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(root) => root,
+        Err(e) if e == rustix::io::Errno::NOENT => return Ok(WorkdirUsage::default()),
+        Err(e) => {
+            return Err(format!(
+                "workdir {} cannot prove itself under the disk ceiling: {e}",
+                workdir.display()
+            ));
+        }
+    };
     let mut usage = WorkdirUsage::default();
-    let mut stack: Vec<PathBuf> = vec![workdir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let read = match std::fs::read_dir(&dir) {
-            Ok(read) => read,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+    let mut stack: Vec<(rustix::fd::OwnedFd, std::path::PathBuf)> =
+        vec![(root, workdir.to_path_buf())];
+    while let Some((dir, dir_path)) = stack.pop() {
+        let mut entries = match rustix::fs::Dir::read_from(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e == rustix::io::Errno::NOENT => continue,
             Err(e) => {
                 return Err(format!(
                     "workdir subtree {} cannot prove itself under the disk ceiling: {e}",
-                    dir.display()
+                    dir_path.display()
                 ));
             }
         };
-        for entry in read {
+        for entry in entries.by_ref() {
             let entry = match entry {
                 Ok(entry) => entry,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if e == rustix::io::Errno::NOENT => continue,
                 Err(e) => {
                     return Err(format!(
                         "workdir subtree {} cannot prove itself under the disk ceiling: {e}",
-                        dir.display()
+                        dir_path.display()
                     ));
                 }
             };
+            let name = entry.file_name();
+            if name.to_bytes() == b"." || name.to_bytes() == b".." {
+                continue;
+            }
             usage.entries += 1;
             if usage.entries > max_entries {
                 return Err(format!(
                     "workdir holds over {max_entries} entries, past the entry ceiling"
                 ));
             }
-            let meta = match entry.metadata() {
-                Ok(meta) => meta,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            let entry_path = dir_path.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+            let stat = match rustix::fs::statat(&dir.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(e) if e == rustix::io::Errno::NOENT => continue,
                 Err(e) => {
                     return Err(format!(
                         "workdir entry {} cannot prove itself under the disk ceiling: {e}",
-                        entry.path().display()
+                        entry_path.display()
                     ));
                 }
             };
-            // `DirEntry::metadata` does not traverse symlinks:
-            // a link counts its own blocks and is never
-            // descended into.
             usage.bytes = usage
                 .bytes
-                .saturating_add(meta.blocks().saturating_mul(512));
+                .saturating_add((stat.st_blocks.max(0) as u64).saturating_mul(512));
             if usage.bytes > ceiling_bytes {
                 return Err(format!(
                     "workdir holds over {ceiling_bytes} allocated bytes, past the disk ceiling"
                 ));
             }
-            if meta.is_dir() {
-                stack.push(entry.path());
+            if FileType::from_raw_mode(stat.st_mode).is_dir() {
+                match rustix::fs::openat(
+                    &dir.as_fd(),
+                    name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(child) => stack.push((child, entry_path)),
+                    Err(e) if e == rustix::io::Errno::NOENT => continue,
+                    Err(e) => {
+                        return Err(format!(
+                            "workdir subtree {} cannot prove itself under the disk ceiling: {e}",
+                            entry_path.display()
+                        ));
+                    }
+                }
             }
         }
     }
@@ -2151,15 +2343,32 @@ for proc in /proc/[0-9]*; do
   fi
   for fd in "$proc"/fd/*; do
     [ -L "$fd" ] || continue
-    target=$(readlink "$fd" 2>/dev/null) || continue
+    target=$(readlink "$fd" 2>/dev/null) || {
+      # A vanished fd is a closed file; a standing fd the
+      # scan cannot read is unprovable, never skipped.
+      [ -L "$fd" ] && unprovable
+      continue
+    }
     case "$target" in
       *" (deleted)") ;;
       *) continue ;;
     esac
     set -- $(stat -L -c '%d %i %b %h' "$fd" 2>/dev/null)
-    [ $# -eq 4 ] || continue
+    if [ $# -ne 4 ]; then
+      [ -L "$fd" ] && unprovable
+      continue
+    fi
     emit F "$1" "$2" "$3" "$4"
   done
+  if [ -d "$proc" ] && [ ! -r "$proc/fd" ]; then
+    unprovable
+  fi
+  # Probe the maps open in a subshell first: a redirect
+  # failure on the loop itself would silently scan nothing.
+  if ! (exec 3<"$proc/maps") 2>/dev/null; then
+    [ -d "$proc" ] && unprovable
+    continue
+  fi
   while read -r addr perms offset dev ino path; do
     case "$path" in
       *" (deleted)") ;;
@@ -2167,6 +2376,9 @@ for proc in /proc/[0-9]*; do
     esac
     emit M "${dev%%:*}" "${dev##*:}" "$ino"
   done <"$proc/maps" 2>/dev/null
+  if [ -d "$proc" ] && [ ! -r "$proc/maps" ]; then
+    unprovable
+  fi
 done
 echo END
 "#;
@@ -2210,7 +2422,8 @@ fn run_deleted_workdir_scan(container_id: &str, max_lines: u64) -> Result<String
     // One scanner line is well under 64 bytes; the byte cap
     // is the line cap at that width, plus the markers.
     let byte_cap = max_lines.saturating_add(2).saturating_mul(64);
-    let reader = std::thread::spawn(move || {
+    let (reader_tx, reader_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut report = Vec::new();
         let read = stdout.by_ref().take(byte_cap + 1).read_to_end(&mut report);
         let read = match read {
@@ -2219,8 +2432,18 @@ fn run_deleted_workdir_scan(container_id: &str, max_lines: u64) -> Result<String
             }
             other => other,
         };
-        (read, report)
+        let _ = reader_tx.send((read, report));
     });
+    // The reader join is bounded like the wait: a grandchild
+    // holding the pipe past the child's exit must not wedge
+    // the watchdog. On expiry the reader detaches and the
+    // scan reads as a failure.
+    let join_reader = |rx: &std::sync::mpsc::Receiver<(
+        std::io::Result<usize>,
+        Vec<u8>,
+    )>| {
+        rx.recv_timeout(PIPE_READER_GRACE).ok()
+    };
     let deadline = std::time::Instant::now() + WORKDIR_SCAN_TIMEOUT;
     let status = loop {
         match child.try_wait() {
@@ -2231,7 +2454,7 @@ fn run_deleted_workdir_scan(container_id: &str, max_lines: u64) -> Result<String
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = reader.join();
+                let _ = join_reader(&reader_rx);
                 return Err(format!(
                     "deleted-workdir scan did not finish within {WORKDIR_SCAN_TIMEOUT:?}"
                 ));
@@ -2239,14 +2462,13 @@ fn run_deleted_workdir_scan(container_id: &str, max_lines: u64) -> Result<String
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = reader.join();
+                let _ = join_reader(&reader_rx);
                 return Err(format!("deleted-workdir scan wait failed: {e}"));
             }
         }
     };
-    let (read, report) = reader
-        .join()
-        .map_err(|_| "deleted-workdir scan reader failed".to_string())?;
+    let (read, report) = join_reader(&reader_rx)
+        .ok_or_else(|| "deleted-workdir scan reader did not finish".to_string())?;
     read.map_err(|e| format!("cannot read deleted-workdir scan: {e}"))?;
     if report.len() as u64 > byte_cap {
         return Err(format!(
