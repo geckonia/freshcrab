@@ -142,29 +142,32 @@ header#top svg { color: var(--signal); vertical-align: -6px; }
    chrome, not the page bg the markup names. */
 header#top svg circle { fill: var(--chrome); }
 header#top :focus-visible { outline-color: var(--focus-chrome); }
-header nav, nav[aria-label="Dashboard"] ol, #summary ol {
+/* Every nav is a tab row: the dashboard tabs, the
+   section navs under them (Queue/System sections), and
+   the status summary. Naming navs as a class, not by
+   aria-label, keeps a new section nav from rendering
+   as a numbered list. */
+header nav, nav ol {
   display: flex; flex-wrap: wrap; gap: 4px 8px;
   align-items: center; list-style: none; margin: 0; padding: 0;
 }
-header nav a, nav[aria-label="Dashboard"] a, #summary a {
+nav a {
   display: inline-flex; align-items: center; gap: 8px;
   min-height: 44px; padding: 6px 10px;
   border: 1px solid transparent; border-radius: 6px;
   background: transparent; text-decoration: none;
 }
-nav[aria-label="Dashboard"] a, #summary a { color: var(--muted); }
-header nav a:hover, nav[aria-label="Dashboard"] a:hover, #summary a:hover {
+nav a { color: var(--muted); }
+nav a:hover {
   color: var(--text); border-color: var(--line);
 }
 header#top nav a:hover { color: var(--chrome-text); border-color: transparent; background: var(--chrome-panel); }
-/* Named at the specificity of the nav/summary link rules
-   above, which a bare [aria-current] selector loses to.
-   Current reads as bold text on panel with a signal edge;
-   the header nav carries no aria-current, so it has no
-   rule here. */
-nav[aria-label="Dashboard"] a[aria-current="page"],
-nav[aria-label="Dashboard"] a[aria-current="true"],
-#summary a[aria-current="page"], #summary a[aria-current="true"],
+/* Named at the specificity of the nav link rules above,
+   which a bare [aria-current] selector loses to. Current
+   reads as bold text on panel with a signal edge; the
+   header nav carries no aria-current, so it has no rule
+   here. */
+nav a[aria-current="page"], nav a[aria-current="true"],
 a[aria-current="page"], a[aria-current="true"] {
   color: var(--text); font-weight: 700;
   background: var(--panel); border-color: var(--line);

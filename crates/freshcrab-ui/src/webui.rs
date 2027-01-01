@@ -796,7 +796,7 @@ fn page_start(title: &str) -> String {
 <script src="{islands}" integrity="{islands_integrity}" defer></script>
 <style>{theme}</style></head>
 <body><header id="top"><nav aria-label="Site"><div>
-<a href="#main">Skip to Content</a> · <a href="/" aria-label="freshcrab dashboard"><strong translate="no">
+<a class="skip" href="#main">Skip to Content</a><a href="/" aria-label="freshcrab dashboard"><strong translate="no">
 <svg width="32" height="26" viewBox="0 0 48 38" aria-hidden="true" fill="currentColor">
 <path d="M12 17C5 19 0 13 3 4l5 6 6-7c3 6 2 10-2 14Zm24 0c7 2 12-4 9-13l-5 6-6-7c-3 6-2 10 2 14Z"/>
 <path d="M13 21 6 20l-4 4m12 2-7 1-3 5m15-3-6 3-1 4m23-15 7-1 4 4m-12 2 7 1 3 5m-15-3 6 3 1 4" stroke="currentColor" fill="none" stroke-width="3" stroke-linecap="round"/>

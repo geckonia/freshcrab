@@ -1014,7 +1014,7 @@ mod tests {
             "form controls must keep the 44px touch-target minimum",
         );
         assert_rule(
-            "header nav a, nav[aria-label=\"Dashboard\"] a, #summary a { display: inline-flex; align-items: center; gap: 8px; min-height: 44px;",
+            "nav a { display: inline-flex; align-items: center; gap: 8px; min-height: 44px;",
             "nav and summary links must keep the 44px touch-target minimum",
         );
         assert_rule(
@@ -1027,13 +1027,13 @@ mod tests {
             "input[type=\"checkbox\"], input[type=\"radio\"] { width: 20px; height: 20px; min-height: 0; padding: 0;",
             "checkbox/radio controls carry no generic input padding",
         );
-        // The Dashboard and summary link rules outrank a bare
-        // [aria-current] selector, so the current-link rule
-        // names those contexts (and the plain spend-period
-        // link) at matching-or-higher specificity.
+        // The nav link rules outrank a bare [aria-current]
+        // selector, so the current-link rule names the nav
+        // context (and the plain spend-period link) at
+        // matching-or-higher specificity.
         for selector in [
-            "nav[aria-label=\"Dashboard\"] a[aria-current=\"page\"]",
-            "#summary a[aria-current=\"true\"]",
+            "nav a[aria-current=\"page\"]",
+            "nav a[aria-current=\"true\"]",
             "a[aria-current=\"true\"]",
         ] {
             assert_rule(selector, "current-link rule must cover its contexts");
@@ -1166,6 +1166,26 @@ mod tests {
             "status pill uses the neutral pair",
         );
         assert_no_dead_selectors(THEME_CSS);
+    }
+
+    #[test]
+    fn nav_rules_cover_every_section_nav() {
+        // Section navs (Queue sections, System sections, ...)
+        // carry their own aria-labels; the nav rules must
+        // cover navs as a class, not enumerate labels, or a
+        // section nav renders as a numbered list.
+        assert_rule(
+            "nav ol { display: flex; flex-wrap: wrap; gap: 4px 8px;",
+            "every nav list must lay out as a tab row",
+        );
+        assert_rule(
+            "nav a { display: inline-flex; align-items: center; gap: 8px; min-height: 44px;",
+            "every nav link must keep the tab pill and touch target",
+        );
+        assert_rule(
+            "nav a[aria-current=\"true\"]",
+            "current-link rule must cover section navs",
+        );
     }
 
     #[test]
