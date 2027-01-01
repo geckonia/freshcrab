@@ -609,16 +609,25 @@ fn scope_page_renders_shared_theme_and_theme_color() {
         "scope page lacks the shared theme sheet"
     );
     assert!(
-        !html.contains("__THEME"),
+        !html.contains("__THEME") && !html.contains("__PAGE_HEAD_META__"),
         "scope page still carries a theme placeholder: {html}"
     );
-    // Theme-color is the shared pair (the two --bg tokens),
-    // exactly once each, beside the color-scheme meta.
+    // The head meta is the shared builder's: the data-URI
+    // favicon beside the theme-color pair (the two --bg
+    // tokens), exactly once each, beside the color-scheme
+    // meta. The static page carries placeholders, never its
+    // own copies, so it cannot drift from the other pages.
     assert!(
-        html.contains(&freshcrab::api::theme::theme_color_meta()),
-        "scope page lacks the shared theme-color pair"
+        html.contains(&freshcrab::api::theme::page_head_meta()),
+        "scope page lacks the shared head meta"
     );
     assert_eq!(html.matches("theme-color").count(), 2);
+    // The skip link is the shared spelling, exactly once,
+    // pointing at the main landmark: the browser gate
+    // judges it clipped, this pin judges it present with
+    // the class the sheet clips.
+    assert_eq!(html.matches(freshcrab::api::theme::SKIP_LINK).count(), 1);
+    assert!(html.contains(r#"<main id="main" tabindex="-1">"#));
     assert!(html.contains("<meta name=\"color-scheme\" content=\"light dark\">"));
     // Busy is not disabled: the spinner keys on aria-busy,
     // the initial load starts busy, and the request script
@@ -1082,17 +1091,40 @@ fn dashboard_pages_keep_escaped_details_and_empty_states() {
 }
 
 #[test]
-fn dashboard_skip_link_is_visually_hidden_until_focus() {
-    // The theme sheet hides `.skip:not(:focus)`; the header
-    // skip link must carry that class or it renders as a
-    // visible header link on every dashboard page.
+fn operator_pages_carry_the_shared_skip_link_and_head_meta() {
+    // The theme sheet hides `.skip:not(:focus)`; every full
+    // page's skip link must carry that class or it renders
+    // as a visible link, and every page must carry the
+    // shared head meta or the browser 404s /favicon.ico on
+    // it. Dashboard, scope, budget and the 404 page render
+    // here; sign-in, sign-in-basic and daemon-unreachable
+    // pin the same in the auth suite and the browser gate.
     let snapshot = canned_snapshot();
     let config = canned_config();
-    for path in ["/?tab=queue", "/?tab=system"] {
+    for path in [
+        "/?tab=queue",
+        "/?tab=system",
+        "/scope",
+        "/budget",
+        "/nope",
+        "/item?kind=review&ref=obs:1",
+        "/activity",
+    ] {
         let html = route_test(&get(path), &snapshot, &config).body;
+        assert_eq!(
+            html.matches(freshcrab::api::theme::SKIP_LINK).count(),
+            1,
+            "{path} must carry exactly one shared skip link"
+        );
         assert!(
-            html.contains("class=\"skip\" href=\"#main\""),
-            "{path} skip link must carry the skip class"
+            html.contains(r#"<main id="main" tabindex="-1">"#),
+            "{path} skip link must point at the main landmark"
+        );
+        assert_eq!(
+            html.matches(&freshcrab::api::theme::page_head_meta())
+                .count(),
+            1,
+            "{path} must carry exactly one shared head meta"
         );
     }
     // Each section nav must carry the <ol> the `nav ol`
@@ -7265,9 +7297,12 @@ fn dump_operator_pages(dir: &std::path::Path) {
 /// (`tests/controls_browser.py`): render every operator
 /// page plus the seeded control variants the canned dump
 /// does not reach -- decision forms, prepared actions,
-/// bulk decisions, the update check, worker control, and
-/// a remote-caller page whose loopback-only controls must
-/// render disabled with their reason -- then let the
+/// bulk decisions, the update check, worker control, the
+/// worker-log pause button, the sign-in and sign-in-basic
+/// forms, the session logout form the chrome injection
+/// adds, and a remote-caller page whose loopback-only
+/// controls must render disabled with their reason -- then
+/// let the
 /// harness discover the controls from the DOM and prove
 /// each one moves in a real browser under the served CSP.
 /// No per-form list lives here or in the harness: a new
@@ -7477,6 +7512,134 @@ fn controls_browser() {
         "/item?kind=updater&package=alpha",
         html,
     );
+
+    // Worker-log section on an in-progress updater item:
+    // the OpenCode step stream with its script-revealed
+    // Pause Updates button polling /api/item/log. The
+    // harness proves pause stops the polling and resume
+    // restarts it; the family floor fails if this variant
+    // drops out of the fixtures.
+    let mut entry = test_entry("beta", UpdateKind::Routine);
+    entry.status = "in_progress".into();
+    entry.spawn_record = Some(freshcrab::queue::SpawnRecord::new(
+        "run-1", "c1", "worker", ".",
+    ));
+    snapshot.entries = vec![entry];
+    let worker_log = freshcrab_api::WorkerLogPageDto {
+        run_id: "run-1".to_string(),
+        source: "OpenCode".to_string(),
+        events: vec![freshcrab_api::WorkerLogEventDto {
+            seq: 1,
+            time: 1_700_000_000,
+            step: "build".to_string(),
+            severity: "info".to_string(),
+            message: "compiling".to_string(),
+        }],
+        next: 1,
+        gap: false,
+        terminal: false,
+        more: false,
+        heartbeat: Some(1_700_000_100),
+    };
+    let html = freshcrab_ui::webui::render_item(
+        &snapshot,
+        &config,
+        Item::Updater(&snapshot.entries[0]),
+        None,
+        Some(&worker_log),
+        true,
+        None,
+    );
+    assert!(html.contains(r#"id="worker-log""#), "{html}");
+    assert!(html.contains("Pause Updates"), "{html}");
+    write_page("item-worker-log", "/item?kind=updater&package=beta", html);
+    // Sign-in, sign-in-basic and the session logout form,
+    // rendered through the real auth server: the pre-auth
+    // pages a remote operator lands on, and the logout
+    // form the session chrome injects into an authenticated
+    // page (here the daemon-unreachable page a dead daemon
+    // answers). The credential is generated per process,
+    // like the auth suite's, so no password value sits in
+    // the tree.
+    let credential = format!("test-{}-{}-credential", std::process::id(), now_unix());
+    let hash = freshcrab_ui::auth::hash_password(credential.as_bytes()).unwrap();
+    let auth = freshcrab_ui::auth::UiAuth::new("operator", &hash).unwrap();
+    let mut server =
+        freshcrab_ui::UiServer::new(freshcrab_ui::DaemonUrl::parse("http://127.0.0.1:1").unwrap())
+            .with_auth(Some(auth), None);
+    let remote: Option<SocketAddr> = Some("192.168.1.50:12345".parse().unwrap());
+    let mut login_csrf = String::new();
+    let mut login_cookie = String::new();
+    for (name, path, marker) in [
+        ("sign-in", "/login", "Sign in"),
+        (
+            "sign-in-basic",
+            "/login/basic",
+            "Sign in with the browser Basic prompt",
+        ),
+    ] {
+        let response = server.handle(&get(path), remote);
+        assert_eq!(response.status, 200, "{path}");
+        let html = String::from_utf8_lossy(&response.body).into_owned();
+        assert!(html.contains(marker), "{name} missing {marker:?}: {html}");
+        if name == "sign-in" {
+            login_csrf = html
+                .split(r#"name="csrf_token" value=""#)
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .expect("sign-in form carries a CSRF token")
+                .to_string();
+            login_cookie = response
+                .headers
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case("set-cookie"))
+                .map(|(_, value)| value.as_str())
+                .find(|cookie| cookie.starts_with("freshcrab_login_csrf="))
+                .expect("sign-in form sets the CSRF cookie")
+                .split(';')
+                .next()
+                .unwrap()
+                .to_string();
+        }
+        write_page(name, path, html);
+    }
+    // Log in as a browser would, then load a page with the
+    // session cookie: the dead daemon answers unreachable,
+    // and the session chrome injects the logout form.
+    let mut post = get("/login");
+    post.method = "POST".to_string();
+    post.content_type = Some("application/x-www-form-urlencoded".to_string());
+    post.cookie = Some(login_cookie);
+    post.body = format!(
+        "username=operator&password={}&csrf_token={}&next=%2F",
+        freshcrab::api::encode_query_value(&credential),
+        freshcrab::api::encode_query_value(&login_csrf)
+    )
+    .into_bytes();
+    let response = server.handle(&post, remote);
+    assert_eq!(response.status, 303, "sign-in post must mint a session");
+    let session = response
+        .headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("set-cookie"))
+        .map(|(_, value)| value.as_str())
+        .find(|cookie| cookie.starts_with("freshcrab_session="))
+        .expect("sign-in sets the session cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let mut page = get("/");
+    page.cookie = Some(session);
+    let response = server.handle(&page, remote);
+    assert_eq!(response.status, 503, "dead daemon answers unreachable");
+    let html = String::from_utf8_lossy(&response.body).into_owned();
+    assert!(html.contains("Daemon unreachable"), "{html}");
+    assert!(
+        html.contains(r#"method="post" action="/logout""#),
+        "session page lacks the injected logout form: {html}"
+    );
+    write_page("daemon-unreachable-session", "/", html);
     // The daemon-unreachable page: no controls, but its
     // rendered sanity (classes, overflow) is judged like
     // every other page.

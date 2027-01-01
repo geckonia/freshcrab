@@ -4,7 +4,8 @@ Run via: uv run --with playwright cargo test -p freshcrab-ui
 --test webui controls_browser -- --ignored
 
 The Rust test renders every operator page (the a11y dump set
-plus seeded decision/prepared/bulk/update-check variants)
+plus seeded decision/prepared/bulk/update-check, worker-log,
+sign-in, sign-in-basic and session-logout variants)
 into a fixture directory with a manifest naming each page's
 path and the content-security-policy the UI serves it with.
 This harness discovers the controls from the rendered DOM --
@@ -20,16 +21,26 @@ that every control an operator can see actually moves:
 - every form's submit is enabled once the page's scripts
   have run (a submit rendered disabled with no working
   enabler is a dead switch and fails named), and submitting
-  each mutation form posts JSON to the endpoint the form
-  names, with the fields the form carries;
+  each mutation form posts to the endpoint the form
+  names, with the fields the form carries (JSON for the
+  script-intercepted forms, urlencoded for the native
+  sign-in and logout posts);
 - bulk decision buttons post for a selected item;
-- every page is sane as rendered: nav lists lay out as
-  tab rows (flex, no list markers), nav links keep their
-  touch target, the skip link is clipped until focus, no
-  horizontal overflow, every class in the markup is named
-  by a stylesheet on the page, and no element polls on an
-  interval or re-fetches the item page (fragments refresh
-  on the liveness event only).
+- every page is sane as rendered: exactly one data-URI
+  favicon link (so no page 404s /favicon.ico), exactly one
+  skip link carrying the class the sheet clips until focus
+  and pointing at the page's main landmark, nav lists lay
+  out as tab rows (flex, no list markers), nav links keep
+  their touch target, no horizontal overflow, every class
+  in the markup is named by a stylesheet on the page, and
+  no element polls on an interval or re-fetches the item
+  page (fragments refresh on the liveness event only);
+- the worker-log Pause Updates button, revealed by its
+  inline script, stops the /api/item/log polling and
+  Resume restarts it;
+- controls a submit reveals (the scope expansion
+  confirmation) are exercised too, not only the controls
+  visible on load.
 
 API answers are stubbed at the network edge with the shapes
 the page scripts read back, echoing the submitted fields
@@ -43,7 +54,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import sync_playwright
 
@@ -62,6 +73,10 @@ REQUIRED_FAMILIES = {
     "form#editor": "scope editor",
     "[data-action]": "worker control button",
     "[data-bulk-item]": "bulk select checkbox",
+    "#worker-log button": "worker-log pause button",
+    "form[action='/login']": "sign-in form",
+    "form[action='/login/basic']": "sign-in-basic form",
+    "form[action='/logout']": "session logout form",
 }
 
 SCOPE = {
@@ -86,7 +101,10 @@ def stub_body(path, payload):
             "after": SCOPE,
             "shared_candidates": [],
             "impact": [],
-            "expands": False,
+            # Expanding, so the preview reveals the expansion
+            # confirmation checkbox the operator must toggle
+            # before Apply can post.
+            "expands": True,
         }
     if path == "/api/scope/apply":
         return SCOPE
@@ -131,6 +149,22 @@ class Page:
             if request.resource_type != "document":
                 self.requests.append(parts.path)
             if request.resource_type == "document":
+                if request.method == "POST":
+                    # A native form post (sign-in, sign-in-basic,
+                    # logout) navigates instead of fetching:
+                    # record it with its urlencoded fields, or
+                    # the form pass could never prove it posted
+                    # to the endpoint it names.
+                    try:
+                        payload = request.post_data_json
+                    except Exception:
+                        payload = {
+                            key: values[0] if len(values) == 1 else values
+                            for key, values in parse_qs(
+                                request.post_data or ""
+                            ).items()
+                        }
+                    self.posts.append((parts.path, payload))
                 route.fulfill(
                     body=html,
                     content_type="text/html; charset=utf-8",
@@ -165,6 +199,18 @@ class Page:
                 )
             elif parts.path == "/api/scope":
                 route.fulfill(json=SCOPE)
+            elif parts.path == "/api/item/log":
+                query = parse_qs(parts.query)
+                route.fulfill(json={
+                    "run_id": query.get("run_id", [""])[0],
+                    "source": "OpenCode",
+                    "events": [],
+                    "next": int(query.get("after", ["0"])[0]) + 1,
+                    "gap": False,
+                    "terminal": False,
+                    "more": True,
+                    "heartbeat": None,
+                })
             elif parts.path.startswith("/api/"):
                 # Known read endpoints the pages poll; an
                 # unknown /api/* path is a typo'd URL the
@@ -172,14 +218,11 @@ class Page:
                 if parts.path in (
                     "/api/queue",
                     "/api/state",
-                    "/api/item/log",
                 ):
                     route.fulfill(json={})
                 else:
                     self.unknown.append(parts.path)
                     route.fulfill(status=404, json={"error": "unknown stub path"})
-            elif parts.path == "/favicon.ico":
-                route.fulfill(status=204, body="")
             else:
                 # Any other same-origin path the page asks
                 # for is unknown to the stub: record and
@@ -235,13 +278,19 @@ class Page:
                             listStyle: s.listStyleType};
                   }),
                 navLinks: Array.from(document.querySelectorAll('nav a'))
-                  .filter(a => a.getBoundingClientRect().height > 2)
+                  .filter(a => !a.classList.contains('skip'))
                   .map(a => a.getBoundingClientRect().height),
-                skip: Array.from(document.querySelectorAll('a.skip'))
+                favicons: Array.from(document.querySelectorAll(
+                  'link[rel="icon"]'))
+                  .map(link => link.getAttribute('href')),
+                skip: Array.from(document.querySelectorAll(
+                  'a[href="#main"]'))
                   .map(a => {
                     const r = a.getBoundingClientRect();
-                    return {width: r.width, height: r.height};
+                    return {classes: a.className,
+                            width: r.width, height: r.height};
                   }),
+                mainTarget: !!document.getElementById('main'),
                 overflow: document.documentElement.scrollWidth -
                   document.documentElement.clientWidth,
                 unstyled: Array.from(used).filter(
@@ -271,11 +320,28 @@ class Page:
                 f"{self.name}: nav link height {height}px "
                 "below the touch target"
             )
-        for skip in facts["skip"]:
-            assert skip["width"] <= 2 and skip["height"] <= 2, (
-                f"{self.name}: skip link renders visible "
-                f"({skip['width']}x{skip['height']}) before focus"
-            )
+        assert facts["favicons"] == ["data:,"], (
+            f"{self.name}: favicon links {facts['favicons']}, "
+            "not exactly one data-URI link; the browser "
+            "would 404 /favicon.ico"
+        )
+        assert len(facts["skip"]) == 1, (
+            f"{self.name}: {len(facts['skip'])} links to #main, "
+            "not exactly one skip link"
+        )
+        skip = facts["skip"][0]
+        assert "skip" in skip["classes"].split(), (
+            f"{self.name}: skip link classes {skip['classes']!r} "
+            "lack the skip class the sheet clips until focus"
+        )
+        assert skip["width"] <= 2 and skip["height"] <= 2, (
+            f"{self.name}: skip link renders visible "
+            f"({skip['width']}x{skip['height']}) before focus"
+        )
+        assert facts["mainTarget"], (
+            f"{self.name}: skip link points at #main but no "
+            "element carries that id"
+        )
         assert facts["overflow"] <= 1, (
             f"{self.name}: page overflows horizontally by "
             f"{facts['overflow']}px"
@@ -357,11 +423,73 @@ class Page:
         )
 
 
+def exercise_worker_log(page):
+    """Pause stops worker-log polling; Resume restarts it."""
+    button = page.page.locator("#worker-log button")
+    if not button.count():
+        return
+    name = page.name
+    assert button.is_visible(), (
+        f"{name}: worker-log pause button never revealed "
+        "by its script"
+    )
+    assert button.text_content().strip() == "Pause Updates", (
+        f"{name}: worker-log button reads "
+        f"{button.text_content().strip()!r}, not Pause Updates"
+    )
+    polls = lambda: page.requests.count("/api/item/log")
+    for _ in range(50):
+        if polls():
+            break
+        page.page.wait_for_timeout(100)
+    assert polls(), f"{name}: worker log never polled /api/item/log"
+    button.click()
+    assert button.text_content().strip() == "Resume Updates", (
+        f"{name}: pause click did not flip the button to "
+        "Resume Updates"
+    )
+    status = page.page.locator("#worker-log [role=status]")
+    assert status.text_content().strip() == "Updates paused", (
+        f"{name}: pause click left status "
+        f"{status.text_content().strip()!r}, not Updates paused"
+    )
+    paused_at = polls()
+    # The stub page says more=true, so an unpaused script
+    # polls every 200ms: 700ms is several missed polls.
+    page.page.wait_for_timeout(700)
+    assert polls() == paused_at, (
+        f"{name}: worker log kept polling while paused "
+        f"({paused_at} -> {polls()} requests)"
+    )
+    button.click()
+    assert button.text_content().strip() == "Pause Updates", (
+        f"{name}: resume click did not flip the button back "
+        "to Pause Updates"
+    )
+    for _ in range(50):
+        if polls() > paused_at:
+            break
+        page.page.wait_for_timeout(100)
+    assert polls() > paused_at, (
+        f"{name}: worker log did not poll again after Resume"
+    )
+    # Leave it paused: the generic button pass resumes it,
+    # and polling must not race the form pass meanwhile.
+    button.click()
+    assert button.text_content().strip() == "Resume Updates", (
+        f"{name}: second pause click did not flip the button"
+    )
+
+
 def exercise(page):
     """Click/type every visible control; submit every form."""
     name = page.name
     page.sanity()
+    exercise_worker_log(page)
     controls = page.controls()
+    initially_visible = {
+        control["index"] for control in controls if control["visible"]
+    }
     for control in controls:
         if not control["visible"]:
             continue
@@ -570,6 +698,57 @@ def exercise(page):
                     f"{name}: form posted to {posted}, "
                     f"not its named endpoint {form['endpoint']}"
                 )
+    # Controls a submit reveals (the scope expansion
+    # confirmation checkbox after preview): toggle/check/
+    # change each one that was not visible on load, leaving
+    # it in its moved state as the operator would -- the
+    # scope Apply below then proves the confirmed state
+    # posts. Buttons a submit reveals are clicked next.
+    for control in page.controls():
+        if not control["visible"] or \
+                control["index"] in initially_visible:
+            continue
+        label = (
+            f"{name}: revealed {control['tag']}"
+            f"[type={control['type']}] name={control['name']!r} "
+            f"text={control['text']!r} form={control['form']!r}"
+        )
+        if control["disabled"]:
+            assert "disabled on this connection" in control["hint"], (
+                f"{label} is disabled with no named reason"
+            )
+            continue
+        locator = page.page.locator(
+            "button, input, select, textarea"
+        ).nth(control["index"])
+        if control["tag"] == "input" and control["type"] == "checkbox":
+            was = locator.is_checked()
+            locator.click()
+            assert locator.is_checked() != was, (
+                f"{label} checkbox click did not toggle it"
+            )
+        elif control["tag"] == "input" and control["type"] == "radio":
+            locator.click()
+            assert locator.is_checked(), (
+                f"{label} radio click did not check it"
+            )
+        elif control["tag"] == "select":
+            values = locator.evaluate(
+                "s => Array.from(s.options).map(o => o.value)"
+            )
+            current = locator.evaluate("s => s.value")
+            other = next((v for v in values if v != current), None)
+            if other is not None:
+                locator.select_option(other)
+                assert locator.evaluate("s => s.value") == other, (
+                    f"{label} select did not move"
+                )
+        elif control["tag"] in ("input", "textarea") and \
+                control["type"] not in ("submit", "button", "hidden"):
+            locator.fill("vim")
+            assert locator.input_value() == "vim", (
+                f"{label} did not accept input"
+            )
     # Buttons a submit reveals (scope Apply after preview,
     # worker control): click every visible enabled
     # type=button that is not a bulk decision, already

@@ -108,10 +108,15 @@ fn login_form(server: &mut UiServer, peer: Option<SocketAddr>) -> (String, Strin
         "{html_text}"
     );
     assert!(
-        html_text.contains(&freshcrab::api::theme::theme_color_meta()),
+        html_text.contains(&freshcrab::api::theme::page_head_meta()),
         "{html_text}"
     );
     assert_eq!(html_text.matches("theme-color").count(), 2);
+    assert_eq!(
+        html_text.matches(freshcrab::api::theme::SKIP_LINK).count(),
+        1
+    );
+    assert!(html_text.contains(r#"<main id="main" tabindex="-1">"#));
     assert_eq!(response.status, 200, "{}", body(&response));
     let html = body(&response);
     let csrf = html
@@ -732,14 +737,25 @@ fn basic_auth_exchange_and_per_request() {
         "{}",
         body(&response)
     );
-    // The Basic prompt page carries the same theme sheet
-    // as the sign-in form.
+    // The Basic prompt page carries the same theme sheet,
+    // shared head meta and skip link as the sign-in form.
     assert!(
         body(&response).contains(freshcrab::api::theme::THEME_CSS),
         "{}",
         body(&response)
     );
+    assert!(
+        body(&response).contains(&freshcrab::api::theme::page_head_meta()),
+        "{}",
+        body(&response)
+    );
     assert_eq!(body(&response).matches("theme-color").count(), 2);
+    assert_eq!(
+        body(&response)
+            .matches(freshcrab::api::theme::SKIP_LINK)
+            .count(),
+        1
+    );
     // POST exchange without a credential answers the Basic
     // challenge; the browser retries the POST with Basic.
     let response = server.handle(&request("POST", "/login/basic"), remote());

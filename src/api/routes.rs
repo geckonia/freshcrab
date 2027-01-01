@@ -211,17 +211,19 @@ impl Response {
     }
 
     /// The themed 404 page both 404 constructors answer with
-    /// for page requests: the token sheet, lang, viewport and
-    /// color-scheme like every other page, never bare HTML.
+    /// for page requests: the token sheet, lang, viewport,
+    /// color-scheme, favicon and skip link like every other
+    /// page, never bare HTML.
     pub(crate) fn not_found_page(message: &str) -> String {
         format!(
             "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
              <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
              <meta name=\"color-scheme\" content=\"light dark\">{}\
              <title>freshcrab 404 {message}</title><style>{}</style></head>\
-             <body><main><h1>404 {message}</h1><p><a href=\"/\">back to the queue</a></p></main></body></html>",
-            theme::theme_color_meta(),
-            theme::THEME_CSS
+             <body>{skip}<main id=\"main\" tabindex=\"-1\"><h1>404 {message}</h1><p><a href=\"/\">back to the queue</a></p></main></body></html>",
+            theme::page_head_meta(),
+            theme::THEME_CSS,
+            skip = theme::SKIP_LINK
         )
     }
 

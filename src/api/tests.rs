@@ -8820,9 +8820,13 @@ fn spend_pages_count_full_filtered_totals_before_slicing() {
     // right on the cells themselves: the theme sheet sets
     // th/td text-align, so table inheritance cannot do it.
     assert!(html.contains("<nav aria-label=\"Spend pages\">"));
-    // The shared theme-color pair, exactly once each.
-    assert!(html.contains(&super::theme::theme_color_meta()));
+    // The shared head meta (data-URI favicon beside the
+    // theme-color pair) and skip link every full page
+    // carries, exactly once each.
+    assert!(html.contains(&super::theme::page_head_meta()));
     assert_eq!(html.matches("theme-color").count(), 2);
+    assert_eq!(html.matches(super::theme::SKIP_LINK).count(), 1);
+    assert!(html.contains(r#"<main id="main" tabindex="-1">"#));
     for rule in [
         "nav[aria-label=\"Spend period\"], nav[aria-label=\"Spend pages\"]",
         "nav[aria-label=\"Spend period\"] a, nav[aria-label=\"Spend pages\"] a",
@@ -10492,23 +10496,25 @@ fn error_constructors_agree_on_the_content_type_contract() {
     assert_eq!(Response::bad_request(false).body, "bad request\n");
     assert!(Response::not_found(false).body.contains("404 no such item"));
     // Both 404 pages are themed like every other page:
-    // lang, viewport, color-scheme and the token sheet.
+    // lang, viewport, color-scheme, favicon, skip link and
+    // the token sheet.
     for page in [Response::not_found(false), Response::not_found_route(false)] {
         for needle in [
             "<html lang=\"en\">",
             "name=\"viewport\"",
             "name=\"color-scheme\" content=\"light dark\"",
             super::theme::THEME_CSS,
-            "<main>",
+            r#"<main id="main" tabindex="-1">"#,
             "back to the queue",
         ] {
             assert!(page.body.contains(needle), "404 page lacks {needle:?}");
         }
         assert!(
-            page.body.contains(&super::theme::theme_color_meta()),
-            "404 page lacks the shared theme-color pair"
+            page.body.contains(&super::theme::page_head_meta()),
+            "404 page lacks the shared head meta"
         );
         assert_eq!(page.body.matches("theme-color").count(), 2);
+        assert_eq!(page.body.matches(super::theme::SKIP_LINK).count(), 1);
     }
 }
 
