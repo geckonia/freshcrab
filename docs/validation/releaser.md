@@ -20,9 +20,20 @@ takes each decision through the typed decision path
 gates judge it under the configured mode:
 
 - accept a request in new or review, judged by the gate
-  set of its single action (a submit carries installcheck,
-  build-cycles, duplicated-binaries, and downgrade-guard;
-  accept never forces past open reviews);
+  set of its action shape (a submit carries installcheck,
+  build-cycles, duplicated-binaries, and downgrade-guard,
+  plus accept-effects when it carries updatelink, cleanup
+  of a source that is not a home branch, or
+  makeoriginolder; a package,
+  project, or repository delete, add-role, set-bugowner,
+  change-devel, maintenance incident, maintenance
+  release, or release carries its one shape gate, several
+  actions (at most 128) of one non-submit shape
+  aggregated in it, duplicate and conflicting actions —
+  two landing in one release destination included —
+  failing it; several submits or mixed shapes refuse
+  UNJUDGED; accept
+  never forces past open reviews);
 - decline a request in new or review, with a required
   reason;
 - supersede a request in new, review, or declined with a

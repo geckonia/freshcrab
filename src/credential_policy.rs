@@ -905,6 +905,26 @@ fn submit_accept_unjudged(detail: String) -> Vec<crate::releaser::GateVerdict> {
         .collect()
 }
 
+/// The submit gates UNJUDGED with `detail`, stating the
+/// effects shape when the submit carries accept effects
+/// that need their gate: an early refusal still records
+/// the shape it refused, never a plain submit.
+fn submit_accept_unjudged_for(
+    effects: AcceptEffects,
+    source_project: &str,
+    detail: String,
+) -> Vec<crate::releaser::GateVerdict> {
+    let mut verdicts = submit_accept_unjudged(detail.clone());
+    if effects.states_effects_gate(source_project) {
+        verdicts.push(crate::releaser::GateVerdict {
+            gate: crate::releaser::SUBMIT_EFFECTS_ACCEPT_GATES[0].to_string(),
+            verdict: crate::releaser::GateVerdictKind::Unjudged,
+            detail: crate::releaser::clean_forge_error(&detail),
+        });
+    }
+    verdicts
+}
+
 /// One single shape gate, UNJUDGED with `detail`: a
 /// shape or read its gate cannot judge refuses in its
 /// own set, never as a submit shape it is not.
@@ -1062,10 +1082,12 @@ fn role_grant_accept_outcome(
 }
 
 /// Judge a change-devel accept: source and target
-/// packages exist, the source is not the target itself,
-/// and the source is not already the target's recorded
-/// devel. Reads run in that order and the first failed
-/// read decides.
+/// packages exist, the source is not the target itself
+/// or a home source (a devel project is a maintained
+/// project, not a personal project, like the updatelink
+/// sibling), and the source is not already the target's
+/// recorded devel. Reads run in that order and the first
+/// failed read decides.
 fn change_devel_accept_outcome(
     client: &SshObsClient<'_>,
     source_project: &str,
@@ -1080,6 +1102,16 @@ fn change_devel_accept_outcome(
         return (
             CheckOutcome::Fail {
                 reason: format!("{target} cannot be its own devel package"),
+            },
+            None,
+        );
+    }
+    if source_project.starts_with("home:") {
+        return (
+            CheckOutcome::Fail {
+                reason: format!(
+                    "change-devel would make home source {source} the devel package of {target}"
+                ),
             },
             None,
         );
@@ -1134,6 +1166,1622 @@ fn change_devel_accept_outcome(
             },
             None,
         ),
+    }
+}
+
+/// Combine gate legs into one outcome: a proven failure
+/// stands first, then an unjudged leg, then a pass
+/// carrying every leg's pass detail. Reasons join in leg
+/// order; the audit detail bound truncates the tail,
+/// never the first reason.
+fn combine_accept_legs(
+    legs: Vec<(crate::gates::CheckOutcome, Option<String>)>,
+) -> (crate::gates::CheckOutcome, Option<String>) {
+    use crate::gates::CheckOutcome;
+    let mut failures: Vec<String> = Vec::new();
+    let mut unknowns: Vec<String> = Vec::new();
+    let mut passes: Vec<String> = Vec::new();
+    for (outcome, pass_detail) in legs {
+        match outcome {
+            CheckOutcome::Pass => {
+                if let Some(detail) = pass_detail {
+                    passes.push(detail);
+                }
+            }
+            CheckOutcome::Fail { reason } => failures.push(reason),
+            CheckOutcome::Unknown { reason }
+            | CheckOutcome::Note { detail: reason }
+            | CheckOutcome::Skipped { reason } => unknowns.push(reason),
+        }
+    }
+    if !failures.is_empty() {
+        (
+            CheckOutcome::Fail {
+                reason: failures.join("; "),
+            },
+            None,
+        )
+    } else if !unknowns.is_empty() {
+        (
+            CheckOutcome::Unknown {
+                reason: unknowns.join("; "),
+            },
+            None,
+        )
+    } else {
+        (
+            CheckOutcome::Pass,
+            (!passes.is_empty()).then(|| passes.join("; ")),
+        )
+    }
+}
+
+/// Read a project meta bound to the project it names: a
+/// proven-absent project fails, an unread or
+/// wrong-project meta judges UNJUDGED.
+fn bound_project_meta(
+    client: &SshObsClient<'_>,
+    project: &str,
+    what: &str,
+) -> Result<geectl::obs::ProjectMeta, crate::gates::CheckOutcome> {
+    match client.project_meta(project) {
+        Ok(meta) if meta.name == project => Ok(meta),
+        Ok(meta) => Err(crate::gates::CheckOutcome::Unknown {
+            reason: format!(
+                "project meta read for {what} {project} answered {}",
+                meta.name
+            ),
+        }),
+        Err(error) => Err(proven_absent_read_outcome(
+            &format!("{what} {project}"),
+            &error,
+        )),
+    }
+}
+
+/// Judge that a package exists, bound to its project and
+/// name: proven absent fails, unread or wrong-package
+/// meta judges UNJUDGED.
+fn package_exists_outcome(
+    client: &SshObsClient<'_>,
+    project: &str,
+    package: &str,
+    what: &str,
+) -> crate::gates::CheckOutcome {
+    use crate::gates::CheckOutcome;
+    match client.package_meta(project, package) {
+        Ok(meta) if meta.project == project && meta.name == package => CheckOutcome::Pass,
+        Ok(meta) => CheckOutcome::Unknown {
+            reason: format!(
+                "package meta read for {what} {project}/{package} answered {}/{}",
+                meta.project, meta.name
+            ),
+        },
+        Err(error) => proven_absent_read_outcome(&format!("{what} {project}/{package}"), &error),
+    }
+}
+
+/// Judge the pinned source revision an accept lands:
+/// evidence reads address the current source tree, so a
+/// missing pin or a pin that no longer carries current
+/// judges UNJUDGED, never a judged tree the accept does
+/// not land.
+fn pinned_source_outcome(
+    client: &SshObsClient<'_>,
+    source_project: &str,
+    source_package: &str,
+    source_rev: Option<&str>,
+) -> crate::gates::CheckOutcome {
+    use crate::gates::CheckOutcome;
+    if source_rev.is_none_or(|rev| rev.trim().is_empty()) {
+        return CheckOutcome::Unknown {
+            reason: format!(
+                "action names no pinned source revision for {source_project}/{source_package}; the judged tree cannot be bound to the accepted tree"
+            ),
+        };
+    }
+    match client.source_revision_carries_current(source_project, source_package, source_rev) {
+        Ok(true) => CheckOutcome::Pass,
+        Ok(false) => CheckOutcome::Unknown {
+            reason: format!(
+                "pinned source revision no longer carries current {source_project}/{source_package}; the pinned tree is not the judged tree"
+            ),
+        },
+        Err(error) => CheckOutcome::Unknown {
+            reason: format!(
+                "source revision of {source_project}/{source_package} unreadable: {error}"
+            ),
+        },
+    }
+}
+
+/// The packages recording `project`/`package` as their
+/// devel package, named, excluding `exclude_project`
+/// (a devel link inside a deleted project dies with it)
+/// and the package itself. An unread search judges
+/// UNJUDGED, never no record. Every delete shape that
+/// removes a package judges this leg: cleanup, package
+/// delete, and project delete share it.
+fn recorded_devel_packages(
+    client: &SshObsClient<'_>,
+    project: &str,
+    package: &str,
+    exclude_project: Option<&str>,
+) -> Result<Vec<String>, crate::gates::CheckOutcome> {
+    match client.search_packages_by_devel_package(project, package) {
+        Ok(matches) => Ok(matches
+            .iter()
+            .filter(|found| {
+                Some(found.project.as_str()) != exclude_project
+                    && !(found.project == project && found.name == package)
+            })
+            .take(5)
+            .map(|found| format!("{}/{}", found.project, found.name))
+            .collect()),
+        Err(error) => Err(crate::gates::CheckOutcome::Unknown {
+            reason: format!("packages recording {project}/{package} as devel unreadable: {error}"),
+        }),
+    }
+}
+
+/// The distinct base packages of a raw package listing.
+/// The listing carries multibuild flavors as separate
+/// `pkg:flavor` entries; the accept legs judge base
+/// packages, so flavors fold into their base before any
+/// budget charge, devel search, or last-package count,
+/// and a base present only as flavors still judges.
+fn distinct_base_packages(packages: Vec<String>) -> Vec<String> {
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    packages
+        .iter()
+        .map(|package| crate::hygiene::base_package(package))
+        .filter(|package| seen.insert(package))
+        .map(std::string::ToString::to_string)
+        .collect()
+}
+
+/// Judge the cleanup effect: accepting deletes the source
+/// package, and its project with it when it was the last
+/// package. Clear only when no package in the source
+/// project's judged-arch cells build-requires the source
+/// (the shared delete-rdeps judge), no package records
+/// the source as its devel package, and the source is
+/// not the target itself. The pass detail names the
+/// deletion, project included when it goes too.
+fn cleanup_effect_outcome(
+    client: &SshObsClient<'_>,
+    source_project: &str,
+    source_package: &str,
+    target_project: &str,
+    target_package: &str,
+) -> (crate::gates::CheckOutcome, Option<String>) {
+    use crate::gates::CheckOutcome;
+    let source = format!("{source_project}/{source_package}");
+    if source_project == target_project && source_package == target_package {
+        return (
+            CheckOutcome::Fail {
+                reason: format!("cleanup would delete {source}, the target itself, on accept"),
+            },
+            None,
+        );
+    }
+    let rdeps = match crate::rdeps::delete_rdeps_outcome(client, source_project, source_package) {
+        Ok(crate::rdeps::DeleteRdepsOutcome::Clear) => CheckOutcome::Pass,
+        Ok(crate::rdeps::DeleteRdepsOutcome::Dependent { reason }) => CheckOutcome::Fail { reason },
+        Ok(crate::rdeps::DeleteRdepsOutcome::Unknown { reason }) => {
+            CheckOutcome::Unknown { reason }
+        }
+        Err(error) => CheckOutcome::Unknown {
+            reason: format!("cleanup reverse dependencies of {source} unreadable: {error}"),
+        },
+    };
+    if !matches!(rdeps, CheckOutcome::Pass) {
+        return (rdeps, None);
+    }
+    match recorded_devel_packages(client, source_project, source_package, None) {
+        Ok(named) if !named.is_empty() => {
+            return (
+                CheckOutcome::Fail {
+                    reason: format!(
+                        "cleanup would delete {source}, the recorded devel package of {}",
+                        named.join(", ")
+                    ),
+                },
+                None,
+            );
+        }
+        Ok(_) => {}
+        Err(outcome) => return (outcome, None),
+    }
+    match client
+        .list_packages(source_project)
+        .map(distinct_base_packages)
+    {
+        Ok(packages) if packages.iter().any(|name| name == source_package) => {
+            // The project goes with its last package,
+            // except a top-level home project, which the
+            // server keeps.
+            let project_goes = packages.len() == 1
+                && !(source_project.starts_with("home:")
+                    && source_project.matches(':').count() == 1);
+            (
+                CheckOutcome::Pass,
+                Some(if project_goes {
+                    format!(
+                        "cleanup deletes {source} and its project {source_project} on accept; no judged-arch dependent and no package records it as devel"
+                    )
+                } else {
+                    format!(
+                        "cleanup deletes {source} on accept; no judged-arch dependent and no package records it as devel"
+                    )
+                }),
+            )
+        }
+        Ok(_) => (
+            CheckOutcome::Unknown {
+                reason: format!(
+                    "package list of {source_project} does not name {source_package}; the cleanup deletion is unjudged"
+                ),
+            },
+            None,
+        ),
+        Err(error) => (
+            CheckOutcome::Unknown {
+                reason: format!("package list of {source_project} unreadable: {error}"),
+            },
+            None,
+        ),
+    }
+}
+
+/// Judge the updatelink effect: accepting moves the
+/// target package's devel link to the source. The source
+/// must exist, must not be the target itself, and must
+/// not be a home source (a devel project is a maintained
+/// project, not a personal project); the current devel
+/// read names what the link moves from. A source already
+/// recorded as devel passes as the no-op it is.
+fn updatelink_effect_outcome(
+    client: &SshObsClient<'_>,
+    source_project: &str,
+    source_package: &str,
+    target_project: &str,
+    target_package: &str,
+) -> (crate::gates::CheckOutcome, Option<String>) {
+    use crate::gates::CheckOutcome;
+    let source = format!("{source_project}/{source_package}");
+    let target = format!("{target_project}/{target_package}");
+    if source_project == target_project && source_package == target_package {
+        return (
+            CheckOutcome::Fail {
+                reason: format!("updatelink would make {target} its own devel package"),
+            },
+            None,
+        );
+    }
+    if source_project.starts_with("home:") {
+        return (
+            CheckOutcome::Fail {
+                reason: format!(
+                    "updatelink would make home source {source} the devel package of {target}"
+                ),
+            },
+            None,
+        );
+    }
+    let exists = package_exists_outcome(client, source_project, source_package, "source");
+    if !matches!(exists, CheckOutcome::Pass) {
+        return (exists, None);
+    }
+    match client.devel_project(target_project, target_package) {
+        Ok(Some(record))
+            if record.project == source_project && record.package == source_package =>
+        {
+            (
+                CheckOutcome::Pass,
+                Some(format!(
+                    "updatelink leaves {source} as the devel package of {target}, already recorded"
+                )),
+            )
+        }
+        Ok(Some(record)) => (
+            CheckOutcome::Pass,
+            Some(format!(
+                "updatelink moves the devel package of {target} from {}/{} to {source}",
+                record.project, record.package
+            )),
+        ),
+        Ok(None) => (
+            CheckOutcome::Pass,
+            Some(format!(
+                "updatelink records {source} as the devel package of {target}, which has none"
+            )),
+        ),
+        Err(error) => (
+            CheckOutcome::Unknown {
+                reason: format!("current devel of {target} unreadable: {error}"),
+            },
+            None,
+        ),
+    }
+}
+
+/// Judge every accept effect an action carries, combined:
+/// makeoriginolder judges UNJUDGED (its server effect is
+/// not judged here), cleanup and updatelink together fail
+/// as conflicting effects, and each named effect judges
+/// by its own leg.
+fn accept_effects_outcome(
+    client: &SshObsClient<'_>,
+    effects: AcceptEffects,
+    source_project: &str,
+    source_package: &str,
+    target_project: &str,
+    target_package: &str,
+) -> (crate::gates::CheckOutcome, Option<String>) {
+    use crate::gates::CheckOutcome;
+    let mut legs: Vec<(CheckOutcome, Option<String>)> = Vec::new();
+    if effects.cleanup && effects.updatelink {
+        legs.push((
+            CheckOutcome::Fail {
+                reason: format!(
+                    "cleanup deletes {source_project}/{source_package} on accept while updatelink makes it the devel package of {target_project}/{target_package}; the effects conflict"
+                ),
+            },
+            None,
+        ));
+    } else {
+        if effects.cleanup {
+            legs.push(cleanup_effect_outcome(
+                client,
+                source_project,
+                source_package,
+                target_project,
+                target_package,
+            ));
+        }
+        if effects.updatelink {
+            legs.push(updatelink_effect_outcome(
+                client,
+                source_project,
+                source_package,
+                target_project,
+                target_package,
+            ));
+        }
+    }
+    if effects.makeoriginolder {
+        legs.push((
+            CheckOutcome::Unknown {
+                reason:
+                    "action carries makeoriginolder; releaser accept does not judge that effect"
+                        .to_string(),
+            },
+            None,
+        ));
+    }
+    if legs.is_empty() {
+        legs.push((CheckOutcome::Pass, Some("no accept effects".to_string())));
+    }
+    combine_accept_legs(legs)
+}
+
+/// The total packages one accept judges across every
+/// project-delete action it carries: the devel search
+/// per package is the expensive leg, so the bound is on
+/// the aggregated group, not per action times the action
+/// count.
+const MAX_DELETE_PROJECT_PACKAGES: usize = 100;
+
+/// Judge a project-delete accept: the project exists and
+/// no package in it is the recorded devel package of a
+/// package outside it (a devel link inside the project
+/// dies with it). `budget` is the group's remaining
+/// judged-package count
+/// ([`MAX_DELETE_PROJECT_PACKAGES`] across the accept),
+/// spent by this project's packages. Subprojects and
+/// projects building against this project's repositories
+/// are outside the judged bound, like the package-delete
+/// gate's within-project bound.
+fn delete_project_accept_outcome(
+    client: &SshObsClient<'_>,
+    target_project: &str,
+    budget: &mut usize,
+) -> (crate::gates::CheckOutcome, Option<String>) {
+    use crate::gates::CheckOutcome;
+    if let Err(outcome) = bound_project_meta(client, target_project, "target project") {
+        return (outcome, None);
+    }
+    let packages = match client
+        .list_packages(target_project)
+        .map(distinct_base_packages)
+    {
+        Ok(packages) => packages,
+        Err(error) => {
+            return (
+                CheckOutcome::Unknown {
+                    reason: format!("package list of {target_project} unreadable: {error}"),
+                },
+                None,
+            );
+        }
+    };
+    if packages.len() > *budget {
+        return (
+            CheckOutcome::Unknown {
+                reason: format!(
+                    "{target_project} carries {} packages, over the {MAX_DELETE_PROJECT_PACKAGES} packages a project-delete accept judges across its actions; the delete is unjudged",
+                    packages.len()
+                ),
+            },
+            None,
+        );
+    }
+    *budget -= packages.len();
+    let mut legs: Vec<(CheckOutcome, Option<String>)> = Vec::new();
+    for package in &packages {
+        match recorded_devel_packages(client, target_project, package, Some(target_project)) {
+            Ok(outside) if !outside.is_empty() => legs.push((
+                CheckOutcome::Fail {
+                    reason: format!(
+                        "{target_project}/{package} is the recorded devel package of {} outside the deleted project",
+                        outside.join(", ")
+                    ),
+                },
+                None,
+            )),
+            Ok(_) => {}
+            Err(outcome) => legs.push((outcome, None)),
+        }
+    }
+    if legs.is_empty() {
+        legs.push((
+            CheckOutcome::Pass,
+            Some(format!(
+                "{target_project} exists with {} package(s); none is the recorded devel package of a package outside it",
+                packages.len()
+            )),
+        ));
+    }
+    combine_accept_legs(legs)
+}
+
+/// Judge a repository-delete accept: the project exists,
+/// its meta names the repository, and no other
+/// repository of the project path-depends on it or
+/// releases into it. Projects outside it building
+/// against the repository are outside the judged bound,
+/// like the package-delete gate's within-project bound.
+fn delete_repository_accept_outcome(
+    client: &SshObsClient<'_>,
+    target_project: &str,
+    target_repository: &str,
+    target_package: Option<&str>,
+) -> (crate::gates::CheckOutcome, Option<String>) {
+    use crate::gates::CheckOutcome;
+    let meta = match bound_project_meta(client, target_project, "target project") {
+        Ok(meta) => meta,
+        Err(outcome) => return (outcome, None),
+    };
+    if !meta
+        .repositories
+        .iter()
+        .any(|repository| repository.name == target_repository)
+    {
+        return (
+            CheckOutcome::Fail {
+                reason: format!("{target_project} meta names no repository {target_repository}"),
+            },
+            None,
+        );
+    }
+    let mut legs: Vec<(CheckOutcome, Option<String>)> = Vec::new();
+    for repository in &meta.repositories {
+        if repository.name == target_repository {
+            continue;
+        }
+        if repository.paths.iter().any(|(project, name)| {
+            name == target_repository && (project.is_empty() || project == target_project)
+        }) {
+            legs.push((
+                CheckOutcome::Fail {
+                    reason: format!(
+                        "repository {} of {target_project} path-depends on {target_repository}",
+                        repository.name
+                    ),
+                },
+                None,
+            ));
+        }
+        if repository.release_targets.iter().any(|target| {
+            target.repository == target_repository && target.project == target_project
+        }) {
+            legs.push((
+                CheckOutcome::Fail {
+                    reason: format!(
+                        "repository {} of {target_project} releases into {target_repository}",
+                        repository.name
+                    ),
+                },
+                None,
+            ));
+        }
+    }
+    if legs.is_empty() {
+        legs.push((
+            CheckOutcome::Pass,
+            Some(format!(
+                "{target_project} meta names repository {target_repository}{}; no other repository of the project path-depends on it or releases into it",
+                target_package
+                    .map(|package| format!(" (delete names package {package})"))
+                    .unwrap_or_default()
+            )),
+        ));
+    }
+    combine_accept_legs(legs)
+}
+
+/// Judge the downgrade leg of a release-shaped accept:
+/// the source spec EVR at the pinned revision against
+/// the destination package's current spec, under the
+/// operator downgrade overrides. A destination with no
+/// package is a first release; a comparison that never
+/// ran against a present destination judges UNJUDGED.
+fn downgrade_accept_outcome(
+    client: &SshObsClient<'_>,
+    source_project: &str,
+    source_package: &str,
+    source_rev: Option<&str>,
+    destination_project: &str,
+    destination_package: &str,
+) -> (crate::gates::CheckOutcome, Option<String>) {
+    use crate::gates::CheckOutcome;
+    use crate::obs_gateway::ObsGateway as _;
+    let gateway = crate::obs_gateway::GeectlObsGateway::new(client);
+    let specs = |project: &str,
+                 package: &str,
+                 rev: Option<&geectl::obs::RevisionSpec>|
+     -> Result<Option<Vec<(String, String)>>, GeectlError> {
+        let listing = match rev {
+            Some(rev) => gateway.source_files_at_rev(project, package, rev),
+            None => gateway.source_files(project, package),
+        };
+        let listing = match listing {
+            Ok(listing) => listing,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut files = Vec::new();
+        for name in listing
+            .keys()
+            .filter(|name| crate::gates::is_spec_file(name))
+        {
+            files.push((
+                name.clone(),
+                gateway.source_file(project, package, name, rev.cloned())?,
+            ));
+        }
+        Ok(Some(files))
+    };
+    let new_files = match geectl::obs::RevisionSpec::parse(source_rev.unwrap_or_default())
+        .map_err(|error| error.to_string())
+        .and_then(|rev| {
+            specs(source_project, source_package, Some(&rev)).map_err(|error| error.to_string())
+        }) {
+        Err(error) => {
+            return (
+                CheckOutcome::Unknown {
+                    reason: format!("source specs at the pinned revision unreadable: {error}"),
+                },
+                None,
+            );
+        }
+        Ok(None) => {
+            return (
+                CheckOutcome::Unknown {
+                    reason: format!(
+                        "source package {source_project}/{source_package} is absent; no spec to judge"
+                    ),
+                },
+                None,
+            );
+        }
+        Ok(Some(files)) if files.is_empty() => {
+            return (
+                CheckOutcome::Unknown {
+                    reason: format!(
+                        "source package {source_project}/{source_package} carries no spec to judge"
+                    ),
+                },
+                None,
+            );
+        }
+        Ok(Some(files)) => files,
+    };
+    let base = match specs(destination_project, destination_package, None) {
+        Ok(files) => files,
+        Err(error) => {
+            return (
+                CheckOutcome::Unknown {
+                    reason: format!("destination specs unreadable: {error}"),
+                },
+                None,
+            );
+        }
+    };
+    let judgement = crate::downgrade_policy::judge_downgrade(
+        &new_files,
+        base.as_deref(),
+        Some(destination_package),
+        Some(destination_project),
+        &client.releaser_downgrade_overrides,
+    );
+    if !judgement.downgrades.is_empty() {
+        (
+            CheckOutcome::Fail {
+                reason: judgement.downgrades.join("; "),
+            },
+            None,
+        )
+    } else if !judgement.unknowns.is_empty() {
+        (
+            CheckOutcome::Unknown {
+                reason: judgement.unknowns.join("; "),
+            },
+            None,
+        )
+    } else if base.is_some()
+        && let Some(skipped) = &judgement.skipped
+    {
+        (
+            CheckOutcome::Unknown {
+                reason: skipped.clone(),
+            },
+            None,
+        )
+    } else if !judgement.allowed.is_empty() {
+        (CheckOutcome::Pass, Some(judgement.allowed.join("; ")))
+    } else {
+        (CheckOutcome::Pass, None)
+    }
+}
+
+/// Judge the build evidence of a release-shaped accept:
+/// the source package's build cells in the named
+/// repository on every judged arch that repository
+/// carries in the source project, read as the build
+/// result matrix so each cell's dirty flag and
+/// repository code judge with its package status. The
+/// main package and every multibuild flavor status in
+/// the cell judge alike: at least one judged arch must
+/// stand settled succeeded (not dirty, settled
+/// repository code) for the main package, no main or
+/// flavor status may stand settled failed, broken, or
+/// unresolvable, and a dirty, unsettled, missing,
+/// duplicated-conflicting, or unread cell judges
+/// UNJUDGED — a dirty succeeded cell is never settled
+/// evidence, its binaries predate the tree the
+/// downgrade leg judged. Excluded and disabled settled
+/// cells release nothing and do not block the archs
+/// that did.
+fn release_build_outcome(
+    client: &SshObsClient<'_>,
+    source_project: &str,
+    source_package: &str,
+    repository: &str,
+) -> (crate::gates::CheckOutcome, Option<String>) {
+    use crate::gates::CheckOutcome;
+    let meta = match bound_project_meta(client, source_project, "source project") {
+        Ok(meta) => meta,
+        Err(outcome) => return (outcome, None),
+    };
+    let Some(cell) = meta
+        .repositories
+        .iter()
+        .find(|candidate| candidate.name == repository)
+    else {
+        return (
+            CheckOutcome::Unknown {
+                reason: format!(
+                    "source project {source_project} meta names no repository {repository}; the release build cell is unjudged"
+                ),
+            },
+            None,
+        );
+    };
+    let archs: Vec<&str> = cell
+        .arch
+        .iter()
+        .map(String::as_str)
+        .filter(|arch| crate::scope::is_default_arch(arch))
+        .collect();
+    if archs.is_empty() {
+        return (
+            CheckOutcome::Unknown {
+                reason: format!(
+                    "{source_project}/{repository} carries no judged-arch cell; the release build is unjudged"
+                ),
+            },
+            None,
+        );
+    }
+    let matrix = match client.results(
+        source_project,
+        &geectl::obs::ResultsQuery {
+            package: Some(source_package.to_string()),
+            multibuild: true,
+            ..geectl::obs::ResultsQuery::default()
+        },
+    ) {
+        Ok(matrix) => matrix,
+        Err(error) => {
+            return (
+                CheckOutcome::Unknown {
+                    reason: format!(
+                        "{source_project}/{source_package} build results in {repository} unreadable: {error}"
+                    ),
+                },
+                None,
+            );
+        }
+    };
+    let mut legs: Vec<(CheckOutcome, Option<String>)> = Vec::new();
+    let mut succeeded: Vec<&str> = Vec::new();
+    for arch in archs {
+        // The cell evidence for this arch: package status,
+        // dirty flag, and repository code, bound to the
+        // source project, repository, and the main package
+        // or one of its multibuild flavors.
+        let mut evidence: Vec<(&str, bool, &str)> = Vec::new();
+        let mut flavor_evidence: Vec<(&str, &str, bool, &str)> = Vec::new();
+        for cell in &matrix.results {
+            if cell.project != source_project || cell.repository != repository || cell.arch != arch
+            {
+                continue;
+            }
+            for status in &cell.statuses {
+                match crate::scope::flavor_suffix(&status.package, source_package) {
+                    Some("") => {
+                        evidence.push((status.code.as_str(), cell.dirty, cell.code.as_str()));
+                    }
+                    Some(_) => flavor_evidence.push((
+                        status.package.as_str(),
+                        status.code.as_str(),
+                        cell.dirty,
+                        cell.code.as_str(),
+                    )),
+                    None => {}
+                }
+            }
+        }
+        evidence.sort_unstable();
+        evidence.dedup();
+        flavor_evidence.sort_unstable();
+        flavor_evidence.dedup();
+        let (status, dirty, repository_code) = match evidence.as_slice() {
+            [] => {
+                legs.push((
+                    CheckOutcome::Unknown {
+                        reason: format!(
+                            "{source_project}/{source_package} has no known build status in {repository}/{arch}"
+                        ),
+                    },
+                    None,
+                ));
+                continue;
+            }
+            [only] => *only,
+            _ => {
+                legs.push((
+                    CheckOutcome::Unknown {
+                        reason: format!(
+                            "{source_project}/{source_package} build cells in {repository}/{arch} conflict; the release build is unjudged"
+                        ),
+                    },
+                    None,
+                ));
+                continue;
+            }
+        };
+        let settled = crate::scope::cell_is_settled_evidence(repository_code, status, dirty);
+        match status {
+            "succeeded" if settled => succeeded.push(arch),
+            "failed" | "broken" | "unresolvable" if settled => legs.push((
+                CheckOutcome::Fail {
+                    reason: format!(
+                        "{source_project}/{source_package} build in {repository}/{arch} is {status}"
+                    ),
+                },
+                None,
+            )),
+            "excluded" | "disabled" if settled => {}
+            _ => legs.push((
+                CheckOutcome::Unknown {
+                    reason: format!(
+                        "{source_project}/{source_package} build in {repository}/{arch} is {status}{}, not settled succeeded",
+                        if dirty {
+                            " in a dirty cell"
+                        } else if !crate::scope::repository_is_settled_evidence(repository_code) {
+                            " in an unsettled repository"
+                        } else {
+                            ""
+                        }
+                    ),
+                },
+                None,
+            )),
+        }
+        // Every multibuild flavor status in the cell
+        // judges with the main package: a settled failed
+        // flavor fails the release, an unsettled or
+        // conflicting flavor judges UNJUDGED, and a settled
+        // succeeded, excluded, or disabled flavor releases
+        // or releases nothing beside the main package.
+        let mut flavors: Vec<&str> = flavor_evidence
+            .iter()
+            .map(|(package, ..)| *package)
+            .collect();
+        flavors.dedup();
+        for flavor in flavors {
+            let cells: Vec<(&str, bool, &str)> = flavor_evidence
+                .iter()
+                .filter(|(package, ..)| *package == flavor)
+                .map(|(_, code, dirty, repository_code)| (*code, *dirty, *repository_code))
+                .collect();
+            let (status, dirty, repository_code) = match cells.as_slice() {
+                [only] => *only,
+                _ => {
+                    legs.push((
+                        CheckOutcome::Unknown {
+                            reason: format!(
+                                "{source_project}/{flavor} build cells in {repository}/{arch} conflict; the release build is unjudged"
+                            ),
+                        },
+                        None,
+                    ));
+                    continue;
+                }
+            };
+            let settled = crate::scope::cell_is_settled_evidence(repository_code, status, dirty);
+            match status {
+                "succeeded" | "excluded" | "disabled" if settled => {}
+                "failed" | "broken" | "unresolvable" if settled => legs.push((
+                    CheckOutcome::Fail {
+                        reason: format!(
+                            "{source_project}/{flavor} build in {repository}/{arch} is {status}"
+                        ),
+                    },
+                    None,
+                )),
+                _ => legs.push((
+                    CheckOutcome::Unknown {
+                        reason: format!(
+                            "{source_project}/{flavor} build in {repository}/{arch} is {status}{}, not settled succeeded",
+                            if dirty {
+                                " in a dirty cell"
+                            } else if !crate::scope::repository_is_settled_evidence(
+                                repository_code,
+                            ) {
+                                " in an unsettled repository"
+                            } else {
+                                ""
+                            }
+                        ),
+                    },
+                    None,
+                )),
+            }
+        }
+    }
+    if succeeded.is_empty() && legs.is_empty() {
+        legs.push((
+            CheckOutcome::Unknown {
+                reason: format!(
+                    "{source_project}/{source_package} succeeded on no judged arch in {repository}; nothing judged to release"
+                ),
+            },
+            None,
+        ));
+    }
+    if legs.is_empty() {
+        legs.push((
+            CheckOutcome::Pass,
+            Some(format!(
+                "{source_project}/{source_package} build succeeded in {repository} on {}",
+                succeeded.join(", ")
+            )),
+        ));
+    }
+    combine_accept_legs(legs)
+}
+
+/// Judge a maintenance-incident accept: the source
+/// package exists at its pinned revision, the target is
+/// a maintenance project, a named target repository
+/// stands in its meta, a named release project exists,
+/// and the accept effects judge. Accepting copies the
+/// source into a new incident project; the merged-repo
+/// landing gates judge the later release, not the
+/// incident creation.
+#[allow(clippy::too_many_arguments)]
+fn maintenance_incident_accept_outcome(
+    client: &SshObsClient<'_>,
+    source_project: &str,
+    source_package: &str,
+    source_rev: Option<&str>,
+    target_project: &str,
+    target_package: &str,
+    target_repository: Option<&str>,
+    target_release_project: Option<&str>,
+    effects: AcceptEffects,
+) -> (crate::gates::CheckOutcome, Option<String>) {
+    use crate::gates::CheckOutcome;
+    let mut legs: Vec<(CheckOutcome, Option<String>)> = vec![
+        (
+            package_exists_outcome(client, source_project, source_package, "source"),
+            None,
+        ),
+        (
+            pinned_source_outcome(client, source_project, source_package, source_rev),
+            None,
+        ),
+    ];
+    match bound_project_meta(client, target_project, "target project") {
+        Ok(meta) => {
+            legs.push(maintenance_kind_leg(&meta, target_project));
+            if let Some(repository) = target_repository
+                && !meta
+                    .repositories
+                    .iter()
+                    .any(|candidate| candidate.name == repository)
+            {
+                legs.push((
+                    CheckOutcome::Fail {
+                        reason: format!("{target_project} meta names no repository {repository}"),
+                    },
+                    None,
+                ));
+            }
+        }
+        Err(outcome) => legs.push((outcome, None)),
+    }
+    match target_release_project {
+        Some(release_project) if release_project.trim().is_empty() => legs.push((
+            CheckOutcome::Unknown {
+                reason: format!(
+                    "action names a blank release project for {target_project}; the release destination is unjudged"
+                ),
+            },
+            None,
+        )),
+        Some(release_project) => {
+            if let Err(outcome) = bound_project_meta(client, release_project, "release project") {
+                legs.push((outcome, None));
+            }
+        }
+        None => {}
+    }
+    legs.push(accept_effects_outcome(
+        client,
+        effects,
+        source_project,
+        source_package,
+        target_project,
+        target_package,
+    ));
+    let (outcome, detail) = combine_accept_legs(legs);
+    let detail = match (outcome.clone(), detail) {
+        (CheckOutcome::Pass, detail) => Some(
+            [
+                Some(format!(
+                    "{source_project}/{source_package} at its pinned revision into maintenance project {target_project} as {target_package}"
+                )),
+                detail,
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("; "),
+        ),
+        (_, detail) => detail,
+    };
+    (outcome, detail)
+}
+
+/// The maintenance-kind leg: a maintenance target's meta
+/// kind must state `maintenance`; another kind fails and
+/// an unstated kind judges UNJUDGED, never a guessed
+/// maintenance project.
+fn maintenance_kind_leg(
+    meta: &geectl::obs::ProjectMeta,
+    target_project: &str,
+) -> (crate::gates::CheckOutcome, Option<String>) {
+    use crate::gates::CheckOutcome;
+    match meta.kind.as_deref() {
+        Some("maintenance") => (CheckOutcome::Pass, None),
+        Some(kind) => (
+            CheckOutcome::Fail {
+                reason: format!("target project {target_project} kind is {kind}, not maintenance"),
+            },
+            None,
+        ),
+        None => (
+            CheckOutcome::Unknown {
+                reason: format!(
+                    "target project {target_project} meta states no kind; the maintenance target is unjudged"
+                ),
+            },
+            None,
+        ),
+    }
+}
+
+/// Judge a release-shaped accept (maintenance release or
+/// plain release): the source package exists at its
+/// pinned revision and built settled succeeded in the
+/// named repository, the target project and repository
+/// stand, the release destination exists, the downgrade
+/// leg judges against the destination package, and the
+/// accept effects judge. The destination is the named
+/// release project when the action names one (plain
+/// release included), else the maintenance target's
+/// update project, else the target project itself. A
+/// maintenance release also requires the maintenance
+/// target kind; an unresolved or blank destination
+/// judges UNJUDGED.
+#[allow(clippy::too_many_arguments)]
+fn release_accept_outcome(
+    client: &SshObsClient<'_>,
+    maintenance: bool,
+    source_project: &str,
+    source_package: &str,
+    source_rev: Option<&str>,
+    target_project: &str,
+    target_package: &str,
+    target_repository: Option<&str>,
+    target_release_project: Option<&str>,
+    effects: AcceptEffects,
+) -> (crate::gates::CheckOutcome, Option<String>) {
+    use crate::gates::CheckOutcome;
+    let mut legs: Vec<(CheckOutcome, Option<String>)> = vec![
+        (
+            package_exists_outcome(client, source_project, source_package, "source"),
+            None,
+        ),
+        (
+            pinned_source_outcome(client, source_project, source_package, source_rev),
+            None,
+        ),
+    ];
+    let repository = match target_repository {
+        Some(repository) if !repository.trim().is_empty() => Some(repository),
+        _ => {
+            legs.push((
+                CheckOutcome::Unknown {
+                    reason: format!(
+                        "action names no target repository in {target_project}; the release cell is unjudged"
+                    ),
+                },
+                None,
+            ));
+            None
+        }
+    };
+    match bound_project_meta(client, target_project, "target project") {
+        Ok(meta) => {
+            if maintenance {
+                legs.push(maintenance_kind_leg(&meta, target_project));
+            }
+            if let Some(repository) = repository
+                && !meta
+                    .repositories
+                    .iter()
+                    .any(|candidate| candidate.name == repository)
+            {
+                legs.push((
+                    CheckOutcome::Fail {
+                        reason: format!("{target_project} meta names no repository {repository}"),
+                    },
+                    None,
+                ));
+            }
+        }
+        Err(outcome) => legs.push((outcome, None)),
+    }
+    // The destination the binaries land in: the named
+    // release project, the maintenance target's update
+    // project, or the target project itself for a plain
+    // release naming none.
+    let destination = match target_release_project {
+        Some(release_project) if !release_project.trim().is_empty() => {
+            Some(release_project.to_string())
+        }
+        Some(_) => {
+            legs.push((
+                CheckOutcome::Unknown {
+                    reason: format!(
+                        "action names a blank release project for {target_project}; the release destination is unjudged"
+                    ),
+                },
+                None,
+            ));
+            None
+        }
+        None if maintenance => match client.project_update_project(target_project) {
+            Ok(Some(update_project)) => Some(update_project),
+            Ok(None) => {
+                legs.push((
+                        CheckOutcome::Unknown {
+                            reason: format!(
+                                "{target_project} names no update project and the action names no release project; the release destination is unjudged"
+                            ),
+                        },
+                        None,
+                    ));
+                None
+            }
+            Err(error) => {
+                legs.push((
+                    CheckOutcome::Unknown {
+                        reason: format!("update project of {target_project} unreadable: {error}"),
+                    },
+                    None,
+                ));
+                None
+            }
+        },
+        None => Some(target_project.to_string()),
+    };
+    if let Some(destination) = &destination
+        && destination != target_project
+        && let Err(outcome) = bound_project_meta(client, destination, "release project")
+    {
+        legs.push((outcome, None));
+    }
+    if let Some(repository) = repository {
+        legs.push(release_build_outcome(
+            client,
+            source_project,
+            source_package,
+            repository,
+        ));
+    }
+    if let Some(destination) = &destination {
+        legs.push(downgrade_accept_outcome(
+            client,
+            source_project,
+            source_package,
+            source_rev,
+            destination,
+            target_package,
+        ));
+    }
+    legs.push(accept_effects_outcome(
+        client,
+        effects,
+        source_project,
+        source_package,
+        target_project,
+        target_package,
+    ));
+    let (outcome, detail) = combine_accept_legs(legs);
+    let detail = match (outcome.clone(), detail, &destination, repository) {
+        (CheckOutcome::Pass, detail, Some(destination), Some(repository)) => Some(
+            [
+                Some(format!(
+                    "{source_project}/{source_package} releases into {destination}/{target_package} via {target_project}/{repository}"
+                )),
+                detail,
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("; "),
+        ),
+        (_, detail, _, _) => detail,
+    };
+    (outcome, detail)
+}
+
+/// Judge a package-delete accept: the target package
+/// exists, no package in the target project's
+/// judged-arch cells build-requires it (the shared
+/// delete-rdeps judge), and no package records it as
+/// its devel package — the same recorded-devel leg the
+/// cleanup and project-delete siblings judge. Reads run
+/// in that order and the first non-pass decides.
+/// Dependents outside the target project are outside
+/// the judged bound.
+fn delete_accept_outcome(
+    client: &SshObsClient<'_>,
+    target_project: &str,
+    target_package: &str,
+) -> (crate::gates::CheckOutcome, Option<String>) {
+    use crate::gates::CheckOutcome;
+    let target = format!("{target_project}/{target_package}");
+    let exists = package_exists_outcome(client, target_project, target_package, "target");
+    if !matches!(exists, CheckOutcome::Pass) {
+        return (exists, None);
+    }
+    let rdeps = match crate::rdeps::delete_rdeps_outcome(client, target_project, target_package) {
+        Ok(crate::rdeps::DeleteRdepsOutcome::Clear) => CheckOutcome::Pass,
+        Ok(crate::rdeps::DeleteRdepsOutcome::Dependent { reason }) => CheckOutcome::Fail { reason },
+        Ok(crate::rdeps::DeleteRdepsOutcome::Unknown { reason }) => {
+            CheckOutcome::Unknown { reason }
+        }
+        Err(error) => CheckOutcome::Unknown {
+            reason: format!("delete reverse dependencies of {target} unreadable: {error}"),
+        },
+    };
+    if !matches!(rdeps, CheckOutcome::Pass) {
+        return (rdeps, None);
+    }
+    match recorded_devel_packages(client, target_project, target_package, None) {
+        Ok(named) if !named.is_empty() => (
+            CheckOutcome::Fail {
+                reason: format!(
+                    "delete would remove {target}, the recorded devel package of {}",
+                    named.join(", ")
+                ),
+            },
+            None,
+        ),
+        Ok(_) => (
+            CheckOutcome::Pass,
+            Some(format!(
+                "{target} exists; no package in the judged-arch cells of {target_project} build-requires {target_package} and no package records it as devel"
+            )),
+        ),
+        Err(outcome) => (outcome, None),
+    }
+}
+
+/// Judge one non-submit accept action by its shape gate.
+/// A submit never reaches here: its merged-repo gates
+/// judge in `accept_gates` itself.
+fn judge_accept_action(
+    client: &SshObsClient<'_>,
+    action: &AcceptAction,
+    delete_project_budget: &mut usize,
+) -> (crate::gates::CheckOutcome, Option<String>) {
+    use crate::gates::CheckOutcome;
+    match action {
+        AcceptAction::Submit { .. } => (
+            CheckOutcome::Unknown {
+                reason: "submit accept judges by its merged-repo gates, not a shape gate"
+                    .to_string(),
+            },
+            None,
+        ),
+        AcceptAction::Delete {
+            target_project,
+            target_package,
+        } => delete_accept_outcome(client, target_project, target_package),
+        AcceptAction::DeleteProject { target_project } => {
+            delete_project_accept_outcome(client, target_project, delete_project_budget)
+        }
+        AcceptAction::DeleteRepository {
+            target_project,
+            target_repository,
+            target_package,
+        } => delete_repository_accept_outcome(
+            client,
+            target_project,
+            target_repository,
+            target_package.as_deref(),
+        ),
+        AcceptAction::AddRole {
+            target_project,
+            target_package,
+            grantee,
+            role,
+        } => role_grant_accept_outcome(
+            client,
+            target_project,
+            target_package.as_deref(),
+            grantee,
+            role,
+        ),
+        AcceptAction::SetBugowner {
+            target_project,
+            target_package,
+            grantee,
+        } => role_grant_accept_outcome(
+            client,
+            target_project,
+            target_package.as_deref(),
+            grantee,
+            "bugowner",
+        ),
+        AcceptAction::ChangeDevel {
+            source_project,
+            source_package,
+            target_project,
+            target_package,
+        } => change_devel_accept_outcome(
+            client,
+            source_project,
+            source_package,
+            target_project,
+            target_package,
+        ),
+        AcceptAction::MaintenanceIncident {
+            source_project,
+            source_package,
+            source_rev,
+            target_project,
+            target_package,
+            target_repository,
+            target_release_project,
+            effects,
+        } => maintenance_incident_accept_outcome(
+            client,
+            source_project,
+            source_package,
+            source_rev.as_deref(),
+            target_project,
+            target_package,
+            target_repository.as_deref(),
+            target_release_project.as_deref(),
+            *effects,
+        ),
+        AcceptAction::MaintenanceRelease {
+            source_project,
+            source_package,
+            source_rev,
+            target_project,
+            target_package,
+            target_repository,
+            target_release_project,
+            effects,
+        } => release_accept_outcome(
+            client,
+            true,
+            source_project,
+            source_package,
+            source_rev.as_deref(),
+            target_project,
+            target_package,
+            target_repository.as_deref(),
+            target_release_project.as_deref(),
+            *effects,
+        ),
+        AcceptAction::Release {
+            source_project,
+            source_package,
+            source_rev,
+            target_project,
+            target_package,
+            target_repository,
+            target_release_project,
+            effects,
+        } => release_accept_outcome(
+            client,
+            false,
+            source_project,
+            source_package,
+            source_rev.as_deref(),
+            target_project,
+            target_package,
+            target_repository.as_deref(),
+            target_release_project.as_deref(),
+            *effects,
+        ),
+    }
+}
+
+/// Conflicts between several actions of one shape that
+/// per-action judging against current state cannot see:
+/// duplicate actions, two actions writing the same
+/// target differently (two bugowners, two devel sources,
+/// two sources for one release target, two deletes of
+/// one repository whatever package field they carry),
+/// two actions landing in one release destination
+/// whatever their targets, and a cleanup deleting a
+/// source a sibling action still releases from, targets,
+/// or releases into. A conflict fails the aggregated
+/// gate naming both subjects.
+fn accept_action_conflicts(actions: &[AcceptAction]) -> Vec<String> {
+    let mut conflicts: Vec<String> = Vec::new();
+    for (index, action) in actions.iter().enumerate() {
+        for other in &actions[index + 1..] {
+            if action == other {
+                conflicts.push(format!(
+                    "duplicate {} action for {}",
+                    action.shape(),
+                    action.subject()
+                ));
+                continue;
+            }
+            let same_write_target = match (action, other) {
+                (
+                    AcceptAction::SetBugowner {
+                        target_project: a_project,
+                        target_package: a_package,
+                        ..
+                    },
+                    AcceptAction::SetBugowner {
+                        target_project: b_project,
+                        target_package: b_package,
+                        ..
+                    },
+                ) => a_project == b_project && a_package == b_package,
+                (
+                    AcceptAction::ChangeDevel {
+                        target_project: a_project,
+                        target_package: a_package,
+                        ..
+                    },
+                    AcceptAction::ChangeDevel {
+                        target_project: b_project,
+                        target_package: b_package,
+                        ..
+                    },
+                ) => a_project == b_project && a_package == b_package,
+                (
+                    AcceptAction::MaintenanceIncident {
+                        target_project: a_project,
+                        target_package: a_package,
+                        ..
+                    },
+                    AcceptAction::MaintenanceIncident {
+                        target_project: b_project,
+                        target_package: b_package,
+                        ..
+                    },
+                )
+                | (
+                    AcceptAction::MaintenanceRelease {
+                        target_project: a_project,
+                        target_package: a_package,
+                        ..
+                    },
+                    AcceptAction::MaintenanceRelease {
+                        target_project: b_project,
+                        target_package: b_package,
+                        ..
+                    },
+                )
+                | (
+                    AcceptAction::Release {
+                        target_project: a_project,
+                        target_package: a_package,
+                        ..
+                    },
+                    AcceptAction::Release {
+                        target_project: b_project,
+                        target_package: b_package,
+                        ..
+                    },
+                ) => a_project == b_project && a_package == b_package,
+                (
+                    AcceptAction::DeleteRepository {
+                        target_project: a_project,
+                        target_repository: a_repository,
+                        ..
+                    },
+                    AcceptAction::DeleteRepository {
+                        target_project: b_project,
+                        target_repository: b_repository,
+                        ..
+                    },
+                ) => a_project == b_project && a_repository == b_repository,
+                _ => false,
+            };
+            if same_write_target {
+                conflicts.push(format!(
+                    "conflicting {} actions for one target: {} and {}",
+                    action.shape(),
+                    action.subject(),
+                    other.subject()
+                ));
+                continue;
+            }
+            // Two actions landing in one release
+            // destination judge the downgrade against the
+            // same current destination package; the second
+            // landing is unjudged whatever their targets.
+            if let Some(destination) = action.release_destination()
+                && other.release_destination() == Some(destination)
+            {
+                conflicts.push(format!(
+                    "conflicting {} actions for one release destination {}/{}: {} and {}",
+                    action.shape(),
+                    destination.0,
+                    destination.1,
+                    action.subject(),
+                    other.subject()
+                ));
+                continue;
+            }
+            // A cleanup deletes its source on accept; a
+            // sibling action releasing from, targeting,
+            // releasing into, or also cleaning up that
+            // source judges against state the cleanup
+            // removes.
+            for (cleaning, sibling) in [(action, other), (other, action)] {
+                if let Some((source_project, source_package)) = cleaning.cleanup_source()
+                    && (sibling.source() == Some((source_project, source_package))
+                        || sibling.target() == Some((source_project, source_package))
+                        || sibling.release_destination() == Some((source_project, source_package)))
+                {
+                    conflicts.push(format!(
+                        "conflicting {} actions: cleanup deletes {source_project}/{source_package} on accept while a sibling action uses it: {} and {}",
+                        action.shape(),
+                        action.subject(),
+                        other.subject()
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    conflicts
+}
+
+/// Judge several actions of one non-submit shape into the
+/// shape's one gate verdict: every action judges by the
+/// shape gate, conflicts between actions fail, and the
+/// aggregated verdict is the worst action verdict, its
+/// detail naming the action count and the first standing
+/// reason or the judged subjects.
+fn judge_accept_actions(
+    client: &SshObsClient<'_>,
+    actions: &[AcceptAction],
+) -> crate::releaser::GateVerdict {
+    use crate::gates::CheckOutcome;
+    let gate = actions[0]
+        .single_gate()
+        .expect("non-submit actions state a shape gate");
+    let mut delete_project_budget = MAX_DELETE_PROJECT_PACKAGES;
+    if actions.len() == 1 {
+        let (outcome, pass_detail) =
+            judge_accept_action(client, &actions[0], &mut delete_project_budget);
+        return accept_verdict_detail(gate, outcome, pass_detail);
+    }
+    let mut legs: Vec<(CheckOutcome, Option<String>)> = accept_action_conflicts(actions)
+        .into_iter()
+        .map(|reason| (CheckOutcome::Fail { reason }, None))
+        .collect();
+    for action in actions {
+        legs.push(judge_accept_action(
+            client,
+            action,
+            &mut delete_project_budget,
+        ));
+    }
+    let (outcome, pass_detail) = combine_accept_legs(legs);
+    let count = actions.len();
+    let shape = actions[0].shape();
+    match outcome {
+        CheckOutcome::Pass => accept_verdict_detail(
+            gate,
+            CheckOutcome::Pass,
+            Some(format!(
+                "{count} {shape} actions judged: {}",
+                pass_detail.unwrap_or_else(|| "judged clean".to_string())
+            )),
+        ),
+        CheckOutcome::Fail { reason } => accept_verdict(
+            gate,
+            CheckOutcome::Fail {
+                reason: format!("{count} {shape} actions judged: {reason}"),
+            },
+        ),
+        other => {
+            let reason = match other {
+                CheckOutcome::Unknown { reason }
+                | CheckOutcome::Note { detail: reason }
+                | CheckOutcome::Skipped { reason } => reason,
+                _ => unreachable!("pass and fail handled"),
+            };
+            accept_verdict(
+                gate,
+                CheckOutcome::Unknown {
+                    reason: format!("{count} {shape} actions judged: {reason}"),
+                },
+            )
+        }
     }
 }
 
@@ -1567,18 +3215,72 @@ fn derived_installcheck_mappings(
     }
 }
 
-/// The single action an accept judges, by shape: a submit
-/// (source and target project/package, pinned revision),
-/// a package delete (target project/package), an add-role
-/// or set-bugowner (target, exactly one grantee, a known
-/// role), or a change-devel (source and target package).
-/// Any other request shape (no action, several actions,
-/// another action type, a submit naming no target,
-/// updatelink/makeoriginolder, cleanup of a non-home
-/// source, a project or repository delete, a role grant
-/// naming no or several grantees or an unknown role) is
-/// not judgeable and refuses unjudged naming the shape,
-/// in the gate set of the shape it names.
+/// The accept effects a submit, maintenance, or release
+/// action carries beside its landing: what accepting does
+/// to the source and the devel link. The effects judge
+/// beside the landing gates, never silently inherited
+/// from the request options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct AcceptEffects {
+    /// The target package's devel link moves to the
+    /// source project/package on accept.
+    updatelink: bool,
+    /// The source package is deleted on accept (and its
+    /// project with it, when it was the last package).
+    cleanup: bool,
+    /// The origin is made older on accept. Its exact
+    /// server effect is not judged, so a request carrying
+    /// it refuses UNJUDGED in its effects gate.
+    makeoriginolder: bool,
+}
+
+/// Whether `project` is a home branch project
+/// (`home:<user>:branches:<target...>`): the branch
+/// shape whose cleanup on submit accept is the
+/// branch-death default. A home project that is not a
+/// branch (`home:<user>`, `home:<user>:<project>`) is a
+/// maintained source whose deletion judges like any
+/// other cleanup.
+fn is_home_branch_project(project: &str) -> bool {
+    let mut segments = project.split(':');
+    matches!(segments.next(), Some("home"))
+        && segments.next().is_some_and(|user| !user.is_empty())
+        && matches!(segments.next(), Some("branches"))
+        && segments.next().is_some_and(|target| !target.is_empty())
+}
+
+impl AcceptEffects {
+    /// Whether the effects need their own gate beside a
+    /// submit's merged-repo gates: cleanup of a home
+    /// branch source is the branch-death default the
+    /// plain submit set already carries, so only
+    /// updatelink, makeoriginolder, or cleanup of a
+    /// source that is not a home branch states the
+    /// effects shape.
+    fn states_effects_gate(self, source_project: &str) -> bool {
+        self.updatelink
+            || self.makeoriginolder
+            || (self.cleanup && !is_home_branch_project(source_project))
+    }
+}
+
+/// One action an accept judges, by shape: a submit
+/// (source and target project/package, pinned revision,
+/// accept effects), a package, project, or repository
+/// delete, an add-role or set-bugowner (target, exactly
+/// one grantee, a known role), a change-devel (source
+/// and target package), or a maintenance incident,
+/// maintenance release, or release naming its source
+/// package. Any other action shape (a submit naming no
+/// target, a role grant naming no or several grantees or
+/// an unknown role, a maintenance or release action
+/// naming no source package, an empty name) is not
+/// judgeable and refuses unjudged naming the shape, in
+/// the gate set of the shape it names. Several actions
+/// judge only when every action is the one non-submit
+/// shape; several submits or mixed shapes refuse
+/// unjudged, because per-candidate evidence does not
+/// judge sibling submits landing together.
 #[derive(Debug, PartialEq, Eq)]
 enum AcceptAction {
     Submit {
@@ -1587,10 +3289,19 @@ enum AcceptAction {
         source_rev: Option<String>,
         target_project: String,
         target_package: String,
+        effects: AcceptEffects,
     },
     Delete {
         target_project: String,
         target_package: String,
+    },
+    DeleteProject {
+        target_project: String,
+    },
+    DeleteRepository {
+        target_project: String,
+        target_repository: String,
+        target_package: Option<String>,
     },
     AddRole {
         target_project: String,
@@ -1609,6 +3320,303 @@ enum AcceptAction {
         target_project: String,
         target_package: String,
     },
+    MaintenanceIncident {
+        source_project: String,
+        source_package: String,
+        source_rev: Option<String>,
+        target_project: String,
+        target_package: String,
+        target_repository: Option<String>,
+        target_release_project: Option<String>,
+        effects: AcceptEffects,
+    },
+    MaintenanceRelease {
+        source_project: String,
+        source_package: String,
+        source_rev: Option<String>,
+        target_project: String,
+        target_package: String,
+        target_repository: Option<String>,
+        target_release_project: Option<String>,
+        effects: AcceptEffects,
+    },
+    Release {
+        source_project: String,
+        source_package: String,
+        source_rev: Option<String>,
+        target_project: String,
+        target_package: String,
+        target_repository: Option<String>,
+        target_release_project: Option<String>,
+        effects: AcceptEffects,
+    },
+}
+
+impl AcceptAction {
+    /// The shape name aggregation and refusal details use.
+    fn shape(&self) -> &'static str {
+        match self {
+            AcceptAction::Submit { .. } => "submit",
+            AcceptAction::Delete { .. } => "delete",
+            AcceptAction::DeleteProject { .. } => "delete-project",
+            AcceptAction::DeleteRepository { .. } => "delete-repository",
+            AcceptAction::AddRole { .. } => "add-role",
+            AcceptAction::SetBugowner { .. } => "set-bugowner",
+            AcceptAction::ChangeDevel { .. } => "change-devel",
+            AcceptAction::MaintenanceIncident { .. } => "maintenance-incident",
+            AcceptAction::MaintenanceRelease { .. } => "maintenance-release",
+            AcceptAction::Release { .. } => "release",
+        }
+    }
+
+    /// The one shape gate a non-submit action states.
+    /// A submit states the merged-repo set instead, so it
+    /// has no single gate.
+    fn single_gate(&self) -> Option<&'static str> {
+        match self {
+            AcceptAction::Submit { .. } => None,
+            AcceptAction::Delete { .. } => Some(crate::releaser::DELETE_ACCEPT_GATES[0]),
+            AcceptAction::DeleteProject { .. } => {
+                Some(crate::releaser::DELETE_PROJECT_ACCEPT_GATES[0])
+            }
+            AcceptAction::DeleteRepository { .. } => {
+                Some(crate::releaser::DELETE_REPOSITORY_ACCEPT_GATES[0])
+            }
+            AcceptAction::AddRole { .. } => Some(crate::releaser::ADD_ROLE_ACCEPT_GATES[0]),
+            AcceptAction::SetBugowner { .. } => Some(crate::releaser::SET_BUGOWNER_ACCEPT_GATES[0]),
+            AcceptAction::ChangeDevel { .. } => Some(crate::releaser::CHANGE_DEVEL_ACCEPT_GATES[0]),
+            AcceptAction::MaintenanceIncident { .. } => {
+                Some(crate::releaser::MAINTENANCE_INCIDENT_ACCEPT_GATES[0])
+            }
+            AcceptAction::MaintenanceRelease { .. } => {
+                Some(crate::releaser::MAINTENANCE_RELEASE_ACCEPT_GATES[0])
+            }
+            AcceptAction::Release { .. } => Some(crate::releaser::RELEASE_ACCEPT_GATES[0]),
+        }
+    }
+
+    /// The subject an aggregated verdict names for this
+    /// action: the target it acts on, with its source
+    /// where the shape carries one.
+    fn subject(&self) -> String {
+        match self {
+            AcceptAction::Submit {
+                source_project,
+                source_package,
+                target_project,
+                target_package,
+                ..
+            } => format!("{source_project}/{source_package} -> {target_project}/{target_package}"),
+            AcceptAction::Delete {
+                target_project,
+                target_package,
+            } => format!("{target_project}/{target_package}"),
+            AcceptAction::DeleteProject { target_project } => target_project.clone(),
+            AcceptAction::DeleteRepository {
+                target_project,
+                target_repository,
+                target_package,
+            } => match target_package {
+                Some(package) => {
+                    format!("{target_project}/{target_repository} (package {package})")
+                }
+                None => format!("{target_project}/{target_repository}"),
+            },
+            AcceptAction::AddRole {
+                target_project,
+                target_package,
+                grantee,
+                role,
+            } => format!(
+                "{} {role} on {}",
+                grantee.describe(),
+                target_subject(target_project, target_package.as_deref())
+            ),
+            AcceptAction::SetBugowner {
+                target_project,
+                target_package,
+                grantee,
+            } => format!(
+                "{} bugowner on {}",
+                grantee.describe(),
+                target_subject(target_project, target_package.as_deref())
+            ),
+            AcceptAction::ChangeDevel {
+                source_project,
+                source_package,
+                target_project,
+                target_package,
+            } => format!(
+                "{source_project}/{source_package} devel of {target_project}/{target_package}"
+            ),
+            AcceptAction::MaintenanceIncident {
+                source_project,
+                source_package,
+                target_project,
+                target_package,
+                target_release_project,
+                ..
+            }
+            | AcceptAction::MaintenanceRelease {
+                source_project,
+                source_package,
+                target_project,
+                target_package,
+                target_release_project,
+                ..
+            }
+            | AcceptAction::Release {
+                source_project,
+                source_package,
+                target_project,
+                target_package,
+                target_release_project,
+                ..
+            } => match target_release_project {
+                Some(release_project) if !release_project.trim().is_empty() => format!(
+                    "{source_project}/{source_package} -> {target_project}/{target_package} \
+                     (release project {release_project})"
+                ),
+                _ => {
+                    format!(
+                        "{source_project}/{source_package} -> {target_project}/{target_package}"
+                    )
+                }
+            },
+        }
+    }
+
+    /// The source project/package this action reads
+    /// from, where the shape carries one.
+    fn source(&self) -> Option<(&str, &str)> {
+        match self {
+            AcceptAction::Submit {
+                source_project,
+                source_package,
+                ..
+            }
+            | AcceptAction::ChangeDevel {
+                source_project,
+                source_package,
+                ..
+            }
+            | AcceptAction::MaintenanceIncident {
+                source_project,
+                source_package,
+                ..
+            }
+            | AcceptAction::MaintenanceRelease {
+                source_project,
+                source_package,
+                ..
+            }
+            | AcceptAction::Release {
+                source_project,
+                source_package,
+                ..
+            } => Some((source_project, source_package)),
+            _ => None,
+        }
+    }
+
+    /// The target project/package this action writes,
+    /// where the shape names a package.
+    fn target(&self) -> Option<(&str, &str)> {
+        match self {
+            AcceptAction::Submit {
+                target_project,
+                target_package,
+                ..
+            }
+            | AcceptAction::Delete {
+                target_project,
+                target_package,
+            }
+            | AcceptAction::ChangeDevel {
+                target_project,
+                target_package,
+                ..
+            }
+            | AcceptAction::MaintenanceIncident {
+                target_project,
+                target_package,
+                ..
+            }
+            | AcceptAction::MaintenanceRelease {
+                target_project,
+                target_package,
+                ..
+            }
+            | AcceptAction::Release {
+                target_project,
+                target_package,
+                ..
+            } => Some((target_project, target_package)),
+            _ => None,
+        }
+    }
+
+    /// The release destination project/package this
+    /// action lands in, where the action states it: the
+    /// named release project, or a plain release's target
+    /// project when it names none. A maintenance release
+    /// or incident naming none states no destination
+    /// here — its update project is read at judging, not
+    /// carried by the action — and a blank named release
+    /// project judges UNJUDGED, never a destination.
+    fn release_destination(&self) -> Option<(&str, &str)> {
+        match self {
+            AcceptAction::Release {
+                target_project,
+                target_package,
+                target_release_project,
+                ..
+            } => match target_release_project {
+                Some(release_project) if !release_project.trim().is_empty() => {
+                    Some((release_project, target_package))
+                }
+                Some(_) => None,
+                None => Some((target_project, target_package)),
+            },
+            AcceptAction::MaintenanceIncident {
+                target_package,
+                target_release_project,
+                ..
+            }
+            | AcceptAction::MaintenanceRelease {
+                target_package,
+                target_release_project,
+                ..
+            } => match target_release_project {
+                Some(release_project) if !release_project.trim().is_empty() => {
+                    Some((release_project, target_package))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The source this action's cleanup effect deletes
+    /// on accept, when it carries one.
+    fn cleanup_source(&self) -> Option<(&str, &str)> {
+        let effects = match self {
+            AcceptAction::Submit { effects, .. }
+            | AcceptAction::MaintenanceIncident { effects, .. }
+            | AcceptAction::MaintenanceRelease { effects, .. }
+            | AcceptAction::Release { effects, .. } => effects,
+            _ => return None,
+        };
+        effects.cleanup.then(|| self.source()).flatten()
+    }
+}
+
+/// A project or project/package subject line.
+fn target_subject(project: &str, package: Option<&str>) -> String {
+    match package {
+        Some(package) => format!("{project}/{package}"),
+        None => project.to_string(),
+    }
 }
 
 /// Why an accept shape is not judgeable, and which gate
@@ -1620,7 +3628,66 @@ struct AcceptShapeRefusal {
     detail: String,
 }
 
-fn accept_action(request: &geectl::obs::Request) -> Result<AcceptAction, AcceptShapeRefusal> {
+/// The actions an accept judges: one action of any
+/// judged shape, or several actions all of the one
+/// non-submit shape, aggregated in that shape's gate.
+/// No action, several submits, or mixed shapes refuse
+/// unjudged naming the shapes: per-candidate evidence
+/// does not judge sibling submits landing together, and
+/// a mixed request's interactions are not judged by
+/// per-shape gates. The group's evidence reads are
+/// bounded by this cap: each action reads its shape
+/// gate's fixed evidence set (meta, matrix, spec, and
+/// effects reads, no sweep over packages), and the one
+/// per-package sweep, the project-delete devel search,
+/// is group-budgeted ([`MAX_DELETE_PROJECT_PACKAGES`])
+/// across the group, so one accept reads at most the
+/// cap's worth of shape evidence sets.
+const MAX_ACCEPT_ACTIONS: usize = 128;
+
+fn accept_actions(request: &geectl::obs::Request) -> Result<Vec<AcceptAction>, AcceptShapeRefusal> {
+    let submit_refusal = |detail: String| AcceptShapeRefusal {
+        single_gate: None,
+        detail,
+    };
+    if request.actions.is_empty() {
+        return Err(submit_refusal(format!(
+            "request {} carries no actions; releaser accept judges a submit, delete, add-role, set-bugowner, change-devel, maintenance-incident, maintenance-release, or release action",
+            request.id
+        )));
+    }
+    if request.actions.len() > MAX_ACCEPT_ACTIONS {
+        return Err(submit_refusal(format!(
+            "request {} carries {} actions, over the {MAX_ACCEPT_ACTIONS} an accept judges; the group is unjudged",
+            request.id,
+            request.actions.len()
+        )));
+    }
+    let mut actions = Vec::with_capacity(request.actions.len());
+    for action in &request.actions {
+        actions.push(accept_one_action(request.id, action)?);
+    }
+    if actions.len() > 1 {
+        let shape = actions[0].shape();
+        if shape == "submit" || actions.iter().any(|action| action.shape() != shape) {
+            let shapes: Vec<&str> = actions.iter().map(AcceptAction::shape).collect();
+            return Err(submit_refusal(format!(
+                "request {} carries {} actions ({}); releaser accept judges several actions only when every action is the one non-submit shape, never several submits or mixed shapes",
+                request.id,
+                actions.len(),
+                shapes.join(", ")
+            )));
+        }
+    }
+    Ok(actions)
+}
+
+/// One action's judged shape, or why it is not judgeable
+/// and which gate set states the refusal.
+fn accept_one_action(
+    request_id: u64,
+    action: &geectl::obs::RequestAction,
+) -> Result<AcceptAction, AcceptShapeRefusal> {
     let submit_refusal = |detail: String| AcceptShapeRefusal {
         single_gate: None,
         detail,
@@ -1629,12 +3696,12 @@ fn accept_action(request: &geectl::obs::Request) -> Result<AcceptAction, AcceptS
         single_gate: Some(gate),
         detail,
     };
-    let [action] = request.actions.as_slice() else {
-        return Err(submit_refusal(format!(
-            "request {} carries {} actions; releaser accept judges a single submit, delete, add-role, set-bugowner, or change-devel action",
-            request.id,
-            request.actions.len()
-        )));
+    let effects = |sourceupdate: &Option<geectl::obs::SourceUpdate>,
+                   updatelink: bool,
+                   makeoriginolder: bool| AcceptEffects {
+        updatelink,
+        cleanup: matches!(sourceupdate, Some(geectl::obs::SourceUpdate::Cleanup)),
+        makeoriginolder,
     };
     match action {
         geectl::obs::RequestAction::Submit {
@@ -1647,41 +3714,18 @@ fn accept_action(request: &geectl::obs::Request) -> Result<AcceptAction, AcceptS
             updatelink,
             makeoriginolder,
             ..
-        } => {
-            // Accept-effect options are judged, never
-            // silently inherited: a devel-link rewrite or
-            // make-origin-older is outside the merged-repo
-            // gates, and source cleanup deletes the source
-            // package (and project) — judged only for a
-            // home branch source, the shape cleanup exists
-            // for.
-            if *updatelink || *makeoriginolder {
-                return Err(submit_refusal(format!(
-                    "request {} carries updatelink/makeoriginolder; releaser accept does not judge those effects",
-                    request.id
-                )));
-            }
-            if matches!(sourceupdate, Some(geectl::obs::SourceUpdate::Cleanup))
-                && !source_project.starts_with("home:")
-            {
-                return Err(submit_refusal(format!(
-                    "request {} cleanup would delete non-home source {source_project}/{source_package}; releaser accept does not judge that effect",
-                    request.id
-                )));
-            }
-            Ok(AcceptAction::Submit {
-                source_project: source_project.clone(),
-                source_package: source_package.clone(),
-                source_rev: source_rev.clone(),
-                target_project: target_project.clone(),
-                target_package: target_package
-                    .clone()
-                    .unwrap_or_else(|| source_package.clone()),
-            })
-        }
+        } => Ok(AcceptAction::Submit {
+            source_project: source_project.clone(),
+            source_package: source_package.clone(),
+            source_rev: source_rev.clone(),
+            target_project: target_project.clone(),
+            target_package: target_package
+                .clone()
+                .unwrap_or_else(|| source_package.clone()),
+            effects: effects(sourceupdate, *updatelink, *makeoriginolder),
+        }),
         geectl::obs::RequestAction::Submit { .. } => Err(submit_refusal(format!(
-            "request {} submit action names no target project",
-            request.id
+            "request {request_id} submit action names no target project"
         ))),
         geectl::obs::RequestAction::Delete {
             target_project,
@@ -1693,26 +3737,20 @@ fn accept_action(request: &geectl::obs::Request) -> Result<AcceptAction, AcceptS
         }),
         geectl::obs::RequestAction::Delete {
             target_project,
+            target_package,
             target_repository: Some(repository),
-            ..
-        } => Err(single_refusal(
-            crate::releaser::DELETE_ACCEPT_GATES[0],
-            format!(
-                "request {} deletes repository {repository} of {target_project}; releaser accept judges package deletes, not repository deletes",
-                request.id
-            ),
-        )),
+        } => Ok(AcceptAction::DeleteRepository {
+            target_project: target_project.clone(),
+            target_repository: repository.clone(),
+            target_package: target_package.clone(),
+        }),
         geectl::obs::RequestAction::Delete {
             target_project,
             target_package: None,
-            ..
-        } => Err(single_refusal(
-            crate::releaser::DELETE_ACCEPT_GATES[0],
-            format!(
-                "request {} deletes project {target_project}; releaser accept judges package deletes, not project deletes",
-                request.id
-            ),
-        )),
+            target_repository: None,
+        } => Ok(AcceptAction::DeleteProject {
+            target_project: target_project.clone(),
+        }),
         geectl::obs::RequestAction::AddRole {
             target_project,
             target_package,
@@ -1727,8 +3765,7 @@ fn accept_action(request: &geectl::obs::Request) -> Result<AcceptAction, AcceptS
                     return Err(single_refusal(
                         gate,
                         format!(
-                            "request {} add-role names {} grantees; releaser accept judges exactly one",
-                            request.id,
+                            "request {request_id} add-role names {} grantees; releaser accept judges exactly one",
                             usize::from(person.is_some()) + usize::from(group.is_some())
                         ),
                     ));
@@ -1745,18 +3782,14 @@ fn accept_action(request: &geectl::obs::Request) -> Result<AcceptAction, AcceptS
             {
                 return Err(single_refusal(
                     gate,
-                    format!(
-                        "request {} add-role names an empty target or grantee",
-                        request.id
-                    ),
+                    format!("request {request_id} add-role names an empty target or grantee"),
                 ));
             }
             if !KNOWN_ROLES.contains(&role.as_str()) {
                 return Err(single_refusal(
                     gate,
                     format!(
-                        "request {} grants unknown role {role:?}; releaser accept judges {}",
-                        request.id,
+                        "request {request_id} grants unknown role {role:?}; releaser accept judges {}",
                         KNOWN_ROLES.join(", ")
                     ),
                 ));
@@ -1782,8 +3815,7 @@ fn accept_action(request: &geectl::obs::Request) -> Result<AcceptAction, AcceptS
                     return Err(single_refusal(
                         gate,
                         format!(
-                            "request {} set-bugowner names {} grantees; releaser accept judges exactly one",
-                            request.id,
+                            "request {request_id} set-bugowner names {} grantees; releaser accept judges exactly one",
                             usize::from(person_name.is_some()) + usize::from(group_name.is_some())
                         ),
                     ));
@@ -1800,10 +3832,7 @@ fn accept_action(request: &geectl::obs::Request) -> Result<AcceptAction, AcceptS
             {
                 return Err(single_refusal(
                     gate,
-                    format!(
-                        "request {} set-bugowner names an empty target or grantee",
-                        request.id
-                    ),
+                    format!("request {request_id} set-bugowner names an empty target or grantee"),
                 ));
             }
             Ok(AcceptAction::SetBugowner {
@@ -1829,10 +3858,7 @@ fn accept_action(request: &geectl::obs::Request) -> Result<AcceptAction, AcceptS
             {
                 return Err(single_refusal(
                     crate::releaser::CHANGE_DEVEL_ACCEPT_GATES[0],
-                    format!(
-                        "request {} change-devel names an empty source or target",
-                        request.id
-                    ),
+                    format!("request {request_id} change-devel names an empty source or target"),
                 ));
             }
             Ok(AcceptAction::ChangeDevel {
@@ -1842,10 +3868,139 @@ fn accept_action(request: &geectl::obs::Request) -> Result<AcceptAction, AcceptS
                 target_package: target_package.clone(),
             })
         }
-        other => Err(submit_refusal(format!(
-            "request {} action is {}; releaser accept judges submit, delete, add-role, set-bugowner, and change-devel requests",
-            request.id,
-            other.type_name()
+        geectl::obs::RequestAction::MaintenanceIncident {
+            source_project,
+            source_package,
+            source_rev,
+            target_project,
+            target_package,
+            target_repository,
+            target_release_project,
+            sourceupdate,
+            makeoriginolder,
+            ..
+        } => {
+            let gate = crate::releaser::MAINTENANCE_INCIDENT_ACCEPT_GATES[0];
+            let source_package = named_source_package(
+                request_id,
+                "maintenance-incident",
+                gate,
+                source_project,
+                source_package,
+                target_project,
+            )?;
+            Ok(AcceptAction::MaintenanceIncident {
+                source_project: source_project.clone(),
+                target_package: target_package
+                    .clone()
+                    .unwrap_or_else(|| source_package.clone()),
+                source_package,
+                source_rev: source_rev.clone(),
+                target_project: target_project.clone(),
+                target_repository: target_repository.clone(),
+                target_release_project: target_release_project.clone(),
+                effects: effects(sourceupdate, false, *makeoriginolder),
+            })
+        }
+        geectl::obs::RequestAction::MaintenanceRelease {
+            source_project,
+            source_package,
+            source_rev,
+            target_project,
+            target_package,
+            target_repository,
+            target_release_project,
+            sourceupdate,
+            makeoriginolder,
+            ..
+        } => {
+            let gate = crate::releaser::MAINTENANCE_RELEASE_ACCEPT_GATES[0];
+            let source_package = named_source_package(
+                request_id,
+                "maintenance-release",
+                gate,
+                source_project,
+                source_package,
+                target_project,
+            )?;
+            Ok(AcceptAction::MaintenanceRelease {
+                source_project: source_project.clone(),
+                target_package: target_package
+                    .clone()
+                    .unwrap_or_else(|| source_package.clone()),
+                source_package,
+                source_rev: source_rev.clone(),
+                target_project: target_project.clone(),
+                target_repository: target_repository.clone(),
+                target_release_project: target_release_project.clone(),
+                effects: effects(sourceupdate, false, *makeoriginolder),
+            })
+        }
+        geectl::obs::RequestAction::Release {
+            source_project,
+            source_package,
+            source_rev,
+            target_project,
+            target_package,
+            target_repository,
+            target_release_project,
+            sourceupdate,
+            makeoriginolder,
+            ..
+        } => {
+            let gate = crate::releaser::RELEASE_ACCEPT_GATES[0];
+            let source_package = named_source_package(
+                request_id,
+                "release",
+                gate,
+                source_project,
+                source_package,
+                target_project,
+            )?;
+            Ok(AcceptAction::Release {
+                source_project: source_project.clone(),
+                target_package: target_package
+                    .clone()
+                    .unwrap_or_else(|| source_package.clone()),
+                source_package,
+                source_rev: source_rev.clone(),
+                target_project: target_project.clone(),
+                target_repository: target_repository.clone(),
+                target_release_project: target_release_project.clone(),
+                effects: effects(sourceupdate, false, *makeoriginolder),
+            })
+        }
+    }
+}
+
+/// The source package a maintenance or release action
+/// names, or the shape refusal when it names none (a
+/// whole-project action, whose packages the gate does
+/// not judge one by one) or an empty source or target.
+fn named_source_package(
+    request_id: u64,
+    shape: &str,
+    gate: &'static str,
+    source_project: &str,
+    source_package: &Option<String>,
+    target_project: &str,
+) -> Result<String, AcceptShapeRefusal> {
+    let refusal = |detail: String| AcceptShapeRefusal {
+        single_gate: Some(gate),
+        detail,
+    };
+    if source_project.trim().is_empty() || target_project.trim().is_empty() {
+        return Err(refusal(format!(
+            "request {request_id} {shape} names an empty source or target project"
+        )));
+    }
+    match source_package {
+        Some(package) if !package.trim().is_empty() => Ok(package.clone()),
+        Some(_) => Err(refusal(format!(
+            "request {request_id} {shape} names an empty source package"
+        ))),
+        None => Err(refusal(format!(
+            "request {request_id} {shape} names no source package; releaser accept judges a named package, not a whole-project {shape}"
         ))),
     }
 }
@@ -2006,116 +4161,34 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                 return submit_accept_unjudged(format!("request {request} unreadable: {error}"));
             }
         };
-        let (source_project, source_package, source_rev, target_project, target_package) =
-            match accept_action(&shown) {
-                Ok(AcceptAction::Submit {
-                    source_project,
-                    source_package,
-                    source_rev,
-                    target_project,
-                    target_package,
-                }) => (
-                    source_project,
-                    source_package,
-                    source_rev,
-                    target_project,
-                    target_package,
-                ),
-                Ok(AcceptAction::Delete {
-                    target_project,
-                    target_package,
-                }) => {
-                    // The delete gate is the shared
-                    // reverse-dependency judge every delete
-                    // surface owns: clear only when every
-                    // repository cell of the target project
-                    // on a judged arch was read and none
-                    // names a dependent.
-                    // An auth rejection is the last read
-                    // either way; it records UNJUDGED, never
-                    // a verdict from a refused read.
-                    let outcome = match crate::rdeps::delete_rdeps_outcome(
-                        self,
-                        &target_project,
-                        &target_package,
-                    ) {
-                        Ok(crate::rdeps::DeleteRdepsOutcome::Clear) => CheckOutcome::Pass,
-                        Ok(crate::rdeps::DeleteRdepsOutcome::Dependent { reason }) => {
-                            CheckOutcome::Fail { reason }
-                        }
-                        Ok(crate::rdeps::DeleteRdepsOutcome::Unknown { reason }) => {
-                            CheckOutcome::Unknown { reason }
-                        }
-                        Err(error) => CheckOutcome::Unknown {
-                            reason: format!(
-                                "delete reverse dependencies of {target_project}/{target_package} unreadable: {error}"
-                            ),
-                        },
-                    };
-                    return vec![accept_verdict_detail(
-                        crate::releaser::DELETE_ACCEPT_GATES[0],
-                        outcome,
-                        Some(format!(
-                            "no package in the judged-arch cells of {target_project} build-requires {target_package}"
-                        )),
-                    )];
+        let (source_project, source_package, source_rev, target_project, target_package, effects) =
+            match accept_actions(&shown) {
+                Ok(actions)
+                    if actions.len() > 1 || !matches!(actions[0], AcceptAction::Submit { .. }) =>
+                {
+                    // One non-submit action, or several of the
+                    // one non-submit shape aggregated in its
+                    // gate.
+                    return vec![judge_accept_actions(self, &actions)];
                 }
-                Ok(AcceptAction::AddRole {
-                    target_project,
-                    target_package,
-                    grantee,
-                    role,
-                }) => {
-                    let (outcome, pass_detail) = role_grant_accept_outcome(
-                        self,
-                        &target_project,
-                        target_package.as_deref(),
-                        &grantee,
-                        &role,
-                    );
-                    return vec![accept_verdict_detail(
-                        crate::releaser::ADD_ROLE_ACCEPT_GATES[0],
-                        outcome,
-                        pass_detail,
-                    )];
-                }
-                Ok(AcceptAction::SetBugowner {
-                    target_project,
-                    target_package,
-                    grantee,
-                }) => {
-                    let (outcome, pass_detail) = role_grant_accept_outcome(
-                        self,
-                        &target_project,
-                        target_package.as_deref(),
-                        &grantee,
-                        "bugowner",
-                    );
-                    return vec![accept_verdict_detail(
-                        crate::releaser::SET_BUGOWNER_ACCEPT_GATES[0],
-                        outcome,
-                        pass_detail,
-                    )];
-                }
-                Ok(AcceptAction::ChangeDevel {
-                    source_project,
-                    source_package,
-                    target_project,
-                    target_package,
-                }) => {
-                    let (outcome, pass_detail) = change_devel_accept_outcome(
-                        self,
-                        &source_project,
-                        &source_package,
-                        &target_project,
-                        &target_package,
-                    );
-                    return vec![accept_verdict_detail(
-                        crate::releaser::CHANGE_DEVEL_ACCEPT_GATES[0],
-                        outcome,
-                        pass_detail,
-                    )];
-                }
+                Ok(mut actions) => match actions.pop() {
+                    Some(AcceptAction::Submit {
+                        source_project,
+                        source_package,
+                        source_rev,
+                        target_project,
+                        target_package,
+                        effects,
+                    }) => (
+                        source_project,
+                        source_package,
+                        source_rev,
+                        target_project,
+                        target_package,
+                        effects,
+                    ),
+                    _ => unreachable!("single submit checked above"),
+                },
                 Err(refusal) if refusal.single_gate.is_some() => {
                     return single_accept_unjudged(
                         refusal.single_gate.expect("checked"),
@@ -2138,12 +4211,18 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
             match self.project_meta(&target_project) {
                 Ok(meta) => match landing_repository(&target_project, &meta) {
                     Ok(repository) => repository,
-                    Err(detail) => return submit_accept_unjudged(detail),
+                    Err(detail) => {
+                        return submit_accept_unjudged_for(effects, &source_project, detail);
+                    }
                 },
                 Err(error) => {
-                    return submit_accept_unjudged(format!(
-                        "target {target_project} project meta unreadable: {error}; the landing repository is unjudged"
-                    ));
+                    return submit_accept_unjudged_for(
+                        effects,
+                        &source_project,
+                        format!(
+                            "target {target_project} project meta unreadable: {error}; the landing repository is unjudged"
+                        ),
+                    );
                 }
             }
         };
@@ -2158,9 +4237,13 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
             .as_deref()
             .is_none_or(|rev| rev.trim().is_empty())
         {
-            return submit_accept_unjudged(format!(
-                "request {request} names no pinned source revision; the judged tree cannot be bound to the accepted tree"
-            ));
+            return submit_accept_unjudged_for(
+                effects,
+                &source_project,
+                format!(
+                    "request {request} names no pinned source revision; the judged tree cannot be bound to the accepted tree"
+                ),
+            );
         }
         match self.source_revision_carries_current(
             &source_project,
@@ -2169,14 +4252,20 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
         ) {
             Ok(true) => {}
             Ok(false) => {
-                return submit_accept_unjudged(format!(
-                    "request {request} pins a source revision that no longer carries current {source_project}/{source_package}; the pinned tree is not the judged tree"
-                ));
+                return submit_accept_unjudged_for(
+                    effects,
+                    &source_project,
+                    format!(
+                        "request {request} pins a source revision that no longer carries current {source_project}/{source_package}; the pinned tree is not the judged tree"
+                    ),
+                );
             }
             Err(error) => {
-                return submit_accept_unjudged(format!(
-                    "request {request} source revision unreadable: {error}"
-                ));
+                return submit_accept_unjudged_for(
+                    effects,
+                    &source_project,
+                    format!("request {request} source revision unreadable: {error}"),
+                );
             }
         }
         let gateway = crate::obs_gateway::GeectlObsGateway::new(self);
@@ -2276,123 +4365,16 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                 gateway.build_dependencies(project, repository, arch, package)
             },
         );
-        // Downgrade guard over the spec EVRs both sides.
-        let (downgrade, downgrade_pass_detail) = {
-            // Listing absence is a first submission; a
-            // listed spec that cannot be read is unreadable
-            // evidence, never absence.
-            let specs = |project: &str, package: &str, rev: Option<&geectl::obs::RevisionSpec>| {
-                let listing = match rev {
-                    Some(rev) => gateway.source_files_at_rev(project, package, rev),
-                    None => gateway.source_files(project, package),
-                };
-                let listing = match listing {
-                    Ok(listing) => listing,
-                    Err(error) if error.kind() == ErrorKind::NotFound => {
-                        return Ok::<_, GeectlError>(None);
-                    }
-                    Err(error) => return Err(error),
-                };
-                let mut files = Vec::new();
-                for name in listing
-                    .keys()
-                    .filter(|name| crate::gates::is_spec_file(name))
-                {
-                    files.push((
-                        name.clone(),
-                        gateway.source_file(project, package, name, rev.cloned())?,
-                    ));
-                }
-                Ok::<_, GeectlError>(Some(files))
-            };
-            match geectl::obs::RevisionSpec::parse(source_rev.as_deref().unwrap_or_default())
-                .map_err(|error| error.to_string())
-                .and_then(|rev| {
-                    specs(&source_project, &source_package, Some(&rev))
-                        .map_err(|error| error.to_string())
-                }) {
-                Err(error) => (
-                    CheckOutcome::Unknown {
-                        reason: format!("source specs at the pinned revision unreadable: {error}"),
-                    },
-                    None,
-                ),
-                Ok(None) => (
-                    CheckOutcome::Unknown {
-                        reason: format!(
-                            "source package {source_project}/{source_package} is absent; no spec to judge"
-                        ),
-                    },
-                    None,
-                ),
-                Ok(Some(new_files)) if new_files.is_empty() => (
-                    CheckOutcome::Unknown {
-                        reason: format!(
-                            "source package {source_project}/{source_package} carries no spec to judge"
-                        ),
-                    },
-                    None,
-                ),
-                Ok(Some(new_files)) => {
-                    let base = match specs(&target_project, &target_package, None) {
-                        Ok(files) => files,
-                        Err(error) => {
-                            return submit_accept_verdicts(vec![
-                                (installcheck, landing_detail.clone()),
-                                (build_cycles, landing_detail.clone()),
-                                (duplicated, landing_detail.clone()),
-                                (
-                                    CheckOutcome::Unknown {
-                                        reason: format!("target specs unreadable: {error}"),
-                                    },
-                                    None,
-                                ),
-                            ]);
-                        }
-                    };
-                    let judgement = crate::downgrade_policy::judge_downgrade(
-                        &new_files,
-                        base.as_deref(),
-                        Some(&target_package),
-                        Some(&target_project),
-                        &self.releaser_downgrade_overrides,
-                    );
-                    if !judgement.downgrades.is_empty() {
-                        (
-                            CheckOutcome::Fail {
-                                reason: judgement.downgrades.join("; "),
-                            },
-                            None,
-                        )
-                    } else if !judgement.unknowns.is_empty() {
-                        (
-                            CheckOutcome::Unknown {
-                                reason: judgement.unknowns.join("; "),
-                            },
-                            None,
-                        )
-                    } else if base.is_some()
-                        && let Some(skipped) = &judgement.skipped
-                    {
-                        // A comparison that never ran
-                        // against a present target (spec-less
-                        // or disjoint specs) is unjudged.
-                        (
-                            CheckOutcome::Unknown {
-                                reason: skipped.clone(),
-                            },
-                            None,
-                        )
-                    } else if !judgement.allowed.is_empty() {
-                        // Authorized downgrade passes, and
-                        // the audit detail names the decision.
-                        (CheckOutcome::Pass, Some(judgement.allowed.join("; ")))
-                    } else {
-                        (CheckOutcome::Pass, None)
-                    }
-                }
-            }
-        };
+        // Downgrade guard over the spec EVRs both sides,
+        // judged by the shared release-shaped leg.
+        let (downgrade, downgrade_pass_detail) = downgrade_accept_outcome(
+            self,
+            &source_project,
+            &source_package,
+            source_rev.as_deref(),
+            &target_project,
+            &target_package,
+        );
         // A non-Factory pass names the derived cell on
         // every gate, downgrade-guard included: its own
         // authorized-downgrade detail stands beside the
@@ -2401,12 +4383,34 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
             (Some(detail), Some(cell)) => Some(format!("{detail}; {cell}")),
             (detail, cell) => detail.or(cell),
         };
-        submit_accept_verdicts(vec![
+        let mut verdicts = submit_accept_verdicts(vec![
             (installcheck, landing_detail.clone()),
             (build_cycles, landing_detail.clone()),
             (duplicated, landing_detail),
             (downgrade, downgrade_detail),
-        ])
+        ]);
+        // Accept effects judge beside the landing: a
+        // submit carrying updatelink, cleanup of a
+        // source that is not a home branch, or
+        // makeoriginolder states the effects gate, so
+        // the effect is judged, never
+        // inherited silently from the request options.
+        if effects.states_effects_gate(&source_project) {
+            let (outcome, pass_detail) = accept_effects_outcome(
+                self,
+                effects,
+                &source_project,
+                &source_package,
+                &target_project,
+                &target_package,
+            );
+            verdicts.push(accept_verdict_detail(
+                crate::releaser::SUBMIT_EFFECTS_ACCEPT_GATES[0],
+                outcome,
+                pass_detail,
+            ));
+        }
+        verdicts
     }
 
     fn staging_gates(
@@ -3269,7 +5273,7 @@ mod tests {
     }
 
     #[test]
-    fn accept_action_judges_a_single_submit_or_delete() {
+    fn accept_actions_judge_every_shape_and_aggregate_one_shape() {
         let submit = |target: Option<&str>| geectl::obs::RequestAction::Submit {
             source_project: "devel:foo".to_string(),
             source_package: "foo".to_string(),
@@ -3302,18 +5306,102 @@ mod tests {
             history: Vec::new(),
             accept_at: None,
         };
+        let one = |actions| {
+            let mut judged = accept_actions(&request(actions)).unwrap();
+            assert_eq!(judged.len(), 1);
+            judged.pop().unwrap()
+        };
         assert_eq!(
-            accept_action(&request(vec![submit(Some("openSUSE:Factory"))])).unwrap(),
+            one(vec![submit(Some("openSUSE:Factory"))]),
             AcceptAction::Submit {
                 source_project: "devel:foo".to_string(),
                 source_package: "foo".to_string(),
                 source_rev: None,
                 target_project: "openSUSE:Factory".to_string(),
                 target_package: "foo".to_string(),
+                effects: AcceptEffects::default(),
             }
         );
-        // A single package delete judges as the delete
-        // shape, in any target project.
+        // Accept effects ride the submit shape: updatelink,
+        // makeoriginolder, and cleanup of a source that is
+        // not a home branch state the effects gate; cleanup
+        // of a home branch is the plain submit shape.
+        let mut optioned = submit(Some("openSUSE:Factory"));
+        if let geectl::obs::RequestAction::Submit { updatelink, .. } = &mut optioned {
+            *updatelink = true;
+        }
+        let judged = one(vec![optioned]);
+        assert!(matches!(
+            judged,
+            AcceptAction::Submit {
+                effects: AcceptEffects {
+                    updatelink: true,
+                    ..
+                },
+                ..
+            }
+        ));
+        let mut optioned = submit(Some("openSUSE:Factory"));
+        if let geectl::obs::RequestAction::Submit { sourceupdate, .. } = &mut optioned {
+            *sourceupdate = Some(geectl::obs::SourceUpdate::Cleanup);
+        }
+        let judged = one(vec![optioned.clone()]);
+        assert!(matches!(
+            judged,
+            AcceptAction::Submit {
+                effects: AcceptEffects { cleanup: true, .. },
+                ..
+            }
+        ));
+        if let AcceptAction::Submit {
+            effects,
+            source_project,
+            ..
+        } = &judged
+        {
+            assert!(effects.states_effects_gate(source_project));
+        }
+        if let geectl::obs::RequestAction::Submit { source_project, .. } = &mut optioned {
+            *source_project = "home:alice:branches:devel:foo".to_string();
+        }
+        let judged = one(vec![optioned.clone()]);
+        if let AcceptAction::Submit {
+            effects,
+            source_project,
+            ..
+        } = &judged
+        {
+            assert!(!effects.states_effects_gate(source_project));
+        }
+        // Cleanup of a home source that is not a home
+        // branch states the effects gate: only the branch
+        // shape is the plain submit.
+        for source in [
+            "home:alice",
+            "home:alice:myproject",
+            "home:alice:branches",
+            "home:alice:branches:",
+        ] {
+            let mut optioned = optioned.clone();
+            if let geectl::obs::RequestAction::Submit { source_project, .. } = &mut optioned {
+                *source_project = source.to_string();
+            }
+            let judged = one(vec![optioned]);
+            if let AcceptAction::Submit {
+                effects,
+                source_project,
+                ..
+            } = &judged
+            {
+                assert!(
+                    effects.states_effects_gate(source_project),
+                    "cleanup of {source} states the effects gate"
+                );
+            }
+        }
+        // Package, project, and repository deletes judge as
+        // their own shapes: a repository named with or
+        // without a package is a repository delete.
         let delete =
             |package: Option<&str>, repository: Option<&str>| geectl::obs::RequestAction::Delete {
                 target_project: "devel:foo".to_string(),
@@ -3321,68 +5409,36 @@ mod tests {
                 target_repository: repository.map(str::to_string),
             };
         assert_eq!(
-            accept_action(&request(vec![delete(Some("foo"), None)])).unwrap(),
+            one(vec![delete(Some("foo"), None)]),
             AcceptAction::Delete {
                 target_project: "devel:foo".to_string(),
                 target_package: "foo".to_string(),
             }
         );
-        // Project and repository deletes refuse in the
-        // delete gate set, naming the shape: a repository
-        // named with no package is a repository delete,
-        // not a project delete.
-        for (action, named) in [
-            (delete(None, None), "deletes project devel:foo"),
-            (
-                delete(None, Some("standard")),
-                "deletes repository standard of devel:foo",
-            ),
-            (
-                delete(Some("foo"), Some("standard")),
-                "deletes repository standard of devel:foo",
-            ),
-        ] {
-            let refusal = accept_action(&request(vec![action])).unwrap_err();
-            assert_eq!(
-                refusal.single_gate,
-                Some("delete-rdeps"),
-                "{}",
-                refusal.detail
-            );
-            assert!(refusal.detail.contains(named), "{}", refusal.detail);
-            let verdicts = single_accept_unjudged("delete-rdeps", refusal.detail);
-            assert_eq!(verdicts.len(), 1);
-            assert_eq!(verdicts[0].gate, "delete-rdeps");
-            assert_eq!(
-                verdicts[0].verdict,
-                crate::releaser::GateVerdictKind::Unjudged
-            );
-        }
-        // Accept-effect options refuse: updatelink,
-        // makeoriginolder, cleanup of a non-home source.
-        // Cleanup of a home branch judges.
-        let mut optioned = submit(Some("openSUSE:Factory"));
-        if let geectl::obs::RequestAction::Submit { updatelink, .. } = &mut optioned {
-            *updatelink = true;
-        }
-        assert!(accept_action(&request(vec![optioned])).is_err());
-        let mut optioned = submit(Some("openSUSE:Factory"));
-        if let geectl::obs::RequestAction::Submit {
-            makeoriginolder, ..
-        } = &mut optioned
-        {
-            *makeoriginolder = true;
-        }
-        assert!(accept_action(&request(vec![optioned])).is_err());
-        let mut optioned = submit(Some("openSUSE:Factory"));
-        if let geectl::obs::RequestAction::Submit { sourceupdate, .. } = &mut optioned {
-            *sourceupdate = Some(geectl::obs::SourceUpdate::Cleanup);
-        }
-        assert!(accept_action(&request(vec![optioned.clone()])).is_err());
-        if let geectl::obs::RequestAction::Submit { source_project, .. } = &mut optioned {
-            *source_project = "home:alice:branches:devel:foo".to_string();
-        }
-        assert!(accept_action(&request(vec![optioned])).is_ok());
+        assert_eq!(
+            one(vec![delete(None, None)]),
+            AcceptAction::DeleteProject {
+                target_project: "devel:foo".to_string(),
+            }
+        );
+        assert_eq!(
+            one(vec![delete(Some("foo"), Some("standard"))]),
+            AcceptAction::DeleteRepository {
+                target_project: "devel:foo".to_string(),
+                target_repository: "standard".to_string(),
+                target_package: Some("foo".to_string()),
+            }
+        );
+        // Several actions of one non-submit shape judge
+        // aggregated; several submits, mixed shapes, no
+        // action, and a targetless submit refuse in the
+        // submit set.
+        let judged = accept_actions(&request(vec![
+            delete(Some("foo"), None),
+            delete(Some("bar"), None),
+        ]))
+        .unwrap();
+        assert_eq!(judged.len(), 2);
         for actions in [
             Vec::new(),
             vec![
@@ -3391,8 +5447,9 @@ mod tests {
             ],
             vec![submit(None)],
             vec![submit(Some("openSUSE:Factory")), delete(Some("foo"), None)],
+            vec![delete(Some("foo"), None), delete(None, None)],
         ] {
-            let refusal = accept_action(&request(actions)).unwrap_err();
+            let refusal = accept_actions(&request(actions)).unwrap_err();
             assert_eq!(refusal.single_gate, None, "{}", refusal.detail);
         }
         // Add-role, set-bugowner, and change-devel judge
@@ -3407,11 +5464,7 @@ mod tests {
             }
         };
         assert_eq!(
-            accept_action(&request(vec![add_role(
-                Some(("alice", "maintainer")),
-                None
-            )]))
-            .unwrap(),
+            one(vec![add_role(Some(("alice", "maintainer")), None)]),
             AcceptAction::AddRole {
                 target_project: "devel:foo".to_string(),
                 target_package: Some("foo".to_string()),
@@ -3419,24 +5472,13 @@ mod tests {
                 role: "maintainer".to_string(),
             }
         );
-        assert!(matches!(
-            accept_action(&request(vec![add_role(
-                None,
-                Some(("factory-maintainers", "reviewer"))
-            )]))
-            .unwrap(),
-            AcceptAction::AddRole {
-                grantee: AcceptGrantee::Group(_),
-                ..
-            }
-        ));
         for action in [
             add_role(None, None),
             add_role(Some(("alice", "maintainer")), Some(("team", "maintainer"))),
             add_role(Some(("alice", "wizard")), None),
             add_role(Some(("", "maintainer")), None),
         ] {
-            let refusal = accept_action(&request(vec![action])).unwrap_err();
+            let refusal = accept_actions(&request(vec![action])).unwrap_err();
             assert_eq!(refusal.single_gate, Some("add-role"), "{}", refusal.detail);
         }
         let set_bugowner =
@@ -3447,7 +5489,7 @@ mod tests {
                 group_name: group.map(str::to_string),
             };
         assert_eq!(
-            accept_action(&request(vec![set_bugowner(None, Some("team"))])).unwrap(),
+            one(vec![set_bugowner(None, Some("team"))]),
             AcceptAction::SetBugowner {
                 target_project: "devel:foo".to_string(),
                 target_package: None,
@@ -3459,7 +5501,7 @@ mod tests {
             set_bugowner(Some("alice"), Some("team")),
             set_bugowner(Some(" "), None),
         ] {
-            let refusal = accept_action(&request(vec![action])).unwrap_err();
+            let refusal = accept_actions(&request(vec![action])).unwrap_err();
             assert_eq!(
                 refusal.single_gate,
                 Some("set-bugowner"),
@@ -3474,7 +5516,7 @@ mod tests {
             target_package: "foo".to_string(),
         };
         assert_eq!(
-            accept_action(&request(vec![change_devel("bar")])).unwrap(),
+            one(vec![change_devel("bar")]),
             AcceptAction::ChangeDevel {
                 source_project: "devel:bar".to_string(),
                 source_package: "bar".to_string(),
@@ -3482,21 +5524,228 @@ mod tests {
                 target_package: "foo".to_string(),
             }
         );
-        let refusal = accept_action(&request(vec![change_devel("")])).unwrap_err();
+        let refusal = accept_actions(&request(vec![change_devel("")])).unwrap_err();
         assert_eq!(
             refusal.single_gate,
             Some("change-devel"),
             "{}",
             refusal.detail
         );
-        // A judged shape beside another action refuses in
-        // the submit set: several actions state no shape.
-        let refusal = accept_action(&request(vec![
-            add_role(Some(("alice", "maintainer")), None),
-            change_devel("bar"),
+        // Maintenance incident, maintenance release, and
+        // release judge as their own shapes naming their
+        // source package; a whole-project action refuses
+        // in its own gate set.
+        let incident = |package: Option<&str>| geectl::obs::RequestAction::MaintenanceIncident {
+            source_project: "home:alice:branches:openSUSE:Leap:16.0:Update".to_string(),
+            source_package: package.map(str::to_string),
+            source_rev: Some("7".to_string()),
+            target_project: "openSUSE:Maintenance".to_string(),
+            target_package: None,
+            target_repository: Some("openSUSE_Leap_16.0_Update".to_string()),
+            target_release_project: None,
+            sourceupdate: None,
+            makeoriginolder: false,
+            acceptinfo: None,
+        };
+        assert!(matches!(
+            one(vec![incident(Some("foo"))]),
+            AcceptAction::MaintenanceIncident {
+                target_package,
+                ..
+            } if target_package == "foo"
+        ));
+        let refusal = accept_actions(&request(vec![incident(None)])).unwrap_err();
+        assert_eq!(
+            refusal.single_gate,
+            Some("maintenance-incident"),
+            "{}",
+            refusal.detail
+        );
+        assert!(
+            refusal.detail.contains("whole-project"),
+            "{}",
+            refusal.detail
+        );
+        // Conflicts between aggregated actions fail naming
+        // both subjects: duplicates and two writes of one
+        // target.
+        let judged = accept_actions(&request(vec![
+            set_bugowner(Some("alice"), None),
+            set_bugowner(Some("bob"), None),
         ]))
-        .unwrap_err();
-        assert_eq!(refusal.single_gate, None, "{}", refusal.detail);
+        .unwrap();
+        let conflicts = accept_action_conflicts(&judged);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert!(conflicts[0].contains("alice"), "{}", conflicts[0]);
+        assert!(conflicts[0].contains("bob"), "{}", conflicts[0]);
+        let judged = accept_actions(&request(vec![
+            delete(Some("foo"), None),
+            delete(Some("foo"), None),
+        ]))
+        .unwrap();
+        assert!(
+            accept_action_conflicts(&judged)[0].contains("duplicate"),
+            "{:?}",
+            accept_action_conflicts(&judged)
+        );
+        // Two repository deletes of one repository conflict
+        // even when their package fields differ.
+        let judged = accept_actions(&request(vec![
+            delete(Some("foo"), Some("standard")),
+            delete(Some("bar"), Some("standard")),
+        ]))
+        .unwrap();
+        let conflicts = accept_action_conflicts(&judged);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert!(conflicts[0].contains("standard"), "{}", conflicts[0]);
+        // A cleanup deleting a source a sibling action
+        // releases from conflicts across the aggregated set.
+        let release = |target: &str, cleanup: bool| geectl::obs::RequestAction::Release {
+            source_project: "devel:foo".to_string(),
+            source_package: Some("foo".to_string()),
+            source_rev: Some("7".to_string()),
+            target_project: target.to_string(),
+            target_package: Some("foo".to_string()),
+            target_repository: Some("standard".to_string()),
+            target_release_project: None,
+            sourceupdate: cleanup.then_some(geectl::obs::SourceUpdate::Cleanup),
+            makeoriginolder: false,
+            acceptinfo: None,
+        };
+        let judged = accept_actions(&request(vec![
+            release("openSUSE:Leap:16.0:Update", true),
+            release("openSUSE:Leap:15.6:Update", false),
+        ]))
+        .unwrap();
+        let conflicts = accept_action_conflicts(&judged);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert!(conflicts[0].contains("cleanup"), "{}", conflicts[0]);
+        assert!(conflicts[0].contains("devel:foo/foo"), "{}", conflicts[0]);
+        // Two releases landing in one release destination
+        // conflict even when their targets differ: both
+        // judge the downgrade against the current
+        // destination package, so the second landing is
+        // unjudged. The subjects name the release project.
+        let release_into = |source_project: &str,
+                            source_package: &str,
+                            target: &str,
+                            target_package: &str,
+                            release_project: Option<&str>,
+                            cleanup: bool| {
+            geectl::obs::RequestAction::Release {
+                source_project: source_project.to_string(),
+                source_package: Some(source_package.to_string()),
+                source_rev: Some("7".to_string()),
+                target_project: target.to_string(),
+                target_package: Some(target_package.to_string()),
+                target_repository: Some("standard".to_string()),
+                target_release_project: release_project.map(str::to_string),
+                sourceupdate: cleanup.then_some(geectl::obs::SourceUpdate::Cleanup),
+                makeoriginolder: false,
+                acceptinfo: None,
+            }
+        };
+        let judged = accept_actions(&request(vec![
+            release_into(
+                "devel:a",
+                "foo",
+                "openSUSE:Leap:16.0:Update",
+                "foo",
+                Some("devel:destination"),
+                false,
+            ),
+            release_into(
+                "devel:b",
+                "foo",
+                "openSUSE:Leap:15.6:Update",
+                "foo",
+                Some("devel:destination"),
+                false,
+            ),
+        ]))
+        .unwrap();
+        let conflicts = accept_action_conflicts(&judged);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert!(
+            conflicts[0].contains("devel:destination/foo"),
+            "{}",
+            conflicts[0]
+        );
+        // A plain release naming no release project lands
+        // in its target, so it conflicts with a sibling
+        // naming that target as its release project.
+        let judged = accept_actions(&request(vec![
+            release_into("devel:a", "foo", "devel:destination", "foo", None, false),
+            release_into(
+                "devel:b",
+                "foo",
+                "openSUSE:Leap:15.6:Update",
+                "foo",
+                Some("devel:destination"),
+                false,
+            ),
+        ]))
+        .unwrap();
+        let conflicts = accept_action_conflicts(&judged);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert!(
+            conflicts[0].contains("devel:destination/foo"),
+            "{}",
+            conflicts[0]
+        );
+        // A cleanup deleting a sibling's release
+        // destination conflicts: the sibling releases into
+        // a package the cleanup removes.
+        let judged = accept_actions(&request(vec![
+            release_into(
+                "devel:foo",
+                "foo",
+                "openSUSE:Leap:16.0:Update",
+                "foo",
+                Some("devel:elsewhere"),
+                true,
+            ),
+            release_into(
+                "devel:bar",
+                "bar",
+                "openSUSE:Leap:15.6:Update",
+                "foo",
+                Some("devel:foo"),
+                false,
+            ),
+        ]))
+        .unwrap();
+        let conflicts = accept_action_conflicts(&judged);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert!(conflicts[0].contains("cleanup"), "{}", conflicts[0]);
+        assert!(conflicts[0].contains("devel:foo/foo"), "{}", conflicts[0]);
+        // Maintenance releases landing in one named
+        // release destination conflict the same way.
+        let maintenance_release =
+            |source_project: &str, target: &str| geectl::obs::RequestAction::MaintenanceRelease {
+                source_project: source_project.to_string(),
+                source_package: Some("foo".to_string()),
+                source_rev: Some("7".to_string()),
+                target_project: target.to_string(),
+                target_package: Some("foo".to_string()),
+                target_repository: Some("standard".to_string()),
+                target_release_project: Some("devel:destination".to_string()),
+                sourceupdate: None,
+                makeoriginolder: false,
+                acceptinfo: None,
+            };
+        let judged = accept_actions(&request(vec![
+            maintenance_release("openSUSE:Maintenance:1", "openSUSE:Maintenance"),
+            maintenance_release("openSUSE:Maintenance:2", "openSUSE:Maintenance:Other"),
+        ]))
+        .unwrap();
+        let conflicts = accept_action_conflicts(&judged);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert!(
+            conflicts[0].contains("devel:destination/foo"),
+            "{}",
+            conflicts[0]
+        );
         // Gate details record bounded and format-stripped.
         let verdicts = submit_accept_unjudged(format!("bad\u{202e}detail{}", "x".repeat(600)));
         assert!(verdicts.iter().all(|verdict| {
@@ -3521,6 +5770,20 @@ mod tests {
             crate::http::FakeHttpClient::new()
                 .with(request_url, request_xml)
                 .with(meta_url, meta)
+                .with(
+                    "https://api.opensuse.org/source/devel:foo/foo/_meta",
+                    "<package name=\"foo\" project=\"devel:foo\"><title>Foo</title></package>",
+                )
+                .with(
+                    "https://api.opensuse.org/search/package?match=\
+                     devel%2F%40project%3D%27devel%3Afoo%27%20and%20\
+                     devel%2F%40package%3D%27foo%27",
+                    "<collection matches=\"0\"></collection>",
+                )
+                .with(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                    "other devel:other\n",
+                )
         };
         let judged = |http: &crate::http::FakeHttpClient| {
             let client = crate::test_support::test_obs_client(http);
@@ -3544,6 +5807,36 @@ mod tests {
         ));
         assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Fail);
         assert!(verdict.detail.contains("bar"), "{}", verdict.detail);
+        // A recorded devel package fails even with clear
+        // cells, and a proven-absent target fails.
+        let devel_search = "https://api.opensuse.org/search/package?match=\
+             devel%2F%40project%3D%27devel%3Afoo%27%20and%20\
+             devel%2F%40package%3D%27foo%27";
+        let package_meta = "https://api.opensuse.org/source/devel:foo/foo/_meta";
+        let verdict = judged(&base().with(cell_url, "<builddepinfo/>").with(
+            devel_search,
+            "<collection matches=\"1\">\
+                     <package project=\"openSUSE:Factory\" name=\"foo\"/></collection>",
+        ));
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Fail);
+        assert!(
+            verdict
+                .detail
+                .contains("recorded devel package of openSUSE:Factory/foo"),
+            "{}",
+            verdict.detail
+        );
+        let verdict = judged(&base().with(cell_url, "<builddepinfo/>").with_status(
+            package_meta,
+            404,
+            "",
+        ));
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Fail);
+        assert!(
+            verdict.detail.contains("does not exist"),
+            "{}",
+            verdict.detail
+        );
         // An unread cell judges UNJUDGED, never clear.
         let verdict = judged(&base());
         assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Unjudged);
@@ -3761,6 +6054,18 @@ mod tests {
             "{}",
             verdict.detail
         );
+        // A home source as the new devel fails, like the
+        // updatelink sibling, before any evidence read.
+        let verdict = judged(&crate::http::FakeHttpClient::new().with(
+            request_url,
+            &request(
+                "<action type=\"change_devel\"><source project=\"home:alice:branches:devel:foo\" package=\"foo\" />\
+                <target project=\"openSUSE:Factory\" package=\"foo\" /></action>",
+            ),
+        ));
+        assert_eq!(verdict.gate, "change-devel");
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Fail);
+        assert!(verdict.detail.contains("home"), "{}", verdict.detail);
         // A target meta answering another package judges
         // UNJUDGED, never existence of the named target.
         let verdict = judged(
@@ -3798,6 +6103,876 @@ mod tests {
         );
         let _ = crate::error::take_auth_rejection();
     }
+    #[test]
+    fn accept_gates_delete_project_and_repository_judge_from_reads() {
+        use crate::releaser::ReleaserForge as _;
+        let _ = crate::error::take_auth_rejection();
+        let request_url = "https://api.opensuse.org/request/123?withhistory=1";
+        let request = |action: &str| {
+            format!(
+                "<request id=\"123\" creator=\"alice\">{action}\
+                <state name=\"new\" when=\"2010-12-27T01:36:29\" who=\"alice\" /></request>"
+            )
+        };
+        let judged = |http: &crate::http::FakeHttpClient| {
+            let client = crate::test_support::test_obs_client(http);
+            let verdicts = client.accept_gates("123");
+            assert_eq!(verdicts.len(), 1, "{verdicts:?}");
+            verdicts.into_iter().next().unwrap()
+        };
+        let meta_url = "https://api.opensuse.org/source/devel:foo/_meta";
+        let meta = "<project name=\"devel:foo\"><repository name=\"standard\">\
+            <arch>x86_64</arch></repository></project>";
+        let list_url = "https://api.opensuse.org/source/devel:foo";
+        let devel_search = |package: &str| {
+            format!(
+                "https://api.opensuse.org/search/package?match=\
+                 devel%2F%40project%3D%27devel%3Afoo%27%20and%20\
+                 devel%2F%40package%3D%27{package}%27"
+            )
+        };
+        let index_url =
+            "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages";
+        let delete_project =
+            request("<action type=\"delete\"><target project=\"devel:foo\" /></action>");
+        let base = || {
+            crate::http::FakeHttpClient::new()
+                .with(request_url, &delete_project)
+                .with(meta_url, meta)
+                .with(
+                    list_url,
+                    "<directory><entry name=\"foo\"/><entry name=\"bar\"/></directory>",
+                )
+                .with(index_url, "other devel:other\n")
+        };
+        // No package is devel for a package outside the
+        // project: pass, naming the package count.
+        let verdict = judged(
+            &base()
+                .with(
+                    &devel_search("foo"),
+                    "<collection matches=\"0\"></collection>",
+                )
+                .with(
+                    &devel_search("bar"),
+                    "<collection matches=\"0\"></collection>",
+                ),
+        );
+        assert_eq!(verdict.gate, "delete-project");
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Pass);
+        assert!(
+            verdict.detail.contains("2 package(s)"),
+            "{}",
+            verdict.detail
+        );
+        // Multibuild flavors fold into their base package:
+        // a flavor beside its base charges the budget once,
+        // a base present only as a flavor still judges, and
+        // no devel search runs for a flavor name (the fake
+        // answers no flavor search, so one would judge
+        // UNJUDGED instead of passing).
+        let verdict = judged(
+            &base()
+                .with(
+                    list_url,
+                    "<directory><entry name=\"foo\"/><entry name=\"foo:flavor\"/>\
+                     <entry name=\"bar:onlyflavor\"/></directory>",
+                )
+                .with(
+                    &devel_search("foo"),
+                    "<collection matches=\"0\"></collection>",
+                )
+                .with(
+                    &devel_search("bar"),
+                    "<collection matches=\"0\"></collection>",
+                ),
+        );
+        assert_eq!(
+            verdict.verdict,
+            crate::releaser::GateVerdictKind::Pass,
+            "{}",
+            verdict.detail
+        );
+        assert!(
+            verdict.detail.contains("2 package(s)"),
+            "{}",
+            verdict.detail
+        );
+        // A package recording an outside devel link fails,
+        // naming the outside package.
+        let verdict = judged(
+            &base()
+                .with(
+                    &devel_search("foo"),
+                    "<collection matches=\"1\">\
+                     <package project=\"openSUSE:Factory\" name=\"foo\"/></collection>",
+                )
+                .with(
+                    &devel_search("bar"),
+                    "<collection matches=\"0\"></collection>",
+                ),
+        );
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Fail);
+        assert!(
+            verdict.detail.contains("openSUSE:Factory/foo"),
+            "{}",
+            verdict.detail
+        );
+        // An unread package list judges UNJUDGED.
+        let verdict = judged(
+            &crate::http::FakeHttpClient::new()
+                .with(request_url, &delete_project)
+                .with(meta_url, meta),
+        );
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Unjudged);
+        // Repository delete: named in meta with no dependent
+        // repository passes; a path-dependent repository
+        // fails; an absent repository fails.
+        let delete_repository = request(
+            "<action type=\"delete\"><target project=\"devel:foo\" \
+             repository=\"standard\" /></action>",
+        );
+        let verdict = judged(
+            &crate::http::FakeHttpClient::new()
+                .with(request_url, &delete_repository)
+                .with(meta_url, meta),
+        );
+        assert_eq!(verdict.gate, "delete-repository");
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Pass);
+        let dependent_meta = "<project name=\"devel:foo\">\
+            <repository name=\"standard\"><arch>x86_64</arch></repository>\
+            <repository name=\"images\">\
+            <path project=\"devel:foo\" repository=\"standard\"/>\
+            <arch>x86_64</arch></repository></project>";
+        let verdict = judged(
+            &crate::http::FakeHttpClient::new()
+                .with(request_url, &delete_repository)
+                .with(meta_url, dependent_meta),
+        );
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Fail);
+        assert!(verdict.detail.contains("images"), "{}", verdict.detail);
+        let verdict = judged(
+            &crate::http::FakeHttpClient::new()
+                .with(
+                    request_url,
+                    &request(
+                        "<action type=\"delete\"><target project=\"devel:foo\" \
+                         repository=\"absent\" /></action>",
+                    ),
+                )
+                .with(meta_url, meta),
+        );
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Fail);
+        assert!(verdict.detail.contains("absent"), "{}", verdict.detail);
+        // Aggregated project deletes judge a bounded
+        // total package count across the group, not the
+        // per-action bound times the action count.
+        let mut http = crate::http::FakeHttpClient::new()
+            .with(
+                request_url,
+                &request(
+                    "<action type=\"delete\"><target project=\"devel:foo\" /></action>\
+                     <action type=\"delete\"><target project=\"devel:bar\" /></action>",
+                ),
+            )
+            .with(index_url, "other devel:other\n");
+        for project in ["devel:foo", "devel:bar"] {
+            http = http.with(
+                &format!("https://api.opensuse.org/source/{project}/_meta"),
+                &format!(
+                    "<project name=\"{project}\"><repository name=\"standard\">\
+                     <arch>x86_64</arch></repository></project>"
+                ),
+            );
+            let entries: String = (0..60)
+                .map(|index| format!("<entry name=\"pkg{index}\"/>"))
+                .collect();
+            http = http.with(
+                &format!("https://api.opensuse.org/source/{project}"),
+                &format!("<directory>{entries}</directory>"),
+            );
+            for index in 0..60 {
+                http = http.with(
+                    &format!(
+                        "https://api.opensuse.org/search/package?match=\
+                         devel%2F%40project%3D%27{}%27%20and%20\
+                         devel%2F%40package%3D%27pkg{index}%27",
+                        project.replace(':', "%3A")
+                    ),
+                    "<collection matches=\"0\"></collection>",
+                );
+            }
+        }
+        let verdict = judged(&http);
+        assert_eq!(
+            verdict.verdict,
+            crate::releaser::GateVerdictKind::Unjudged,
+            "{}",
+            verdict.detail
+        );
+        assert!(verdict.detail.contains("100"), "{}", verdict.detail);
+        // The aggregated count leads the detail, so the
+        // bounded audit truncation cannot lose it behind
+        // the joined leg reasons.
+        assert!(
+            verdict
+                .detail
+                .starts_with("2 delete-project actions judged: "),
+            "{}",
+            verdict.detail
+        );
+        let _ = crate::error::take_auth_rejection();
+    }
+
+    #[test]
+    fn accept_gates_maintenance_and_release_judge_from_reads() {
+        use crate::releaser::ReleaserForge as _;
+        let _ = crate::error::take_auth_rejection();
+        let request_url = "https://api.opensuse.org/request/123?withhistory=1";
+        let request = |action: &str| {
+            format!(
+                "<request id=\"123\" creator=\"alice\">{action}\
+                <state name=\"new\" when=\"2010-12-27T01:36:29\" who=\"alice\" /></request>"
+            )
+        };
+        let judged = |http: &crate::http::FakeHttpClient| {
+            let client = crate::test_support::test_obs_client(http);
+            let verdicts = client.accept_gates("123");
+            assert_eq!(verdicts.len(), 1, "{verdicts:?}");
+            verdicts.into_iter().next().unwrap()
+        };
+        let rev = "a".repeat(32);
+        let listing = format!(
+            "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{rev}\">\
+             <entry name=\"foo.spec\" md5=\"{}\" size=\"100\" mtime=\"1700000000\"/>\
+             </directory>",
+            "b".repeat(32)
+        );
+        let spec = |version: &str| {
+            format!(
+                "Name: foo\nVersion: {version}\nRelease: 1\nSummary: Foo\n\
+                 License: MIT\n\n%description\nFoo.\n"
+            )
+        };
+        let maintenance_meta = "<project name=\"openSUSE:Maintenance\" kind=\"maintenance\">\
+            <repository name=\"openSUSE_Leap_16.0_Update\">\
+            <arch>x86_64</arch></repository></project>";
+        // Maintenance incident: pinned source into a
+        // maintenance project passes; a non-maintenance
+        // target kind fails.
+        let incident = request(&format!(
+            "<action type=\"maintenance_incident\">\
+             <source project=\"home:alice:branches:devel:foo\" package=\"foo\" rev=\"{rev}\" />\
+             <target project=\"openSUSE:Maintenance\" package=\"foo\" \
+             repository=\"openSUSE_Leap_16.0_Update\" /></action>"
+        ));
+        let incident_base = || {
+            crate::http::FakeHttpClient::new()
+                .with(request_url, &incident)
+                .with(
+                    "https://api.opensuse.org/source/home:alice:branches:devel:foo/foo/_meta",
+                    "<package name=\"foo\" project=\"home:alice:branches:devel:foo\">\
+                     <title>Foo</title></package>",
+                )
+                .with(
+                    "https://api.opensuse.org/source/home:alice:branches:devel:foo/foo",
+                    &listing,
+                )
+        };
+        let verdict = judged(&incident_base().with(
+            "https://api.opensuse.org/source/openSUSE:Maintenance/_meta",
+            maintenance_meta,
+        ));
+        assert_eq!(verdict.gate, "maintenance-incident");
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Pass);
+        let verdict = judged(&incident_base().with(
+            "https://api.opensuse.org/source/openSUSE:Maintenance/_meta",
+            "<project name=\"openSUSE:Maintenance\">\
+             <repository name=\"openSUSE_Leap_16.0_Update\">\
+             <arch>x86_64</arch></repository></project>",
+        ));
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Unjudged);
+        assert!(verdict.detail.contains("no kind"), "{}", verdict.detail);
+        // Maintenance release: succeeded build and a newer
+        // spec than the release project passes; a failed
+        // build fails; no named repository judges UNJUDGED.
+        let release = |repository: &str| {
+            request(&format!(
+                "<action type=\"maintenance_release\">\
+                 <source project=\"openSUSE:Maintenance:1234\" package=\"foo\" rev=\"{rev}\" />\
+                 <target project=\"openSUSE:Maintenance\" package=\"foo\"{repository} \
+                 releaseproject=\"openSUSE:Leap:16.0:Update\" /></action>"
+            ))
+        };
+        let release_base = |action: &str| {
+            crate::http::FakeHttpClient::new()
+                .with(request_url, action)
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Maintenance:1234/foo/_meta",
+                    "<package name=\"foo\" project=\"openSUSE:Maintenance:1234\">\
+                     <title>Foo</title></package>",
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Maintenance:1234/foo",
+                    &listing,
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Maintenance/_meta",
+                    maintenance_meta,
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Leap:16.0:Update/_meta",
+                    "<project name=\"openSUSE:Leap:16.0:Update\">\
+                     <repository name=\"standard\"><arch>x86_64</arch></repository></project>",
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Maintenance:1234/_meta",
+                    "<project name=\"openSUSE:Maintenance:1234\" kind=\"maintenance_incident\">\
+                     <repository name=\"openSUSE_Leap_16.0_Update\">\
+                     <arch>x86_64</arch></repository></project>",
+                )
+                .with(
+                    &format!(
+                        "https://api.opensuse.org/source/openSUSE:Maintenance:1234/foo?rev={rev}"
+                    ),
+                    &listing,
+                )
+                .with(
+                    &format!(
+                        "https://api.opensuse.org/source/openSUSE:Maintenance:1234/foo/foo.spec?rev={rev}"
+                    ),
+                    &spec("1.1"),
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Leap:16.0:Update/foo",
+                    &listing,
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Leap:16.0:Update/foo/foo.spec",
+                    &spec("1.0"),
+                )
+        };
+        let results_url = "https://api.opensuse.org/build/openSUSE:Maintenance:1234/_result?package=foo&multibuild=1";
+        let result_matrix = |code: &str| {
+            format!(
+                "<resultlist state=\"abc\"><result project=\"openSUSE:Maintenance:1234\" \
+                 repository=\"openSUSE_Leap_16.0_Update\" arch=\"x86_64\" \
+                 code=\"published\" state=\"published\">\
+                 <status package=\"foo\" code=\"{code}\"/></result></resultlist>"
+            )
+        };
+        let verdict = judged(
+            &release_base(&release(" repository=\"openSUSE_Leap_16.0_Update\""))
+                .with(results_url, &result_matrix("succeeded")),
+        );
+        assert_eq!(verdict.gate, "maintenance-release");
+        assert_eq!(
+            verdict.verdict,
+            crate::releaser::GateVerdictKind::Pass,
+            "{}",
+            verdict.detail
+        );
+        assert!(
+            verdict.detail.contains("openSUSE:Leap:16.0:Update/foo"),
+            "{}",
+            verdict.detail
+        );
+        let verdict = judged(
+            &release_base(&release(" repository=\"openSUSE_Leap_16.0_Update\""))
+                .with(results_url, &result_matrix("failed")),
+        );
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Fail);
+        assert!(verdict.detail.contains("failed"), "{}", verdict.detail);
+        let verdict = judged(&release_base(&release("")));
+        assert_eq!(verdict.verdict, crate::releaser::GateVerdictKind::Unjudged);
+        assert!(
+            verdict.detail.contains("no target repository"),
+            "{}",
+            verdict.detail
+        );
+        // Plain release into a target repository judges the
+        // same build and downgrade legs.
+        let plain = request(&format!(
+            "<action type=\"release\">\
+             <source project=\"devel:foo\" package=\"foo\" rev=\"{rev}\" />\
+             <target project=\"openSUSE:Leap:16.0:Update\" package=\"foo\" \
+             repository=\"standard\" /></action>"
+        ));
+        let verdict = judged(
+            &crate::http::FakeHttpClient::new()
+                .with(request_url, &plain)
+                .with(
+                    "https://api.opensuse.org/source/devel:foo/foo/_meta",
+                    "<package name=\"foo\" project=\"devel:foo\"><title>Foo</title></package>",
+                )
+                .with("https://api.opensuse.org/source/devel:foo/foo", &listing)
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Leap:16.0:Update/_meta",
+                    "<project name=\"openSUSE:Leap:16.0:Update\">\
+                     <repository name=\"standard\"><arch>x86_64</arch></repository></project>",
+                )
+                .with(
+                    "https://api.opensuse.org/source/devel:foo/_meta",
+                    "<project name=\"devel:foo\"><repository name=\"standard\">\
+                     <arch>x86_64</arch></repository></project>",
+                )
+                .with(
+                    "https://api.opensuse.org/build/devel:foo/_result?package=foo&multibuild=1",
+                    "<resultlist state=\"abc\"><result project=\"devel:foo\" \
+                     repository=\"standard\" arch=\"x86_64\" code=\"published\" \
+                     state=\"published\"><status package=\"foo\" code=\"succeeded\"/>\
+                     </result></resultlist>",
+                )
+                .with(
+                    &format!("https://api.opensuse.org/source/devel:foo/foo?rev={rev}"),
+                    &listing,
+                )
+                .with(
+                    &format!("https://api.opensuse.org/source/devel:foo/foo/foo.spec?rev={rev}"),
+                    &spec("1.1"),
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Leap:16.0:Update/foo",
+                    &listing,
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Leap:16.0:Update/foo/foo.spec",
+                    &spec("1.0"),
+                ),
+        );
+        assert_eq!(verdict.gate, "release");
+        assert_eq!(
+            verdict.verdict,
+            crate::releaser::GateVerdictKind::Pass,
+            "{}",
+            verdict.detail
+        );
+        // A plain release naming a release project judges
+        // the downgrade against that destination, not the
+        // target project: a newer destination spec fails
+        // even though the target spec is older. A dirty
+        // succeeded build cell is not settled evidence.
+        let plain_named = request(&format!(
+            "<action type=\"release\">\
+             <source project=\"devel:foo\" package=\"foo\" rev=\"{rev}\" />\
+             <target project=\"openSUSE:Leap:16.0:Update\" package=\"foo\" \
+             repository=\"standard\" releaseproject=\"devel:destination\" /></action>"
+        ));
+        let plain_http = |destination_version: &str, dirty: &str, flavor: &str| {
+            crate::http::FakeHttpClient::new()
+                .with(request_url, &plain_named)
+                .with(
+                    "https://api.opensuse.org/source/devel:foo/foo/_meta",
+                    "<package name=\"foo\" project=\"devel:foo\"><title>Foo</title></package>",
+                )
+                .with("https://api.opensuse.org/source/devel:foo/foo", &listing)
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Leap:16.0:Update/_meta",
+                    "<project name=\"openSUSE:Leap:16.0:Update\">\
+                     <repository name=\"standard\"><arch>x86_64</arch></repository></project>",
+                )
+                .with(
+                    "https://api.opensuse.org/source/devel:destination/_meta",
+                    "<project name=\"devel:destination\">\
+                     <repository name=\"standard\"><arch>x86_64</arch></repository></project>",
+                )
+                .with(
+                    "https://api.opensuse.org/source/devel:foo/_meta",
+                    "<project name=\"devel:foo\"><repository name=\"standard\">\
+                     <arch>x86_64</arch></repository></project>",
+                )
+                .with(
+                    "https://api.opensuse.org/build/devel:foo/_result?package=foo&multibuild=1",
+                    &format!(
+                        "<resultlist state=\"abc\"><result project=\"devel:foo\" \
+                         repository=\"standard\" arch=\"x86_64\" code=\"published\" \
+                         state=\"published\"{dirty}>\
+                         <status package=\"foo\" code=\"succeeded\"/>{flavor}</result></resultlist>"
+                    ),
+                )
+                .with(
+                    &format!("https://api.opensuse.org/source/devel:foo/foo?rev={rev}"),
+                    &listing,
+                )
+                .with(
+                    &format!("https://api.opensuse.org/source/devel:foo/foo/foo.spec?rev={rev}"),
+                    &spec("1.1"),
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Leap:16.0:Update/foo",
+                    &listing,
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Leap:16.0:Update/foo/foo.spec",
+                    &spec("1.0"),
+                )
+                .with(
+                    "https://api.opensuse.org/source/devel:destination/foo",
+                    &listing,
+                )
+                .with(
+                    "https://api.opensuse.org/source/devel:destination/foo/foo.spec",
+                    &spec(destination_version),
+                )
+        };
+        let verdict = judged(&plain_http("1.2", "", ""));
+        assert_eq!(
+            verdict.verdict,
+            crate::releaser::GateVerdictKind::Fail,
+            "{}",
+            verdict.detail
+        );
+        let verdict = judged(&plain_http("1.0", " dirty=\"true\"", ""));
+        assert_eq!(
+            verdict.verdict,
+            crate::releaser::GateVerdictKind::Unjudged,
+            "{}",
+            verdict.detail
+        );
+        assert!(verdict.detail.contains("dirty"), "{}", verdict.detail);
+        let verdict = judged(&plain_http("1.0", "", ""));
+        assert_eq!(
+            verdict.verdict,
+            crate::releaser::GateVerdictKind::Pass,
+            "{}",
+            verdict.detail
+        );
+        assert!(
+            verdict.detail.contains("devel:destination/foo"),
+            "{}",
+            verdict.detail
+        );
+        // Multibuild flavor statuses judge with the main
+        // package: a settled failed flavor fails beside a
+        // settled succeeded main package, an unsettled
+        // flavor judges UNJUDGED, and a settled succeeded
+        // flavor passes.
+        let verdict = judged(&plain_http(
+            "1.0",
+            "",
+            "<status package=\"foo:flavor\" code=\"failed\"/>",
+        ));
+        assert_eq!(
+            verdict.verdict,
+            crate::releaser::GateVerdictKind::Fail,
+            "{}",
+            verdict.detail
+        );
+        assert!(verdict.detail.contains("foo:flavor"), "{}", verdict.detail);
+        let verdict = judged(&plain_http(
+            "1.0",
+            "",
+            "<status package=\"foo:flavor\" code=\"building\"/>",
+        ));
+        assert_eq!(
+            verdict.verdict,
+            crate::releaser::GateVerdictKind::Unjudged,
+            "{}",
+            verdict.detail
+        );
+        assert!(verdict.detail.contains("foo:flavor"), "{}", verdict.detail);
+        let verdict = judged(&plain_http(
+            "1.0",
+            "",
+            "<status package=\"foo:flavor\" code=\"succeeded\"/>",
+        ));
+        assert_eq!(
+            verdict.verdict,
+            crate::releaser::GateVerdictKind::Pass,
+            "{}",
+            verdict.detail
+        );
+        let _ = crate::error::take_auth_rejection();
+    }
+
+    #[test]
+    fn accept_effects_and_aggregated_actions_judge_from_reads() {
+        use crate::gates::CheckOutcome;
+        use crate::releaser::ReleaserForge as _;
+        let _ = crate::error::take_auth_rejection();
+        let request_url = "https://api.opensuse.org/request/123?withhistory=1";
+        let request = |action: &str| {
+            format!(
+                "<request id=\"123\" creator=\"alice\">{action}\
+                <state name=\"new\" when=\"2010-12-27T01:36:29\" who=\"alice\" /></request>"
+            )
+        };
+        // Updatelink moves the devel link from the recorded
+        // devel; a home-branch source fails; cleanup with a
+        // dependent fails; makeoriginolder judges UNJUDGED;
+        // cleanup plus updatelink conflicts.
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/devel:bar/bar/_meta",
+                "<package name=\"bar\" project=\"devel:bar\"><title>Bar</title></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><title>Foo</title>\
+                 <devel project=\"devel:foo\" package=\"foo\" /></package>",
+            );
+        let client = crate::test_support::test_obs_client(&http);
+        let (outcome, detail) = accept_effects_outcome(
+            &client,
+            AcceptEffects {
+                updatelink: true,
+                ..AcceptEffects::default()
+            },
+            "devel:bar",
+            "bar",
+            "openSUSE:Factory",
+            "foo",
+        );
+        assert_eq!(outcome, CheckOutcome::Pass);
+        assert!(
+            detail.unwrap().contains("devel:foo/foo to devel:bar/bar"),
+            "updatelink detail"
+        );
+        let (outcome, _) = accept_effects_outcome(
+            &client,
+            AcceptEffects {
+                updatelink: true,
+                ..AcceptEffects::default()
+            },
+            "home:alice:branches:devel:foo",
+            "foo",
+            "openSUSE:Factory",
+            "foo",
+        );
+        assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
+        let (outcome, _) = accept_effects_outcome(
+            &client,
+            AcceptEffects {
+                makeoriginolder: true,
+                ..AcceptEffects::default()
+            },
+            "devel:bar",
+            "bar",
+            "openSUSE:Factory",
+            "foo",
+        );
+        assert!(
+            matches!(outcome, CheckOutcome::Unknown { .. }),
+            "{outcome:?}"
+        );
+        let (outcome, _) = accept_effects_outcome(
+            &client,
+            AcceptEffects {
+                updatelink: true,
+                cleanup: true,
+                ..AcceptEffects::default()
+            },
+            "devel:bar",
+            "bar",
+            "openSUSE:Factory",
+            "foo",
+        );
+        assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
+        // Cleanup of a devel source with a dependent in
+        // its own project fails through the shared rdeps
+        // judge; clear cells plus no devel record passes
+        // naming the deletion.
+        let cleanup_http = |cell: &str| {
+            crate::http::FakeHttpClient::new()
+                .with(
+                    "https://api.opensuse.org/source/devel:foo/_meta",
+                    "<project name=\"devel:foo\"><repository name=\"standard\">\
+                     <arch>x86_64</arch></repository></project>",
+                )
+                .with(
+                    "https://api.opensuse.org/build/devel:foo/standard/x86_64/\
+                     _builddepinfo?view=revpkgnames&package=foo",
+                    cell,
+                )
+                .with(
+                    "https://api.opensuse.org/search/package?match=\
+                     devel%2F%40project%3D%27devel%3Afoo%27%20and%20\
+                     devel%2F%40package%3D%27foo%27",
+                    "<collection matches=\"0\"></collection>",
+                )
+                .with(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                    "other devel:other\n",
+                )
+                .with(
+                    "https://api.opensuse.org/source/devel:foo",
+                    "<directory><entry name=\"foo\"/><entry name=\"bar\"/></directory>",
+                )
+        };
+        let http = cleanup_http(
+            "<builddepinfo><package name=\"bar\"><pkgdep>foo</pkgdep></package></builddepinfo>",
+        );
+        let client = crate::test_support::test_obs_client(&http);
+        let (outcome, _) = accept_effects_outcome(
+            &client,
+            AcceptEffects {
+                cleanup: true,
+                ..AcceptEffects::default()
+            },
+            "devel:foo",
+            "foo",
+            "openSUSE:Factory",
+            "foo",
+        );
+        assert!(matches!(outcome, CheckOutcome::Fail { .. }), "{outcome:?}");
+        let http = cleanup_http("<builddepinfo/>");
+        let client = crate::test_support::test_obs_client(&http);
+        let (outcome, detail) = accept_effects_outcome(
+            &client,
+            AcceptEffects {
+                cleanup: true,
+                ..AcceptEffects::default()
+            },
+            "devel:foo",
+            "foo",
+            "openSUSE:Factory",
+            "foo",
+        );
+        assert_eq!(outcome, CheckOutcome::Pass);
+        assert!(
+            detail.unwrap().contains("cleanup deletes devel:foo/foo"),
+            "cleanup detail"
+        );
+        // A source present only as multibuild flavors is
+        // still the project's one base package: the
+        // cleanup names it and its project goes with it.
+        let http = cleanup_http("<builddepinfo/>").with(
+            "https://api.opensuse.org/source/devel:foo",
+            "<directory><entry name=\"foo:flavor\"/><entry name=\"foo:other\"/></directory>",
+        );
+        let client = crate::test_support::test_obs_client(&http);
+        let (outcome, detail) = accept_effects_outcome(
+            &client,
+            AcceptEffects {
+                cleanup: true,
+                ..AcceptEffects::default()
+            },
+            "devel:foo",
+            "foo",
+            "openSUSE:Factory",
+            "foo",
+        );
+        assert_eq!(outcome, CheckOutcome::Pass);
+        assert!(
+            detail
+                .unwrap()
+                .contains("cleanup deletes devel:foo/foo and its project devel:foo"),
+            "cleanup flavor detail"
+        );
+        // A submit carrying updatelink states the effects
+        // set even when an early leg refuses: the audit
+        // shape names the effects, never a plain submit.
+        let http = crate::http::FakeHttpClient::new().with(
+            request_url,
+            &request(
+                "<action type=\"submit\">\
+                 <source project=\"devel:foo\" package=\"foo\" />\
+                 <target project=\"openSUSE:Factory\" package=\"foo\" />\
+                 <options><updatelink>1</updatelink></options></action>",
+            ),
+        );
+        let client = crate::test_support::test_obs_client(&http);
+        let verdicts = client.accept_gates("123");
+        assert_eq!(verdicts.len(), 5, "{verdicts:?}");
+        assert_eq!(verdicts[4].gate, "accept-effects");
+        assert_eq!(
+            verdicts[4].verdict,
+            crate::releaser::GateVerdictKind::Unjudged
+        );
+        // A submit cleaning up a home source that is not
+        // a home branch states the effects set even when
+        // an early leg refuses.
+        let http = crate::http::FakeHttpClient::new().with(
+            request_url,
+            &request(
+                "<action type=\"submit\">\
+                 <source project=\"home:alice\" package=\"foo\" />\
+                 <target project=\"openSUSE:Factory\" package=\"foo\" />\
+                 <options><sourceupdate>cleanup</sourceupdate></options></action>",
+            ),
+        );
+        let client = crate::test_support::test_obs_client(&http);
+        let verdicts = client.accept_gates("123");
+        assert_eq!(verdicts.len(), 5, "{verdicts:?}");
+        assert_eq!(verdicts[4].gate, "accept-effects");
+        // Several deletes aggregate in the one gate: clear
+        // cells pass naming the count, a dependent in one
+        // action fails the aggregated verdict.
+        let deletes = request(
+            "<action type=\"delete\"><target project=\"devel:foo\" package=\"foo\" /></action>\
+             <action type=\"delete\"><target project=\"devel:foo\" package=\"bar\" /></action>",
+        );
+        let delete_http = |bar_cell: &str| {
+            crate::http::FakeHttpClient::new()
+                .with(request_url, &deletes)
+                .with(
+                    "https://api.opensuse.org/source/devel:foo/_meta",
+                    "<project name=\"devel:foo\"><repository name=\"standard\">\
+                     <arch>x86_64</arch></repository></project>",
+                )
+                .with(
+                    "https://api.opensuse.org/source/devel:foo/foo/_meta",
+                    "<package name=\"foo\" project=\"devel:foo\"><title>Foo</title></package>",
+                )
+                .with(
+                    "https://api.opensuse.org/source/devel:foo/bar/_meta",
+                    "<package name=\"bar\" project=\"devel:foo\"><title>Bar</title></package>",
+                )
+                .with(
+                    "https://api.opensuse.org/search/package?match=\
+                     devel%2F%40project%3D%27devel%3Afoo%27%20and%20\
+                     devel%2F%40package%3D%27foo%27",
+                    "<collection matches=\"0\"></collection>",
+                )
+                .with(
+                    "https://api.opensuse.org/search/package?match=\
+                     devel%2F%40project%3D%27devel%3Afoo%27%20and%20\
+                     devel%2F%40package%3D%27bar%27",
+                    "<collection matches=\"0\"></collection>",
+                )
+                .with(
+                    "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                    "other devel:other\n",
+                )
+                .with(
+                    "https://api.opensuse.org/build/devel:foo/standard/x86_64/\
+                     _builddepinfo?view=revpkgnames&package=foo",
+                    "<builddepinfo/>",
+                )
+                .with(
+                    "https://api.opensuse.org/build/devel:foo/standard/x86_64/\
+                     _builddepinfo?view=revpkgnames&package=bar",
+                    bar_cell,
+                )
+        };
+        let http = delete_http("<builddepinfo/>");
+        let client = crate::test_support::test_obs_client(&http);
+        let verdicts = client.accept_gates("123");
+        assert_eq!(verdicts.len(), 1, "{verdicts:?}");
+        assert_eq!(verdicts[0].gate, "delete-rdeps");
+        assert_eq!(verdicts[0].verdict, crate::releaser::GateVerdictKind::Pass);
+        assert!(
+            verdicts[0].detail.contains("2 delete actions judged"),
+            "{}",
+            verdicts[0].detail
+        );
+        let http = delete_http(
+            "<builddepinfo><package name=\"baz\"><pkgdep>bar</pkgdep></package></builddepinfo>",
+        );
+        let client = crate::test_support::test_obs_client(&http);
+        let verdicts = client.accept_gates("123");
+        assert_eq!(verdicts[0].verdict, crate::releaser::GateVerdictKind::Fail);
+        // The aggregated count leads the detail, so the
+        // bounded audit truncation cannot lose it behind
+        // the joined leg reasons.
+        assert!(
+            verdicts[0].detail.starts_with("2 delete actions judged: "),
+            "{}",
+            verdicts[0].detail
+        );
+        let _ = crate::error::take_auth_rejection();
+    }
+
     #[test]
     fn landing_repository_derivation_shapes() {
         let meta = |repositories: &[(&str, &[&str])]| geectl::obs::ProjectMeta {
