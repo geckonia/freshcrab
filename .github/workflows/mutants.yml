@@ -72,6 +72,23 @@ jobs:
             src/ident.rs
             src/url.rs
             src/scope.rs
+            src/credential_policy.rs
+            src/digest.rs
+            src/queue/store.rs
+            src/queue/store/entry_ops.rs
+            src/queue/store/indexes.rs
+            src/queue/store_decisions.rs
+            src/queue/store_pending.rs
+            src/queue/store_stamps.rs
+            src/queue/store_work.rs
+            src/queue/checks.rs
+            src/status.rs
+            src/queue/waiting.rs
+            src/queue/cancellation.rs
+            src/pipeline.rs
+            src/pipeline/cancellation.rs
+            src/pipeline/gate.rs
+            src/pipeline/stages.rs
       - name: Write shard counts
         if: always()
         env:
