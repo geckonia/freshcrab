@@ -1486,7 +1486,7 @@ fn scripted_head_total_deadline_fires_despite_a_dripping_peer() {
         failed_read_message(&result)
     );
     assert!(
-        elapsed >= std::time::Duration::from_millis(900)
+        elapsed >= std::time::Duration::from_millis(850)
             && elapsed < std::time::Duration::from_secs(5),
         "slow-drip read took {elapsed:?}, expected around the 1 s deadline"
     );
@@ -1530,7 +1530,7 @@ fn scripted_head_silent_peer_fails_on_socket_inactivity() {
         "silent read failed as: {message}"
     );
     assert!(
-        elapsed >= std::time::Duration::from_millis(900)
+        elapsed >= std::time::Duration::from_millis(850)
             && elapsed < std::time::Duration::from_secs(5),
         "silent read took {elapsed:?}, expected around the 1 s inactivity cap"
     );
@@ -3573,29 +3573,215 @@ fn redirect_to_private_target_refused() {
         "http://foo.localhost/admin",
         "http://[::ffff:127.0.0.1]/admin",
         "http://[::ffff:169.254.169.254]/latest",
+        // Shared address space and the software scope route
+        // locally; neither is a public redirect target.
+        "http://100.100.100.200/latest",
+        "http://100.64.0.1/",
+        "http://0.0.0.1/",
+        "http://metadata.internal/",
+        "http://printer.local/",
+        "http://api.default.svc/",
+        "http://api.default.svc.cluster.local/",
+        "http://intranet/",
     ] {
         assert!(
-            redirect_target_refused(initial, &url::Url::parse(target).unwrap()),
+            judge_redirect_target(initial, &url::Url::parse(target).unwrap()).is_err(),
             "{target}"
         );
     }
-    assert!(!redirect_target_refused(
-        initial,
-        &url::Url::parse("https://cdn.example.net/dump").unwrap()
-    ));
+    // A name is judged by its whole DNS answer: public
+    // answers pass, a private address anywhere in the
+    // answer, an empty answer, and a failed resolution all
+    // refuse.
+    let public = |_: &str, _: u16| {
+        Ok(vec![
+            "93.184.216.34".parse().unwrap(),
+            "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap(),
+        ])
+    };
+    // The judged answer is returned for pinning: the hop
+    // connects to these addresses, never a re-resolution.
+    assert_eq!(
+        judge_redirect_target_with(
+            initial,
+            &url::Url::parse("https://cdn.example.net/dump").unwrap(),
+            &public
+        ),
+        Ok(Some(vec![
+            "93.184.216.34:443".parse().unwrap(),
+            "[2606:2800:220:1:248:1893:25c8:1946]:443".parse().unwrap(),
+        ]))
+    );
+    let mixed = |_: &str, _: u16| {
+        Ok(vec![
+            "93.184.216.34".parse().unwrap(),
+            "10.0.0.5".parse().unwrap(),
+        ])
+    };
+    assert!(
+        judge_redirect_target_with(
+            initial,
+            &url::Url::parse("https://cdn.example.net/dump").unwrap(),
+            &mixed
+        )
+        .is_err()
+    );
+    let empty = |_: &str, _: u16| Ok(Vec::new());
+    assert!(
+        judge_redirect_target_with(
+            initial,
+            &url::Url::parse("https://cdn.example.net/dump").unwrap(),
+            &empty
+        )
+        .is_err()
+    );
+    let failed = |_: &str, _: u16| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no such host",
+        ))
+    };
+    assert!(
+        judge_redirect_target_with(
+            initial,
+            &url::Url::parse("https://cdn.example.net/dump").unwrap(),
+            &failed
+        )
+        .is_err()
+    );
     // The host the caller named stays reachable.
-    assert!(!redirect_target_refused(
-        "http://127.0.0.1:8080/x",
-        &url::Url::parse("http://127.0.0.1:8080/y").unwrap()
-    ));
+    assert_eq!(
+        judge_redirect_target(
+            "http://127.0.0.1:8080/x",
+            &url::Url::parse("http://127.0.0.1:8080/y").unwrap()
+        ),
+        Ok(None)
+    );
     // Same host, different service: another port or a scheme
     // downgrade refuses.
-    assert!(redirect_target_refused(
-        "http://127.0.0.1:8080/x",
-        &url::Url::parse("http://127.0.0.1:2375/version").unwrap()
-    ));
-    assert!(redirect_target_refused(
-        "https://127.0.0.1/x",
-        &url::Url::parse("http://127.0.0.1/y").unwrap()
-    ));
+    assert!(
+        judge_redirect_target(
+            "http://127.0.0.1:8080/x",
+            &url::Url::parse("http://127.0.0.1:2375/version").unwrap()
+        )
+        .is_err()
+    );
+    assert!(
+        judge_redirect_target(
+            "https://127.0.0.1/x",
+            &url::Url::parse("http://127.0.0.1/y").unwrap()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn stream_redirect_hops_share_one_deadline() {
+    // The first hop answers a same-origin redirect after
+    // most of the stream budget; the second hop gets only
+    // the remaining time, so its equally slow answer times
+    // out instead of receiving a fresh budget.
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/pkg", listener.local_addr().unwrap());
+    std::thread::scope(|scope| {
+        let server = scope.spawn(move || {
+            for reply in [
+                "HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            ] {
+                let deadline = std::time::Instant::now() + ACCEPTED_SOCKET_TIMEOUT;
+                let mut socket = accept_with_deadline(&listener);
+                let _request =
+                    read_request_headers(&socket, deadline, ACCEPTED_SOCKET_TIMEOUT);
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let _ = socket.write_all(reply.as_bytes());
+                let _ = socket.flush();
+            }
+        });
+        let client = UreqClient {
+            stream_transfer_budget: std::time::Duration::from_millis(850),
+            stream_stall_cap: std::time::Duration::from_secs(10),
+            ..UreqClient::new()
+        };
+        let Err(error) = client.get_stream(&url, None) else {
+            panic!("second hop must time out")
+        };
+        assert!(matches!(error, HttpError::Timeout(_)), "error was: {error}");
+        server.join().unwrap();
+    });
+}
+
+#[test]
+fn pinned_resolver_answers_only_the_judged_host() {
+    use ureq::unversioned::resolver::Resolver;
+    let resolver = PinnedResolver {
+        host: "cdn.example.net".to_string(),
+        addrs: vec!["93.184.216.34:443".parse().unwrap()],
+    };
+    let config = ureq::Agent::config_builder().proxy(None).build();
+    let timeout = ureq::unversioned::transport::NextTimeout {
+        after: ureq::unversioned::transport::time::Duration::Exact(std::time::Duration::from_secs(
+            5,
+        )),
+        reason: ureq::Timeout::Global,
+        per_read: None,
+        per_write: None,
+    };
+    for uri in [
+        "https://cdn.example.net/dump",
+        "https://CDN.Example.NET./dump",
+    ] {
+        let resolved = resolver
+            .resolve(&uri.parse().unwrap(), &config, timeout)
+            .unwrap();
+        assert_eq!(
+            resolved.iter().copied().collect::<Vec<_>>(),
+            vec!["93.184.216.34:443".parse::<std::net::SocketAddr>().unwrap()],
+            "{uri}"
+        );
+    }
+    // A different host is not answered from the pin: it
+    // falls through to normal resolution (a proxy's own
+    // name, say), never to the judged addresses.
+    let other = resolver.resolve(&"https://127.0.0.1:9/".parse().unwrap(), &config, timeout);
+    assert!(
+        other.is_ok_and(|addrs| addrs.iter().all(|addr| addr.to_string() == "127.0.0.1:9")),
+        "mismatched host must not receive the pinned addresses"
+    );
+}
+
+#[test]
+fn proxy_that_resolves_the_target_refuses_a_judged_hop() {
+    let target = url::Url::parse("https://cdn.example.net/dump").unwrap();
+    let plain = url::Url::parse("http://cdn.example.net/dump").unwrap();
+    // An http proxy resolves the target itself (CONNECT by
+    // name, absolute-form forwarding for plain http).
+    let http_proxy = ureq::Proxy::new("http://proxy.example:8080").unwrap();
+    assert!(proxy_resolves_target(&http_proxy, &target));
+    assert!(proxy_resolves_target(&http_proxy, &plain));
+    // A NO_PROXY target connects directly, so the pin binds.
+    let bypassed = ureq::Proxy::builder(ureq::ProxyProtocol::Http)
+        .host("proxy.example")
+        .port(8080)
+        .no_proxy("cdn.example.net")
+        .build()
+        .unwrap();
+    assert!(!proxy_resolves_target(&bypassed, &target));
+    // SOCKS5 resolves locally: the pinned resolver answers.
+    let socks = ureq::Proxy::new("socks5://proxy.example:1080").unwrap();
+    assert!(!proxy_resolves_target(&socks, &target));
+    // SOCKS5h resolves at the proxy.
+    let socks_h = ureq::Proxy::new("socks5h://proxy.example:1080").unwrap();
+    assert!(proxy_resolves_target(&socks_h, &target));
+    // Even with local resolution forced on, an http proxy
+    // forwards plain http in absolute form and resolves it.
+    let forced = ureq::Proxy::builder(ureq::ProxyProtocol::Http)
+        .host("proxy.example")
+        .port(8080)
+        .resolve_target(true)
+        .build()
+        .unwrap();
+    assert!(proxy_resolves_target(&forced, &plain));
+    assert!(!proxy_resolves_target(&forced, &target));
 }

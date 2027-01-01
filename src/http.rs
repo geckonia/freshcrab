@@ -1098,13 +1098,58 @@ fn refuse_credential_url(url: &str) -> Result<(), HttpError> {
     }
 }
 
-/// Whether a redirect target names a private, loopback,
-/// link-local or unspecified literal address (or the
-/// localhost name): an unauthenticated public read must
+/// Judge one redirect target. `Err(())` refuses it;
+/// `Ok(None)` follows it with the caller's agent (the very
+/// origin the caller named, or a literal address, neither
+/// of which needs a name lookup); `Ok(Some(addrs))`
+/// follows it only through the judged addresses, pinned
+/// into that hop's resolver so the connection cannot
+/// re-resolve the name into a different, unjudged answer.
+///
+/// A target is refused when it names a special-use or
+/// single-label host, a literal address the shared
+/// public-IP judge (`worker_egress::is_public_ip`) does
+/// not call public, or a name whose DNS answer is empty,
+/// unresolvable within the bound, or carries any
+/// non-public address: the whole answer is judged, not
+/// the first address. An unauthenticated public read must
 /// never be re-aimed inside the network by a redirect.
-/// A target on the very host the caller named is the
-/// caller's own choice and stays allowed.
-fn redirect_target_refused(initial: &str, target: &url::Url) -> bool {
+fn judge_redirect_target(
+    initial: &str,
+    target: &url::Url,
+) -> Result<Option<Vec<std::net::SocketAddr>>, ()> {
+    judge_redirect_target_with(initial, target, &resolve_bounded)
+}
+
+/// The judge's resolution bound: the agent's global
+/// timeout, so a name under a dropping authoritative
+/// server stalls a hop no longer than any other request.
+const REDIRECT_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn resolve_bounded(host: &str, port: u16) -> std::io::Result<Vec<std::net::IpAddr>> {
+    use std::net::ToSocketAddrs;
+    let host = host.to_string();
+    // The shared bounded resolver: its process-wide thread
+    // cap covers abandoned lookups, so a hung resolver
+    // churned by redirect hops cannot grow threads without
+    // bound. On timeout the target is refused.
+    crate::bounded_net::resolve_bounded(
+        "redirect target",
+        std::time::Instant::now() + REDIRECT_RESOLVE_TIMEOUT,
+        &std::sync::atomic::AtomicBool::new(false),
+        move || {
+            (host.as_str(), port)
+                .to_socket_addrs()
+                .map(|addrs| addrs.map(|addr| addr.ip()).collect())
+        },
+    )
+}
+
+fn judge_redirect_target_with(
+    initial: &str,
+    target: &url::Url,
+    resolve: &dyn Fn(&str, u16) -> std::io::Result<Vec<std::net::IpAddr>>,
+) -> Result<Option<Vec<std::net::SocketAddr>>, ()> {
     // Same origin only: host alone would let a downgrade or
     // a different port re-aim at another service on the host.
     if let Ok(initial) = url::Url::parse(initial) {
@@ -1113,40 +1158,102 @@ fn redirect_target_refused(initial: &str, target: &url::Url) -> bool {
             && initial.port_or_known_default() == target.port_or_known_default()
             && !downgrade
         {
-            return false;
+            return Ok(None);
         }
     }
     match target.host() {
         Some(url::Host::Domain(host)) => {
             let host = host.trim_end_matches('.').to_ascii_lowercase();
-            host == "localhost" || host.ends_with(".localhost")
+            // A single label is a search-domain or cluster
+            // service name, never a public host.
+            if !host.contains('.') || crate::worker_egress::special_use_name(&host) {
+                return Err(());
+            }
+            let port = target.port_or_known_default().ok_or(())?;
+            let addrs = resolve(&host, port).map_err(|_| ())?;
+            if addrs.is_empty()
+                || addrs
+                    .iter()
+                    .any(|addr| !crate::worker_egress::is_public_ip(*addr))
+            {
+                return Err(());
+            }
+            Ok(Some(
+                addrs
+                    .into_iter()
+                    .map(|addr| std::net::SocketAddr::new(addr, port))
+                    .collect(),
+            ))
         }
         Some(url::Host::Ipv4(addr)) => {
-            addr.is_private()
-                || addr.is_loopback()
-                || addr.is_link_local()
-                || addr.is_unspecified()
-                || addr.is_broadcast()
+            if crate::worker_egress::is_public_ip(std::net::IpAddr::V4(addr)) {
+                Ok(None)
+            } else {
+                Err(())
+            }
         }
-        Some(url::Host::Ipv6(addr)) => match addr.to_ipv4_mapped() {
-            // ::ffff:a.b.c.d is the IPv4 address in v6
-            // spelling; judge the address, not the family.
-            Some(v4) => {
-                v4.is_private()
-                    || v4.is_loopback()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
+        Some(url::Host::Ipv6(addr)) => {
+            if crate::worker_egress::is_public_ip(std::net::IpAddr::V6(addr)) {
+                Ok(None)
+            } else {
+                Err(())
             }
-            None => {
-                addr.is_loopback()
-                    || addr.is_unspecified()
-                    || addr.is_unique_local()
-                    || addr.is_unicast_link_local()
-            }
-        },
-        None => true,
+        }
+        None => Err(()),
     }
+}
+
+/// A resolver that answers one judged redirect host with
+/// exactly the addresses the judge approved, so the hop
+/// connects to a judged address while the URL still names
+/// the host for TLS and the Host header. Any other host
+/// (a proxy's, say) resolves normally.
+#[derive(Debug)]
+struct PinnedResolver {
+    host: String,
+    addrs: Vec<std::net::SocketAddr>,
+}
+
+impl ureq::unversioned::resolver::Resolver for PinnedResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let named = uri
+            .authority()
+            .map(|authority| authority.host().trim_end_matches('.'));
+        if named.is_some_and(|host| host.eq_ignore_ascii_case(&self.host)) {
+            let mut result = self.empty();
+            for addr in self.addrs.iter().take(16) {
+                result.push(*addr);
+            }
+            return Ok(result);
+        }
+        ureq::unversioned::resolver::DefaultResolver::default().resolve(uri, config, timeout)
+    }
+}
+
+/// Whether a configured proxy would resolve `target`
+/// itself, so the judged-address pin cannot bind the hop:
+/// a proxy that does not resolve locally, or an http(s)
+/// proxy forwarding a plain-http target in absolute form
+/// (which the proxy always resolves, whatever the local
+/// resolution setting). A `NO_PROXY` target connects
+/// directly and stays pinned. An unparsable target URI
+/// cannot prove a `NO_PROXY` exemption and fails closed.
+fn proxy_resolves_target(proxy: &ureq::Proxy, target: &url::Url) -> bool {
+    let uri = target.to_string().parse::<ureq::http::Uri>().ok();
+    if uri.as_ref().is_some_and(|uri| proxy.is_no_proxy(uri)) {
+        return false;
+    }
+    let forwarded = matches!(
+        proxy.protocol(),
+        ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https
+    ) && !proxy.force_tunnel()
+        && target.scheme() == "http";
+    forwarded || !proxy.resolve_target()
 }
 
 /// Follow one unauthenticated GET-shaped request manually,
@@ -1162,8 +1269,15 @@ fn get_following_redirects(
 ) -> Result<(ureq::http::Response<ureq::Body>, bool), HttpError> {
     let mut current = url.to_string();
     let mut redirected = false;
+    // The agent for a hop whose target name was judged:
+    // its resolver is pinned to the judged addresses.
+    let mut pinned_agent: Option<ureq::Agent> = None;
+    // One deadline for the whole transfer: each hop gets
+    // only the time remaining, never a fresh global budget.
+    let stream_deadline = stream_timeouts.map(|(global, _)| std::time::Instant::now() + global);
     for _ in 0..=5 {
-        let mut request = agent.get(&current).header("User-Agent", USER_AGENT);
+        let hop_agent = pinned_agent.as_ref().unwrap_or(agent);
+        let mut request = hop_agent.get(&current).header("User-Agent", USER_AGENT);
         if let Some(from) = range_from {
             request = request.header("Range", format!("bytes={from}-"));
         }
@@ -1171,9 +1285,15 @@ fn get_following_redirects(
             .config()
             .max_redirects(0)
             .http_status_as_error(false);
-        if let Some((global, per_read)) = stream_timeouts {
+        if let Some((_, per_read)) = stream_timeouts {
+            let remaining = stream_deadline
+                .and_then(|deadline| deadline.checked_duration_since(std::time::Instant::now()))
+                .filter(|remaining| !remaining.is_zero())
+                .ok_or_else(|| {
+                    HttpError::Timeout("stream transfer budget exhausted".to_string())
+                })?;
             config = config
-                .timeout_global(Some(global))
+                .timeout_global(Some(remaining))
                 .timeout_per_read(Some(per_read));
         }
         let response = config.build().call().map_err(map_ureq_error)?;
@@ -1192,10 +1312,45 @@ fn get_following_redirects(
         let target = base
             .join(location)
             .map_err(|e| HttpError::Other(format!("unparsable redirect target: {e}")))?;
-        if !matches!(target.scheme(), "http" | "https") || redirect_target_refused(url, &target) {
+        if !matches!(target.scheme(), "http" | "https") {
             return Err(HttpError::Other(
                 "refusing redirect to a private or non-http target".to_string(),
             ));
+        }
+        match judge_redirect_target(url, &target) {
+            Ok(Some(addrs)) => {
+                // A proxy that resolves the target itself
+                // would connect to an unjudged answer: the
+                // pin binds only a locally resolving hop.
+                // Refuse rather than bypass a configured
+                // proxy or follow unjudged.
+                if agent
+                    .config()
+                    .proxy()
+                    .is_some_and(|proxy| proxy_resolves_target(proxy, &target))
+                {
+                    return Err(HttpError::Other(
+                        "refusing redirect: a configured proxy would resolve the target unjudged"
+                            .to_string(),
+                    ));
+                }
+                let host = target
+                    .host_str()
+                    .unwrap_or_default()
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                pinned_agent = Some(ureq::Agent::with_parts(
+                    agent.config().clone(),
+                    ureq::unversioned::transport::DefaultConnector::default(),
+                    PinnedResolver { host, addrs },
+                ));
+            }
+            Ok(None) => pinned_agent = None,
+            Err(()) => {
+                return Err(HttpError::Other(
+                    "refusing redirect to a private or non-http target".to_string(),
+                ));
+            }
         }
         redirected = true;
         current = target.to_string();

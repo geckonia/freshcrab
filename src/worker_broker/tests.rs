@@ -1829,3 +1829,31 @@ fn empty_broker_token_refuses_serve_and_call() {
     let entries = vec![("core.bare".to_string(), "false".to_string())];
     assert!(verify_git_config_allowlist(&entries).is_ok());
 }
+
+#[test]
+fn silent_peer_request_read_times_out_on_its_own_bound() {
+    // A peer that connects and sends nothing must not hold
+    // the serial broker thread until the run deadline: the
+    // dedicated total read bound ends the read.
+    let (server, _client) = UnixStream::pair().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_millis(10)))
+        .unwrap();
+    let serving = BrokerServing {
+        stop: AtomicBool::new(false),
+        generation: AtomicU64::new(0),
+        in_flight: AtomicUsize::new(0),
+    };
+    let started = Instant::now();
+    let result = read_request(
+        &server,
+        &serving,
+        0,
+        started,
+        Duration::from_secs(3600),
+        Duration::from_millis(50),
+    );
+    assert_eq!(result.unwrap_err(), "broker request read timed out");
+    assert_eq!(REQUEST_READ_TIMEOUT, Duration::from_secs(30));
+    assert!(started.elapsed() < Duration::from_secs(5));
+}

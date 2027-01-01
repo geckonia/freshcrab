@@ -485,11 +485,14 @@ fn normalize_hostname(raw: &str) -> Result<String, String> {
 
 /// Names that name this host or a private naming realm, never
 /// a public upstream.
-fn special_use_name(name: &str) -> bool {
+pub(crate) fn special_use_name(name: &str) -> bool {
     name == "localhost"
         || name.ends_with(".localhost")
         || name.ends_with(".local")
         || name.ends_with(".internal")
+        // Cluster service names (`*.svc`, `*.svc.cluster.local`
+        // via `.local` above) are internal-only.
+        || name.ends_with(".svc")
         || name == "home.arpa"
         || name.ends_with(".home.arpa")
 }
@@ -1321,24 +1324,35 @@ impl PumpStream for TcpStream {
 /// anything pipelined past the body is dropped, never
 /// forwarded to the judged address.
 /// Write one chunk in bounded slices, re-judging the stop
-/// flag and deadline between them: a chunk blocked in a
-/// single `write_all` could otherwise land whole after
-/// either fired. The write timeout is the poll cadence;
-/// bytes already accepted by the peer before the stop are
-/// the peer's, the remainder is dropped.
+/// flag, the deadline and the shared idle bound between
+/// them: a chunk blocked in a single `write_all` could
+/// otherwise land whole after any of them fired, and a
+/// peer that stops reading would pin the direction until
+/// the run deadline. The write timeout is the poll
+/// cadence; bytes the peer accepts count as activity, so
+/// a slow but progressing write is not idle. Bytes already
+/// accepted before a bound fires are the peer's, the
+/// remainder is dropped.
 fn write_bounded<W: PumpStream>(
     to: &mut W,
     mut bytes: &[u8],
     stop: &AtomicBool,
     deadline: Instant,
+    activity: &Mutex<Instant>,
 ) -> bool {
     while !bytes.is_empty() {
-        if stop.load(Ordering::SeqCst) || Instant::now() >= deadline {
+        if stop.load(Ordering::SeqCst)
+            || Instant::now() >= deadline
+            || crate::worker_broker::lock_recovering(activity).elapsed() >= IDLE_TIMEOUT
+        {
             return false;
         }
         match to.write(bytes) {
             Ok(0) => return false,
-            Ok(written) => bytes = &bytes[written..],
+            Ok(written) => {
+                bytes = &bytes[written..];
+                *crate::worker_broker::lock_recovering(activity) = Instant::now();
+            }
             Err(e)
                 if matches!(
                     e.kind(),
@@ -1402,14 +1416,14 @@ fn pump_direction<R: PumpStream, W: PumpStream>(
                     Some(limiter) => {
                         let (forwarded, ok) = limiter.feed(&buf[..read]);
                         if !forwarded.is_empty()
-                            && !write_bounded(&mut to, &forwarded, stop, deadline)
+                            && !write_bounded(&mut to, &forwarded, stop, deadline, activity)
                         {
                             break;
                         }
                         ok
                     }
                     None => {
-                        if !write_bounded(&mut to, &buf[..read], stop, deadline) {
+                        if !write_bounded(&mut to, &buf[..read], stop, deadline, activity) {
                             break;
                         }
                         true
@@ -1503,10 +1517,10 @@ fn pump_both<C: PumpStream, U: PumpStream>(
             Some(limiter) => {
                 let (forwarded, ok) = limiter.feed(initial);
                 (forwarded.is_empty()
-                    || write_bounded(&mut upstream_write, &forwarded, stop, deadline))
+                    || write_bounded(&mut upstream_write, &forwarded, stop, deadline, &activity))
                     && ok
             }
-            None => write_bounded(&mut upstream_write, initial, stop, deadline),
+            None => write_bounded(&mut upstream_write, initial, stop, deadline, &activity),
         };
         if !written {
             upstream_write.shutdown_write();
@@ -3952,6 +3966,60 @@ mod proxy_tests {
             to.bytes.lock().unwrap().is_empty(),
             "chunk delivered after the stop landed during its read"
         );
+    }
+
+    #[test]
+    fn write_bounded_stops_when_the_idle_bound_expires() {
+        // A destination that never reads: with the shared
+        // activity already past the idle bound the write
+        // refuses instead of retrying until the run deadline.
+        struct WouldBlockWriter;
+        impl Read for WouldBlockWriter {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl Write for WouldBlockWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "not reading",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl PumpStream for WouldBlockWriter {
+            fn shutdown_write(&self) {}
+            fn set_pump_timeouts(&self) {}
+            fn try_clone_stream(&self) -> std::io::Result<Self> {
+                Err(std::io::Error::other("not cloneable"))
+            }
+        }
+        let stop = AtomicBool::new(false);
+        let activity = Mutex::new(Instant::now() - IDLE_TIMEOUT - Duration::from_secs(1));
+        let mut writer = WouldBlockWriter;
+        assert!(!write_bounded(
+            &mut writer,
+            b"chunk",
+            &stop,
+            Instant::now() + Duration::from_secs(3600),
+            &activity,
+        ));
+        // Bytes the peer accepts count as activity: a slow
+        // but progressing write refreshes the shared stamp.
+        let stale = Instant::now() - IDLE_TIMEOUT / 2;
+        let activity = Mutex::new(stale);
+        let mut writer = RecordingWriter::default();
+        assert!(write_bounded(
+            &mut writer,
+            b"chunk",
+            &stop,
+            Instant::now() + Duration::from_secs(3600),
+            &activity,
+        ));
+        assert!(*activity.lock().unwrap() > stale);
     }
 
     #[test]
