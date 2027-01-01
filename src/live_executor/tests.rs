@@ -770,6 +770,22 @@ fn workdir_usage_breadth_holds_only_ancestor_fds() {
 }
 
 #[test]
+fn workdir_usage_depth_is_bounded() {
+    // Ancestor fds track depth: an agent-nested tree
+    // thousands deep would fill the fd table on descent.
+    // Past the depth bound the walk breaches instead.
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let mut deep = dir.path().to_path_buf();
+    for _ in 0..200 {
+        deep.push("d");
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    let reason = measure_workdir(dir.path(), 1 << 20, WORKDIR_MAX_ENTRIES)
+        .expect_err("a tree past the depth bound breaches");
+    assert!(reason.contains("deep"), "{reason}");
+}
+
+#[test]
 fn workdir_usage_refuses_a_symlinked_root() {
     // The root swapped for a symlink must not walk the
     // target tree as the workdir.

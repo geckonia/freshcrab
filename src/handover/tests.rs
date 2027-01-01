@@ -4055,6 +4055,31 @@ fn mark_collected_replay_refuses_an_identical_copy_archive() {
 }
 
 #[test]
+fn archive_link_finish_distinguishes_live_gone_from_replaced() {
+    // Live gone beside the linked archive is a concurrent
+    // collector's completed move — rolling back would
+    // delete the sole copy. Live replaced beside the
+    // linked archive rolls the link back. An archive not
+    // provably the linked file is never touched.
+    assert_eq!(
+        archive_link_finish(true, true),
+        ArchiveLinkFinish::CompletedMove
+    );
+    assert_eq!(
+        archive_link_finish(false, true),
+        ArchiveLinkFinish::RollbackLink
+    );
+    assert_eq!(
+        archive_link_finish(true, false),
+        ArchiveLinkFinish::LeaveForTriage
+    );
+    assert_eq!(
+        archive_link_finish(false, false),
+        ArchiveLinkFinish::LeaveForTriage
+    );
+}
+
+#[test]
 fn brief_variants_share_assignment_and_steps() {
     // The shared variant splice: both renders carry the
     // identical assignment block and steps 1-6, drop both

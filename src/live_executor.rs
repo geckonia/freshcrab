@@ -104,6 +104,12 @@ pub const WORKDIR_DISK_CEILING_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// filesystem's inodes and the watchdog's own walk, so the
 /// entry count breaches beside the byte ceiling.
 pub const WORKDIR_MAX_ENTRIES: u64 = 1_000_000;
+/// The deepest directory nesting the workdir walk
+/// descends: ancestor fds stand open per level, so depth
+/// is fd usage — a tree nested past this breaches instead
+/// of filling the daemon's fd table on descent. Source
+/// trees are far shallower; 128 levels is generous.
+pub const WORKDIR_MAX_DEPTH: usize = 128;
 /// How often the workdir watchdog re-measures a running
 /// container's workdir. Short beside the daemon cycle
 /// (minutes): at host disk speed a cycle-length gap is no
@@ -160,6 +166,9 @@ const MAX_BOUNDED_OUTPUT_BYTES: usize = 1024 * 1024;
 /// the reader reaches EOF and its slot returns — a
 /// surviving grandchild cannot leak a slot for the pipe's
 /// lifetime and wedge every later operation at the cap.
+/// A grandchild that leaves the group (setsid) and holds
+/// the pipe still leaks its slot until it exits; the cap
+/// then refuses new readers, failing closed.
 const MAX_PIPE_READER_THREADS: usize = 32;
 static PIPE_READER_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -2359,10 +2368,12 @@ fn measure_workdir_unix(
 ) -> Result<WorkdirUsage, String> {
     use rustix::fd::AsFd as _;
     use rustix::fs::{Mode, OFlags};
+    use std::os::unix::ffi::OsStrExt as _;
 
     struct Frame {
         dir: rustix::fd::OwnedFd,
-        pending: Vec<(std::ffi::CString, std::path::PathBuf)>,
+        path: std::path::PathBuf,
+        pending: Vec<std::ffi::CString>,
     }
 
     // Count and charge one directory's entries below its
@@ -2374,7 +2385,7 @@ fn measure_workdir_unix(
         usage: &mut WorkdirUsage,
         ceiling_bytes: u64,
         max_entries: u64,
-    ) -> Result<Vec<(std::ffi::CString, std::path::PathBuf)>, String> {
+    ) -> Result<Vec<std::ffi::CString>, String> {
         use rustix::fd::AsFd as _;
         use rustix::fs::{AtFlags, FileType};
         use std::os::unix::ffi::OsStrExt as _;
@@ -2430,7 +2441,7 @@ fn measure_workdir_unix(
                 ));
             }
             if FileType::from_raw_mode(stat.st_mode).is_dir() {
-                subdirs.push((name.to_owned(), entry_path));
+                subdirs.push(name.to_owned());
             }
         }
         Ok(subdirs)
@@ -2452,12 +2463,24 @@ fn measure_workdir_unix(
     };
     let mut usage = WorkdirUsage::default();
     let pending = scan_dir(&root, workdir, &mut usage, ceiling_bytes, max_entries)?;
-    let mut stack = vec![Frame { dir: root, pending }];
+    let mut stack = vec![Frame {
+        dir: root,
+        path: workdir.to_path_buf(),
+        pending,
+    }];
     while let Some(frame) = stack.last_mut() {
-        let Some((name, entry_path)) = frame.pending.pop() else {
+        let Some(name) = frame.pending.pop() else {
             stack.pop();
             continue;
         };
+        let entry_path = frame
+            .path
+            .join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+        if stack.len() >= WORKDIR_MAX_DEPTH {
+            return Err(format!(
+                "workdir holds directories deeper than {WORKDIR_MAX_DEPTH} levels, past the depth bound"
+            ));
+        }
         // Open the child by name below the held parent fd
         // only now, one descent at a time: the frontier is
         // names, never open fds.
@@ -2474,6 +2497,7 @@ fn measure_workdir_unix(
                     scan_dir(&child, &entry_path, &mut usage, ceiling_bytes, max_entries)?;
                 stack.push(Frame {
                     dir: child,
+                    path: entry_path,
                     pending,
                 });
             }
