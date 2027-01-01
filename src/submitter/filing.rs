@@ -283,7 +283,14 @@ pub(crate) fn run_submitter_with_state(
         );
         return Ok(report);
     }
-    let snapshot = gate;
+    // The exit sweep judges flips against the
+    // config-resolved snapshot, like every leg: the
+    // token above was already tightened at entry, so a
+    // dry-run restriction published before entry would
+    // compare DryRun with itself at exit and leave the
+    // remainder unheld after an early leg error.
+    let snapshot =
+        crate::live_gate::LiveGate::resolve(config, dry_run, may_act.effective_testing());
     // Eligibility decisions the legs already made, carried to
     // the exit sweep: a filing/forward decided ineligible
     // (outside scope, backoff, unresolved prior, resolved
@@ -1002,10 +1009,22 @@ pub(crate) fn run_batch_filings(
         // An audit/testing flip only engages the
         // testing hold below, where the approved stamp
         // still releases its exact batch.
+        // The snapshot is the config-resolved gate, like
+        // the direct and forward legs, never the token
+        // the submitter entry already tightened: a
+        // dry-run restriction published before that entry
+        // is not a drain gate, so the entry check lets
+        // the run through, and judging the restricted
+        // DryRun gate against itself would see no flip
+        // while the stale live dry_run beside an
+        // approved or graduated batch filed past the
+        // restriction.
+        let snapshot =
+            crate::live_gate::LiveGate::resolve(config, dry_run, may_act.effective_testing());
         let gate_now = effective_gate(may_act, broker_state);
         let trust_now = effective_updater_trust(config, broker_state);
         let trust_flip = applied_trust.observe(trust_now);
-        if boundary_flip(may_act.gate(), gate_now) == BoundaryFlip::DrainHold
+        if boundary_flip(snapshot, gate_now) == BoundaryFlip::DrainHold
             || trust_flip == BoundaryFlip::DrainHold
         {
             let (direct, forwards) = drain_hold_and_save(queue, dry_run, filing_instance, report)?;
@@ -1015,9 +1034,9 @@ pub(crate) fn run_batch_filings(
             );
             break;
         }
-        let testing = effective_gate(may_act, broker_state).holds_filing()
+        let testing = gate_now.holds_filing()
             || may_act.effective_testing()
-            || effective_updater_trust(config, broker_state) != crate::config::TrustMode::Agent;
+            || trust_now != crate::config::TrustMode::Agent;
         file_batch_filing(
             queue,
             gateway,
