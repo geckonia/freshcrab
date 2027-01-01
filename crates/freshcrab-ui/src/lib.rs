@@ -2544,7 +2544,7 @@ fn sign_in_head() -> String {
     format!(
         "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-         <meta name=\"color-scheme\" content=\"light dark\">\n{theme_color}\
+         <meta name=\"color-scheme\" content=\"light dark\">\n<link rel=\"icon\" href=\"data:,\">\n{theme_color}\
          <title>freshcrab sign in</title>\n<style>{theme}</style></head>\n",
         theme = freshcrab::api::theme::THEME_CSS,
         theme_color = freshcrab::api::theme::theme_color_meta()
@@ -2566,7 +2566,7 @@ pub fn unreachable_page(
     let body = format!(
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <meta name=\"color-scheme\" content=\"light dark\">{}\
+         <meta name=\"color-scheme\" content=\"light dark\"><link rel=\"icon\" href=\"data:,\">{}\
          <title>freshcrab daemon unreachable</title><style>{}</style></head>\
          <body><main><h1>Daemon unreachable</h1><p>The freshcrab daemon API at {} could not be used: {}.</p>{last}</main></body></html>",
         freshcrab::api::theme::theme_color_meta(),

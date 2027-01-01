@@ -6845,7 +6845,14 @@ fn flow_hygiene_persisted_extremes_neither_overflow_nor_read_clean() {
 fn a11y_dump_rendered_pages() {
     let dir = std::env::var("FRESHCRAB_A11Y_DUMP_DIR")
         .expect("FRESHCRAB_A11Y_DUMP_DIR names the dump directory");
-    let dir = std::path::Path::new(&dir);
+    dump_operator_pages(std::path::Path::new(&dir));
+}
+
+/// Render the seeded operator pages into `dir`, one HTML
+/// file per page. Shared by the static accessibility gate
+/// and the generic controls browser gate, so both judge
+/// exactly the same rendered surface.
+fn dump_operator_pages(dir: &std::path::Path) {
     std::fs::create_dir_all(dir).unwrap();
     let now = now_unix();
     let mut snapshot = canned_snapshot();
@@ -7197,4 +7204,249 @@ fn a11y_dump_rendered_pages() {
         );
     }
     std::fs::write(dir.join("budget.html"), &response.body).unwrap();
+}
+
+/// Generic interactive-controls browser gate
+/// (`tests/controls_browser.py`): render every operator
+/// page plus the seeded control variants the canned dump
+/// does not reach -- decision forms, prepared actions,
+/// bulk decisions, the update check, worker control, and
+/// a remote-caller page whose loopback-only controls must
+/// render disabled with their reason -- then let the
+/// harness discover the controls from the DOM and prove
+/// each one moves in a real browser under the served CSP.
+/// No per-form list lives here or in the harness: a new
+/// page or control joins by rendering in this set, and
+/// the harness coverage floor fails if a control family
+/// drops out of the fixtures.
+#[test]
+#[ignore = "uv run --with playwright cargo test -p freshcrab-ui --test webui controls_browser -- --ignored"]
+fn controls_browser() {
+    let dir = freshcrab::test_support::test_tempdir().unwrap();
+    let dir = dir.path();
+    dump_operator_pages(dir);
+    let config = canned_config();
+    // (file stem, path) for the dump set, then the seeded
+    // variants below.
+    let mut pages: Vec<(&str, &str)> = vec![
+        ("needs-you", "/?tab=needs-you"),
+        ("queue", "/?tab=queue"),
+        ("held", "/?tab=held"),
+        ("escalated", "/?tab=escalated"),
+        ("in-progress", "/?tab=in-progress"),
+        ("parked", "/?tab=parked"),
+        ("orphaned", "/?tab=orphaned"),
+        ("hygiene", "/?tab=hygiene"),
+        ("activity-tab", "/?tab=activity"),
+        ("system", "/?tab=system"),
+        ("releaser", "/?tab=releaser"),
+        ("item-review", "/item?kind=review&ref=obs:1"),
+        ("item-incoming", "/item?kind=incoming&ref=obs:1407906"),
+        ("scope", "/scope"),
+        ("not-found", "/nope"),
+        ("item-updater", "/item?kind=updater&package=gamma"),
+        ("activity", "/activity"),
+        ("budget", "/budget?package=alpha"),
+    ];
+    let mut write_page = |name: &'static str, path: &'static str, html: String| {
+        std::fs::write(dir.join(format!("{name}.html")), html).unwrap();
+        pages.push((name, path));
+    };
+    // Escalated updater decision form.
+    let mut snapshot = canned_snapshot();
+    let mut entry = test_entry("esc-pkg", UpdateKind::Routine);
+    entry.status = "escalated".to_string();
+    entry.escalated_at = Some("1700000200".to_string());
+    entry.escalation_reason = Some("content silence".to_string());
+    snapshot.entries = vec![entry];
+    let view = freshcrab_api::EntryViewDto {
+        package: "esc-pkg".to_string(),
+        instance: String::new(),
+        worker_control: None,
+        ocr: freshcrab_api::OcrViewDto {
+            verdict: "GO".to_string(),
+            binding: "bound".to_string(),
+            grader: None,
+            tree: None,
+            findings: Vec::new(),
+            truncated: false,
+        },
+        comparison: freshcrab_api::ComparisonViewDto::Missing(
+            freshcrab_api::ComparisonMissingDto {
+                status: freshcrab_api::UnavailableStatusDto,
+                reason: "none".to_string(),
+            },
+        ),
+        decision: Some(freshcrab_api::DecisionViewDto {
+            decision_revision: "a".repeat(64),
+            options: vec!["retry".to_string(), "drop it".to_string()],
+            escalation_reason: Some("content silence".to_string()),
+            escalated_at: Some("1700000200".to_string()),
+        }),
+    };
+    let html = freshcrab_ui::webui::render_item(
+        &snapshot,
+        &config,
+        Item::Updater(&snapshot.entries[0]),
+        Some(&view),
+        None,
+        true,
+        None,
+    );
+    assert!(html.contains("data-decide=\"/api/decide\""), "{html}");
+    write_page(
+        "decision-updater",
+        "/item?kind=updater&package=esc-pkg",
+        html,
+    );
+    // Escalated reviewer decision form, with a prepared
+    // action beside it.
+    let mut record = test_record("obs:9", "default");
+    record.status = "escalated".to_string();
+    record.escalated_at = Some("1700000200".to_string());
+    record.escalation_reason = Some("needs a human".to_string());
+    record.escalation_revision = Some("a".repeat(64));
+    record.prepared_action = Some(freshcrab::review_queue::PreparedReviewAction {
+        kind: "comment".to_string(),
+        body: "prepared exact body".to_string(),
+        fingerprint: "fp".to_string(),
+        revision: "rev-1".to_string(),
+        state: "pending".to_string(),
+        evidence: vec!["rule: checks-failed".to_string()],
+        created_at: String::new(),
+        grace_tier: None,
+        grace_days: None,
+        edited: false,
+        approved_at: None,
+        approver: None,
+    });
+    snapshot.reviews = vec![record];
+    let html = freshcrab_ui::webui::render_item(
+        &snapshot,
+        &config,
+        Item::Reviewer(&snapshot.reviews[0]),
+        None,
+        None,
+        true,
+        None,
+    );
+    assert!(
+        html.contains("data-decide=\"/api/review-decide\""),
+        "{html}"
+    );
+    assert!(html.contains("data-prepared="), "{html}");
+    write_page("decision-review", "/item?kind=review&ref=obs:9", html);
+    // Needs-you with a bulk-selectable escalation, and the
+    // queue with the update check armed; the same queue
+    // rendered for a remote caller, whose loopback-only
+    // controls must be disabled with the reason named.
+    let mut snapshot = canned_snapshot();
+    snapshot.reviews[1].escalation_revision = Some("b".repeat(64));
+    snapshot.check_instance = Some("obs/https/api.opensuse.org".to_string());
+    let html = route_test(&get("/?tab=needs-you"), &snapshot, &config).body;
+    assert!(html.contains("data-bulk-decision="), "{html}");
+    write_page("needs-you-bulk", "/?tab=needs-you", html);
+    let html = route_test(&get("/?tab=queue"), &snapshot, &config).body;
+    assert!(html.contains("id=\"update-check\""), "{html}");
+    write_page("queue-update-check", "/?tab=queue", html);
+    let remote = freshcrab_ui::webui::render_dashboard(
+        &snapshot,
+        &canned_panel(&snapshot, &config),
+        &config,
+        &ListQuery {
+            tab: Some("queue"),
+            ..Default::default()
+        },
+        Some(&HashSet::new()),
+        &CycleStatus::default(),
+        None,
+        &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        false,
+        "",
+        true,
+        None,
+        &[],
+    );
+    assert!(remote.contains("disabled on this connection"), "{remote}");
+    write_page("queue-remote", "/?tab=queue", remote);
+    // Worker cancel control on an in-progress item.
+    let mut entry = test_entry("alpha", UpdateKind::Routine);
+    entry.status = "in_progress".into();
+    entry.spawn_record = Some(freshcrab::queue::SpawnRecord::new(
+        "run-1", "c1", "worker", ".",
+    ));
+    let generation = entry.run_generation;
+    let instance = entry.instance.clone();
+    snapshot.entries = vec![entry];
+    let view = freshcrab_api::EntryViewDto {
+        package: "alpha".to_string(),
+        instance: instance.clone(),
+        worker_control: Some(freshcrab_api::WorkerControlDto::Cancel(
+            freshcrab_api::RunRequest {
+                instance,
+                package: "alpha".to_string(),
+                expected_run_id: "run-1".to_string(),
+                expected_generation: generation,
+            },
+        )),
+        ocr: freshcrab_api::OcrViewDto {
+            verdict: "GO".to_string(),
+            binding: "bound".to_string(),
+            grader: None,
+            tree: None,
+            findings: Vec::new(),
+            truncated: false,
+        },
+        comparison: freshcrab_api::ComparisonViewDto::Missing(
+            freshcrab_api::ComparisonMissingDto {
+                status: freshcrab_api::UnavailableStatusDto,
+                reason: "none".to_string(),
+            },
+        ),
+        decision: None,
+    };
+    let html = freshcrab_ui::webui::render_item(
+        &snapshot,
+        &config,
+        Item::Updater(&snapshot.entries[0]),
+        Some(&view),
+        None,
+        true,
+        None,
+    );
+    assert!(html.contains("data-action=\"cancel\""), "{html}");
+    write_page(
+        "item-worker-control",
+        "/item?kind=updater&package=alpha",
+        html,
+    );
+    // The script assets the pages name, byte-exact so the
+    // subresource-integrity hashes judge the served bytes.
+    std::fs::write(dir.join("islands.js"), freshcrab_ui::webui::ISLANDS_JS).unwrap();
+    std::fs::write(dir.join("htmx.min.js"), freshcrab_ui::webui::HTMX_JS).unwrap();
+    let manifest = serde_json::json!({
+        "csp": freshcrab_ui::content_security_policy(),
+        "pages": pages.iter().map(|(name, path)| serde_json::json!({
+            "name": name,
+            "file": format!("{name}.html"),
+            "path": path,
+        })).collect::<Vec<_>>(),
+    });
+    std::fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_string(&manifest).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        std::process::Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/controls_browser.py"
+            ))
+            .arg(dir)
+            .status()
+            .unwrap()
+            .success()
+    );
 }
