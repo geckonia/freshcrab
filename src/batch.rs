@@ -481,6 +481,14 @@ pub fn classify_failure(
     let status_code = tokens.windows(2).any(|pair| {
         matches!(pair[0].as_str(), "http" | "status" | "error" | "code")
             && matches!(pair[1].as_str(), "429" | "502" | "503")
+    }) || tokens.windows(4).any(|window| {
+        // `HTTP/1.1 503` tokenizes to http/1/1/503: the
+        // version tokens sit between the protocol word and
+        // the code, so the pair check above misses it.
+        window[0] == "http"
+            && window[1].chars().all(|c| c.is_ascii_digit())
+            && window[2].chars().all(|c| c.is_ascii_digit())
+            && matches!(window[3].as_str(), "429" | "502" | "503")
     });
     let transient_reason = has_token("network")
         || has_token("transport")
@@ -490,6 +498,9 @@ pub fn classify_failure(
         || has_phrase("connection", "refused")
         || has_phrase("connection", "reset")
         || has_phrase("connection", "closed")
+        || has_phrase("connection", "error")
+        || has_phrase("connection", "failed")
+        || has_phrase("connection", "failure")
         || has_phrase("backend", "stopped")
         || has_phrase("spawn", "failed")
         || status_code;
@@ -2237,6 +2248,9 @@ mod tests {
             "connection refused by the forge",
             "request timed out",
             "HTTP 503 from the forge",
+            "HTTP/1.1 503 Service Unavailable",
+            "connection error",
+            "connection-error from the forge",
             "spawn failed: no container runtime",
         ] {
             assert_eq!(

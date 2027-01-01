@@ -1482,6 +1482,17 @@ pub(crate) fn carry_lock_intent(kept: &mut QueueEntry, dropped: &QueueEntry) {
 /// pending filing clears like any escalation, so the
 /// submitter cannot file past the conflict. An escalation on
 /// either half parks the kept entry unless it is done.
+fn scrub_embargoed_pending(pending: &mut PendingFiling) {
+    // The filing text may name the embargoed CVE/detail the
+    // cves list no longer carries: scrub it with the list.
+    pending.cves.clear();
+    pending.description.clear();
+    pending.changes_entry.clear();
+    if let Some(title) = &mut pending.gitea_title {
+        title.clear();
+    }
+}
+
 fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
     if dropped.embargoed {
         kept.embargoed = true;
@@ -1489,10 +1500,61 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
     if kept.embargoed {
         kept.cves.clear();
         if let Some(pending) = &mut kept.pending_filing {
-            pending.cves.clear();
+            scrub_embargoed_pending(pending);
         }
     }
     let mut conflict: Option<&str> = None;
+    // The dropped row's claim lock, journal and gate stamps
+    // carry like its filing state: a lock only the dropped
+    // row held is a live claim compaction must not release,
+    // the journal is append-only, and a gate stamp only the
+    // dropped row carries is the proof the kept row files
+    // against. Differing locks/stamps conflict instead of
+    // choosing a winner.
+    match (&kept.lock, &dropped.lock) {
+        (None, Some(lock)) => kept.lock = Some(lock.clone()),
+        (Some(kept_lock), Some(dropped_lock))
+            if kept_lock.locked_by != dropped_lock.locked_by
+                || kept_lock.locked_at != dropped_lock.locked_at =>
+        {
+            conflict = Some("duplicate queue entries carry different claim locks");
+        }
+        _ => {}
+    }
+    for event in &dropped.events {
+        if !kept.events.contains(event) {
+            kept.events.push(event.clone());
+        }
+    }
+    kept.events.sort_by(|a, b| a.time.cmp(&b.time));
+    if kept.events.len() > QUEUE_EVENT_JOURNAL_CAP {
+        let overflow = kept.events.len() - QUEUE_EVENT_JOURNAL_CAP;
+        kept.events.drain(..overflow);
+    }
+    match (&kept.gate_stamp, &dropped.gate_stamp) {
+        (None, Some(stamp)) => kept.gate_stamp = Some(stamp.clone()),
+        (Some(kept_stamp), Some(dropped_stamp)) if kept_stamp != dropped_stamp => {
+            conflict = Some("duplicate queue entries carry different gate stamps");
+        }
+        _ => {}
+    }
+    match (&kept.ocr_verdict, &dropped.ocr_verdict) {
+        (None, Some(verdict)) => kept.ocr_verdict = Some(verdict.clone()),
+        (Some(kept_verdict), Some(dropped_verdict)) if kept_verdict != dropped_verdict => {
+            conflict = Some("duplicate queue entries carry different OCR verdicts");
+        }
+        _ => {}
+    }
+    match (&kept.blocked_ocr, &dropped.blocked_ocr) {
+        (None, Some(blocked)) => kept.blocked_ocr = Some(blocked.clone()),
+        (Some(kept_blocked), Some(dropped_blocked)) if kept_blocked != dropped_blocked => {
+            conflict = Some("duplicate queue entries carry different blocked OCR summaries");
+        }
+        _ => {}
+    }
+    if kept.handoff_decision.is_none() {
+        kept.handoff_decision = dropped.handoff_decision.clone();
+    }
     match (&kept.batch_id, &dropped.batch_id) {
         (None, Some(batch)) => kept.batch_id = Some(batch.clone()),
         (Some(kept_batch), Some(dropped_batch)) if kept_batch != dropped_batch => {
@@ -1530,7 +1592,7 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
         (None, Some(pending)) => {
             let mut pending = pending.clone();
             if kept.embargoed {
-                pending.cves.clear();
+                scrub_embargoed_pending(&mut pending);
             }
             kept.pending_filing = Some(pending);
         }
@@ -1558,6 +1620,11 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
     }
     if kept.escalation_pending.is_none() {
         kept.escalation_pending = dropped.escalation_pending.clone();
+    }
+    if kept.embargoed
+        && let Some(pending) = &mut kept.pending_filing
+    {
+        scrub_embargoed_pending(pending);
     }
     if let Some(reason) = conflict {
         if kept.escalation_reason.is_none() {
@@ -3457,12 +3524,25 @@ mod compaction_carry_tests {
         kept.cves = vec!["CVE-1".to_string()];
         let mut dropped = entry();
         dropped.embargoed = true;
-        dropped.pending_filing = Some(pending());
+        let mut embargoed_pending = pending();
+        embargoed_pending.description = "Fix CVE-2099-1 detail".to_string();
+        embargoed_pending.changes_entry = "- Fix CVE-2099-1".to_string();
+        embargoed_pending.cves = vec!["CVE-2099-1".to_string()];
+        dropped.pending_filing = Some(embargoed_pending);
         dropped.batch_id = Some("batch-1".to_string());
         carry_lock_intent(&mut kept, &dropped);
         assert!(kept.embargoed, "embargo hold dropped in compaction");
         assert!(kept.cves.is_empty(), "embargoed entry carries CVE detail");
         assert!(kept.pending_filing.is_some(), "pending filing dropped");
+        let scrubbed = kept.pending_filing.as_ref().unwrap();
+        assert!(
+            scrubbed.cves.is_empty(),
+            "embargoed pending carries CVE ids"
+        );
+        assert!(
+            scrubbed.description.is_empty() && scrubbed.changes_entry.is_empty(),
+            "embargoed pending filing text not scrubbed"
+        );
         assert_eq!(kept.batch_id.as_deref(), Some("batch-1"));
         // An escalated duplicate parks the kept entry and
         // clears its pending filing, like any escalation.
@@ -3525,5 +3605,46 @@ mod compaction_carry_tests {
         assert_eq!(kept.sr_id.as_deref(), Some("222"));
         assert_eq!(kept.filed_at.as_deref(), Some("1000"));
         assert!(kept.filed_filing.is_some());
+    }
+
+    #[test]
+    fn compaction_carries_lock_journal_and_gate_stamp() {
+        let mut kept = entry();
+        kept.events = vec![QueueEvent::now(
+            "foo", "", "pending", "pending", "kept", "test",
+        )];
+        let mut dropped = entry();
+        dropped.lock = Some(ItemLock::new("worker-1", 1000));
+        let mut dropped_event =
+            QueueEvent::now("foo", "", "pending", "in_progress", "claimed", "test");
+        dropped_event.time = "9999-01-01T00:00:00Z".to_string();
+        dropped.events = vec![dropped_event];
+        dropped.gate_stamp = Some(GateStamp {
+            tree: "a".repeat(64),
+            files: Default::default(),
+            identity: Default::default(),
+            review: None,
+            build: None,
+            rpms: None,
+            provenance: Default::default(),
+            checks: Vec::new(),
+            recorded_at: "1000".to_string(),
+        });
+        carry_lock_intent(&mut kept, &dropped);
+        assert_eq!(
+            kept.lock.as_ref().map(|lock| lock.locked_by.as_str()),
+            Some("worker-1"),
+            "dropped row claim lock released by compaction"
+        );
+        assert_eq!(kept.events.len(), 2, "dropped row journal dropped");
+        assert!(kept.gate_stamp.is_some(), "dropped row gate stamp dropped");
+        // Differing claim locks escalate instead of picking one.
+        let mut kept = entry();
+        kept.lock = Some(ItemLock::new("worker-1", 1000));
+        let mut dropped = entry();
+        dropped.lock = Some(ItemLock::new("worker-2", 2000));
+        carry_lock_intent(&mut kept, &dropped);
+        assert_eq!(kept.status, "escalated");
+        assert!(kept.escalation_reason.is_some());
     }
 }

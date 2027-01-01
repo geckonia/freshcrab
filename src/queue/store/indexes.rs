@@ -5,6 +5,19 @@ use super::*;
 /// refuses instead of allocating without bound.
 const MAX_QUEUE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
+/// A save must never write a store the bounded load would
+/// refuse: past the cap the save fails and the standing
+/// file stays loadable, instead of landing bytes no later
+/// load can read.
+fn check_store_within_cap(bytes: u64) -> Result<(), QueueError> {
+    if bytes > MAX_QUEUE_FILE_BYTES {
+        return Err(QueueError(format!(
+            "queue store serializes to {bytes} bytes, past the {MAX_QUEUE_FILE_BYTES}-byte load cap; refusing to write an unloadable store"
+        )));
+    }
+    Ok(())
+}
+
 /// The review records prepared for per-candidate questions:
 /// each record's reference identity folds once here, so a
 /// loop asking once per candidate reads one lookup instead
@@ -2885,6 +2898,7 @@ impl Queue {
         let mut text = serde_json::to_string_pretty(&store)
             .map_err(|e| QueueError(format!("cannot serialize queue: {e}")))?;
         text.push('\n');
+        check_store_within_cap(text.len() as u64)?;
         Ok(text)
     }
 
@@ -3608,6 +3622,15 @@ mod durable_and_merge_tests {
             &Target::Factory,
             UpdateKind::Routine,
         )
+    }
+
+    #[test]
+    fn store_save_cap_matches_the_load_cap() {
+        // serialize_for_save refuses past the load cap, so
+        // a plain save can never land a store the next
+        // load refuses.
+        assert!(check_store_within_cap(MAX_QUEUE_FILE_BYTES).is_ok());
+        assert!(check_store_within_cap(MAX_QUEUE_FILE_BYTES + 1).is_err());
     }
 
     #[test]

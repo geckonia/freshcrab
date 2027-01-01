@@ -4013,6 +4013,71 @@ fn mark_collected_refuses_to_clobber_a_standing_archive() {
     );
 }
 
+#[test]
+fn mark_collected_replay_finishes_a_link_then_remove_crash() {
+    // Crash between the archive hard link and removing
+    // the live name: both names stand with the collected
+    // bytes. The replay finishes the move instead of
+    // refusing on the standing archive forever.
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let live = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COLLECTED);
+    std::fs::create_dir(dir.path().join("done")).unwrap();
+    let archived = dir.path().join("done").join("run-1.json");
+    std::fs::hard_link(&live, &archived).unwrap();
+    assert_eq!(
+        mark_handover_collected(&live, "run-1").unwrap(),
+        MarkCollectedOutcome::Marked
+    );
+    assert!(!live.exists(), "live name left standing after replay");
+    assert_eq!(
+        read_handover_file(&archived).state,
+        HANDOVER_STATE_COLLECTED
+    );
+}
+
+#[test]
+fn brief_variants_share_assignment_and_steps() {
+    // The shared variant splice: both renders carry the
+    // identical assignment block and steps 1-6, drop both
+    // appendices, and differ only in their variant
+    // sections (tools/step 7/completion).
+    let muse = render_muse_brief(
+        WORKER_BRIEF_MD,
+        &factory_plan(),
+        "run-1",
+        "default",
+        Path::new("/srv/freshcrab"),
+        "/srv/freshcrab/queue.json",
+    )
+    .unwrap();
+    let external = render_external_brief(
+        WORKER_BRIEF_MD,
+        &factory_plan(),
+        "run-1",
+        "default",
+        Path::new("/srv/freshcrab"),
+        "/srv/freshcrab/config.json",
+        "/srv/freshcrab/queue.json",
+    )
+    .unwrap();
+    let assignment_end = "- Run id: run-1\n\n";
+    let muse_assignment = &muse[..muse.find(assignment_end).unwrap() + assignment_end.len()];
+    let external_assignment =
+        &external[..external.find(assignment_end).unwrap() + assignment_end.len()];
+    assert_eq!(muse_assignment, external_assignment);
+    for brief in [&muse, &external] {
+        assert!(brief.contains("1. **Branch from the devel project.**"));
+        assert!(brief.contains("6. **Adversarial audit.**"));
+        assert!(!brief.contains("## Muse variant"));
+        assert!(!brief.contains("## External variant"));
+        assert!(!brief.contains("## Tools in the container"));
+    }
+    assert!(muse.contains("## Tools via SSH"));
+    assert!(!muse.contains("## Tools on PATH"));
+    assert!(external.contains("## Tools on PATH"));
+    assert!(!external.contains("## Tools via SSH"));
+}
+
 #[cfg(unix)]
 #[test]
 fn mark_collected_refuses_a_symlinked_archive_dir() {
