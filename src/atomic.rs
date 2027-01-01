@@ -280,21 +280,11 @@ pub(crate) fn same_file_identity(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Read at most `max_bytes` from `path`: a rollback proof
-/// read never allocates past the bytes it compares
-/// against, whatever a replacement landed at the path.
-fn read_bounded_bytes(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
-    use std::io::Read as _;
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(max_bytes)
-        .read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
 #[cfg(test)]
 thread_local! {
     pub(crate) static REPLACE_DURING_ROLLBACK_READ: std::cell::RefCell<Option<(PathBuf, String)>> =
+        const { std::cell::RefCell::new(None) };
+    pub(crate) static REPLACE_DURING_ROLLBACK_READ_SUCCEEDED: std::cell::RefCell<Option<bool>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -307,8 +297,8 @@ fn replace_during_rollback_read(path: &Path) {
     if let Some((_, text)) = REPLACE_DURING_ROLLBACK_READ
         .with_borrow_mut(|slot| slot.take_if(|(armed, _)| armed == path))
     {
-        let _ = std::fs::remove_file(path);
-        let _ = std::fs::write(path, text);
+        let succeeded = std::fs::remove_file(path).is_ok() && std::fs::write(path, text).is_ok();
+        REPLACE_DURING_ROLLBACK_READ_SUCCEEDED.set(Some(succeeded));
     }
 }
 
@@ -348,8 +338,17 @@ pub(crate) fn atomic_write_private_exclusive(path: &Path, text: &str) -> Result<
                         && {
                             #[cfg(test)]
                             replace_during_rollback_read(path);
-                            read_bounded_bytes(path, text.len() as u64 + 1)
-                                .is_ok_and(|standing| standing == text.as_bytes())
+                            // Guarded read: the pathname can
+                            // change after the identity check,
+                            // so the open itself must refuse a
+                            // non-regular replacement instead
+                            // of blocking on it. An error or a
+                            // missing file is unproven
+                            // ownership, never ours to remove.
+                            matches!(
+                                read_guarded_bytes_typed(path, Some(text.len() as u64)),
+                                Ok(Some((standing, _))) if standing == text.as_bytes()
+                            )
                         }
                         && same_file_identity(&tmp, path);
                     if ours {
@@ -1195,6 +1194,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn exclusive_rollback_never_removes_a_replacement_landed_during_the_read() {
         // The replacement carries identical bytes at a new
@@ -1206,6 +1206,20 @@ mod tests {
         FAIL_DIR_SYNC.set(Some(path.clone()));
         REPLACE_DURING_ROLLBACK_READ.set(Some((path.clone(), "{}\n".to_string())));
         assert!(atomic_write_private_exclusive(&path, "{}\n").is_err());
+        // The replacement carries identical bytes, so the
+        // standing contents alone prove nothing: the armed
+        // slot must have been consumed and the replacement
+        // write must have succeeded, or the hook never ran
+        // and this case exercised no replacement at all.
+        assert!(
+            REPLACE_DURING_ROLLBACK_READ.with_borrow(|slot| slot.is_none()),
+            "replacement hook never ran"
+        );
+        assert_eq!(
+            REPLACE_DURING_ROLLBACK_READ_SUCCEEDED.take(),
+            Some(true),
+            "replacement write did not succeed"
+        );
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "{}\n",
