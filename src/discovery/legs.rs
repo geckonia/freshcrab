@@ -1567,7 +1567,7 @@ pub(crate) fn detail_is_listed_open(
     pull_request: &geectl::pull_request::PullRequest,
     discovery: &mut ReviewerDiscovery,
 ) -> bool {
-    if pull_request.reference != summary.reference {
+    if !same_reference(&pull_request.reference, &summary.reference) {
         discovery.unknown_items.push(UnknownItem {
             handle: summary.reference.to_string(),
             target: summary.target.repository.clone(),

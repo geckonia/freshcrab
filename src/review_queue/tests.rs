@@ -17903,6 +17903,50 @@ fn read_signals_gitea_build_is_unknown_not_green() {
 }
 
 #[test]
+fn read_signals_gitea_detail_in_server_case_is_the_stored_ref() {
+    // The stored ref spells owner/repo in one case, the
+    // detail answers in the server's case: same pull
+    // request, so the refresh reads its signals instead of
+    // returning unknown on every poll.
+    let source = FakeSource::new(vec![])
+        .with_show(
+            "gitea:Alice/Foo#7",
+            Ok({
+                let mut pr = fake_pr(
+                    PullRequestRef::Gitea {
+                        owner: "alice".to_string(),
+                        repo: "foo".to_string(),
+                        number: 7,
+                    },
+                    PullRequestStatus::Open,
+                    "alice/foo",
+                    Some("main"),
+                );
+                pr.author = "alice".to_string();
+                pr
+            }),
+        )
+        .with_diff("gitea:Alice/Foo#7", Ok(BUMP_DIFF.to_string()));
+    let record = signal_record("gitea:Alice/Foo#7", "gitea");
+    let snapshot = read_signals(
+        &source,
+        &record,
+        &test_config(),
+        &OwnFilingIdentities::prepare(&[]),
+        "test-token",
+        &mut GroupDirectory::new(&source),
+        &GroupMembershipCache::new(),
+    );
+    assert!(
+        snapshot.read_errors.is_empty(),
+        "{:?}",
+        snapshot.read_errors
+    );
+    assert_eq!(snapshot.build.status, "unknown");
+    assert!(snapshot.diff.version_bump_only);
+}
+
+#[test]
 fn read_signals_multi_action_obs_fails_closed() {
     // A request with a clean first submit action and a
     // second add_role action is unknown, never classified

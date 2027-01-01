@@ -4397,6 +4397,50 @@ fn classify_gitea_mismatched_detail_reference_is_unknown() {
 }
 
 #[test]
+fn classify_gitea_detail_in_server_case_buckets() {
+    // The listed row spells owner/repo in one case, the
+    // detail answers in the server's case: same pull
+    // request, so its asks bucket the row instead of
+    // reading unknown.
+    let reference = PullRequestRef::Gitea {
+        owner: "Alice".to_string(),
+        repo: "Foo".to_string(),
+        number: 1,
+    };
+    let detail = pull_request(
+        PullRequestRef::Gitea {
+            owner: "alice".to_string(),
+            repo: "foo".to_string(),
+            number: 1,
+        },
+        "alice",
+        vec![opinion("carol", None, None)],
+        None,
+    );
+    let source = FakeSource::new(vec![])
+        .with_search(PullRequestBackend::Obs, Ok(vec![]))
+        .with_search(
+            PullRequestBackend::Gitea,
+            Ok(vec![summary(reference, "alice", PullRequestStatus::Open)]),
+        )
+        .with_show("gitea:Alice/Foo#1", Ok(detail));
+    let mut lookups = 0usize;
+    let discovery = reviewer_discovery_split(
+        &source,
+        &source,
+        &source,
+        Some("carol"),
+        Some("carol"),
+        0,
+        10,
+        &mut lookups,
+        None,
+    );
+    assert_eq!(discovery.bucket_c.len(), 1);
+    assert!(discovery.unknown_items.is_empty());
+}
+
+#[test]
 fn discover_leg_listing_failure_is_unknown() {
     let mut discovery = ReviewerDiscovery::default();
     discovery.gitlab_leg = discover_leg(

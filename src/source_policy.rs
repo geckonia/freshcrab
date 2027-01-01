@@ -288,16 +288,21 @@ pub struct ListingCommitted<'a> {
 
 impl ListingCommitted<'_> {
     fn generated_md5(&self, name: &str) -> Option<String> {
-        // Generated copies that disagree commit no single
-        // digest: the first copy must not stand in for
-        // bytes another copy contradicts.
+        // Generated copies that disagree, or that carry no
+        // md5 at all (the `-` no-hash mark, a git blob SHA),
+        // commit no single digest: one copy's md5 must not
+        // stand in for bytes another copy contradicts or
+        // leaves unproven.
         let mut found: Option<String> = None;
         for (entry, hash) in self.listing {
             let Some((_service, file)) = generated_service_entry(entry) else {
                 continue;
             };
-            if file != name || !is_md5_digest(hash) {
+            if file != name {
                 continue;
+            }
+            if !is_md5_digest(hash) {
+                return None;
             }
             let digest = hash.to_ascii_lowercase();
             match &found {
@@ -888,6 +893,35 @@ mod tests {
         let committed = ListingCommitted { listing: &listing };
         assert_eq!(committed.md5("foo-2.0.tar.gz").unwrap(), None);
         assert!(committed.contains("foo-2.0.tar.gz"));
+    }
+
+    #[test]
+    fn listing_committed_non_md5_generated_copy_commits_no_md5() {
+        // A generated copy with no md5 (the `-` no-hash mark,
+        // a git blob SHA) leaves its bytes unproven: beside an
+        // md5 copy of the same plain name it must not let the
+        // md5 stand in, whichever copy the listing order
+        // reaches first.
+        for unproven in ["-".to_string(), "d".repeat(40)] {
+            for (md5_entry, unproven_entry) in [
+                (
+                    "_service:download_files:foo-2.0.tar.gz",
+                    "_service:tar_scm:foo-2.0.tar.gz",
+                ),
+                (
+                    "_service:tar_scm:foo-2.0.tar.gz",
+                    "_service:download_files:foo-2.0.tar.gz",
+                ),
+            ] {
+                let listing = BTreeMap::from([
+                    (md5_entry.to_string(), "c".repeat(32)),
+                    (unproven_entry.to_string(), unproven.clone()),
+                ]);
+                let committed = ListingCommitted { listing: &listing };
+                assert_eq!(committed.md5("foo-2.0.tar.gz").unwrap(), None);
+                assert!(committed.contains("foo-2.0.tar.gz"));
+            }
+        }
     }
 
     #[test]
