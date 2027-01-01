@@ -309,6 +309,27 @@ impl<'a> SshObsClient<'a> {
                 .unexclude_request(workflow_project, request, dry_run)
         })
     }
+    pub fn staging_lock(
+        &self,
+        target: &geectl::obs::StagingLockTarget,
+    ) -> Result<Option<geectl::obs::StagingLock>, geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.staging_lock(target))
+    }
+    pub fn set_staging_lock(
+        &self,
+        target: &geectl::obs::StagingLockTarget,
+        lock: &geectl::obs::StagingLock,
+        dry_run: &geectl::obs::DryRun,
+    ) -> Result<(), geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.set_staging_lock(target, lock, dry_run))
+    }
+    pub fn clear_staging_lock(
+        &self,
+        target: &geectl::obs::StagingLockTarget,
+        dry_run: &geectl::obs::DryRun,
+    ) -> Result<(), geectl::error::GeectlError> {
+        crate::error::guarded_geectl(|| self.inner.clear_staging_lock(target, dry_run))
+    }
     pub fn list_files(
         &self,
         project: &str,
@@ -4251,6 +4272,47 @@ fn named_source_package(
     }
 }
 
+/// Where a workflow staging lock lives: the staging
+/// container beside the workflow project
+/// (`openSUSE:Factory` -> `openSUSE:Factory:Staging`) and
+/// the workflow top namespace (`openSUSE`).
+fn staging_lock_target(workflow_project: &str) -> geectl::obs::StagingLockTarget {
+    geectl::obs::StagingLockTarget {
+        project: format!("{workflow_project}:Staging"),
+        namespace: workflow_project
+            .split(':')
+            .next()
+            .unwrap_or(workflow_project)
+            .to_string(),
+    }
+}
+
+/// The workflow project a staging decision acts on.
+fn staging_workflow(decision: &crate::releaser::ReleaserDecision) -> Option<&str> {
+    use crate::releaser::ReleaserDecision;
+    match decision {
+        ReleaserDecision::Stage {
+            workflow_project, ..
+        }
+        | ReleaserDecision::Unstage {
+            workflow_project, ..
+        }
+        | ReleaserDecision::AcceptStaging {
+            workflow_project, ..
+        }
+        | ReleaserDecision::Exclude {
+            workflow_project, ..
+        }
+        | ReleaserDecision::Unexclude {
+            workflow_project, ..
+        }
+        | ReleaserDecision::RegisterStaging {
+            workflow_project, ..
+        } => Some(workflow_project),
+        _ => None,
+    }
+}
+
 /// One staging gate verdict from a check outcome, in the
 /// accept gates' shape.
 fn staging_verdict(
@@ -4698,7 +4760,7 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                 format!("request {request} is open for staging"),
             )
         };
-        match decision {
+        let mut verdicts = match decision {
             ReleaserDecision::Stage {
                 workflow_project,
                 staging,
@@ -4907,12 +4969,91 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                 )]
             }
             _ => Vec::new(),
+        };
+        if let Some(workflow_project) = staging_workflow(decision) {
+            let target = staging_lock_target(workflow_project);
+            let acting = self.inner.credentials().username().map(str::to_string);
+            let outcome = match self.staging_lock(&target) {
+                Ok(None) => CheckOutcome::Pass,
+                Ok(Some(lock)) if lock.reason.starts_with("hold") => CheckOutcome::Fail {
+                    reason: format!(
+                        "staging lock on {} is a manual hold by {} ({}) since {}",
+                        target.project, lock.user, lock.reason, lock.timestamp
+                    ),
+                },
+                Ok(Some(lock)) if acting.as_deref() == Some(lock.user.as_str()) => {
+                    CheckOutcome::Pass
+                }
+                Ok(Some(lock)) => CheckOutcome::Fail {
+                    reason: format!(
+                        "staging lock on {} held by {} ({}) since {}",
+                        target.project, lock.user, lock.reason, lock.timestamp
+                    ),
+                },
+                Err(error) => proven_absent_read_outcome(
+                    &format!("staging lock on {}", target.project),
+                    &error,
+                ),
+            };
+            verdicts.push(staging_verdict(
+                "staging-lock",
+                outcome,
+                format!("no foreign staging lock on {}", target.project),
+            ));
         }
+        verdicts
     }
 
     fn execute_decision(&self, decision: &crate::releaser::ReleaserDecision) -> Result<(), String> {
         use crate::releaser::ReleaserDecision;
         let live = geectl::obs::DryRun::new(false);
+        // Staging decisions run under the staging lock:
+        // take it, re-read to prove ownership (the write is
+        // not atomic), mutate, then clear. A foreign lock
+        // appearing between gate and execution refuses.
+        let lock_target = staging_workflow(decision).map(staging_lock_target);
+        if let Some(target) = &lock_target {
+            let user = self
+                .inner
+                .credentials()
+                .username()
+                .ok_or("staging lock needs an acting login")?
+                .to_string();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|error| error.to_string())?;
+            let dt = time::OffsetDateTime::from_unix_timestamp_nanos(
+                i128::from(now.as_secs()) * 1_000_000_000 + i128::from(now.subsec_nanos()),
+            )
+            .map_err(|error| error.to_string())?;
+            let timestamp = format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}",
+                dt.year(),
+                u8::from(dt.month()),
+                dt.day(),
+                dt.hour(),
+                dt.minute(),
+                dt.second(),
+                dt.microsecond()
+            );
+            let lock = geectl::obs::StagingLock {
+                user: user.clone(),
+                reason: format!("freshcrab-{}", decision.kind()),
+                timestamp,
+            };
+            self.set_staging_lock(target, &lock, &live)
+                .map_err(|error| error.to_string())?;
+            match self.staging_lock(target) {
+                Ok(Some(held)) if held.user == lock.user => {}
+                Ok(other) => {
+                    return Err(format!(
+                        "staging lock on {} not owned after taking it: {other:?}",
+                        target.project
+                    ));
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
         let result = match decision {
             // Accept never forces past open reviews: a
             // request still in review refuses at the server
@@ -4984,7 +5125,12 @@ impl crate::releaser::ReleaserForge for SshObsClient<'_> {
                 staging,
             } => self.register_staging_project(workflow_project, staging, &live),
         };
-        result.map_err(|error| error.to_string())
+        let outcome = result.map_err(|error| error.to_string());
+        if let Some(target) = &lock_target {
+            self.clear_staging_lock(target, &live)
+                .map_err(|error| format!("clear staging lock on {}: {error}", target.project))?;
+        }
+        outcome
     }
 }
 
@@ -8440,6 +8586,25 @@ mod tests {
                 "https://api.opensuse.org/staging/openSUSE:Factory/excluded_requests",
                 "<excluded_requests><request id=\"124\" description=\"broken\"/></excluded_requests>",
             )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory:Staging/_meta",
+                "<project name=\"openSUSE:Factory:Staging\"/>",
+            )
+            .with(
+                "https://api.opensuse.org/attribute/openSUSE/LockedBy/_meta",
+                "<attribute name=\"LockedBy\" namespace=\"openSUSE\"/>",
+            )
+            .with_sequence(
+                "https://api.opensuse.org/source/openSUSE:Factory:Staging/_attribute/openSUSE:LockedBy",
+                &[
+                    "<attributes/>",
+                    "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value>test#freshcrab-accept-staging@2027-01-01T08:00:00.000000</value></attribute></attributes>",
+                ],
+            )
+            .with_post(
+                "https://api.opensuse.org/source/openSUSE:Factory:Staging/_attribute",
+                "<status code=\"ok\"/>",
+            )
             .with_post(
                 "https://api.opensuse.org/staging/openSUSE:Factory/staging_projects/openSUSE:Factory:Staging:A/accept",
                 "<status code=\"ok\"/>",
@@ -8540,6 +8705,18 @@ mod tests {
                 .with(
                     "https://api.opensuse.org/request/123?withhistory=1",
                     request,
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Factory:Staging/_meta",
+                    "<project name=\"openSUSE:Factory:Staging\"/>",
+                )
+                .with(
+                    "https://api.opensuse.org/attribute/openSUSE/LockedBy/_meta",
+                    "<attribute name=\"LockedBy\" namespace=\"openSUSE\"/>",
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Factory:Staging/_attribute/openSUSE:LockedBy",
+                    "<attributes/>",
                 );
             let client = crate::test_support::test_obs_client(&http);
             for decision in [&stage, &unstage, &accept] {
@@ -8558,6 +8735,38 @@ mod tests {
                     "{status} {decision:?}: {gates:?}"
                 );
             }
+        }
+        // A foreign lock and a manual hold fail the
+        // staging-lock gate naming the holder.
+        for (value, needle) in [
+            ("bob#select@2027-01-01T08:00:00.000000", "held by bob"),
+            (
+                "test#hold: freeze@2027-01-01T08:00:00.000000",
+                "manual hold",
+            ),
+        ] {
+            let lock_doc = format!(
+                "<attributes><attribute namespace=\"openSUSE\" name=\"LockedBy\"><value>{value}</value></attribute></attributes>"
+            );
+            let http = crate::http::FakeHttpClient::new()
+                .with(staging_url, acceptable)
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Factory:Staging/_meta",
+                    "<project name=\"openSUSE:Factory:Staging\"/>",
+                )
+                .with(
+                    "https://api.opensuse.org/attribute/openSUSE/LockedBy/_meta",
+                    "<attribute name=\"LockedBy\" namespace=\"openSUSE\"/>",
+                )
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Factory:Staging/_attribute/openSUSE:LockedBy",
+                    &lock_doc,
+                );
+            let client = crate::test_support::test_obs_client(&http);
+            let gates = client.staging_gates(&accept);
+            let lock_gate = gates.iter().find(|v| v.gate == "staging-lock").unwrap();
+            assert_eq!(lock_gate.verdict, GateVerdictKind::Fail, "{gates:?}");
+            assert!(lock_gate.detail.contains(needle), "{gates:?}");
         }
         // Register-staging: a proven-absent project fails
         // registration; a server error stays UNJUDGED.

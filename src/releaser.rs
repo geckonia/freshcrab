@@ -1085,17 +1085,20 @@ const REBUILD_REQUIRED_GATE_SETS: [&[&str]; 1] = [&REBUILD_REQUIRED_GATES];
 /// verdict from the typed staging reads (request state,
 /// staging status sections, exclusion list), normalized
 /// to exactly the required set like the accept gates.
-pub(crate) const STAGE_REQUIRED_GATES: [&str; 2] = ["request-state", "staging-target"];
+pub(crate) const STAGE_REQUIRED_GATES: [&str; 3] =
+    ["request-state", "staging-target", "staging-lock"];
 const STAGE_REQUIRED_GATE_SETS: [&[&str]; 1] = [&STAGE_REQUIRED_GATES];
-pub(crate) const UNSTAGE_REQUIRED_GATES: [&str; 1] = ["staging-membership"];
+pub(crate) const UNSTAGE_REQUIRED_GATES: [&str; 2] = ["staging-membership", "staging-lock"];
 const UNSTAGE_REQUIRED_GATE_SETS: [&[&str]; 1] = [&UNSTAGE_REQUIRED_GATES];
-pub(crate) const ACCEPT_STAGING_REQUIRED_GATES: [&str; 1] = ["staging-acceptable"];
+pub(crate) const ACCEPT_STAGING_REQUIRED_GATES: [&str; 2] = ["staging-acceptable", "staging-lock"];
 const ACCEPT_STAGING_REQUIRED_GATE_SETS: [&[&str]; 1] = [&ACCEPT_STAGING_REQUIRED_GATES];
-pub(crate) const EXCLUDE_REQUIRED_GATES: [&str; 2] = ["request-state", "staging-exclusion"];
+pub(crate) const EXCLUDE_REQUIRED_GATES: [&str; 3] =
+    ["request-state", "staging-exclusion", "staging-lock"];
 const EXCLUDE_REQUIRED_GATE_SETS: [&[&str]; 1] = [&EXCLUDE_REQUIRED_GATES];
-pub(crate) const UNEXCLUDE_REQUIRED_GATES: [&str; 1] = ["staging-exclusion"];
+pub(crate) const UNEXCLUDE_REQUIRED_GATES: [&str; 2] = ["staging-exclusion", "staging-lock"];
 const UNEXCLUDE_REQUIRED_GATE_SETS: [&[&str]; 1] = [&UNEXCLUDE_REQUIRED_GATES];
-pub(crate) const REGISTER_STAGING_REQUIRED_GATES: [&str; 1] = ["staging-registration"];
+pub(crate) const REGISTER_STAGING_REQUIRED_GATES: [&str; 2] =
+    ["staging-registration", "staging-lock"];
 const REGISTER_STAGING_REQUIRED_GATE_SETS: [&[&str]; 1] = [&REGISTER_STAGING_REQUIRED_GATES];
 
 /// One gate's verdict on a decision, as recorded in the
