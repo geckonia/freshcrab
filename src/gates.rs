@@ -752,36 +752,98 @@ fn parse_rpmcrab_report(report: &[u8], exit_code: Option<i32>) -> Result<Rpmcrab
 }
 
 /// True when one rpmlintrc text carries a filter whose
-/// breadth cannot be judged specific: an `addFilter`
+/// breadth cannot be judged specific: an `addFilter` call
 /// pattern that matches everything (`.*`, `.+`, anchored
 /// spellings, a bare alternation of empties), a pattern
-/// too short to name a check, or an `addFilter` line
+/// too short to name a check, or an `addFilter` call
 /// whose quoted pattern cannot be read at all.
 fn rpmlintrc_filter_unjudged(text: &str, names_in_scope: &[String]) -> bool {
-    for line in text.lines() {
-        let line = line.trim();
-        let Some(rest) = line.strip_prefix("addFilter") else {
+    // Scan every `addFilter` call in the untrusted text,
+    // not only one starting a trimmed line: a second call
+    // on the line, code before the call, or a leading BOM
+    // must not hide a broad filter behind a specific
+    // first pattern. A mention that is not a call (no
+    // parenthesis) filters nothing; a call whose quoted
+    // pattern cannot be read, or whose pattern is built
+    // by concatenation, is unjudged.
+    for (at, _) in text.match_indices("addFilter") {
+        if at > 0
+            && text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
             continue;
-        };
-        let rest = rest.trim_start();
+        }
+        // A backslash-newline continuation between the
+        // name and the parenthesis is still the call.
+        let mut rest = text[at + "addFilter".len()..].trim_start();
+        while let Some(continued) = rest
+            .strip_prefix("\\\r\n")
+            .or_else(|| rest.strip_prefix("\\\n"))
+            .or_else(|| rest.strip_prefix("\\\r"))
+        {
+            rest = continued.trim_start();
+        }
         let Some(rest) = rest.strip_prefix('(') else {
-            return true;
+            continue;
         };
         let rest = rest.trim_start();
         let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
             return true;
         };
-        let Some(end) = rest[1..].find(quote) else {
+        // The closing quote, honouring backslash escapes
+        // so an escaped quote cannot truncate the pattern
+        // to a specific-looking prefix.
+        let mut end = None;
+        let mut chars = rest[1..].char_indices();
+        while let Some((index, ch)) = chars.next() {
+            match ch {
+                '\\' => {
+                    chars.next();
+                }
+                ch if ch == quote => {
+                    end = Some(index);
+                    break;
+                }
+                '\n' => break,
+                _ => {}
+            }
+        }
+        let Some(end) = end else {
             return true;
         };
         let pattern = &rest[1..1 + end];
+        // Only a close or a further argument may follow
+        // the pattern literal, judged positively: a
+        // concatenation in any spelling (glued, prefixed,
+        // continued, or behind a comment) makes the
+        // pattern something other than the literal read.
+        let mut trailing = rest[1 + end + quote.len_utf8()..].trim_start();
+        while let Some(comment) = trailing.strip_prefix('#') {
+            // A comment ends at the earliest CR or LF,
+            // CRLF counting as one terminator.
+            let Some(end) = comment.find(['\r', '\n']) else {
+                return true;
+            };
+            let after = &comment[end..];
+            let after = after
+                .strip_prefix("\r\n")
+                .or_else(|| after.strip_prefix('\r'))
+                .or_else(|| after.strip_prefix('\n'))
+                .unwrap_or(after);
+            trailing = after.trim_start();
+        }
+        if !trailing.starts_with([')', ',']) {
+            return true;
+        }
         // Specificity is judged on the whole pattern,
         // positively, never by a denylist of broad
         // spellings and never by a check token sitting
         // beside regex machinery: the pattern, optionally
         // anchored or `.*`-wrapped, must be exactly one
         // hyphenated check name. `.*`, `.*:.*`, `: W:`,
-        // `[\\w\\W]*`, `foo.*`, `.*|no-copyright-comment`
+        // `[\w\W]*`, `foo.*`, `.*|no-copyright-comment`
         // and a bare ubiquitous literal (`x86_64`, the
         // package name) name no single check and read
         // unjudged.
@@ -948,30 +1010,28 @@ pub fn daemon_spec_notices_evidence(
     // findings it suppresses still passes; a filter line
     // whose pattern cannot be read while findings were
     // filtered is unjudged the same way.
+    // Scope names derive through the same predicates as
+    // the file classifier, so a case-variant spec or a
+    // dotted rpmlintrc spelling still puts its package
+    // in scope.
     let names_in_scope: Vec<String> = rpms
         .iter()
         .map(|rpm| rpm.package.clone())
         .chain(
             specs
                 .iter()
-                .filter_map(|(name, _)| name.strip_suffix(".spec").map(str::to_string)),
+                .filter_map(|(name, _)| spec_file_stem(name).map(str::to_string)),
         )
         .chain(
             filters
                 .iter()
-                .filter_map(|(name, _)| name.strip_suffix("-rpmlintrc").map(str::to_string)),
+                .filter_map(|(name, _)| rpmlintrc_file_stem(name).map(str::to_string)),
         )
         .collect();
-    if metrics.findings_filtered > 0
-        && filters
-            .iter()
-            .any(|(_, text)| rpmlintrc_filter_unjudged(text, &names_in_scope))
-    {
-        return unknown(format!(
-            "rpmcrab filtered {} finding(s) under a broad or unreadable rpmlintrc filter; the suppressed findings are unjudged",
-            metrics.findings_filtered
-        ));
-    }
+    // Proven failures first: a broad filter beside parse
+    // failures, errors, or warnings the same run reported
+    // is a Fail, never downgraded to the broad-filter
+    // Unknown below.
     if metrics.parse_failures > 0 || metrics.findings_error > 0 || metrics.findings_warning > 0 {
         return LegEvidence {
             outcome: CheckOutcome::Fail {
@@ -984,6 +1044,16 @@ pub fn daemon_spec_notices_evidence(
             evidence_digest: None,
             deferred: false,
         };
+    }
+    if metrics.findings_filtered > 0
+        && filters
+            .iter()
+            .any(|(_, text)| rpmlintrc_filter_unjudged(text, &names_in_scope))
+    {
+        return unknown(format!(
+            "rpmcrab filtered {} finding(s) under a broad or unreadable rpmlintrc filter; the suppressed findings are unjudged",
+            metrics.findings_filtered
+        ));
     }
     if metrics.checks_run == 0
         || metrics.packages_parsed != rpms.len() as u64
@@ -1873,6 +1943,27 @@ pub(crate) fn is_spec_file(name: &str) -> bool {
 /// predicate the leg's staging and reconciliation read.
 pub(crate) fn is_rpmlintrc_file(name: &str) -> bool {
     has_suffix_ignore_case(name, "-rpmlintrc") || has_suffix_ignore_case(name, ".rpmlintrc")
+}
+
+/// The package stem of a spec file name (`Foo.SPEC` is
+/// `Foo`), judged by [`is_spec_file`] so every spelling
+/// the classifier accepts yields its stem.
+pub(crate) fn spec_file_stem(name: &str) -> Option<&str> {
+    is_spec_file(name)
+        .then(|| name.get(..name.len() - ".spec".len()))
+        .flatten()
+        .filter(|stem| !stem.is_empty())
+}
+
+/// The package stem of an rpmlintrc file name
+/// (`foo.rpmlintrc` and `foo-RPMLINTRC` are both `foo`;
+/// the two suffix spellings share a length), judged by
+/// [`is_rpmlintrc_file`].
+pub(crate) fn rpmlintrc_file_stem(name: &str) -> Option<&str> {
+    is_rpmlintrc_file(name)
+        .then(|| name.get(..name.len() - "-rpmlintrc".len()))
+        .flatten()
+        .filter(|stem| !stem.is_empty())
 }
 
 /// Whether a name is a `.changes` file, matched

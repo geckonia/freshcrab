@@ -308,6 +308,23 @@ fn parse_crates_name(url: &ParsedUrl) -> Option<String> {
     None
 }
 
+/// Whether one hyphen segment is a PEP 440 version: an
+/// optional epoch, a numeric release, and a tail of
+/// pre/post/dev markers, compound included
+/// (`1.0rc1.post1`, `1.0a1.dev0`, `1.0.post1.dev0`), with
+/// an optional local segment, judged by the PEP 440
+/// parser so a digit-start name segment (`2bar`) is
+/// not a version.
+fn is_pep440_version_segment(segment: &str) -> bool {
+    use std::str::FromStr;
+    // A filename version segment starts with a digit
+    // (an epoch included); a letter-start segment
+    // (`v8` in `python-v8`) stays part of the name,
+    // however the parser reads it standalone.
+    segment.starts_with(|c: char| c.is_ascii_digit())
+        && pep440_rs::Version::from_str(segment).is_ok()
+}
+
 /// The PyPI project name in a `files.pythonhosted.org`, `pypi.org`,
 /// or legacy `pypi.python.org` URL: the directory after
 /// `packages/source/<letter>/`, or the segment after
@@ -363,45 +380,26 @@ fn parse_pypi_name(url: &ParsedUrl) -> Option<String> {
             // that starts a version, macro, or wheel tag
             // segment; a name carrying `-` itself
             // (`foo-bar-1.0`) keeps its segments until a
-            // segment starts with a digit or `%`.
-            let mut name_end = stem.len();
+            // version-shaped or macro segment.
+            let mut name_end = None;
             let mut offset = 0;
             for segment in stem.split('-') {
                 // A version segment is PEP 440-shaped
-                // (`1.0`, `1.0rc1`, `2!1.0`) or a macro; a
-                // digit-start name segment (`foo-2bar-1.0`)
-                // stays part of the name.
-                let version_shaped = segment.starts_with('%')
-                    || segment.split_once('!').is_some_and(|(epoch, rest)| {
-                        !epoch.is_empty()
-                            && epoch.bytes().all(|b| b.is_ascii_digit())
-                            && rest.starts_with(|c: char| c.is_ascii_digit())
-                    })
-                    || {
-                        let digits_end = segment
-                            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-                            .unwrap_or(segment.len());
-                        let (numeric, tail) = segment.split_at(digits_end);
-                        numeric.starts_with(|c: char| c.is_ascii_digit())
-                            && (tail.is_empty()
-                                || [
-                                    "a", "b", "c", "rc", "alpha", "beta", "pre", "preview", "dev",
-                                    "post",
-                                ]
-                                .iter()
-                                .any(|marker| {
-                                    tail.strip_prefix(marker).is_some_and(|rest| {
-                                        rest.bytes().all(|b| b.is_ascii_digit())
-                                    })
-                                }))
-                    };
+                // (`1.0`, `1.0rc1`, `1.0rc1.post1`,
+                // `2!1.0`) or a macro; a digit-start name
+                // segment (`foo-2bar-1.0`) stays part of
+                // the name.
+                let version_shaped = segment.starts_with('%') || is_pep440_version_segment(segment);
                 if offset > 0 && version_shaped {
-                    name_end = offset - 1;
+                    name_end = Some(offset - 1);
                     break;
                 }
                 offset += segment.len() + 1;
             }
-            let name = &stem[..name_end];
+            // No version segment identified: no registry
+            // identity can be read from the stem, and the
+            // whole stem is never the project name.
+            let name = &stem[..name_end?];
             if name.starts_with(|ch: char| ch.is_ascii_alphanumeric())
                 && crate::validate::is_forge_segment(name, false)
             {
@@ -2081,6 +2079,26 @@ mod tests {
                 "https://files.pythonhosted.org/packages/ab/cd/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/foo-2bar-1.0.tar.gz",
                 "foo-2bar",
             ),
+            // Compound PEP 440 suffixes are version
+            // segments, not part of the project name.
+            (
+                "https://files.pythonhosted.org/packages/ab/cd/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/foo-1.0rc1.post1.tar.gz",
+                "foo",
+            ),
+            (
+                "https://files.pythonhosted.org/packages/ab/cd/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/foo-1.0a1.dev0.tar.gz",
+                "foo",
+            ),
+            (
+                "https://files.pythonhosted.org/packages/ab/cd/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/foo-1.0.post1.dev0.tar.gz",
+                "foo",
+            ),
+            // A letter-start name segment is not a version
+            // segment, however PEP 440 reads it standalone.
+            (
+                "https://files.pythonhosted.org/packages/ab/cd/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/python-v8-1.0.tar.gz",
+                "python-v8",
+            ),
         ] {
             assert_eq!(
                 parse_forge_url(url),
@@ -2089,6 +2107,19 @@ mod tests {
                 }),
                 "{url}"
             );
+        }
+    }
+
+    #[test]
+    fn hashed_pythonhosted_without_version_segment_fails_closed() {
+        // No version-shaped segment means no registry
+        // identity can be read from the stem: the whole
+        // stem is never returned as the project name.
+        for url in [
+            "https://files.pythonhosted.org/packages/ab/cd/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/foo.tar.gz",
+            "https://files.pythonhosted.org/packages/ab/cd/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/foo-2bar.tar.gz",
+        ] {
+            assert_eq!(parse_forge_url(url), None, "{url}");
         }
     }
 

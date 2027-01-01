@@ -18,6 +18,11 @@ use serde::Deserialize;
 
 pub const ANITYA_API: &str = "https://release-monitoring.org/api/v2";
 
+/// The page size every Anitya query requests. The
+/// full-page truncation guard judges against this bound:
+/// a response declaring a larger page cannot raise it.
+const ANITYA_ITEMS_PER_PAGE: usize = 250;
+
 #[derive(Debug, Deserialize)]
 struct AnityaResponse {
     /// Required: a body with no `items` field is a shape change,
@@ -319,11 +324,17 @@ pub fn parse_anitya_response(body: &str, package: &str) -> Result<Option<Candida
     let response: AnityaResponse = serde_json::from_str(body)
         .map_err(|e| HttpError::Other(format!("invalid Anitya response: {e}")))?;
     if response.total_items.is_none()
-        && response.items.len() >= response.items_per_page.unwrap_or(250).max(1)
+        && response.items.len()
+            >= response
+                .items_per_page
+                .unwrap_or(ANITYA_ITEMS_PER_PAGE)
+                .clamp(1, ANITYA_ITEMS_PER_PAGE)
     {
         // A full page with no total may be truncated; the
         // truncation guard must not depend on the optional
-        // field being present.
+        // field being present, and a declared page size
+        // larger than the requested one cannot raise the
+        // bound past a full requested page.
         return Err(HttpError::Other(
             "invalid Anitya response: full page without total_items".to_string(),
         ));
@@ -431,7 +442,7 @@ impl<'a> Collector for AnityaCollector<'a> {
         // read whole; a result still larger than the page reads
         // Lost in the parse, never partial.
         let url = format!(
-            "{ANITYA_API}/projects/?name={}&items_per_page=250",
+            "{ANITYA_API}/projects/?name={}&items_per_page={ANITYA_ITEMS_PER_PAGE}",
             encode_query(package)
         );
         let body = crate::http::retry_transient_once(self.retry_delay, || self.http.get(&url))?;
@@ -1105,6 +1116,22 @@ mod tests {
             .map(|i| format!(r#"{{"name": "foo{i}", "stable_versions": ["2.0"]}}"#))
             .collect();
         let body = format!(r#"{{"items": [{}]}}"#, items.join(","));
+        assert!(parse_anitya_response(&body, "foo0").is_err());
+    }
+
+    #[test]
+    fn full_page_declaring_larger_page_without_total_items_is_err() {
+        // The response cannot raise the requested page
+        // size: 250 items declaring items_per_page 500
+        // with no total_items is still a possibly
+        // truncated full page.
+        let items: Vec<String> = (0..250)
+            .map(|i| format!(r#"{{"name": "foo{i}", "stable_versions": ["2.0"]}}"#))
+            .collect();
+        let body = format!(
+            r#"{{"items": [{}], "items_per_page": 500}}"#,
+            items.join(",")
+        );
         assert!(parse_anitya_response(&body, "foo0").is_err());
     }
 

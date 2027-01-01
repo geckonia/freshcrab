@@ -640,11 +640,18 @@ fn parse_changes_line(line: &str) -> Option<(String, String, CveId)> {
     let (path, changed) = line.split_once("\",\"")?;
     let path = path.strip_prefix('"')?;
     let changed = changed.strip_suffix('"')?;
-    if !valid_timestamp(changed) || !timestamp_not_future(changed) {
+    if !timestamp_judgeable(changed) {
         return None;
     }
     let cve = parse_changes_path(path)?;
     Some((path.to_string(), changed.to_string(), cve))
+}
+
+/// A timestamp the state may carry: a real calendar
+/// instant, not implausibly future. The one predicate
+/// the index lines and the persisted state both read.
+fn timestamp_judgeable(value: &str) -> bool {
+    valid_timestamp(value) && timestamp_not_future(value)
 }
 
 fn valid_package_name(package: &str) -> bool {
@@ -662,8 +669,8 @@ fn valid_package_name(package: &str) -> bool {
 fn discovery_state_shape_valid(state: &DiscoveryState) -> bool {
     let intervals_valid = state.compacted.len() <= MAX_DISCOVERY_COMPACTED_INTERVALS
         && state.compacted.iter().all(|interval| {
-            valid_timestamp(&interval.after)
-                && valid_timestamp(&interval.through)
+            timestamp_judgeable(&interval.after)
+                && timestamp_judgeable(&interval.through)
                 && interval.after < interval.through
                 && state
                     .watermark
@@ -684,11 +691,11 @@ fn discovery_state_shape_valid(state: &DiscoveryState) -> bool {
         || state.version == 2
         || state.version == DISCOVERY_STATE_VERSION)
         && intervals_valid
-        && state.watermark.as_deref().is_none_or(valid_timestamp)
+        && state.watermark.as_deref().is_none_or(timestamp_judgeable)
         && state.cache.len() <= MAX_DISCOVERY_CACHE_ENTRIES
         && state.cache.iter().all(|(path, entry)| {
             parse_changes_path(path).is_some()
-                && valid_timestamp(&entry.changed)
+                && timestamp_judgeable(&entry.changed)
                 && entry.hits.len() <= MAX_DISCOVERY_HITS_PER_DOC
                 && entry.hits.iter().all(|hit| {
                     valid_package_name(&hit.package)
@@ -743,13 +750,45 @@ fn load_discovery_state(path: &Path) -> Result<DiscoveryState, String> {
         )
     })?;
     let mut state = state;
+    // Pre-fix state repairs its timestamps before the
+    // stricter current-state shape rules judge it: a
+    // calendar-invalid or future watermark, interval, or
+    // cache timestamp persisted before those rules is
+    // dropped or rewound by the migration below, never
+    // rejected permanently. A dropped interval or cache
+    // entry claimed a span nobody can bound, so the
+    // watermark resets to a full rescan; a dropped
+    // watermark rewinds to the oldest surviving claim.
+    let pre_fix = state.version < DISCOVERY_STATE_VERSION;
+    let mut full_rescan = false;
+    let mut watermark_repaired = false;
+    if pre_fix {
+        let intervals = state.compacted.len();
+        state.compacted.retain(|interval| {
+            timestamp_judgeable(&interval.after) && timestamp_judgeable(&interval.through)
+        });
+        full_rescan |= state.compacted.len() != intervals;
+        let entries = state.cache.len();
+        state
+            .cache
+            .retain(|_, entry| timestamp_judgeable(&entry.changed));
+        full_rescan |= state.cache.len() != entries;
+        if state
+            .watermark
+            .as_deref()
+            .is_some_and(|watermark| !timestamp_judgeable(watermark))
+        {
+            state.watermark = None;
+            watermark_repaired = true;
+        }
+    }
     if !discovery_state_shape_valid(&state) {
         return Err(format!(
             "CSAF discovery state {} has an unjudgeable shape; discovery refused, state not reset",
             path.display()
         ));
     }
-    if state.version < DISCOVERY_STATE_VERSION {
+    if pre_fix {
         // Pre-fix state may claim history nobody judged:
         // compacted intervals could evict unjudgeable
         // entries, and a complete scan could advance the
@@ -768,10 +807,18 @@ fn load_discovery_state(path: &Path) -> Result<DiscoveryState, String> {
             .chain(state.cache.values().map(|entry| entry.changed.clone()))
             .min();
         state.compacted.clear();
-        state.watermark = match (state.watermark.take(), oldest_claimed) {
-            (Some(watermark), Some(oldest)) => Some(watermark.min(oldest)),
-            (Some(_), None) => None,
-            (None, _) => None,
+        state.watermark = if full_rescan {
+            None
+        } else {
+            match (state.watermark.take(), oldest_claimed) {
+                (Some(watermark), Some(oldest)) => Some(watermark.min(oldest)),
+                (Some(_), None) => None,
+                // A repaired watermark rewinds to the
+                // oldest surviving claim; a bootstrap
+                // watermark stays None.
+                (None, Some(oldest)) if watermark_repaired => Some(oldest),
+                (None, _) => None,
+            }
         };
     }
     state.version = DISCOVERY_STATE_VERSION;
@@ -2967,5 +3014,64 @@ mod tests {
             assert!(state.compacted.is_empty(), "{seed}: {state:?}");
             assert_eq!(state.watermark.as_deref(), expected, "{seed}");
         }
+    }
+
+    #[test]
+    fn pre_fix_state_invalid_timestamps_repair_before_shape_rules() {
+        // Pre-fix fields carrying a calendar-invalid or
+        // future timestamp are repaired by the migration
+        // (dropped or rewound), never rejected forever
+        // by the stricter current-state shape rules. A
+        // current-version state with a future watermark
+        // still refuses.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("csaf.json");
+        let cases: [(&str, Option<&str>); 4] = [
+            // Invalid watermark, nothing surviving: full
+            // rescan.
+            (
+                r#"{"version":2,"watermark":"2026-02-30T00:00:00Z","cache":{},"compacted":[]}"#,
+                None,
+            ),
+            // Future watermark rewound to the surviving
+            // cache entry.
+            (
+                r#"{"version":2,"watermark":"9999-01-01T00:00:00Z","cache":{"2026/cve-2026-0001.json":{"changed":"2026-12-25T00:00:00Z","unjudgeable":true,"hits":[]}},"compacted":[]}"#,
+                Some("2026-12-25T00:00:00Z"),
+            ),
+            // Invalid compacted interval dropped; its
+            // claimed span cannot bound a rewind, so the
+            // watermark resets to a full rescan.
+            (
+                r#"{"version":2,"watermark":"2026-12-20T00:00:00Z","cache":{},"compacted":[{"after":"2026-13-01T00:00:00Z","through":"2026-12-27T00:00:00Z"}]}"#,
+                None,
+            ),
+            // Invalid cache timestamp dropped with a full
+            // rescan, never a watermark past it.
+            (
+                r#"{"version":2,"watermark":"2026-12-28T00:00:00Z","cache":{"2026/cve-2026-0001.json":{"changed":"9999-99-99T99:99:99Z","unjudgeable":true,"hits":[]}},"compacted":[]}"#,
+                None,
+            ),
+        ];
+        for (seed, expected) in cases {
+            std::fs::write(&path, seed).unwrap();
+            let state = load_discovery_state(&path).unwrap_or_else(|err| panic!("{seed}: {err}"));
+            assert_eq!(state.version, DISCOVERY_STATE_VERSION, "{seed}");
+            assert!(state.compacted.is_empty(), "{seed}: {state:?}");
+            assert_eq!(state.watermark.as_deref(), expected, "{seed}");
+            assert!(
+                state
+                    .cache
+                    .values()
+                    .all(|entry| valid_timestamp(&entry.changed)),
+                "{seed}: {state:?}"
+            );
+        }
+        std::fs::write(
+            &path,
+            r#"{"version":3,"watermark":"9999-01-01T00:00:00Z","cache":{},"compacted":[]}"#,
+        )
+        .unwrap();
+        assert!(load_discovery_state(&path).is_err());
     }
 }
