@@ -8367,9 +8367,11 @@ fn dispatch_refuses_a_spawn_that_ignores_the_dispatch_intent_run_id() {
     );
     let killed = killed.borrow();
     assert_eq!(killed.len(), 3, "both runs stopped: {killed:?}");
-    assert!(killed.contains(&"cid-9".to_string()), "{killed:?}");
+    assert!(killed.iter().any(|item| item == "cid-9"), "{killed:?}");
     assert!(
-        killed.contains(&"freshcrab-worker-someone-else".to_string()),
+        killed
+            .iter()
+            .any(|item| item == "freshcrab-worker-someone-else"),
         "{killed:?}"
     );
     drop(killed);
@@ -10387,7 +10389,7 @@ fn dispatch_failed_outcome_stops_the_orphan_container() {
     );
     let killed = killed.borrow();
     assert_eq!(killed.len(), 2, "derived name + recorded id: {killed:?}");
-    assert!(killed.contains(&"cid-1".to_string()), "{killed:?}");
+    assert!(killed.iter().any(|item| item == "cid-1"), "{killed:?}");
     drop(killed);
     drop(queue);
 }
