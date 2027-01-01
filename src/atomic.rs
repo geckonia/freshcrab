@@ -267,8 +267,20 @@ pub(crate) fn atomic_write_private_exclusive(path: &Path, text: &str) -> Result<
     let _ = std::fs::remove_file(&tmp);
     match linked {
         Ok(()) => {
-            let _ = sync_parent(path);
-            Ok(())
+            if sync_parent(path) {
+                Ok(())
+            } else {
+                // The publish is not durable: take the file
+                // back rather than report a handover a power
+                // loss can silently unpublish beside a spawn
+                // that already acted on it.
+                let _ = std::fs::remove_file(path);
+                let _ = sync_parent(path);
+                Err(format!(
+                    "cannot write {} exclusively: directory sync failed",
+                    path.display()
+                ))
+            }
         }
         Err(e) => Err(format!("cannot write {} exclusively: {e}", path.display())),
     }
@@ -553,20 +565,49 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
 /// `max_bytes` is `None` when the caller enforces no size cap on the
 /// target: the size checks are skipped, but the no-follow, nonblocking
 /// and regular-file checks still apply.
+/// A guarded read/write failure with its permanence typed at
+/// the source: an over-cap or non-regular target is
+/// permanent (waiting never makes it readable), every other
+/// failure is transient. Callers classify by this flag,
+/// never by matching the message.
+#[derive(Debug)]
+pub(crate) struct GuardedError {
+    pub message: String,
+    pub permanent: bool,
+}
+
+impl GuardedError {
+    fn transient(message: String) -> Self {
+        GuardedError { message, permanent: false }
+    }
+    fn permanent(message: String) -> Self {
+        GuardedError { message, permanent: true }
+    }
+}
+
 pub(crate) fn read_guarded_bytes(
     path: &Path,
     max_bytes: Option<u64>,
 ) -> Result<Option<(Vec<u8>, std::time::SystemTime)>, String> {
+    read_guarded_bytes_typed(path, max_bytes).map_err(|e| e.message)
+}
+
+pub(crate) fn read_guarded_bytes_typed(
+    path: &Path,
+    max_bytes: Option<u64>,
+) -> Result<Option<(Vec<u8>, std::time::SystemTime)>, GuardedError> {
     if let Ok(metadata) = std::fs::symlink_metadata(path) {
         if !metadata.is_file() {
-            return Err(format!("cannot read file {path:?}: not a regular file"));
+            return Err(GuardedError::permanent(format!(
+                "cannot read file {path:?}: not a regular file"
+            )));
         }
         if max_bytes.is_some_and(|cap| metadata.len() > cap) {
-            return Err(format!(
+            return Err(GuardedError::permanent(format!(
                 "cannot read file {path:?}: {} bytes, over the {}-byte cap",
                 metadata.len(),
                 max_bytes.unwrap()
-            ));
+            )));
         }
     }
     #[cfg(test)]
@@ -585,27 +626,39 @@ pub(crate) fn read_guarded_bytes(
             // A symlink loop is a non-regular file like the
             // pre-check refuses: the same file must not read
             // as transient here and permanent there.
-            return Err(format!("cannot read file {path:?}: not a regular file"));
+            return Err(GuardedError::permanent(format!(
+                "cannot read file {path:?}: not a regular file"
+            )));
         }
-        Err(e) => return Err(format!("cannot read file {path:?}: {e}")),
+        Err(e) => {
+            return Err(GuardedError::transient(format!(
+                "cannot read file {path:?}: {e}"
+            )));
+        }
     };
     let opened = file
         .metadata()
-        .map_err(|e| format!("cannot read metadata for {path:?}: {e}"))?;
+        .map_err(|e| {
+            GuardedError::transient(format!("cannot read metadata for {path:?}: {e}"))
+        })?;
     if !opened.is_file() {
-        return Err(format!("cannot read file {path:?}: not a regular file"));
+        return Err(GuardedError::permanent(format!(
+                "cannot read file {path:?}: not a regular file"
+            )));
     }
     if let Some(cap) = max_bytes
         && opened.len() > cap
     {
-        return Err(format!(
+        return Err(GuardedError::permanent(format!(
             "cannot read file {path:?}: {} bytes, over the {cap}-byte cap",
             opened.len()
-        ));
+        )));
     }
     let mtime = opened
         .modified()
-        .map_err(|e| format!("cannot read metadata for {path:?}: {e}"))?;
+        .map_err(|e| {
+            GuardedError::transient(format!("cannot read metadata for {path:?}: {e}"))
+        })?;
     let mut bytes = Vec::new();
     {
         use std::io::Read as _;
@@ -613,15 +666,15 @@ pub(crate) fn read_guarded_bytes(
             Some(cap) => file.take(cap.saturating_add(1)).read_to_end(&mut bytes),
             None => file.read_to_end(&mut bytes),
         }
-        .map_err(|e| format!("cannot read file {path:?}: {e}"))?;
+        .map_err(|e| GuardedError::transient(format!("cannot read file {path:?}: {e}")))?;
     }
     if let Some(cap) = max_bytes
         && bytes.len() as u64 > cap
     {
-        return Err(format!(
+        return Err(GuardedError::permanent(format!(
             "cannot read file {path:?}: {} bytes, over the {cap}-byte cap",
             bytes.len()
-        ));
+        )));
     }
     Ok(Some((bytes, mtime)))
 }
@@ -892,8 +945,29 @@ pub(crate) fn atomic_write_if_unchanged_private(
     expected_hash: Option<u64>,
     max_bytes: Option<u64>,
 ) -> Result<bool, String> {
-    atomic_write_guarded_private(path, text, expected_mtime, expected_hash, max_bytes)
-        .map(|outcome| outcome != GuardedWrite::Changed)
+    atomic_write_if_unchanged_private_typed(path, text, expected_mtime, expected_hash, max_bytes)
+        .map_err(|e| e.message)
+}
+
+/// [`atomic_write_if_unchanged_private`] with the failure's
+/// permanence typed (see [`GuardedError`]).
+pub(crate) fn atomic_write_if_unchanged_private_typed(
+    path: &Path,
+    text: &str,
+    expected_mtime: Option<std::time::SystemTime>,
+    expected_hash: Option<u64>,
+    max_bytes: Option<u64>,
+) -> Result<bool, GuardedError> {
+    atomic_write_if_unchanged_with_hooks_private(
+        path,
+        text,
+        expected_mtime,
+        expected_hash,
+        max_bytes,
+        guard_lock,
+        |_| {},
+    )
+    .map(|outcome| outcome != GuardedWrite::Changed)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -919,6 +993,7 @@ pub(crate) fn atomic_write_guarded_private(
         guard_lock,
         |_| {},
     )
+    .map_err(|e| e.message)
 }
 
 /// [`atomic_write_if_unchanged_private`] with test hooks: tests
@@ -932,8 +1007,8 @@ pub(crate) fn atomic_write_if_unchanged_with_hooks_private(
     max_bytes: Option<u64>,
     lock: impl FnOnce(&Path) -> Result<std::fs::File, String>,
     before_rename: impl FnOnce(Option<&[u8]>),
-) -> Result<GuardedWrite, String> {
-    let tmp = write_tmp_file(path, text, ModePolicy::Private)?;
+) -> Result<GuardedWrite, GuardedError> {
+    let tmp = write_tmp_file(path, text, ModePolicy::Private).map_err(GuardedError::transient)?;
     // The guard lock serializes check-plus-rename across writers: the
     // tmp write happens first (outside the lock, so a slow fsync does
     // not block other writers), then the guard read, the mtime/hash
@@ -941,9 +1016,11 @@ pub(crate) fn atomic_write_if_unchanged_with_hooks_private(
     // writers can no longer both observe the same starting version and
     // both return Written. The lock is dropped at the end of the
     // function, after the rename.
-    let _guard = lock(path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })?;
+    let _guard = lock(path)
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+        .map_err(GuardedError::transient)?;
     // One open for both gates: the bytes and the mtime come from the
     // same descriptor, so a concurrent rename cannot pair old bytes
     // with new metadata. Two separate path lookups could: the read
@@ -955,7 +1032,7 @@ pub(crate) fn atomic_write_if_unchanged_with_hooks_private(
     // Changed, so the caller retried up to ten times and then
     // reported a misleading retries-exhausted instead of the error.
     // The tmp file is removed on the error path.
-    let (current_bytes, current_mtime) = match read_guarded_bytes(path, max_bytes) {
+    let (current_bytes, current_mtime) = match read_guarded_bytes_typed(path, max_bytes) {
         Ok(Some((bytes, mtime))) => (Some(bytes), Some(mtime)),
         Ok(None) => (None, None),
         Err(e) => {
@@ -969,13 +1046,15 @@ pub(crate) fn atomic_write_if_unchanged_with_hooks_private(
         return Ok(GuardedWrite::Changed);
     }
     before_rename(current_bytes.as_deref());
-    rename_tmp_file(&tmp, path).map(|synced| {
-        if synced {
-            GuardedWrite::Durable
-        } else {
-            GuardedWrite::Renamed
-        }
-    })
+    rename_tmp_file(&tmp, path)
+        .map(|synced| {
+            if synced {
+                GuardedWrite::Durable
+            } else {
+                GuardedWrite::Renamed
+            }
+        })
+        .map_err(GuardedError::transient)
 }
 
 #[cfg(test)]
@@ -987,6 +1066,19 @@ mod tests {
     fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
         let tmp = write_tmp_file(path, text, ModePolicy::Preserve)?;
         rename_tmp_file(&tmp, path).map(|_| ())
+    }
+
+    #[test]
+    fn exclusive_write_refuses_and_removes_on_directory_sync_failure() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("handover.json");
+        FAIL_DIR_SYNC.set(Some(path.clone()));
+        assert!(atomic_write_private_exclusive(&path, "{}\n").is_err());
+        assert!(!path.exists(), "unconfirmed publish left standing");
+        // A standing file refuses the exclusive write whole.
+        std::fs::write(&path, "standing\n").unwrap();
+        assert!(atomic_write_private_exclusive(&path, "new\n").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "standing\n");
     }
 
     #[test]
@@ -1637,8 +1729,9 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            is_guard_lock_timeout(&err),
-            "expected a guard timeout after the retry budget, got: {err}"
+            is_guard_lock_timeout(&err.message),
+            "expected a guard timeout after the retry budget, got: {}",
+            err.message
         );
         assert_eq!(
             would_blocks, GUARD_LOCK_TOTAL_ATTEMPTS,

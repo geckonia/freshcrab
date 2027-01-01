@@ -669,34 +669,6 @@ impl BatchPlanContext {
     }
 }
 
-/// The batch brief section for one member run: the coordinated
-/// release it belongs to, every member with its version move in
-/// dependency order, and the shared-subproject rules. The
-/// member's own solo brief still governs its steps.
-pub fn batch_brief_section(
-    batch: &BatchRecord,
-    branch_project: &str,
-    ordered_members: &[String],
-    current: &str,
-) -> String {
-    let mut out = format!(
-        "## Batched coordinated release\n\n         This package is one member of a coordinated release: {} ({} members)          updating together in the shared branch subproject `{branch_project}`.          Sibling members in that subproject are the release itself and are          meant to build against each other; any other package there is          foreign — escalate instead of sharing. The conditioned rpmcrab          stanza and the repositories are ensured once for the subproject:          verify they are present, do not re-add what a sibling member          already ensured. Only this member ({current}) is yours in this          run; do not edit, branch or commit a sibling. The batch files as          one submission once every member is proven — never file this          member alone.\n\nMembers in dependency order:\n",
-        batch.release_key(),
-        batch.members.len()
-    );
-    for member in ordered_members {
-        let mark = if member == current { " (this run)" } else { "" };
-        out.push_str(&format!(
-            "- {member} {} -> {}{mark}\n",
-            batch.factory_version, batch.upstream_version
-        ));
-    }
-    out.push_str(
-        "\nPer-package checklist for this member: branch into the shared          subproject, bump, clean, build against the subproject's updated          siblings, validate.\n",
-    );
-    out
-}
-
 /// What one regroup pass did, for the cycle log and the save
 /// decision: batches formed and dissolved by id, total members
 /// held, and whether anything in the store moved.

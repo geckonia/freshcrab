@@ -2968,7 +2968,7 @@ impl Queue {
                 }
             },
         )
-        .map_err(QueueError)?;
+        .map_err(|e| QueueError(e.message))?;
         if written != GuardedWrite::Changed {
             if comparisons {
                 self.comparisons_dirty =

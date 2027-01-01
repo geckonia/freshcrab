@@ -16,7 +16,7 @@
 //! completion file `completed` instead of dropping it.
 
 use crate::atomic::{
-    atomic_write_if_unchanged_private, atomic_write_private, atomic_write_private_exclusive,
+    atomic_write_if_unchanged_private_typed, atomic_write_private_exclusive,
     hash_bytes, is_symlink_loop,
 };
 use crate::config::{AgentBackend, AgentSettings};
@@ -454,6 +454,15 @@ pub fn review_handover_path(
     Ok(dir.join(review_handover_file_name(instance, reference, stamp_key)?))
 }
 
+/// A path as the string a handover payload carries: a
+/// non-UTF-8 path refuses instead of lossy-converting, which
+/// would name a different file to the watcher.
+fn strict_path_string(path: &Path, what: &str) -> Result<String, String> {
+    path.to_str().map(str::to_string).ok_or_else(|| {
+        format!("{what} path {} is not valid UTF-8; refusing to hand over a lossy path", path.display())
+    })
+}
+
 /// Write a review handover file under `dir` for (`instance`,
 /// `reference`) at `stamp_key`, carrying `package` and the
 /// daemon's config and queue paths: the `requested` file the
@@ -513,8 +522,9 @@ pub fn write_review_handover(
             "cannot resolve absolute queue path for review handover of {reference} ({instance}): the current directory is gone"
         ));
     }
-    let config_path = config_path.to_string_lossy().into_owned();
-    let queue_path = queue_path.to_string_lossy().into_owned();
+    let config_path = strict_path_string(&config_path, "config")?;
+    let queue_path = strict_path_string(&queue_path, "queue")?;
+    strict_path_string(dir, "handover directory")?;
     let file = ReviewHandoverFile {
         kind: REVIEW_HANDOVER_KIND.to_string(),
         handle: reference.to_string(),
@@ -531,7 +541,10 @@ pub fn write_review_handover(
         format!("cannot serialize review handover for {reference} ({instance}): {e}")
     })?;
     let path = dir.join(name);
-    atomic_write_private(&path, &text)?;
+    // Exclusive: a standing file at this name is a claimed or
+    // completed review (or a duplicate dispatch racing this
+    // one) and must never be overwritten back to requested.
+    atomic_write_private_exclusive(&path, &text)?;
     Ok(path)
 }
 
@@ -1135,6 +1148,138 @@ fn substitute_brief_tokens_once(text: &str, values: &[(&str, &str)]) -> String {
 /// spelled both `-quoted` (`queue-path-quoted`) and `_quoted`
 /// (`queue_path_quoted`) across templates; one token cannot serve
 /// both.
+/// One brief variant's headings and labels: the Muse and
+/// external renders splice their appendix into the same base
+/// sections, so the splice lives once in
+/// `render_variant_brief` and each variant names only what
+/// differs — its appendix, subsections, tools title, and the
+/// token values its tools section carries.
+struct VariantBrief {
+    label: &'static str,
+    appendix_heading: &'static str,
+    other_appendix_heading: &'static str,
+    tools_heading: &'static str,
+    tools_title: &'static str,
+    tools_name: &'static str,
+    step_7_heading: &'static str,
+    completion_heading: &'static str,
+}
+
+/// Splice one variant appendix into the base brief: the tools
+/// section, step 7 and the completion section are replaced
+/// from the appendix, both appendices are dropped, and the
+/// tools text carries the caller's token values. An
+/// already-rendered brief (its tools title stands at top
+/// level) is returned unchanged. Every section range resolves
+/// on the pristine brief before any path is interpolated: a
+/// path holding heading-like text would otherwise match the
+/// bare heading search and splice into the wrong section.
+/// The splices run in reverse document order, so no splice
+/// shifts a range still to be applied, and the ranges must
+/// be disjoint before anything is mutated.
+fn render_variant_brief(
+    brief_md: &str,
+    variant: &VariantBrief,
+    tokens: &[(&str, &str)],
+) -> Result<String, String> {
+    let mut brief = brief_md.to_string();
+    // The guard needs the top-level heading: the appendix's
+    // own tools subsection heading contains the title as a
+    // substring, so a bare contains() would mistake the raw
+    // brief for an already-rendered one.
+    if brief.contains(&format!("\n{}\n", variant.tools_title)) {
+        return Ok(brief);
+    }
+    let appendix_start = find_heading_line(&brief, variant.appendix_heading).ok_or_else(|| {
+        format!(
+            "brief has no {} variant appendix to render from",
+            variant.label
+        )
+    })?;
+    let appendix_end = section_end(&brief, appendix_start);
+    let appendix = brief[appendix_start..appendix_end].to_string();
+    let tools = variant_subsection(&appendix, variant.tools_heading).ok_or_else(|| {
+        format!(
+            "{} variant appendix has no {} subsection",
+            variant.label, variant.tools_name
+        )
+    })?;
+    let step_7 = variant_subsection(&appendix, variant.step_7_heading).ok_or_else(|| {
+        format!("{} variant appendix has no Step 7 subsection", variant.label)
+    })?;
+    let completion =
+        variant_subsection(&appendix, variant.completion_heading).ok_or_else(|| {
+            format!(
+                "{} variant appendix has no Completion file subsection",
+                variant.label
+            )
+        })?;
+    let tools_start = find_heading_line(&brief, "## Tools in the container")
+        .ok_or_else(|| "brief has no Tools section to replace".to_string())?;
+    let tools_end = section_end(&brief, tools_start);
+    let steps_start = find_heading_line(&brief, "## Steps (in order)")
+        .ok_or_else(|| "brief has no Steps section".to_string())?;
+    // Bound the step-7 search to the Steps section: the
+    // appendix's own step 7 sits after it, and an unscoped
+    // search would splice into the appendix instead of
+    // failing closed when the base step 7 is absent.
+    let steps_end = section_end(&brief, steps_start);
+    let step_start = brief[steps_start..steps_end]
+        .find("\n7. ")
+        .map(|i| steps_start + i + 1)
+        .ok_or_else(|| "brief step 7 has an unknown shape".to_string())?;
+    let step_end = section_end(&brief, step_start);
+    // Anchored to a top-level heading: the appendix's own
+    // completion subsection contains the title as a substring.
+    let completion_start = brief
+        .find("\n## Completion file\n")
+        .map(|i| i + 1)
+        .ok_or_else(|| "brief has no Completion file section to replace".to_string())?;
+    let completion_end = section_end(&brief, completion_start);
+    let other_appendix = find_heading_line(&brief, variant.other_appendix_heading)
+        .map(|start| (start, section_end(&brief, start)));
+    let tools = substitute_brief_tokens_once(
+        &format!("{}\n\n{tools}", variant.tools_title),
+        tokens,
+    );
+    let completion = format!("## Completion file\n\n{completion}");
+    let mut splices: Vec<(&str, usize, usize, String)> = vec![
+        (
+            variant.appendix_heading,
+            appendix_start,
+            appendix_end,
+            String::new(),
+        ),
+        (
+            "## Completion file",
+            completion_start,
+            completion_end,
+            completion,
+        ),
+        (
+            "Step 7",
+            step_start,
+            step_end,
+            step_7.trim_matches('\n').to_string(),
+        ),
+        ("## Tools in the container", tools_start, tools_end, tools),
+    ];
+    if let Some((start, end)) = other_appendix {
+        splices.push((variant.other_appendix_heading, start, end, String::new()));
+    }
+    check_ranges_disjoint(
+        &splices
+            .iter()
+            .map(|(name, start, end, _)| (*name, *start, *end))
+            .collect::<Vec<_>>(),
+    )?;
+    splices.sort_by_key(|(_, start, _, _)| std::cmp::Reverse(*start));
+    for (_, start, end, replacement) in splices {
+        brief.replace_range(start..end, &replacement);
+    }
+    Ok(brief)
+}
+
 pub fn render_muse_brief(
     brief_md: &str,
     plan: &UpdatePlan,
@@ -1143,139 +1288,44 @@ pub fn render_muse_brief(
     data_dir: &Path,
     queue_path: &str,
 ) -> Result<String, String> {
-    let mut brief = brief_md.to_string();
-    // The guard needs the top-level heading: the appendix's own
-    // "### Tools via SSH" contains "## Tools via SSH" as a
-    // substring, so a bare contains() would mistake the raw
-    // brief for an already-rendered one.
-    if !brief.contains("\n## Tools via SSH\n") {
-        let appendix_start = find_heading_line(&brief, MUSE_VARIANT_HEADING)
-            .ok_or_else(|| "brief has no Muse variant appendix to render from".to_string())?;
-        let appendix_end = section_end(&brief, appendix_start);
-        let appendix = brief[appendix_start..appendix_end].to_string();
-        let tools = variant_subsection(&appendix, MUSE_TOOLS_HEADING)
-            .ok_or_else(|| "Muse variant appendix has no Tools via SSH subsection".to_string())?;
-        let step_7 = variant_subsection(&appendix, MUSE_STEP_7_HEADING)
-            .ok_or_else(|| "Muse variant appendix has no Step 7 subsection".to_string())?;
-        let completion = variant_subsection(&appendix, MUSE_COMPLETION_HEADING)
-            .ok_or_else(|| "Muse variant appendix has no Completion file subsection".to_string())?;
-        // Resolve every section range on the pristine brief,
-        // BEFORE interpolating filesystem paths: a path holding
-        // heading-like text (a queue named `queue ## Steps
-        // (in order).json`) would otherwise match the bare
-        // find() and splice into the tools section instead of
-        // the real section — the step 7 lookup fails, or the
-        // appendix drop deletes the tools section. The splices
-        // below run in reverse document order, so no splice
-        // shifts a range that is still to be applied.
-        // Tools: replace "## Tools in the container" with the
-        // variant tools, promoted to a top-level section.
-        let tools_start = find_heading_line(&brief, "## Tools in the container")
-            .ok_or_else(|| "brief has no Tools section to replace".to_string())?;
-        let tools_end = section_end(&brief, tools_start);
-        // Step 7: replace from the "7. " line to the next section,
-        // whatever shape step 7 has in the base brief.
-        let steps_start = find_heading_line(&brief, "## Steps (in order)")
-            .ok_or_else(|| "brief has no Steps section".to_string())?;
-        // Bound the step-7 search to the Steps section: the
-        // appendix's own step 7 ("7. **Hand the filing over...")
-        // sits after it, and an unscoped search would splice into
-        // the appendix instead of failing closed when the base
-        // step 7 is absent or misshaped.
-        let steps_end = section_end(&brief, steps_start);
-        let step_start = brief[steps_start..steps_end]
-            .find("\n7. ")
-            .map(|i| steps_start + i + 1)
-            .ok_or_else(|| "brief step 7 has an unknown shape".to_string())?;
-        let step_end = section_end(&brief, step_start);
-        // Completion file: replace the whole section.
-        // Anchored to a top-level heading: the appendix's own
-        // "### Completion file (Muse)" contains "## Completion
-        // file" as a substring, so a bare find() would splice
-        // into the appendix when the base section is absent.
-        // (Same class as the "\n## Tools via SSH\n" guard above.)
-        let completion_start = brief
-            .find("\n## Completion file\n")
-            .map(|i| i + 1)
-            .ok_or_else(|| "brief has no Completion file section to replace".to_string())?;
-        let completion_end = section_end(&brief, completion_start);
-        // The external appendix is dropped too, so a Muse brief
-        // never carries the other variant's source — its range
-        // is resolved here, on the pristine brief, for the same
-        // reason. An absent appendix is left alone, as before.
-        let external_appendix = find_heading_line(&brief, EXTERNAL_VARIANT_HEADING)
-            .map(|start| (start, section_end(&brief, start)));
-        // The worktree lives under the daemon's data dir, beside
-        // the handover dir — never a hardcoded host path: the
-        // worker clones fresh into it on the configured worker host.
-        let worktree = muse_worktree_path(data_dir, run_id);
-        // Single pass, one token per context: the plain tokens
-        // carry the raw paths for literal uses (the clone
-        // destination), the `-quoted` tokens carry the
-        // single-quote escaping for the heartbeat's shell
-        // arguments — a staged queue basename with a space or
-        // an apostrophe stays one argument there, and the
-        // literal paths stay the paths.
-        let data_dir_raw = data_dir.to_string_lossy();
-        let data_dir_quoted = escape_shell_single_quotes(&data_dir_raw);
-        let worktree_raw = worktree.to_string_lossy();
-        let worktree_quoted = escape_shell_single_quotes(&worktree_raw);
-        let queue_path_quoted = escape_shell_single_quotes(queue_path);
-        let tools = substitute_brief_tokens_once(
-            &format!("## Tools via SSH\n\n{tools}"),
-            &[
-                ("data-dir", data_dir_raw.as_ref()),
-                ("data-dir-quoted", data_dir_quoted.as_str()),
-                ("run_id", run_id),
-                ("worktree", worktree_raw.as_ref()),
-                ("worktree-quoted", worktree_quoted.as_str()),
-                ("queue-path", queue_path),
-                ("queue-path-quoted", queue_path_quoted.as_str()),
-            ],
-        );
-        let completion = format!("## Completion file\n\n{completion}");
-        // Splice in reverse document order: the appendices,
-        // then completion, step 7, tools. Each splice only
-        // touches text at or after its own range, so a range
-        // resolved earlier in the document stays valid.
-        let mut splices: Vec<(&str, usize, usize, String)> = vec![
-            (
-                MUSE_VARIANT_HEADING,
-                appendix_start,
-                appendix_end,
-                String::new(),
-            ),
-            (
-                "## Completion file",
-                completion_start,
-                completion_end,
-                completion,
-            ),
-            (
-                "Step 7",
-                step_start,
-                step_end,
-                step_7.trim_matches('\n').to_string(),
-            ),
-            ("## Tools in the container", tools_start, tools_end, tools),
-        ];
-        if let Some((start, end)) = external_appendix {
-            splices.push((EXTERNAL_VARIANT_HEADING, start, end, String::new()));
-        }
-        // The ranges were resolved on the pristine brief and
-        // must be disjoint before anything is mutated — see
-        // check_ranges_disjoint.
-        check_ranges_disjoint(
-            &splices
-                .iter()
-                .map(|(name, start, end, _)| (*name, *start, *end))
-                .collect::<Vec<_>>(),
-        )?;
-        splices.sort_by_key(|(_, start, _, _)| std::cmp::Reverse(*start));
-        for (_, start, end, replacement) in splices {
-            brief.replace_range(start..end, &replacement);
-        }
-    }
+    // The worktree lives under the daemon's data dir, beside
+    // the handover dir — never a hardcoded host path: the
+    // worker clones fresh into it on the configured worker host.
+    let worktree = muse_worktree_path(data_dir, run_id);
+    // Single pass, one token per context: the plain tokens
+    // carry the raw paths for literal uses (the clone
+    // destination), the `-quoted` tokens carry the
+    // single-quote escaping for the heartbeat's shell
+    // arguments — a staged queue basename with a space or
+    // an apostrophe stays one argument there, and the
+    // literal paths stay the paths.
+    let data_dir_raw = strict_path_string(data_dir, "data directory")?;
+    let data_dir_quoted = escape_shell_single_quotes(&data_dir_raw);
+    let worktree_raw = strict_path_string(&worktree, "worktree")?;
+    let worktree_quoted = escape_shell_single_quotes(&worktree_raw);
+    let queue_path_quoted = escape_shell_single_quotes(queue_path);
+    let brief = render_variant_brief(
+        brief_md,
+        &VariantBrief {
+            label: "Muse",
+            appendix_heading: MUSE_VARIANT_HEADING,
+            other_appendix_heading: EXTERNAL_VARIANT_HEADING,
+            tools_heading: MUSE_TOOLS_HEADING,
+            tools_title: "## Tools via SSH",
+            tools_name: "Tools via SSH",
+            step_7_heading: MUSE_STEP_7_HEADING,
+            completion_heading: MUSE_COMPLETION_HEADING,
+        },
+        &[
+            ("data-dir", data_dir_raw.as_str()),
+            ("data-dir-quoted", data_dir_quoted.as_str()),
+            ("run_id", run_id),
+            ("worktree", worktree_raw.as_str()),
+            ("worktree-quoted", worktree_quoted.as_str()),
+            ("queue-path", queue_path),
+            ("queue-path-quoted", queue_path_quoted.as_str()),
+        ],
+    )?;
     // Assignment block: the concrete item, up front.
     Ok(format!(
         "{}{brief}",
@@ -1333,118 +1383,36 @@ pub fn render_external_brief(
     config_path: &str,
     queue_path: &str,
 ) -> Result<String, String> {
-    let mut brief = brief_md.to_string();
-    if !brief.contains("\n## Tools on PATH\n") {
-        let appendix_start = find_heading_line(&brief, EXTERNAL_VARIANT_HEADING)
-            .ok_or_else(|| "brief has no External variant appendix to render from".to_string())?;
-        let appendix_end = section_end(&brief, appendix_start);
-        let appendix = brief[appendix_start..appendix_end].to_string();
-        let tools = variant_subsection(&appendix, EXTERNAL_TOOLS_HEADING).ok_or_else(|| {
-            "External variant appendix has no Tools on PATH subsection".to_string()
-        })?;
-        let step_7 = variant_subsection(&appendix, EXTERNAL_STEP_7_HEADING)
-            .ok_or_else(|| "External variant appendix has no Step 7 subsection".to_string())?;
-        let completion =
-            variant_subsection(&appendix, EXTERNAL_COMPLETION_HEADING).ok_or_else(|| {
-                "External variant appendix has no Completion file subsection".to_string()
-            })?;
-        // Resolve every section range on the pristine brief,
-        // BEFORE interpolating filesystem paths — see the Muse
-        // render: a path holding heading-like text would
-        // otherwise match the bare find() and splice into the
-        // tools section instead of the real section.
-        // Tools: replace "## Tools in the container" with the
-        // variant tools, promoted to a top-level section.
-        let tools_start = find_heading_line(&brief, "## Tools in the container")
-            .ok_or_else(|| "brief has no Tools section to replace".to_string())?;
-        let tools_end = section_end(&brief, tools_start);
-        // Step 7: replace from the "7. " line to the next section,
-        // whatever shape step 7 has in the base brief — bounded
-        // to the Steps section, as in the Muse render.
-        let steps_start = find_heading_line(&brief, "## Steps (in order)")
-            .ok_or_else(|| "brief has no Steps section".to_string())?;
-        let steps_end = section_end(&brief, steps_start);
-        let step_start = brief[steps_start..steps_end]
-            .find("\n7. ")
-            .map(|i| steps_start + i + 1)
-            .ok_or_else(|| "brief step 7 has an unknown shape".to_string())?;
-        let step_end = section_end(&brief, step_start);
-        // Completion file: replace the whole section, anchored
-        // to a top-level heading as in the Muse render.
-        let completion_start = brief
-            .find("\n## Completion file\n")
-            .map(|i| i + 1)
-            .ok_or_else(|| "brief has no Completion file section to replace".to_string())?;
-        let completion_end = section_end(&brief, completion_start);
-        // The Muse appendix is dropped too, so an external brief
-        // never carries the other variant's source — its range
-        // is resolved here, on the pristine brief, for the same
-        // reason. An absent appendix is left alone, as before.
-        let muse_appendix = find_heading_line(&brief, MUSE_VARIANT_HEADING)
-            .map(|start| (start, section_end(&brief, start)));
-        // Single pass, one token per context, as in the Muse
-        // render: the plain tokens carry the raw paths, the
-        // `-quoted` tokens carry the single-quote escaping for
-        // the heartbeat's shell arguments.
-        let data_dir_raw = data_dir.to_string_lossy();
-        let data_dir_quoted = escape_shell_single_quotes(&data_dir_raw);
-        let config_path_quoted = escape_shell_single_quotes(config_path);
-        let queue_path_quoted = escape_shell_single_quotes(queue_path);
-        let tools = substitute_brief_tokens_once(
-            &format!("## Tools on PATH\n\n{tools}"),
-            &[
-                ("data-dir", data_dir_raw.as_ref()),
-                ("data-dir-quoted", data_dir_quoted.as_str()),
-                ("run_id", run_id),
-                ("config-path", config_path),
-                ("config-path-quoted", config_path_quoted.as_str()),
-                ("queue-path", queue_path),
-                ("queue-path-quoted", queue_path_quoted.as_str()),
-            ],
-        );
-        let completion = format!("## Completion file\n\n{completion}");
-        // Splice in reverse document order, as in the Muse
-        // render: each splice only touches text at or after its
-        // own range, so a range resolved earlier in the document
-        // stays valid.
-        let mut splices: Vec<(&str, usize, usize, String)> = vec![
-            (
-                EXTERNAL_VARIANT_HEADING,
-                appendix_start,
-                appendix_end,
-                String::new(),
-            ),
-            (
-                "## Completion file",
-                completion_start,
-                completion_end,
-                completion,
-            ),
-            (
-                "Step 7",
-                step_start,
-                step_end,
-                step_7.trim_matches('\n').to_string(),
-            ),
-            ("## Tools in the container", tools_start, tools_end, tools),
-        ];
-        if let Some((start, end)) = muse_appendix {
-            splices.push((MUSE_VARIANT_HEADING, start, end, String::new()));
-        }
-        // The ranges were resolved on the pristine brief and
-        // must be disjoint before anything is mutated — see
-        // check_ranges_disjoint.
-        check_ranges_disjoint(
-            &splices
-                .iter()
-                .map(|(name, start, end, _)| (*name, *start, *end))
-                .collect::<Vec<_>>(),
-        )?;
-        splices.sort_by_key(|(_, start, _, _)| std::cmp::Reverse(*start));
-        for (_, start, end, replacement) in splices {
-            brief.replace_range(start..end, &replacement);
-        }
-    }
+    // Single pass, one token per context, as in the Muse
+    // render: the plain tokens carry the raw paths, the
+    // `-quoted` tokens carry the single-quote escaping for
+    // the heartbeat's shell arguments.
+    let data_dir_raw = strict_path_string(data_dir, "data directory")?;
+    let data_dir_quoted = escape_shell_single_quotes(&data_dir_raw);
+    let config_path_quoted = escape_shell_single_quotes(config_path);
+    let queue_path_quoted = escape_shell_single_quotes(queue_path);
+    let brief = render_variant_brief(
+        brief_md,
+        &VariantBrief {
+            label: "External",
+            appendix_heading: EXTERNAL_VARIANT_HEADING,
+            other_appendix_heading: MUSE_VARIANT_HEADING,
+            tools_heading: EXTERNAL_TOOLS_HEADING,
+            tools_title: "## Tools on PATH",
+            tools_name: "Tools on PATH",
+            step_7_heading: EXTERNAL_STEP_7_HEADING,
+            completion_heading: EXTERNAL_COMPLETION_HEADING,
+        },
+        &[
+            ("data-dir", data_dir_raw.as_str()),
+            ("data-dir-quoted", data_dir_quoted.as_str()),
+            ("run_id", run_id),
+            ("config-path", config_path),
+            ("config-path-quoted", config_path_quoted.as_str()),
+            ("queue-path", queue_path),
+            ("queue-path-quoted", queue_path_quoted.as_str()),
+        ],
+    )?;
     Ok(format!(
         "{}{brief}",
         assignment_block(plan, resolved_alias, run_id)
@@ -1675,9 +1643,9 @@ fn render_spawn_brief_template(
         ("max_run_secs", item.max_run_secs.to_string()),
         (
             "handover_path",
-            handover_path.to_string_lossy().into_owned(),
+            strict_path_string(handover_path, "handover")?,
         ),
-        ("data_dir", data_dir.to_string_lossy().into_owned()),
+        ("data_dir", strict_path_string(data_dir, "data directory")?),
         ("expected_grader", item.expected_grader.clone()),
         // One token per context: the plain names are the raw
         // paths for the literal "Daemon config/queue" fields;
@@ -2263,8 +2231,8 @@ impl UpdateExecutor for HandoverExecutor {
                 plan.package
             ));
         }
-        let config_path = config_path.to_string_lossy().into_owned();
-        let queue_path = queue_path.to_string_lossy().into_owned();
+        let config_path = strict_path_string(&config_path, "config")?;
+        let queue_path = strict_path_string(&queue_path, "queue")?;
         // Resolve the entry's instance through the gateway
         // before reporting or writing anything: the brief and the
         // handover file name the resolved alias, never the raw
@@ -2338,6 +2306,9 @@ impl UpdateExecutor for HandoverExecutor {
             },
         )?;
         let handover_dir = self.handover_dir();
+        // Every path the payload and spawn record carry must
+        // be UTF-8 before anything is created or written.
+        strict_path_string(&handover_dir, "handover directory")?;
         let workdir = handover_dir.join("work").join(&run_id);
         // Exclusive create, never overwrite: a standing
         // handover (requested, claimed, or completed) or workdir
@@ -2378,14 +2349,14 @@ impl UpdateExecutor for HandoverExecutor {
             plan: plan.clone(),
             handoff: handoff.cloned(),
             handoff_decision: handoff_decision.cloned(),
-            workdir: workdir.to_string_lossy().into_owned(),
+            workdir: strict_path_string(&workdir, "workdir")?,
             worktree: None,
-            completion_path: workdir
-                .join("completion.json")
-                .to_string_lossy()
-                .into_owned(),
-            verdict_path: workdir.join("verdict.json").to_string_lossy().into_owned(),
-            log_path: workdir.join("agent-log.txt").to_string_lossy().into_owned(),
+            completion_path: strict_path_string(
+                &workdir.join("completion.json"),
+                "completion",
+            )?,
+            verdict_path: strict_path_string(&workdir.join("verdict.json"), "verdict")?,
+            log_path: strict_path_string(&workdir.join("agent-log.txt"), "log")?,
             heartbeat: HandoverHeartbeat {
                 package: plan.package.clone(),
                 instance: plan.instance.clone(),
@@ -2419,17 +2390,15 @@ impl UpdateExecutor for HandoverExecutor {
         }
         // The spawn record names the backend that owns the run:
         // collect routes on it, and the down-check reads it.
+        let handover_path_str = strict_path_string(&handover_path, "handover")?;
+        let workdir_str = strict_path_string(&workdir, "workdir")?;
         let spawn = match self.backend {
-            AgentBackend::Muse => SpawnRecord::new_muse(
-                &run_id,
-                &handover_path.to_string_lossy(),
-                &workdir.to_string_lossy(),
-            ),
-            AgentBackend::External => SpawnRecord::new_external(
-                &run_id,
-                &handover_path.to_string_lossy(),
-                &workdir.to_string_lossy(),
-            ),
+            AgentBackend::Muse => {
+                SpawnRecord::new_muse(&run_id, &handover_path_str, &workdir_str)
+            }
+            AgentBackend::External => {
+                SpawnRecord::new_external(&run_id, &handover_path_str, &workdir_str)
+            }
             other => {
                 return Err(format!(
                     "backend {} hands nothing over through a handover file",
@@ -2689,6 +2658,7 @@ fn read_bounded_handover(path: &Path) -> Result<String, (PathBuf, std::io::Error
     let map_err = |e: WorkdirReadError| -> (PathBuf, std::io::Error) {
         let kind = match e {
             WorkdirReadError::NotFound(_) => std::io::ErrorKind::NotFound,
+            WorkdirReadError::Permanent(_) => std::io::ErrorKind::InvalidData,
             WorkdirReadError::Other(_) => std::io::ErrorKind::Other,
         };
         (path.to_path_buf(), std::io::Error::new(kind, e.to_string()))
@@ -2821,15 +2791,25 @@ impl RevokeError {
     }
 }
 
-/// Whether a read or guard failure names a permanently unreadable
-/// file: the bounded reader and the guard read refuse an over-cap
-/// or non-regular file in those words, and a file in that shape
-/// never becomes readable by waiting. Any other I/O failure is
-/// transient — a permission or disk error the next cycle may not
-/// see. The wording is pinned by the reader's and the guard's
-/// tests, so a rewording there must update this match.
-fn permanent_read_failure(message: &str) -> bool {
-    message.contains("not a regular file") || message.contains("-byte cap")
+/// Whether a read failure names a permanently unreadable
+/// file: the bounded reader types an over-cap or non-regular
+/// file as `InvalidData` at the source, and a file in that
+/// shape never becomes readable by waiting. Any other I/O
+/// failure is transient — a permission or disk error the
+/// next cycle may not see. Classification is by error kind,
+/// never by matching the message.
+fn permanent_read_failure(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::InvalidData
+}
+
+/// Classify a live-handover read failure by its typed kind.
+fn revoke_read_error(error: std::io::Error) -> RevokeError {
+    let message = error.to_string();
+    if permanent_read_failure(&error) {
+        RevokeError::Permanent(message)
+    } else {
+        RevokeError::Transient(message)
+    }
 }
 
 /// The run-id check every revoke read applies before trusting
@@ -2898,14 +2878,7 @@ fn recheck_revoke_target(
         Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(RecheckedRevoke::Gone);
         }
-        Err((_, e)) => {
-            let message = e.to_string();
-            return Err(if permanent_read_failure(&message) {
-                RevokeError::Permanent(message)
-            } else {
-                RevokeError::Transient(message)
-            });
-        }
+        Err((_, e)) => return Err(revoke_read_error(e)),
     };
     let file: HandoverFile = serde_json::from_str(&text).map_err(|e| {
         RevokeError::Permanent(format!(
@@ -2943,16 +2916,7 @@ pub fn inspect_handover_for_revoke(
         Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Some(RevokeOutcome::Gone));
         }
-        Err((_, e)) => {
-            // The bounded reader's error already names the file
-            // and the failure; re-adding the prefix would double it.
-            let message = e.to_string();
-            return Err(if permanent_read_failure(&message) {
-                RevokeError::Permanent(message)
-            } else {
-                RevokeError::Transient(message)
-            });
-        }
+        Err((_, e)) => return Err(revoke_read_error(e)),
     };
     let file: HandoverFile = serde_json::from_str(&text).map_err(|e| {
         RevokeError::Permanent(format!(
@@ -2985,14 +2949,7 @@ pub fn preview_revoke_outcome(
         Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(RevokeOutcome::Gone);
         }
-        Err((_, e)) => {
-            let message = e.to_string();
-            return Err(if permanent_read_failure(&message) {
-                RevokeError::Permanent(message)
-            } else {
-                RevokeError::Transient(message)
-            });
-        }
+        Err((_, e)) => return Err(revoke_read_error(e)),
     };
     let file: HandoverFile = serde_json::from_str(&text).map_err(|e| {
         RevokeError::Permanent(format!(
@@ -3245,12 +3202,14 @@ enum RevokeAttempt {
 /// over-cap or non-regular target is permanent (the file will
 /// not become readable by waiting); any other failure — the tmp
 /// file, the rename, a transient read — is transient.
-fn classify_guard_error(result: Result<bool, String>) -> Result<bool, RevokeError> {
-    result.map_err(|message| {
-        if permanent_read_failure(&message) {
-            RevokeError::Permanent(message)
+fn classify_guard_error(
+    result: Result<bool, crate::atomic::GuardedError>,
+) -> Result<bool, RevokeError> {
+    result.map_err(|error| {
+        if error.permanent {
+            RevokeError::Permanent(error.message)
         } else {
-            RevokeError::Transient(message)
+            RevokeError::Transient(error.message)
         }
     })
 }
@@ -3292,7 +3251,7 @@ fn revoke_fresh_file(
             ))
         })?
     };
-    let written = classify_guard_error(atomic_write_if_unchanged_private(
+    let written = classify_guard_error(atomic_write_if_unchanged_private_typed(
         &fresh.live,
         &new_text,
         fresh.mtime,
@@ -3695,14 +3654,7 @@ fn recheck_after_revoke(path: &Path, expected_run_id: &str) -> Result<RevokeAtte
         Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
             Ok(RevokeAttempt::Done(RevokeOutcome::Gone))
         }
-        Err((_, e)) => {
-            let message = e.to_string();
-            Err(if permanent_read_failure(&message) {
-                RevokeError::Permanent(message)
-            } else {
-                RevokeError::Transient(message)
-            })
-        }
+        Err((_, e)) => Err(revoke_read_error(e)),
     }
 }
 
@@ -4265,13 +4217,25 @@ fn archive_collected_handover(
             ));
         }
     }
-    std::fs::rename(live, &archived).map_err(|e| {
+    // Link, never rename: the link fails when a concurrent
+    // archive landed after the check above, where a rename
+    // would clobber that audit record. The live name goes
+    // only once the archive name stands.
+    std::fs::hard_link(live, &archived).map_err(|e| {
         format!(
             "cannot archive collected handover file {} to {}: {e}",
             live.display(),
             archived.display()
         )
     })?;
+    if let Err(e) = std::fs::remove_file(live) {
+        let _ = std::fs::remove_file(&archived);
+        return Err(format!(
+            "cannot archive collected handover file {} to {}: {e}",
+            live.display(),
+            archived.display()
+        ));
+    }
     let moved_matches = read_bounded_handover(&archived)
         .is_ok_and(|text| hash_bytes(text.as_bytes()) == hash_bytes(expected_text.as_bytes()));
     if !moved_matches {

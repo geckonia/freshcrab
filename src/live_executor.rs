@@ -313,6 +313,9 @@ pub struct CompletionFile {
 pub enum WorkdirReadError {
     /// The file is absent.
     NotFound(String),
+    /// A permanently unreadable file (over the cap, not a
+    /// regular file): waiting never makes it readable.
+    Permanent(String),
     /// Any other read failure, with the message.
     Other(String),
 }
@@ -320,7 +323,9 @@ pub enum WorkdirReadError {
 impl std::fmt::Display for WorkdirReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            WorkdirReadError::NotFound(message) | WorkdirReadError::Other(message) => {
+            WorkdirReadError::NotFound(message)
+            | WorkdirReadError::Permanent(message)
+            | WorkdirReadError::Other(message) => {
                 f.write_str(message)
             }
         }
@@ -378,14 +383,14 @@ pub(crate) fn read_workdir_file(
     // not the path that named it.
     if let Ok(metadata) = std::fs::symlink_metadata(&path) {
         if metadata.len() > MAX_COMPLETION_FILE_BYTES {
-            return Err(WorkdirReadError::Other(format!(
+            return Err(WorkdirReadError::Permanent(format!(
                 "{what} {} is {} bytes, over the {MAX_COMPLETION_FILE_BYTES}-byte cap",
                 path.display(),
                 metadata.len()
             )));
         }
         if !metadata.is_file() {
-            return Err(WorkdirReadError::Other(format!(
+            return Err(WorkdirReadError::Permanent(format!(
                 "{what} {} is not a regular file",
                 path.display()
             )));
@@ -403,7 +408,7 @@ pub(crate) fn read_workdir_file(
             // A symlink loop is a non-regular file like the
             // pre-check refuses: the same file must not read
             // as transient here and permanent there.
-            WorkdirReadError::Other(format!("{what} {} is not a regular file", path.display()))
+            WorkdirReadError::Permanent(format!("{what} {} is not a regular file", path.display()))
         } else {
             workdir_read_io_error(what, &path, e)
         }
@@ -414,13 +419,13 @@ pub(crate) fn read_workdir_file(
         .metadata()
         .map_err(|e| workdir_read_io_error(what, &path, e))?;
     if !opened.is_file() {
-        return Err(WorkdirReadError::Other(format!(
+        return Err(WorkdirReadError::Permanent(format!(
             "{what} {} is not a regular file",
             path.display()
         )));
     }
     if opened.len() > MAX_COMPLETION_FILE_BYTES {
-        return Err(WorkdirReadError::Other(format!(
+        return Err(WorkdirReadError::Permanent(format!(
             "{what} {} is {} bytes, over the {MAX_COMPLETION_FILE_BYTES}-byte cap",
             path.display(),
             opened.len()
@@ -432,7 +437,7 @@ pub(crate) fn read_workdir_file(
         .read_to_string(&mut text)
         .map_err(|e| workdir_read_io_error(what, &path, e))?;
     if text.len() as u64 > MAX_COMPLETION_FILE_BYTES {
-        return Err(WorkdirReadError::Other(format!(
+        return Err(WorkdirReadError::Permanent(format!(
             "{what} {} is {} bytes, over the {MAX_COMPLETION_FILE_BYTES}-byte cap",
             path.display(),
             text.len()

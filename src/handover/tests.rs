@@ -5471,3 +5471,38 @@ fn completion_present_for_requires_matching_run() {
     assert!(handover_completion_present_for(&collected, "run-1"));
     assert!(!handover_completion_present_for(&collected, "run-2"));
 }
+
+#[test]
+fn write_review_handover_refuses_to_overwrite_a_standing_file() {
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let handover_dir = dir.path().join("handover");
+    let key = "a".repeat(64);
+    let path = write_review_handover(
+        &handover_dir, "default", "obs:42", "foo", &key,
+        "/srv/freshcrab/config.yaml", "/srv/freshcrab/queue.json",
+    ).unwrap();
+    let before = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        write_review_handover(
+            &handover_dir, "default", "obs:42", "bar", &key,
+            "/srv/freshcrab/config.yaml", "/srv/freshcrab/queue.json",
+        ).is_err(),
+        "second write overwrote the standing handover"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn write_review_handover_refuses_a_non_utf8_path() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let bad = dir.path().join(std::ffi::OsStr::from_bytes(b"hand\xffover"));
+    assert!(
+        write_review_handover(
+            &bad, "default", "obs:42", "foo", &"a".repeat(64),
+            "/srv/freshcrab/config.yaml", "/srv/freshcrab/queue.json",
+        ).is_err(),
+        "non-UTF-8 handover path lossy-converted into the payload"
+    );
+}
