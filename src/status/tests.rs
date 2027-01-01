@@ -34,6 +34,20 @@ fn run_status_accepts_a_fake_http_client() {
 }
 
 #[test]
+fn no_heads_files_at_refuses_instead_of_inventing_a_listing() {
+    // An instance with no OBS arm must fail the source-head
+    // read so STALE checks report "not checked"; an empty
+    // listing would read as every file deleted.
+    for rev in [None, Some("abc123")] {
+        let err = NoHeads
+            .files_at("home:example", "example", rev)
+            .expect_err("no OBS arm must refuse");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
+        assert!(err.to_string().contains("no OBS arm"), "error was: {err}");
+    }
+}
+
+#[test]
 fn jira_source_section_shows_health_and_projects_when_configured() {
     let config = Config {
         forges: vec![crate::config::ForgeEntry {
