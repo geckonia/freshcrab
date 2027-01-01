@@ -15970,7 +15970,7 @@ fn parse_diff_deleted_marker_defeats_trivial_and_bump() {
         "changes files:\n++++++ foo.changes\n--- foo.changes\n+++ foo.changes\n@@ -1,3 +1,6 @@\n+-------------------------------------------------------------------\n+Tue Nov 24 2026 someone@example.com\n+\n+- Fix a typo.\n other changes:\n++++++ fix.patch (deleted)\n",
     );
     assert!(
-        diff.files.contains(&"fix.patch".to_string()),
+        diff.files.iter().any(|item| item == "fix.patch"),
         "{:?}",
         diff.files
     );
