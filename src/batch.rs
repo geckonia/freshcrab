@@ -504,6 +504,7 @@ pub fn classify_failure(
         || has_token("timeout")
         || has_token("temporarily")
         || has_phrase("timed", "out")
+        || has_phrase("connection", "aborted")
         || has_phrase("connection", "refused")
         || has_phrase("connection", "reset")
         || has_phrase("connection", "closed")
@@ -2264,6 +2265,7 @@ mod tests {
             "response 502 from the forge",
             "connection error",
             "connection-error from the forge",
+            "connection aborted (os error 103)",
             "spawn failed: no container runtime",
         ] {
             assert_eq!(

@@ -2106,22 +2106,12 @@ impl Queue {
             // none, and the journal unions — instead of the
             // disk row dropping whole at the overwriting save.
             let before = entry.clone();
+            // The carry merges the claim lock (escalating on
+            // a conflict) and unions the journal sorted and
+            // capped; repeating either merge here would
+            // re-append the journal events the cap just
+            // trimmed, past the cap and out of order.
             super::entry_ops::carry_lock_intent(entry, disk);
-            if super::entry_ops::merge_duplicate_lock(&mut entry.lock, &disk.lock)
-                && entry.status != "done"
-                && entry.escalation_reason.is_none()
-            {
-                entry.escalation_reason =
-                    Some("duplicate queue entries carry different claim locks".to_string());
-                entry.escalated_at = Some(now_iso());
-                entry.status = "escalated".to_string();
-                entry.pending_filing = None;
-            }
-            for event in &disk.events {
-                if !entry.events.contains(event) {
-                    entry.events.push(event.clone());
-                }
-            }
             if disk.status == "done"
                 && entry.status == "pending"
                 && disk.upstream_version == entry.upstream_version
@@ -3663,6 +3653,32 @@ mod durable_and_merge_tests {
         );
         assert_eq!(memory.action_intent.as_deref(), Some("file SR for foo"));
         assert!(memory.has_dispatch_intent(), "disk intent dropped in merge");
+    }
+
+    #[test]
+    fn merge_without_snapshot_journal_stays_sorted_and_capped() {
+        // The disk journal unions once, sorted and capped:
+        // a second union after the carry would re-append
+        // the trimmed oldest events past the cap.
+        let mut memory = entry();
+        let mut disk = entry();
+        for index in 0..(QUEUE_EVENT_JOURNAL_CAP + 5) {
+            let mut event = QueueEvent::now("foo", "", "pending", "pending", "disk", "test");
+            event.time = format!("{:04}", index);
+            event.event = format!("event-{index}");
+            disk.events.push(event);
+        }
+        Queue::merge_entry_fields(&mut memory, None, &disk, false, None, 2000, false, false)
+            .unwrap();
+        assert_eq!(memory.events.len(), QUEUE_EVENT_JOURNAL_CAP);
+        assert!(
+            memory
+                .events
+                .windows(2)
+                .all(|pair| pair[0].time <= pair[1].time),
+            "journal out of order after merge"
+        );
+        assert_eq!(memory.events[0].event, "event-5");
     }
 
     #[test]

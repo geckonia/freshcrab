@@ -1512,6 +1512,20 @@ pub(crate) fn merge_duplicate_lock(
     }
 }
 
+/// Join `reason` onto a standing escalation reason,
+/// component by component (`; `-separated): a component
+/// already standing — carried by an earlier compaction —
+/// never duplicates when a later compaction accumulates
+/// it beside a new one.
+fn join_escalation_reason(existing: &mut String, reason: &str) {
+    for component in reason.split("; ") {
+        if !existing.split("; ").any(|standing| standing == component) {
+            existing.push_str("; ");
+            existing.push_str(component);
+        }
+    }
+}
+
 /// Carry the dropped duplicate's embargo, filing, escalation
 /// and batch state onto the kept entry. The embargo unions
 /// toward safe: either half embargoed holds the kept entry,
@@ -1531,7 +1545,9 @@ pub(crate) fn merge_duplicate_lock(
 /// escalates instead of choosing a winner, and the pending
 /// filing clears like any escalation, so the submitter
 /// cannot file past the conflict. An escalation on either
-/// half parks the kept entry unless it is done.
+/// half parks the kept entry, done rows included, and
+/// releases its claim and testing mark like every
+/// escalation.
 fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
     if dropped.embargoed {
         kept.embargoed = true;
@@ -1542,7 +1558,13 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
     }
     let same_version =
         compare_evr(&kept.upstream_version, &dropped.upstream_version) == Ordering::Equal;
-    let mut conflict: Option<&str> = None;
+    let mut conflict: Option<String> = None;
+    // Distinct conflicts accumulate: a later check must not
+    // overwrite an earlier one the operator also needs.
+    let note_conflict = |conflict: &mut Option<String>, reason: &str| match conflict {
+        None => *conflict = Some(reason.to_string()),
+        Some(existing) => join_escalation_reason(existing, reason),
+    };
     // The dropped row's claim lock, journal and gate stamps
     // carry like its filing state: a lock only the dropped
     // row held is a live claim compaction must not release,
@@ -1551,7 +1573,10 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
     // against. Differing locks/stamps conflict instead of
     // choosing a winner.
     if merge_duplicate_lock(&mut kept.lock, &dropped.lock) {
-        conflict = Some("duplicate queue entries carry different claim locks");
+        note_conflict(
+            &mut conflict,
+            "duplicate queue entries carry different claim locks",
+        );
     }
     for event in &dropped.events {
         if !kept.events.contains(event) {
@@ -1593,7 +1618,10 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
                 && proves(&kept_filed.upstream_version)
                 && proves(&dropped_filed.upstream_version) =>
         {
-            conflict = Some("duplicate queue entries name different filed submit requests");
+            note_conflict(
+                &mut conflict,
+                "duplicate queue entries name different filed submit requests",
+            );
         }
         _ => {}
     }
@@ -1601,28 +1629,40 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
         match (&kept.gate_stamp, &dropped.gate_stamp) {
             (None, Some(stamp)) => kept.gate_stamp = Some(stamp.clone()),
             (Some(kept_stamp), Some(dropped_stamp)) if kept_stamp != dropped_stamp => {
-                conflict = Some("duplicate queue entries carry different gate stamps");
+                note_conflict(
+                    &mut conflict,
+                    "duplicate queue entries carry different gate stamps",
+                );
             }
             _ => {}
         }
         match (&kept.ocr_verdict, &dropped.ocr_verdict) {
             (None, Some(verdict)) => kept.ocr_verdict = Some(verdict.clone()),
             (Some(kept_verdict), Some(dropped_verdict)) if kept_verdict != dropped_verdict => {
-                conflict = Some("duplicate queue entries carry different OCR verdicts");
+                note_conflict(
+                    &mut conflict,
+                    "duplicate queue entries carry different OCR verdicts",
+                );
             }
             _ => {}
         }
         match (&kept.blocked_ocr, &dropped.blocked_ocr) {
             (None, Some(blocked)) => kept.blocked_ocr = Some(blocked.clone()),
             (Some(kept_blocked), Some(dropped_blocked)) if kept_blocked != dropped_blocked => {
-                conflict = Some("duplicate queue entries carry different blocked OCR summaries");
+                note_conflict(
+                    &mut conflict,
+                    "duplicate queue entries carry different blocked OCR summaries",
+                );
             }
             _ => {}
         }
         match (&kept.handoff_decision, &dropped.handoff_decision) {
             (None, Some(decision)) => kept.handoff_decision = Some(decision.clone()),
             (Some(kept_decision), Some(dropped_decision)) if kept_decision != dropped_decision => {
-                conflict = Some("duplicate queue entries carry different handoff decisions");
+                note_conflict(
+                    &mut conflict,
+                    "duplicate queue entries carry different handoff decisions",
+                );
             }
             _ => {}
         }
@@ -1630,7 +1670,10 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
         match (&kept.batch_id, &dropped.batch_id) {
             (None, Some(batch)) => kept.batch_id = Some(batch.clone()),
             (Some(kept_batch), Some(dropped_batch)) if kept_batch != dropped_batch => {
-                conflict = Some("duplicate queue entries name different batches");
+                note_conflict(
+                    &mut conflict,
+                    "duplicate queue entries name different batches",
+                );
             }
             _ => {}
         }
@@ -1642,7 +1685,10 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
                 }
             }
             (Some(kept_sr), Some(dropped_sr)) if kept_sr != dropped_sr => {
-                conflict = Some("duplicate queue entries name different filed submit requests");
+                note_conflict(
+                    &mut conflict,
+                    "duplicate queue entries name different filed submit requests",
+                );
             }
             (Some(_), Some(_)) if kept.filed_at.is_none() => {
                 kept.filed_at = dropped.filed_at.clone();
@@ -1664,7 +1710,10 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
                     && proves(&kept_declined.upstream_version)
                     && proves(&dropped_declined.upstream_version) =>
             {
-                conflict = Some("duplicate queue entries name different declined filings");
+                note_conflict(
+                    &mut conflict,
+                    "duplicate queue entries name different declined filings",
+                );
             }
             _ => {}
         }
@@ -1677,7 +1726,10 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
                 }
             }
             (Some(kept_pending), Some(dropped_pending)) if kept_pending != dropped_pending => {
-                conflict = Some("duplicate queue entries carry different pending filings");
+                note_conflict(
+                    &mut conflict,
+                    "duplicate queue entries carry different pending filings",
+                );
             }
             _ => {}
         }
@@ -1731,8 +1783,10 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
             dropped.declined_filing.is_some(),
             kept.declined_filing == dropped.declined_filing,
         ) {
-            conflict =
-                Some("duplicate queue entries carry newer-version state the kept entry lacks");
+            note_conflict(
+                &mut conflict,
+                "duplicate queue entries carry newer-version state the kept entry lacks",
+            );
         }
     }
     // The filed evidence proves only its own version: a
@@ -1748,8 +1802,10 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
         // A filed SR beside a pending filing is the shape
         // `mark_filed` never leaves: one half filed while the
         // other still waits to file the same work.
-        conflict =
-            Some("duplicate queue entries carry a pending filing beside a filed submit request");
+        note_conflict(
+            &mut conflict,
+            "duplicate queue entries carry a pending filing beside a filed submit request",
+        );
     }
     // A stale row's escalation was for its version —
     // refresh clears it for the new one — so it parks only
@@ -1771,22 +1827,56 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
     }
     if kept.embargoed {
         kept.pending_filing = None;
+        // Work started before the embargo landed on either
+        // duplicate is flagged for triage, mirroring the
+        // refresh embargo hold: an in-progress row must not
+        // keep running beside the hold just because the
+        // embargo arrived by compaction. A standing
+        // escalation reason (a conflict above, or one
+        // carried from the dropped row) is the sharper
+        // question and stands.
+        if kept.status == "in_progress" && conflict.is_none() {
+            if kept.escalation_reason.is_none() {
+                kept.escalation_reason = Some(EMBARGO_HOLD_REASON.to_string());
+                kept.escalated_at = Some(now_iso());
+            }
+            // The claim and testing mark stand, like the
+            // refresh hold: disclosure releases this park
+            // automatically, it is not a triage decision.
+            kept.status = "escalated".to_string();
+        }
     }
-    if let Some(reason) = conflict {
-        if kept.escalation_reason.is_none() {
-            kept.escalation_reason = Some(reason.to_string());
-            kept.escalated_at = Some(now_iso());
+    if let Some(reason) = &conflict {
+        // A conflict reason joins a standing escalation
+        // reason instead of hiding behind it: the operator
+        // triaging the row needs both questions. A done row
+        // escalates too — fields and status move together,
+        // never a reason written onto a done row.
+        match &mut kept.escalation_reason {
+            None => {
+                kept.escalation_reason = Some(reason.clone());
+                kept.escalated_at = Some(now_iso());
+            }
+            Some(existing) => join_escalation_reason(existing, reason),
         }
         kept.pending_filing = None;
     }
-    if kept.status != "done"
-        && (conflict.is_some() || (same_version && dropped.escalation_reason.is_some()))
+    if (conflict.is_some() || (same_version && dropped.escalation_reason.is_some()))
         && kept.escalation_reason.is_some()
     {
         kept.status = "escalated".to_string();
         // An escalated entry keeps no pending filing, like
-        // every escalation: the human owns the triage.
+        // every escalation: the human owns the triage. It
+        // also holds no claim: a standing lock reads as
+        // work in flight whatever the phase, so the claim
+        // and testing mark release like the refresh
+        // escalation. Unresolved spawn and intent evidence
+        // stands — only the intent duplicating the spawn
+        // clears.
         kept.pending_filing = None;
+        kept.lock = None;
+        kept.testing = false;
+        kept.clear_dispatch_intent_duplicate_of_spawn();
     }
 }
 
@@ -3982,5 +4072,100 @@ mod compaction_carry_tests {
         let lock = kept.lock.as_ref().unwrap();
         assert_eq!(lock.last_progress_at, "1500");
         assert_eq!(lock.progress_at, "1400");
+    }
+
+    #[test]
+    fn compaction_embargoed_duplicate_escalates_in_progress_kept() {
+        // Work started before the embargo landed on the
+        // duplicate is flagged for triage, like the refresh
+        // embargo hold, not left running in progress.
+        let mut kept = entry();
+        kept.status = "in_progress".to_string();
+        kept.pending_filing = Some(pending());
+        let mut dropped = entry();
+        dropped.embargoed = true;
+        carry_lock_intent(&mut kept, &dropped);
+        assert!(kept.embargoed);
+        assert_eq!(kept.status, "escalated");
+        assert_eq!(kept.escalation_reason.as_deref(), Some(EMBARGO_HOLD_REASON));
+        assert!(kept.pending_filing.is_none());
+    }
+
+    #[test]
+    fn compaction_conflict_escalation_releases_claim_and_testing() {
+        // A parked row holds no claim: a standing lock reads
+        // as work in flight whatever the phase, and the
+        // testing mark goes with the claim. Unresolved spawn
+        // and intent evidence stands.
+        let mut kept = entry();
+        kept.status = "in_progress".to_string();
+        kept.testing = true;
+        kept.lock = Some(ItemLock::new("worker-1", 1000));
+        kept.pending_filing = Some(pending());
+        kept.sr_id = Some("111".to_string());
+        kept.add_dispatch_intent(DispatchIntent::new("run-a", "1000"));
+        let mut dropped = entry();
+        dropped.sr_id = Some("222".to_string());
+        carry_lock_intent(&mut kept, &dropped);
+        assert_eq!(kept.status, "escalated");
+        assert!(kept.lock.is_none(), "escalated row kept its claim lock");
+        assert!(!kept.testing, "escalated row kept its testing mark");
+        assert!(kept.has_dispatch_intent(), "intent evidence erased");
+        assert!(kept.pending_filing.is_none());
+    }
+
+    #[test]
+    fn compaction_conflict_on_done_row_escalates_consistently() {
+        // Escalation fields and status move together: a
+        // conflict on a done row parks it for triage instead
+        // of writing a reason onto a done row. Distinct
+        // conflicts all survive in the reason: the
+        // pending-beside-filed conflict must not overwrite
+        // the claim-lock conflict.
+        let mut kept = entry();
+        kept.status = "done".to_string();
+        kept.lock = Some(ItemLock::new("worker-1", 1000));
+        kept.pending_filing = Some(pending());
+        kept.sr_id = Some("111".to_string());
+        let mut dropped = entry();
+        dropped.lock = Some(ItemLock::new("worker-2", 2000));
+        dropped.sr_id = Some("111".to_string());
+        carry_lock_intent(&mut kept, &dropped);
+        assert_eq!(kept.status, "escalated");
+        let reason = kept.escalation_reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains("different claim locks"),
+            "claim conflict lost: {reason}"
+        );
+        assert!(
+            reason.contains("pending filing beside a filed"),
+            "pending-beside-filed conflict lost: {reason}"
+        );
+        assert!(kept.lock.is_none());
+        assert!(kept.pending_filing.is_none());
+        // A component already standing from an earlier
+        // compaction joins once, not once per compaction.
+        let mut kept = entry();
+        kept.status = "done".to_string();
+        kept.escalation_reason =
+            Some("duplicate queue entries carry different claim locks".to_string());
+        kept.lock = Some(ItemLock::new("worker-1", 1000));
+        kept.pending_filing = Some(pending());
+        kept.sr_id = Some("111".to_string());
+        let mut dropped = entry();
+        dropped.lock = Some(ItemLock::new("worker-2", 2000));
+        dropped.sr_id = Some("111".to_string());
+        carry_lock_intent(&mut kept, &dropped);
+        let reason = kept.escalation_reason.as_deref().unwrap_or_default();
+        assert_eq!(
+            reason.matches("different claim locks").count(),
+            1,
+            "standing component duplicated: {reason}"
+        );
+        assert_eq!(
+            reason.matches("pending filing beside a filed").count(),
+            1,
+            "new component lost: {reason}"
+        );
     }
 }
