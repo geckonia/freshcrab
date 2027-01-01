@@ -13462,6 +13462,96 @@ fn batch_member_started_spawn_carries_the_dispatch_intent_run() {
 }
 
 #[test]
+fn batch_member_wrong_run_spawn_is_stopped_and_both_runs_resolved() {
+    struct WrongRunBatchWorker {
+        killed: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    }
+    impl WorkerRunner for WrongRunBatchWorker {
+        fn run(&self, _entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+            WorkerOutcome::Skipped { reason: "solo stub".to_string() }
+        }
+        fn run_batch_member(
+            &self,
+            _entry: &QueueEntry,
+            _queue: &mut Queue,
+            _batch: &crate::worker::BatchDrive,
+        ) -> WorkerOutcome {
+            WorkerOutcome::Started {
+                spawn: SpawnRecord::new(
+                    "someone-else",
+                    "cid-9",
+                    "freshcrab-worker-someone-else",
+                    "/srv/work/someone-else",
+                ),
+            }
+        }
+        fn batch_branch_project(
+            &self,
+            _batch: &crate::batch::BatchRecord,
+            _branch_packages: &[String],
+            _member: &QueueEntry,
+        ) -> Result<Option<String>, WorkerOutcome> {
+            Ok(Some("home:alice:branches:kde-gear-24.12".to_string()))
+        }
+        fn batch_dependency_graph(
+            &self,
+            _batch: &crate::batch::BatchRecord,
+            _member: &QueueEntry,
+        ) -> (
+            Option<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
+            Vec<String>,
+        ) {
+            (
+                Some(
+                    ["pkg0", "pkg1", "pkg2"]
+                        .iter()
+                        .map(|m| (m.to_string(), std::collections::BTreeSet::new()))
+                        .collect(),
+                ),
+                Vec::new(),
+            )
+        }
+        fn stop_spawn(&self, spawn: &SpawnRecord) -> bool {
+            self.killed
+                .borrow_mut()
+                .extend(spawn.container_targets().unwrap_or_default());
+            true
+        }
+        fn spawn_backend(&self) -> Option<crate::config::AgentBackend> {
+            Some(crate::config::AgentBackend::Opencode)
+        }
+    }
+    let (mut queue, _path) = batch_queue();
+    let live = DryRun::new(false);
+    let killed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let worker = WrongRunBatchWorker { killed: killed.clone() };
+    let cfg = config(4, Some(1));
+    let gate = allow_gate();
+    let err = Dispatcher::new(&worker, &cfg, &live, false, &gate)
+        .dispatch(&mut queue, None)
+        .unwrap_err();
+    assert!(
+        format!("{err}").contains("does not match the dispatch intent"),
+        "unexpected error: {err}"
+    );
+    let killed = killed.borrow();
+    assert!(
+        killed.contains(&"cid-9".to_string()),
+        "wrong-run spawn never stopped: {killed:?}"
+    );
+    assert!(killed.len() >= 3, "both runs stopped: {killed:?}");
+    drop(killed);
+    for entry in queue.entries() {
+        assert!(
+            !entry.has_dispatch_intent(),
+            "{}: resolved runs leave no orphan record",
+            entry.package
+        );
+        assert!(entry.spawn_record.is_none(), "{}", entry.package);
+    }
+}
+
+#[test]
 fn batch_dispatch_after_first_charged_split_out_charges_increments() {
     // The first-charged member committed the base estimate
     // before splitting out: the remaining members commit

@@ -1469,6 +1469,112 @@ pub(crate) fn carry_lock_intent(kept: &mut QueueEntry, dropped: &QueueEntry) {
     kept.clear_dispatch_intent_duplicate_of_spawn();
     merge_compaction_cancellation(kept, dropped.cancellation.clone());
     merge_compaction_action_intents(kept, dropped);
+    carry_compaction_filing_state(kept, dropped);
+}
+
+/// Carry the dropped duplicate's embargo, filing, escalation
+/// and batch state onto the kept entry. The embargo unions
+/// toward safe: either half embargoed holds the kept entry
+/// and strips CVE detail, whatever the kept half recorded.
+/// Filing state carries when the kept entry has none; a
+/// conflict (two different filed SRs, a pending filing beside
+/// a filed SR, two different pending filings, two batch
+/// stamps) escalates instead of choosing a winner, and the
+/// pending filing clears like any escalation, so the
+/// submitter cannot file past the conflict. An escalation on
+/// either half parks the kept entry unless it is done.
+fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
+    if dropped.embargoed {
+        kept.embargoed = true;
+    }
+    if kept.embargoed {
+        kept.cves.clear();
+        if let Some(pending) = &mut kept.pending_filing {
+            pending.cves.clear();
+        }
+    }
+    let mut conflict: Option<&str> = None;
+    match (&kept.batch_id, &dropped.batch_id) {
+        (None, Some(batch)) => kept.batch_id = Some(batch.clone()),
+        (Some(kept_batch), Some(dropped_batch)) if kept_batch != dropped_batch => {
+            conflict = Some("duplicate queue entries name different batches");
+        }
+        _ => {}
+    }
+    match (&kept.sr_id, &dropped.sr_id) {
+        (None, Some(sr)) => {
+            kept.sr_id = Some(sr.clone());
+            if kept.filed_at.is_none() {
+                kept.filed_at = dropped.filed_at.clone();
+            }
+        }
+        (Some(kept_sr), Some(dropped_sr)) if kept_sr != dropped_sr => {
+            conflict = Some("duplicate queue entries name different filed submit requests");
+        }
+        _ => {}
+    }
+    match (&kept.filed_filing, &dropped.filed_filing) {
+        (None, Some(filed)) => kept.filed_filing = Some(filed.clone()),
+        (Some(kept_filed), Some(dropped_filed)) if kept_filed != dropped_filed => {
+            conflict = Some("duplicate queue entries name different filed submit requests");
+        }
+        _ => {}
+    }
+    match (&kept.declined_filing, &dropped.declined_filing) {
+        (None, Some(declined)) => kept.declined_filing = Some(declined.clone()),
+        (Some(kept_declined), Some(dropped_declined)) if kept_declined != dropped_declined => {
+            conflict = Some("duplicate queue entries name different declined filings");
+        }
+        _ => {}
+    }
+    match (&kept.pending_filing, &dropped.pending_filing) {
+        (None, Some(pending)) => {
+            let mut pending = pending.clone();
+            if kept.embargoed {
+                pending.cves.clear();
+            }
+            kept.pending_filing = Some(pending);
+        }
+        (Some(kept_pending), Some(dropped_pending)) if kept_pending != dropped_pending => {
+            conflict = Some("duplicate queue entries carry different pending filings");
+        }
+        _ => {}
+    }
+    if kept.pending_filing.is_some() && (kept.sr_id.is_some() || kept.filed_filing.is_some()) {
+        // A filed SR beside a pending filing is the shape
+        // `mark_filed` never leaves: one half filed while the
+        // other still waits to file the same work.
+        conflict = Some("duplicate queue entries carry a pending filing beside a filed submit request");
+    }
+    if kept.escalation_reason.is_none() && dropped.escalation_reason.is_some() {
+        kept.escalation_reason = dropped.escalation_reason.clone();
+        kept.escalated_at = dropped.escalated_at.clone();
+        if kept.handoff.is_none() {
+            kept.handoff = dropped.handoff.clone();
+        }
+    }
+    if kept.escalation_notified.is_none() {
+        kept.escalation_notified = dropped.escalation_notified.clone();
+    }
+    if kept.escalation_pending.is_none() {
+        kept.escalation_pending = dropped.escalation_pending.clone();
+    }
+    if let Some(reason) = conflict {
+        if kept.escalation_reason.is_none() {
+            kept.escalation_reason = Some(reason.to_string());
+            kept.escalated_at = Some(now_iso());
+        }
+        kept.pending_filing = None;
+    }
+    if kept.status != "done"
+        && (conflict.is_some() || dropped.escalation_reason.is_some())
+        && kept.escalation_reason.is_some()
+    {
+        kept.status = "escalated".to_string();
+        // An escalated entry keeps no pending filing, like
+        // every escalation: the human owns the triage.
+        kept.pending_filing = None;
+    }
 }
 
 /// Phase progression for one cancellation identity: a later
@@ -3305,5 +3411,106 @@ impl PreparedEntryScope {
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod compaction_carry_tests {
+    use super::*;
+
+    fn entry() -> QueueEntry {
+        QueueEntry::new("foo", "1.9", "2.0", "repology", &Target::Factory, UpdateKind::Routine)
+    }
+    fn pending() -> PendingFiling {
+        PendingFiling {
+            kind: "submit".to_string(),
+            source_project: "home:alice:branches:foo".to_string(),
+            source_packages: vec!["foo".to_string()],
+            target_project: "devel:foo".to_string(),
+            target_releaseproject: None,
+            description: "Update foo".to_string(),
+            changes_entry: String::new(),
+            cves: Vec::new(),
+            tree: "a".repeat(64),
+            identity: Default::default(),
+            gitea_owner: None,
+            gitea_repo: None,
+            gitea_head: None,
+            gitea_base: None,
+            gitea_title: None,
+            retry_after: None,
+            validator_refusal_rule: None,
+            validator_refusal_count: 0,
+        }
+    }
+
+    #[test]
+    fn compaction_unions_embargo_and_carries_filing_state() {
+        let mut kept = entry();
+        kept.cves = vec!["CVE-1".to_string()];
+        let mut dropped = entry();
+        dropped.embargoed = true;
+        dropped.pending_filing = Some(pending());
+        dropped.batch_id = Some("batch-1".to_string());
+        carry_lock_intent(&mut kept, &dropped);
+        assert!(kept.embargoed, "embargo hold dropped in compaction");
+        assert!(kept.cves.is_empty(), "embargoed entry carries CVE detail");
+        assert!(kept.pending_filing.is_some(), "pending filing dropped");
+        assert_eq!(kept.batch_id.as_deref(), Some("batch-1"));
+        // An escalated duplicate parks the kept entry and
+        // clears its pending filing, like any escalation.
+        let mut kept = entry();
+        kept.pending_filing = Some(pending());
+        let mut dropped = entry();
+        dropped.escalation_reason = Some("held for review".to_string());
+        dropped.escalated_at = Some("1000".to_string());
+        carry_lock_intent(&mut kept, &dropped);
+        assert_eq!(kept.escalation_reason.as_deref(), Some("held for review"));
+        assert_eq!(kept.status, "escalated");
+        assert!(kept.pending_filing.is_none());
+    }
+
+    #[test]
+    fn compaction_conflicting_filing_state_escalates() {
+        let mut kept = entry();
+        kept.pending_filing = Some(pending());
+        kept.sr_id = Some("111".to_string());
+        let mut dropped = entry();
+        dropped.sr_id = Some("222".to_string());
+        dropped.filed_filing = Some(FiledFiling {
+            instance: "default".to_string(),
+            sr_id: "222".to_string(),
+            package: "foo".to_string(),
+            upstream_version: "2.0".to_string(),
+        });
+        dropped.declined_filing = Some(DeclinedFiling {
+            sr_id: "222".to_string(),
+            decliner: "reviewer".to_string(),
+            comment: "no".to_string(),
+            upstream_version: "2.0".to_string(),
+        });
+        carry_lock_intent(&mut kept, &dropped);
+        assert_eq!(kept.status, "escalated", "conflicting filing state not escalated");
+        assert!(kept.pending_filing.is_none(), "pending filing stands beside a filed SR");
+        assert!(kept.declined_filing.is_some(), "declined filing dropped");
+        assert!(kept.escalation_reason.is_some());
+    }
+
+    #[test]
+    fn compaction_carries_filed_state_when_kept_has_none() {
+        let mut kept = entry();
+        let mut dropped = entry();
+        dropped.sr_id = Some("222".to_string());
+        dropped.filed_at = Some("1000".to_string());
+        dropped.filed_filing = Some(FiledFiling {
+            instance: "default".to_string(),
+            sr_id: "222".to_string(),
+            package: "foo".to_string(),
+            upstream_version: "2.0".to_string(),
+        });
+        carry_lock_intent(&mut kept, &dropped);
+        assert_eq!(kept.sr_id.as_deref(), Some("222"));
+        assert_eq!(kept.filed_at.as_deref(), Some("1000"));
+        assert!(kept.filed_filing.is_some());
     }
 }

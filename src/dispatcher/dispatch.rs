@@ -1955,6 +1955,101 @@ impl<'a> Dispatcher<'a> {
         }
     }
 
+    /// Resolve a refused spawn and its dispatch intent as
+    /// distinct possible orphans through the authority: a
+    /// confirmed run clears its record; an unconfirmed run is
+    /// recorded by its actual identity (the wrong-run spawn's
+    /// run/container/handover, never only the pre-assigned
+    /// intent that never spawned), so a later dispatch cannot
+    /// run beside it. The one resolution both the solo and
+    /// batch-member refused-spawn paths share.
+    pub(crate) fn resolve_refused_spawn_and_intent(
+        &self,
+        queue: &mut Queue,
+        entry: &QueueEntry,
+        refused_spawn: Option<&SpawnRecord>,
+        dispatch_intent: Option<&crate::queue::DispatchIntent>,
+        context: &str,
+    ) {
+        let mut resolved_runs: Vec<String> = Vec::new();
+        if let Some(spawn) = refused_spawn {
+            let reason = format!(
+                "refused spawn (run {}) after {context}; stopping the orphan",
+                spawn.run_id
+            );
+            if self.resolve_orphan_run(
+                queue,
+                OrphanRun {
+                    target: &entry.target,
+                    package: &entry.package,
+                    instance: &entry.instance,
+                    run_id: &spawn.run_id,
+                    container_bearing: spawn.container_bearing(),
+                    container_id: spawn.container_id.as_deref(),
+                    container_name: spawn.container_name.as_deref(),
+                    handover_path: spawn.handover_path.as_deref(),
+                    extra_container_targets: &spawn.extra_container_targets,
+                    extra_handover_paths: &spawn.extra_handover_paths,
+                },
+                &reason,
+            ) {
+                resolved_runs.push(spawn.run_id.clone());
+                queue.clear_dispatch_intent_run_for(
+                    &entry.target,
+                    &entry.package,
+                    &entry.instance,
+                    &spawn.run_id,
+                );
+            } else {
+                queue.add_dispatch_intent_for(
+                    &entry.target,
+                    &entry.package,
+                    &entry.instance,
+                    crate::queue::DispatchIntent::from_spawn(spawn),
+                );
+            }
+        }
+        if let Some(intent) = dispatch_intent
+            && !resolved_runs.contains(&intent.run_id)
+            && refused_spawn.is_none_or(|spawn| spawn.run_id != intent.run_id)
+        {
+            let reason = format!(
+                "dispatch intent (run {}) after {context}; stopping the possible orphan",
+                intent.run_id
+            );
+            if self.resolve_orphan_run(
+                queue,
+                OrphanRun {
+                    target: &entry.target,
+                    package: &entry.package,
+                    instance: &entry.instance,
+                    run_id: &intent.run_id,
+                    container_bearing: intent.container_bearing(),
+                    container_id: intent.container_id.as_deref(),
+                    container_name: intent.container_name.as_deref(),
+                    handover_path: intent.handover_path.as_deref(),
+                    extra_container_targets: &intent.extra_container_targets,
+                    extra_handover_paths: &intent.extra_handover_paths,
+                },
+                &reason,
+            ) {
+                queue.clear_dispatch_intent_run_for(
+                    &entry.target,
+                    &entry.package,
+                    &entry.instance,
+                    &intent.run_id,
+                );
+            } else {
+                queue.restore_dispatch_intent_for(
+                    &entry.target,
+                    &entry.package,
+                    &entry.instance,
+                    intent.clone(),
+                );
+            }
+        }
+    }
+
     /// Record one outcome in the decision ledger and save the queue
     /// immediately: the ledger is the
     /// record of what the dispatcher decided, so it is written per
@@ -2721,6 +2816,18 @@ impl<'a> Dispatcher<'a> {
                     if let Some(intent) = &dispatch_intent
                         && spawn.run_id != intent.run_id
                     {
+                        // Resolve both distinct runs like the
+                        // solo path: the actual spawn and the
+                        // intent run are separate possible
+                        // orphans, and an unconfirmed one stands
+                        // recorded by its actual identity.
+                        self.resolve_refused_spawn_and_intent(
+                            queue,
+                            &entry,
+                            Some(&spawn),
+                            Some(intent),
+                            "batch member dispatch error",
+                        );
                         release_reservation(observer, reservation);
                         queue.unlock_batch(&batch_id, self.dry_run);
                         self.flush_on_abort(queue);
