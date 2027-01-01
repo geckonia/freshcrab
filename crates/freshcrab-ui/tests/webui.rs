@@ -4041,8 +4041,8 @@ fn cohort_page_links_pin_membership_across_appends() {
 /// Both decision forms: no browser token field exists (the
 /// form posts,
 /// never GETs, so nothing lands in the URL); the submit button
-/// starts disabled and the script enables it only after
-/// attaching the handler; a 2xx is read back and a dry-run
+/// starts disabled and the islands handler enables it;
+/// a 2xx is read back and a dry-run
 /// (`recorded: false`) is shown as simulated, never reloaded
 /// as if persisted.
 fn assert_decision_form(html: &str, endpoint: &str) {
@@ -4061,61 +4061,89 @@ fn assert_decision_form(html: &str, endpoint: &str) {
         html.contains("Record decision locally"),
         "outcome-labelled button missing: {html}"
     );
+    // The handler lives in islands.js, delegated: no
+    // per-section inline script in the rendered page, and
+    // the submit is enabled there, on load and after swaps.
     assert!(
-        html.contains("document.currentScript.closest(\"section\")"),
-        "decision handler is not scoped to its section: {html}"
+        !html.contains("mutationBound"),
+        "inline mutation script still rendered: {html}"
     );
+    let islands = freshcrab_ui::webui::ISLANDS_JS;
+    let handler = islands
+        .find("document.addEventListener(\"submit\"")
+        .expect("delegated submit handler");
+    // Two enable passes: one inside the htmx:afterSwap
+    // listener for swapped-in forms, one on load. Pin the
+    // count so dropping either call fails here instead of
+    // leaving submits dead on that path.
+    assert_eq!(
+        islands.matches("enableMutationForms(document)").count(),
+        2,
+        "enable pass must run on load and after htmx swaps"
+    );
+    let after_swap = islands
+        .find("document.addEventListener(\"htmx:afterSwap\"")
+        .expect("afterSwap enable listener");
+    let swap_enable = islands
+        .find("enableMutationForms(document)")
+        .expect("enable submit after swap");
+    let load_enable = islands
+        .rfind("enableMutationForms(document)")
+        .expect("enable submit on load");
     assert!(
-        !html.contains("document.querySelectorAll(\"form[data-decide]\")"),
-        "decision handler binds every form on the page: {html}"
+        handler < after_swap && after_swap < swap_enable && swap_enable < load_enable,
+        "enable passes out of order: handler, afterSwap, swap enable, load enable"
     );
-    let bound = html
-        .find("if (form.dataset.mutationBound) return;")
-        .expect("one-binding guard");
-    let handler = html.find("addEventListener").expect("submit handler");
-    assert!(bound < handler, "one-binding guard after handler: {html}");
-    let enable = html.find("disabled = false").expect("enable submit");
-    assert!(handler < enable, "submit enabled before handler: {html}");
     // Busy while recording, merely disabled before the
-    // script binds: aria-busy is set with the submit disable
-    // and cleared wherever the button is re-enabled.
+    // handler binds: aria-busy is set with the submit
+    // disable and cleared wherever the button re-enables.
     assert!(
-        html.contains("button.setAttribute(\"aria-busy\", \"true\")"),
-        "submit does not mark the button busy: {html}"
+        islands.contains("button.setAttribute(\"aria-busy\", \"true\")"),
+        "submit does not mark the button busy"
     );
     assert!(
-        html.contains("button.removeAttribute(\"aria-busy\")"),
-        "busy mark is never cleared: {html}"
+        islands.contains("button.removeAttribute(\"aria-busy\")"),
+        "busy mark is never cleared"
+    );
+    // An htmx swap elsewhere re-runs the enable pass over
+    // the whole document: it must skip a submit already in
+    // flight, and the handler itself must refuse a second
+    // submit (keyboard requestSubmit bypasses the disabled
+    // button), or the same decision posts twice.
+    assert!(
+        islands
+            .contains("button.getAttribute(\"aria-busy\") !== \"true\") button.disabled = false"),
+        "enable pass re-enables an in-flight submit"
     );
     assert!(
-        html.contains("meta[name=\"csrf-token\"]"),
-        "decision script does not send the CSRF header: {html}"
+        islands.contains("button.getAttribute(\"aria-busy\") === \"true\") return;"),
+        "submit handler does not refuse an in-flight resubmit"
     );
-    assert!(html.contains("X-CSRF-Token"), "{html}");
-    assert!(!html.contains("Authorization"), "{html}");
-    assert!(html.contains("data.recorded === false"), "{html}");
-    assert!(html.contains("namespace mismatch"), "{html}");
-    assert!(html.contains("Not recorded"), "{html}");
     assert!(
-        !html.contains("if (response.ok) { window.location.reload(); return; }"),
-        "{html}"
+        islands.contains("meta[name=\"csrf-token\"]"),
+        "decision handler does not send the CSRF header"
     );
-    // The submit script refuses a form whose decision
-    // revision is missing or empty instead of posting the
-    // decision without its binding: the guard runs before
-    // the fetch.
-    assert!(html.contains("[name=decision_revision]"), "{html}");
-    assert!(html.contains("!revisionInput.value.trim()"), "{html}");
-    assert!(html.contains("no decision binding"), "{html}");
-    let guard = html.find("no decision binding").expect("binding guard");
-    let fetch = html
+    assert!(islands.contains("X-CSRF-Token"));
+    assert!(!islands.contains("\"Authorization\""));
+    assert!(islands.contains("data.recorded === false"));
+    assert!(islands.contains("namespace mismatch"));
+    assert!(islands.contains("Not recorded"));
+    assert!(!islands.contains("if (response.ok) { window.location.reload(); return; }"));
+    // The handler refuses a form whose decision revision
+    // is missing or empty instead of posting the decision
+    // without its binding: the guard runs before the fetch.
+    assert!(islands.contains("[name=decision_revision]"));
+    assert!(islands.contains("!revisionInput.value.trim()"));
+    assert!(islands.contains("no decision binding"));
+    let guard = islands.find("no decision binding").expect("binding guard");
+    let fetch = islands
         .find("fetch(priority || roleMode || prepared || form.dataset.decide")
         .expect("fetch");
-    assert!(guard < fetch, "binding guard after fetch: {html}");
-    // A stale question is distinguished from other refusals,
-    // by the error kind, not the message text.
-    assert!(html.contains(r#"data.kind === "stale_decision""#), "{html}");
-    assert!(html.contains("changed since this page loaded"), "{html}");
+    assert!(guard < fetch, "binding guard after fetch");
+    // A stale question is distinguished from other
+    // refusals, by the error kind, not the message text.
+    assert!(islands.contains(r#"data.kind === "stale_decision""#));
+    assert!(islands.contains("changed since this page loaded"));
 }
 
 #[test]
@@ -4123,9 +4151,9 @@ fn item_page_priority_form_posts_to_the_priority_endpoint() {
     // The item page is where the operator sees the priority;
     // changing it there posts the same {handle, priority}
     // body the CLI-shaped endpoint takes, through the shared
-    // mutation script: session CSRF header from the page
-    // chrome, JSON body, no browser token field, submit
-    // disabled until the handler binds.
+    // mutation handler in islands.js: session CSRF header
+    // from the page chrome, JSON body, no browser token
+    // field, submit disabled until the handler binds.
     let config = canned_config();
     let mut snapshot = canned_snapshot();
     snapshot.entries = vec![test_entry("alpha", UpdateKind::Routine)];
@@ -4182,12 +4210,14 @@ fn item_page_priority_form_posts_to_the_priority_endpoint() {
             html.contains("<button type=\"submit\" disabled>Save priority locally</button>"),
             "{html}"
         );
-        // The shared mutation script: CSRF header from the
-        // meta tag, JSON to the form endpoint, the stored
-        // effective priority read back before any reload.
-        assert!(html.contains("meta[name=\"csrf-token\"]"), "{html}");
-        assert!(html.contains("X-CSRF-Token"), "{html}");
-        assert!(html.contains("data.effective"), "{html}");
+        // The shared mutation handler in islands.js: CSRF
+        // header from the meta tag, JSON to the form
+        // endpoint, the stored effective priority read back
+        // before any reload.
+        let islands = freshcrab_ui::webui::ISLANDS_JS;
+        assert!(islands.contains("meta[name=\"csrf-token\"]"));
+        assert!(islands.contains("X-CSRF-Token"));
+        assert!(islands.contains("data.effective"));
         assert!(!html.contains("Authorization"), "{html}");
         assert!(!html.contains("name=\"token\""), "{html}");
         assert!(!html.contains("daemon token"), "{html}");
@@ -4300,7 +4330,7 @@ fn interactive_review_renders_only_for_escalated_items() {
     assert!(!html.contains("data-decide=\""), "{html}");
 
     // An empty or whitespace revision in the binding view
-    // renders no form: the submit script drops empty fields,
+    // renders no form: the submit handler drops empty fields,
     // so the form could only post without its binding.
     for empty in ["", "   "] {
         let mut blank = view.clone();
@@ -4350,11 +4380,10 @@ fn interactive_review_renders_only_for_escalated_items() {
         None,
     );
     assert_decision_form(&html, "/api/review-decide");
-    // Two decision sections on one page each carry a scoped,
-    // one-binding script; neither script selects every form in
-    // the document and double-binds the other section. Each
-    // page also carries its priority section, so the combined
-    // pages hold four scoped mutation scripts.
+    // Two decision sections on one page share the one
+    // delegated islands handler; neither page carries a
+    // per-section inline mutation script that could
+    // double-bind or leave a submit disabled.
     let combined = format!("{updater_page}{html}");
     assert_eq!(
         combined
@@ -4362,15 +4391,12 @@ fn interactive_review_renders_only_for_escalated_items() {
             .count(),
         2
     );
+    assert!(!combined.contains("mutationBound"), "{combined}");
     assert_eq!(
-        combined
-            .matches("if (form.dataset.mutationBound) return;")
+        freshcrab_ui::webui::ISLANDS_JS
+            .matches("document.addEventListener(\"submit\"")
             .count(),
-        4
-    );
-    assert!(
-        !combined.contains("document.querySelectorAll(\"form[data-decide]\")"),
-        "{combined}"
+        1
     );
     assert_eq!(combined.matches("id=\"decision-updater\"").count(), 1);
     assert_eq!(combined.matches("id=\"decision-review\"").count(), 1);
@@ -4958,8 +4984,8 @@ fn prepared_action_renders_in_escalated_and_item_pages() {
     // The body round-trip: untouched preview omitted, a
     // changed (even cleared) body sent for validation.
     assert!(
-        html.contains("bodyField.defaultValue.replace"),
-        "prepared body sends only when changed: {html}"
+        freshcrab_ui::webui::ISLANDS_JS.contains("bodyField.defaultValue.replace"),
+        "prepared body sends only when changed"
     );
     assert!(
         html.contains("approving untouched posts the original prepared body exactly"),
@@ -5067,6 +5093,43 @@ fn needs_you_empty_state_and_bulk_revision_binding() {
     assert!(freshcrab_ui::webui::ISLANDS_JS.contains("/api/review-decide"));
     // Partial failure is reported per item, not hidden.
     assert!(freshcrab_ui::webui::ISLANDS_JS.contains("not recorded ("));
+}
+
+#[test]
+fn mutation_forms_bind_in_islands_not_inline_script() {
+    // Decision, priority, prepared and releaser-mode forms
+    // share one delegated submit handler in islands.js, the
+    // same pattern bulk decisions use: a form swapped in by
+    // htmx, or a page whose inline script never runs, must
+    // not leave its submit disabled forever. The rendered
+    // page carries no per-section inline mutation script.
+    let islands = freshcrab_ui::webui::ISLANDS_JS;
+    for needle in [
+        "form[data-decide], form[data-priority], form[data-role-mode], form[data-prepared]",
+        "document.addEventListener(\"submit\"",
+        "htmx:afterSwap",
+        "enableMutationForms",
+    ] {
+        assert!(islands.contains(needle), "islands missing {needle}");
+    }
+    let mut snapshot = canned_snapshot();
+    snapshot.reviews[1].escalation_revision = Some("c".repeat(64));
+    let config = canned_config();
+    let html = route_test(
+        &get("/item?kind=review&ref=obs:2&instance=default"),
+        &snapshot,
+        &config,
+    )
+    .body;
+    assert!(html.contains("data-decide="), "{html}");
+    assert!(
+        !html.contains("mutationBound"),
+        "inline mutation script still rendered: {html}"
+    );
+    assert!(
+        !html.contains("document.currentScript"),
+        "inline mutation script still rendered: {html}"
+    );
 }
 
 #[test]
