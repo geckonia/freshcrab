@@ -1584,7 +1584,8 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
     match (&kept.filed_filing, &dropped.filed_filing) {
         (None, Some(filed)) => kept.filed_filing = Some(filed.clone()),
         (Some(kept_filed), Some(filed))
-            if proves(&filed.upstream_version) && !proves(&kept_filed.upstream_version) =>
+            if compare_evr(&filed.upstream_version, &kept_filed.upstream_version)
+                == Ordering::Greater =>
         {
             kept.filed_filing = Some(filed.clone())
         }
@@ -1686,27 +1687,48 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
     // current instead of the stale row proceeding unparked.
     // Filed evidence is exempt — it carried above.
     if compare_evr(&dropped.upstream_version, &kept.upstream_version) == Ordering::Greater {
-        let lacks = |kept_has: bool, dropped_has: bool| dropped_has && !kept_has;
-        if lacks(
+        // Differing state counts too: a stale copy on the
+        // kept row must not silently win over the newer
+        // row's version-bound state.
+        let differs =
+            |kept_has: bool, dropped_has: bool, equal: bool| dropped_has && (!kept_has || !equal);
+        if differs(
             kept.pending_filing.is_some(),
             dropped.pending_filing.is_some(),
-        ) || lacks(
+            kept.pending_filing == dropped.pending_filing,
+        ) || differs(
             kept.escalation_reason.is_some(),
             dropped.escalation_reason.is_some(),
-        ) || lacks(kept.gate_stamp.is_some(), dropped.gate_stamp.is_some())
-            || lacks(kept.ocr_verdict.is_some(), dropped.ocr_verdict.is_some())
-            || lacks(kept.blocked_ocr.is_some(), dropped.blocked_ocr.is_some())
-            || lacks(
-                kept.handoff_decision.is_some(),
-                dropped.handoff_decision.is_some(),
-            )
-            || lacks(kept.batch_id.is_some(), dropped.batch_id.is_some())
-            || lacks(kept.sr_id.is_some(), dropped.sr_id.is_some())
-            || lacks(
-                kept.declined_filing.is_some(),
-                dropped.declined_filing.is_some(),
-            )
-        {
+            kept.escalation_reason == dropped.escalation_reason,
+        ) || differs(
+            kept.gate_stamp.is_some(),
+            dropped.gate_stamp.is_some(),
+            kept.gate_stamp == dropped.gate_stamp,
+        ) || differs(
+            kept.ocr_verdict.is_some(),
+            dropped.ocr_verdict.is_some(),
+            kept.ocr_verdict == dropped.ocr_verdict,
+        ) || differs(
+            kept.blocked_ocr.is_some(),
+            dropped.blocked_ocr.is_some(),
+            kept.blocked_ocr == dropped.blocked_ocr,
+        ) || differs(
+            kept.handoff_decision.is_some(),
+            dropped.handoff_decision.is_some(),
+            kept.handoff_decision == dropped.handoff_decision,
+        ) || differs(
+            kept.batch_id.is_some(),
+            dropped.batch_id.is_some(),
+            kept.batch_id == dropped.batch_id,
+        ) || differs(
+            kept.sr_id.is_some(),
+            dropped.sr_id.is_some(),
+            kept.sr_id == dropped.sr_id,
+        ) || differs(
+            kept.declined_filing.is_some(),
+            dropped.declined_filing.is_some(),
+            kept.declined_filing == dropped.declined_filing,
+        ) {
             conflict =
                 Some("duplicate queue entries carry newer-version state the kept entry lacks");
         }
