@@ -657,4 +657,158 @@ mod tests {
         assert_eq!(q.update_checks.len(), LIMIT);
         assert_eq!(q.update_checks[0].id, 1);
     }
+
+    #[test]
+    fn outcome_labels_are_exact() {
+        // The operator-facing verdict text per outcome: every
+        // arm pinned whole, so a relabelled outcome cannot
+        // silently read as a different verdict.
+        for (outcome, label) in [
+            (Outcome::Pending, "Pending \u{b7} waiting for the planner"),
+            (
+                Outcome::Current,
+                "No update \u{b7} no newer confirmed version",
+            ),
+            (Outcome::InFlight, "Already in flight"),
+            (Outcome::Queued, "Queued \u{b7} normal planner gates apply"),
+            (
+                Outcome::OutsideScope,
+                "Blocked \u{b7} outside the current Factory scope",
+            ),
+            (
+                Outcome::InstanceChanged,
+                "Blocked \u{b7} the default OBS instance changed",
+            ),
+            (
+                Outcome::Deferred,
+                "Deferred \u{b7} devel version, submission or queue gate",
+            ),
+            (
+                Outcome::Overridden,
+                "Deferred \u{b7} package override (see daemon log)",
+            ),
+            (
+                Outcome::AuthRejected,
+                "Failed \u{b7} OBS authentication rejected",
+            ),
+            (
+                Outcome::Failed,
+                "Failed \u{b7} package or upstream check unavailable",
+            ),
+            (
+                Outcome::ScopeFailed,
+                "Failed \u{b7} could not verify Factory scope",
+            ),
+            (
+                Outcome::Filed,
+                "Deferred \u{b7} inspect the previous filing before retrying",
+            ),
+            (
+                Outcome::Escalated,
+                "Escalated \u{b7} previous submission declined",
+            ),
+        ] {
+            assert_eq!(outcome.label(), label, "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn supported_is_factory_only() {
+        // Manual checks exist only on a Factory-only config:
+        // Leap, mixed and empty target lists are unsupported.
+        let config = |targets: Vec<Target>| Config {
+            targets,
+            ..Config::default()
+        };
+        assert!(supported(&config(vec![Target::Factory])));
+        assert!(!supported(&config(Vec::new())));
+        assert!(!supported(&config(vec![Target::Leap {
+            version: "16.0".to_string(),
+        }])));
+        assert!(!supported(&config(vec![
+            Target::Factory,
+            Target::Leap {
+                version: "16.0".to_string(),
+            },
+        ])));
+        assert!(!supported(&config(vec![
+            Target::Leap {
+                version: "16.0".to_string(),
+            },
+            Target::Factory,
+        ])));
+    }
+
+    #[test]
+    fn instance_key_normalizes_the_base_and_rejects_non_bases() {
+        assert_eq!(
+            instance_key("https://api.opensuse.org").as_deref(),
+            Some(INSTANCE)
+        );
+        // Trailing slash and scheme case normalize to the same key.
+        assert_eq!(
+            instance_key("HTTPS://api.opensuse.org/").as_deref(),
+            Some(INSTANCE)
+        );
+        // The address keys the instance, port included.
+        assert_eq!(
+            instance_key("https://obs.example.test:4443").as_deref(),
+            Some("obs/https/obs.example.test:4443")
+        );
+        for base in [
+            "",
+            "api.opensuse.org",
+            "ftp://api.opensuse.org",
+            "http://api.opensuse.org",
+            "https://",
+        ] {
+            assert_eq!(instance_key(base), None, "{base:?}");
+        }
+    }
+
+    #[test]
+    fn current_instance_keys_the_effective_obs_url() {
+        // The effective URL comes from the geectl config/env
+        // surface, so pin it in a child with a hermetic home
+        // and an explicit GEECTL_OBS_URL.
+        if std::env::var_os("FRESHCRAB_CHECKS_CURRENT_INSTANCE_CHILD").is_some() {
+            assert_eq!(
+                current_instance().as_deref(),
+                Some("obs/https/obs.example.test")
+            );
+            return;
+        }
+        let dir = crate::test_support::test_tempdir().unwrap();
+        crate::test_support::run_child_test_with_env(
+            "queue::checks::tests::current_instance_keys_the_effective_obs_url",
+            &[
+                (
+                    "FRESHCRAB_CHECKS_CURRENT_INSTANCE_CHILD",
+                    std::path::Path::new("1"),
+                ),
+                ("HOME", dir.path()),
+                ("XDG_CONFIG_HOME", dir.path()),
+                (
+                    "GEECTL_OBS_URL",
+                    std::path::Path::new("https://obs.example.test/"),
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn valid_package_name_bounds_and_shape() {
+        assert!(valid("foo"));
+        assert!(valid("libstdc++6"));
+        // The 255 bound is inclusive; one past it refuses even
+        // an otherwise well-shaped name.
+        assert!(valid(&"a".repeat(255)));
+        assert!(!valid(&"a".repeat(256)));
+        // A short name with an invalid shape refuses too: both
+        // legs must hold.
+        assert!(!valid(""));
+        assert!(!valid("foo bar"));
+        assert!(!valid("foo/bar"));
+        assert!(!valid(".."));
+    }
 }
