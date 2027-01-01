@@ -3495,21 +3495,6 @@ struct AcceptEffects {
     makeoriginolder: bool,
 }
 
-/// Whether `project` is a home branch project
-/// (`home:<user>:branches:<target...>`): the branch
-/// shape whose cleanup on submit accept is the
-/// branch-death default. A home project that is not a
-/// branch (`home:<user>`, `home:<user>:<project>`) is a
-/// maintained source whose deletion judges like any
-/// other cleanup.
-fn is_home_branch_project(project: &str) -> bool {
-    let mut segments = project.split(':');
-    matches!(segments.next(), Some("home"))
-        && segments.next().is_some_and(|user| !user.is_empty())
-        && matches!(segments.next(), Some("branches"))
-        && segments.next().is_some_and(|target| !target.is_empty())
-}
-
 impl AcceptEffects {
     /// Whether the effects need their own gate beside a
     /// submit's merged-repo gates: cleanup of a home
@@ -3521,7 +3506,7 @@ impl AcceptEffects {
     fn states_effects_gate(self, source_project: &str) -> bool {
         self.updatelink
             || self.makeoriginolder
-            || (self.cleanup && !is_home_branch_project(source_project))
+            || (self.cleanup && !crate::worker::is_home_branch_project(source_project))
     }
 }
 
@@ -5642,6 +5627,9 @@ mod tests {
             "home:alice:myproject",
             "home:alice:branches",
             "home:alice:branches:",
+            "home:alice:branches::devel:foo",
+            "home:alice:branches:devel:",
+            "home:alice:branches:devel::foo",
         ] {
             let mut optioned = optioned.clone();
             if let geectl::obs::RequestAction::Submit { source_project, .. } = &mut optioned {

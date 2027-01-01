@@ -139,6 +139,30 @@ pub(crate) fn own_home_project(
     }
 }
 
+/// Whether `project` is a home branch project
+/// (`home:<user>:branches:<target...>`), the one shape
+/// whose cleanup on accept is the branch-death default.
+/// Every segment of the shape must be present and
+/// non-empty: a top-level or other home project
+/// (`home:<user>`, `home:<user>:<project>`), an empty
+/// user, and an empty target segment are not branches.
+/// The cleanup builders and the releaser accept
+/// cleanup gate judge this one shape, never a local
+/// spelling of it.
+pub(crate) fn is_home_branch_project(project: &str) -> bool {
+    let mut segments = project.split(':');
+    if !matches!(segments.next(), Some("home"))
+        || !segments.next().is_some_and(|user| !user.is_empty())
+        || !matches!(segments.next(), Some("branches"))
+    {
+        return false;
+    }
+    // The target is every remaining segment: at least one,
+    // and none empty, wherever the empty segment sits.
+    segments.next().is_some_and(|target| !target.is_empty())
+        && segments.all(|segment| !segment.is_empty())
+}
+
 /// Why a cleanup-carrying payload must refuse `source_project`,
 /// or `None` when cleanup may delete it on acceptance. Cleanup
 /// is explicit at every builder — never the payload default
@@ -160,11 +184,7 @@ pub(crate) fn cleanup_source_refusal(
     source_project: &str,
     own_home: Option<&str>,
 ) -> Option<String> {
-    let branch = source_project
-        .strip_prefix("home:")
-        .and_then(|rest| rest.split_once(":branches:"))
-        .filter(|(user, segment)| !user.is_empty() && !user.contains(':') && !segment.is_empty());
-    if branch.is_none() {
+    if !is_home_branch_project(source_project) {
         return Some(format!(
             "refusing cleanup from {source_project}: cleanup deletes the source package on acceptance and applies only to a home branch (home:<user>:branches:<segment>); a foreign or shared source is a wrong source, not a no-cleanup filing"
         ));
