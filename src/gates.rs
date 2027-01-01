@@ -592,6 +592,29 @@ const MAX_RPMCRAB_REPORT_BYTES: u64 = 64 * 1024 * 1024;
 #[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 const PINNED_RPMCRAB_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
+/// Spawn a tool, retrying briefly on ETXTBSY. A tool
+/// binary being replaced, or a script whose write
+/// descriptor a concurrent fork still holds, refuses
+/// exec with "Text file busy" for the instant the writer
+/// lives; that is transient, not the tool being absent.
+/// Bounded: a genuinely busy executable still errors.
+fn spawn_tool(
+    mut build: impl FnMut() -> std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match build().spawn() {
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// One rpmcrab run over `inputs`, judged by its JSON
 /// report. Split from [`SystemRpmcrab`] so tests drive the
 /// exec shape with a scripted tool. A nonzero exit carrying
@@ -607,18 +630,21 @@ fn run_rpmcrab(
 ) -> Result<RpmcrabRun, String> {
     use std::io::Read;
     let dir = tempfile::tempdir().map_err(|e| format!("cannot stage rpmcrab run: {e}"))?;
-    let mut child = std::process::Command::new(program)
-        .args(["--format", "json"])
-        .args(inputs)
-        .current_dir(dir.path())
-        .env_clear()
-        .env("PATH", PINNED_RPMCRAB_PATH)
-        .env("HOME", dir.path())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|err| format!("pinned rpmcrab cannot run on this host: {err}"))?;
+    let mut child = spawn_tool(|| {
+        let mut command = std::process::Command::new(program);
+        command
+            .args(["--format", "json"])
+            .args(inputs)
+            .current_dir(dir.path())
+            .env_clear()
+            .env("PATH", PINNED_RPMCRAB_PATH)
+            .env("HOME", dir.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        command
+    })
+    .map_err(|err| format!("pinned rpmcrab cannot run on this host: {err}"))?;
     // Read stdout on a thread under the report bound: a
     // tool filling an unread pipe would block until the
     // wait bound kills it.
@@ -3425,7 +3451,6 @@ fn run_container_spec_cleaner_with(
     let run_as = "1000:1000".to_string();
     let container_name = spec_cleaner_container_name();
     let argv = spec_cleaner_container_argv(image, dir.path(), &run_as, &container_name, &names);
-    let mut command = std::process::Command::new(program);
     // The podman client keeps only the runtime/config
     // selectors it resolves its own state through; daemon
     // credentials never ride into the child, and the
@@ -3434,15 +3459,17 @@ fn run_container_spec_cleaner_with(
     // out). Stdin/stdout/stderr are null: stderr is
     // discarded, never piped unread to stall the container
     // on a full pipe, and no reason string uses it.
-    crate::live_executor::scrub_podman_env_from(&mut command, lookup);
-    let mut child = match command
-        .args(&argv)
-        .current_dir(dir.path())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
+    let mut child = match spawn_tool(|| {
+        let mut command = std::process::Command::new(program);
+        crate::live_executor::scrub_podman_env_from(&mut command, lookup);
+        command
+            .args(&argv)
+            .current_dir(dir.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        command
+    }) {
         Ok(child) => child,
         Err(err) => {
             return SpecCleanerOutcome::unknown(format!(
@@ -3463,19 +3490,20 @@ fn run_container_spec_cleaner_with(
                 // the cleaner running past the bound.
                 let _ = child.kill();
                 let _ = child.wait();
-                let mut remove = std::process::Command::new(program);
                 // The force-remove resolves the container
                 // through the same configured store/connection
                 // as the run, so it takes the same scrubbed
                 // podman environment.
-                crate::live_executor::scrub_podman_env_from(&mut remove, lookup);
-                if let Ok(mut remove_child) = remove
-                    .args(["rm", "--force", &container_name])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                {
+                if let Ok(mut remove_child) = spawn_tool(|| {
+                    let mut remove = std::process::Command::new(program);
+                    crate::live_executor::scrub_podman_env_from(&mut remove, lookup);
+                    remove
+                        .args(["rm", "--force", &container_name])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null());
+                    remove
+                }) {
                     // Bounded like the run itself: a wedged
                     // runtime must not wedge the gate on the
                     // cleanup either.
