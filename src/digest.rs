@@ -85,6 +85,16 @@ mod tests {
     }
 
     #[test]
+    fn hex_digest_shape_is_exact_either_case() {
+        assert!(is_hex_digest(&"0123456789abcdef".repeat(2), 32));
+        assert!(is_hex_digest(&"0123456789ABCDEF".repeat(2), 32));
+        assert!(!is_hex_digest(&"g".repeat(32), 32));
+        assert!(!is_hex_digest(&"a".repeat(31), 32));
+        assert!(!is_hex_digest(&"a".repeat(33), 32));
+        assert!(!is_hex_digest("", 32));
+    }
+
+    #[test]
     fn constant_time_eq_judges_equality_only() {
         assert!(constant_time_eq(b"secret", b"secret"));
         assert!(!constant_time_eq(b"secret", b"secreu"));
