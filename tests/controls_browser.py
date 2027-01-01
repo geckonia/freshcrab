@@ -79,6 +79,10 @@ REQUIRED_FAMILIES = {
     "form[action='/logout']": "session logout form",
 }
 
+# The confirmation the scope-preview stub answers with;
+# the Apply payload must carry exactly this value back.
+SCOPE_CONFIRMATION = "confirm-1"
+
 SCOPE = {
     "mode": "Maintained only",
     "watch_all_packages": False,
@@ -96,7 +100,7 @@ def stub_body(path, payload):
         return SCOPE
     if path == "/api/scope/preview":
         return {
-            "confirmation": "confirm-1",
+            "confirmation": SCOPE_CONFIRMATION,
             "before": SCOPE,
             "after": SCOPE,
             "shared_candidates": [],
@@ -120,11 +124,148 @@ def stub_body(path, payload):
     return body
 
 
+def expected_submission(snapshot):
+    """The request body a form must post, from its DOM state.
+
+    The mutation-form script serializes FormData as JSON,
+    dropping empty fields except `instance` (an empty
+    instance is a binding, not an omission) and dropping
+    an unchanged prepared body (approval then posts the
+    original exactly; an edited body, cleared included,
+    is sent). The update-check script posts every field.
+    A native form posts every field urlencoded, repeated
+    names arriving as a list. The scope editor posts a
+    revision-bound proposal instead of its raw fields.
+    Revision and mode bindings are ordinary fields here:
+    a form that posts to the right endpoint without its
+    `decision_revision` or `expected_mode` fails named.
+    """
+    if snapshot["editor"] is not None:
+        editor = snapshot["editor"]
+        edit = (
+            {"watch_all_packages": editor["operation"] == "enable"}
+            if editor["packageDisabled"]
+            else {editor["operation"]: editor["package"]}
+        )
+        return {"revision": editor["revision"], "edit": edit}
+    entries = [tuple(entry) for entry in snapshot["entries"]]
+    if snapshot["mutation"]:
+        expected = {}
+        for key, value in entries:
+            if snapshot["prepared"] and key == "body":
+                default = (snapshot["bodyDefault"] or "").replace(
+                    "\r\n", "\n"
+                )
+                if value.replace("\r\n", "\n") != default:
+                    expected[key] = value
+            elif value or key == "instance":
+                expected[key] = value
+        return expected
+    if snapshot["native"]:
+        # The named submitter joins a native submission;
+        # the script-intercepted forms serialize FormData
+        # without it, so it is only expected here.
+        if snapshot["submitter"] is not None:
+            entries.append(tuple(snapshot["submitter"]))
+        expected = {}
+        for key, value in entries:
+            if key in expected:
+                prior = expected[key]
+                expected[key] = (
+                    prior + [value] if isinstance(prior, list)
+                    else [prior, value]
+                )
+            else:
+                expected[key] = value
+        return expected
+    return dict(entries)
+
+
+def form_snapshot(locator):
+    """DOM state the expected submission is judged from,
+    read after the operator fills, before the click."""
+    return locator.evaluate(
+        """f => {
+          const submit = f.querySelector(
+            'button[type=submit], input[type=submit]');
+          const body = f.querySelector('textarea[name=body]');
+          return {
+            entries: Array.from(new FormData(f).entries())
+              .map(([key, value]) => [key, String(value)]),
+            mutation: !!(f.dataset.decide || f.dataset.priority ||
+                         f.dataset.roleMode || f.dataset.prepared),
+            prepared: !!f.dataset.prepared,
+            native: f.id !== 'editor' && f.id !== 'update-check' &&
+                    !(f.dataset.decide || f.dataset.priority ||
+                      f.dataset.roleMode || f.dataset.prepared),
+            bodyDefault: body ? body.defaultValue : null,
+            submitter: submit && submit.name
+              ? [submit.name, submit.value || ''] : null,
+            editor: f.id === 'editor' ? {
+              operation: f.querySelector('#operation').value,
+              package: f.querySelector('#package').value.trim(),
+              packageDisabled: f.querySelector('#package').disabled,
+              revision: document.getElementById('revision')
+                .textContent,
+            } : null,
+          };
+        }"""
+    )
+
+
+def request_payload(request):
+    """Decode a posted body by its content type.
+
+    JSON for the script-intercepted forms, urlencoded for
+    the native sign-in and logout posts; an empty native
+    body (sign-in-basic carries no fields) is {}, never
+    a payload the comparison could mistake for missing.
+    """
+    data = request.post_data or ""
+    content_type = request.headers.get("content-type", "")
+    if "application/json" in content_type:
+        return json.loads(data) if data else None
+    return {
+        key: values[0] if len(values) == 1 else values
+        for key, values in parse_qs(data).items()
+    }
+
+
+def assert_posted(page, before, endpoint, expected, label,
+                  content_type="application/json"):
+    """The matching request body equals the expected fields.
+
+    Endpoint alone proves nothing about the bindings the
+    form carries; every post to the endpoint in the window
+    must carry exactly the expected submitted fields, in
+    the encoding its submission path promises.
+    """
+    posted = page.posts[before:]
+    matches = [
+        (payload, posted_type)
+        for path, payload, posted_type in posted
+        if path == endpoint
+    ]
+    assert matches, (
+        f"{label}: posted {posted}, not its named endpoint {endpoint}"
+    )
+    for payload, posted_type in matches:
+        assert posted_type.startswith(content_type), (
+            f"{label}: {endpoint} posted as {posted_type!r}, "
+            f"not {content_type}"
+        )
+        assert payload == expected, (
+            f"{label}: {endpoint} payload {payload!r} != expected "
+            f"submitted fields {expected!r}"
+        )
+
+
 class Page:
     def __init__(self, browser, fixtures, manifest, entry):
         self.name = entry["name"]
         self.path = entry["path"]
         self.posts = []
+        self.scope_proposal = None
         self.requests = []
         self.unknown = []
         self.errors = []
@@ -155,16 +296,11 @@ class Page:
                     # record it with its urlencoded fields, or
                     # the form pass could never prove it posted
                     # to the endpoint it names.
-                    try:
-                        payload = request.post_data_json
-                    except Exception:
-                        payload = {
-                            key: values[0] if len(values) == 1 else values
-                            for key, values in parse_qs(
-                                request.post_data or ""
-                            ).items()
-                        }
-                    self.posts.append((parts.path, payload))
+                    self.posts.append((
+                        parts.path,
+                        request_payload(request),
+                        request.headers.get("content-type", ""),
+                    ))
                 route.fulfill(
                     body=html,
                     content_type="text/html; charset=utf-8",
@@ -186,11 +322,12 @@ class Page:
                     body=": connected\n\n",
                 )
             elif request.method == "POST":
-                try:
-                    payload = request.post_data_json
-                except Exception:
-                    payload = None
-                self.posts.append((parts.path, payload))
+                payload = request_payload(request)
+                self.posts.append((
+                    parts.path,
+                    payload,
+                    request.headers.get("content-type", ""),
+                ))
                 route.fulfill(json=stub_body(parts.path, payload))
             elif parts.path in ("/fragments/needs-you", "/fragments/trust-strip"):
                 route.fulfill(
@@ -595,11 +732,27 @@ def exercise(page):
         box = page.page.locator("[data-bulk-item]").first
         if box.count() and not box.is_checked():
             box.check()
+        expected = page.page.evaluate(
+            """i => {
+              const box = document.querySelector(
+                '[data-bulk-item]:checked');
+              const button = document.querySelectorAll(
+                '[data-bulk-decision]')[i];
+              return {
+                instance: box.dataset.instance,
+                reference: box.dataset.reference,
+                decision_revision: box.dataset.decisionRevision,
+                decision: button.dataset.bulkDecision,
+              };
+            }""",
+            i,
+        )
         before = len(page.posts)
         page.page.locator("[data-bulk-decision]").nth(i).click()
         page.page.wait_for_timeout(500)
-        assert len(page.posts) > before, (
-            f"{name}: bulk decision button {i} click posted nothing"
+        assert_posted(
+            page, before, "/api/review-decide", expected,
+            f"{name}: bulk decision button {i}",
         )
 
     # Submit every form whose submit is enabled. GET forms
@@ -669,6 +822,12 @@ def exercise(page):
             field = required.nth(i)
             if field.is_visible() and not field.input_value():
                 field.fill("vim")
+        # Judge the payload, not only the endpoint: the
+        # expected fields come from the form as filled,
+        # bindings included, with the serializer's
+        # intentional omissions applied.
+        snapshot = form_snapshot(locator)
+        expected = expected_submission(snapshot)
         before = len(page.posts)
         # GET forms may navigate or be script-intercepted
         # into a fetch; either way the click must land
@@ -676,28 +835,31 @@ def exercise(page):
         locator.locator("button[type=submit], input[type=submit]").first.click()
         page.page.wait_for_timeout(600)
         if form["id"] == "editor":
-            posted = [p for p, _ in page.posts[before:]]
-            assert "/api/scope/preview" in posted, (
-                f"{name}: scope preview posted {posted}, "
-                "not /api/scope/preview"
+            assert_posted(
+                page, before, "/api/scope/preview", expected,
+                f"{name}: scope preview",
             )
+            page.scope_proposal = expected
             apply_button = page.page.locator("#apply")
             assert apply_button.count() and apply_button.is_visible() \
                 and apply_button.is_enabled(), (
                 f"{name}: scope preview did not reveal an enabled "
                 "Apply button; the operator cannot apply the change"
             )
-        if form["method"] == "post":
-            posted = [p for p, _ in page.posts[before:]]
-            assert posted, (
-                f"{name}: submitting form {form['endpoint']!r} "
-                "posted nothing"
+        elif form["method"] == "post":
+            assert form["endpoint"].startswith("/"), (
+                f"{name}: post form names no endpoint "
+                f"({form['endpoint']!r}); its payload cannot be judged"
             )
-            if form["endpoint"].startswith("/"):
-                assert form["endpoint"] in posted, (
-                    f"{name}: form posted to {posted}, "
-                    f"not its named endpoint {form['endpoint']}"
-                )
+            assert_posted(
+                page, before, form["endpoint"], expected,
+                f"{name}: form {form['endpoint']!r}",
+                content_type=(
+                    "application/x-www-form-urlencoded"
+                    if snapshot["native"]
+                    else "application/json"
+                ),
+            )
     # Controls a submit reveals (the scope expansion
     # confirmation checkbox after preview): toggle/check/
     # change each one that was not visible on load, leaving
@@ -762,16 +924,33 @@ def exercise(page):
         if not button.is_visible() or not button.is_enabled():
             continue
         text = button.text_content().strip()
+        button_id = button.get_attribute("id")
+        action = button.get_attribute("data-action")
+        expected = None
+        endpoint = None
+        if button_id == "apply":
+            expand = page.page.locator("#expand")
+            expected = {
+                "proposal": page.scope_proposal,
+                "confirmation": SCOPE_CONFIRMATION,
+                "confirm_expansion": bool(
+                    expand.count() and expand.is_checked()
+                ),
+            }
+            endpoint = "/api/scope/apply"
+        elif action:
+            # The button carries its exact request body;
+            # posting anything else to the action endpoint
+            # is a broken binding, not a moved control.
+            expected = json.loads(button.get_attribute("data-request"))
+            endpoint = f"/api/item/{action}"
         before = len(page.posts)
         button.click()
         page.page.wait_for_timeout(400)
-        if button.get_attribute("id") == "apply":
-            assert "/api/scope/apply" in [p for p, _ in page.posts[before:]], (
-                f"{name}: scope Apply posted nothing to /api/scope/apply"
-            )
-        if button.get_attribute("data-action"):
-            assert len(page.posts) > before, (
-                f"{name}: button {text!r} names an action but posted nothing"
+        if endpoint is not None:
+            assert_posted(
+                page, before, endpoint, expected,
+                f"{name}: button {text!r}",
             )
     assert "/item" not in page.requests, (
         f"{name}: page polled the item page: {page.requests}"

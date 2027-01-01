@@ -7561,7 +7561,11 @@ fn controls_browser() {
     // answers). The credential is generated per process,
     // like the auth suite's, so no password value sits in
     // the tree.
-    let credential = format!("test-{}-{}-credential", std::process::id(), now_unix());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let credential = format!("test-{}-{nanos:x}-credential", std::process::id());
     let hash = freshcrab_ui::auth::hash_password(credential.as_bytes()).unwrap();
     let auth = freshcrab_ui::auth::UiAuth::new("operator", &hash).unwrap();
     let mut server =
