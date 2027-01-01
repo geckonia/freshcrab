@@ -1939,11 +1939,14 @@ fn excerpt(text: &str) -> String {
         // must not suppress a distinct comment that merely
         // shares its first 280 characters.
         use sha2::Digest as _;
+        use std::fmt::Write as _;
         let digest = sha2::Sha256::digest(flat.as_bytes());
-        let tag: String = digest[..4]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        // Eight digest bytes: a four-byte tag is craftable
+        // into a collision over untrusted comment text.
+        let mut tag = String::with_capacity(16);
+        for byte in &digest[..8] {
+            write!(tag, "{byte:02x}").expect("writing to a String cannot fail");
+        }
         let cut: String = flat
             .chars()
             .take(MAX_EXCERPT_CHARS - 3 - tag.len() - 1)
@@ -2123,6 +2126,12 @@ mod tests {
         assert_ne!(one, two);
         assert_eq!(one, excerpt(&format!("{shared} first ending")));
         assert!(one.chars().count() <= 280);
+        // The tag is 8 digest bytes as hex: a shorter tag is
+        // craftable into a collision that suppresses a
+        // distinct comment sharing the excerpt prefix.
+        let tag = one.rsplit('#').next().expect("excerpt carries a tag");
+        assert_eq!(tag.len(), 16, "{one}");
+        assert!(tag.bytes().all(|byte| byte.is_ascii_hexdigit()), "{one}");
     }
 
     #[test]

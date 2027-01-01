@@ -33,7 +33,7 @@ use crate::collectors::Collector;
 use crate::collectors::VersionOutcome;
 use crate::credential_policy::SshObsClient;
 use crate::ident::{QueuedPackageMembership, identity_name, split_repository};
-use crate::review_queue::PullRequestSource;
+use crate::review_queue::{PullRequestSource, same_reference};
 use crate::sources::github::GitHubSource;
 use crate::sources::{ForgeKind, RowDedup, RowVerdict, SourceItem, summary_is_open_on_arm};
 use geectl::error::GeectlError;
