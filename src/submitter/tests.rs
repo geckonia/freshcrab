@@ -3672,6 +3672,80 @@ fn forward_mid_loop_trust_flip_to_audit_holds_remaining() {
 }
 
 #[test]
+fn forward_mid_loop_audit_flip_holds_graduated_candidate_once() {
+    // A trust.updater flip to audit landing while the
+    // first forward files partitions the remaining
+    // forwards once: graduation does not release under
+    // audit, so the graduated candidate holds for
+    // approval exactly once and the leg terminates. The
+    // applied trust snapshot advancing on the flip is
+    // what keeps a partition-released candidate from
+    // repartitioning on the same flip forever.
+    let dry = live();
+    let mut queue = test_queue();
+    let mut entry = stamped_entry();
+    entry.testing_graduated = true;
+    queue.add(entry, DedupChecks::none(), &dry).expect("add");
+    for reference in ["obs:1001", "obs:1002"] {
+        let mut record = forward_record();
+        record.reference = reference.to_string();
+        record.forward_verdict = Some("DUE".to_string());
+        record.signal_snapshot = Some(serde_json::json!({}));
+        queue.reviews_mut().push(record);
+    }
+    let gateway = forward_filing_gateway();
+    let state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
+        crate::live_gate::LiveGate::Live,
+    ));
+    let flip_state = state.clone();
+    *gateway.file_forward_hook.borrow_mut() = Some(std::rc::Rc::new(move || {
+        let trust = crate::config::TrustSettings {
+            updater: crate::config::TrustMode::Audit,
+            ..crate::config::TrustSettings::default()
+        };
+        flip_state.tighten(crate::live_gate::LiveGate::Live, trust);
+    }));
+    let report = run_submitter_with_state(
+        &mut queue,
+        &gateway,
+        &config(Some(10)),
+        Some("default"),
+        &dry,
+        crate::live_gate::MayAct::resolve(&config(Some(10)), &dry, false),
+        None,
+        Some(&state),
+    )
+    .expect("submitter run");
+    assert_eq!(report.forwards_filed, 1, "{report:?}");
+    assert_eq!(report.forwards_held, 1, "{report:?}");
+}
+
+#[test]
+fn applied_trust_advances_once_and_still_drains_on_tightening() {
+    use crate::config::TrustMode;
+    let mut applied = AppliedTrust::new(TrustMode::Agent);
+    assert_eq!(applied.observe(TrustMode::Agent), BoundaryFlip::None);
+    assert_eq!(applied.observe(TrustMode::Audit), BoundaryFlip::TestingHold);
+    // The same published restriction binds once: the next
+    // boundary sees no flip, so released candidates are
+    // evaluated instead of repartitioned forever.
+    assert_eq!(applied.observe(TrustMode::Audit), BoundaryFlip::None);
+    // A later tightening still drain-holds.
+    assert_eq!(applied.observe(TrustMode::Human), BoundaryFlip::DrainHold);
+    assert_eq!(applied.observe(TrustMode::Human), BoundaryFlip::None);
+    // A snapshot already at audit/human keeps its entry
+    // machinery; only reaching human from below drains.
+    assert_eq!(
+        AppliedTrust::new(TrustMode::Audit).observe(TrustMode::Audit),
+        BoundaryFlip::None
+    );
+    assert_eq!(
+        AppliedTrust::new(TrustMode::Human).observe(TrustMode::Human),
+        BoundaryFlip::None
+    );
+}
+
+#[test]
 fn exit_sweep_holds_unreached_batch_not_decided_batch() {
     // The exit partition holds a batch filing the legs
     // never reached whole, like the batch leg's own

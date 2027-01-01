@@ -885,6 +885,37 @@ pub(crate) fn trust_boundary_flip(
     }
 }
 
+/// The applied updater-trust snapshot one leg carries
+/// across its boundaries: starts at the run snapshot and
+/// advances to the observed trust when a flip is taken,
+/// so a restriction that stays published binds once, not
+/// at every boundary: a leg that requeues the candidates
+/// a testing partition releases (the forward leg) must
+/// not judge the same agent -> audit flip again on the
+/// next iteration. Graduation releases nobody under
+/// audit today, so that requeue is empty on this shape;
+/// the advance keeps the binding once-only regardless. A
+/// later tightening still binds: audit applied, human
+/// observed drain-holds. A relaxation never advances the
+/// snapshot back: the hold taken this cycle stands.
+pub(crate) struct AppliedTrust {
+    snapshot: crate::config::TrustMode,
+}
+
+impl AppliedTrust {
+    pub(crate) fn new(snapshot: crate::config::TrustMode) -> Self {
+        Self { snapshot }
+    }
+
+    pub(crate) fn observe(&mut self, now: crate::config::TrustMode) -> BoundaryFlip {
+        let flip = trust_boundary_flip(self.snapshot, now);
+        if flip != BoundaryFlip::None {
+            self.snapshot = now;
+        }
+        flip
+    }
+}
+
 /// The updater trust one filing judges by right now:
 /// the run snapshot held to the published restriction,
 /// so a trust flip landing mid-loop binds the next
@@ -948,6 +979,7 @@ pub(crate) fn run_batch_filings(
     // submitter left locked: the stale lock reclaims in
     // file_batch_filing and the intent reconciles exactly,
     // instead of the batch stranding locked forever.
+    let mut applied_trust = AppliedTrust::new(config.trust.updater);
     let batch_ids: Vec<String> = queue
         .batches()
         .iter()
@@ -972,8 +1004,9 @@ pub(crate) fn run_batch_filings(
         // still releases its exact batch.
         let gate_now = effective_gate(may_act, broker_state);
         let trust_now = effective_updater_trust(config, broker_state);
+        let trust_flip = applied_trust.observe(trust_now);
         if boundary_flip(may_act.gate(), gate_now) == BoundaryFlip::DrainHold
-            || trust_boundary_flip(config.trust.updater, trust_now) == BoundaryFlip::DrainHold
+            || trust_flip == BoundaryFlip::DrainHold
         {
             let (direct, forwards) = drain_hold_and_save(queue, dry_run, filing_instance, report)?;
             eprintln!(
@@ -2069,6 +2102,7 @@ pub(crate) fn run_direct_filings(
     // hold binds this and every later filing.
     let mut testing = may_act.effective_testing();
     let mut effective_testing = testing;
+    let mut applied_trust = AppliedTrust::new(config.trust.updater);
     // Collect the pending filings first: filing mutates the queue,
     // so the iteration cannot borrow it. Only pending entries
     // carry a filing: a filing that survives a terminal transition
@@ -2125,7 +2159,7 @@ pub(crate) fn run_direct_filings(
             // testing hold for this and every later
             // filing.
             let trust_now = effective_updater_trust(config, broker_state);
-            let trust_flip = trust_boundary_flip(config.trust.updater, trust_now);
+            let trust_flip = applied_trust.observe(trust_now);
             match (boundary_flip(snapshot, gate_now), trust_flip) {
                 (BoundaryFlip::DrainHold, _) | (_, BoundaryFlip::DrainHold) => {
                     let (direct, forwards) =
