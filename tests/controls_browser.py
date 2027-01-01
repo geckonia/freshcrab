@@ -22,7 +22,14 @@ that every control an operator can see actually moves:
   enabler is a dead switch and fails named), and submitting
   each mutation form posts JSON to the endpoint the form
   names, with the fields the form carries;
-- bulk decision buttons post for a selected item.
+- bulk decision buttons post for a selected item;
+- every page is sane as rendered: nav lists lay out as
+  tab rows (flex, no list markers), nav links keep their
+  touch target, the skip link is clipped until focus, no
+  horizontal overflow, every class in the markup is named
+  by a stylesheet on the page, and no element polls on an
+  interval or re-fetches the item page (fragments refresh
+  on the liveness event only).
 
 API answers are stubbed at the network edge with the shapes
 the page scripts read back, echoing the submitted fields
@@ -100,6 +107,7 @@ class Page:
         self.name = entry["name"]
         self.path = entry["path"]
         self.posts = []
+        self.requests = []
         self.unknown = []
         self.errors = []
         self.page = browser.new_page(viewport={"width": 1280, "height": 1000})
@@ -120,6 +128,8 @@ class Page:
             if parts.netloc != "fixture":
                 route.abort()
                 return
+            if request.resource_type != "document":
+                self.requests.append(parts.path)
             if request.resource_type == "document":
                 route.fulfill(
                     body=html,
@@ -200,6 +210,90 @@ class Page:
         )
         assert not self.errors, f"{self.name}: {self.errors}"
 
+    def sanity(self):
+        """Rendered-page sanity, generic over the DOM."""
+        facts = self.page.evaluate(
+            """() => {
+              const styleText = Array.from(document.styleSheets)
+                .flatMap(sheet => {
+                  try {
+                    return Array.from(sheet.cssRules)
+                      .map(rule => rule.cssText);
+                  } catch { return []; }
+                }).join(' ');
+              const styled = new Set(
+                Array.from(styleText.matchAll(/\\.([A-Za-z][\\w-]*)/g))
+                  .map(m => m[1]));
+              const used = new Set();
+              document.querySelectorAll('[class]').forEach(el =>
+                el.classList.forEach(name => used.add(name)));
+              return {
+                navLists: Array.from(document.querySelectorAll('nav ol'))
+                  .map(ol => {
+                    const s = getComputedStyle(ol);
+                    return {display: s.display,
+                            listStyle: s.listStyleType};
+                  }),
+                navLinks: Array.from(document.querySelectorAll('nav a'))
+                  .filter(a => a.getBoundingClientRect().height > 2)
+                  .map(a => a.getBoundingClientRect().height),
+                skip: Array.from(document.querySelectorAll('a.skip'))
+                  .map(a => {
+                    const r = a.getBoundingClientRect();
+                    return {width: r.width, height: r.height};
+                  }),
+                overflow: document.documentElement.scrollWidth -
+                  document.documentElement.clientWidth,
+                unstyled: Array.from(used).filter(
+                  name => !styled.has(name)),
+                triggers: Array.from(document.querySelectorAll(
+                  '[data-hx-trigger], [hx-trigger]'))
+                  .map(el => el.getAttribute('data-hx-trigger') ||
+                             el.getAttribute('hx-trigger')),
+                hxGets: Array.from(document.querySelectorAll(
+                  '[data-hx-get], [hx-get]'))
+                  .map(el => el.getAttribute('data-hx-get') ||
+                             el.getAttribute('hx-get')),
+              };
+            }"""
+        )
+        for nav in facts["navLists"]:
+            assert nav["display"] == "flex", (
+                f"{self.name}: nav list renders {nav['display']}, "
+                "not a tab row"
+            )
+            assert nav["listStyle"] == "none", (
+                f"{self.name}: nav list keeps {nav['listStyle']} "
+                "markers instead of tab pills"
+            )
+        for height in facts["navLinks"]:
+            assert height >= 40, (
+                f"{self.name}: nav link height {height}px "
+                "below the touch target"
+            )
+        for skip in facts["skip"]:
+            assert skip["width"] <= 2 and skip["height"] <= 2, (
+                f"{self.name}: skip link renders visible "
+                f"({skip['width']}x{skip['height']}) before focus"
+            )
+        assert facts["overflow"] <= 1, (
+            f"{self.name}: page overflows horizontally by "
+            f"{facts['overflow']}px"
+        )
+        assert not facts["unstyled"], (
+            f"{self.name}: markup classes with no stylesheet "
+            f"rule on the page: {sorted(facts['unstyled'])}"
+        )
+        for trigger in facts["triggers"]:
+            assert "every" not in trigger, (
+                f"{self.name}: interval polling trigger {trigger!r}; "
+                "fragments refresh on liveness only"
+            )
+        for target in facts["hxGets"]:
+            assert not target.startswith("/item"), (
+                f"{self.name}: htmx re-fetches the item page {target!r}"
+            )
+
     def controls(self):
         return self.page.evaluate(
             """() => {
@@ -266,6 +360,7 @@ class Page:
 def exercise(page):
     """Click/type every visible control; submit every form."""
     name = page.name
+    page.sanity()
     controls = page.controls()
     for control in controls:
         if not control["visible"]:
@@ -499,6 +594,9 @@ def exercise(page):
             assert len(page.posts) > before, (
                 f"{name}: button {text!r} names an action but posted nothing"
             )
+    assert "/item" not in page.requests, (
+        f"{name}: page polled the item page: {page.requests}"
+    )
     page.check_clean()
 
 

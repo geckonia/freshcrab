@@ -7087,6 +7087,16 @@ fn dump_operator_pages(dir: &std::path::Path) {
             &["Trust &amp; roles", "Releaser decisions"],
         ),
         (
+            "cycle",
+            "/?tab=cycle",
+            200,
+            &[
+                "aria-label=\"System sections\"",
+                "href=\"/?tab=cycle\" aria-current=\"true\"",
+                "aria-label=\"Efficiency metrics\"",
+            ],
+        ),
+        (
             "item-review",
             "/item?kind=review&ref=obs:1",
             200,
@@ -7240,6 +7250,7 @@ fn controls_browser() {
         ("activity-tab", "/?tab=activity"),
         ("system", "/?tab=system"),
         ("releaser", "/?tab=releaser"),
+        ("cycle", "/?tab=cycle"),
         ("item-review", "/item?kind=review&ref=obs:1"),
         ("item-incoming", "/item?kind=incoming&ref=obs:1407906"),
         ("scope", "/scope"),
@@ -7421,6 +7432,17 @@ fn controls_browser() {
         "/item?kind=updater&package=alpha",
         html,
     );
+    // The daemon-unreachable page: no controls, but its
+    // rendered sanity (classes, overflow) is judged like
+    // every other page.
+    let html = freshcrab_ui::unreachable_page(
+        &freshcrab_ui::DaemonUrl::parse("http://127.0.0.1:1").unwrap(),
+        &freshcrab_ui::StateError::Unreachable("connection refused".to_string()),
+        None,
+    )
+    .body;
+    assert!(html.contains("Daemon unreachable"), "{html}");
+    write_page("daemon-unreachable", "/", html);
     // The script assets the pages name, byte-exact so the
     // subresource-integrity hashes judge the served bytes.
     std::fs::write(dir.join("islands.js"), freshcrab_ui::webui::ISLANDS_JS).unwrap();
