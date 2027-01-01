@@ -49,7 +49,6 @@ use geectl::error::{ErrorKind, GeectlError};
 #[cfg(test)]
 use geectl::obs::BuildResults;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 
 mod batch;
 mod dispatch;

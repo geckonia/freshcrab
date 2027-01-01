@@ -1170,10 +1170,29 @@ pub struct IngestReport {
     /// only buys a wasted show/refresh per record.
     pub skipped_out_of_scope: usize,
     /// GitHub, GitLab, Bugwarden, Jira, or Redmine records marked
-    /// terminal because the
-    /// cycle's complete poll did not list them: the ref left the
-    /// server (closed or merged) or the watch.
+    /// terminal by the sweep: absent from the cycle's complete
+    /// poll (the ref left the server or the watch), or a listed
+    /// GitLab record outside the watch scope.
     pub marked_terminal: usize,
+}
+
+/// Why the ingest sweep retires a record: absence from a
+/// complete poll, or a listed GitLab target outside the watch
+/// scope. Carried through the sweep so the log names the
+/// actual reason — a listed record is not "no longer listed".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetirementReason {
+    Absent,
+    OutOfScope,
+}
+
+impl RetirementReason {
+    pub(crate) fn log_phrase(self) -> &'static str {
+        match self {
+            RetirementReason::Absent => "is no longer listed",
+            RetirementReason::OutOfScope => "is outside the watch scope",
+        }
+    }
 }
 
 /// Map a polled submission to its review-record key: the instance
@@ -1300,10 +1319,14 @@ pub(crate) fn item_is_open(item: &SourceItem) -> bool {
 /// names the (forge, alias) pairs that polled completely, and an
 /// absent record is never retired on an incomplete read. The
 /// delivered set holds every keyable polled item before ingest
-/// filters, so a listed-but-skipped item stays open; a GitLab row
-/// with no derivable project path makes its poll truncated. Bugs
-/// become binding-less, triage-only records, retired by the same
-/// sweep. Out-of-scope items are skipped at ingest only and still
+/// filters, so a listed-but-skipped item stays open — except a
+/// listed GitLab item outside the shared watch scope, whose
+/// record retires on that fresh scope evidence (the global
+/// GitLab poll is its only retirement read; it has no by-id
+/// re-check leg). A GitLab row with no derivable project path
+/// makes its poll truncated. Bugs become binding-less,
+/// triage-only records, retired by the same sweep. Other
+/// out-of-scope items are skipped at ingest only and still
 /// count as delivered (bug scope is `Config::watched_bug`); the
 /// scope-retirement split is stated in `docs/review-queue.md`. The
 /// ingest saves the queue.
@@ -1367,11 +1390,20 @@ pub(crate) fn ingest_poll_items_with_vars(
     vars: &dyn Fn(&str) -> bool,
 ) -> Result<IngestReport, ReviewQueueError> {
     let mut report = IngestReport::default();
-    // Watch scopes prepared once per forge: the ingest check
-    // asks per item, never re-scanning the configured lists.
-    let mut scopes: std::collections::HashMap<ForgeKind, crate::config::PreparedWatchScope> =
-        std::collections::HashMap::new();
+    // The acting scope prepared once: watch scopes and the
+    // active queue entries' packages fold here, so the ingest
+    // check asks per item and reads the same bound-work
+    // predicate the acting stage reads.
+    let action_scope =
+        crate::review_queue::PreparedReviewActionScope::new(config, review.store.entries());
     let mut delivered: HashSet<(String, String)> = HashSet::new();
+    // Listed GitLab items the shared watch scope no longer
+    // covers: fresh per-item scope evidence, so their records
+    // retire even when the global poll truncated — absence
+    // needs a complete poll, a listed out-of-scope target does
+    // not. Human-decided and escalated records are spared at
+    // the sweep below, like every scope retirement.
+    let mut listed_out_of_scope: HashSet<(String, String)> = HashSet::new();
     for item in items {
         // The delivered set keys on the polled item, before the
         // ingest-side filters: the poll listed the ref, so an
@@ -1396,11 +1428,25 @@ pub(crate) fn ingest_poll_items_with_vars(
         // configured `jira_projects` list admits it. The poll
         // reads the same rule through `scope_for_forge`, so the
         // two halves cannot disagree about a forge's scope.
-        let in_scope = scopes
-            .entry(item.forge)
-            .or_insert_with(|| config.prepare_scope(item.forge))
-            .admits_target(&item.target);
+        // Repository forges also count bound work
+        // (`admits_bound_target`, the acting scope's predicate):
+        // a pending or in-progress entry binding the package is
+        // involvement, so a listed target the acting stage
+        // would process is admitted and refreshed here instead
+        // of retiring below on the scope evidence.
+        let scope = &action_scope.scopes[&item.forge];
+        let in_scope = match item.forge {
+            ForgeKind::Obs | ForgeKind::Gitea | ForgeKind::GitLab => {
+                scope.admits_bound_target(&item.target, &action_scope.active_packages[&item.forge])
+            }
+            _ => scope.admits_target(&item.target),
+        };
         if !in_scope {
+            if item.forge == ForgeKind::GitLab
+                && let Some((instance, reference, _)) = &key
+            {
+                listed_out_of_scope.insert((instance.clone(), identity_reference(reference)));
+            }
             report.skipped_out_of_scope += 1;
             eprintln!(
                 "ingest: {} targets {} which is outside the watch scope; skipped",
@@ -1447,6 +1493,11 @@ pub(crate) fn ingest_poll_items_with_vars(
             .and_then(|url| descriptors.get(&(item.forge, url.clone())));
         record.credential_ref =
             credential_ref_for(item.forge.as_str(), &instance, descriptor, vars);
+        // The polled target rides on the record: scope
+        // judges it while the record has no binding or
+        // snapshot — tracker records never gain either, and
+        // Bugzilla/Redmine references name only an id.
+        record.ingest_target = item.target.clone();
         // The Bugzilla status rides on the record beside the queue
         // status: a triage queue that cannot show whether a bug is
         // UNCONFIRMED or IN_PROGRESS cannot triage. Only bugs
@@ -1519,55 +1570,82 @@ pub(crate) fn ingest_poll_items_with_vars(
         }
     }
     // The terminal sweep: a GitHub, GitLab, Bugwarden, Jira, or
-    // Redmine record a
-    // complete poll did not list left the server or the poll-level watch.
-    // The delivered set keys on (instance, reference), the record
-    // key, and holds every polled item the ingest can key,
-    // including ones the ingest-side filters skipped, so a GitLab
-    // rename retires the old-path record while the new-path one
-    // upserts above, and a listed-but-excluded item never retires
-    // its record. The split across the three legs is stated once
-    // in `docs/review-queue.md` (Scope retirement). A GitLab row with
-    // no derivable project path has
-    // no key; its poll reports truncated, so the forge is absent
-    // from `complete_polls` and the sweep skips it.
-    let missing: Vec<(String, String)> = review
+    // Redmine record a complete poll did not list left the
+    // server or the poll-level watch. The delivered set keys on
+    // (instance, reference), the record key, and holds every
+    // polled item the ingest can key, including ones the
+    // ingest-side filters skipped, so a GitLab rename retires
+    // the old-path record while the new-path one upserts above,
+    // and a listed-but-excluded item never retires its record —
+    // except a listed GitLab item outside the shared watch
+    // scope (`listed_out_of_scope`): GitLab polls globally and
+    // has no by-id re-check leg, so without this leg a narrowed
+    // scope would strand its record open forever, unlike
+    // OBS/Gitea (re-check) and Bugzilla (by-id re-check). The
+    // split across the three legs is stated once in
+    // `docs/review-queue.md` (Scope retirement). A GitLab row
+    // with no derivable project path has no key; its poll
+    // reports truncated, so the forge is absent from
+    // `complete_polls` and the absence sweep skips it.
+    let missing: Vec<(String, String, RetirementReason)> = review
         .entries()
         .iter()
         .filter_map(|record| {
             if record.status == "terminal" {
                 return None;
             }
-            // A human-decided record is never swept: the decision
-            // is final, and `record_human_decision` already
-            // terminalizes it — the sweep filter itself must never
-            // retire one on a false absence. Defense in depth.
-            if record.human_decision.is_some() {
+            // A human-decided or escalated record is never
+            // swept: the decision is final (`record_human_decision`
+            // already terminalizes it) and an escalation is the
+            // human surface — neither retires on absence or on
+            // scope narrowing alone, the same protection the
+            // OBS/Gitea re-check applies. Only fresh server state
+            // showing the ref closed or gone retires one.
+            if record.human_decision.is_some() || record.escalation_reason.is_some() {
                 return None;
             }
             let forge = match ForgeKind::from_str(record.backend.as_str()) {
                 Ok(forge) if forge.is_swept_on_absence() => forge,
                 _ => return None,
             };
+            let key = (
+                record.instance.clone(),
+                identity_reference(&record.reference),
+            );
+            // A listed out-of-scope GitLab record retires on
+            // the fresh scope evidence alone, complete poll or
+            // not; every other retirement here is absence from
+            // a complete poll.
+            if forge == ForgeKind::GitLab && listed_out_of_scope.contains(&key) {
+                return Some((
+                    record.instance.clone(),
+                    record.reference.clone(),
+                    RetirementReason::OutOfScope,
+                ));
+            }
             if !complete_polls
                 .iter()
                 .any(|(poll_forge, instance)| *poll_forge == forge && instance == &record.instance)
             {
                 return None;
             }
-            if delivered.contains(&(
-                record.instance.clone(),
-                identity_reference(&record.reference),
-            )) {
+            if delivered.contains(&key) {
                 return None;
             }
-            Some((record.instance.clone(), record.reference.clone()))
+            Some((
+                record.instance.clone(),
+                record.reference.clone(),
+                RetirementReason::Absent,
+            ))
         })
         .collect();
-    for (instance, reference) in missing {
+    for (instance, reference, reason) in missing {
         if review.mark_terminal(&instance, &reference) {
             report.marked_terminal += 1;
-            eprintln!("ingest: {reference} on {instance} is no longer listed: marked terminal");
+            eprintln!(
+                "ingest: {reference} on {instance} {}: marked terminal",
+                reason.log_phrase()
+            );
         }
     }
     review.save(dry_run)?;
@@ -1878,11 +1956,11 @@ impl PollState {
 /// project keys are not folded in here: a bare key never equals a
 /// `project/package` or `owner/repo` target, so folding them in
 /// would narrow the shared scope to Jira keys only and silently
-/// drop every non-Jira poll item on the broad default. Jira polls
-/// in a scope of just its keys (`scope_for_forge`).
+/// drop every non-Jira poll item. Jira polls in a scope of just
+/// its keys (`scope_for_forge`).
 /// Bare package names are updater entries, not repositories, so
 /// they name no repository here — but a list of only bare names
-/// is not the broad default: it admits no repository target, and
+/// is not the broad opt-in: it admits no repository target, and
 /// `scope_for_forge` reads that distinction for the OBS/Gitea
 /// arms. The ingest filter still applies the exact predicate,
 /// exclusions included, which the scope's exact match cannot
@@ -1906,33 +1984,50 @@ pub(crate) fn watch_scope(config: &Config) -> PollScope {
 /// through `Config::admits_target`: Bugwarden polls in the broad
 /// scope — its quicksearch vocabulary (`product/component`) never
 /// matches the package list, so the list must never filter bugs.
-/// Jira polls in a scope of just its configured project keys —
-/// the shared scope would admit no Jira issue (a bare key never
-/// equals a `project/package` target), and folding the keys into
-/// the shared scope would narrow it to Jira keys only. Every
-/// other forge polls in the shared watch scope. One Shared
-/// refinement: on the OBS/Gitea arms the scope names only the
+/// GitHub polls its configured repos only, so it polls in the
+/// broad scope over that configured list. GitLab has no
+/// configured project list: it polls the instance-wide open
+/// list (`scope=all`) in the shared scope and ingest admits
+/// the shared watch scope plus bound work — on an empty
+/// `packages` list without the broad opt-in that admits only
+/// targets a pending or in-progress entry binds, and the poll
+/// is the retirement read that retires listed out-of-scope
+/// records (and, when complete, absent ones). Jira polls in
+/// a scope of just its configured project keys — the shared
+/// scope would admit no Jira issue (a bare key never equals a
+/// `project/package` target), and folding the keys into the
+/// shared scope would narrow it to Jira keys only. The OBS/Gitea
+/// arms poll in the shared watch scope, naming only the
 /// qualified entries that can admit a target there
 /// (`Config::qualified_entries_for`) — a bare-only list, every
 /// qualified entry excluded, a nested GitLab path, or an
 /// OBS-only colon entry on the Gitea arm admits nothing, and
-/// the poll searches nothing instead of reading as the broad
-/// default and global-searching every cycle for rows ingest
-/// drops. Known OBS/Gitea records still re-check by id in
-/// review discovery, so no record strands. The swept forges
-/// (GitHub, GitLab) keep the shared scope unnarrowed: their
-/// poll listing is the retirement and retention read for
-/// records already stored, and a listed-but-excluded row
-/// never retires its record, whatever admission now says.
+/// the poll searches nothing instead of global-searching every
+/// cycle for rows ingest drops. An empty `packages` list polls
+/// globally only on the explicit broad opt-in
+/// (`watch_all_packages: true`); without it the scope is the
+/// involvement scope and the OBS/Gitea poll searches nothing —
+/// maintained targets arrive through the incoming poll and
+/// queued repositories through review discovery. Known
+/// OBS/Gitea records still re-check by id in review discovery,
+/// so no record strands.
 pub(crate) fn scope_for_forge(config: &Config, shared: &PollScope, forge: ForgeKind) -> PollScope {
     match config.forge_scope(forge) {
         ForgeScope::ExclusionsOnly | ForgeScope::ExclusionsOnlyWholeName => PollScope::default(),
         ForgeScope::Listed(projects) => PollScope::listed(projects),
         ForgeScope::Shared if matches!(forge, ForgeKind::Obs | ForgeKind::Gitea) => {
             if config.packages.is_empty() {
-                // The broad default: exclusions filter at
-                // ingest, the global search lists.
-                return shared.clone();
+                if config.watch_all_packages {
+                    // The explicit broad opt-in: exclusions
+                    // filter at ingest, the global search lists.
+                    return shared.clone();
+                }
+                // The involvement scope: no global search.
+                // The incoming poll escalates what the acting
+                // login owns; review discovery searches the
+                // queued repositories and re-checks known
+                // records by id.
+                return PollScope::admit_none(shared.limit);
             }
             let repositories: Vec<String> = config
                 .qualified_entries_for(forge)

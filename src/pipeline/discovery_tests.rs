@@ -195,7 +195,10 @@ fn empty_cli_membership_neither_broadens_dispatch_nor_consumes_immediate_checks(
             &[],
         )
         .unwrap();
-        assert_eq!(discovery.maintained, Some(BTreeSet::new()));
+        assert_eq!(
+            discovery.maintained,
+            crate::queue::OwnedEntryMembership::Explicit(BTreeSet::new())
+        );
         assert!(discovery.entries.is_empty());
         assert_eq!(queue.update_checks[0].outcome, Outcome::Pending);
     }
@@ -338,7 +341,10 @@ fn leap_only_empty_packages_spends_no_factory_scope_reads() {
             &[],
         )
         .unwrap();
-        assert_eq!(discovery.maintained, None);
+        assert_eq!(
+            discovery.maintained,
+            crate::queue::OwnedEntryMembership::Unbounded
+        );
         assert_eq!(discovery.entries.len(), 1);
         assert!(queue.entries()[0].embargoed);
         let reads: Vec<String> = fake.gets().into_iter().chain(fake.authed_gets()).collect();
@@ -2317,7 +2323,10 @@ fn update_check_rechecks_scope_after_restart_and_shares_scheduled_discovery() {
         );
         assert!(result.is_ok(), "{case}: {:?}", result.err());
         if case == "no-gitea-client" {
-            assert_eq!(result.as_ref().unwrap().maintained, Some(BTreeSet::new()));
+            assert_eq!(
+                result.as_ref().unwrap().maintained,
+                crate::queue::OwnedEntryMembership::Maintained(BTreeSet::new())
+            );
         }
         if case == "no-stable" {
             let coverage = result.unwrap().coverage;

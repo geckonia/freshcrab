@@ -176,6 +176,12 @@ pub struct StageStats {
     /// cycle's. Internal bookkeeping, not served.
     #[serde(skip)]
     pub last_cycle: u64,
+    /// Store-wide sequence of the most recent observation:
+    /// stage completion order within a run, where the
+    /// wall-clock second cannot order stages that finish
+    /// together. Internal bookkeeping, not served.
+    #[serde(skip)]
+    pub last_seq: u64,
 }
 
 impl StageStats {
@@ -184,7 +190,7 @@ impl StageStats {
         self.total_ms.checked_div(self.count).unwrap_or(0)
     }
 
-    fn record(&mut self, duration_ms: u64, at_unix: u64, cycle: u64, in_cycle: bool) {
+    fn record(&mut self, duration_ms: u64, at_unix: u64, cycle: u64, in_cycle: bool, seq: u64) {
         // Saturate, never wrap: a wrapped total would deflate the
         // average of every run recorded so far.
         self.count = self.count.saturating_add(1);
@@ -201,6 +207,7 @@ impl StageStats {
         self.last_ms = duration_ms;
         self.last_unix = at_unix;
         self.last_cycle = cycle;
+        self.last_seq = seq;
     }
 }
 
@@ -234,6 +241,9 @@ impl MetricsSnapshot {
 #[derive(Debug, Default)]
 struct MetricsInner {
     stages: BTreeMap<String, StageStats>,
+    /// Observations recorded so far: the sequence each stage's
+    /// `last_seq` reads, so completion order is exact.
+    seq: u64,
     /// Sum over collected completions; `None` until one reports.
     rpmcrab: Option<RpmcrabMetricsDto>,
     cycle: u64,
@@ -258,6 +268,7 @@ impl Metrics {
         Metrics {
             inner: Mutex::new(MetricsInner {
                 stages: BTreeMap::new(),
+                seq: 0,
                 rpmcrab: None,
                 cycle: 0,
                 started_unix: now,
@@ -291,11 +302,14 @@ impl Metrics {
         // reclaim timer) belong to no cycle and never enter a summary.
         let in_cycle = inner.cycle_started.is_some();
         let cycle = inner.cycle;
+        inner.seq = inner.seq.saturating_add(1);
+        let seq = inner.seq;
         inner.stages.entry(stage.to_string()).or_default().record(
             duration_ms,
             at_unix,
             cycle,
             in_cycle,
+            seq,
         );
     }
 

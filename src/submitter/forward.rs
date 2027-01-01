@@ -2576,8 +2576,8 @@ pub(crate) fn all_forward_candidates(
 /// Each fact is about a bare name — non-empty, no slash —
 /// because the bound package a forward resolves through is a
 /// bare package name: an empty or slash-containing name is
-/// never eligible, the same shape `repository_in_scope`
-/// refuses for a bound package.
+/// never eligible, the same shape
+/// `bound_repository_in_scope` refuses for a bound package.
 pub(crate) struct ForwardMembershipFacts {
     /// Some member name is bare and unexcluded.
     pub(crate) has_bare_unexcluded_member: bool,
@@ -2626,17 +2626,18 @@ pub(crate) fn unresolved_forward_eligible_any(
     membership: Option<&std::collections::BTreeSet<String>>,
 ) -> bool {
     // A name is eligible when the prepared scope admits the
-    // target with it as the bound package
-    // (`repository_in_scope(target, Some(name))`): the target
-    // names an unexcluded package, the name is bare and
-    // unexcluded, and the package list is empty, names the
-    // target, or names the name. Decided from the prepared
-    // facts: a bare configured package is named by the list
-    // itself, so with no membership a bare unexcluded
-    // configured package is eligible whatever the list names
-    // besides; with a membership, a list that is empty or
-    // names the target admits any bare unexcluded member,
-    // and any other list admits only a member it names.
+    // target with it as the bound package, judged by
+    // `bound_repository_in_scope(target, Some(name))`: the
+    // target names an unexcluded package, the name is bare
+    // and unexcluded, and the package list is empty, names
+    // the target, or names the name. Decided from the
+    // prepared facts: a bare configured package is named
+    // by the list itself, so with no membership a bare
+    // unexcluded configured package is eligible whatever
+    // the list names besides; with a membership, a list
+    // that is empty or names the target admits any bare
+    // unexcluded member, and any other list admits only a
+    // member it names.
     scope.repository_target_admissible(target)
         && match membership {
             None => {
@@ -2850,7 +2851,7 @@ pub(crate) fn run_forward_evaluations(
         let target = format!("{}/{}", candidate.devel_project, candidate.package);
         let eligible = |name: &str| {
             membership.is_none_or(|names| names.contains(name))
-                && scope.repository_in_scope(&target, Some(name))
+                && scope.bound_repository_in_scope(&target, Some(name))
         };
         // A missing client or failed lookup cannot rule out an in-scope alias.
         let hold_unresolved = |record: &mut ReviewRecord| {

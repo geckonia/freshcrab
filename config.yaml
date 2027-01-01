@@ -1,9 +1,12 @@
 # freshcrab configuration.
 #
-# Defaults: with an empty `packages` list the poll watches only the
-# packages the acting user maintains on OBS (direct or through a
-# group), except the exclusions. Set `watch_all_packages: true` to
-# watch all of Factory except the exclusions.
+# Defaults: with an empty `packages` list the scope is everything
+# the acting user is involved in — packages they maintain on OBS
+# (direct or through a group), the incoming/review/declined
+# queues, queued work, and the configured forge lists — except
+# the exclusions. It is never all of Factory by default. Set
+# `watch_all_packages: true` to explicitly watch all of Factory
+# except the exclusions.
 # To watch only a specific set, list packages under `packages`.
 
 # Distributions to watch. Several targets run together (Factory
@@ -31,14 +34,17 @@ targets:
 #leap_cves:
 #  - curl:CVE-2026-12345
 
-# Packages to monitor. Empty = only the packages the acting user maintains
-# (unless watch_all_packages is true). Listing packages watches exactly
-# those; --packages on the command line overrides this list for one run.
+# Packages to monitor. Empty = the involvement scope above
+# (unless watch_all_packages is true). Listing packages watches
+# exactly those; --packages on the command line overrides this
+# list for one run.
 packages:
 
-# Watch all of Factory (except exclusions) instead of only the acting
-# user's maintained packages. Only matters while `packages` is empty;
-# a full sweep takes a while, so start with it off.
+# Watch all of Factory (except exclusions): the explicit broad
+# opt-in for the update poll, queue ingestion, and review
+# discovery alike. Only matters while `packages` is empty, and
+# needs a factory target; a full sweep takes a while, so start
+# with it off.
 watch_all_packages: false
 
 # Packages that are never auto-updated (hand-maintained or special).
@@ -195,7 +201,9 @@ review_accept_stage: false
 review_follow_up_stage: false
 
 # The incoming poll: each run reads everything the acting
-# login owns — the OBS incoming-request queue (own declined,
+# login owns, before update discovery, so the owned queue
+# populates promptly and never waits behind the
+# maintained-scope crawl — the OBS incoming-request queue (own declined,
 # new requests targeting maintained projects/packages,
 # review-requested) and its comment/request/review
 # notifications, and the GitHub authored, changes-requested,

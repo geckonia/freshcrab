@@ -4,6 +4,7 @@ use crate::http::{FakeHttpClient, HttpClient, HttpError};
 use crate::live_executor::StubInspector;
 use crate::notify::{Notifier, NotifyEvent};
 use crate::obs_gateway::{FakeObsGateway, ObsGateway};
+use crate::queue::EntryMembership;
 use crate::queue::HandoffProgress;
 use crate::queue::{
     DedupChecks, HandoffDecision, PendingFiling, QueueEntry, SpawnRecord, UpdateKind,
@@ -771,7 +772,7 @@ fn renamed_fix_requires_a_current_unique_mapping_on_the_review_instance() {
     let eligible = |queue: &Queue, gateway: &FakeObsGateway, cfg: &Config, names: &[&str]| {
         let members = names.iter().map(|name| name.to_string()).collect();
         Dispatcher::new(&worker, cfg, &live, false, &gate)
-            .with_membership(Some(&members), gateway)
+            .with_membership(EntryMembership::Maintained(&members), gateway)
             .in_scope(queue, queue.find_for("bar", "default").unwrap())
     };
     let mut gateway = FakeObsGateway::new();
@@ -859,7 +860,7 @@ fn dispatch_rechecks_scope_without_dropping_queued_work() {
     cfg.exclusions.clear();
     assert_eq!(
         Dispatcher::new(&worker, &cfg, &dry, false, &gate)
-            .with_membership(Some(&Default::default()), &gateway)
+            .with_membership(EntryMembership::Maintained(&Default::default()), &gateway)
             .dispatch(&mut queue, None)
             .unwrap()
             .dispatched,

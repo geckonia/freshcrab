@@ -497,7 +497,7 @@ pub struct Dispatcher<'a> {
     /// The review index for entry-scope lookups, prepared
     /// from the first queue this run scans.
     pub(crate) entry_reviews: std::cell::RefCell<Option<crate::queue::ReviewIndex>>,
-    pub(crate) membership: Option<&'a BTreeSet<String>>,
+    pub(crate) membership: crate::queue::EntryMembership<'a>,
     pub(crate) scope_gateway: Option<&'a dyn ObsGateway>,
     pub(crate) worker: &'a dyn WorkerRunner,
     pub(crate) config: &'a Config,
@@ -1544,7 +1544,7 @@ impl<'a> Dispatcher<'a> {
         Dispatcher {
             entry_scope: PreparedEntryScope::new(config),
             entry_reviews: std::cell::RefCell::new(None),
-            membership: None,
+            membership: crate::queue::EntryMembership::Unbounded,
             scope_gateway: None,
             worker,
             config,
@@ -1559,7 +1559,7 @@ impl<'a> Dispatcher<'a> {
 
     pub(crate) fn with_membership(
         mut self,
-        packages: Option<&'a BTreeSet<String>>,
+        packages: crate::queue::EntryMembership<'a>,
         gateway: &'a dyn ObsGateway,
     ) -> Self {
         self.membership = packages;

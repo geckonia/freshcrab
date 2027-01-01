@@ -2202,6 +2202,61 @@ mod tests {
     }
 
     #[test]
+    fn incoming_bucket_populates_the_whole_owned_queue() {
+        // The ground-truth shape: six incoming requests
+        // targeting maintained projects, two own declined,
+        // no review-requested, with out-of-scope notification
+        // noise beside them. One poll escalates every incoming
+        // request and nothing else — the queue the operator
+        // sees is the owned set, not a wider sweep.
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, _http) = open_queue();
+        let incoming: Vec<Request> = (101..=106)
+            .map(|id| request(id, "bob", "new", "bob"))
+            .collect();
+        let declined: Vec<Request> = (201..=202)
+            .map(|id| request(id, "alice", "declined", "carol"))
+            .collect();
+        let mut source = FakeSource::new(buckets(declined, incoming, Vec::new()));
+        // Out-of-scope noise beside the owned set: an own
+        // comment, a terminal-good state change, and the
+        // notification copy of a declined bucket request. None
+        // escalates — the queue composition stays 6+2+0.
+        let mut own_comment = notification(301, "comment_for_request", "alice", Some(101));
+        own_comment.comment = Some("looking at it".to_string());
+        let mut accepted = notification(302, "request_statechange", "carol", Some(401));
+        accepted.state = Some("accepted".to_string());
+        let mut decline_copy = notification(303, "request_statechange", "carol", Some(201));
+        decline_copy.state = Some("declined".to_string());
+        decline_copy.when = Some("2026-12-30T09:00:00".to_string());
+        source.notifications = vec![own_comment, accepted, decline_copy];
+        let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_000).expect("poll runs");
+        let incoming_refs: Vec<&str> = report
+            .new_escalations
+            .iter()
+            .filter(|escalation| escalation.kind == "incoming")
+            .map(|escalation| escalation.reference.as_str())
+            .collect();
+        assert_eq!(
+            incoming_refs,
+            vec![
+                "obs:101", "obs:102", "obs:103", "obs:104", "obs:105", "obs:106"
+            ],
+            "{report:?}"
+        );
+        assert_eq!(
+            report
+                .new_escalations
+                .iter()
+                .filter(|escalation| escalation.kind == "own-declined")
+                .count(),
+            2,
+            "{report:?}"
+        );
+        assert_eq!(queue.incoming_poll_state().escalations.len(), 8);
+    }
+
+    #[test]
     fn declined_review_requested_and_own_sr_comment_all_escalate() {
         let _ = crate::error::take_auth_rejection();
         let (_path, mut queue, _http) = open_queue();

@@ -887,23 +887,39 @@ pub struct FixWorkRouteReport {
     pub skipped: usize,
 }
 
-/// Whether the stamp key re-validates: true for Gitea (binding
-/// covers the key), for OBS only when held inputs re-derive the
-/// recorded key; no inputs, a differing key, or another backend
+/// Whether the stamp key re-validates: for the forge
+/// pull-request backends (Gitea, GitHub, GitLab) the shared
+/// forge binding check (`autonomous::forge_stamp_bound`)
+/// over the stored snapshot's review head — a grade bound
+/// to a pinned commit never routes or selects once a known
+/// head differs from the pin, including a first observed
+/// head learned after grading; for OBS only when held
+/// inputs re-derive the recorded key. No snapshot, no
+/// inputs, a differing key, or another backend defers.
+/// The caller decodes the stored snapshot once for its own
+/// reads (the package in `route_hotfix_fix_work`, the package
+/// and target in `routed_grade_target`) and passes it borrowed
+/// here, so no path clones and deserializes the full stored
+/// value — action diffs and file lists included — twice.
+/// `None` (no stored snapshot, or one that does not parse)
 /// defers.
-pub(crate) fn stamp_key_revalidates(record: &ReviewRecord) -> bool {
-    if record.backend == "gitea" {
-        return true;
+pub(crate) fn stamp_key_revalidates(
+    record: &ReviewRecord,
+    snapshot: Option<&SignalSnapshot>,
+) -> bool {
+    if matches!(record.backend.as_str(), "gitea" | "github" | "gitlab") {
+        let Some(snapshot) = snapshot else {
+            return false;
+        };
+        return super::autonomous::forge_stamp_bound(
+            record,
+            snapshot.review.head_commit.as_deref(),
+        );
     }
     if record.backend != "obs" {
         return false;
     }
-    let Some(inputs) = record
-        .signal_snapshot
-        .as_ref()
-        .and_then(|stored| serde_json::from_value::<SignalSnapshot>(stored.clone()).ok())
-        .and_then(|snapshot| snapshot.stamp_inputs)
-    else {
+    let Some(inputs) = snapshot.and_then(|snapshot| snapshot.stamp_inputs.as_ref()) else {
         return false;
     };
     let Some(key) = &record.stamp_key else {
@@ -1062,11 +1078,18 @@ pub fn route_hotfix_fix_work(
                 report.deferred += 1;
                 return None;
             }
-            let package = record
+            // Decode the stored snapshot once: the package read
+            // here and the stamp re-validation below both read
+            // it, and the borrowed snapshot passes into the
+            // validation instead of a second clone+deserialize
+            // of the full action diffs and file lists.
+            let snapshot = record
                 .signal_snapshot
                 .as_ref()
-                .and_then(|stored| serde_json::from_value::<SignalSnapshot>(stored.clone()).ok())
-                .map(|snapshot| snapshot.package.package)
+                .and_then(|stored| serde_json::from_value::<SignalSnapshot>(stored.clone()).ok());
+            let package = snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.package.package.clone())
                 .filter(|package| !package.is_empty());
             let Some(package) = package else {
                 report.deferred += 1;
@@ -1079,7 +1102,7 @@ pub fn route_hotfix_fix_work(
             // held inputs, or a key that differs, defers — the
             // grade is re-derived by a re-grade, never routed
             // stale.
-            if !stamp_key_revalidates(record) {
+            if !stamp_key_revalidates(record, snapshot.as_ref()) {
                 report.deferred += 1;
                 return None;
             }

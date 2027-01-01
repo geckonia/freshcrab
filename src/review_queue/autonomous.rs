@@ -82,35 +82,49 @@ fn ocr_stamp_bound(record: &ReviewRecord, snapshot: &SignalSnapshot) -> bool {
             ) == key
         }
         "gitea" | "github" | "gitlab" => {
-            let Some(binding) = &record.binding else {
-                return false;
-            };
-            let Some(source_commit) = binding
-                .source_commit
-                .as_deref()
-                .filter(|commit| !commit.is_empty())
-            else {
-                return false;
-            };
-            if binding.target_repository.is_empty() {
-                return false;
-            }
-            if !record.head.is_empty() && record.head != source_commit {
-                return false;
-            }
-            if let Some(head_commit) = snapshot
-                .review
-                .head_commit
-                .as_deref()
-                .filter(|commit| !commit.is_empty())
-                && head_commit != source_commit
-            {
-                return false;
-            }
-            true
+            forge_stamp_bound(record, snapshot.review.head_commit.as_deref())
         }
         _ => false,
     }
+}
+
+/// Whether a forge record's stamp binds to its pinned
+/// binding: the stamp must be a sha256 key, the binding must
+/// pin the source commit and name a target repository, and
+/// every known head — the record's stored head and the
+/// snapshot's review head — must agree with that pin. An
+/// unknown head proves nothing either way; a first observed
+/// head differing from the pin unbinds the grade, which was
+/// read at the pinned commit. The one forge check: the
+/// autonomous gate and grade routing/selection
+/// (`stamp_key_revalidates`) both read it, so no surface
+/// accepts a grade another refuses.
+pub(super) fn forge_stamp_bound(record: &ReviewRecord, review_head: Option<&str>) -> bool {
+    if !record.stamp_key.as_deref().is_some_and(is_stamp_key) {
+        return false;
+    }
+    let Some(binding) = &record.binding else {
+        return false;
+    };
+    let Some(source_commit) = binding
+        .source_commit
+        .as_deref()
+        .filter(|commit| !commit.is_empty())
+    else {
+        return false;
+    };
+    if binding.target_repository.is_empty() {
+        return false;
+    }
+    if !record.head.is_empty() && record.head != source_commit {
+        return false;
+    }
+    if let Some(head_commit) = review_head.filter(|commit| !commit.is_empty())
+        && head_commit != source_commit
+    {
+        return false;
+    }
+    true
 }
 
 /// The OCR state of a record, judged like the build lane:

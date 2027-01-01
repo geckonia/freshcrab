@@ -623,18 +623,25 @@ pub(crate) fn prepared_scopes(
 
 /// True when a submission is in the watch scope: its target
 /// repository is watched (qualified: the whole `project/package`
-/// or `owner/repo`, never a bare package name), or it targets a
-/// queued package's Factory target or devel repository
-/// (`queued_repositories`), or it is one of freshcrab's own
-/// filings (by filing instance and filing id). The maintenance
-/// and pool exclusions always win. `instance_url` is the URL
-/// of the instance being scanned: an own filing matches only
-/// on the instance it was filed to.
+/// or `owner/repo`, never a bare package name), or it is bound
+/// work — a pending or in-progress queue entry binding the
+/// target's package under an empty `packages` list or a bare
+/// package selector, the same predicate ingest admission and
+/// the acting stage read (`admits_bound_target`), so a target
+/// outside the queued Factory/devel pair that ingest admitted
+/// never retires here — or it targets a queued package's
+/// Factory target or devel repository (`queued_repositories`),
+/// or it is one of freshcrab's own filings (by filing
+/// instance and filing id). The maintenance and pool
+/// exclusions always win, and the bound-work leg preserves
+/// the package exclusions. `instance_url` is the URL of the
+/// instance being scanned: an own filing matches only on the
+/// instance it was filed to.
 pub(crate) fn in_scope(
     target_repository: &str,
     target_branch: &Option<String>,
     reference: &PullRequestRef,
-    scopes: &std::collections::HashMap<ForgeKind, PreparedWatchScope>,
+    action_scope: &PreparedReviewActionScope,
     own_filings: &OwnFilingIdentities,
     instance_url: &str,
     queued_repositories: &BTreeSet<String>,
@@ -649,7 +656,9 @@ pub(crate) fn in_scope(
         PullRequestRef::Obs(_) => ForgeKind::Obs,
         PullRequestRef::Gitea { .. } => ForgeKind::Gitea,
     };
-    if scopes[&forge].admits_target(target_repository) {
+    if action_scope.scopes[&forge]
+        .admits_bound_target(target_repository, &action_scope.active_packages[&forge])
+    {
         return true;
     }
     if queued_repositories.contains(target_repository) {
@@ -764,7 +773,7 @@ pub(crate) fn obs_watched_action_endpoints(
     source: &dyn PullRequestSource,
     id: u64,
     reference: &PullRequestRef,
-    scopes: &std::collections::HashMap<ForgeKind, PreparedWatchScope>,
+    action_scope: &PreparedReviewActionScope,
     own_filings: &OwnFilingIdentities,
     instance_url: &str,
     queued_repositories: &BTreeSet<String>,
@@ -785,7 +794,7 @@ pub(crate) fn obs_watched_action_endpoints(
                 target_repository,
                 &None,
                 reference,
-                scopes,
+                action_scope,
                 own_filings,
                 instance_url,
                 queued_repositories,
@@ -793,13 +802,35 @@ pub(crate) fn obs_watched_action_endpoints(
         }))
 }
 
-/// The target repository and number a record's reference
-/// itself names: `github:owner/repo#7`, `gitea:owner/repo#7`,
-/// `gitlab:group/sub/project!7`. Ingest builds the reference
-/// from the polled target, so it names the target before any
-/// binding or snapshot exists. OBS, Bugzilla, Jira, and
-/// Redmine references name no target repository.
+/// The target and number a record's reference itself
+/// names: `github:owner/repo#7`, `gitea:owner/repo#7`,
+/// `gitlab:group/sub/project!7`, and `jira:FACTORY-7`, whose
+/// key names its project — the target `jira_projects`
+/// judges. Ingest builds the reference from the polled
+/// target, so it names the target before any binding or
+/// snapshot exists. OBS, Bugzilla, and Redmine references
+/// name no target; their records carry the polled target
+/// in `ingest_target` instead.
 pub(crate) fn reference_target_number(record: &ReviewRecord) -> Option<(String, u64)> {
+    if record.backend == "jira" {
+        // `<PROJECT>-<digits>`: the project key is
+        // alphanumeric and starts with a letter, like the
+        // browse-link parse; anything else names no target
+        // and fails closed, never a guessed project.
+        let key = record.reference.strip_prefix("jira:")?;
+        let (project, number) = key.split_once('-')?;
+        if project.is_empty()
+            || !project
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+            || !project.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return None;
+        }
+        let number: u64 = number.parse().ok()?;
+        return (number != 0).then(|| (project.to_string(), number));
+    }
     let (prefix, separator) = match record.backend.as_str() {
         "github" => ("github:", '#'),
         "gitea" => ("gitea:", '#'),
@@ -825,6 +856,9 @@ pub(crate) fn reference_target_number(record: &ReviewRecord) -> Option<(String, 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PreparedReviewActionScope {
     pub(crate) scopes: std::collections::HashMap<ForgeKind, PreparedWatchScope>,
+    /// GitHub involvement by configuration, per host: the
+    /// shared preparation the routed-entry scope reads too.
+    pub(crate) github_scope: crate::config::PreparedGitHubScope,
     /// Packages a pending or in-progress entry binds, per
     /// forge identity rule: a bare package selector admits
     /// only with such an entry.
@@ -838,6 +872,7 @@ impl PreparedReviewActionScope {
                 .into_iter()
                 .map(|forge| (forge, config.prepare_scope(forge)))
                 .collect(),
+            github_scope: crate::config::PreparedGitHubScope::new(config),
             active_packages: ForgeKind::ALL
                 .into_iter()
                 .map(|forge| {
@@ -911,23 +946,37 @@ impl PreparedReviewActionScope {
             targets.push(owned);
         }
         if targets.is_empty() {
-            // Pre-binding: daemon ingest creates GitHub/GitLab/
-            // Gitea records with no binding and no snapshot, and
-            // the binding is first written by the refresh this
-            // scope gates — judging only binding/snapshot targets
-            // starves every unbound record under a non-empty
-            // packages list. The reference itself names the
-            // target ingest polled, so scope judges that. A
-            // bound record never reaches here: its binding and
-            // snapshot targets above win over the reference.
+            // Pre-binding: daemon ingest creates records with
+            // no binding and no snapshot (tracker records never
+            // gain either), and the binding is first written
+            // by the refresh this scope gates — judging only
+            // binding/snapshot targets starves every unbound
+            // record under a non-empty packages list. The
+            // reference itself names the target ingest polled
+            // on GitHub/GitLab/Gitea/Jira, so scope judges
+            // that. A bound record never reaches here: its
+            // binding and snapshot targets above win over the
+            // reference.
             if let Some((target, _)) = reference_target_number(record) {
                 targets.push(target);
+            } else if !record.ingest_target.is_empty() {
+                // The reference names no target (OBS,
+                // Bugzilla, Redmine): the target the poll
+                // named at ingest, retained on the record,
+                // is judged instead — a tracker record
+                // never gains a binding or snapshot, so
+                // without it tracker eligibility would fall
+                // through to the OBS broad flag below
+                // instead of its own project/exclusion rule.
+                targets.push(record.ingest_target.clone());
             }
         }
         if targets.is_empty() {
-            // No target to check against exclusions; only an
-            // explicit package list excludes an unknown target.
-            return self.scopes[&ForgeKind::Obs].packages_empty();
+            // No target to check against exclusions; only the
+            // explicit broad opt-in admits an unknown target.
+            // The involvement scope fails closed: a record
+            // with no readable target names no involvement.
+            return self.scopes[&ForgeKind::Obs].broad();
         }
         let target_branch = snapshot.and_then(|snapshot| snapshot.target_branch);
         if is_pool_target(&target_branch) {
@@ -939,7 +988,7 @@ impl PreparedReviewActionScope {
                 return false;
             }
             match record.backend.as_str() {
-                "bugzilla" => return self.scopes[&ForgeKind::Bugwarden].watched_bug(target),
+                "bugwarden" => return self.scopes[&ForgeKind::Bugwarden].watched_bug(target),
                 "jira" => return self.scopes[&ForgeKind::Jira].admits_target(target),
                 "redmine" => return self.scopes[&ForgeKind::Redmine].admits_target(target),
                 _ => {}
@@ -950,13 +999,27 @@ impl PreparedReviewActionScope {
             // backend exact like OBS.
             let forge = forge_of_backend(&record.backend);
             let scope = &self.scopes[&forge];
-            if package.is_empty() || !scope.repository_in_scope(target, Some(package)) {
+            if package.is_empty() || !scope.repository_target_admissible(target) {
                 return false;
             }
-            if scope.packages_empty() || scope.packages_contain(target) {
+            // GitHub involvement is configuration: a repo
+            // configured on the record's own host, or any repo
+            // under a queue org configured on that host, admits
+            // beside the package list. A host with no
+            // configured list admits nothing here, and a
+            // record naming no host matches no list.
+            if forge == ForgeKind::GitHub
+                && self
+                    .github_scope
+                    .admits(&record.instance, &record.instance_url, target)
+            {
                 return true;
             }
-            self.active_packages[&forge].contains(package)
+            // The shared bound-work predicate ingest admission
+            // reads: broad, a qualified entry, or a pending or
+            // in-progress entry binding the package under the
+            // involvement scope or a bare package selector.
+            scope.admits_bound_target(target, &self.active_packages[&forge])
         })
     }
 }
@@ -992,18 +1055,20 @@ pub(crate) enum DiscoverySearchPlan {
 }
 
 /// The plan derives from what the arm can admit
-/// (`in_scope`): the broad default (an empty `packages`
-/// list) watches everything, so it searches globally; a
-/// qualified watch list scopes the OBS arm to the exact
+/// (`in_scope`): only the explicit broad opt-in (an empty
+/// `packages` list with `watch_all_packages: true`) watches
+/// everything, so only it searches globally; a qualified
+/// watch list scopes the OBS arm to the exact
 /// `project/package` pairs it and the queued repositories
 /// name (a contributor submission to a queued package's
 /// Factory target or devel repository admits, so those
 /// pairs scope the search too) and the Gitea arm to its
 /// `owner/repo` entries (an OBS-shaped `project/package`
 /// entry, colon and all, scopes no Gitea search); a bare
-/// package list admits nothing by name, so the Gitea arm
-/// searches nothing and the OBS arm searches only the
-/// queued repositories' pairs. An excluded package's
+/// package list — and the involvement scope, an empty list
+/// without the opt-in — admits nothing by name, so the
+/// Gitea arm searches nothing and the OBS arm searches only
+/// the queued repositories' pairs. An excluded package's
 /// qualified entries scope no search; a queued repository
 /// naming it still scopes its pair, and `in_scope` admits
 /// it through the queued check.
@@ -1012,7 +1077,7 @@ pub(crate) fn discovery_search_plan(
     config: &Config,
     queued_repositories: &BTreeSet<String>,
 ) -> DiscoverySearchPlan {
-    if config.packages.is_empty() {
+    if config.packages.is_empty() && config.watch_all_packages {
         return DiscoverySearchPlan::Global;
     }
     // Only entries that can admit on the arm scope a search
@@ -1081,6 +1146,7 @@ pub fn discover_on(
     queue: &mut ReviewQueue,
     dry_run: &DryRun,
     queued_repositories: &BTreeSet<String>,
+    queued_scope_complete: bool,
 ) -> InstanceReport {
     discover_on_inner(
         source,
@@ -1091,6 +1157,7 @@ pub fn discover_on(
         queue,
         dry_run,
         queued_repositories,
+        queued_scope_complete,
     )
 }
 
@@ -1145,10 +1212,19 @@ pub(crate) fn discover_on_inner(
     queue: &mut ReviewQueue,
     _dry_run: &DryRun,
     queued_repositories: &BTreeSet<String>,
+    // False when a queued package's devel lookup failed and
+    // its devel repository is missing from the set: scope
+    // membership is then uncertain, and retirement of a
+    // still-open out-of-scope record defers to a run whose
+    // scope data is complete.
+    queued_scope_complete: bool,
 ) -> InstanceReport {
     let instance_alias = &instance.alias;
     let own_filing_identities = OwnFilingIdentities::prepare(own_filings);
-    let scopes = prepared_scopes(config);
+    // The acting scope, prepared once: admission and
+    // retirement read its bound-work predicate, the same
+    // reading ingest and acting use.
+    let action_scope = PreparedReviewActionScope::new(config, queue.store.entries());
     // The credential source every record this arm creates
     // carries: backend, instance, and descriptor are invariant
     // per arm, so it is computed once, not per summary or
@@ -1315,7 +1391,7 @@ pub(crate) fn discover_on_inner(
                 target_repository,
                 target_branch,
                 reference,
-                &scopes,
+                &action_scope,
                 &own_filing_identities,
                 &instance.url,
                 queued_repositories,
@@ -1359,7 +1435,7 @@ pub(crate) fn discover_on_inner(
                         source,
                         id,
                         &summary.reference,
-                        &scopes,
+                        &action_scope,
                         &own_filing_identities,
                         &instance.url,
                         queued_repositories,
@@ -1498,6 +1574,11 @@ pub(crate) fn discover_on_inner(
         );
         record.instance_url = instance.url.clone();
         record.credential_ref = credential_ref.clone();
+        record.ingest_target = record
+            .binding
+            .as_ref()
+            .map(|binding| binding.target_repository.clone())
+            .unwrap_or_default();
         if queue.upsert(record) {
             report.new_records += 1;
         } else {
@@ -1509,10 +1590,17 @@ pub(crate) fn discover_on_inner(
     // server (merged, declined, superseded, deleted) is marked
     // terminal from the server state, never deleted locally. A
     // failed re-check leaves the record as it is — a failed read
-    // never marks anything terminal. An out-of-scope ref is only
-    // ever terminal-marked, never refreshed: its title and binding
-    // are not rewritten, whether the search returned it or omitted
-    // it.
+    // never marks anything terminal. A still-open ref that is out
+    // of scope retires the same way: the scope no longer covers
+    // it, so it leaves the open queue instead of stranding there
+    // (the rescope path for records a wider scope admitted);
+    // its title and binding are not rewritten, and a later
+    // widening to a qualified entry (or the broad opt-in)
+    // re-discovers it through the search — a bare package
+    // selector or queued work alone runs no search listing it.
+    // A human-decided or escalated record never retires on
+    // scope alone — the human surface keeps it until the ref
+    // closes.
     let mut recheck: Vec<String> = queue
         .entries()
         .iter()
@@ -1648,7 +1736,7 @@ pub(crate) fn discover_on_inner(
                         &pr.target.repository,
                         &pr.target.branch,
                         &pr.reference,
-                        &scopes,
+                        &action_scope,
                         &own_filing_identities,
                         &instance.url,
                         queued_repositories,
@@ -1666,7 +1754,7 @@ pub(crate) fn discover_on_inner(
                                         source,
                                         *id,
                                         &pr.reference,
-                                        &scopes,
+                                        &action_scope,
                                         &own_filing_identities,
                                         &instance.url,
                                         queued_repositories,
@@ -1698,7 +1786,42 @@ pub(crate) fn discover_on_inner(
                                 target_repository = target;
                                 target_commit = None;
                             }
-                            None => continue,
+                            None => {
+                                // Still open, out of scope: retire
+                                // the record so a narrowed scope
+                                // actually rescopes the queue.
+                                // Human-decided and escalated
+                                // records stay for the human.
+                                let stored = queue.record(instance_alias, &reference);
+                                let human_held = stored.is_some_and(|record| {
+                                    record.human_decision.is_some()
+                                        || record.escalation_reason.is_some()
+                                });
+                                if !human_held && !queued_scope_complete {
+                                    // Partial scope data: the
+                                    // record may be admitted
+                                    // solely through a queued
+                                    // package's unresolved devel
+                                    // repository. Defer the
+                                    // retirement; it counts
+                                    // unresolved, never terminal
+                                    // on a transient read failure.
+                                    report.unresolved += 1;
+                                    eprintln!(
+                                        "discover: {reference} on {instance_alias} targets {}, outside the known watch scope, but queued scope data is incomplete: retirement deferred",
+                                        strip_newlines(&pr.target.repository)
+                                    );
+                                } else if !human_held
+                                    && queue.mark_terminal(instance_alias, &reference)
+                                {
+                                    report.terminal_marked += 1;
+                                    eprintln!(
+                                        "discover: {reference} on {instance_alias} targets {}, outside the watch scope: marked terminal",
+                                        strip_newlines(&pr.target.repository)
+                                    );
+                                }
+                                continue;
+                            }
                         }
                     }
                     let mut record = ReviewRecord::new(
@@ -1716,6 +1839,11 @@ pub(crate) fn discover_on_inner(
                     );
                     record.instance_url = instance.url.clone();
                     record.credential_ref = credential_ref.clone();
+                    record.ingest_target = record
+                        .binding
+                        .as_ref()
+                        .map(|binding| binding.target_repository.clone())
+                        .unwrap_or_default();
                     if queue.upsert(record) {
                         // A record the re-check created (an own
                         // filing no search listed) counts as
@@ -1752,6 +1880,7 @@ pub(crate) fn discover_on_inner(
                     record.status = "terminal".to_string();
                     record.instance_url = instance.url.clone();
                     record.credential_ref = credential_ref.clone();
+                    record.ingest_target = pr.target.repository.clone();
                     if queue.upsert(record) {
                         report.new_records += 1;
                     }
@@ -1815,13 +1944,14 @@ pub(crate) fn discover_on_inner(
 /// touches a human-decided record (a human decision is final, the
 /// same defense in depth as the sweep) or a record already
 /// terminal (the poll upsert re-opens one the server lists again).
-/// Out-of-quicksearch alone does not retire here: the by-id read
-/// cannot tell whether the quicksearch still matches the bug, so
-/// that case stays with the sweep on complete polls. The
-/// scope-retirement split across ingest, sweep, and this arm is
-/// stated once in `docs/review-queue.md` (Scope retirement). A bug the
-/// caller cannot see reads 404 under the poll's visibility (the
-/// same key), so it retires like any other absence.
+/// An escalated record never retires on reassignment or scope
+/// alone — the human surface keeps it until the bug closes or
+/// leaves the server, as in the OBS/Gitea re-check and sweep.
+/// Out-of-quicksearch alone does not retire here (the by-id
+/// read cannot tell); that stays with the sweep on complete
+/// polls. The split is stated in `docs/review-queue.md` (Scope
+/// retirement). An unseen bug reads 404, so it retires like
+/// any other absence.
 /// Returns `None` when bugwarden is not configured: the arm does
 /// not run, and there is no report to fold in. The queue is saved
 /// after the re-check (DryRun-guarded); on a failed save the
@@ -1854,7 +1984,7 @@ pub(crate) fn discover_bugwarden(
     // list is collected up front: the re-check mutates the queue
     // as it goes, and iterating the live entries would borrow
     // against those mutations.
-    let recheck: Vec<(String, String)> = queue
+    let recheck: Vec<(String, String, bool)> = queue
         .entries()
         .iter()
         .filter(|r| {
@@ -1863,7 +1993,13 @@ pub(crate) fn discover_bugwarden(
                 && r.status != "terminal"
                 && r.human_decision.is_none()
         })
-        .map(|r| (r.instance.clone(), r.reference.clone()))
+        .map(|r| {
+            (
+                r.instance.clone(),
+                r.reference.clone(),
+                r.escalation_reason.is_some(),
+            )
+        })
         .collect();
     // Assignees and bug scope prepared once: the re-check
     // asks per bug, never re-scanning the configured lists.
@@ -1876,7 +2012,7 @@ pub(crate) fn discover_bugwarden(
     report.searched = recheck.len();
     let recheck_len = recheck.len();
     let mut arm_refused = false;
-    for (index, (instance, reference)) in recheck.into_iter().enumerate() {
+    for (index, (instance, reference, escalated)) in recheck.into_iter().enumerate() {
         if arm_refused || crate::error::auth_rejection_noted() {
             // The bugs past the break are unverified: count
             // them unresolved, like the OBS/Gitea stored
@@ -1935,7 +2071,9 @@ pub(crate) fn discover_bugwarden(
                         );
                     }
                 } else if !assignees.contains(&bug.assigned_to.to_ascii_lowercase()) {
-                    if queue.mark_terminal(&instance, &reference) {
+                    // Reassignment is scope, not closure: an
+                    // escalated record stays for the human.
+                    if !escalated && queue.mark_terminal(&instance, &reference) {
                         report.terminal_marked += 1;
                         eprintln!(
                             "discover: {reference} on {instance} is assigned to {}, outside the watched assignees: marked terminal",
@@ -1943,7 +2081,9 @@ pub(crate) fn discover_bugwarden(
                         );
                     }
                 } else if !bug_scope.watched_bug(&target) {
-                    if queue.mark_terminal(&instance, &reference) {
+                    // Exclusion is scope, not closure: an
+                    // escalated record stays for the human.
+                    if !escalated && queue.mark_terminal(&instance, &reference) {
                         report.terminal_marked += 1;
                         eprintln!(
                             "discover: {reference} on {instance} targets {target}, outside the watch scope: marked terminal"
@@ -2042,6 +2182,7 @@ pub fn discover(
         dry_run,
         scan,
         &queued,
+        unresolved_devel_packages.is_empty(),
         crate::sources::env_token(crate::sources::bugwarden::API_KEY_ENV),
     )?;
     report.unresolved_devel_packages = unresolved_devel_packages;
@@ -2419,6 +2560,7 @@ pub(crate) fn discover_with_scan(
     dry_run: &DryRun,
     scan: InstanceScan,
     queued_repositories: &BTreeSet<String>,
+    queued_scope_complete: bool,
     api_key: Option<String>,
 ) -> Result<DiscoveryReport, ReviewQueueError> {
     let mut summary: DiscoveryReport = run_arms(
@@ -2438,6 +2580,7 @@ pub(crate) fn discover_with_scan(
                 queue,
                 dry_run,
                 queued_repositories,
+                queued_scope_complete,
             )
         },
     )?;
@@ -3211,7 +3354,10 @@ pub(crate) fn refresh_on(
 ) -> SignalInstanceReport {
     let instance_alias = &instance.alias;
     let own_filing_identities = OwnFilingIdentities::prepare(own_filings);
-    let scopes = prepared_scopes(config);
+    // The acting scope, prepared once: the refresh scope
+    // check reads its bound-work predicate, so a bound-work
+    // record discovery kept still refreshes its snapshot.
+    let action_scope = PreparedReviewActionScope::new(config, queue.store.entries());
     let mut report = SignalInstanceReport {
         alias: instance_alias.to_string(),
         backend: backend.as_str().to_string(),
@@ -3245,7 +3391,7 @@ pub(crate) fn refresh_on(
         let snapshot = read_signals_prepared(
             source,
             &record,
-            &scopes,
+            &action_scope.scopes,
             &config.downgrade_overrides,
             &own_filing_identities,
             freshness,
@@ -3278,7 +3424,7 @@ pub(crate) fn refresh_on(
                         target,
                         &snapshot.target_branch,
                         &reference,
-                        &scopes,
+                        &action_scope,
                         &own_filing_identities,
                         &instance.url,
                         queued_repositories,

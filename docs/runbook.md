@@ -475,9 +475,12 @@ displayed revision before attributing retained counts to a new commit.
 The last observation survives completion until
 the next run. Only the public openSUSE OBS has a dashboard link.
 
-The default config watches only the packages the acting user maintains
-on OBS (direct or through a group), except the exclusions. To watch all
-of Factory instead, set `watch_all_packages: true` — a full run then
+The default config scope is everything the acting user is involved
+in: packages they maintain on OBS (direct or through a group), the
+incoming/review/declined queues (polled before update discovery),
+queued work, and the configured forge lists, except the exclusions.
+An empty `packages` list is never all of Factory. To watch all
+of Factory instead, set `watch_all_packages: true` explicitly — a full run then
 takes a while (one Repology/Anitya/Distrowatch query per package,
 plus a PyPI, npm or crates.io query where the spec names one, at the
 collectors' rate limits). For a quick smoke test, pass a package
@@ -2027,7 +2030,10 @@ deferred, escalated and terminal own-change records) and contributor
 review records whose acting eligibility changes. Narrowing the scope
 stops classification, verdict recording, handover dispatch, fix
 routing and comment/accept actions on records that leave scope;
-discovery and refresh stay visible for the gate. A forward's possible
+the next discovery re-check retires still-open out-of-scope
+OBS/Gitea records to terminal (never deleted; human-decided and
+escalated records stay), so a redeploy with a narrower scope
+rescopes the stored queue without a state reset. A forward's possible
 destinations combine its
 `before_candidates` or `after_candidates` with `shared_candidates` when
 `before_shared` or `after_shared` is true for that side. The next cycle resolves maintainer and renamed-package

@@ -106,6 +106,8 @@ mod gate;
 mod resolve;
 mod stages;
 
+#[cfg(test)]
+pub(crate) use gate::run_pipeline_once_with_state_and_tokens;
 pub(crate) use gate::{
     DevelCache, drain_in_flight, filing_instance_for, reconcile_cancellations_only,
 };

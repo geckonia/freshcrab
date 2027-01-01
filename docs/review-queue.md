@@ -67,25 +67,65 @@ which leg sees it:
 
 - Ingest skips an out-of-scope item: it is never upserted or
   refreshed. The skip is ingest-only — the item still counts as
-  delivered, so the sweep leaves its record open.
-- Sweep retires only on absence from a complete poll. A
-  listed-but-excluded item never retires its record: the poll still
-  lists it, so exclusion alone is no evidence it left the server.
-- Re-check (Bugzilla only, `discover_bugwarden`) retires on fresh
-  by-id server state: closed, reassigned away from every watched
-  assignee, targeting an excluded component, or gone from the
-  server (a 404 — deleted, or no longer visible under the poll's
-  key). It never retires on
-  a failed read, a human-decided record, or out-of-quicksearch
-  alone — that case stays with the sweep on complete polls.
+  delivered, so the sweep leaves its record open. The one
+  exception is GitLab: it polls the instance-wide open list
+  (`scope=all`) and has no by-id re-check leg, so a listed
+  GitLab item outside the shared watch scope retires its
+  record on that fresh scope evidence, complete poll or not —
+  otherwise narrowing the scope would strand it open forever.
+  Bound work is not outside the scope: a pending or
+  in-progress queue entry binding the target's package admits
+  a listed repository target under an empty `packages` list
+  or a bare package selector — the same predicate the acting
+  stage reads — so ingest refreshes it instead of retiring
+  it, and the OBS/Gitea re-check below keeps a still-open
+  bound-work target outside the queued Factory/devel pair
+  instead of terminalizing it. Exclusions still win over
+  the binding. Tracker eligibility (Bugzilla, Jira, Redmine)
+  reads its own rule — the configured `jira_projects`, the
+  component/project exclusions — never the OBS broad flag:
+  the polled target is retained on the record at ingest
+  (`ingest_target`; a Jira key also names its project), so
+  toggling `watch_all_packages` under an empty `packages`
+  list changes no tracker record's eligibility once its
+  target is retained — a Bugzilla/Redmine record stored
+  before the field existed re-fills it on its next poll. On an empty
+  `packages` list without the broad opt-in, unbound GitLab
+  admission is empty and every unbound listed record retires
+  this way; the global poll is bounded by its limit/pages
+  and ingest drops everything unbound it lists.
+- Sweep otherwise retires only on absence from a complete
+  poll. A listed-but-excluded item never retires its record:
+  the poll still lists it, so exclusion alone is no evidence
+  it left the server.
+- Re-check retires on fresh by-id server state. Bugzilla
+  (`discover_bugwarden`): closed, reassigned away from every
+  watched assignee, targeting an excluded component, or gone
+  from the server (a 404 — deleted, or no longer visible under
+  the poll's key). It never retires on a failed read, a
+  human-decided record, or out-of-quicksearch alone — that
+  case stays with the sweep on complete polls. OBS/Gitea: a
+  ref no longer open, or still open but out of scope — the
+  scope no longer covers it, so it leaves the open queue
+  instead of stranding there.
 
-So "excluded" means open at ingest and sweep time, and terminal
-once the Bugzilla re-check proves the target is out of scope. A
-terminal excluded record is never re-opened: the ingest skips it,
-so no later poll upserts it back. (The OBS/Gitea re-check leaves
-a still-open out-of-scope ref untouched — it retires only once
-the ref is no longer open — so for those forges an excluded
-record stays open while the poll still lists it.)
+A human-decided or escalated record never retires on scope or
+absence alone, on any forge — sweep, listed-GitLab retirement,
+Bugzilla re-check (reassignment/exclusion), and OBS/Gitea
+re-check all spare it. Only fresh server state showing the ref
+closed or gone retires one.
+
+So narrowing the scope rescopes the stored queue on the next
+discovery run: wrong-scope records go terminal (never deleted;
+title, binding, and audit stay). Widening again re-discovers a
+still-open ref only where a search lists it: a qualified
+`project/package` or `owner/repo` entry, or the broad opt-in.
+A bare package selector (acting scope admits it only with an
+active entry) and queued work alone run no search listing the
+ref, so a terminal record widened that way stays terminal
+until a qualified or broad search lists it. A terminal
+excluded Bugzilla record is never re-opened: the ingest skips
+it, so no later poll upserts it back.
 
 The re-check issues one by-id read per open Bugzilla record, with
 no cap. A cap would starve the records past it, and would disable
@@ -394,8 +434,13 @@ enforcement never reads as told, so it never becomes due.
   packages freshcrab watches plus its own filings. A global OBS or
   Gitea search has no bounded result set and no per-package
   relevance. The search plan derives from what an arm can admit:
-  the broad default (no `packages` list) searches globally; a
-  qualified watch list scopes the OBS arm to searches over
+  only the explicit broad opt-in (no `packages` list with
+  `watch_all_packages: true`) searches globally; an empty list
+  without it is the involvement scope — the OBS arm searches
+  only the queued repositories' pairs and the Gitea arm
+  searches nothing, while the incoming poll escalates what the
+  acting login owns. A qualified watch list scopes the OBS arm
+  to searches over
   the exact `project/package` target pairs it and the queued
   repositories name, in bounded batches (one search carrying
   every pair outgrows the request line), and the Gitea arm
@@ -415,11 +460,17 @@ enforcement never reads as told, so it never becomes due.
   nested GitLab path on the one-slash arms, and an OBS-only
   colon entry on the Gitea arm; the registry OBS/Gitea poll
   derives its scope from the same entries and searches nothing
-  there either, while the swept GitHub/GitLab polls keep
-  listing as the retirement read. An admit-nothing poll
-  presents no credential, configured or not, and returns an
-  empty truncated page: enumeration is unproven, so it never
-  reads complete and the sweep never retires on it. A poll
+  there either, while the swept GitHub poll keeps listing its
+  configured repos and the GitLab poll keeps listing the
+  instance-wide open list, both as the retirement read. An
+  admit-nothing OBS/Gitea poll presents no credential,
+  configured or not, and returns an empty truncated page:
+  enumeration is unproven, so it never reads complete and the
+  sweep never retires on it. The GitLab global poll does
+  present its credential and is bounded by its limit/pages;
+  ingest admits only the shared watch scope, so on an empty
+  list it admits nothing and listed records retire (see Scope
+  retirement). A poll
   unit that fails (one repo, leg, page, or search) keeps the
   units that answered and reports truncated; only a poll
   where no unit answered reads as the failure. One refusal

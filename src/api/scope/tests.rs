@@ -248,7 +248,12 @@ fn indexed_destinations_match_bound_repository_scope() {
                     ["", "other/foo"],
                     ["new", "skip"],
                 ] {
-                    let allowed = |name: &&str| config.repository_in_scope(target, Some(name));
+                    // Bound forward work: the involvement scope
+                    // (empty list) admits a bound destination
+                    // subject to the maintainer check the
+                    // preview status names.
+                    let scope = config.prepare_scope(crate::sources::ForgeKind::Obs);
+                    let allowed = |name: &&str| scope.bound_repository_in_scope(target, Some(name));
                     let expected: BTreeSet<_> = config
                         .packages
                         .iter()
@@ -266,7 +271,13 @@ fn indexed_destinations_match_bound_repository_scope() {
                     }
                     assert_eq!(
                         (candidates.names, in_scope, repository),
-                        (expected, known, config.watched_repository(target)),
+                        (
+                            expected,
+                            known,
+                            scope.repository_target_admissible(target)
+                                && (config.packages.is_empty()
+                                    || config.packages.iter().any(|p| p == target)),
+                        ),
                         "{selectors:?} {excluded:?} {target} {destinations:?}"
                     );
                 }
@@ -915,6 +926,59 @@ fn routed_fix_preview_does_not_assume_a_factory_name() {
     assert_eq!(row["before"], "requires OBS mapping check");
     assert_eq!(row["after"], "out of scope");
     f.call("/apply", stale, 409);
+}
+
+#[test]
+fn jira_record_eligibility_ignores_watch_all_toggle_in_preview() {
+    // Empty packages and a configured Jira project: a newly
+    // ingested Jira record (no binding or snapshot) stays
+    // eligible under its own project list, so toggling the
+    // OBS broad flag shows no eligibility change for it in
+    // either direction.
+    for watch_all in [false, true] {
+        let f = Fixture::new(&format!(
+            "watch_all_packages: {watch_all}\njira_projects:\n  - FACTORY\n"
+        ));
+        f.queue
+            .lock()
+            .unwrap()
+            .reviews_mut()
+            .push(ReviewRecord::new(
+                "jira:FACTORY-1",
+                "jira",
+                "jira",
+                "fix",
+                "someone",
+                None,
+            ));
+        let (_, preview) = f.propose(json!({"watch_all_packages": !watch_all}));
+        assert_eq!(preview["impact"], json!([]), "{preview}");
+    }
+}
+
+#[test]
+fn redmine_exclusion_preview_names_the_bare_project() {
+    // A Redmine record's retained ingest target is the bare
+    // project name, with no slash to take a last segment
+    // from: adding an exclusion for that project changes
+    // its eligibility, and the preview row must name the
+    // project instead of an empty package.
+    let f = Fixture::new("packages:\n  - gcc\n");
+    let mut record = ReviewRecord::new(
+        "redmine:101",
+        "redmine",
+        "redmine",
+        "fix widgets",
+        "someone",
+        None,
+    );
+    record.ingest_target = "widgets".into();
+    f.queue.lock().unwrap().reviews_mut().push(record);
+    let (_, preview) = f.propose(json!({"add_exclusion": "widgets"}));
+    let row = &preview["impact"][0];
+    assert_eq!(row["package"], "widgets", "{preview}");
+    assert_eq!(row["before"], "in scope", "{preview}");
+    assert_eq!(row["after"], "out of scope", "{preview}");
 }
 
 #[test]

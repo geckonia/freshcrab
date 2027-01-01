@@ -208,7 +208,7 @@ pub fn run_submitter(
         filing_instance,
         dry_run,
         crate::live_gate::MayAct::resolve(config, dry_run, testing),
-        None,
+        crate::queue::EntryMembership::Unbounded,
     )
 }
 
@@ -228,7 +228,7 @@ pub(crate) fn run_submitter_in_scope(
     filing_instance: Option<&str>,
     dry_run: &DryRun,
     may_act: crate::live_gate::MayAct,
-    membership: Option<&std::collections::BTreeSet<String>>,
+    membership: crate::queue::EntryMembership<'_>,
 ) -> Result<SubmitterReport, GeectlError> {
     run_submitter_with_state(
         queue,
@@ -254,7 +254,7 @@ pub(crate) fn run_submitter_with_state(
     filing_instance: Option<&str>,
     dry_run: &DryRun,
     may_act: crate::live_gate::MayAct,
-    membership: Option<&std::collections::BTreeSet<String>>,
+    membership: crate::queue::EntryMembership<'_>,
     broker_state: Option<&std::sync::Arc<crate::worker_broker::BrokerState>>,
 ) -> Result<SubmitterReport, GeectlError> {
     if let Some(state) = broker_state {
@@ -355,7 +355,7 @@ pub(crate) fn run_submitter_with_state(
             filing_instance,
             dry_run,
             may_act,
-            membership,
+            membership.set(),
             broker_state,
             &mut report,
             &mut decisions,
@@ -397,7 +397,7 @@ pub(crate) fn run_submitter_with_state(
                 config,
                 filing_instance,
                 dry_run,
-                membership,
+                membership.set(),
                 &mut report,
                 &decisions,
             )?;
@@ -2137,7 +2137,7 @@ pub(crate) fn run_direct_filings(
     filing_instance: Option<&str>,
     dry_run: &DryRun,
     may_act: crate::live_gate::MayAct,
-    membership: Option<&std::collections::BTreeSet<String>>,
+    membership: crate::queue::EntryMembership<'_>,
     broker_state: Option<&std::sync::Arc<crate::worker_broker::BrokerState>>,
     report: &mut SubmitterReport,
     decisions: &mut ExitDecisions,
@@ -2799,14 +2799,20 @@ pub(crate) fn run_direct_filings(
                 if effective_testing {
                     let mut reviews = ReviewIndex::prepare(queue);
                     let scope = config.prepare_scope(ForgeKind::Obs);
-                    let facts = ForwardMembershipFacts::prepare(config, &scope, membership);
+                    let facts = ForwardMembershipFacts::prepare(config, &scope, membership.set());
                     for candidate in all_forward_candidates(queue, &config.embargoed_packages()) {
                         if let Some(record) =
                             reviews.get_mut(queue, &candidate.instance, &candidate.reference)
                         {
                             let target =
                                 format!("{}/{}", candidate.devel_project, candidate.package);
-                            hold_unresolved_forward(record, &scope, &facts, &target, membership);
+                            hold_unresolved_forward(
+                                record,
+                                &scope,
+                                &facts,
+                                &target,
+                                membership.set(),
+                            );
                         }
                     }
                 }

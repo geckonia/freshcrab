@@ -2,6 +2,7 @@ use super::*;
 use crate::config::{AgentSettings, ModelPrice, ObserverSettings};
 use crate::handover::{HandoverFile, HandoverHeartbeat};
 use crate::obs_gateway::ObsGateway;
+use crate::queue::EntryMembership;
 use crate::queue::{
     HandoffDecision, HandoffProgress, ItemLock, PendingFiling, SpawnRecord, UpdateKind,
 };
@@ -353,6 +354,149 @@ fn scoped_report_only_returns_feed_without_review_stages() {
             "{stage} ran on a scoped report-only pass"
         );
     }
+}
+
+#[test]
+fn incoming_poll_runs_before_update_discovery_and_scoped_pass_skips_it() {
+    // The incoming poll is the first stage of an unscoped
+    // pass: its stage completes before update discovery
+    // starts, so the owned queue populates without waiting
+    // behind the maintained-scope crawl. A scoped pass is a
+    // feed read and skips it entirely.
+    use crate::http::FakeHttpClient;
+    let run = |tag: &str, packages: Option<&[String]>| {
+        let dir = test_dir(tag);
+        let mut queue = tmp_queue(&dir);
+        let mut config = test_config();
+        config.report_only = true;
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let fake = FakeHttpClient::new();
+        let http = &fake as &dyn crate::http::HttpClient;
+        let obs = crate::test_support::test_obs_client(&fake);
+        let factory = FactoryClient::new(&obs);
+        let dry_run = crate::test_support::dry();
+        let watcher = Watcher::new(http, factory, None, &dry_run);
+        let metrics = Metrics::new();
+        let _ = run_pipeline_once(
+            &geectl_http,
+            http,
+            &obs,
+            &factory,
+            &watcher,
+            &config,
+            &mut queue,
+            packages,
+            "review-ruleset.json",
+            &dry_run,
+            &Testing::new(false),
+            None,
+            Sweep::OneShot,
+            DownSet::default(),
+            &metrics,
+            &[],
+        );
+        metrics
+    };
+    let metrics = run("incoming-first-unscoped", None);
+    let incoming = metrics
+        .stage(STAGE_INCOMING_POLL)
+        .expect("incoming poll ran on an unscoped pass");
+    let discovery = metrics
+        .stage(STAGE_UPDATE_DISCOVERY)
+        .expect("update discovery ran on an unscoped pass");
+    assert!(
+        incoming.last_seq < discovery.last_seq,
+        "incoming poll completed after update discovery: {} !< {}",
+        incoming.last_seq,
+        discovery.last_seq
+    );
+    let metrics = run("incoming-first-scoped", Some(&[]));
+    assert!(
+        metrics.stage(STAGE_INCOMING_POLL).is_none(),
+        "incoming poll ran on a scoped pass"
+    );
+    assert!(
+        metrics.stage(STAGE_UPDATE_DISCOVERY).is_some(),
+        "update discovery did not run on a scoped pass"
+    );
+}
+
+#[test]
+fn incoming_auth_rejection_collects_pending_cancellation_without_discovery() {
+    // The incoming poll runs before update discovery, so a
+    // credential it rejects must reach discovery's auth stop
+    // through `poll_or_reconcile`: the pending cancellation
+    // collection still runs on a live one-shot run, and
+    // discovery never starts (it would present the rejected
+    // credential again). Exiting between the poll and
+    // `poll_or_reconcile` leaves the cancellation pending.
+    use crate::http::FakeHttpClient;
+    let _ = crate::error::take_auth_rejection();
+    let (dir, mut queue, dry, workdir, completion, verdict) = muse_valid_setup_for(
+        AgentBackend::External,
+        "incoming-auth-cancel",
+        "completed",
+        false,
+    );
+    write_muse_completion(&workdir, &completion);
+    write_muse_verdict(&workdir, &verdict);
+    request_cancel(&mut queue, &dry);
+    assert!(queue.find("foo").unwrap().needs_cancel_collection());
+    let mut config = test_config();
+    config.report_only = false;
+    config.forges = vec![crate::config::ForgeEntry {
+        forge: "github".to_string(),
+        instance: "github.com".to_string(),
+    }];
+    let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+    let fake =
+        FakeHttpClient::new().with_status("https://api.github.com/user", 401, "bad credentials");
+    let http = &fake as &dyn crate::http::HttpClient;
+    let obs = crate::test_support::test_obs_client(&fake);
+    let factory = FactoryClient::new(&obs);
+    let watcher = Watcher::new(http, factory, None, &dry);
+    let metrics = Metrics::new();
+    let broker_state = std::sync::Arc::new(crate::worker_broker::BrokerState::new(
+        crate::live_gate::LiveGate::resolve(&config, &dry, false),
+    ));
+    let err = run_pipeline_once_with_state_and_tokens(
+        &geectl_http,
+        http,
+        &obs,
+        &factory,
+        &watcher,
+        &config,
+        &mut queue,
+        None,
+        "review-ruleset.json",
+        &dry,
+        &Testing::new(false),
+        None,
+        Sweep::OneShot,
+        DownSet::default(),
+        &metrics,
+        &[],
+        &broker_state,
+        &mut None,
+        &|_| Some("tok".to_string()),
+    )
+    .unwrap_err();
+    assert!(crate::error::auth_rejection_reason(&err).is_some(), "{err}");
+    assert!(
+        metrics.stage(STAGE_INCOMING_POLL).is_some(),
+        "incoming poll did not run"
+    );
+    assert!(
+        metrics.stage(STAGE_COLLECT).is_some(),
+        "cancellation collection did not run after the incoming auth rejection"
+    );
+    assert!(
+        metrics.stage(STAGE_UPDATE_DISCOVERY).is_none(),
+        "update discovery started after the incoming auth rejection"
+    );
+    assert!(queue.find("foo").unwrap().needs_cancel_collection());
+    let _ = crate::error::take_auth_rejection();
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -14461,7 +14605,12 @@ fn poll_maintained_scope_cli_exception_does_not_admit_unrelated_work() {
             )
             .unwrap();
     }
-    let pending = queue.pending_in_scope(&config, 0, 1, scope.as_ref());
+    let pending = queue.pending_in_scope(
+        &config,
+        0,
+        1,
+        EntryMembership::Explicit(scope.as_ref().unwrap()),
+    );
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].package, "foo");
     assert_eq!(queue.find("bar").unwrap().status, "pending");

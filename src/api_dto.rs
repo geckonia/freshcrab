@@ -412,8 +412,9 @@ pub struct StageStatsDto {
 impl From<&crate::metrics::MetricsSnapshot> for EfficiencyMetricsDto {
     /// The destructures are exhaustive: a new snapshot or
     /// stage field breaks this conversion until the DTO
-    /// carries it. `last_cycle` is the one deliberate
-    /// omission — internal bookkeeping, not served.
+    /// carries it. `last_cycle` and `last_seq` are the
+    /// deliberate omissions — internal bookkeeping, not
+    /// served.
     fn from(snapshot: &crate::metrics::MetricsSnapshot) -> Self {
         let crate::metrics::MetricsSnapshot {
             cycle,
@@ -438,6 +439,7 @@ impl From<&crate::metrics::MetricsSnapshot> for EfficiencyMetricsDto {
                         last_unix,
                         cycle_max_ms,
                         last_cycle: _,
+                        last_seq: _,
                     } = stats;
                     (
                         stage.clone(),

@@ -231,7 +231,7 @@ fn eligibility(
     scope: &crate::queue::PreparedEntryScope,
     entry: &QueueEntry,
 ) -> &'static str {
-    if !scope.watches(queue, entry, None, None) {
+    if !scope.watches(queue, entry, crate::queue::EntryMembership::Unbounded, None) {
         "out of scope"
     } else if config.packages.is_empty() && !config.watch_all_packages {
         "requires maintainer check"
@@ -607,12 +607,39 @@ fn impact(
         if old == new {
             return None;
         }
-        let target = record
+        // The row names the judged target's package: the
+        // binding, else the retained ingest target, else
+        // the target the reference itself names (a legacy
+        // Jira record stored before ingest retained it). A
+        // bare tracker target (the Jira project key, the
+        // Redmine project name) has no last segment, so the
+        // resolved project itself names the row.
+        let resolved = record
             .binding
             .as_ref()
             .map(|binding| binding.target_repository.as_str())
-            .unwrap_or_default();
+            .filter(|target| !target.is_empty())
+            .unwrap_or(record.ingest_target.as_str());
+        // The reference parser runs only when neither the
+        // binding nor the retained ingest target names one.
+        let reference_target = if resolved.is_empty() {
+            crate::review_queue::reference_target_number(record)
+                .map(|(target, _)| target)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let target = if resolved.is_empty() {
+            reference_target.as_str()
+        } else {
+            resolved
+        };
         let package = crate::ident::last_segment_package(target);
+        let package = if package.is_empty() && !target.contains('/') {
+            target
+        } else {
+            package
+        };
         let row = ScopeImpactRowDto::Review(ScopeReviewImpactRowDto {
             package: package.to_string(),
             instance: record.instance.clone(),
@@ -624,6 +651,7 @@ fn impact(
             record.instance_url,
             record.reference,
             record.binding,
+            record.ingest_target,
             record.head,
             record.status,
             record.verdict,

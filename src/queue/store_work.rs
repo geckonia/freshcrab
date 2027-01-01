@@ -2902,7 +2902,12 @@ impl Queue {
         now: u64,
         urgent_cap: usize,
     ) -> Vec<&QueueEntry> {
-        self.pending_in_scope(config, now, urgent_cap, None)
+        self.pending_in_scope(
+            config,
+            now,
+            urgent_cap,
+            crate::queue::EntryMembership::Unbounded,
+        )
     }
 
     #[cfg(test)]
@@ -2952,7 +2957,7 @@ impl Queue {
         &self,
         config: &crate::config::Config,
         entry: &QueueEntry,
-        membership: Option<&BTreeSet<String>>,
+        membership: EntryMembership<'_>,
     ) -> bool {
         self.watches_entry_with_gateway(config, entry, membership, None)
     }
@@ -2962,7 +2967,7 @@ impl Queue {
         &self,
         config: &crate::config::Config,
         entry: &QueueEntry,
-        membership: Option<&BTreeSet<String>>,
+        membership: EntryMembership<'_>,
         gateway: Option<&dyn crate::obs_gateway::ObsGateway>,
     ) -> bool {
         PreparedEntryScope::new(config).watches(self, entry, membership, gateway)

@@ -1,6 +1,7 @@
 use super::*;
 use crate::http::FakeHttpClient;
 use crate::live_executor::StubInspector;
+use crate::queue::EntryMembership;
 use crate::queue::{QueueEntry, UpdateKind};
 use crate::target::Target;
 use crate::test_support::{FakeSource, dry, live, tmp_path};
@@ -24,8 +25,13 @@ fn planned_action_id_is_only_the_dry_run_colon_form() {
 }
 
 fn test_config() -> Config {
+    // Review-mechanics fixture: the explicit broad opt-in,
+    // so records admit by name. Scope tests override
+    // packages / watch_all_packages for the involvement
+    // and explicit-list shapes.
     Config {
         packages: Vec::new(),
+        watch_all_packages: true,
         exclusions: vec!["gcc".to_string(), "kernel".to_string()],
         ..Config::default()
     }
@@ -1592,7 +1598,7 @@ pub(crate) fn route_obs_fix(queue: &mut Queue, package: &str) {
     record.instance_url = OBS_FILING_URL.into();
     queue.reviews_mut().push(record);
     assert_eq!(
-        route_hotfix_fix_work(&Config::default(), queue, &live())
+        route_hotfix_fix_work(&test_config(), queue, &live())
             .unwrap()
             .routed,
         1
@@ -1642,7 +1648,7 @@ fn routed_hotfix_learns_obs_pin_once_and_rejects_later_moves() {
     let mut store = Queue::open(&path).unwrap();
     let summary = fixable_record("obs:42", "foo");
     store.reviews_mut().push(summary.clone());
-    route_hotfix_fix_work(&Config::default(), &mut store, &live()).unwrap();
+    route_hotfix_fix_work(&test_config(), &mut store, &live()).unwrap();
     let config = Config {
         packages: vec!["devel:tools/foo".into()],
         ..Default::default()
@@ -1656,24 +1662,42 @@ fn routed_hotfix_learns_obs_pin_once_and_rejects_later_moves() {
     }
     drop(store);
     let mut store = Queue::open(&path).unwrap();
-    assert_eq!(store.pending_in_scope(&config, 0, 1, None).len(), 1);
+    assert_eq!(
+        store
+            .pending_in_scope(&config, 0, 1, EntryMembership::Unbounded)
+            .len(),
+        1
+    );
     {
         let mut view = ReviewQueue::new(&mut store);
         view.upsert(summary);
         view.save(&live()).unwrap();
     }
-    assert_eq!(store.pending_in_scope(&config, 0, 1, None).len(), 1);
+    assert_eq!(
+        store
+            .pending_in_scope(&config, 0, 1, EntryMembership::Unbounded)
+            .len(),
+        1
+    );
     show.binding.as_mut().unwrap().target_commit = Some("second".into());
     {
         let mut view = ReviewQueue::new(&mut store);
         view.upsert(show.clone());
         view.save(&live()).unwrap();
     }
-    assert!(store.pending_in_scope(&config, 0, 1, None).is_empty());
+    assert!(
+        store
+            .pending_in_scope(&config, 0, 1, EntryMembership::Unbounded)
+            .is_empty()
+    );
     // A re-grade can restore the same verdict and stamp, but not the learned pin.
     show.fix_work_routed_key = show.stamp_key.clone();
     store.reviews_mut()[0] = show;
-    assert!(store.pending_in_scope(&config, 0, 1, None).is_empty());
+    assert!(
+        store
+            .pending_in_scope(&config, 0, 1, EntryMembership::Unbounded)
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1683,9 +1707,11 @@ fn learning_an_obs_pin_cannot_carry_a_fix_across_a_head_move() {
     let mut review = fixable_record("obs:42", "foo");
     review.binding.as_mut().unwrap().source_commit = Some("old".into());
     store.reviews_mut().push(review.clone());
-    route_hotfix_fix_work(&Config::default(), &mut store, &live()).unwrap();
+    route_hotfix_fix_work(&test_config(), &mut store, &live()).unwrap();
     assert_eq!(
-        store.pending_in_scope(&Config::default(), 0, 1, None).len(),
+        store
+            .pending_in_scope(&test_config(), 0, 1, EntryMembership::Unbounded)
+            .len(),
         1
     );
     let binding = review.binding.as_mut().unwrap();
@@ -1701,11 +1727,11 @@ fn learning_an_obs_pin_cannot_carry_a_fix_across_a_head_move() {
     assert!(store.reviews()[0].stamp_key.is_none());
     assert!(
         store
-            .pending_in_scope(&Config::default(), 0, 1, None)
+            .pending_in_scope(&test_config(), 0, 1, EntryMembership::Unbounded)
             .is_empty()
     );
     assert_eq!(
-        route_hotfix_fix_work(&Config::default(), &mut store, &live())
+        route_hotfix_fix_work(&test_config(), &mut store, &live())
             .unwrap()
             .routed,
         0
@@ -1722,16 +1748,25 @@ fn routed_hotfix_never_replaces_a_known_target_pin() {
     let mut record = fixable_record("obs:42", "foo");
     record.binding.as_mut().unwrap().target_commit = Some("first".into());
     store.reviews_mut().push(record.clone());
-    route_hotfix_fix_work(&Config::default(), &mut store, &live()).unwrap();
+    route_hotfix_fix_work(&test_config(), &mut store, &live()).unwrap();
     let config = Config::default();
-    assert_eq!(store.pending_in_scope(&config, 0, 1, None).len(), 1);
+    assert_eq!(
+        store
+            .pending_in_scope(&config, 0, 1, EntryMembership::Unbounded)
+            .len(),
+        1
+    );
     record.binding.as_mut().unwrap().target_commit = Some("second".into());
     let mut view = ReviewQueue::new(&mut store);
     view.upsert(record.clone());
     view.save(&live()).unwrap();
     record.fix_work_routed_key = record.stamp_key.clone();
     store.reviews_mut()[0] = record;
-    assert!(store.pending_in_scope(&config, 0, 1, None).is_empty());
+    assert!(
+        store
+            .pending_in_scope(&config, 0, 1, EntryMembership::Unbounded)
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1739,32 +1774,45 @@ fn routed_hotfix_cannot_follow_a_rebound_review() {
     let path = tmp_path("fix-work-rebound");
     let mut store = Queue::open(&path).unwrap();
     store.reviews_mut().push(fixable_record("obs:42", "foo"));
-    route_hotfix_fix_work(&Config::default(), &mut store, &live()).unwrap();
+    route_hotfix_fix_work(&test_config(), &mut store, &live()).unwrap();
     drop(store);
     let mut store = Queue::open(&path).unwrap();
     let mut config = Config {
         packages: vec!["devel:tools/foo".into()],
         ..Default::default()
     };
-    assert_eq!(store.pending_in_scope(&config, 0, 1, None).len(), 1);
+    assert_eq!(
+        store
+            .pending_in_scope(&config, 0, 1, EntryMembership::Unbounded)
+            .len(),
+        1
+    );
     let mut moved = fixable_record("obs:42", "foo");
     moved.binding.as_mut().unwrap().target_repository = "other/foo".into();
     let mut view = ReviewQueue::new(&mut store);
     view.upsert(moved.clone());
     view.save(&live()).unwrap();
     config.packages = vec!["other/foo".into()];
-    assert!(store.pending_in_scope(&config, 0, 1, None).is_empty());
+    assert!(
+        store
+            .pending_in_scope(&config, 0, 1, EntryMembership::Unbounded)
+            .is_empty()
+    );
     // Even a new FIXABLE grade with the same stamp cannot adopt the old handoff.
     moved.fix_work_routed_key = moved.stamp_key.clone();
     store.reviews_mut()[0] = moved;
-    assert!(store.pending_in_scope(&config, 0, 1, None).is_empty());
+    assert!(
+        store
+            .pending_in_scope(&config, 0, 1, EntryMembership::Unbounded)
+            .is_empty()
+    );
 }
 
 #[test]
 fn routed_hotfix_requires_live_provenance_even_when_bare_package_is_watched() {
     let mut store = Queue::open(&tmp_path("fix-work-provenance")).unwrap();
     store.reviews_mut().push(fixable_record("obs:42", "foo"));
-    route_hotfix_fix_work(&Config::default(), &mut store, &live()).unwrap();
+    route_hotfix_fix_work(&test_config(), &mut store, &live()).unwrap();
     let config = Config {
         packages: vec!["foo".into(), "devel:tools/foo".into()],
         ..Default::default()
@@ -1772,7 +1820,7 @@ fn routed_hotfix_requires_live_provenance_even_when_bare_package_is_watched() {
     let valid = store.reviews()[0].clone();
     let mut legacy = store.find_for("foo", "default").unwrap().clone();
     legacy.fix_work_origin = None;
-    assert!(!store.watches_entry(&config, &legacy, None));
+    assert!(!store.watches_entry(&config, &legacy, EntryMembership::Unbounded));
     for invalidate in [
         |r: &mut ReviewRecord| r.binding = None,
         |r: &mut ReviewRecord| r.signal_snapshot = None,
@@ -1784,11 +1832,19 @@ fn routed_hotfix_requires_live_provenance_even_when_bare_package_is_watched() {
         let mut record = valid.clone();
         invalidate(&mut record);
         store.reviews_mut()[0] = record;
-        assert!(store.pending_in_scope(&config, 0, 1, None).is_empty());
+        assert!(
+            store
+                .pending_in_scope(&config, 0, 1, EntryMembership::Unbounded)
+                .is_empty()
+        );
     }
     store.reviews_mut().clear();
-    assert!(store.pending_in_scope(&config, 0, 1, None).is_empty());
-    assert!(!store.watches_entry(&config, &legacy, None));
+    assert!(
+        store
+            .pending_in_scope(&config, 0, 1, EntryMembership::Unbounded)
+            .is_empty()
+    );
+    assert!(!store.watches_entry(&config, &legacy, EntryMembership::Unbounded));
     let manual = QueueEntry::new(
         "foo",
         "1",
@@ -1797,7 +1853,7 @@ fn routed_hotfix_requires_live_provenance_even_when_bare_package_is_watched() {
         &Target::Factory,
         UpdateKind::Hotfix,
     );
-    assert!(store.watches_entry(&config, &manual, None));
+    assert!(store.watches_entry(&config, &manual, EntryMembership::Unbounded));
 }
 
 #[test]
@@ -1805,7 +1861,7 @@ fn stale_fix_escalates_without_replaying_the_routed_grade() {
     let path = tmp_path("fix-stale-origin");
     let mut store = Queue::open(&path).unwrap();
     store.reviews_mut().push(fixable_record("obs:42", "foo"));
-    route_hotfix_fix_work(&Config::default(), &mut store, &live()).unwrap();
+    route_hotfix_fix_work(&test_config(), &mut store, &live()).unwrap();
     let old = store.find_for("foo", "default").unwrap().handoff.clone();
     store.reviews_mut()[0]
         .binding
@@ -1813,10 +1869,10 @@ fn stale_fix_escalates_without_replaying_the_routed_grade() {
         .unwrap()
         .target_commit = Some("different".into());
     store.save(&live()).unwrap();
-    route_hotfix_fix_work(&Config::default(), &mut store, &DryRun::new(true)).unwrap();
+    route_hotfix_fix_work(&test_config(), &mut store, &DryRun::new(true)).unwrap();
     assert_eq!(store.find_for("foo", "default").unwrap().status, "pending");
     assert_eq!(
-        route_hotfix_fix_work(&Config::default(), &mut store, &live())
+        route_hotfix_fix_work(&test_config(), &mut store, &live())
             .unwrap()
             .routed,
         0
@@ -1834,7 +1890,7 @@ fn stale_fix_escalates_without_replaying_the_routed_grade() {
     expected.decision_revision = revision;
     assert_eq!(entry.handoff, Some(expected));
     assert_eq!(
-        route_hotfix_fix_work(&Config::default(), &mut store, &live())
+        route_hotfix_fix_work(&test_config(), &mut store, &live())
             .unwrap()
             .routed,
         0
@@ -1846,7 +1902,7 @@ fn routed_hotfix_follows_its_review_repository_and_exclusions() {
     let mut store = Queue::open(&tmp_path("fix-work-scope")).unwrap();
     store.reviews_mut().push(fixable_record("obs:42", "foo"));
     assert_eq!(
-        route_hotfix_fix_work(&Config::default(), &mut store, &live())
+        route_hotfix_fix_work(&test_config(), &mut store, &live())
             .unwrap()
             .routed,
         1
@@ -1855,15 +1911,33 @@ fn routed_hotfix_follows_its_review_repository_and_exclusions() {
         packages: vec!["devel:tools/foo".into()],
         ..Default::default()
     };
-    assert_eq!(store.pending_in_scope(&config, 0, 1, None).len(), 1);
+    assert_eq!(
+        store
+            .pending_in_scope(&config, 0, 1, EntryMembership::Unbounded)
+            .len(),
+        1
+    );
     config.packages = vec!["foo".into()];
     // Bound fix work accepts the bare package selector.
-    assert_eq!(store.pending_in_scope(&config, 0, 1, None).len(), 1);
+    assert_eq!(
+        store
+            .pending_in_scope(&config, 0, 1, EntryMembership::Unbounded)
+            .len(),
+        1
+    );
     config.exclusions.push("foo".into());
-    assert!(store.pending_in_scope(&config, 0, 1, None).is_empty());
+    assert!(
+        store
+            .pending_in_scope(&config, 0, 1, EntryMembership::Unbounded)
+            .is_empty()
+    );
     config.exclusions.clear();
     config.packages = vec!["other/foo".into()];
-    assert!(store.pending_in_scope(&config, 0, 1, None).is_empty());
+    assert!(
+        store
+            .pending_in_scope(&config, 0, 1, EntryMembership::Unbounded)
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1903,38 +1977,53 @@ fn bound_hotfix_admission_covers_maintained_cli_and_new_packages() {
     let mut record = fixable_record("obs:42", "foo");
     record.instance_url = geectl::obs::OBS_API_BASE.to_string();
     store.reviews_mut().push(record);
-    route_hotfix_fix_work(&Config::default(), &mut store, &live()).unwrap();
+    route_hotfix_fix_work(&test_config(), &mut store, &live()).unwrap();
     let entry = store.find_for("foo", "default").unwrap().clone();
     let maintained = Config::default();
     let members: std::collections::BTreeSet<String> = ["foo".to_string()].into();
-    assert!(store.watches_entry(&maintained, &entry, Some(&members)));
+    assert!(store.watches_entry(&maintained, &entry, EntryMembership::Maintained(&members)));
     let bare = Config {
         packages: vec!["foo".into()],
         ..Default::default()
     };
-    assert!(store.watches_entry(&bare, &entry, None));
-    assert!(store.watches_entry(&bare, &entry, Some(&members)));
+    assert!(store.watches_entry(&bare, &entry, EntryMembership::Unbounded));
+    assert!(store.watches_entry(&bare, &entry, EntryMembership::Maintained(&members)));
     let other = Config {
         packages: vec!["bar".into()],
         ..Default::default()
     };
-    assert!(!store.watches_entry(&other, &entry, Some(&members)));
+    assert!(!store.watches_entry(&other, &entry, EntryMembership::Maintained(&members)));
     let excluded = Config {
         packages: vec!["foo".into()],
         exclusions: vec!["foo".into()],
         ..Default::default()
     };
-    assert!(!store.watches_entry(&excluded, &entry, None));
+    assert!(!store.watches_entry(&excluded, &entry, EntryMembership::Unbounded));
     // New OBS package: no Factory destinations and no
     // confirmed same-name mapping yet still admits through
     // the gateway when the selector allows it.
     let gateway = crate::test_support::FakeObsGateway::default();
-    assert!(store.watches_entry_with_gateway(&bare, &entry, Some(&members), Some(&gateway)));
-    assert!(store.watches_entry_with_gateway(&maintained, &entry, Some(&members), Some(&gateway)));
+    assert!(store.watches_entry_with_gateway(
+        &bare,
+        &entry,
+        EntryMembership::Maintained(&members),
+        Some(&gateway)
+    ));
+    assert!(store.watches_entry_with_gateway(
+        &maintained,
+        &entry,
+        EntryMembership::Maintained(&members),
+        Some(&gateway)
+    ));
     // A recorded destination under a
     // different name refuses the unconfirmed arm.
     store.reviews_mut()[0].forward_factory_package = Some("old-foo".into());
-    assert!(!store.watches_entry_with_gateway(&bare, &entry, Some(&members), Some(&gateway)));
+    assert!(!store.watches_entry_with_gateway(
+        &bare,
+        &entry,
+        EntryMembership::Maintained(&members),
+        Some(&gateway)
+    ));
     store.reviews_mut()[0].forward_factory_package = None;
 
     // Non-OBS bound fix: maintained/CLI membership and the
@@ -1942,16 +2031,180 @@ fn bound_hotfix_admission_covers_maintained_cli_and_new_packages() {
     let mut store = Queue::open(&tmp_path("fix-work-admission-forge")).unwrap();
     let mut record = fixable_record("gitea:42", "foo");
     record.backend = "gitea".into();
-    record.binding.as_mut().unwrap().target_repository = "owner/foo".into();
+    let binding = record.binding.as_mut().unwrap();
+    binding.target_repository = "owner/foo".into();
+    binding.source_commit = Some("commit-a".into());
+    record.head = "commit-a".into();
     store.reviews_mut().push(record);
-    route_hotfix_fix_work(&Config::default(), &mut store, &live()).unwrap();
+    route_hotfix_fix_work(&test_config(), &mut store, &live()).unwrap();
     let entry = store.find_for("foo", "default").unwrap().clone();
-    assert!(store.watches_entry(&maintained, &entry, Some(&members)));
-    assert!(store.watches_entry(&bare, &entry, None));
+    assert!(store.watches_entry(&maintained, &entry, EntryMembership::Maintained(&members)));
+    assert!(store.watches_entry(&bare, &entry, EntryMembership::Unbounded));
     let strangers: std::collections::BTreeSet<String> = ["bar".to_string()].into();
-    assert!(!store.watches_entry(&maintained, &entry, Some(&strangers)));
-    assert!(!store.watches_entry(&other, &entry, None));
-    assert!(!store.watches_entry(&excluded, &entry, None));
+    assert!(!store.watches_entry(&maintained, &entry, EntryMembership::Maintained(&strangers)));
+    assert!(!store.watches_entry(&other, &entry, EntryMembership::Unbounded));
+    assert!(!store.watches_entry(&excluded, &entry, EntryMembership::Unbounded));
+}
+
+#[test]
+fn routed_github_hotfix_stays_selectable_with_unrelated_obs_selector() {
+    // GitHub involvement is the configured repo/org on the
+    // record's own host, the same scope that admitted the
+    // record for routing: an unrelated OBS package selector
+    // (and a maintained membership naming only that
+    // selector) must not strand the routed entry, while an
+    // exclusion still wins.
+    let mut store = Queue::open(&tmp_path("fix-work-github-scope")).unwrap();
+    let mut record = fixable_record("github:owner/widgets#7", "widgets");
+    record.backend = "github".into();
+    record.instance = "github.com".into();
+    let binding = record.binding.as_mut().unwrap();
+    binding.target_repository = "owner/widgets".into();
+    binding.source_commit = Some("commit-a".into());
+    record.head = "commit-a".into();
+    store.reviews_mut().push(record);
+    let config = Config {
+        packages: vec!["gcc".into()],
+        github_repos: vec!["owner/widgets".into()],
+        ..Config::default()
+    };
+    assert_eq!(
+        route_hotfix_fix_work(&config, &mut store, &live())
+            .unwrap()
+            .routed,
+        1
+    );
+    assert_eq!(
+        store
+            .pending_in_scope(&config, 0, 1, EntryMembership::Unbounded)
+            .len(),
+        1
+    );
+    let entry = store.find_for("widgets", "github.com").unwrap().clone();
+    let members: std::collections::BTreeSet<String> = ["gcc".to_string()].into();
+    assert!(store.watches_entry(&config, &entry, EntryMembership::Maintained(&members)));
+    // A configured queue org on the host admits the same way.
+    let org_config = Config {
+        packages: vec!["gcc".into()],
+        github_queue_orgs: vec!["owner".into()],
+        ..Config::default()
+    };
+    assert_eq!(
+        store
+            .pending_in_scope(&org_config, 0, 1, EntryMembership::Unbounded)
+            .len(),
+        1
+    );
+    // No configured repo/org: the OBS selector alone does
+    // not admit the routed GitHub entry.
+    let bare_config = Config {
+        packages: vec!["gcc".into()],
+        ..Config::default()
+    };
+    assert!(
+        store
+            .pending_in_scope(&bare_config, 0, 1, EntryMembership::Unbounded)
+            .is_empty()
+    );
+    // An explicit CLI package list bounds the pass itself:
+    // an empty list admits nothing, a list naming another
+    // package admits nothing, and a list naming the routed
+    // package admits it. A maintained set naming only OBS
+    // packages still admits beside the configured repo.
+    let empty: std::collections::BTreeSet<String> = [].into();
+    assert!(
+        store
+            .pending_in_scope(&config, 0, 1, EntryMembership::Explicit(&empty))
+            .is_empty()
+    );
+    assert!(
+        store
+            .pending_in_scope(&config, 0, 1, EntryMembership::Explicit(&members))
+            .is_empty()
+    );
+    let named: std::collections::BTreeSet<String> = ["widgets".to_string()].into();
+    assert_eq!(
+        store
+            .pending_in_scope(&config, 0, 1, EntryMembership::Explicit(&named))
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .pending_in_scope(&config, 0, 1, EntryMembership::Maintained(&members))
+            .len(),
+        1
+    );
+    // The configured repo admits on its own host only: the
+    // same record on an unconfigured host stays out.
+    store.reviews_mut()[0].instance = "ghe.example.com".into();
+    assert!(
+        store
+            .pending_in_scope(&config, 0, 1, EntryMembership::Unbounded)
+            .is_empty()
+    );
+    store.reviews_mut()[0].instance = "github.com".into();
+    // Exclusions still win over configuration.
+    let excluded = Config {
+        exclusions: vec!["widgets".into()],
+        ..config
+    };
+    assert!(
+        store
+            .pending_in_scope(&excluded, 0, 1, EntryMembership::Unbounded)
+            .is_empty()
+    );
+}
+
+#[test]
+fn first_observed_head_must_match_the_pinned_commit_to_route_or_select() {
+    // A FIXABLE forge record bound to commit A with no stored
+    // head keeps its verdict when a refresh first learns head
+    // B, but the old grade names A: routing and routed
+    // selection refuse it. A first observed head matching the
+    // pin routes and selects.
+    let config = Config {
+        packages: vec!["gcc".into()],
+        github_repos: vec!["owner/widgets".into()],
+        ..Config::default()
+    };
+    let pinned = |head: &str| {
+        let mut record = fixable_record("github:owner/widgets#7", "widgets");
+        record.backend = "github".into();
+        record.instance = "github.com".into();
+        let binding = record.binding.as_mut().unwrap();
+        binding.target_repository = "owner/widgets".into();
+        binding.source_commit = Some("commit-a".into());
+        record.head = head.into();
+        record
+    };
+    // Differing first observed head, learned through the
+    // refresh path that keeps the verdict.
+    let mut store = Queue::open(&tmp_path("fix-work-first-head-differs")).unwrap();
+    let mut record = pinned("");
+    let mut incoming = pinned("commit-b");
+    record.refresh_polled_review_state(&mut incoming);
+    assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
+    record.fix_work_routed_key = record.stamp_key.clone();
+    assert_eq!(record.routed_grade_target("widgets"), None);
+    record.fix_work_routed_key = None;
+    store.reviews_mut().push(record);
+    let report = route_hotfix_fix_work(&config, &mut store, &live()).unwrap();
+    assert_eq!(report.routed, 0);
+    assert_eq!(report.deferred, 1);
+    assert!(store.find_for("widgets", "github.com").is_none());
+    // Matching first observed head routes and selects.
+    let mut store = Queue::open(&tmp_path("fix-work-first-head-matches")).unwrap();
+    let mut record = pinned("");
+    let mut incoming = pinned("commit-a");
+    record.refresh_polled_review_state(&mut incoming);
+    store.reviews_mut().push(record);
+    let report = route_hotfix_fix_work(&config, &mut store, &live()).unwrap();
+    assert_eq!(report.routed, 1);
+    assert_eq!(
+        store.reviews()[0].routed_grade_target("widgets"),
+        Some("owner/widgets")
+    );
 }
 
 #[test]
@@ -1980,7 +2233,7 @@ fn route_hotfix_fix_work_routes_a_fixable_record_as_a_hotfix_entry() {
     drop(store);
 
     let mut store = Queue::open(&path).unwrap();
-    let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
+    let report = route_hotfix_fix_work(&test_config(), &mut store, &live).unwrap();
     assert_eq!(report.routed, 1);
     assert_eq!(report.already_routed, 0);
     assert_eq!(report.deferred, 0);
@@ -2045,7 +2298,7 @@ fn route_hotfix_fix_work_skips_non_fixable_and_terminal_records() {
     drop(store);
 
     let mut store = Queue::open(&path).unwrap();
-    let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
+    let report = route_hotfix_fix_work(&test_config(), &mut store, &live).unwrap();
     assert_eq!(report.routed, 0);
     assert_eq!(report.already_routed, 0);
     assert_eq!(report.deferred, 3);
@@ -2085,7 +2338,7 @@ fn route_hotfix_fix_work_skips_a_package_with_an_entry_in_flight() {
     drop(store);
 
     let mut store = Queue::open(&path).unwrap();
-    let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
+    let report = route_hotfix_fix_work(&test_config(), &mut store, &live).unwrap();
     assert_eq!(report.routed, 0);
     assert_eq!(report.already_routed, 2);
     assert_eq!(report.deferred, 0);
@@ -2124,7 +2377,7 @@ fn route_hotfix_fix_work_refreshes_a_done_entry_with_the_handoff() {
     drop(store);
 
     let mut store = Queue::open(&path).unwrap();
-    let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
+    let report = route_hotfix_fix_work(&test_config(), &mut store, &live).unwrap();
     assert_eq!(report.routed, 1);
     let entry = store.find_for("foo", "default").unwrap();
     assert_eq!(entry.kind, UpdateKind::Hotfix);
@@ -2149,7 +2402,7 @@ fn route_hotfix_fix_work_refreshes_a_done_entry_with_the_handoff() {
     drop(store);
 
     let mut store = Queue::open(&path).unwrap();
-    let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
+    let report = route_hotfix_fix_work(&test_config(), &mut store, &live).unwrap();
     assert_eq!(report.routed, 0);
     assert_eq!(report.already_routed, 1);
     let entry = store.find_for("foo", "default").unwrap();
@@ -2174,7 +2427,7 @@ fn route_hotfix_fix_work_skips_a_record_whose_fix_work_already_ran() {
     drop(store);
 
     let mut store = Queue::open(&path).unwrap();
-    let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
+    let report = route_hotfix_fix_work(&test_config(), &mut store, &live).unwrap();
     assert_eq!(report.routed, 0);
     assert_eq!(report.already_routed, 1);
     assert!(store.find("foo").is_none());
@@ -2197,7 +2450,7 @@ fn route_hotfix_fix_work_routes_again_on_a_new_stamp_key() {
     drop(store);
 
     let mut store = Queue::open(&path).unwrap();
-    let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
+    let report = route_hotfix_fix_work(&test_config(), &mut store, &live).unwrap();
     assert_eq!(report.routed, 1);
     assert_eq!(report.already_routed, 0);
     let record = store
@@ -2227,13 +2480,13 @@ fn route_hotfix_fix_work_defers_a_fixable_record_with_no_stamp_key() {
     drop(store);
 
     let mut store = Queue::open(&path).unwrap();
-    let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
+    let report = route_hotfix_fix_work(&test_config(), &mut store, &live).unwrap();
     assert_eq!(report.routed, 0);
     assert_eq!(report.already_routed, 0);
     assert_eq!(report.deferred, 1);
     assert_eq!(report.skipped, 0);
     assert!(store.find("foo").is_none());
-    let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
+    let report = route_hotfix_fix_work(&test_config(), &mut store, &live).unwrap();
     assert_eq!(report.routed, 0);
     assert_eq!(report.deferred, 1);
     assert!(store.find("foo").is_none());
@@ -2258,7 +2511,7 @@ fn route_hotfix_fix_work_defers_an_obs_record_whose_key_moved() {
     drop(store);
 
     let mut store = Queue::open(&path).unwrap();
-    let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
+    let report = route_hotfix_fix_work(&test_config(), &mut store, &live).unwrap();
     assert_eq!(report.routed, 0);
     assert_eq!(report.already_routed, 0);
     assert_eq!(report.deferred, 1);
@@ -2286,7 +2539,7 @@ fn route_hotfix_fix_work_defers_an_obs_record_with_no_held_inputs() {
     drop(store);
 
     let mut store = Queue::open(&path).unwrap();
-    let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
+    let report = route_hotfix_fix_work(&test_config(), &mut store, &live).unwrap();
     assert_eq!(report.routed, 0);
     assert_eq!(report.already_routed, 0);
     assert_eq!(report.deferred, 1);
@@ -2306,6 +2559,8 @@ fn route_hotfix_fix_work_routes_a_gitea_record_without_held_inputs() {
     let mut record = fixable_record("obs:42", "foo");
     record.reference = "gitea:alice/foo#7".to_string();
     record.backend = "gitea".to_string();
+    record.binding.as_mut().unwrap().source_commit = Some("commit-a".into());
+    record.head = "commit-a".into();
     let mut snapshot: SignalSnapshot =
         serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
     snapshot.stamp_inputs = None;
@@ -2315,7 +2570,7 @@ fn route_hotfix_fix_work_routes_a_gitea_record_without_held_inputs() {
     drop(store);
 
     let mut store = Queue::open(&path).unwrap();
-    let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
+    let report = route_hotfix_fix_work(&test_config(), &mut store, &live).unwrap();
     assert_eq!(report.routed, 1);
     assert_eq!(report.already_routed, 0);
     assert_eq!(report.deferred, 0);
@@ -2345,7 +2600,7 @@ fn route_hotfix_fix_work_defers_an_unknown_backend_record() {
     drop(store);
 
     let mut store = Queue::open(&path).unwrap();
-    let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
+    let report = route_hotfix_fix_work(&test_config(), &mut store, &live).unwrap();
     assert_eq!(report.routed, 0);
     assert_eq!(report.already_routed, 0);
     assert_eq!(report.deferred, 1);
@@ -2412,7 +2667,7 @@ fn route_hotfix_fix_work_reroutes_an_escalated_hotfix_entry_on_new_content() {
     drop(store);
 
     let mut store = Queue::open(&path).unwrap();
-    let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
+    let report = route_hotfix_fix_work(&test_config(), &mut store, &live).unwrap();
     assert_eq!(report.routed, 1);
     assert_eq!(report.already_routed, 0);
     let entry = store.find_for("foo", "default").unwrap();
@@ -2475,7 +2730,7 @@ fn route_hotfix_fix_work_skips_a_pending_hotfix_entry() {
     drop(store);
 
     let mut store = Queue::open(&path).unwrap();
-    let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
+    let report = route_hotfix_fix_work(&test_config(), &mut store, &live).unwrap();
     assert_eq!(report.routed, 0);
     assert_eq!(report.already_routed, 1);
     let entry = store.find("foo").unwrap();
@@ -2502,7 +2757,7 @@ fn route_hotfix_fix_work_routes_two_instances_as_two_entries() {
     drop(store);
 
     let mut store = Queue::open(&path).unwrap();
-    let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
+    let report = route_hotfix_fix_work(&test_config(), &mut store, &live).unwrap();
     assert_eq!(report.routed, 2);
     assert_eq!(report.already_routed, 0);
     let entries: Vec<&QueueEntry> = store
@@ -2555,7 +2810,7 @@ fn legacy_fix_with_residual_intent_never_replays_same_grade() {
         let mut store = Queue::open(&path).unwrap();
         for _ in 0..2 {
             assert_eq!(
-                route_hotfix_fix_work(&Config::default(), &mut store, &live)
+                route_hotfix_fix_work(&test_config(), &mut store, &live)
                     .unwrap()
                     .routed,
                 0
@@ -2599,7 +2854,7 @@ fn legacy_unstamped_instance_releases_only_a_unique_routed_grade() {
             record.instance = "other".into();
             store.reviews_mut().push(record);
         }
-        route_hotfix_fix_work(&Config::default(), &mut store, &live()).unwrap();
+        route_hotfix_fix_work(&test_config(), &mut store, &live()).unwrap();
         assert!(
             store
                 .reviews()
@@ -2607,7 +2862,7 @@ fn legacy_unstamped_instance_releases_only_a_unique_routed_grade() {
                 .all(|r| r.fix_work_routed_key.is_some() == ambiguous)
         );
         assert_eq!(
-            route_hotfix_fix_work(&Config::default(), &mut store, &live())
+            route_hotfix_fix_work(&test_config(), &mut store, &live())
                 .unwrap()
                 .routed,
             usize::from(!ambiguous)
@@ -2666,9 +2921,9 @@ fn check_legacy_pending_fix(same_grade: bool) {
 
     let mut store = Queue::open(&path).unwrap();
     let before = store.reviews()[0].clone();
-    route_hotfix_fix_work(&Config::default(), &mut store, &DryRun::new(true)).unwrap();
+    route_hotfix_fix_work(&test_config(), &mut store, &DryRun::new(true)).unwrap();
     assert_eq!(store.reviews()[0], before);
-    let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
+    let report = route_hotfix_fix_work(&test_config(), &mut store, &live).unwrap();
     assert_eq!(report.routed, 0);
     assert_eq!(report.already_routed, 1);
     let entries: Vec<&QueueEntry> = store
@@ -2682,14 +2937,14 @@ fn check_legacy_pending_fix(same_grade: bool) {
     drop(store);
     let mut store = Queue::open(&path).unwrap();
     assert_eq!(
-        route_hotfix_fix_work(&Config::default(), &mut store, &live)
+        route_hotfix_fix_work(&test_config(), &mut store, &live)
             .unwrap()
             .routed,
         1
     );
     let refreshed = store.find_for("foo", "github:example").unwrap();
     assert_eq!(refreshed.status, "pending");
-    assert!(store.watches_entry(&Config::default(), refreshed, None));
+    assert!(store.watches_entry(&test_config(), refreshed, EntryMembership::Unbounded));
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(format!("{path}.lock"));
 }
@@ -2754,7 +3009,7 @@ fn route_hotfix_fix_work_done_entry_first_does_not_hide_pending_same_instance() 
     drop(store);
 
     let mut store = Queue::open(&path).unwrap();
-    let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
+    let report = route_hotfix_fix_work(&test_config(), &mut store, &live).unwrap();
     assert_eq!(report.routed, 0);
     assert_eq!(report.already_routed, 1);
     // The pending entry keeps the old grade's handoff: the
@@ -2822,7 +3077,7 @@ fn route_hotfix_fix_work_pending_other_instance_does_not_block() {
     drop(store);
 
     let mut store = Queue::open(&path).unwrap();
-    let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
+    let report = route_hotfix_fix_work(&test_config(), &mut store, &live).unwrap();
     assert_eq!(report.routed, 1);
     assert_eq!(report.already_routed, 0);
     let entries: Vec<&QueueEntry> = store
@@ -2855,7 +3110,7 @@ fn route_hotfix_fix_work_dry_run_on_live_store_routes_nothing() {
 
     let mut store = Queue::open(&path).unwrap();
     let dry = DryRun::new(true);
-    let report = route_hotfix_fix_work(&Config::default(), &mut store, &dry).unwrap();
+    let report = route_hotfix_fix_work(&test_config(), &mut store, &dry).unwrap();
     assert_eq!(report.routed, 1);
     assert!(store.find("foo").is_none());
     let _ = fs::remove_file(&path);
@@ -2931,7 +3186,7 @@ fn dispatch(
     let ruleset_path = format!("{}-ruleset.json", store.path());
     write_ruleset(&ruleset_path);
     let report = dispatch_review_handovers(
-        &Config::default(),
+        &test_config(),
         store,
         dry_run,
         discovery,
@@ -2960,7 +3215,7 @@ fn dispatch_with_queue_path(
     let ruleset_path = format!("{queue_path}-ruleset.json");
     write_ruleset(&ruleset_path);
     let report = dispatch_review_handovers(
-        &Config::default(),
+        &test_config(),
         store,
         dry_run,
         discovery,
@@ -3718,8 +3973,7 @@ fn dispatch_review_handovers_retires_a_parked_request_without_discovery() {
         );
         queue.save(&live).unwrap();
     }
-    let report =
-        record_pending_verdicts(&Config::default(), &mut store, &live, &ruleset_path).unwrap();
+    let report = record_pending_verdicts(&test_config(), &mut store, &live, &ruleset_path).unwrap();
     assert_eq!(report.escalated, 1);
     assert_eq!(report.recorded, 0);
     {
@@ -3889,8 +4143,7 @@ fn dispatch_review_handovers_retires_an_unclaimed_request_for_a_parked_escalatio
         );
         queue.save(&live).unwrap();
     }
-    let report =
-        record_pending_verdicts(&Config::default(), &mut store, &live, &ruleset_path).unwrap();
+    let report = record_pending_verdicts(&test_config(), &mut store, &live, &ruleset_path).unwrap();
     assert_eq!(report.escalated, 1);
     assert_eq!(report.recorded, 0);
     {
@@ -3994,7 +4247,7 @@ fn dispatch_review_handovers_without_an_escalated_record_does_not_load_the_rules
     store.save(&live).unwrap();
     let ruleset_path = format!("{path}-missing-ruleset.json");
     let report = dispatch_review_handovers(
-        &Config::default(),
+        &test_config(),
         &store,
         &live,
         None,
@@ -4031,7 +4284,7 @@ fn dispatch_review_handovers_reports_a_ruleset_load_failure() {
     store.save(&live).unwrap();
     let ruleset_path = format!("{path}-missing-ruleset.json");
     let report = dispatch_review_handovers(
-        &Config::default(),
+        &test_config(),
         &store,
         &live,
         None,
@@ -4330,7 +4583,7 @@ fn dispatch_review_handovers_defers_a_completed_handover_with_a_staged_grade() {
     }
     assert!(
         record_pending_verdicts(
-            &Config::default(),
+            &test_config(),
             &mut store,
             &live,
             "/nonexistent/ruleset.json"
@@ -4476,8 +4729,7 @@ fn dispatch_review_handovers_skips_a_parked_escalation() {
         );
         queue.save(&live).unwrap();
     }
-    let report =
-        record_pending_verdicts(&Config::default(), &mut store, &live, &ruleset_path).unwrap();
+    let report = record_pending_verdicts(&test_config(), &mut store, &live, &ruleset_path).unwrap();
     assert_eq!(report.escalated, 1);
     assert_eq!(report.recorded, 0);
     {
@@ -4583,7 +4835,7 @@ fn dispatch_review_handovers_serializes_the_final_check_with_a_racing_cli_writer
     let ruleset_path = format!("{path}-ruleset.json");
     write_ruleset(&ruleset_path);
     let report = dispatch_review_handovers_with_guard_hook(
-        &Config::default(),
+        &test_config(),
         &store,
         &live,
         Some(&discovery),
@@ -5534,7 +5786,7 @@ fn record_pending_verdicts_refuses_malformed_store_grade() {
     drop(store);
     let mut store = Queue::open(&path).unwrap();
     let report =
-        record_pending_verdicts(&Config::default(), &mut store, &live(), &ruleset_path).unwrap();
+        record_pending_verdicts(&test_config(), &mut store, &live(), &ruleset_path).unwrap();
     assert_eq!(report.pending, 1);
     assert_eq!(report.refused, 1);
     assert_eq!(report.recorded, 0);
@@ -5725,7 +5977,7 @@ fn record_pending_verdicts_stage_records_and_clears() {
     drop(store);
     let mut store = Queue::open(&path).unwrap();
     let report =
-        record_pending_verdicts(&Config::default(), &mut store, &live(), &ruleset_path).unwrap();
+        record_pending_verdicts(&test_config(), &mut store, &live(), &ruleset_path).unwrap();
     assert_eq!(report.pending, 1);
     assert_eq!(report.recorded, 1);
     assert_eq!(report.escalated, 0);
@@ -5770,7 +6022,7 @@ fn record_pending_verdicts_borderline_escalates_and_defers() {
     drop(store);
     let mut store = Queue::open(&path).unwrap();
     let report =
-        record_pending_verdicts(&Config::default(), &mut store, &live(), &ruleset_path).unwrap();
+        record_pending_verdicts(&test_config(), &mut store, &live(), &ruleset_path).unwrap();
     assert_eq!(report.pending, 1);
     assert_eq!(report.escalated, 1);
     assert_eq!(report.recorded, 0);
@@ -5806,7 +6058,7 @@ fn record_pending_verdicts_borderline_escalates_and_defers() {
     drop(store);
     let mut store = Queue::open(&path).unwrap();
     let report =
-        record_pending_verdicts(&Config::default(), &mut store, &live(), &ruleset_path).unwrap();
+        record_pending_verdicts(&test_config(), &mut store, &live(), &ruleset_path).unwrap();
     assert_eq!(report.pending, 1);
     assert_eq!(report.deferred, 1);
     assert_eq!(report.escalated, 0);
@@ -5854,7 +6106,7 @@ fn record_pending_verdicts_terminal_borderline_refused_and_cleared() {
     drop(store);
     let mut store = Queue::open(&path).unwrap();
     let report =
-        record_pending_verdicts(&Config::default(), &mut store, &live(), &ruleset_path).unwrap();
+        record_pending_verdicts(&test_config(), &mut store, &live(), &ruleset_path).unwrap();
     assert_eq!(report.pending, 1);
     assert_eq!(report.refused, 1);
     assert_eq!(report.not_found, 0);
@@ -5891,7 +6143,7 @@ fn record_pending_verdicts_refused_grade_cleared() {
     drop(store);
     let mut store = Queue::open(&path).unwrap();
     let report =
-        record_pending_verdicts(&Config::default(), &mut store, &live(), &ruleset_path).unwrap();
+        record_pending_verdicts(&test_config(), &mut store, &live(), &ruleset_path).unwrap();
     assert_eq!(report.pending, 1);
     assert_eq!(report.refused, 1);
     assert_eq!(report.recorded, 0);
@@ -8982,8 +9234,22 @@ fn discovery_search_plan_exclusion_folds_on_gitea_arm() {
 
 #[test]
 fn discovery_search_plan_obs_targets_union_qualified_and_queued() {
-    // Broad default searches globally on both arms.
-    let broad = Config::default();
+    // The involvement scope searches nothing by name: OBS
+    // targets only queued repositories, Gitea nothing.
+    let involvement = Config::default();
+    assert_eq!(
+        discovery_search_plan(PullRequestBackend::Obs, &involvement, &BTreeSet::new()),
+        DiscoverySearchPlan::Targets(Vec::new())
+    );
+    assert_eq!(
+        discovery_search_plan(PullRequestBackend::Gitea, &involvement, &BTreeSet::new()),
+        DiscoverySearchPlan::PerRepo(Vec::new())
+    );
+    // Only the explicit broad opt-in searches globally.
+    let broad = Config {
+        watch_all_packages: true,
+        ..Config::default()
+    };
     assert_eq!(
         discovery_search_plan(PullRequestBackend::Obs, &broad, &BTreeSet::new()),
         DiscoverySearchPlan::Global
@@ -10382,6 +10648,7 @@ fn discover_sets_credential_ref_from_the_descriptor() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.new_records, 1);
     assert_eq!(
@@ -10514,6 +10781,7 @@ fn discover_refills_credential_ref_on_recheck() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.terminal_marked, 0);
     assert_eq!(
@@ -10661,6 +10929,44 @@ fn discover_bugwarden_marks_an_excluded_bug_terminal() {
     );
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
+fn discover_bugwarden_spares_an_escalated_bug_on_scope_but_not_closure() {
+    // Reassignment and exclusion are scope: an escalated bug
+    // stays for the human. Closure is server state: it
+    // retires even escalated.
+    for (tag, status, assignee, component, terminal) in [
+        ("reassigned", "CONFIRMED", "carol@example.com", "foo", 0),
+        ("excluded", "CONFIRMED", "alice@example.com", "gcc", 0),
+        ("closed", "RESOLVED", "alice@example.com", "foo", 1),
+    ] {
+        let path = tmp_path(&format!("bug-recheck-escalated-{tag}"));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut record = bug_record("bugzilla:1234567", "CONFIRMED");
+        record.escalation_reason = Some("needs a human".to_string());
+        queue.upsert(record);
+        let config = bugwarden_config();
+        let http = FakeHttpClient::new().with(
+            &crate::sources::bugwarden::bug_url(1234567),
+            &bug_json(1234567, status, assignee, "openSUSE Tumbleweed", component),
+        );
+        let report = discover_bugwarden(&http, &config, &mut queue, &dry(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.terminal_marked, terminal, "{tag}");
+        assert_eq!(
+            queue
+                .find("bugzilla.opensuse.org", "bugzilla:1234567")
+                .unwrap()
+                .status,
+            if terminal == 1 { "terminal" } else { "open" },
+            "{tag}"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
 }
 
 #[test]
@@ -11074,6 +11380,7 @@ fn discover_on_obs_filters_to_watch_scope() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.searched, 4);
     // Only the watched package is in scope: gcc is excluded,
@@ -11167,6 +11474,7 @@ fn discover_on_obs_multi_action_later_watched_action_admits() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.searched, 4);
     assert_eq!(report.in_scope, 2);
@@ -11233,6 +11541,7 @@ fn discover_on_recheck_multi_action_later_watched_action_refreshes() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.updated_records, 1);
     let record = queue.find("default", "obs:5").unwrap();
@@ -11464,6 +11773,7 @@ fn discover_on_drops_wrong_arm_closed_and_duplicate_summaries() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.searched, 5);
     assert_eq!(report.in_scope, 1);
@@ -11501,6 +11811,7 @@ fn discover_on_duplicate_after_out_of_scope_copy_is_retained() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.searched, 2);
     assert_eq!(report.in_scope, 1);
@@ -11550,6 +11861,7 @@ fn discover_on_duplicate_detail_mismatch_counts_once_per_row() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.searched, 2);
     assert_eq!(report.in_scope, 0);
@@ -11589,6 +11901,7 @@ fn discover_on_duplicate_silent_drops_warn_skipping() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.searched, 2);
     assert_eq!(report.in_scope, 0);
@@ -11628,6 +11941,7 @@ fn discover_on_duplicate_silent_drops_warn_skipping() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.searched, 2);
     assert_eq!(report.in_scope, 0);
@@ -11667,6 +11981,7 @@ fn discover_on_duplicate_silent_drops_warn_skipping() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.searched, 2);
     assert_eq!(report.in_scope, 0);
@@ -11692,6 +12007,7 @@ fn discover_on_duplicate_silent_drops_warn_skipping() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.in_scope, 1);
     assert_eq!(report.unresolved, 1);
@@ -11766,6 +12082,7 @@ fn discover_on_stored_recheck_failures_count_unresolved() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.unresolved, 3);
     assert_eq!(report.terminal_marked, 0);
@@ -11830,6 +12147,7 @@ fn discover_on_auth_rejection_counts_unvisited_rechecks() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.unresolved, 3);
     assert_eq!(report.terminal_marked, 0);
@@ -12158,6 +12476,7 @@ fn discover_on_admits_queued_repositories() {
         &mut queue,
         &dry(),
         &queued,
+        true,
     );
     assert_eq!(report.searched, 4);
     assert_eq!(report.in_scope, 3);
@@ -12243,6 +12562,7 @@ fn discover_on_obs_keeps_own_filings_by_sr_id() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     // gcc is excluded, but the request is freshcrab's own filing.
     assert_eq!(report.in_scope, 1);
@@ -12312,6 +12632,7 @@ fn discover_on_gitea_resolves_targets_with_show() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.searched, 2);
     // foo is watched; bar targets a pool/ branch and is excluded.
@@ -12345,6 +12666,7 @@ fn discover_on_qualified_scope_only() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.searched, 3);
     assert_eq!(report.in_scope, 1);
@@ -12375,6 +12697,7 @@ fn discover_on_qualified_scope_only() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.in_scope, 0);
     assert!(queue.find("default", "obs:1").is_none());
@@ -12408,6 +12731,7 @@ fn discover_on_own_filing_on_other_instance_not_admitted() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     // gcc is excluded, and the id is not ours on this
     // instance, so the request is out of scope.
@@ -12445,6 +12769,7 @@ fn discover_on_gitea_show_failure_is_unresolved_not_queued() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.unresolved, 1);
     assert_eq!(report.in_scope, 0);
@@ -12499,6 +12824,7 @@ fn discover_on_search_failure_rechecks_known_records() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert!(report.error.is_some(), "search error stands: {report:?}");
     assert_eq!(report.searched, 0);
@@ -12541,6 +12867,7 @@ fn discover_on_search_auth_failure_rechecks_nothing() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert!(report.error.is_some());
     assert_eq!(report.terminal_marked, 0);
@@ -12594,6 +12921,7 @@ fn discover_on_search_auth_failure_reads_no_detail() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert!(report.error.is_some(), "search error stands: {report:?}");
     assert_eq!(report.searched, 1);
@@ -12668,6 +12996,7 @@ fn discover_on_search_rate_limit_reads_no_detail_or_recheck() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert!(report.error.is_some(), "search error stands: {report:?}");
     assert_eq!(report.searched, 1);
@@ -12734,6 +13063,7 @@ fn discover_on_detail_rate_limit_stops_the_arm() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.unresolved, 2, "{report:?}");
     assert_eq!(source.shown(), vec!["gitea:openSUSE/foo#7".to_string()]);
@@ -12791,6 +13121,7 @@ fn discover_on_recheck_rate_limit_stops_the_arm() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.unresolved, 3, "{report:?}");
     assert_eq!(report.terminal_marked, 0);
@@ -12911,6 +13242,7 @@ fn discover_on_gitea_bare_packages_skips_global_search() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert!(
         source.searches().is_empty(),
@@ -12966,6 +13298,7 @@ fn discover_on_gitea_qualified_repos_scope_the_search() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     let searches = source.searches();
     assert_eq!(searches.len(), 1, "searches: {searches:?}");
@@ -13001,6 +13334,7 @@ fn discover_on_obs_qualified_and_queued_scope_the_search() {
         &mut queue,
         &dry(),
         &queued,
+        true,
     );
     let searches = source.searches();
     assert_eq!(searches.len(), 1, "searches: {searches:?}");
@@ -13045,6 +13379,7 @@ fn discover_on_obs_target_batch_failure_keeps_answered_batches() {
         &mut queue,
         &dry(),
         &queued,
+        true,
     );
     let searches = source.searches();
     assert!(searches.len() > 1, "searches: {searches:?}");
@@ -13085,6 +13420,7 @@ fn discover_on_obs_cross_batch_repeat_is_not_unresolved() {
         &mut queue,
         &dry(),
         &queued,
+        true,
     );
     let searches = source.searches();
     assert!(searches.len() > 1, "searches: {searches:?}");
@@ -13146,6 +13482,7 @@ fn discover_on_obs_bare_packages_without_queued_skips_search() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert!(
         source.searches().is_empty(),
@@ -13199,6 +13536,7 @@ fn discover_on_own_filing_case_variant_terminal_not_rechecked() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert!(source.shown().is_empty(), "shown: {:?}", source.shown());
     assert_eq!(report.unresolved, 0, "report: {report:?}");
@@ -13251,6 +13589,7 @@ fn discover_on_own_filing_case_variant_open_rechecked_once() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(source.shown(), vec!["gitea:openSUSE/foo#7".to_string()]);
     assert_eq!(report.unresolved, 0, "report: {report:?}");
@@ -13299,6 +13638,7 @@ fn discover_on_own_case_record_then_search_canonical_no_duplicate() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(queue.entries().len(), 1);
     config.packages = vec![];
@@ -13333,6 +13673,7 @@ fn discover_on_own_case_record_then_search_canonical_no_duplicate() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(queue.entries().len(), 1, "case-variant duplicate records");
     assert_eq!(report.new_records, 0, "report: {report:?}");
@@ -13379,6 +13720,7 @@ fn discover_on_own_terminal_no_record_settles() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.terminal_marked, 1, "report: {report:?}");
     assert_eq!(queue.entries().len(), 1);
@@ -13398,6 +13740,7 @@ fn discover_on_own_terminal_no_record_settles() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(source.shown().len(), 1, "terminal filing re-shown");
     let _ = fs::remove_file(&path);
@@ -13428,6 +13771,7 @@ fn discover_on_own_gone_no_record_settles() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.terminal_marked, 1, "report: {report:?}");
     assert_eq!(queue.entries().len(), 1);
@@ -13446,6 +13790,7 @@ fn discover_on_own_gone_no_record_settles() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(source.shown().len(), 1, "gone filing re-shown");
     let _ = fs::remove_file(&path);
@@ -13492,6 +13837,7 @@ fn discover_on_case_variant_packages_search_once() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(source.searches().len(), 1);
     assert_eq!(report.unresolved, 0, "report: {report:?}");
@@ -13540,6 +13886,7 @@ fn discover_on_gitea_watch_entry_case_variant_admits() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.in_scope, 1, "report: {report:?}");
     assert_eq!(queue.entries().len(), 1);
@@ -13563,6 +13910,7 @@ fn discover_on_search_failure_records_the_error() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert!(report.error.is_some());
     assert_eq!(report.searched, 0);
@@ -13779,6 +14127,7 @@ fn discover_marks_a_misconfigured_arm_skipped() {
         &dry(),
         scan,
         &BTreeSet::new(),
+        true,
         None,
     )
     .unwrap();
@@ -13831,6 +14180,7 @@ fn discover_folds_in_the_bugwarden_recheck_report() {
         &dry(),
         scan,
         &BTreeSet::new(),
+        true,
         None,
     )
     .unwrap();
@@ -13886,6 +14236,7 @@ fn discover_on_recheck_marks_gone_refs_terminal() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.terminal_marked, 2);
     assert_eq!(queue.find("default", "obs:55").unwrap().status, "terminal");
@@ -13914,6 +14265,7 @@ fn discover_on_recheck_leaves_records_alone_on_show_error() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.terminal_marked, 0);
     assert_eq!(queue.find("default", "obs:57").unwrap().status, "open");
@@ -13953,6 +14305,7 @@ fn discover_on_recheck_refreshes_a_still_open_miss() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.terminal_marked, 0);
     let record = queue.find("default", "obs:58").unwrap();
@@ -14006,6 +14359,7 @@ fn discover_on_recheck_rebinds_a_record_whose_instance_url_changed() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.terminal_marked, 0);
     let record = queue.find("default", "obs:58").unwrap();
@@ -14076,6 +14430,7 @@ fn discover_on_recheck_marks_an_out_of_scope_ref_terminal_when_it_merges() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.terminal_marked, 1);
     let record = queue.find("default", "obs:60").unwrap();
@@ -14089,7 +14444,7 @@ fn discover_on_recheck_marks_an_out_of_scope_ref_terminal_when_it_merges() {
 }
 
 #[test]
-fn discover_on_leaves_a_still_open_out_of_scope_ref_untouched() {
+fn discover_on_retires_a_still_open_out_of_scope_ref() {
     let path = tmp_path("recheck-out-of-scope-open");
     let mut store = Queue::open(&path).unwrap();
     let mut queue = ReviewQueue::new(&mut store);
@@ -14103,8 +14458,9 @@ fn discover_on_leaves_a_still_open_out_of_scope_ref_untouched() {
         None,
     ));
     // The search returns the ref out of scope and its show says
-    // still open: the record is left untouched — its title and
-    // binding are not refreshed, and it is not counted updated.
+    // still open: the record retires — title and binding are
+    // not refreshed, and it is not counted updated. This is
+    // the rescope path for records a wider scope admitted.
     let source = FakeSource::new(vec![summary(
         PullRequestRef::Obs(61),
         "bump gcc",
@@ -14128,18 +14484,144 @@ fn discover_on_leaves_a_still_open_out_of_scope_ref_untouched() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
-    assert_eq!(report.terminal_marked, 0);
+    assert_eq!(report.terminal_marked, 1);
     assert_eq!(report.updated_records, 0);
     let record = queue.find("default", "obs:61").unwrap();
-    assert_eq!(record.status, "open");
+    assert_eq!(record.status, "terminal");
     assert_eq!(record.title, "old title");
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(format!("{path}.lock"));
 }
 
 #[test]
-fn discover_on_leaves_an_omitted_out_of_scope_ref_untouched() {
+fn discover_on_defers_scope_retirement_while_queued_scope_incomplete() {
+    // A queued package whose devel lookup failed leaves its
+    // devel repository out of the queued set: a still-open
+    // record admitted solely through that repository reads
+    // out of scope on partial data and must not retire. The
+    // next run, with the lookup succeeding and the devel
+    // repository named, refreshes it in scope.
+    let path = tmp_path("recheck-incomplete-scope");
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    let config = test_config();
+    queue.upsert(ReviewRecord::new(
+        "obs:62",
+        "default",
+        "obs",
+        "old title",
+        "someone",
+        None,
+    ));
+    let source = FakeSource::new(vec![summary(
+        PullRequestRef::Obs(62),
+        "bump gcc",
+        "devel:gcc/gcc",
+    )])
+    .with_show(
+        "obs:62",
+        Ok(fake_pr(
+            PullRequestRef::Obs(62),
+            PullRequestStatus::Open,
+            "devel:gcc/gcc",
+            None,
+        )),
+    );
+    let report = discover_on(
+        &source,
+        PullRequestBackend::Obs,
+        &test_instance(),
+        &config,
+        &[],
+        &mut queue,
+        &dry(),
+        &BTreeSet::new(),
+        false,
+    );
+    assert_eq!(report.terminal_marked, 0, "{report:?}");
+    assert!(report.unresolved >= 1, "{report:?}");
+    assert_ne!(queue.find("default", "obs:62").unwrap().status, "terminal");
+    // Lookup succeeds: the devel repository joins the queued
+    // set and the record refreshes in scope.
+    let queued = BTreeSet::from(["devel:gcc/gcc".to_string()]);
+    let report = discover_on(
+        &source,
+        PullRequestBackend::Obs,
+        &test_instance(),
+        &config,
+        &[],
+        &mut queue,
+        &dry(),
+        &queued,
+        true,
+    );
+    assert_eq!(report.terminal_marked, 0, "{report:?}");
+    let record = queue.find("default", "obs:62").unwrap();
+    assert_eq!(record.status, "open");
+    assert_eq!(record.title, "bump gcc");
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
+fn discover_on_spares_human_and_escalated_out_of_scope_refs() {
+    // Still open but out of scope retires an ordinary record;
+    // a human-decided or escalated one stays for the human —
+    // scope alone never retires either.
+    let path = tmp_path("recheck-out-of-scope-protected");
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    let config = test_config();
+    let mut decided = ReviewRecord::new("obs:63", "default", "obs", "decided", "someone", None);
+    decided.human_decision = Some("approved".to_string());
+    queue.upsert(decided);
+    let mut escalated = ReviewRecord::new("obs:64", "default", "obs", "escalated", "someone", None);
+    escalated.escalation_reason = Some("needs a human".to_string());
+    queue.upsert(escalated);
+    let source = FakeSource::new(vec![
+        summary(PullRequestRef::Obs(63), "bump gcc", "devel:gcc/gcc"),
+        summary(PullRequestRef::Obs(64), "bump gcc", "devel:gcc/gcc"),
+    ])
+    .with_show(
+        "obs:63",
+        Ok(fake_pr(
+            PullRequestRef::Obs(63),
+            PullRequestStatus::Open,
+            "devel:gcc/gcc",
+            None,
+        )),
+    )
+    .with_show(
+        "obs:64",
+        Ok(fake_pr(
+            PullRequestRef::Obs(64),
+            PullRequestStatus::Open,
+            "devel:gcc/gcc",
+            None,
+        )),
+    );
+    let report = discover_on(
+        &source,
+        PullRequestBackend::Obs,
+        &test_instance(),
+        &config,
+        &[],
+        &mut queue,
+        &dry(),
+        &BTreeSet::new(),
+        true,
+    );
+    assert_eq!(report.terminal_marked, 0);
+    assert_eq!(queue.find("default", "obs:63").unwrap().status, "open");
+    assert_eq!(queue.find("default", "obs:64").unwrap().status, "open");
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
+fn discover_on_retires_an_omitted_out_of_scope_ref() {
     let path = tmp_path("recheck-omitted-out-of-scope");
     let mut store = Queue::open(&path).unwrap();
     let mut queue = ReviewQueue::new(&mut store);
@@ -14153,8 +14635,8 @@ fn discover_on_leaves_an_omitted_out_of_scope_ref_untouched() {
         None,
     ));
     // The search omits the ref entirely and its show says still
-    // open but targeting an excluded package: the record is
-    // left untouched, not refreshed as if it were in scope.
+    // open but targeting an excluded package: the record
+    // retires, not refreshed as if it were in scope.
     let source = FakeSource::new(vec![]).with_show(
         "obs:62",
         Ok(fake_pr(
@@ -14173,12 +14655,176 @@ fn discover_on_leaves_an_omitted_out_of_scope_ref_untouched() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
-    assert_eq!(report.terminal_marked, 0);
+    assert_eq!(report.terminal_marked, 1);
     assert_eq!(report.updated_records, 0);
     let record = queue.find("default", "obs:62").unwrap();
-    assert_eq!(record.status, "open");
+    assert_eq!(record.status, "terminal");
     assert_eq!(record.title, "old title");
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
+fn discover_on_keeps_bound_work_target_outside_queued_repositories() {
+    // Empty packages, broad watching off, `foo` pending: a
+    // still-open submission targeting `home:alice/foo` is
+    // bound work ingest and acting admit, even though the
+    // resolved devel repository is elsewhere and neither
+    // exact queued repository names the target. Discovery
+    // must not terminalize it; without the active entry, or
+    // with the package excluded, the same record retires.
+    // The Gitea arm reads the same bound-work predicate.
+    for (active, excluded, kept) in [
+        (true, false, true),
+        (false, false, false),
+        (true, true, false),
+    ] {
+        let path = tmp_path(&format!("bound-work-retirement-{active}-{excluded}"));
+        let mut store = Queue::open(&path).unwrap();
+        if active {
+            store
+                .add(
+                    QueueEntry::new(
+                        "foo",
+                        "1",
+                        "2",
+                        "fixture",
+                        &Target::Factory,
+                        UpdateKind::Routine,
+                    ),
+                    DedupChecks::none(),
+                    &live(),
+                )
+                .unwrap();
+        }
+        let mut queue = ReviewQueue::new(&mut store);
+        let config = Config {
+            packages: Vec::new(),
+            watch_all_packages: false,
+            exclusions: if excluded {
+                vec!["foo".to_string()]
+            } else {
+                Vec::new()
+            },
+            ..Config::default()
+        };
+        queue.upsert(ReviewRecord::new(
+            "obs:65",
+            "default",
+            "obs",
+            "old title",
+            "someone",
+            None,
+        ));
+        let source = FakeSource::new(vec![summary(
+            PullRequestRef::Obs(65),
+            "bump foo",
+            "home:alice/foo",
+        )])
+        .with_show(
+            "obs:65",
+            Ok(fake_pr(
+                PullRequestRef::Obs(65),
+                PullRequestStatus::Open,
+                "home:alice/foo",
+                None,
+            )),
+        );
+        let queued = BTreeSet::from([
+            "openSUSE:Factory/foo".to_string(),
+            "devel:foo/foo".to_string(),
+        ]);
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &queued,
+            true,
+        );
+        let record = queue.find("default", "obs:65").unwrap();
+        if kept {
+            assert_eq!(report.terminal_marked, 0, "{report:?}");
+            assert_eq!(record.status, "open");
+            assert_eq!(record.title, "bump foo");
+        } else {
+            assert_eq!(report.terminal_marked, 1, "{report:?}");
+            assert_eq!(record.status, "terminal");
+            assert_eq!(record.title, "old title");
+        }
+        drop(queue);
+        drop(store);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+    // Gitea: the same bound-work target on the other arm.
+    let path = tmp_path("bound-work-retirement-gitea");
+    let mut store = Queue::open(&path).unwrap();
+    store
+        .add(
+            QueueEntry::new(
+                "foo",
+                "1",
+                "2",
+                "fixture",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    let config = Config {
+        packages: Vec::new(),
+        watch_all_packages: false,
+        ..Config::default()
+    };
+    let reference = PullRequestRef::Gitea {
+        owner: "alice".to_string(),
+        repo: "foo".to_string(),
+        number: 7,
+    };
+    queue.upsert(ReviewRecord::new(
+        "gitea:alice/foo#7",
+        "default",
+        "gitea",
+        "old title",
+        "someone",
+        None,
+    ));
+    let source = FakeSource::new(vec![summary(reference.clone(), "bump foo", "alice/foo")])
+        .with_show(
+            "gitea:alice/foo#7",
+            Ok(fake_pr(
+                reference,
+                PullRequestStatus::Open,
+                "alice/foo",
+                Some("factory"),
+            )),
+        );
+    let report = discover_on(
+        &source,
+        PullRequestBackend::Gitea,
+        &test_instance(),
+        &config,
+        &[],
+        &mut queue,
+        &dry(),
+        &BTreeSet::new(),
+        true,
+    );
+    assert_eq!(report.terminal_marked, 0, "{report:?}");
+    let record = queue.find("default", "gitea:alice/foo#7").unwrap();
+    assert_eq!(record.status, "open");
+    assert_eq!(record.title, "bump foo");
+    drop(queue);
+    drop(store);
     let _ = fs::remove_file(&path);
     let _ = fs::remove_file(format!("{path}.lock"));
 }
@@ -25211,7 +25857,7 @@ fn classify_records_persists_verdicts() {
     let report = {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -25259,7 +25905,7 @@ fn classify_records_unparsable_snapshot_escalates_despite_freshness() {
     drop(queue);
 
     let report = classify_records(
-        &Config::default(),
+        &test_config(),
         "review_ruleset.json",
         &mut store,
         &live_run,
@@ -25369,14 +26015,7 @@ fn classify_records_refuses_a_bad_ruleset() {
     }
     assert!({
         let mut store = Queue::open(&queue_path).unwrap();
-        classify_records(
-            &Config::default(),
-            &ruleset_path,
-            &mut store,
-            &live_run,
-            None,
-        )
-        .is_err()
+        classify_records(&test_config(), &ruleset_path, &mut store, &live_run, None).is_err()
     });
     let mut store = Queue::open(&queue_path).unwrap();
     let queue = ReviewQueue::new(&mut store);
@@ -26339,7 +26978,7 @@ fn classify_records_escalates_human_verdicts_and_parks_them() {
     let report = {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -26370,7 +27009,7 @@ fn classify_records_escalates_human_verdicts_and_parks_them() {
     let report = {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -26403,7 +27042,7 @@ fn classify_records_reopens_escalated_on_state_change() {
     {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -26434,7 +27073,7 @@ fn classify_records_reopens_escalated_on_state_change() {
     let report = {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -26501,7 +27140,7 @@ fn classify_records_parks_escalated_on_pin_learn() {
     let report = {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -26545,7 +27184,7 @@ fn classify_records_parks_escalated_on_pin_learn() {
     let report = {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -26610,7 +27249,7 @@ fn classify_records_reopens_escalated_on_base_move() {
     {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -26648,7 +27287,7 @@ fn classify_records_reopens_escalated_on_base_move() {
     let report = {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -26677,7 +27316,7 @@ fn classify_records_reopens_escalated_on_ruleset_version_change() {
     {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -26714,7 +27353,7 @@ fn classify_records_reopens_escalated_on_ruleset_version_change() {
     let report = {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             &ruleset_v2_path,
             &mut store,
             &live_run,
@@ -26746,7 +27385,7 @@ fn classify_records_skips_not_refreshed() {
     let report = {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -26778,7 +27417,7 @@ fn classify_records_skips_not_refreshed() {
     let report = {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -26800,7 +27439,7 @@ fn human_handoff_report_lists_escalated_only() {
     {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -26841,7 +27480,7 @@ fn human_handoff_report_lists_escalated_only() {
     let report = {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -27232,7 +27871,7 @@ fn comment_queue(path: &str) {
     {
         let mut store = Queue::open(path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -27277,7 +27916,7 @@ fn comment_queue_three(path: &str) {
     {
         let mut store = Queue::open(path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -30702,7 +31341,7 @@ fn comment_queue_two_arms(path: &str) {
     {
         let mut store = Queue::open(path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -31073,7 +31712,7 @@ fn comment_on_posts_hotfix_before_routine() {
     {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -31159,7 +31798,7 @@ fn comment_on_uses_config_priority_overrides() {
     {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -31915,7 +32554,7 @@ fn accept_queue(path: &str) {
     {
         let mut store = Queue::open(path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -32590,7 +33229,7 @@ fn accept_trivial_on_skips_overflow_grace_deadline() {
     {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -32663,7 +33302,7 @@ fn accept_trivial_on_refuses_a_clean_regrade_with_a_nontrivial_diff() {
     {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -32743,7 +33382,7 @@ fn accept_trivial_on_accepts_a_clean_regrade_with_a_trivial_diff() {
     {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -32826,7 +33465,7 @@ fn accept_trivial_on_skips_malformed_target_repository() {
     {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -33132,7 +33771,7 @@ fn dry_run_grace_plan_budget(insertion: [&str; 2]) {
     {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -33372,7 +34011,7 @@ fn graded_accept_queue(path: &str, source_srcmd5: Option<String>, target_srcmd5:
     {
         let mut store = Queue::open(path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -33501,7 +34140,7 @@ fn accept_trivial_on_never_acts_on_an_ungraded_submission() {
         let live_run = live();
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -35066,7 +35705,7 @@ fn follow_up_trivial_on_keeps_grace_when_pin_learned() {
     {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -37175,7 +37814,7 @@ fn accept_trivial_on_keeps_grace_when_pin_learned() {
     {
         let mut store = Queue::open(&path).unwrap();
         classify_records(
-            &Config::default(),
+            &test_config(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -42049,7 +42688,7 @@ fn reclaim_park_survives_classify() {
         q.save(&live_run).unwrap();
     }
     let report = classify_records(
-        &Config::default(),
+        &test_config(),
         "review_ruleset.json",
         &mut store,
         &live_run,
@@ -42075,7 +42714,7 @@ fn reclaim_park_survives_classify() {
         q.save(&live_run).unwrap();
     }
     let report = classify_records(
-        &Config::default(),
+        &test_config(),
         "review_ruleset.json",
         &mut store,
         &live_run,
@@ -42119,7 +42758,7 @@ fn reclaim_park_of_never_classified_record_reopens_once() {
     // Never classified: the park cannot prove itself, so the
     // record re-opens and classifies.
     let report = classify_records(
-        &Config::default(),
+        &test_config(),
         "review_ruleset.json",
         &mut store,
         &live_run,
@@ -42147,7 +42786,7 @@ fn reclaim_park_of_never_classified_record_reopens_once() {
         q.save(&live_run).unwrap();
     }
     let report = classify_records(
-        &Config::default(),
+        &test_config(),
         "review_ruleset.json",
         &mut store,
         &live_run,
@@ -44817,6 +45456,134 @@ fn action_scope_derives_target_from_reference_pre_binding() {
 }
 
 #[test]
+fn action_scope_tracker_eligibility_ignores_obs_broad_flag() {
+    // A newly ingested tracker record has no binding or
+    // snapshot: its eligibility reads its own tracker rule
+    // (the configured Jira project, the bug component
+    // exclusions, the Redmine project exclusions), never
+    // the OBS broad flag. Toggling `watch_all_packages`
+    // under empty packages changes none of them.
+    for watch_all in [false, true] {
+        let config = Config {
+            packages: Vec::new(),
+            watch_all_packages: watch_all,
+            exclusions: vec!["gcc".to_string()],
+            jira_projects: vec!["FACTORY".to_string()],
+            ..Config::default()
+        };
+        let scope = PreparedReviewActionScope::new(&config, &[]);
+        let unbound = |reference: &str, backend: &str, target: &str| {
+            let mut record =
+                ReviewRecord::new(reference, "instance", backend, "fix", "someone", None);
+            record.ingest_target = target.to_string();
+            record
+        };
+        // The Jira reference itself names the project, so a
+        // record ingested before the target was retained
+        // still judges by `jira_projects` alone.
+        assert!(scope.in_scope(&unbound("jira:FACTORY-1", "jira", "")));
+        assert!(scope.in_scope(&unbound("jira:FACTORY-1", "jira", "FACTORY")));
+        assert!(!scope.in_scope(&unbound("jira:OTHER-1", "jira", "OTHER")));
+        assert!(!scope.in_scope(&unbound("jira:OTHER-1", "jira", "")));
+        // Bug and Redmine targets ride from ingest: the
+        // exclusions judge them under either broad setting.
+        assert!(scope.in_scope(&unbound(
+            "bugzilla:123",
+            "bugwarden",
+            "openSUSE Tumbleweed/foo"
+        )));
+        assert!(!scope.in_scope(&unbound(
+            "bugzilla:124",
+            "bugwarden",
+            "openSUSE Tumbleweed/gcc"
+        )));
+        assert!(scope.in_scope(&unbound("redmine:123", "redmine", "openSUSE Factory")));
+        assert!(!scope.in_scope(&unbound("redmine:124", "redmine", "gcc")));
+    }
+}
+
+#[test]
+fn action_scope_github_configured_repo_and_org_are_per_host() {
+    // GitHub involvement is configuration on the record's own
+    // host: a configured repo or queue org admits beside an
+    // empty package list, an unconfigured repo does not, and
+    // the same owner/repo or org on another host does not
+    // inherit the default host's lists (or vice versa).
+    let config = Config {
+        packages: Vec::new(),
+        watch_all_packages: false,
+        github_repos: vec!["geckonia/freshcrab".to_string()],
+        github_queue_orgs: vec!["geckonia".to_string()],
+        github_repos_by_host: [(
+            "ghe.example.com".to_string(),
+            vec!["other/tool".to_string()],
+        )]
+        .into_iter()
+        .collect(),
+        github_queue_orgs_by_host: [("ghe.example.com".to_string(), vec!["other".to_string()])]
+            .into_iter()
+            .collect(),
+        ..Config::default()
+    };
+    let scope = PreparedReviewActionScope::new(&config, &[]);
+    let record = |instance: &str, reference: &str| {
+        ReviewRecord::new(reference, instance, "github", "fix", "someone", None)
+    };
+    // Configured repo and org repo on the default host admit.
+    assert!(scope.in_scope(&record("github.com", "github:geckonia/freshcrab#7")));
+    assert!(scope.in_scope(&record("github.com", "github:Geckonia/anything#7")));
+    // Unconfigured owner/repo on the default host does not.
+    assert!(!scope.in_scope(&record("github.com", "github:stranger/tool#7")));
+    // The default host's repo/org do not admit on another host.
+    assert!(!scope.in_scope(&record("ghe.example.com", "github:geckonia/freshcrab#7")));
+    assert!(!scope.in_scope(&record("ghe.example.com", "github:geckonia/anything#7")));
+    // That host's own configured repo/org admit there only.
+    assert!(scope.in_scope(&record("ghe.example.com", "github:other/tool#7")));
+    assert!(scope.in_scope(&record("ghe.example.com", "github:other/anything#7")));
+    assert!(!scope.in_scope(&record("github.com", "github:other/tool#7")));
+    // Exclusions still win over configuration.
+    let config = Config {
+        exclusions: vec!["freshcrab".to_string()],
+        ..config
+    };
+    let scope = PreparedReviewActionScope::new(&config, &[]);
+    assert!(!scope.in_scope(&record("github.com", "github:geckonia/freshcrab#7")));
+}
+
+#[test]
+fn action_scope_github_unknown_host_admits_nothing() {
+    // A record naming no host (empty/default instance and no
+    // instance URL) must not fall back to github.com and match
+    // the default host's configured repos/orgs. The URL
+    // fallback still identifies the host when present.
+    let config = Config {
+        packages: Vec::new(),
+        watch_all_packages: false,
+        github_repos: vec!["geckonia/freshcrab".to_string()],
+        github_queue_orgs: vec!["geckonia".to_string()],
+        ..Config::default()
+    };
+    let scope = PreparedReviewActionScope::new(&config, &[]);
+    let record = |instance: &str, url: &str| {
+        let mut record = ReviewRecord::new(
+            "github:geckonia/freshcrab#7",
+            instance,
+            "github",
+            "fix",
+            "someone",
+            None,
+        );
+        record.instance_url = url.to_string();
+        record
+    };
+    assert!(!scope.in_scope(&record("", "")));
+    assert!(!scope.in_scope(&record("default", "")));
+    assert!(scope.in_scope(&record("", "https://github.com")));
+    assert!(scope.in_scope(&record("default", "https://api.github.com")));
+    assert!(!scope.in_scope(&record("", "https://ghe.example.com")));
+}
+
+#[test]
 fn classify_records_counts_mid_not_open_and_out_of_scope() {
     // The report counters name each outcome exactly once:
     // a draft holds at the mid tier, a snapshot whose ref
@@ -44842,7 +45609,7 @@ fn classify_records_counts_mid_not_open_and_out_of_scope() {
     queue.save(&live_run).unwrap();
     drop(queue);
     let report = classify_records(
-        &Config::default(),
+        &test_config(),
         "review_ruleset.json",
         &mut store,
         &live_run,
@@ -45101,6 +45868,7 @@ fn arm_reports_name_their_instance_and_failure() {
         &mut queue,
         &dry(),
         &BTreeSet::new(),
+        true,
     );
     assert_eq!(report.alias, "production");
     assert_eq!(report.backend, "obs");

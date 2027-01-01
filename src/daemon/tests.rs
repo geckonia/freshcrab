@@ -14,6 +14,17 @@ use std::sync::Arc;
 const FP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const FP_OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
+/// The explicit broad opt-in: ingest-mechanics fixtures that
+/// poll OBS/Gitea submissions name it, since an empty
+/// `packages` list alone is the involvement scope and admits
+/// no repository by name.
+fn broad_config() -> Config {
+    Config {
+        watch_all_packages: true,
+        ..Config::default()
+    }
+}
+
 fn test_notifier() -> (Notifier, Arc<FakeHttpClient>) {
     // Canned 200s, so the posts succeed and the event is marked
     // sent (without them the fake fails the post and the next
@@ -1596,7 +1607,7 @@ fn ingest_upserts_submissions_and_bugs() {
         &items,
         &labels(),
         &label_urls(),
-        &Config::default(),
+        &broad_config(),
         &[],
         &live(),
         &HashMap::new(),
@@ -1631,7 +1642,7 @@ fn ingest_upserts_submissions_and_bugs() {
         &items,
         &labels(),
         &label_urls(),
-        &Config::default(),
+        &broad_config(),
         &[],
         &live(),
         &HashMap::new(),
@@ -3243,7 +3254,7 @@ fn ingest_preserves_binding_and_classification() {
         &items,
         &labels(),
         &label_urls(),
-        &Config::default(),
+        &broad_config(),
         &[],
         &live(),
         &HashMap::new(),
@@ -3269,7 +3280,7 @@ fn ingest_marks_merged_terminal_and_reopens() {
         &[merged],
         &labels(),
         &label_urls(),
-        &Config::default(),
+        &broad_config(),
         &[],
         &live(),
         &HashMap::new(),
@@ -3283,7 +3294,7 @@ fn ingest_marks_merged_terminal_and_reopens() {
         &[open],
         &labels(),
         &label_urls(),
-        &Config::default(),
+        &broad_config(),
         &[],
         &live(),
         &HashMap::new(),
@@ -3397,7 +3408,7 @@ fn ingest_poll_items_with_vars_sets_credential_ref() {
         &[github, gitlab, obs],
         &labels,
         &urls,
-        &Config::default(),
+        &broad_config(),
         &[],
         &live(),
         &descriptors,
@@ -3510,7 +3521,7 @@ fn ingest_poll_items_keys_the_descriptor_per_forge_and_url() {
         &[obs, gitea, gitea_other],
         &labels,
         &urls,
-        &Config::default(),
+        &broad_config(),
         &[],
         &live(),
         &descriptors,
@@ -3599,7 +3610,7 @@ fn ingest_poll_items_resolves_shared_alias_label_per_forge() {
         &[obs, gitea],
         &labels,
         &urls,
-        &Config::default(),
+        &broad_config(),
         &[],
         &live(),
         &descriptors,
@@ -3707,7 +3718,7 @@ fn ingest_poll_items_tells_same_host_instances_apart_by_url() {
         &[first, second],
         &labels,
         &urls,
-        &Config::default(),
+        &broad_config(),
         &[],
         &live(),
         &descriptors,
@@ -3769,7 +3780,7 @@ fn ingest_poll_items_with_vars_resolves_shared_host_label_per_forge() {
         &[obs, gitea],
         &labels,
         &urls,
-        &Config::default(),
+        &broad_config(),
         &[],
         &live(),
         &HashMap::new(),
@@ -3816,7 +3827,7 @@ fn ingest_marks_unlisted_github_and_gitlab_terminal_on_a_complete_poll() {
         &[github, gitlab],
         &labels(),
         &label_urls(),
-        &Config::default(),
+        &broad_config(),
         &complete,
         &live(),
         &HashMap::new(),
@@ -3831,7 +3842,7 @@ fn ingest_marks_unlisted_github_and_gitlab_terminal_on_a_complete_poll() {
         &[],
         &labels(),
         &label_urls(),
-        &Config::default(),
+        &broad_config(),
         &complete,
         &live(),
         &HashMap::new(),
@@ -3851,6 +3862,274 @@ fn ingest_marks_unlisted_github_and_gitlab_terminal_on_a_complete_poll() {
             .unwrap()
             .status,
         "terminal"
+    );
+}
+
+#[test]
+fn ingest_sweep_spares_human_and_escalated_and_retires_listed_out_of_scope_gitlab() {
+    // Scope/absence retirement never takes a human-decided or
+    // escalated record, on any swept forge: removing a repo
+    // from the GitHub scope (absence from a complete poll) or
+    // narrowing the shared scope (a listed GitLab item ingest
+    // now drops) keeps the human surface. An ordinary absent
+    // GitHub record and an ordinary listed out-of-scope GitLab
+    // record retire — GitLab has no by-id re-check leg, so the
+    // listed retirement is what rescopes it.
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let mut queue = tmp_queue(dir.path());
+    let mut review = ReviewQueue::new(&mut queue);
+    let mut seed = |reference: &str, backend: &str, human: bool, escalated: bool| {
+        let mut record = ReviewRecord::new(reference, "default", backend, "title", "author", None);
+        if human {
+            record.human_decision = Some("approved".to_string());
+        }
+        if escalated {
+            record.escalation_reason = Some("needs a human".to_string());
+        }
+        assert!(review.upsert(record));
+    };
+    seed("github:geckonia/freshcrab#12", "github", false, true);
+    seed("github:geckonia/geectl#7", "github", true, false);
+    seed("github:geckonia/rpmcrab#3", "github", false, false);
+    seed("gitlab:group/absent!9", "gitlab", false, true);
+    seed("gitlab:group/ordinary!1", "gitlab", false, false);
+    seed("gitlab:group/escalated!2", "gitlab", false, true);
+    seed("gitlab:group/decided!3", "gitlab", true, false);
+    // The GitLab global poll still lists the three records;
+    // the empty package list admits none of them. The GitHub
+    // poll lists nothing (the repos left the configured scope).
+    let listed = |project: &str, id: u64, iid: u64| {
+        let mut item = submission(
+            gitlab_handle("gitlab.example.com", id, iid),
+            ForgeKind::GitLab,
+        );
+        item.target = project.to_string();
+        item.status = "opened".to_string();
+        item
+    };
+    let complete = [
+        (ForgeKind::GitHub, "default".to_string()),
+        (ForgeKind::GitLab, "default".to_string()),
+    ];
+    let report = ingest_poll_items(
+        &mut review,
+        &[
+            listed("group/ordinary", 41, 1),
+            listed("group/escalated", 42, 2),
+            listed("group/decided", 43, 3),
+        ],
+        &labels(),
+        &label_urls(),
+        &Config::default(),
+        &complete,
+        &live(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    assert_eq!(report.skipped_out_of_scope, 3);
+    // Ordinary absent GitHub + ordinary listed GitLab retire;
+    // every human-decided/escalated record stays open.
+    assert_eq!(report.marked_terminal, 2, "{report:?}");
+    for (reference, status) in [
+        ("github:geckonia/freshcrab#12", "open"),
+        ("github:geckonia/geectl#7", "open"),
+        ("github:geckonia/rpmcrab#3", "terminal"),
+        ("gitlab:group/absent!9", "open"),
+        ("gitlab:group/ordinary!1", "terminal"),
+        ("gitlab:group/escalated!2", "open"),
+        ("gitlab:group/decided!3", "open"),
+    ] {
+        assert_eq!(
+            review.record("default", reference).unwrap().status,
+            status,
+            "{reference}"
+        );
+    }
+    // A later complete poll listing nothing retires nothing
+    // more: absence alone never takes the protected records.
+    let report = ingest_poll_items(
+        &mut review,
+        &[],
+        &labels(),
+        &label_urls(),
+        &Config::default(),
+        &complete,
+        &live(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    assert_eq!(report.marked_terminal, 0);
+}
+
+#[test]
+fn ingest_keeps_bound_gitlab_work_when_scope_narrows() {
+    // Bound work is involvement: a pending entry for `foo`
+    // admits a listed GitLab `org/foo` MR under the acting
+    // scope even when `packages` narrows to empty with broad
+    // watching off, so ingest admits and refreshes it instead
+    // of retiring it on the scope evidence. An unbound listed
+    // MR beside it still retires, and a finished entry binds
+    // nothing. A bare `foo` selector admits the bound MR the
+    // same way; an exclusion still wins over the binding.
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let mut queue = tmp_queue(dir.path());
+    queue
+        .add(
+            QueueEntry::new(
+                "foo",
+                "1",
+                "2",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+    let mut finished = QueueEntry::new(
+        "bar",
+        "1",
+        "2",
+        "repology",
+        &Target::Factory,
+        UpdateKind::Routine,
+    );
+    finished.status = "done".to_string();
+    queue.add(finished, DedupChecks::none(), &live()).unwrap();
+    let mut running = QueueEntry::new(
+        "baz",
+        "1",
+        "2",
+        "repology",
+        &Target::Factory,
+        UpdateKind::Routine,
+    );
+    running.status = "in_progress".to_string();
+    queue.add(running, DedupChecks::none(), &live()).unwrap();
+    let mut review = ReviewQueue::new(&mut queue);
+    for reference in ["gitlab:org/foo!1", "gitlab:org/bar!2", "gitlab:org/baz!3"] {
+        assert!(review.upsert(ReviewRecord::new(
+            reference, "default", "gitlab", "title", "author", None,
+        )));
+    }
+    let listed = |project: &str, id: u64, iid: u64| {
+        let mut item = submission(
+            gitlab_handle("gitlab.example.com", id, iid),
+            ForgeKind::GitLab,
+        );
+        item.target = project.to_string();
+        item.status = "opened".to_string();
+        item
+    };
+    let complete = [(ForgeKind::GitLab, "default".to_string())];
+    let items = [
+        listed("org/foo", 41, 1),
+        listed("org/bar", 42, 2),
+        listed("org/baz", 43, 3),
+    ];
+    let report = ingest_poll_items(
+        &mut review,
+        &items,
+        &labels(),
+        &label_urls(),
+        &Config::default(),
+        &complete,
+        &live(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    assert_eq!(report.skipped_out_of_scope, 1, "{report:?}");
+    assert_eq!(report.marked_terminal, 1, "{report:?}");
+    assert_eq!(
+        review.record("default", "gitlab:org/foo!1").unwrap().status,
+        "open"
+    );
+    assert_eq!(
+        review.record("default", "gitlab:org/bar!2").unwrap().status,
+        "terminal"
+    );
+    // An in-progress entry binds the same way a pending one does.
+    assert_eq!(
+        review.record("default", "gitlab:org/baz!3").unwrap().status,
+        "open"
+    );
+    // A bare package selector binds the same way.
+    let bare = Config {
+        packages: vec!["foo".to_string()],
+        ..Config::default()
+    };
+    let report = ingest_poll_items(
+        &mut review,
+        &[listed("org/foo", 41, 1)],
+        &labels(),
+        &label_urls(),
+        &bare,
+        &[],
+        &live(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    assert_eq!(report.skipped_out_of_scope, 0, "{report:?}");
+    assert_eq!(report.marked_terminal, 0, "{report:?}");
+    assert_eq!(
+        review.record("default", "gitlab:org/foo!1").unwrap().status,
+        "open"
+    );
+    // An exclusion wins over the binding, as it does in the
+    // acting scope: the listed MR retires.
+    let excluded = Config {
+        exclusions: vec!["foo".to_string()],
+        ..Config::default()
+    };
+    let report = ingest_poll_items(
+        &mut review,
+        &[listed("org/foo", 41, 1)],
+        &labels(),
+        &label_urls(),
+        &excluded,
+        &[],
+        &live(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    assert_eq!(report.marked_terminal, 1, "{report:?}");
+    assert_eq!(
+        review.record("default", "gitlab:org/foo!1").unwrap().status,
+        "terminal"
+    );
+    // The bound reading is shared across the repository forges:
+    // a listed OBS submission targeting the bound package
+    // admits under the empty list too.
+    let report = ingest_poll_items(
+        &mut review,
+        &[submission(
+            obs_handle("api.opensuse.org", 1400001),
+            ForgeKind::Obs,
+        )],
+        &labels(),
+        &label_urls(),
+        &Config::default(),
+        &[],
+        &live(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    assert_eq!(report.skipped_out_of_scope, 0, "{report:?}");
+    assert_eq!(report.upserted, 1, "{report:?}");
+}
+
+#[test]
+fn retirement_reason_log_phrases_name_the_reason() {
+    // A listed record is not "no longer listed": the scope
+    // retirement logs its own reason.
+    assert_eq!(
+        super::cycle::RetirementReason::Absent.log_phrase(),
+        "is no longer listed"
+    );
+    assert_eq!(
+        super::cycle::RetirementReason::OutOfScope.log_phrase(),
+        "is outside the watch scope"
     );
 }
 
@@ -3930,7 +4209,7 @@ fn ingest_sweep_skips_incomplete_polls_and_other_forges() {
         &[github, obs],
         &labels(),
         &label_urls(),
-        &Config::default(),
+        &broad_config(),
         &[],
         &live(),
         &HashMap::new(),
@@ -3942,7 +4221,7 @@ fn ingest_sweep_skips_incomplete_polls_and_other_forges() {
         &[],
         &labels(),
         &label_urls(),
-        &Config::default(),
+        &broad_config(),
         &[],
         &live(),
         &HashMap::new(),
@@ -3963,7 +4242,7 @@ fn ingest_sweep_skips_incomplete_polls_and_other_forges() {
         &[],
         &labels(),
         &label_urls(),
-        &Config::default(),
+        &broad_config(),
         &complete,
         &live(),
         &HashMap::new(),
@@ -4133,7 +4412,7 @@ fn ingest_sweep_retires_the_old_gitlab_reference_on_rename() {
         &[gitlab],
         &labels(),
         &label_urls(),
-        &Config::default(),
+        &broad_config(),
         &complete,
         &live(),
         &HashMap::new(),
@@ -4152,7 +4431,7 @@ fn ingest_sweep_retires_the_old_gitlab_reference_on_rename() {
         &[renamed],
         &labels(),
         &label_urls(),
-        &Config::default(),
+        &broad_config(),
         &complete,
         &live(),
         &HashMap::new(),
@@ -4375,7 +4654,7 @@ fn ingest_upserts_github_and_gitlab_items_by_handle() {
         &items,
         &labels(),
         &label_urls(),
-        &Config::default(),
+        &broad_config(),
         &[],
         &live(),
         &HashMap::new(),
@@ -4404,7 +4683,7 @@ fn ingest_upserts_github_and_gitlab_items_by_handle() {
         &items,
         &labels(),
         &label_urls(),
-        &Config::default(),
+        &broad_config(),
         &[],
         &live(),
         &HashMap::new(),
@@ -4438,7 +4717,7 @@ fn ingest_keeps_nested_group_gitlab_merge_request() {
         &[gitlab],
         &labels(),
         &label_urls(),
-        &Config::default(),
+        &broad_config(),
         &[],
         &live(),
         &HashMap::new(),
@@ -4475,7 +4754,7 @@ fn ingest_marks_closed_github_and_gitlab_terminal() {
         &[github.clone(), gitlab.clone()],
         &labels(),
         &label_urls(),
-        &Config::default(),
+        &broad_config(),
         &[],
         &live(),
         &HashMap::new(),
@@ -4505,7 +4784,7 @@ fn ingest_marks_closed_github_and_gitlab_terminal() {
         &[github, gitlab],
         &labels(),
         &label_urls(),
-        &Config::default(),
+        &broad_config(),
         &[],
         &live(),
         &HashMap::new(),
@@ -4963,6 +5242,8 @@ fn ingest_admits_listed_jira_issue_and_carries_base_url() {
         .record("jira", "jira:FACTORY-1")
         .expect("listed Jira issue ingested");
     assert_eq!(record.instance_url, "https://example.atlassian.net");
+    // The polled target is retained for scope judgement.
+    assert_eq!(record.ingest_target, "FACTORY");
     assert_eq!(
         crate::notify::NotifyItem::from_record(record)
             .url
@@ -5009,6 +5290,7 @@ fn ingest_admits_redmine_task_carries_base_url_and_sweeps_absent() {
     assert_eq!(record.backend, "redmine");
     assert_eq!(record.status, "open");
     assert_eq!(record.instance_url, "https://progress.example.org");
+    assert_eq!(record.ingest_target, "openSUSE Factory");
     assert_eq!(
         crate::notify::NotifyItem::from_record(record)
             .url
@@ -5055,8 +5337,15 @@ fn bare_packages_poll_scope_admits_nothing_on_obs_gitea() {
     for forge in [ForgeKind::GitHub, ForgeKind::GitLab] {
         assert!(!scope_for_forge(&config, &shared, forge).admit_none);
     }
-    // Broad default still broad on every arm.
-    let broad = Config::default();
+    // The involvement scope (empty list, no opt-in) searches
+    // nothing on OBS/Gitea; the explicit broad opt-in still
+    // polls broad on every arm.
+    let involvement = Config::default();
+    let shared = watch_scope(&involvement);
+    for forge in [ForgeKind::Obs, ForgeKind::Gitea] {
+        assert!(scope_for_forge(&involvement, &shared, forge).admit_none);
+    }
+    let broad = broad_config();
     let shared = watch_scope(&broad);
     assert!(!scope_for_forge(&broad, &shared, ForgeKind::Gitea).admit_none);
 }
@@ -5091,8 +5380,12 @@ fn excluded_packages_poll_scope_admits_nothing_on_obs_gitea() {
     let gitea = scope_for_forge(&config, &shared, ForgeKind::Gitea);
     assert!(!gitea.admit_none);
     assert_eq!(gitea.repositories, vec!["openSUSE/bar".to_string()]);
-    // Broad default with exclusions still polls broad.
+    // Broad opt-in with exclusions still polls broad; the
+    // involvement scope with exclusions searches nothing.
     let config = load_config_text("exclusions:\n  - foo\n").unwrap();
+    let shared = watch_scope(&config);
+    assert!(scope_for_forge(&config, &shared, ForgeKind::Gitea).admit_none);
+    let config = load_config_text("watch_all_packages: true\nexclusions:\n  - foo\n").unwrap();
     let shared = watch_scope(&config);
     assert!(!scope_for_forge(&config, &shared, ForgeKind::Gitea).admit_none);
 }
@@ -5104,8 +5397,9 @@ fn scope_for_forge_admit_nothing_states() {
     // path, or an OBS-only colon entry on the Gitea arm.
     // None of them may read as the broad default and
     // global-search the OBS/Gitea poll; the swept arms keep
-    // listing (their poll is the retirement read, and a
-    // listed-but-excluded row never retires its record).
+    // listing (their poll is the retirement read; a listed
+    // out-of-scope GitLab row retires its record, other
+    // listed-but-excluded rows never do).
     let excluded = load_config_text(
         "packages:\n  - geckonia/freshcrab\n  - openSUSE:Factory/tmux\nexclusions:\n  - freshcrab\n  - tmux\n",
     )
@@ -5151,10 +5445,17 @@ fn scope_for_forge_admit_nothing_states() {
         vec!["openSUSE:Factory/tmux".to_string()]
     );
 
-    // Broad with exclusions is still broad: the global
-    // search is the only way to list what the exclusions
-    // then filter at ingest.
-    let broad = load_config_text("exclusions:\n  - tmux\n").unwrap();
+    // The involvement scope admits nothing on OBS/Gitea:
+    // no global search behind the operator's back.
+    let involvement = load_config_text("exclusions:\n  - tmux\n").unwrap();
+    let shared = watch_scope(&involvement);
+    for forge in [ForgeKind::Obs, ForgeKind::Gitea] {
+        assert!(scope_for_forge(&involvement, &shared, forge).admit_none);
+    }
+    // Broad opt-in with exclusions is still broad: the
+    // global search is the only way to list what the
+    // exclusions then filter at ingest.
+    let broad = load_config_text("watch_all_packages: true\nexclusions:\n  - tmux\n").unwrap();
     let shared = watch_scope(&broad);
     for forge in [ForgeKind::Obs, ForgeKind::Gitea] {
         let scope = scope_for_forge(&broad, &shared, forge);
@@ -5220,8 +5521,9 @@ fn item_is_open_reads_jira_category_key() {
 #[test]
 fn scope_for_forge_mixed_config_keeps_other_forges_broad() {
     // The mixed config that broke the fold: `jira_projects`
-    // set, `packages:` empty (the broad default). Jira polls
-    // only its keys; every other forge still admits all.
+    // set, `packages:` empty (the involvement scope). Jira
+    // polls only its keys; OBS/Gitea search nothing, and the
+    // configured-list forges keep listing.
     let config = load_config_text("jira_projects:\n  - FACTORY\n").unwrap();
     let shared = watch_scope(&config);
     assert!(shared.repositories.is_empty());
@@ -5235,8 +5537,8 @@ fn scope_for_forge_mixed_config_keeps_other_forges_broad() {
     assert!(config.admits_target(ForgeKind::Jira, "FACTORY"));
     assert!(!config.admits_target(ForgeKind::Jira, "OTHER"));
     let obs = scope_for_forge(&config, &shared, ForgeKind::Obs);
-    assert!(obs.admits("devel:foo/foo"));
-    assert!(obs.admits("FACTORY"));
+    assert!(obs.admit_none);
+    assert!(!obs.admits("devel:foo/foo"));
     let github = scope_for_forge(&config, &shared, ForgeKind::GitHub);
     assert!(github.admits("owner/repo"));
     let bugwarden = scope_for_forge(&config, &shared, ForgeKind::Bugwarden);
@@ -7206,7 +7508,7 @@ fn two_github_hosts_fixture() -> (Config, FakeHttpClient) {
 
 fn token_poll_fixture() -> (Config, FakeHttpClient) {
     let config = load_config_text(
-        "forges:\n  - github\n  - gitlab\ngithub_repos:\n  - geckonia/freshcrab\n",
+        "forges:\n  - github\n  - gitlab\ngithub_repos:\n  - geckonia/freshcrab\npackages:\n  - group/project\n",
     )
     .unwrap();
     let http = FakeHttpClient::new()

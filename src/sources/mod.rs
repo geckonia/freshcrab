@@ -398,8 +398,11 @@ pub struct SourceItem {
     /// `indeterminate`, `done`), or `open` on Redmine.
     pub status: String,
     /// Where the change goes to: `project/package` on OBS,
-    /// `owner/repo` on Gitea, `product/component` on Bugzilla,
-    /// the project name on Redmine.
+    /// `owner/repo` on Gitea and GitHub, the project path on
+    /// GitLab, `product/component` on Bugzilla, the project
+    /// key on Jira, the project name on Redmine. Ingest
+    /// retains it on the record (`ingest_target`) so scope
+    /// can judge a binding-less record.
     pub target: String,
     /// The logins assigned to the item, when the poll carries them
     /// (GitHub `assignees`); empty when the poll does not carry
