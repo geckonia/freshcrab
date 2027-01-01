@@ -4036,6 +4036,25 @@ fn mark_collected_replay_finishes_a_link_then_remove_crash() {
 }
 
 #[test]
+fn mark_collected_replay_refuses_an_identical_copy_archive() {
+    // Identical bytes at both names is not the
+    // link-then-remove crash window unless both names are
+    // the same inode: a copy standing in done/ beside a
+    // live collected file is triage, and removing the live
+    // name would delete a record the archive does not hold
+    // as the same file.
+    let dir = crate::test_support::test_tempdir().unwrap();
+    let live = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COLLECTED);
+    std::fs::create_dir(dir.path().join("done")).unwrap();
+    let archived = dir.path().join("done").join("run-1.json");
+    std::fs::copy(&live, &archived).unwrap();
+    let err = mark_handover_collected(&live, "run-1").unwrap_err();
+    assert!(err.contains("already stands"), "{err}");
+    assert!(live.exists(), "live collected file removed for a copy");
+    assert_eq!(read_handover_file(&live).state, HANDOVER_STATE_COLLECTED);
+}
+
+#[test]
 fn brief_variants_share_assignment_and_steps() {
     // The shared variant splice: both renders carry the
     // identical assignment block and steps 1-6, drop both

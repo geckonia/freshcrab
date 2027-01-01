@@ -735,6 +735,41 @@ fn workdir_usage_unreadable_subdir_breaches() {
 }
 
 #[test]
+fn workdir_usage_breadth_holds_only_ancestor_fds() {
+    // The walk must not open a directory fd per discovered
+    // child: a wide tree under a low fd limit measures
+    // fine when only ancestor fds stand. The limit is set
+    // in a child process so the suite's own fd table is
+    // never squeezed.
+    if std::env::var_os("FRESHCRAB_FD_BREADTH_CHILD").is_some() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        for n in 0..200 {
+            let sub = dir.path().join(format!("d{n}"));
+            std::fs::create_dir(&sub).unwrap();
+            std::fs::write(sub.join("f"), b"x").unwrap();
+        }
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        rustix::process::setrlimit(
+            rustix::process::Resource::Nofile,
+            rustix::process::Rlimit {
+                current: Some(64),
+                maximum: limit.maximum,
+            },
+        )
+        .unwrap();
+        let usage = measure_workdir(dir.path(), 1 << 20, WORKDIR_MAX_ENTRIES)
+            .expect("wide tree measures under a low fd limit");
+        // 200 dirs + 200 files, plus the tempdir markers.
+        assert!(usage.entries >= 400, "{usage:?}");
+        return;
+    }
+    crate::test_support::run_child_test_with_env(
+        "live_executor::tests::workdir_usage_breadth_holds_only_ancestor_fds",
+        &[("FRESHCRAB_FD_BREADTH_CHILD", std::path::Path::new("1"))],
+    );
+}
+
+#[test]
 fn workdir_usage_refuses_a_symlinked_root() {
     // The root swapped for a symlink must not walk the
     // target tree as the workdir.
@@ -3110,4 +3145,28 @@ fn bounded_output_kills_a_wedged_child_and_detaches_a_held_pipe() {
         run_bounded_output(&mut command, std::time::Duration::from_secs(10), "test op").unwrap();
     assert!(output.status.success());
     assert_eq!(output.stdout.len(), MAX_BOUNDED_OUTPUT_BYTES);
+}
+
+#[test]
+fn bounded_output_reclaims_reader_slot_from_a_pipe_holding_grandchild() {
+    // A grandchild holding stdout past the reader grace
+    // must not leak its reader slot for the pipe's whole
+    // lifetime: repeated wedges would exhaust the global
+    // reader budget and refuse every later operation.
+    let baseline = PIPE_READER_THREADS.load(std::sync::atomic::Ordering::SeqCst);
+    let mut command = std::process::Command::new("sh");
+    command.args(["-c", "(sleep 10) & echo done"]);
+    let output =
+        run_bounded_output(&mut command, std::time::Duration::from_secs(10), "test op").unwrap();
+    assert!(output.status.success());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while PIPE_READER_THREADS.load(std::sync::atomic::Ordering::SeqCst) > baseline
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        PIPE_READER_THREADS.load(std::sync::atomic::Ordering::SeqCst) <= baseline,
+        "detached pipe reader slot never reclaimed"
+    );
 }

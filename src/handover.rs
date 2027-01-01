@@ -4204,14 +4204,23 @@ fn archive_collected_handover(
             // The link-then-remove crash window: a prior
             // archive linked the collected file into done/
             // and died before removing the live name, so
-            // both names stand with identical bytes. That
-            // replay finishes the move instead of wedging
-            // on "already stands" forever. A differing
-            // archive, or a live file that moved on, is
-            // still triage below.
-            let identical = read_bounded_handover(&archived)
-                .is_ok_and(|text| text == expected_text)
-                && read_bounded_handover(live).is_ok_and(|text| text == expected_text);
+            // both names stand as the same inode with the
+            // collected bytes. That replay finishes the move
+            // instead of wedging on "already stands" forever.
+            // Identical bytes at a different inode is a copy,
+            // not the crash window: removing the live name
+            // would delete a record the archive does not hold
+            // as the same file, and a watcher replacing live
+            // between the read and the remove must not lose
+            // its fresh record either — the identity check
+            // beside the byte check is what proves the live
+            // name is the archived file. A differing archive,
+            // or a live file that moved on, is still triage
+            // below.
+            let identical = crate::atomic::same_file_identity(live, &archived)
+                && read_bounded_handover(&archived).is_ok_and(|text| text == expected_text)
+                && read_bounded_handover(live).is_ok_and(|text| text == expected_text)
+                && crate::atomic::same_file_identity(live, &archived);
             if identical {
                 std::fs::remove_file(live).map_err(|e| {
                     format!(
@@ -4252,6 +4261,21 @@ fn archive_collected_handover(
             archived.display()
         )
     })?;
+    // The live name goes only while it still names the
+    // archived inode: a watcher replacing live between the
+    // link and the remove landed a fresh terminal record,
+    // and removing the name would delete it and report the
+    // archive as the move. Roll the link back (only while
+    // the archive still names the linked inode beside a
+    // live name that moved on — checked by content, since
+    // the live identity is the replacement's now) and leave
+    // the fresh record standing.
+    if !crate::atomic::same_file_identity(live, &archived) {
+        if read_bounded_handover(&archived).is_ok_and(|text| text == expected_text) {
+            let _ = std::fs::remove_file(&archived);
+        }
+        return Ok(MarkCollectedOutcome::NotCompleted);
+    }
     if let Err(e) = std::fs::remove_file(live) {
         // Roll back only the link this call made: an
         // archive replaced meanwhile is not ours to remove.
