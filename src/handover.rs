@@ -4138,6 +4138,48 @@ fn confirm_archived_handover(
 /// the rename is caught after the fact and put back, so the
 /// terminal state it moved to stands at the live path instead
 /// of being archived as collected.
+/// The (device, inode) identity of the file at `path`, when
+/// it can be read: the proof a rollback removes only the
+/// file it linked. `None` off Unix or when unreadable —
+/// identity unproven, never assumed.
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(path)
+            .ok()
+            .map(|metadata| (metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// What finishing an archive link does when the live name
+/// no longer names the archived inode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveLinkFinish {
+    /// Live is gone and the archive is the linked file: a
+    /// concurrent collector completed the move.
+    CompletedMove,
+    /// Live was replaced and the archive is still the
+    /// linked file: take the link back.
+    RollbackLink,
+    /// The archive is not provably the linked file: touch
+    /// nothing, a human triages.
+    LeaveForTriage,
+}
+
+fn archive_link_finish(live_gone: bool, archived_is_linked: bool) -> ArchiveLinkFinish {
+    match (live_gone, archived_is_linked) {
+        (true, true) => ArchiveLinkFinish::CompletedMove,
+        (false, true) => ArchiveLinkFinish::RollbackLink,
+        (_, false) => ArchiveLinkFinish::LeaveForTriage,
+    }
+}
+
 fn archive_collected_handover(
     live: &Path,
     expected_text: &str,
@@ -4262,19 +4304,50 @@ fn archive_collected_handover(
         )
     })?;
     // The live name goes only while it still names the
-    // archived inode: a watcher replacing live between the
-    // link and the remove landed a fresh terminal record,
-    // and removing the name would delete it and report the
-    // archive as the move. Roll the link back (only while
-    // the archive still names the linked inode beside a
-    // live name that moved on — checked by content, since
-    // the live identity is the replacement's now) and leave
-    // the fresh record standing.
+    // archived inode. Capture the linked inode's identity
+    // now, while both names provably name it, so the
+    // mismatch paths below can prove the archive is still
+    // the file this call linked before touching it.
+    let linked = file_identity(&archived);
     if !crate::atomic::same_file_identity(live, &archived) {
-        if read_bounded_handover(&archived).is_ok_and(|text| text == expected_text) {
-            let _ = std::fs::remove_file(&archived);
+        let live_gone = matches!(
+            std::fs::symlink_metadata(live),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
+        let archived_is_linked = linked.is_some_and(|identity| {
+            file_identity(&archived) == Some(identity)
+                && read_bounded_handover(&archived).is_ok_and(|text| text == expected_text)
+        });
+        match archive_link_finish(live_gone, archived_is_linked) {
+            ArchiveLinkFinish::CompletedMove => {
+                // A concurrent collector finished the move:
+                // live is gone and the archive standing is
+                // the linked collected file. That is the
+                // completed archive, never a rollback — the
+                // archive is the sole copy now.
+                return if sync_archive_dirs(live, &archived) {
+                    Ok(MarkCollectedOutcome::Marked)
+                } else {
+                    Err("handover directory sync failed".into())
+                };
+            }
+            ArchiveLinkFinish::RollbackLink => {
+                // A watcher replaced live with a fresh
+                // terminal record: take back only the link
+                // this call made (proven still standing at
+                // the archive name) and leave the fresh
+                // record standing.
+                let _ = std::fs::remove_file(&archived);
+                return Ok(MarkCollectedOutcome::NotCompleted);
+            }
+            ArchiveLinkFinish::LeaveForTriage => {
+                return Err(format!(
+                    "archived handover file {} changed while archiving {}; left for human triage",
+                    archived.display(),
+                    live.display()
+                ));
+            }
         }
-        return Ok(MarkCollectedOutcome::NotCompleted);
     }
     if let Err(e) = std::fs::remove_file(live) {
         // Roll back only the link this call made: an

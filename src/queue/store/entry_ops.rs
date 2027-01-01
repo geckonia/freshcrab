@@ -1569,6 +1569,33 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
     // neither donate to nor conflict with the newer row.
     // The claim lock and journal above are not version-bound:
     // a live claim and append-only history carry regardless.
+    // Filed evidence carries whenever the kept row has
+    // none, whatever version it proves: refresh retains it
+    // across versions because decline matching and the
+    // unresolved-filing hold read it, and the
+    // pending-beside-filed conflict below is version-gated,
+    // so carrying it reintroduces no conflict. A record
+    // proving this version replaces older evidence; two
+    // records proving this version conflict. Declined
+    // evidence stays version-gated inside the block below:
+    // refresh clears it, so it must not park a newer row.
+    let proves = |version: &str| compare_evr(version, &kept.upstream_version) == Ordering::Equal;
+    match (&kept.filed_filing, &dropped.filed_filing) {
+        (None, Some(filed)) => kept.filed_filing = Some(filed.clone()),
+        (Some(kept_filed), Some(filed))
+            if proves(&filed.upstream_version) && !proves(&kept_filed.upstream_version) =>
+        {
+            kept.filed_filing = Some(filed.clone())
+        }
+        (Some(kept_filed), Some(dropped_filed))
+            if kept_filed != dropped_filed
+                && proves(&kept_filed.upstream_version)
+                && proves(&dropped_filed.upstream_version) =>
+        {
+            conflict = Some("duplicate queue entries name different filed submit requests");
+        }
+        _ => {}
+    }
     if same_version {
         match (&kept.gate_stamp, &dropped.gate_stamp) {
             (None, Some(stamp)) => kept.gate_stamp = Some(stamp.clone()),
@@ -1618,31 +1645,6 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
             }
             _ => {}
         }
-        // Filed/declined evidence proves only its own
-        // version: a record for another version neither
-        // carries nor conflicts, and a record proving this
-        // version replaces older evidence the kept row
-        // retained through refresh.
-        let proves =
-            |version: &str| compare_evr(version, &kept.upstream_version) == Ordering::Equal;
-        match (&kept.filed_filing, &dropped.filed_filing) {
-            (None, Some(filed)) if proves(&filed.upstream_version) => {
-                kept.filed_filing = Some(filed.clone())
-            }
-            (Some(kept_filed), Some(filed))
-                if proves(&filed.upstream_version) && !proves(&kept_filed.upstream_version) =>
-            {
-                kept.filed_filing = Some(filed.clone())
-            }
-            (Some(kept_filed), Some(dropped_filed))
-                if kept_filed != dropped_filed
-                    && proves(&kept_filed.upstream_version)
-                    && proves(&dropped_filed.upstream_version) =>
-            {
-                conflict = Some("duplicate queue entries name different filed submit requests");
-            }
-            _ => {}
-        }
         match (&kept.declined_filing, &dropped.declined_filing) {
             (None, Some(declined)) if proves(&declined.upstream_version) => {
                 kept.declined_filing = Some(declined.clone())
@@ -1674,6 +1676,38 @@ fn carry_compaction_filing_state(kept: &mut QueueEntry, dropped: &QueueEntry) {
                 conflict = Some("duplicate queue entries carry different pending filings");
             }
             _ => {}
+        }
+    }
+    // A dropped row newer than the kept row carrying
+    // version-bound state the kept row lacks must not
+    // vanish silently behind the recency-chosen kept row:
+    // it escalates, so a human reconciles which row is
+    // current instead of the stale row proceeding unparked.
+    // Filed evidence is exempt — it carried above.
+    if compare_evr(&dropped.upstream_version, &kept.upstream_version) == Ordering::Greater {
+        let lacks = |kept_has: bool, dropped_has: bool| dropped_has && !kept_has;
+        if lacks(
+            kept.pending_filing.is_some(),
+            dropped.pending_filing.is_some(),
+        ) || lacks(
+            kept.escalation_reason.is_some(),
+            dropped.escalation_reason.is_some(),
+        ) || lacks(kept.gate_stamp.is_some(), dropped.gate_stamp.is_some())
+            || lacks(kept.ocr_verdict.is_some(), dropped.ocr_verdict.is_some())
+            || lacks(kept.blocked_ocr.is_some(), dropped.blocked_ocr.is_some())
+            || lacks(
+                kept.handoff_decision.is_some(),
+                dropped.handoff_decision.is_some(),
+            )
+            || lacks(kept.batch_id.is_some(), dropped.batch_id.is_some())
+            || lacks(kept.sr_id.is_some(), dropped.sr_id.is_some())
+            || lacks(
+                kept.declined_filing.is_some(),
+                dropped.declined_filing.is_some(),
+            )
+        {
+            conflict =
+                Some("duplicate queue entries carry newer-version state the kept entry lacks");
         }
     }
     // The filed evidence proves only its own version: a
@@ -3738,6 +3772,50 @@ mod compaction_carry_tests {
         );
         assert_ne!(kept.status, "escalated");
         assert!(kept.escalation_reason.is_none());
+    }
+
+    #[test]
+    fn compaction_carries_filed_evidence_and_escalates_newer_dropped_state() {
+        // Filed evidence survives refresh across versions
+        // (decline matching and the unresolved hold read
+        // it), so compaction carries it even when it proves
+        // an older version and kept has none — the
+        // pending-beside-filed conflict is version-gated,
+        // so carrying it reintroduces no conflict.
+        let mut kept = entry();
+        kept.upstream_version = "2.1".to_string();
+        kept.pending_filing = Some(pending());
+        let mut dropped = entry();
+        dropped.filed_filing = Some(FiledFiling {
+            instance: "default".to_string(),
+            sr_id: "111".to_string(),
+            package: "foo".to_string(),
+            upstream_version: "2.0".to_string(),
+        });
+        carry_lock_intent(&mut kept, &dropped);
+        assert_eq!(
+            kept.filed_filing.as_ref().map(|f| f.sr_id.as_str()),
+            Some("111"),
+            "filed evidence dropped in compaction"
+        );
+        assert!(kept.pending_filing.is_some());
+        assert_ne!(kept.status, "escalated");
+        // A dropped row newer than the kept row carrying
+        // state the kept row lacks must not vanish
+        // silently: it escalates for a human instead of
+        // the stale kept row proceeding unparked.
+        let mut kept = entry();
+        let mut dropped = entry();
+        dropped.upstream_version = "2.1".to_string();
+        dropped.pending_filing = Some(pending());
+        dropped.escalation_reason = Some("held for review".to_string());
+        carry_lock_intent(&mut kept, &dropped);
+        assert_eq!(
+            kept.status, "escalated",
+            "newer dropped row state vanished silently"
+        );
+        assert!(kept.escalation_reason.is_some());
+        assert!(kept.pending_filing.is_none());
     }
 
     #[test]
