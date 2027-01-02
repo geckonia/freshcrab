@@ -2006,6 +2006,12 @@ pub(crate) fn git_maintained_packages_for_group(
     let Some(file) = file else {
         return outcome;
     };
+    // Warm the devel-link cache bounded-parallel: the mapping
+    // scans below resolve every group package's link, and on
+    // the project-scmsync path nothing has read them yet, so
+    // without this a large group pays one sequential OBS read
+    // per package here instead.
+    warm_devel_cache(obs, &group_packages, &mut caches.devel);
     // The matched names are devel names.
     let mut matched: Vec<String> = Vec::new();
     // Persons: the packages naming the login directly.
@@ -2419,8 +2425,8 @@ pub(crate) fn resolve_git_repo_groups(
     // holds thousands of packages, so a sequential probe holds
     // the whole scope resolution for tens of minutes. Results
     // merge in package order below, so grouping, the unresolved
-    // set and the remembered first error are exactly the
-    // sequential outcome.
+    // set and the remembered first error match the sequential
+    // outcome for the same per-package results.
     for (package, outcome) in probe_package_scmsyncs(obs, project, packages, devel_cache) {
         match outcome {
             PackageScmsyncProbe::Repo {
@@ -2468,9 +2474,11 @@ pub(crate) fn resolve_git_repo_groups(
 }
 
 /// Concurrent package scmsync probes during maintainer-scope
-/// resolution. Each probe is two authenticated OBS reads; the
-/// bound keeps the fan-out a small multiple of the pipeline
-/// concurrency instead of one request per package at once.
+/// resolution. Each probe is two authenticated OBS reads. The
+/// bound is a read fan-out cap for this enumeration, separate
+/// from the pipeline `concurrency` that bounds dispatch work:
+/// scope resolution is read-only and latency-bound, and a
+/// sequential probe held a whole cycle for tens of minutes.
 pub(crate) const GIT_SCOPE_PROBE_WORKERS: usize = 16;
 
 /// One package's scmsync probe outcome.
@@ -2483,6 +2491,14 @@ pub(crate) enum PackageScmsyncProbe {
     None,
     Unresolved(String),
 }
+
+/// One probe worker's outcomes, devel-link resolutions and
+/// any auth rejection it noted on its own thread.
+pub(crate) type ProbeWorkerOutcome = (
+    Vec<(usize, PackageScmsyncProbe)>,
+    DevelNameCache,
+    Option<crate::error::AuthRejection>,
+);
 
 /// Probe every package's scmsync URL bounded-parallel and
 /// return the outcomes in package order. A noted auth
@@ -2503,56 +2519,154 @@ pub(crate) fn probe_package_scmsyncs(
             .map(|package| {
                 (
                     package.clone(),
-                    probe_package_scmsync(obs, project, package, devel_cache),
+                    probe_package_scmsync(obs, project, package, devel_cache, None),
                 )
             })
             .collect();
     }
+    // The auth-rejection latch is thread-local, so workers
+    // share this stop flag instead: seeded from the caller's
+    // latch, set by any worker that notes a rejection, and
+    // checked at every probe head. A worker-noted rejection
+    // is re-noted on the calling thread after the join, so
+    // the daemon breaker and later projects see it exactly
+    // as after a sequential probe. Presentations already in
+    // flight when the rejection lands are bounded by the
+    // worker count; no new probe starts after it.
+    let stop = std::sync::atomic::AtomicBool::new(crate::error::auth_rejection_noted());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let seeded: &DevelNameCache = devel_cache;
-    let per_worker: Vec<(Vec<(usize, PackageScmsyncProbe)>, DevelNameCache)> =
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    scope.spawn(|| {
-                        // Seed only this worker's eventual entries
-                        // lazily from the shared cache snapshot:
-                        // a package resolved in an earlier project
-                        // is not re-read.
-                        let mut cache = DevelNameCache::new();
-                        let mut outcomes = Vec::new();
-                        loop {
-                            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(package) = packages.get(index) else {
-                                break;
-                            };
-                            if let Some(cached) = seeded.get(package) {
-                                cache.insert(package.clone(), cached.clone());
-                            }
-                            outcomes.push((
-                                index,
-                                probe_package_scmsync(obs, project, package, &mut cache),
-                            ));
+    let per_worker: Vec<ProbeWorkerOutcome> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    // Seed only this worker's eventual entries
+                    // lazily from the shared cache snapshot:
+                    // a package resolved in an earlier project
+                    // is not re-read.
+                    let mut cache = DevelNameCache::new();
+                    let mut outcomes = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(package) = packages.get(index) else {
+                            break;
+                        };
+                        if let Some(cached) = seeded.get(package) {
+                            cache.insert(package.clone(), cached.clone());
                         }
-                        (outcomes, cache)
-                    })
+                        outcomes.push((
+                            index,
+                            probe_package_scmsync(obs, project, package, &mut cache, Some(&stop)),
+                        ));
+                        if crate::error::auth_rejection_noted() {
+                            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    (outcomes, cache, crate::error::peek_auth_rejection())
                 })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("scmsync probe worker panicked"))
-                .collect()
-        });
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| match handle.join() {
+                Ok(done) => done,
+                Err(payload) => std::panic::resume_unwind(payload),
+            })
+            .collect()
+    });
     let mut indexed: Vec<(usize, PackageScmsyncProbe)> = Vec::with_capacity(packages.len());
-    for (outcomes, cache) in per_worker {
+    for (outcomes, cache, rejection) in per_worker {
         indexed.extend(outcomes);
-        devel_cache.extend(cache);
+        merge_devel_cache(devel_cache, cache);
+        if let Some(rejection) = rejection {
+            crate::error::note_auth_rejection(rejection.reason);
+        }
     }
     indexed.sort_by_key(|(index, _)| *index);
     indexed
         .into_iter()
         .map(|(index, outcome)| (packages[index].clone(), outcome))
         .collect()
+}
+
+/// Merge worker devel-link resolutions into the pass cache.
+/// A resolved link wins over a cached error for the same
+/// package, so duplicate names probed concurrently cannot
+/// keep an error over a success by merge order.
+pub(crate) fn merge_devel_cache(into: &mut DevelNameCache, from: DevelNameCache) {
+    for (package, resolved) in from {
+        match into.get(&package) {
+            Some(Ok(_)) => {}
+            _ => {
+                into.insert(package, resolved);
+            }
+        }
+    }
+}
+
+/// Resolve every package's devel link into the cache
+/// bounded-parallel, with the same shared auth stop as the
+/// scmsync probes. Already-cached packages are not re-read.
+pub(crate) fn warm_devel_cache(
+    obs: &SshObsClient,
+    packages: &[String],
+    devel_cache: &mut DevelNameCache,
+) {
+    let pending: Vec<&String> = packages
+        .iter()
+        .filter(|package| !devel_cache.contains_key(*package))
+        .collect();
+    let workers = GIT_SCOPE_PROBE_WORKERS.min(pending.len());
+    if workers <= 1 {
+        for package in pending {
+            if crate::error::auth_rejection_noted() {
+                break;
+            }
+            let _ = resolve_devel_link(obs, package, devel_cache);
+        }
+        return;
+    }
+    let stop = std::sync::atomic::AtomicBool::new(crate::error::auth_rejection_noted());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let per_worker: Vec<(DevelNameCache, Option<crate::error::AuthRejection>)> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut cache = DevelNameCache::new();
+                        loop {
+                            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(package) = pending.get(index) else {
+                                break;
+                            };
+                            if stop.load(std::sync::atomic::Ordering::Relaxed)
+                                || crate::error::auth_rejection_noted()
+                            {
+                                break;
+                            }
+                            let _ = resolve_devel_link(obs, package, &mut cache);
+                            if crate::error::auth_rejection_noted() {
+                                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                        (cache, crate::error::peek_auth_rejection())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| match handle.join() {
+                    Ok(done) => done,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                })
+                .collect()
+        });
+    for (cache, rejection) in per_worker {
+        merge_devel_cache(devel_cache, cache);
+        if let Some(rejection) = rejection {
+            crate::error::note_auth_rejection(rejection.reason);
+        }
+    }
 }
 
 /// Probe one package: the scmsync URL is read under the devel
@@ -2565,8 +2679,11 @@ pub(crate) fn probe_package_scmsync(
     project: &str,
     package: &str,
     devel_cache: &mut DevelNameCache,
+    stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> PackageScmsyncProbe {
-    if crate::error::auth_rejection_noted() {
+    if crate::error::auth_rejection_noted()
+        || stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
+    {
         return PackageScmsyncProbe::Unresolved(crate::error::auth_guard_error().to_string());
     }
     let devel = match devel_name_for_factory(obs, project, package, devel_cache) {
