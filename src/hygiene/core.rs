@@ -2011,7 +2011,11 @@ pub(crate) fn git_maintained_packages_for_group(
     // the project-scmsync path nothing has read them yet, so
     // without this a large group pays one sequential OBS read
     // per package here instead.
-    warm_devel_cache(obs, &group_packages, &mut caches.devel);
+    let mut auth_after_warm = false;
+    if !file.packages.is_empty() {
+        warm_devel_cache(obs, &group_packages, &mut caches.devel);
+        auth_after_warm = crate::error::auth_rejection_noted();
+    }
     // The matched names are devel names.
     let mut matched: Vec<String> = Vec::new();
     // Persons: the packages naming the login directly.
@@ -2167,7 +2171,7 @@ pub(crate) fn git_maintained_packages_for_group(
     if let Some(error) = mapping_error {
         outcome
             .partial_failures
-            .push(partial(group_packages, error));
+            .push(partial(group_packages.clone(), error));
     }
     if !mapping_failed.is_empty() {
         mapping_failed.sort();
@@ -2175,6 +2179,16 @@ pub(crate) fn git_maintained_packages_for_group(
         outcome.partial_failures.push(partial(
             mapping_failed,
             mapping_failed_error.unwrap_or_default(),
+        ));
+    }
+    // A rejection noted while warming can leave no other
+    // trace here: the groups loop breaks on the latch and an
+    // empty matched set records no mapping failure, yet the
+    // group's git scope is undetermined, never complete.
+    if auth_after_warm && outcome.partial_failures.is_empty() {
+        outcome.partial_failures.push(partial(
+            group_packages,
+            crate::error::auth_guard_error().to_string(),
         ));
     }
     outcome

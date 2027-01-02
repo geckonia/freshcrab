@@ -1924,6 +1924,50 @@ fn git_scope_default_port_spelling_resolves_scmsync_side() {
     assert_eq!(scope.packages, vec!["foo".to_string()]);
 }
 
+/// A credential rejection while warming the devel-link
+/// cache on the project-scmsync path records a partial
+/// failure: the file names only a group entry, so with the
+/// latch noted the groups loop breaks before collecting it
+/// and nothing maps -- the scope is undetermined, never
+/// silently complete.
+#[test]
+fn git_scope_warm_auth_rejection_records_partial_failure() {
+    use crate::http::FakeHttpClient;
+    use geectl::auth::Credentials;
+    use geectl::gitea::GiteaClient;
+    let http = FakeHttpClient::new()
+        .with(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+            "foo devel:bar\n",
+        )
+        .with_status(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+            401,
+            "unauthorized",
+        )
+        .with(
+            "https://api.opensuse.org/source/devel:bar/_meta",
+            "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://host.example/org/repo</scmsync></project>",
+        )
+        .with(
+            "https://host.example/api/v1/repos/org/repo/raw/_maintainership.json",
+            r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"foo": {"users": [], "groups": ["@team"]}}}"#,
+        );
+    let obs = crate::test_support::test_obs_client_as(&http, "bob");
+    let gitea = GiteaClient::with_base(
+        &http,
+        "https://host.example",
+        Credentials::Bearer { token: "t".into() },
+    )
+    .unwrap();
+    let scope =
+        lookup_git_maintained_packages(&obs, Some(&gitea), None, &["foo".to_string()], "alice");
+    assert!(scope.packages.is_empty(), "packages: {:?}", scope.packages);
+    assert_eq!(scope.failures.len(), 1, "failures: {:?}", scope.failures);
+    assert_eq!(scope.failures[0].packages, vec!["foo".to_string()]);
+    let _ = crate::error::take_auth_rejection();
+}
+
 /// A default port spelled out on the client side names the
 /// same endpoint as the bare scmsync URL: a bare project
 /// scmsync URL resolves through a :443 client base.
