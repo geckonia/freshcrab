@@ -45541,6 +45541,77 @@ fn action_scope_tracker_eligibility_ignores_obs_broad_flag() {
 }
 
 #[test]
+fn action_scope_unreadable_snapshot_fails_closed() {
+    // A present but unreadable snapshot is not an absent
+    // one: the per-action targets and branch it bound are
+    // unknown, so eligibility must not fall back to the
+    // stale binding alone — under a packages list naming
+    // the binding, and under the broad opt-in alike (an
+    // empty judged-target list must not admit there).
+    // The same binding with no snapshot admits both ways.
+    let bound = |snapshot: Option<serde_json::Value>| {
+        let mut record = ReviewRecord::new(
+            "obs:101",
+            "default",
+            "obs",
+            "fix widgets",
+            "someone",
+            Some(ReviewBinding {
+                target_repository: "devel:tools/widgets".to_string(),
+                ..Default::default()
+            }),
+        );
+        record.signal_snapshot = snapshot;
+        record
+    };
+    // An incompatible field type: the snapshot is present
+    // but cannot parse.
+    let malformed = || Some(serde_json::json!({"target_repository": 42}));
+    for config in [
+        Config {
+            packages: vec!["devel:tools/widgets".to_string()],
+            ..Config::default()
+        },
+        Config {
+            packages: Vec::new(),
+            watch_all_packages: true,
+            ..Config::default()
+        },
+    ] {
+        let scope = PreparedReviewActionScope::new(&config, &[]);
+        assert!(scope.in_scope(&bound(None)));
+        assert!(!scope.in_scope(&bound(malformed())));
+    }
+    // Unbound under the broad opt-in: absence admits (the
+    // Factory watch), an unreadable snapshot does not.
+    let config = Config {
+        packages: Vec::new(),
+        watch_all_packages: true,
+        ..Config::default()
+    };
+    let scope = PreparedReviewActionScope::new(&config, &[]);
+    let mut record = ReviewRecord::new("obs:102", "default", "obs", "fix", "someone", None);
+    assert!(scope.in_scope(&record));
+    record.signal_snapshot = malformed();
+    assert!(!scope.in_scope(&record));
+    // Classification still surfaces the unreadable snapshot
+    // for escalation when its stale evidence admits it —
+    // the bound record under either scope shape, the
+    // unbound record under the broad opt-in — while an
+    // excluded binding surfaces nothing.
+    assert!(scope.in_scope_for_classification(&record));
+    assert!(scope.in_scope_for_classification(&bound(malformed())));
+    let config = Config {
+        packages: vec!["devel:tools/widgets".to_string()],
+        exclusions: vec!["widgets".to_string()],
+        ..Config::default()
+    };
+    let scope = PreparedReviewActionScope::new(&config, &[]);
+    assert!(!scope.in_scope_for_classification(&bound(malformed())));
+    assert!(!scope.in_scope_for_classification(&bound(None)));
+}
+
+#[test]
 fn action_scope_github_configured_repo_and_org_are_per_host() {
     // GitHub involvement is configuration on the record's own
     // host: a configured repo or queue org admits beside an

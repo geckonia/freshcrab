@@ -602,25 +602,35 @@ fn impact(
         if crate::submitter::forward_source_any_status(record).is_some() {
             return None;
         }
-        let old = before_action.in_scope(record);
-        let new = after_action.in_scope(record);
+        // The judged targets derive once: both eligibility
+        // sides and the row label read the same parse. A
+        // present but unreadable snapshot judges out of
+        // scope on both sides, so it shows no change.
+        let judged = crate::review_queue::record_judged_targets(record);
+        let old = before_action.in_scope_judged(record, judged.as_ref());
+        let new = after_action.in_scope_judged(record, judged.as_ref());
         if old == new {
             return None;
         }
+        let (targets, _) = judged?;
         // The row names the first judged target's package,
         // from the one derivation the acting scope judges:
         // per-action snapshot targets, else the binding or
         // snapshot target, else the reference or retained
         // ingest target. A bare tracker target (the Jira
         // project key, the Redmine project name) has no
-        // last segment, so the target itself names the row.
-        let (targets, _) = crate::review_queue::record_judged_targets(record);
+        // last segment, so the target itself names the row;
+        // a record naming no target at all (the broad
+        // opt-in toggling an unbound repository record)
+        // names its reference instead of an empty package.
         let target = targets.first().map(String::as_str).unwrap_or_default();
         let package = crate::ident::last_segment_package(target);
-        let package = if package.is_empty() && !target.contains('/') {
+        let package = if !package.is_empty() {
+            package
+        } else if !target.is_empty() && !target.contains('/') {
             target
         } else {
-            package
+            record.reference.as_str()
         };
         let row = ScopeImpactRowDto::Review(ScopeReviewImpactRowDto {
             package: package.to_string(),
