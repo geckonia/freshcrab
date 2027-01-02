@@ -2,9 +2,12 @@
 //! and staging-workflow decisions as typed data, judged by
 //! named gates and recorded in an audit trail.
 //!
-//! The initial version is an operator decision producer
-//! ([`run_decision`], driven by the `releaser` subcommand):
-//! it judges the gates it can read from the forge, records
+//! Decisions come from the operator producer
+//! ([`run_decision`], driven by the `releaser` subcommand)
+//! and the daemon's bounded autonomous source (supersede
+//! only; accept, decline, and accept-staging stay human).
+//! The path judges the gates it can read from the forge,
+//! records
 //! every outcome through [`judge_and_record`], and executes
 //! through the [`ReleaserForge`] seam only in live mode with
 //! every required gate passing. Accept judges the request's

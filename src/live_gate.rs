@@ -9,6 +9,7 @@
 
 use crate::config::Config;
 use crate::dry_run::DryRun;
+use crate::releaser::{ModeCap, ReleaserMode};
 use serde::Serialize;
 
 /// The operating mode, most restrictive first.
@@ -109,6 +110,30 @@ impl LiveGate {
             // fails closed to the kill switch, like an
             // unknown mode string — never to live.
             _ => LiveGate::KillSwitch,
+        }
+    }
+
+    /// The effective releaser mode under this gate and its
+    /// cap, shared by the operator producer and the daemon's
+    /// autonomous source so the cap policy cannot drift
+    /// between them: the kill switch refuses outright,
+    /// dry-run, report-only, and testing cap live at dry-run
+    /// and name their cap, and a live gate leaves the
+    /// configured mode standing only with an explicit live
+    /// invocation (`explicit_live`: the operator's `--live`
+    /// flag, or the daemon's live gate itself).
+    pub fn releaser_mode(
+        self,
+        configured: ReleaserMode,
+        explicit_live: bool,
+    ) -> (ReleaserMode, Option<ModeCap>) {
+        match self {
+            LiveGate::KillSwitch => (ReleaserMode::Disabled, Some(ModeCap::KillSwitch)),
+            LiveGate::Live if explicit_live => (configured, None),
+            LiveGate::Live => (configured.effective(true), Some(ModeCap::MissingLiveFlag)),
+            LiveGate::DryRun => (configured.effective(true), Some(ModeCap::GlobalDryRun)),
+            LiveGate::ReportOnly => (configured.effective(true), Some(ModeCap::ReportOnly)),
+            LiveGate::Testing => (configured.effective(true), Some(ModeCap::Testing)),
         }
     }
 

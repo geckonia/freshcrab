@@ -6,11 +6,14 @@ decisions — accept, decline, supersede, rebuild, and the
 staging-workflow decisions stage, unstage, accept-staging,
 exclude, unexclude, and register-staging.
 
-The initial version is an operator decision producer:
-`freshcrab releaser <decision>` judges one typed decision
+Decisions come from two producers. The operator producer,
+`freshcrab releaser <decision>`, judges one typed decision
 through its required gates, acts under the configured
-mode, and records the outcome in the audit trail. There
-is no autonomous daemon decision source yet.
+mode, and records the outcome in the audit trail. The
+daemon also runs one bounded autonomous source per cycle
+(below). Accept, decline, and accept-staging are human
+decisions under both: the autonomous source never carries
+them.
 
 ## Mode
 
@@ -348,8 +351,36 @@ switch binds the mode the operator saw, so a stale page
 refuses. A signed-in remote caller sees the state but no
 switch form.
 
-## Not wired yet
+## Autonomous daemon source
 
-An autonomous daemon decision source is not wired yet:
-accept and decline stay human-only, and the operator
-producer above is the decision source.
+Each scheduled daemon cycle runs one autonomous releaser
+pass. It reads the acting login's own open (`new` or
+`review`) single-action submit requests and, where several
+stand for one target project and package, sources a
+supersede decision for each older request in favour of the
+newest. A configured package scope filters by target
+package and exclusions always filter; an empty scope
+leaves the acting-login bound as the scope. At most 10
+decisions run per cycle, and a truncated request search
+sources nothing that cycle — a partial page cannot prove
+which request is newest.
+
+Accept, decline, and accept-staging stay human-only: the
+pass refuses every decision kind except supersede before
+any forge contact, unrecorded. Rebuild and the
+staging-workflow decisions stay operator-sourced; no
+deterministic daemon trigger for them is wired.
+
+Sourced decisions run the same path as operator decisions:
+the configured mode under the operating gate's caps (the
+kill switch refuses, global dry-run, report-only, and
+testing cap live at dry-run and name their cap; the
+daemon's live gate is the explicit live invocation), the
+supersede gates judged from forge reads, and the outcome
+appended to the audit trail. Disabled sources nothing and
+contacts no forge. A decision the trail already records
+under the same mode is not recorded again — a would-do or
+executed record stands for that mode, a refusal stands for
+a day — so an idle cycle neither spams the trail nor
+re-executes, and a mode change re-judges under the new
+mode.

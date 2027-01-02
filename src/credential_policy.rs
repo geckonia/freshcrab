@@ -180,6 +180,18 @@ impl<'a> SshObsClient<'a> {
         })
     }
 
+    /// The acting login the credential names, when it
+    /// names a non-empty one: the identity autonomous
+    /// releaser sourcing bounds itself to.
+    pub fn acting_login(&self) -> Option<String> {
+        self.inner
+            .credentials()
+            .username()
+            .map(str::trim)
+            .filter(|login| !login.is_empty())
+            .map(str::to_string)
+    }
+
     /// Attach the operator policy the releaser accept
     /// gates judge with (config `build_cycle_allowlist`
     /// and `downgrade_overrides`).

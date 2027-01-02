@@ -913,6 +913,44 @@ pub(crate) fn cycle_with_state(
         breaker.trip(now_unix(), fingerprint, reason.clone());
         eprintln!("cleanup auth rejection: auth circuit breaker tripped");
     }
+    // The autonomous releaser pass: supersede decisions for
+    // the acting login's own duplicate open submits, under
+    // the configured releaser mode capped by the operating
+    // gate as it stands now (a safe flip during the pipeline
+    // binds it, like cleanup). Accept, decline, and
+    // accept-staging stay human: the pass refuses every
+    // other kind. A blocked auth breaker skips it, like the
+    // other forge-touching stages.
+    if breaker.blocks(now_unix(), fingerprint).is_none() {
+        let gate = crate::live_gate::LiveGate::most_restrictive(
+            broker_state.gate(),
+            crate::live_gate::LiveGate::resolve(config, dry_run, testing.enabled()),
+        );
+        let report = run_autonomous_releaser_pass(
+            obs,
+            config,
+            gate,
+            queue_path,
+            queue.is_shadow(),
+            now_unix(),
+        );
+        if report.recorded > 0 || report.duplicates > 0 || !report.errors.is_empty() {
+            eprintln!(
+                "releaser: recorded {} autonomous decision(s), {} duplicate(s) held",
+                report.recorded, report.duplicates
+            );
+        }
+        for error in &report.errors {
+            eprintln!("releaser: autonomous pass: {error}");
+        }
+        if let Some(rejection) = crate::error::take_typed_auth_rejection() {
+            eprintln!(
+                "releaser auth rejection ({}): auth circuit breaker tripped",
+                rejection.kind_label()
+            );
+            breaker.trip(now_unix(), fingerprint, rejection.reason);
+        }
+    }
     let save_timer = metrics.timer(STAGE_SAVE);
     let queue_clean = finish_cycle(
         queue,

@@ -3215,31 +3215,7 @@ fn run_releaser_cli(
     // live gate (kill switch, report-only, testing, dry-run)
     // and an explicit --live flag; config or env alone never
     // lifts a forge write. The kill switch refuses outright.
-    let (mode, mode_cap) = match gate {
-        freshcrab::live_gate::LiveGate::KillSwitch => (
-            freshcrab::releaser::ReleaserMode::Disabled,
-            Some(freshcrab::releaser::ModeCap::KillSwitch),
-        ),
-        freshcrab::live_gate::LiveGate::Live if explicit_live => {
-            (config.releaser_mode.effective(global_dry_run), None)
-        }
-        freshcrab::live_gate::LiveGate::Live => (
-            config.releaser_mode.effective(true),
-            Some(freshcrab::releaser::ModeCap::MissingLiveFlag),
-        ),
-        freshcrab::live_gate::LiveGate::DryRun => (
-            config.releaser_mode.effective(true),
-            Some(freshcrab::releaser::ModeCap::GlobalDryRun),
-        ),
-        freshcrab::live_gate::LiveGate::ReportOnly => (
-            config.releaser_mode.effective(true),
-            Some(freshcrab::releaser::ModeCap::ReportOnly),
-        ),
-        freshcrab::live_gate::LiveGate::Testing => (
-            config.releaser_mode.effective(true),
-            Some(freshcrab::releaser::ModeCap::Testing),
-        ),
-    };
+    let (mode, mode_cap) = gate.releaser_mode(config.releaser_mode, explicit_live);
     let audit_path = freshcrab::releaser::audit_path_for_mode(queue_path, global_dry_run);
     let recorded_at = now_unix();
     let record = if mode == freshcrab::releaser::ReleaserMode::Disabled {

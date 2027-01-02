@@ -136,8 +136,11 @@ a reason, supersede, rebuild a named project, package,
 repository, and arch cell, or a staging-workflow decision —
 stage or unstage a request, accept a staging project, exclude
 or unexclude a request, or register a staging project in a
-workflow. There is no autonomous decision source; the role
-judges and executes operator decisions only.
+workflow — or, from the daemon's autonomous source, a
+supersede decision for the acting login's own duplicate open
+single-action submits (newest wins, at most 10 per cycle).
+Accept, decline, and accept-staging are human-only: the
+autonomous source refuses every kind except supersede.
 
 Steps, in order:
 

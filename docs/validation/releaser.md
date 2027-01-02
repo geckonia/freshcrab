@@ -14,10 +14,16 @@ releaser mode and its holding state, cap included.
 
 The section is audit/read-only: it records no decision,
 offers no decision form, and writes nothing to a forge.
-Accept and decline are human-only decisions. The operator
-takes each decision through the typed decision path
-(`freshcrab releaser <decision>`), where its required
-gates judge it under the configured mode:
+Accept, decline, and accept-staging are human-only
+decisions. The operator takes each decision through the
+typed decision path (`freshcrab releaser <decision>`),
+where its required gates judge it under the configured
+mode. The daemon's autonomous source adds supersede
+decisions for the acting login's own duplicate open
+single-action submits (newest wins, at most 10 per cycle,
+deduplicated against the audit trail); it refuses every
+other kind, so the section lists its records beside the
+operator's with the same gates and outcomes:
 
 - accept a request in new or review, judged by the gate
   set of its action shape (a submit carries installcheck,

@@ -18,6 +18,11 @@
 //! 6. Run the cleanup sweeps when a trigger fires: newly
 //!    qualified entries are notified and first-seen, due entries
 //!    are enforced when live (see [`run_cleanup_if_due`]).
+//! 7. Run the autonomous releaser pass: supersede decisions
+//!    for the acting login's own duplicate open submits,
+//!    under the releaser mode and caps (see
+//!    [`releaser::run_autonomous_releaser_pass`]). Accept,
+//!    decline, and accept-staging stay human decisions.
 //!
 //! A cycle that fails does not kill the daemon: a failed poll keeps
 //! the queue as-is, a failed pipeline is logged and retried next
@@ -78,6 +83,7 @@ use geectl::http::UreqClient;
 use serde::{Deserialize, Serialize};
 
 mod cycle;
+mod releaser;
 mod verify;
 
 pub use cycle::save_after_cleanup;
@@ -94,6 +100,7 @@ pub use cycle::{
     reclaim_at_startup, record_cleanup_failure, run_cleanup_if_due, run_cleanup_manual,
 };
 pub(crate) use cycle::{credential_fingerprint, default_obs_binding, maybe_reload_queue};
+pub(crate) use releaser::run_autonomous_releaser_pass;
 #[cfg(test)]
 pub(crate) use verify::run_cycle;
 pub use verify::run_daemon;
