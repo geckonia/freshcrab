@@ -4202,6 +4202,71 @@ fn config_writer_refuses_native_and_inherited_acls() {
     assert_eq!(fs::read_to_string(plain).unwrap(), "# plain");
 }
 
+#[test]
+fn kauth_filesec_word_check_covers_empty_flags_and_malformed() {
+    use super::validate::kauth_filesec::is_empty;
+    // Eleven header words (magic, GUIDs, count, flags), then
+    // six words per entry; only magic/count/flags are read.
+    let buffer = |entries: u32, flags: u32| {
+        let mut words = vec![0_u32; 11 + entries as usize * 6];
+        words[0] = 0x012c_c16d;
+        words[9] = entries;
+        words[10] = flags;
+        words
+    };
+    assert!(is_empty(&buffer(0, 0)).unwrap());
+    // Flags alone refuse: unknown bits must not pass as plain.
+    assert!(!is_empty(&buffer(0, 1)).unwrap());
+    assert!(!is_empty(&buffer(1, 0)).unwrap());
+    // The 128-entry cap itself is a well-formed buffer.
+    assert!(!is_empty(&buffer(128, 0)).unwrap());
+    for malformed in [
+        buffer(129, 0),
+        Vec::new(),
+        buffer(0, 0)[..10].to_vec(),
+        buffer(1, 0)[..11].to_vec(),
+        [buffer(0, 0), vec![0_u32; 6]].concat(),
+    ] {
+        let err = is_empty(&malformed).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+    }
+    let mut bad_magic = buffer(0, 0);
+    bad_magic[0] = 0;
+    let err = is_empty(&bad_magic).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+}
+
+#[test]
+fn unsafe_code_allow_stays_confined_to_the_macos_acl_module() {
+    // `deny` would let any module opt out with a local allow;
+    // pin the single exception so a second one fails here.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    assert_eq!(manifest.matches("unsafe_code = \"deny\"").count(), 1);
+    let needles = [concat!("allow(", "unsafe"), concat!("expect(", "unsafe")];
+    let mut hits = Vec::new();
+    let mut stack = vec![root.join("src")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let count: usize = needles.iter().map(|n| text.matches(n).count()).sum();
+                if count > 0 {
+                    hits.push((path.strip_prefix(root).unwrap().to_path_buf(), count));
+                }
+            }
+        }
+    }
+    hits.sort();
+    assert_eq!(
+        hits,
+        [(std::path::PathBuf::from("src/config/validate.rs"), 1)]
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn config_writer_refuses_extended_access_acl() {

@@ -1043,34 +1043,66 @@ pub(crate) fn read_editable_config(path: &std::path::Path) -> std::io::Result<St
     std::io::read_to_string(open_config_file(path, false, false)?)
 }
 
+/// Pure check of the Darwin `kauth_filesec` word buffer.
+///
+/// The native external form is a header of eleven u32 words
+/// -- magic, owner GUID, group GUID, entry count, ACL flags
+/// -- then six words per entry. Reading the count and flags
+/// words directly is what keeps unknown or future flag bits
+/// fail-closed: the documented flagset API only reports
+/// flags it knows. Kept free of FFI so the malformed-buffer
+/// branches are testable on every platform.
+#[cfg(any(target_os = "macos", test))]
+pub(super) mod kauth_filesec {
+    // <sys/acl.h> caps an extended ACL at 128 entries.
+    pub(super) const ACL_MAX_ENTRIES: usize = 128;
+    pub(super) const HEADER_WORDS: usize = 11;
+    pub(super) const ENTRY_WORDS: usize = 6;
+    const KAUTH_FILESEC_MAGIC: u32 = 0x012c_c16d;
+    const ENTRY_COUNT_WORD: usize = 9;
+    const ACL_FLAGS_WORD: usize = 10;
+
+    pub(super) fn invalid(message: &str) -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, message.to_string())
+    }
+
+    /// Whether the buffer carries no entries and no ACL-level
+    /// flags. Any malformed form -- truncated, bad magic, or
+    /// a length inconsistent with the entry count -- is an
+    /// error so the caller refuses rather than guessing.
+    pub(crate) fn is_empty(words: &[u32]) -> std::io::Result<bool> {
+        if words.len() < HEADER_WORDS {
+            return Err(invalid("native ACL buffer is truncated"));
+        }
+        if words[0] != KAUTH_FILESEC_MAGIC {
+            return Err(invalid("native ACL magic is invalid"));
+        }
+        let entries = usize::try_from(words[ENTRY_COUNT_WORD])
+            .map_err(|_| invalid("native ACL entry count is invalid"))?;
+        if entries > ACL_MAX_ENTRIES || words.len() != HEADER_WORDS + entries * ENTRY_WORDS {
+            return Err(invalid("native ACL entry count is out of bounds"));
+        }
+        Ok(entries == 0 && words[ACL_FLAGS_WORD] == 0)
+    }
+}
+
 /// Darwin extended-ACL probe on an open descriptor.
 ///
 /// The `libc` crate carries no `acl_*` bindings, so the four
 /// libSystem calls are declared here. This module is the
 /// crate's only `unsafe` allow: everything else stays under
-/// the crate-wide `unsafe_code = "deny"` lint.
+/// the crate-wide `unsafe_code = "deny"` lint, and a
+/// regression test pins the allow to this one module.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod macos_acl {
+    use super::kauth_filesec::{ACL_MAX_ENTRIES, ENTRY_WORDS, HEADER_WORDS, invalid};
     use std::ffi::{c_int, c_void};
     use std::os::fd::{AsRawFd, BorrowedFd};
     use std::ptr::NonNull;
 
     // <sys/acl.h>: the only ACL type Darwin supports.
     const ACL_TYPE_EXTENDED: c_int = 0x100;
-    // <sys/acl.h> caps an extended ACL at 128 entries.
-    const ACL_MAX_ENTRIES: usize = 128;
-    // The native external form (`kauth_filesec`) is a header
-    // of eleven u32 words -- magic, owner GUID, group GUID,
-    // entry count, ACL flags -- then six words per entry.
-    // Reading the count and flags words directly is what
-    // keeps unknown or future flag bits fail-closed: the
-    // documented flagset API only reports flags it knows.
-    const KAUTH_FILESEC_MAGIC: u32 = 0x012c_c16d;
-    const HEADER_WORDS: usize = 11;
-    const ENTRY_WORDS: usize = 6;
-    const ENTRY_COUNT_WORD: usize = 9;
-    const ACL_FLAGS_WORD: usize = 10;
 
     unsafe extern "C" {
         fn acl_get_fd_np(fd: c_int, acl_type: c_int) -> *mut c_void;
@@ -1088,10 +1120,6 @@ mod macos_acl {
             // and this drop is its only release.
             let _ = unsafe { acl_free(self.0.as_ptr()) };
         }
-    }
-
-    fn invalid(message: &str) -> std::io::Error {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, message.to_string())
     }
 
     /// Whether the descriptor carries no extended ACL: no
@@ -1114,6 +1142,11 @@ mod macos_acl {
         };
         // SAFETY: `acl` owns a live ACL for both calls.
         let native_size = unsafe { acl_size(acl.0.as_ptr()) };
+        if native_size < 0 {
+            // `acl_size` reports -1 with errno set; keep the
+            // native diagnostic instead of a synthetic error.
+            return Err(std::io::Error::last_os_error());
+        }
         let byte_count =
             usize::try_from(native_size).map_err(|_| invalid("native ACL size is invalid"))?;
         let word = std::mem::size_of::<u32>();
@@ -1142,15 +1175,7 @@ mod macos_acl {
                 invalid("native ACL copy returned a partial value")
             });
         }
-        if words[0] != KAUTH_FILESEC_MAGIC {
-            return Err(invalid("native ACL magic is invalid"));
-        }
-        let entries = usize::try_from(words[ENTRY_COUNT_WORD])
-            .map_err(|_| invalid("native ACL entry count is invalid"))?;
-        if entries > ACL_MAX_ENTRIES || words.len() != HEADER_WORDS + entries * ENTRY_WORDS {
-            return Err(invalid("native ACL entry count is out of bounds"));
-        }
-        Ok(entries == 0 && words[ACL_FLAGS_WORD] == 0)
+        super::kauth_filesec::is_empty(&words)
     }
 }
 
