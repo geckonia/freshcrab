@@ -4217,6 +4217,7 @@ fn kauth_filesec_word_check_covers_empty_flags_and_malformed() {
     assert!(is_empty(&buffer(0, 0)).unwrap());
     // Flags alone refuse: unknown bits must not pass as plain.
     assert!(!is_empty(&buffer(0, 1)).unwrap());
+    assert!(!is_empty(&buffer(0, 0x8000_0000)).unwrap());
     assert!(!is_empty(&buffer(1, 0)).unwrap());
     // The 128-entry cap itself is a well-formed buffer.
     assert!(!is_empty(&buffer(128, 0)).unwrap());
@@ -4243,7 +4244,12 @@ fn unsafe_code_allow_stays_confined_to_the_macos_acl_module() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert_eq!(manifest.matches("unsafe_code = \"deny\"").count(), 1);
-    let needles = [concat!("allow(", "unsafe"), concat!("expect(", "unsafe")];
+    // Also catch combined lint lists naming the lint second.
+    let needles = [
+        concat!("allow(", "unsafe"),
+        concat!("expect(", "unsafe"),
+        concat!(", ", "unsafe_code"),
+    ];
     let mut hits = Vec::new();
     let mut stack = vec![root.join("src")];
     while let Some(dir) = stack.pop() {
@@ -4265,6 +4271,15 @@ fn unsafe_code_allow_stays_confined_to_the_macos_acl_module() {
         hits,
         [(std::path::PathBuf::from("src/config/validate.rs"), 1)]
     );
+    // The one allow must sit on the macOS ACL module itself,
+    // not widened onto a parent module in the same file.
+    let validate = std::fs::read_to_string(root.join("src/config/validate.rs")).unwrap();
+    let lines: Vec<&str> = validate.lines().collect();
+    let allow_at = lines
+        .iter()
+        .position(|line| needles.iter().any(|n| line.contains(n)))
+        .unwrap();
+    assert_eq!(lines[allow_at + 1].trim(), "mod macos_acl {");
 }
 
 #[cfg(target_os = "linux")]
