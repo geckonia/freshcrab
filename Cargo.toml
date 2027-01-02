@@ -135,11 +135,12 @@ arc-swap = "1"
 # staging status sections) all come from geectl, including the
 # changelog validator inputs API (ChangelogInputs through
 # ValidationCtx) and the rpmvercmp segment ordering
-# src/version.rs re-exports. The rpmvercmp export lands in
-# 0.6.3; until that release is on crates.io the requirement pins
-# the exact geectl revision carrying it, and the pin comes out
-# for the plain registry requirement before this merges.
-geectl = { version = "0.6.3", git = "https://github.com/geckonia/geectl", rev = "03e510e81b6a38eeff36244dd1bc038327df3798" }
+# src/version.rs re-exports. Pinned to the exact geectl
+# rev carrying the cross-process auth gate, default
+# session-cookie persistence and the rpmvercmp export, so
+# parallel probes share one paced identity; swap back to
+# the registry version before merging once 0.6.3 releases.
+geectl = { version = "0.6.3", git = "https://github.com/geckonia/geectl", rev = "7e1c36bb319d335f81805a849279593c9b624d70" }
 # RPM payload extraction for the abi-symbols gate leg
 # (src/abi_symbols.rs): the candidate and previous RPMs the
 # gateway downloads are parsed with the rpm crate, never by
@@ -163,7 +164,7 @@ object = { version = "0.41", default-features = false, features = ["read_core", 
 # Pinned to the same geectl revision as the geectl requirement
 # above, so the trait signatures name one copy of the crate;
 # the pin comes out with it for the 0.6.3 registry requirement.
-opensuse-source-validator = { version = "0.6.3", git = "https://github.com/geckonia/geectl", rev = "03e510e81b6a38eeff36244dd1bc038327df3798" }
+opensuse-source-validator = { version = "0.6.3", git = "https://github.com/geckonia/geectl", rev = "7e1c36bb319d335f81805a849279593c9b624d70" }
 # CLI parsing (derive): the flags, --help and --version.
 clap = { version = "4", features = ["derive"] }
 # Generator-only: man pages and shell completions (feature gen).
