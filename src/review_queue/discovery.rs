@@ -977,7 +977,7 @@ impl PreparedReviewActionScope {
         }
     }
 
-    /// Whether an acting stage (classify, verdict recording,
+    /// Whether an acting stage (verdict recording,
     /// handover dispatch, fix routing, comment/accept arms)
     /// may act on `record` under the current scope. Discovery
     /// and refresh keep the wider `in_scope` visibility for
