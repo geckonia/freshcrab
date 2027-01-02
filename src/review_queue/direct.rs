@@ -393,10 +393,52 @@ pub fn direct_live_arms(
         .collect()
 }
 
+/// True when a fresh detail shows the item assigned to
+/// someone else: assignees named, the acting login not
+/// among them, and not the login's own filing (a
+/// changes-requested own pull request queues whatever
+/// its assignees). That is the assignee's work, never
+/// the reviewer's queue.
+fn assigned_to_someone_else(detail: &DirectDetail, acting: &str, forge: ForgeKind) -> bool {
+    let prepared = forge.normalize_login(acting);
+    !detail.assignees.is_empty()
+        && !detail
+            .assignees
+            .iter()
+            .any(|login| forge.login_matches_prepared(login, &prepared))
+        && !forge.login_matches_prepared(&detail.author, &prepared)
+}
+
+/// Retire one record a fresh detail showed assigned to
+/// someone else: terminal, escalated or not, with the
+/// assignees named in the audit trail. Returns true
+/// when the record retired.
+fn retire_assigned_elsewhere(
+    queue: &mut ReviewQueue,
+    instance: &str,
+    reference: &str,
+    detail: &DirectDetail,
+) -> bool {
+    if !queue.mark_terminal(instance, reference) {
+        return false;
+    }
+    if let Some(i) = queue.position(instance, reference) {
+        queue.records[i].audit_log.push(format!(
+            "{}: assigned to {} on the forge; marked terminal",
+            now_iso(),
+            detail.assignees.join(", ")
+        ));
+    }
+    true
+}
+
 /// Refresh GitHub/GitLab records with a live detail read each,
 /// bounded by `DIRECT_DETAIL_BUDGET`, storing the shared
-/// snapshot classification and the stages judge. A failed
-/// read stores an unknown snapshot with the failure named
+/// snapshot classification and the stages judge. A fresh
+/// detail showing the item assigned to someone else
+/// retires the record terminal, escalated or not: that
+/// is the assignee's work. A failed read stores an
+/// unknown snapshot with the failure named
 /// (the failed-read rule escalates); an auth rejection stops
 /// the leg and is noted, never retried.
 ///
@@ -484,6 +526,11 @@ pub fn refresh_direct_signals(
         .max()
         .unwrap_or(0)
         .max(now_iso().parse::<u64>().unwrap_or(0));
+    // The acting identity per arm, resolved lazily and
+    // once: only a detail naming assignees needs it to
+    // judge assigned-elsewhere, and an unreadable
+    // identity retires nothing (absence of proof).
+    let mut identities: Vec<Option<Option<String>>> = vec![None; arms.len()];
     while budget > 0 && !crate::error::auth_rejection_noted() {
         let mut progressed = false;
         for (arm_index, arm) in arms.iter().enumerate() {
@@ -517,6 +564,27 @@ pub fn refresh_direct_signals(
                     );
                     if let Some(i) = queue.position(&record.instance, &record.reference) {
                         queue.records[i].last_detail_refresh = stamp;
+                    }
+                    if !detail.assignees.is_empty() {
+                        if identities[arm_index].is_none() {
+                            identities[arm_index] = Some(match arm.acting_identity() {
+                                Ok(acting) => Some(acting),
+                                Err(error) => {
+                                    note_direct_auth_rejection(&error);
+                                    None
+                                }
+                            });
+                        }
+                        if let Some(Some(acting)) = &identities[arm_index]
+                            && assigned_to_someone_else(&detail, acting, arm.forge())
+                        {
+                            retire_assigned_elsewhere(
+                                queue,
+                                &record.instance,
+                                &record.reference,
+                                &detail,
+                            );
+                        }
                     }
                     refreshed += 1;
                 }
@@ -864,6 +932,15 @@ pub fn direct_stage(
                     &fingerprint,
                     dry_run,
                 );
+                skipped += 1;
+                continue;
+            }
+            // Assigned to someone else on the fresh read:
+            // the assignee's work, retired terminal here
+            // too when the refresh budget never reached
+            // the record this cycle.
+            if assigned_to_someone_else(&detail, &acting, arm.forge()) {
+                retire_assigned_elsewhere(queue, &record.instance, &record.reference, &detail);
                 skipped += 1;
                 continue;
             }

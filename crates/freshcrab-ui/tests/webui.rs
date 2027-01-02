@@ -4735,6 +4735,11 @@ fn operator_banner_collapses_repeated_warnings_by_class() {
             "WARNING: maintainer scope: git maintainership read failed for devel:tools: other".to_string(),
             "WARNING: source distrowatch lost for foo: down".to_string(),
             "WARNING: source distrowatch lost for bar: down".to_string(),
+            // Already-collapsed source lines stay their
+            // own lines: re-collapsing would drop the
+            // "(+N more)" packages from the count.
+            "WARNING: source anitya lost for a, b, c, d, e (+7 more): down".to_string(),
+            "WARNING: source anitya lost for f, g, h, i, j (+3 more): down".to_string(),
             "WARNING: upstream confirm failed for pkg-a: boom".to_string(),
             "WARNING: upstream confirm failed for pkg-b: boom".to_string(),
             "WARNING: upstream confirm failed for pkg-c: other".to_string(),
@@ -4774,6 +4779,9 @@ fn operator_banner_collapses_repeated_warnings_by_class() {
         "{banner}"
     );
     assert!(banner.contains("lost for foo, bar: down"), "{banner}");
+    assert_eq!(banner.matches("source anitya lost").count(), 2, "{banner}");
+    assert!(banner.contains("(+7 more)"), "{banner}");
+    assert!(banner.contains("(+3 more)"), "{banner}");
     assert_eq!(banner.matches("search truncated").count(), 1, "{banner}");
     assert!(banner.contains("truncated (2 queries:"), "{banner}");
     assert_eq!(

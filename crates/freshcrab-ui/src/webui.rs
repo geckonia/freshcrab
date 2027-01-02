@@ -324,7 +324,16 @@ fn collapse_warnings(warnings: &[String]) -> Vec<String> {
             return "maintainer".to_string();
         }
         if let Some(rest) = warning.strip_prefix("WARNING: source ")
-            && let Some((name, _)) = rest.split_once(" lost for ")
+            && let Some((name, named)) = rest.split_once(" lost for ")
+            // An already-collapsed line names five
+            // packages and a "(+N more)" count:
+            // re-collapsing it would drop those N
+            // packages from the count, so it stays its
+            // own line, like the maintainer/confirm
+            // collapsed shapes.
+            && !named
+                .split_once(": ")
+                .is_some_and(|(packages, _)| packages.contains("(+"))
         {
             return format!("source:{name}");
         }

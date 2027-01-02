@@ -43662,6 +43662,102 @@ fn direct_github_checks_failed_requests_changes_once() {
     let _ = fs::remove_file(format!("{path}.lock"));
 }
 
+#[test]
+fn refresh_direct_retires_assigned_elsewhere_terminal() {
+    // A fresh detail showing a stored record assigned
+    // to someone else retires it terminal, escalated or
+    // not. Co-assigned with the acting login stays, and
+    // the login's own filing stays whatever its
+    // assignees.
+    let path = tmp_path("direct-assigned-elsewhere");
+    let mut http =
+        FakeHttpClient::new().with("https://api.github.com/user", r#"{"login":"freshcrab"}"#);
+    for (number, author, assignees) in [
+        (7, "someone", r#"[{"login":"plusky"}]"#),
+        (
+            8,
+            "someone",
+            r#"[{"login":"freshcrab"},{"login":"plusky"}]"#,
+        ),
+        (9, "freshcrab", r#"[{"login":"plusky"}]"#),
+    ] {
+        http = http
+            .with(
+                &format!("https://api.github.com/repos/owner/foo/pulls/{number}"),
+                &format!(
+                    r#"{{"state":"open","title":"fix foo","draft":false,"mergeable":true,"head":{{"sha":"aaa1111"}},"user":{{"login":"{author}"}},"assignees":{assignees},"requested_reviewers":[{{"login":"freshcrab"}}],"requested_teams":[]}}"#
+                ),
+            )
+            .with(
+                &format!(
+                    "https://api.github.com/repos/owner/foo/pulls/{number}/reviews?per_page=100"
+                ),
+                "[]",
+            )
+            .with(
+                "https://api.github.com/repos/owner/foo/commits/aaa1111/check-runs?per_page=100",
+                r#"{"total_count":0,"check_runs":[]}"#,
+            );
+    }
+    let source = GitHubSource::new(
+        &http,
+        "github.com",
+        &["owner/foo".to_string()],
+        Some("token".to_string()),
+    );
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    for number in [7, 8, 9] {
+        queue.upsert(ReviewRecord::new(
+            &format!("github:owner/foo#{number}"),
+            "github.com",
+            "github",
+            "fix foo",
+            "someone",
+            None,
+        ));
+    }
+    // The assigned-elsewhere record is escalated: it
+    // retires anyway.
+    let i = queue.position("github.com", "github:owner/foo#7").unwrap();
+    queue.records[i].status = "escalated".to_string();
+    queue.records[i].escalation_reason = Some("needs a human".to_string());
+    let (refreshed, failed) = refresh_direct_signals(
+        &test_config(),
+        std::slice::from_ref(&source),
+        &[],
+        &mut queue,
+        "run-token",
+    );
+    assert_eq!((refreshed, failed), (3, 0));
+    let retired = queue.find("github.com", "github:owner/foo#7").unwrap();
+    assert_eq!(retired.status, "terminal");
+    assert!(
+        retired
+            .audit_log
+            .iter()
+            .any(|line| line.contains("assigned to plusky")),
+        "{:?}",
+        retired.audit_log
+    );
+    assert_ne!(
+        queue
+            .find("github.com", "github:owner/foo#8")
+            .unwrap()
+            .status,
+        "terminal"
+    );
+    assert_ne!(
+        queue
+            .find("github.com", "github:owner/foo#9")
+            .unwrap()
+            .status,
+        "terminal"
+    );
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
 fn trust_direct_github_queue<'a>(
     path: &str,
     http: &'a FakeHttpClient,

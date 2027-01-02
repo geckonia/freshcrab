@@ -180,8 +180,12 @@ bugzilla_search: product:openSUSE Tumbleweed
 # (escalate-only, like the OBS incoming poll):
 # changes-requested own pull requests, review-requested,
 # assigned, and items the login is mentioned in,
-# commented on, or reviewed. Self-authored items are
-# not needs-action and never escalate, except a
+# commented on, or reviewed. Involved items queue only
+# while active in the last 30 days and only when
+# activity followed the login's own last comment or
+# review; the finding names the reasons and evidence.
+# Self-authored items are not needs-action and never
+# escalate, except a
 # changes-requested own pull request, and an item
 # assigned to someone else never queues.
 # A tracking repo (github_queue_repos) adds that repo's

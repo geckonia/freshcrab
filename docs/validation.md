@@ -90,11 +90,20 @@ Input: everything the acting login owns on the configured forges:
 the OBS incoming-request queue (own declined requests, new
 requests targeting maintained projects and packages,
 review-requested items) and its comment, request, and review
-notifications, plus the GitHub changes-requested,
-review-requested, assigned, and configured organization and repo
-queues. Self-authored GitHub items are not needs-action, except
-a changes-requested own pull request. Scope is ownership; the
-update watch list never filters the incoming queue.
+notifications, plus the GitHub involvement queue
+(changes-requested own pull requests, review-requested,
+assigned, and items the login is mentioned in, commented on,
+or reviewed — involved items only while active in the last
+30 days and only when activity followed the login's own last
+comment or review, with the reasons and that evidence named)
+and the configured tracking-repo and organization queues
+(open unassigned items for triage). Self-authored GitHub
+items are not needs-action, except a changes-requested own
+pull request, and an item assigned to someone else never
+queues; a stored reviewer record a fresh detail read shows
+assigned to someone else retires as terminal. Scope is
+ownership; the update watch list never filters the incoming
+queue.
 
 Steps, in order:
 

@@ -1094,7 +1094,13 @@ outside the watch scope escalates exactly like one inside it.
   default the acting login's involvement queues — own pull
   requests with changes requested, review-requested,
   assigned, and items the login is mentioned in, commented
-  on, or reviewed. A configured tracking repo
+  on, or reviewed. Involved items queue only while active
+  in the last 30 days and only when activity followed the
+  login's own last comment or review on the item; the
+  finding names the involvement reasons
+  (mentioned/commented/reviewed) and that evidence, and a
+  stored involved row the login has since answered stops
+  presenting and purges. A configured tracking repo
   (`github_queue_repos`, e.g. `geckonia/geectl`) adds that
   repo's whole incoming queue: every open unassigned issue
   and pull request queues for triage. A configured owner
@@ -1124,6 +1130,10 @@ outside the watch scope escalates exactly like one inside it.
   poll no longer presents (merged, closed, approved past
   its ask, assigned to someone else) purges as terminal;
   the dedupe watermark stays, so pruned items stay pruned.
+  A stored reviewer record a fresh detail read shows
+  assigned to someone else retires as terminal, escalated
+  or not. The legacy `github-authored` kind prunes only
+  on the host whose poll is running.
   The OBS leg likewise drops self-authored
   incoming/review-requested SRs (comments by others on an
   own SR still escalate), purges bucket rows no bucket
