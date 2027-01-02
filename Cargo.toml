@@ -143,7 +143,7 @@ arc-swap = "1"
 # and local-link leaves are not in a registry release yet,
 # so both geectl crates pin the exact leaf revision; swap
 # back to the registry version once that release ships.
-geectl = { git = "https://github.com/geckonia/geectl", rev = "82cae39f334197b49bc9964a41a1e56c7bcc2b2f" }
+geectl = { git = "https://github.com/geckonia/geectl", rev = "8fda13ec82ee2ea1c76410b1b83aff7eb0fd792b" }
 # RPM payload extraction for the abi-symbols gate leg
 # (src/abi_symbols.rs): the candidate and previous RPMs the
 # gateway downloads are parsed with the rpm crate, never by
@@ -164,7 +164,7 @@ rpm = { version = "0.30.2", default-features = false, features = [
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
 # The validator traits freshcrab implements (CommittedFiles,
 # UrlDownloader) name this crate error type in their signatures.
-opensuse-source-validator = { git = "https://github.com/geckonia/geectl", rev = "82cae39f334197b49bc9964a41a1e56c7bcc2b2f" }
+opensuse-source-validator = { git = "https://github.com/geckonia/geectl", rev = "8fda13ec82ee2ea1c76410b1b83aff7eb0fd792b" }
 # CLI parsing (derive): the flags, --help and --version.
 clap = { version = "4", features = ["derive"] }
 # Generator-only: man pages and shell completions (feature gen).
