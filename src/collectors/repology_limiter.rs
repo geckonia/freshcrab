@@ -18,8 +18,6 @@
 //! counts before it is sent.
 
 use crate::http::HttpError;
-#[cfg(test)]
-use fs2::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -604,7 +602,7 @@ mod tests {
         // Hold the shadow counter flock like a reservation does:
         // seeding must not read-merge-write past it.
         let lock_file = crate::atomic::open_lock_file(&shadow.join(LOCK_FILE)).unwrap();
-        lock_file.lock_exclusive().unwrap();
+        lock_file.lock().unwrap();
         let live2 = live.clone();
         let shadow2 = shadow.clone();
         let seeded = std::thread::spawn(move || {

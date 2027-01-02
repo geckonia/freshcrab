@@ -1129,7 +1129,6 @@ dependencies = [
  "clap_complete",
  "clap_mangen",
  "freshcrab",
- "fs2",
  "geectl",
  "html5ever",
  "icu_properties",

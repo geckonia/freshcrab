@@ -62,8 +62,6 @@ noyalib = { version = "0.0.65", features = ["compat-serde-yaml"] }
 # so the transport stays fixed if ureq's defaults move.
 # gzip stays on so compressed collector responses keep working.
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
-# File locking for the queue (flock): serializes concurrent writers.
-fs2 = "0.4"
 # Segment comparison core for src/version.rs (replaces the hand-rolled
 # rpmvercmp). compare_evr stays hand-rolled: the crate's compare_evr
 # diverges on freshcrab's pinned edge cases (huge epoch, non-numeric

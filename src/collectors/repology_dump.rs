@@ -27,8 +27,6 @@ use crate::collectors::repology_limiter::utc_date_string;
 use crate::collectors::{Candidate, is_prerelease_shaped_version};
 use crate::http::{HttpClient, HttpError, StreamIdentity};
 use crate::version::{compare_versions, strip_version_prefix, versions_equal};
-#[cfg(test)]
-use fs2::FileExt;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::io::Write;
@@ -3247,7 +3245,7 @@ mod tests {
         let garbage = vec![0x7fu8; 64];
         seed_dump(dir.path(), &garbage);
         let lock_file = crate::atomic::open_lock_file(&dir.path().join(DUMP_LOCK_FILE)).unwrap();
-        lock_file.lock_exclusive().unwrap();
+        lock_file.lock().unwrap();
         let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new()));
         let path = dir.path().to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -3314,7 +3312,7 @@ mod tests {
         // fail closed at once, never queue behind it.
         let dir = crate::test_support::test_tempdir().unwrap();
         let lock_file = crate::atomic::open_lock_file(&dir.path().join(DUMP_LOCK_FILE)).unwrap();
-        lock_file.lock_exclusive().unwrap();
+        lock_file.lock().unwrap();
         let http = FakeHttpClient::new();
         let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
         let started = std::time::Instant::now();
@@ -4298,7 +4296,7 @@ mod tests {
         // Hold the publication lock: the stale reader pauses on it
         // after its scan fails, before it can invalidate anything.
         let lock_file = crate::atomic::open_lock_file(&path.join(DUMP_LOCK_FILE)).unwrap();
-        lock_file.lock_exclusive().unwrap();
+        lock_file.lock().unwrap();
         std::thread::scope(|s| {
             // The invalidate hook signals once the reader's scan has
             // failed and it is about to park on the publication lock
