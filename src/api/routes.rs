@@ -2430,6 +2430,13 @@ pub fn dashboard_rows(
             snapshot
                 .reviews
                 .iter()
+                // Terminal records are archive, not queue:
+                // merged/closed/decided work never counts
+                // in the queue unless the caller explicitly
+                // asks for the terminal state.
+                .filter(|record| {
+                    record.status != "terminal" || query.state.as_deref() == Some("terminal")
+                })
                 .filter(|record| list_day_matches_record(record, query))
                 .map(|record| record_row(record, &overrides, now)),
         )
@@ -2467,11 +2474,95 @@ pub fn dashboard_rows(
         }
         true
     });
+    // Dedupe runs after the status filter (in
+    // `apply_status_and_sort`), never before it: a
+    // filtered view must keep the row that matched the
+    // filter, not lose the item to a richer row the
+    // filter would have dropped.
     rows
+}
+
+/// How directly an incoming kind asks, for dedupe by
+/// reference: the richest kind for one SR/PR stands.
+/// An incoming SR awaiting an accept/decline decision
+/// outranks a comment on it — the decision is the ask,
+/// the comment is evidence for it. One table for the
+/// queue rows and the Needs-you list.
+pub fn incoming_kind_richness(kind: &str) -> u8 {
+    match kind {
+        "github-changes-requested" | "own-declined" => 90,
+        "github-review-requested" | "review-requested" => 80,
+        "github-assigned" => 70,
+        "incoming" => 65,
+        "comment" => 60,
+        "github-involved" | "notification" => 50,
+        "github-tracking" | "github-org-queue" => 30,
+        _ => 45,
+    }
+}
+
+/// How much a row asks of the human, for dedupe: the
+/// richest kind for one reference stands. A
+/// changes-requested/own-declined finding outranks an
+/// escalated reviewer record, which outranks a review
+/// ask, an assignment, an accept/decline decision, a
+/// comment, plain involvement, and the unassigned
+/// org/tracking notice.
+fn row_richness(row: &QueueRow) -> u8 {
+    if row.queue == "incoming" {
+        return incoming_kind_richness(&row.kind);
+    }
+    if row.is_record {
+        return match row.state.as_str() {
+            "escalated" | "inconclusive" => 85,
+            "terminal" => 0,
+            _ => 20,
+        };
+    }
+    10
+}
+
+/// One row per reference: the same SR/PR arriving as a
+/// reviewer record and an incoming finding (or as two
+/// incoming findings) lists once, under its richest
+/// kind. Rows without a forge reference (updater
+/// entries) never merge.
+pub fn dedupe_rows_by_reference(rows: Vec<QueueRow>) -> Vec<QueueRow> {
+    let mut winners: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        if !(row.handle.starts_with("github:") || row.handle.starts_with("obs:")) {
+            continue;
+        }
+        let key = (row.instance.clone(), row.handle.clone());
+        let replace = match winners.get(&key) {
+            None => true,
+            Some(&kept) => row_richness(row) > row_richness(&rows[kept]),
+        };
+        if replace {
+            winners.insert(key, index);
+        }
+    }
+    let keep: std::collections::HashSet<usize> = winners.values().copied().collect();
+    rows.into_iter()
+        .enumerate()
+        .filter(|(index, row)| {
+            !(row.handle.starts_with("github:") || row.handle.starts_with("obs:"))
+                || keep.contains(index)
+        })
+        .map(|(_, row)| row)
+        .collect()
 }
 
 pub fn apply_status_and_sort(rows: &mut Vec<QueueRow>, query: &ListQuery) {
     rows.retain(|row| matches_status(row, query));
+    // One row per reference within the filtered set:
+    // dedupe after the status filter, so a view keeps
+    // the matching row (the locked record under
+    // in-progress, the terminal record under
+    // state=terminal) instead of losing the item to a
+    // richer row outside the filter.
+    *rows = dedupe_rows_by_reference(std::mem::take(rows));
     // The key parses `updated_at` once per row, never once
     // per comparison.
     rows.sort_by_cached_key(|row| {

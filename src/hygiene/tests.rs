@@ -1688,6 +1688,106 @@ fn resolve_git_repo_groups_split_two_package_repos() {
     assert!(resolved.unresolved_error.is_none());
 }
 
+/// One broken `_scmsync.obsinfo` with no resolving package
+/// is a partial failure for that package only when another
+/// package is determined not git-backed: empty groups, the
+/// broken package unresolved, no whole-project failure.
+#[test]
+fn resolve_git_repo_groups_broken_obsinfo_partial_when_other_determined() {
+    use crate::http::FakeHttpClient;
+    let http = FakeHttpClient::new()
+        .with(
+            "https://api.opensuse.org/source/devel:bar/_meta",
+            "<project name=\"devel:bar\"><title>devel:bar</title></project>",
+        )
+        .with(
+            "https://api.opensuse.org/source/openSUSE:Factory/bar1/_meta",
+            "<package name=\"bar1\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar1\"/></package>",
+        )
+        .with(
+            "https://api.opensuse.org/source/openSUSE:Factory/bar2/_meta",
+            "<package name=\"bar2\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar2\"/></package>",
+        )
+        .with_status(
+            "https://api.opensuse.org/source/devel:bar/bar1/_scmsync.obsinfo",
+            500,
+            "broken obsinfo",
+        )
+        .with_status(
+            "https://api.opensuse.org/source/devel:bar/bar2/_scmsync.obsinfo",
+            404,
+            "no obsinfo",
+        );
+    let obs = crate::test_support::test_obs_client_as(&http, "bob");
+    let resolved = resolve_git_repo_groups(
+        &obs,
+        "devel:bar",
+        &["bar1".to_string(), "bar2".to_string()],
+        &mut DevelNameCache::new(),
+    )
+    .unwrap();
+    assert!(resolved.groups.is_empty(), "{resolved:?}");
+    assert_eq!(resolved.unresolved_packages, vec!["bar1".to_string()]);
+    assert!(
+        resolved
+            .unresolved_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("bar1"),
+        "partial error names the broken package: {:?}",
+        resolved.unresolved_error
+    );
+}
+
+/// A project-meta NotFound falls through to the per-package
+/// reads; any other project-meta failure fails at once.
+#[test]
+fn resolve_git_repo_groups_project_meta_not_found_falls_through() {
+    use crate::http::FakeHttpClient;
+    let package_meta = |http: FakeHttpClient| {
+        http.with(
+            "https://api.opensuse.org/source/openSUSE:Factory/bar1/_meta",
+            "<package name=\"bar1\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar1\"/></package>",
+        )
+        .with(
+            "https://api.opensuse.org/source/devel:bar/bar1/_scmsync.obsinfo",
+            "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/devel:bar/bar1\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
+        )
+    };
+    let http = package_meta(FakeHttpClient::new().with_status(
+        "https://api.opensuse.org/source/devel:bar/_meta",
+        404,
+        "no such project",
+    ));
+    let obs = crate::test_support::test_obs_client_as(&http, "bob");
+    let resolved = resolve_git_repo_groups(
+        &obs,
+        "devel:bar",
+        &["bar1".to_string()],
+        &mut DevelNameCache::new(),
+    )
+    .unwrap();
+    assert_eq!(resolved.groups.len(), 1, "{resolved:?}");
+    assert_eq!(resolved.groups[0].repo, "bar1");
+    assert!(resolved.unresolved_packages.is_empty());
+    // A non-NotFound meta failure still fails the project
+    // before any package read stands in for it.
+    let http = package_meta(FakeHttpClient::new().with_status(
+        "https://api.opensuse.org/source/devel:bar/_meta",
+        500,
+        "meta boom",
+    ));
+    let obs = crate::test_support::test_obs_client_as(&http, "bob");
+    let err = resolve_git_repo_groups(
+        &obs,
+        "devel:bar",
+        &["bar1".to_string()],
+        &mut DevelNameCache::new(),
+    )
+    .unwrap_err();
+    assert!(!err.is_empty(), "meta failure fails the project");
+}
+
 /// Two Factory aliases of one renamed devel package resolve
 /// through the devel name, not the Factory name: `foo` and
 /// `foo2` both devel-link to `devel:bar/bar`, and scmsync

@@ -885,7 +885,8 @@ pub(crate) fn run_pipeline_once_with_state_and_tokens(
     // The incoming poll: once per run, before update
     // discovery, read everything the acting login owns — the
     // OBS incoming queue and unread notifications, and the
-    // GitHub authored/review-requested/assigned/org queue —
+    // GitHub changes-requested/review-requested/assigned/
+    // org queue (self-authored items excluded) —
     // and escalate every new item to the human in the UI
     // with a proposed action. Queue scope is ownership,
     // never the update watch list. Escalate-only: it

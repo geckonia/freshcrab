@@ -22,11 +22,11 @@ use freshcrab::api::{
     ACTIVITY_VALUES, ActivityQuery, ActivityStats, BudgetPanel, BudgetTake, CycleStatus,
     DASHBOARD_TABS, DashboardSnapshot, DayActivity, HttpRequest, Item, ItemLookupError,
     KIND_FILTER_VALUES, ListQuery, PAGE_SIZE, QUEUE_FILTER_VALUES, QueueRow, QueueSnapshot,
-    Response, activity_stats, age_text, apply_status_and_sort, dashboard_rows, duration_text,
-    encode_query_value, escape_html, forge_link_entry, format_cycle_time, grouped_tokens,
-    item_from_query, item_href_reviewer, item_href_updater, matches_status, ocr, paginate,
-    pct_or_none, queue_of_entry, queue_of_record, resolve_activity_range, update_kind_str,
-    utc_time,
+    Response, activity_stats, age_text, apply_status_and_sort, dashboard_rows,
+    dedupe_rows_by_reference, duration_text, encode_query_value, escape_html, forge_link_entry,
+    format_cycle_time, grouped_tokens, incoming_kind_richness, item_from_query, item_href_reviewer,
+    item_href_updater, matches_status, ocr, paginate, pct_or_none, queue_of_entry, queue_of_record,
+    resolve_activity_range, update_kind_str, utc_time,
 };
 use freshcrab::config::{Config, Priority, TrustMode};
 use freshcrab::forward::ForwardVerdict;
@@ -223,6 +223,8 @@ pub fn config_from_view(view: &ConfigViewDto) -> Config {
         review_follow_up_stage: view.review_follow_up_stage,
         releaser_mode: view.releaser_mode,
         incoming_poll: view.incoming_poll,
+        github_queue_repos: view.github_tracking_repos.clone(),
+        github_queue_repos_by_host: view.github_tracking_repos_by_host.clone(),
         trust: view.trust,
         ..Config::default()
     };
@@ -270,6 +272,234 @@ pub fn dashboard_from_state(state: &StateDto) -> DashboardSnapshot {
     }
 }
 
+/// Collapse repeated warnings to one line per class,
+/// with a count and examples: stored state from a sweep
+/// that warned per project or per package must not fill
+/// the banner, whatever produced the lines. Exact
+/// repeats show once. Already-collapsed lines (a count
+/// in the subject) pass through as their own line.
+fn collapse_warnings(warnings: &[String]) -> Vec<String> {
+    fn examples(items: &[String], max: usize) -> String {
+        let mut distinct: Vec<&str> = Vec::new();
+        for item in items {
+            if !distinct.contains(&item.as_str()) {
+                distinct.push(item.as_str());
+            }
+        }
+        let mut named = distinct
+            .iter()
+            .take(max)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", ");
+        if distinct.len() > max {
+            named.push_str(&format!(" (+{} more)", distinct.len() - max));
+        }
+        named
+    }
+    fn distinct_count(items: &[String]) -> usize {
+        let mut distinct: Vec<&str> = Vec::new();
+        for item in items {
+            if !distinct.contains(&item.as_str()) {
+                distinct.push(item.as_str());
+            }
+        }
+        distinct.len()
+    }
+    fn other_errors(errors: &[String]) -> String {
+        let count = distinct_count(errors);
+        if count > 1 {
+            format!(" (+{} other error(s))", count - 1)
+        } else {
+            String::new()
+        }
+    }
+    // The class key one warning groups under, when its
+    // shape is a known per-member warning.
+    fn class_key(warning: &str) -> String {
+        const MAINTAINER: &str = "WARNING: maintainer scope: git maintainership read failed for ";
+        if let Some(rest) = warning.strip_prefix(MAINTAINER)
+            && !rest.contains(" project(s):")
+        {
+            return "maintainer".to_string();
+        }
+        if let Some(rest) = warning.strip_prefix("WARNING: source ")
+            && let Some((name, _)) = rest.split_once(" lost for ")
+        {
+            return format!("source:{name}");
+        }
+        if let Some(rest) = warning.strip_prefix("WARNING: upstream confirm failed for ")
+            && !rest.contains(" package(s):")
+        {
+            return "confirm".to_string();
+        }
+        if let Some(rest) = warning.strip_prefix("GitHub queue search truncated (")
+            && let Some((query, reason)) = rest.split_once("): ")
+            && !query.contains(" queries:")
+        {
+            return format!("truncated:{reason}");
+        }
+        if let Some(rest) = warning.strip_prefix("incoming queue read failed (")
+            && let Some((arm, error)) = rest.split_once("): ")
+            && !arm.contains(" arms:")
+        {
+            // Stored per-query search failures group by arm
+            // and underlying error, the shape the producer
+            // now emits collapsed; an already-collapsed
+            // line (a query count) stays its own line. A
+            // generated query carries no ": ", so the first
+            // one separates query from error.
+            if let Some(search) = error.strip_prefix("queue search ")
+                && !search.starts_with('(')
+                && let Some((_query, underlying)) = search.split_once(": ")
+            {
+                return format!("queue-search:{arm}\n{underlying}");
+            }
+            return format!("read-failed:{error}");
+        }
+        format!("exact:{warning}")
+    }
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for warning in warnings {
+        let key = class_key(warning);
+        match groups.iter_mut().find(|(known, _)| *known == key) {
+            Some((_, lines)) => {
+                if !lines.contains(warning) {
+                    lines.push(warning.clone());
+                }
+            }
+            None => groups.push((key, vec![warning.clone()])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(key, lines)| {
+            if lines.len() == 1 {
+                return lines[0].clone();
+            }
+            if key == "maintainer" {
+                let mut projects = Vec::new();
+                let mut errors = Vec::new();
+                for line in &lines {
+                    let rest = line
+                        .strip_prefix(
+                            "WARNING: maintainer scope: git maintainership read failed for ",
+                        )
+                        .unwrap_or_default();
+                    if let Some((project, error)) = rest.split_once(": ") {
+                        projects.push(project.to_string());
+                        errors.push(error.to_string());
+                    }
+                }
+                return format!(
+                    "WARNING: maintainer scope: git maintainership read failed for \
+                     {} project(s): {}: {}{}",
+                    distinct_count(&projects),
+                    examples(&projects, 5),
+                    errors.first().cloned().unwrap_or_default(),
+                    other_errors(&errors)
+                );
+            }
+            if let Some(name) = key.strip_prefix("source:") {
+                let mut packages = Vec::new();
+                let mut errors = Vec::new();
+                for line in &lines {
+                    let rest = line
+                        .strip_prefix(&format!("WARNING: source {name} lost for "))
+                        .unwrap_or_default();
+                    if let Some((named, error)) = rest.split_once(": ") {
+                        for package in named.split(", ") {
+                            if !package.starts_with("(+") {
+                                packages.push(package.to_string());
+                            }
+                        }
+                        errors.push(error.to_string());
+                    }
+                }
+                return format!(
+                    "WARNING: source {name} lost for {}: {}{}",
+                    examples(&packages, 5),
+                    errors.first().cloned().unwrap_or_default(),
+                    other_errors(&errors)
+                );
+            }
+            if key == "confirm" {
+                let mut packages = Vec::new();
+                let mut errors = Vec::new();
+                for line in &lines {
+                    let rest = line
+                        .strip_prefix("WARNING: upstream confirm failed for ")
+                        .unwrap_or_default();
+                    if let Some((package, error)) = rest.split_once(": ") {
+                        packages.push(package.to_string());
+                        errors.push(error.to_string());
+                    }
+                }
+                return format!(
+                    "WARNING: upstream confirm failed for {} package(s): {}: {}{}",
+                    distinct_count(&packages),
+                    examples(&packages, 5),
+                    errors.first().cloned().unwrap_or_default(),
+                    other_errors(&errors)
+                );
+            }
+            if let Some(reason) = key.strip_prefix("truncated:") {
+                let queries: Vec<String> = lines
+                    .iter()
+                    .filter_map(|line| {
+                        line.strip_prefix("GitHub queue search truncated (")
+                            .and_then(|rest| rest.split_once("): "))
+                            .map(|(query, _)| query.to_string())
+                    })
+                    .collect();
+                return format!(
+                    "GitHub queue search truncated ({} queries: {}): {reason}",
+                    queries.len(),
+                    examples(&queries, 2)
+                );
+            }
+            if key.starts_with("queue-search:") {
+                let mut arm = "";
+                let mut underlying = "";
+                let mut queries = Vec::new();
+                for line in &lines {
+                    if let Some(rest) = line.strip_prefix("incoming queue read failed (")
+                        && let Some((named_arm, error)) = rest.split_once("): ")
+                        && let Some(search) = error.strip_prefix("queue search ")
+                        && let Some((query, named_error)) = search.split_once(": ")
+                    {
+                        arm = named_arm;
+                        underlying = named_error;
+                        queries.push(query.to_string());
+                    }
+                }
+                return format!(
+                    "incoming queue read failed ({arm}): \
+                     queue search ({} queries: {}): {underlying}",
+                    distinct_count(&queries),
+                    examples(&queries, 2)
+                );
+            }
+            if let Some(error) = key.strip_prefix("read-failed:") {
+                let arms: Vec<String> = lines
+                    .iter()
+                    .filter_map(|line| {
+                        line.strip_prefix("incoming queue read failed (")
+                            .and_then(|rest| rest.split_once("): "))
+                            .map(|(arm, _)| arm.to_string())
+                    })
+                    .collect();
+                return format!(
+                    "incoming queue read failed ({} arms: {}): {error}",
+                    distinct_count(&arms),
+                    examples(&arms, 3)
+                );
+            }
+            lines[0].clone()
+        })
+        .collect()
+}
+
 /// The one operator-health banner every page carries: kill
 /// switch, config error (with its detail), discovery
 /// coverage that is partial or watching nothing, configured
@@ -277,10 +507,11 @@ pub fn dashboard_from_state(state: &StateDto) -> DashboardSnapshot {
 /// legs at all), incoming-queue warnings, failed review
 /// classification, latest poll failure/skip, budget
 /// degradation, instance-scan failure or staleness, and
-/// cycle/snapshot age. Each warning is its own line — none
-/// hides behind another — and every interpolated value is
-/// escaped. Empty when healthy. The dashboard cycle tab
-/// renders its own cycle/poll section, so it passes
+/// cycle/snapshot age. Repeated warnings collapse to one
+/// line per class with a count and examples; every
+/// interpolated value is escaped. Empty when healthy.
+/// The dashboard cycle tab renders its own cycle/poll
+/// section, so it passes
 /// `include_cycle_poll` false and the banner omits those
 /// two lines there instead of stating each fact twice.
 #[allow(clippy::too_many_arguments)]
@@ -316,9 +547,9 @@ pub fn operator_banner(
     }
     // Watching nothing is loud on every page: a bare-name
     // watch list, a missing queue identity or credential,
-    // a failed queue read. Each line stands alone.
-    for warning in queue_warnings {
-        lines.push(escape_html(warning));
+    // a failed queue read. Repeats collapse by class.
+    for warning in collapse_warnings(queue_warnings) {
+        lines.push(escape_html(&warning));
     }
     if let Some(coverage) = coverage.filter(|coverage| coverage.degraded()) {
         // The sweep age rides the line: coverage is retained
@@ -369,8 +600,11 @@ pub fn operator_banner(
         }
         line.push('.');
         lines.push(line);
-        for warning in &coverage.warnings {
-            lines.push(escape_html(warning));
+        for warning in collapse_warnings(&coverage.warnings) {
+            let line = escape_html(&warning);
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
         }
     }
     for health in watch_health {
@@ -962,9 +1196,16 @@ fn status_summary(rows: &[QueueRow], needs_you_count: usize, query: &ListQuery) 
             (needs_you_count, "/?tab=needs-you".to_string(), "")
         } else {
             (
-                rows.iter()
-                    .filter(|row| matches_status(row, &preset))
-                    .count(),
+                // Dedupe within the preset's filtered set,
+                // like the queue view: one reference counts
+                // once, under the row the preset matched.
+                dedupe_rows_by_reference(
+                    rows.iter()
+                        .filter(|row| matches_status(row, &preset))
+                        .cloned()
+                        .collect(),
+                )
+                .len(),
                 format!("/{}&amp;tab=queue", escape_html(&preset.to_query_string(1))),
                 if preset == *query {
                     " aria-current=\"true\""
@@ -2292,9 +2533,39 @@ fn item_href_incoming(escalation: &freshcrab::review_queue::IncomingEscalation) 
 /// decision for work freshcrab does not own, so these rows
 /// carry no bulk binding.
 fn incoming_needs_you_items(snapshot: &QueueSnapshot) -> Vec<NeedsYouItem> {
+    // One item per reference, richest kind: an SR with a
+    // bucket row and two comments is one ask, not three.
+    let mut winners: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
+    for (index, escalation) in snapshot.incoming.iter().enumerate() {
+        if !(escalation.reference.starts_with("github:")
+            || escalation.reference.starts_with("obs:"))
+        {
+            continue;
+        }
+        let key = (escalation.instance.clone(), escalation.reference.clone());
+        let replace = match winners.get(&key) {
+            None => true,
+            Some(&kept) => {
+                incoming_kind_richness(&escalation.kind)
+                    > incoming_kind_richness(&snapshot.incoming[kept].kind)
+            }
+        };
+        if replace {
+            winners.insert(key, index);
+        }
+    }
+    let keep: std::collections::HashSet<usize> = winners.values().copied().collect();
     snapshot
         .incoming
         .iter()
+        .enumerate()
+        .filter(|(index, escalation)| {
+            !(escalation.reference.starts_with("github:")
+                || escalation.reference.starts_with("obs:"))
+                || keep.contains(index)
+        })
+        .map(|(_, escalation)| escalation)
         .map(|escalation| NeedsYouItem {
             identity: format!("incoming\0{}\0{}", escalation.instance, escalation.key),
             kind: "incoming",
@@ -2327,6 +2598,11 @@ fn prepared_needs_you_items(snapshot: &QueueSnapshot) -> Vec<NeedsYouItem> {
         .reviews
         .iter()
         .filter_map(|record| {
+            // A terminal record is archive: its prepared
+            // action asks nothing of the human any more.
+            if record.status == "terminal" {
+                return None;
+            }
             let prepared = record.prepared_action.as_ref()?;
             if prepared.is_approved() {
                 return None;
@@ -2371,7 +2647,17 @@ fn needs_you_items(
 ) -> Vec<NeedsYouItem> {
     let mut items: Vec<NeedsYouItem> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    // One row per forge reference across kinds: a PR that
+    // is both a reviewer record and an incoming finding
+    // asks once. The first (most specific) ask stands.
+    let mut seen_references: HashSet<(String, String)> = HashSet::new();
     let mut push = |items: &mut Vec<NeedsYouItem>, item: NeedsYouItem| {
+        let reference_key = (item.instance.clone(), item.reference.clone());
+        if (item.reference.starts_with("github:") || item.reference.starts_with("obs:"))
+            && !seen_references.insert(reference_key)
+        {
+            return;
+        }
         if seen.insert(item.identity.clone()) {
             items.push(item);
         }
@@ -2492,7 +2778,7 @@ fn needs_you_items(
                 },
             );
         }
-        if record.cooldown_expired(now) {
+        if record.status != "terminal" && record.cooldown_expired(now) {
             push(
                 &mut items,
                 NeedsYouItem {
@@ -2834,6 +3120,9 @@ fn render_queue(
         "<p id=\"queue-count\" tabindex=\"-1\">{shown} of {total} shown (page {page})</p>\n"
     ));
     out.push_str(&format!("<p>{}</p>\n", incoming_poll_line(snapshot, now)));
+    if let Some(line) = github_tracking_line(config) {
+        out.push_str(&format!("<p>{}</p>\n", escape_html(&line)));
+    }
     out.push_str(
         "<section class=\"overflow-auto\" tabindex=\"0\" aria-label=\"Queue items\">\
         <table class=\"striped\"><thead><tr><th scope=\"col\">Handle</th><th scope=\"col\">Version / Title</th><th scope=\"col\">State</th><th scope=\"col\">Phase / Ask</th><th scope=\"col\">Updated</th></tr></thead>\n<tbody>\n");
@@ -2896,8 +3185,8 @@ fn render_queue(
         let mut html = String::from(
             "<p>No items match these filters, and part of the queue is not being watched:</p>\n<ul>\n",
         );
-        for warning in queue_warnings {
-            html.push_str(&format!("<li>{}</li>\n", escape_html(warning)));
+        for warning in collapse_warnings(queue_warnings) {
+            html.push_str(&format!("<li>{}</li>\n", escape_html(&warning)));
         }
         html.push_str("</ul>\n");
         html
@@ -2942,6 +3231,28 @@ fn render_queue(
 /// never-polled, stale, polled-empty, and a cut serving
 /// window each read as themselves, never as the whole
 /// queue.
+/// The tracking scope the queue tab states beside the
+/// incoming rows: the repos whose whole open unassigned
+/// queue triages here (`github_queue_repos`, per host),
+/// so an unassigned row from a repo nobody remembers
+/// naming explains itself. None when no tracking repo
+/// is configured: the involvement queue needs no list.
+fn github_tracking_line(config: &Config) -> Option<String> {
+    let mut named: Vec<String> = config.github_queue_repos.clone();
+    for (host, repos) in &config.github_queue_repos_by_host {
+        for repo in repos {
+            named.push(format!("{host}: {repo}"));
+        }
+    }
+    if named.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "GitHub tracking repos (all open unassigned issues/PRs queue for triage): {}.",
+        named.join(", ")
+    ))
+}
+
 fn incoming_poll_line(snapshot: &QueueSnapshot, now: u64) -> String {
     let poll = if snapshot.incoming_last_poll_unix == 0 {
         "Incoming queue has never polled".to_string()

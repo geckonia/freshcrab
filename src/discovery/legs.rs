@@ -2316,6 +2316,64 @@ pub struct UpdaterDiscovery {
     pub verdict: CoverageVerdict,
 }
 
+/// Up to `max` distinct examples, then a count of the
+/// rest: the bounded naming every collapsed warning
+/// carries, so a class with many members stays one line.
+pub(crate) fn warning_examples(items: &[String], max: usize) -> String {
+    let mut distinct: Vec<&str> = Vec::new();
+    for item in items {
+        if !distinct.contains(&item.as_str()) {
+            distinct.push(item.as_str());
+        }
+    }
+    let mut named = distinct
+        .iter()
+        .take(max)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if distinct.len() > max {
+        named.push_str(&format!(" (+{} more)", distinct.len() - max));
+    }
+    named
+}
+
+/// One warning line per lost source, however many reasons
+/// it was lost with: the packages union (up to five named,
+/// then a count), the first reason, and a count of the
+/// other distinct reasons. A source lost for twenty
+/// packages with twenty spellings of one outage is one
+/// banner line, not twenty.
+pub(crate) fn lost_source_warnings(groups: &[(String, String, Vec<String>)]) -> Vec<String> {
+    let mut by_source: Vec<(&str, Vec<String>, Vec<&str>)> = Vec::new();
+    for (name, reason, packages) in groups {
+        match by_source.iter_mut().find(|(source, _, _)| *source == name) {
+            Some((_, all_packages, reasons)) => {
+                all_packages.extend(packages.iter().cloned());
+                if !reasons.contains(&reason.as_str()) {
+                    reasons.push(reason.as_str());
+                }
+            }
+            None => by_source.push((name.as_str(), packages.clone(), vec![reason.as_str()])),
+        }
+    }
+    by_source
+        .into_iter()
+        .map(|(name, packages, reasons)| {
+            let other = if reasons.len() > 1 {
+                format!(" (+{} other error(s))", reasons.len() - 1)
+            } else {
+                String::new()
+            };
+            format!(
+                "WARNING: source {name} lost for {}: {}{other}",
+                warning_examples(&packages, 5),
+                reasons[0]
+            )
+        })
+        .collect()
+}
+
 impl UpdaterDiscovery {
     /// Evaluate the sweep. `probes` are the sources in priority
     /// order; `deliberate_skips` names sources skipped on purpose
@@ -2338,11 +2396,9 @@ impl UpdaterDiscovery {
             ));
         }
         let mut warnings = Vec::new();
-        // One warning per lost (source, reason), naming every
-        // package it was lost for with that reason (up to five,
-        // then a count): grouping on the source alone attributed
-        // the first reason to every package. Built after the
-        // sweep, once every affected package is known.
+        // Lost rows group by (source, reason) during the
+        // sweep; the warning lines collapse by source after
+        // it, once every affected package is known.
         let mut lost_warnings: Vec<(String, String, Vec<String>)> = Vec::new();
         let mut lost_warning_index: std::collections::HashMap<(String, String), usize> =
             std::collections::HashMap::new();
@@ -2401,18 +2457,7 @@ impl UpdaterDiscovery {
                 lost,
             });
         }
-        for (name, reason, packages) in &lost_warnings {
-            let mut named = packages
-                .iter()
-                .take(5)
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(", ");
-            if packages.len() > 5 {
-                named.push_str(&format!(" (+{} more)", packages.len() - 5));
-            }
-            warnings.push(format!("WARNING: source {name} lost for {named}: {reason}"));
-        }
+        warnings.extend(lost_source_warnings(&lost_warnings));
         let verdict = if !lost_sources.is_empty() || !undetermined.is_empty() {
             CoverageVerdict::Partial {
                 lost: lost_sources,

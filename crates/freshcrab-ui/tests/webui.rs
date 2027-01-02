@@ -1434,7 +1434,9 @@ fn dashboard_tabs_are_shareable_and_only_render_the_selected_section() {
         assert!(html.contains("id=\"trust-strip\""));
         assert!(!html.contains("store-read"), "narration on {tab}");
     }
-    assert!(render("queue").contains("15 of 15 shown (page 1)"));
+    // 7 entries + 7 non-terminal records: the terminal
+    // obs:6 record leaves the default queue surface.
+    assert!(render("queue").contains("14 of 14 shown (page 1)"));
     assert!(render("activity").contains("Budget — 2026-12"));
     assert!(render("system").contains("Trust &amp; roles"));
     assert!(render("needs-you").contains("Needs you ("));
@@ -2689,8 +2691,10 @@ fn router_serves_pages_json_and_errors() {
     let response = route_test(&get("/api/queue"), &snapshot, &config);
     assert_eq!(response.status, 200);
     let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
-    assert_eq!(json["total"], 15);
-    assert_eq!(json["shown"], 15);
+    // 15 canned rows minus the terminal obs:6, excluded
+    // unless state=terminal is requested.
+    assert_eq!(json["total"], 14);
+    assert_eq!(json["shown"], 14);
     assert_eq!(json["rows"][0]["handle"], "beta");
     // Priority serializes as the lowercase word, as before.
     assert_eq!(json["rows"][0]["priority"], "security");
@@ -3062,7 +3066,7 @@ fn list_query_ignores_unknown_filter_values() {
     let config = canned_config();
     let response = route_test(&get("/api/queue?kind=bogus"), &snapshot, &config);
     let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
-    assert_eq!(json["total"], 15);
+    assert_eq!(json["total"], 14);
 }
 
 #[test]
@@ -3261,7 +3265,7 @@ fn huge_page_number_does_not_panic_and_renders_empty() {
     assert_eq!(response.status, 200);
     let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
     assert_eq!(json["shown"], 0);
-    assert_eq!(json["total"], 15);
+    assert_eq!(json["total"], 14);
     let html = freshcrab_ui::webui::render_dashboard(
         &snapshot,
         &canned_panel(&snapshot, &config),
@@ -3330,7 +3334,7 @@ fn summary_counts_before_pagination_and_keeps_non_status_filters() {
     assert!(filters.contains("<details open>"));
     let api = route_test(&get("/api/queue?progress=1"), &snapshot, &config);
     let data: serde_json::Value = serde_json::from_str(&api.body).unwrap();
-    assert_eq!(data["total"], 116);
+    assert_eq!(data["total"], 115);
     assert!(data["rows"][0].get("entry_index").is_none());
 }
 
@@ -4688,6 +4692,143 @@ fn remote_dashboard_disables_loopback_only_controls() {
 }
 
 #[test]
+fn operator_banner_collapses_repeated_warnings_by_class() {
+    // Stored warnings from a sweep that warned per
+    // project or per package collapse to one banner line
+    // per class, with a count and examples; exact repeats
+    // show once.
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    let queue_warnings = vec![
+        "GitHub queue search truncated (is:open org:one -author:alice): unseen items past this poll's cap escalate on later polls as seen items page past".to_string(),
+        "GitHub queue search truncated (is:open org:two -author:alice): unseen items past this poll's cap escalate on later polls as seen items page past".to_string(),
+        "GitHub queue is not watched: no GitHub forge is configured".to_string(),
+        "GitHub queue is not watched: no GitHub forge is configured".to_string(),
+        // Stored per-query search failures sharing an error
+        // collapse by arm and underlying error.
+        "incoming queue read failed (github:github.com): queue search is:open org:one -author:alice: source down: github queue search failed".to_string(),
+        "incoming queue read failed (github:github.com): queue search is:open org:two -author:alice: source down: github queue search failed".to_string(),
+        "incoming queue read failed (github:github.com): queue search is:open repo:owner/widgets -author:alice: source down: github queue search failed".to_string(),
+        // The same read error on two arms collapses to one
+        // line naming both.
+        "incoming queue read failed (obs-a): source down: boom".to_string(),
+        "incoming queue read failed (obs-b): source down: boom".to_string(),
+        // An already-collapsed producer line passes through
+        // as its own line, never re-collapsed.
+        "incoming queue read failed (github:ghe.example.com): queue search (4 queries: is:open org:three -author:alice, is:open org:four -author:alice (+2 more)): source down: github queue search failed".to_string(),
+    ];
+    let coverage = freshcrab::api_dto::CoverageHealthDto {
+        verdict: "partial".to_string(),
+        checked: 7,
+        scope_packages: Some(7),
+        lost: vec!["git-maintainership".to_string(), "distrowatch".to_string()],
+        undetermined: Vec::new(),
+        failed: Vec::new(),
+        deliberate_skips: Vec::new(),
+        warnings: vec![
+            "WARNING: maintainer scope: git maintainership read failed for Archiving: boom".to_string(),
+            "WARNING: maintainer scope: git maintainership read failed for M17N:fonts: boom".to_string(),
+            "WARNING: maintainer scope: git maintainership read failed for X11:common:Factory: boom".to_string(),
+            "WARNING: maintainer scope: git maintainership read failed for devel:LLDC: boom".to_string(),
+            "WARNING: maintainer scope: git maintainership read failed for devel:languages:python: boom".to_string(),
+            "WARNING: maintainer scope: git maintainership read failed for devel:libraries:c_c++: boom".to_string(),
+            "WARNING: maintainer scope: git maintainership read failed for devel:tools: other".to_string(),
+            "WARNING: source distrowatch lost for foo: down".to_string(),
+            "WARNING: source distrowatch lost for bar: down".to_string(),
+            "WARNING: upstream confirm failed for pkg-a: boom".to_string(),
+            "WARNING: upstream confirm failed for pkg-b: boom".to_string(),
+            "WARNING: upstream confirm failed for pkg-c: other".to_string(),
+        ],
+        at: snapshot.snapshot_at,
+    };
+    let banner = freshcrab_ui::webui::operator_banner(
+        false,
+        None,
+        None,
+        Some(&coverage),
+        &[],
+        None,
+        None,
+        &CycleStatus::default(),
+        snapshot.snapshot_at,
+        config.planner.poll_interval_seconds,
+        None,
+        false,
+        snapshot.snapshot_at,
+        true,
+        &queue_warnings,
+    );
+    assert_eq!(
+        banner.matches("git maintainership read failed").count(),
+        1,
+        "{banner}"
+    );
+    assert!(
+        banner.contains("for 7 project(s): Archiving, M17N:fonts"),
+        "{banner}"
+    );
+    assert!(banner.contains("(+2 more)"), "{banner}");
+    assert_eq!(
+        banner.matches("source distrowatch lost").count(),
+        1,
+        "{banner}"
+    );
+    assert!(banner.contains("lost for foo, bar: down"), "{banner}");
+    assert_eq!(banner.matches("search truncated").count(), 1, "{banner}");
+    assert!(banner.contains("truncated (2 queries:"), "{banner}");
+    assert_eq!(
+        banner.matches("GitHub queue is not watched").count(),
+        1,
+        "{banner}"
+    );
+    assert_eq!(
+        banner.matches("upstream confirm failed").count(),
+        1,
+        "{banner}"
+    );
+    assert!(
+        banner.contains(
+            "upstream confirm failed for 3 package(s): \
+             pkg-a, pkg-b, pkg-c: boom (+1 other error(s))"
+        ),
+        "{banner}"
+    );
+    // Per-query failures, the two-arm failure, and the
+    // already-collapsed line are three read-failed lines.
+    assert_eq!(
+        banner.matches("incoming queue read failed").count(),
+        3,
+        "{banner}"
+    );
+    assert!(
+        banner.contains(
+            "incoming queue read failed (github:github.com): \
+             queue search (3 queries: is:open org:one \
+             -author:alice, is:open org:two -author:alice \
+             (+1 more)): source down: github queue search failed"
+        ),
+        "{banner}"
+    );
+    assert!(!banner.contains("queue search is:open"), "{banner}");
+    assert!(
+        banner.contains(
+            "incoming queue read failed (2 arms: obs-a, obs-b): \
+             source down: boom"
+        ),
+        "{banner}"
+    );
+    assert!(
+        banner.contains(
+            "incoming queue read failed (github:ghe.example.com): \
+             queue search (4 queries: is:open org:three \
+             -author:alice, is:open org:four -author:alice \
+             (+2 more)): source down: github queue search failed"
+        ),
+        "{banner}"
+    );
+}
+
+#[test]
 fn operator_banner_shows_every_health_line_on_every_page() {
     let snapshot = canned_snapshot();
     let mut config = canned_config();
@@ -5018,6 +5159,127 @@ fn dashboard_shows_unknown_items_and_inconclusive_in_needs_human() {
             .as_deref()
             .is_some_and(|ask| ask.contains("manual handling")),
         "{row:?}"
+    );
+}
+
+#[test]
+fn needs_you_dedupes_by_reference_and_skips_terminal_records() {
+    // One Needs-you row per reference under its richest
+    // kind, across incoming findings and reviewer
+    // records; a terminal record's prepared action and
+    // expired cooldown ask nothing.
+    let mut snapshot = canned_snapshot();
+    let escalation = |key: &str, kind: &str, reference: &str, action: &str| {
+        freshcrab::review_queue::IncomingEscalation {
+            key: key.to_string(),
+            instance: "github.com".to_string(),
+            instance_url: "https://github.com".to_string(),
+            kind: kind.to_string(),
+            request_id: None,
+            reference: reference.to_string(),
+            title: "t".to_string(),
+            author: "bob".to_string(),
+            summary: "s".to_string(),
+            proposed_action: action.to_string(),
+            first_seen_unix: 100,
+            external_url: None,
+            notified: true,
+            evidence: Vec::new(),
+        }
+    };
+    snapshot.incoming = vec![
+        escalation(
+            "k-org",
+            "github-org-queue",
+            "github:bob/widgets#7",
+            "triage the org queue row",
+        ),
+        escalation(
+            "k-review",
+            "github-review-requested",
+            "github:bob/widgets#7",
+            "review the widgets pull request",
+        ),
+        // Same SR as the escalated obs:2 record, and an
+        // accept/decline row beside a comment row for
+        // obs:123: the decision ask outranks the comment.
+        escalation(
+            "k-obs2",
+            "review-requested",
+            "obs:2",
+            "review SR 2 from the incoming queue",
+        ),
+        escalation(
+            "k-obs123-comment",
+            "comment",
+            "obs:123",
+            "reply to the SR 123 comment",
+        ),
+        escalation(
+            "k-obs123-incoming",
+            "incoming",
+            "obs:123",
+            "accept or decline SR 123",
+        ),
+    ];
+    snapshot.incoming[2].instance = "default".to_string();
+    snapshot.incoming[3].instance = "default".to_string();
+    snapshot.incoming[4].instance = "default".to_string();
+    // The terminal obs:6 record carries an unapproved
+    // prepared action and an expired cooldown.
+    snapshot.reviews[5].prepared_action = Some(freshcrab::review_queue::PreparedReviewAction {
+        kind: "comment".to_string(),
+        body: "terminal prepared body".to_string(),
+        fingerprint: "fp".to_string(),
+        revision: "rev-terminal".to_string(),
+        state: "pending".to_string(),
+        evidence: Vec::new(),
+        created_at: String::new(),
+        grace_tier: None,
+        grace_days: None,
+        edited: false,
+        approved_at: None,
+        approver: None,
+    });
+    snapshot.reviews[5].self_filed = true;
+    snapshot.reviews[5].cooldown_until = Some((now_unix() - 60).to_string());
+    let html = route_test(&get("/?tab=needs-you"), &snapshot, &canned_config()).body;
+    // Richest incoming kind stands for the GitHub item.
+    assert!(
+        html.contains("review the widgets pull request"),
+        "got: {html}"
+    );
+    assert!(
+        !html.contains("triage the org queue row"),
+        "org-queue copy deduped: {html}"
+    );
+    // The escalated record stands for obs:2; the
+    // incoming copy does not list beside it.
+    assert!(
+        !html.contains("review SR 2 from the incoming queue"),
+        "incoming copy deduped: {html}"
+    );
+    // Accept/decline outranks the comment for obs:123.
+    assert!(html.contains("accept or decline SR 123"), "got: {html}");
+    assert!(
+        !html.contains("reply to the SR 123 comment"),
+        "comment copy deduped: {html}"
+    );
+    // Terminal obs:6 asks nothing.
+    assert!(
+        !html.contains("Approve prepared comment?"),
+        "terminal prepared action listed: {html}"
+    );
+    assert!(
+        !html.contains("terminal prepared body"),
+        "terminal prepared body listed: {html}"
+    );
+    // Only the live obs:4 cooldown asks; the terminal
+    // obs:6 cooldown does not.
+    assert_eq!(
+        html.matches("Cooldown expired — review").count(),
+        1,
+        "terminal cooldown listed: {html}"
     );
 }
 

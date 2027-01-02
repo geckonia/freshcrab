@@ -3231,6 +3231,35 @@ fn merge_git_scope_failures_degrades_complete_to_partial() {
 }
 
 #[test]
+fn merge_git_scope_failures_collapses_to_one_warning_line() {
+    // Many failed projects are one banner line with a
+    // count and examples, not one line per project.
+    let mut coverage = coverage_with(CoverageVerdict::Complete);
+    let projects = [
+        "Archiving",
+        "M17N:fonts",
+        "X11:common:Factory",
+        "devel:LLDC",
+        "devel:languages:python",
+        "devel:libraries:c_c++",
+        "devel:tools",
+    ];
+    let mut failures: Vec<_> = projects
+        .iter()
+        .map(|project| git_failure(project, &[]))
+        .collect();
+    failures.push(git_failure("Archiving", &[]));
+    failures[6].error = "other boom".to_string();
+    coverage.merge_git_scope_failures(&failures);
+    assert_eq!(coverage.warnings.len(), 1, "{:?}", coverage.warnings);
+    let warning = &coverage.warnings[0];
+    assert!(warning.contains("for 7 project(s):"), "{warning}");
+    assert!(warning.contains("Archiving, M17N:fonts"), "{warning}");
+    assert!(warning.contains("(+2 more)"), "{warning}");
+    assert!(warning.contains("boom (+1 other error(s))"), "{warning}");
+}
+
+#[test]
 fn merge_git_scope_failures_skips_packages_the_sweep_checked() {
     // A package the OBS leg also maintains was checked
     // anyway: the git failure does not make it undetermined
@@ -3330,6 +3359,57 @@ fn upstream_confirm_error_is_partial_coverage_not_complete() {
             .warnings
             .iter()
             .any(|w| w.contains("upstream confirm failed for foo"))
+    );
+}
+
+#[test]
+fn upstream_confirm_errors_collapse_to_one_warning_line() {
+    // Two packages failing confirm the same way are one
+    // warning line naming both, not one line each.
+    let mut http = FakeHttpClient::new().with(
+        "https://distrowatch.com/table.php?distribution=opensuse",
+        "<table><tr><td>baz</td><td>1.0</td></tr></table>",
+    );
+    for package in ["foo", "bar"] {
+        http = http
+            .with(
+                &format!("https://repology.org/api/v1/project/{package}"),
+                r#"[]"#,
+            )
+            .with(
+                &format!(
+                    "https://release-monitoring.org/api/v2/projects/?name={package}&items_per_page=250"
+                ),
+                &format!(
+                    "{{\"items\": [{{\"name\": \"{package}\", \"stable_versions\": [\"2.0\"]}}]}}"
+                ),
+            )
+            .with(
+                &format!(
+                    "https://api.opensuse.org/source/openSUSE:Factory/{package}/{package}.spec"
+                ),
+                &format!("Name: {package}\nVersion: 1.9\n"),
+            );
+    }
+    let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+    let obs = Box::leak(Box::new(crate::test_support::test_obs_client(http)));
+    let watcher = Watcher::new(
+        http,
+        FactoryClient::new(obs),
+        Some(Box::new(FailingUpstream)),
+        live(),
+    );
+    let (_entries, coverage) = watcher.check_packages(&["foo", "bar"], &[]);
+    let confirm: Vec<_> = coverage
+        .warnings
+        .iter()
+        .filter(|w| w.contains("upstream confirm failed"))
+        .collect();
+    assert_eq!(confirm.len(), 1, "{:?}", coverage.warnings);
+    assert!(
+        confirm[0].contains("for 2 package(s): foo, bar"),
+        "{}",
+        confirm[0]
     );
 }
 

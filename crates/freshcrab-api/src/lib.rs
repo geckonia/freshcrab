@@ -205,6 +205,8 @@ mod tests {
                 review_accept_stage: false,
                 review_follow_up_stage: false,
                 incoming_poll: true,
+                github_tracking_repos: vec!["geckonia/geectl".to_string()],
+                github_tracking_repos_by_host: BTreeMap::new(),
                 watch_warning: None,
                 trust: Default::default(),
             },

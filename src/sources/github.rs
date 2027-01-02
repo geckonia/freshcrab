@@ -315,35 +315,44 @@ fn count_skip(pages: &mut u32, budget: u32, ledger: &mut PollLedger) -> bool {
 
 /// Why one GitHub queue item escalates: the relation that
 /// put it in the acting login's queue, or the configured
-/// org/repo whose whole queue escalates.
+/// owner/tracking repo whose unassigned queue escalates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitHubQueueKind {
     /// An own pull request with changes requested.
     ChangesRequested,
-    /// An own open pull request or issue.
-    Authored,
     /// A pull request asking the acting login for review.
     ReviewRequested,
     /// An open item assigned to the acting login.
     Assigned,
-    /// An open item in a configured queue org or repo,
-    /// whoever filed it.
+    /// An open item the acting login is involved in
+    /// without being asked directly: mentioned in it,
+    /// commented on it, or reviewed it.
+    Involved,
+    /// An open unassigned item under a configured queue
+    /// owner, whoever filed it.
     OrgQueue,
+    /// An open unassigned item in a configured tracking
+    /// repo, whoever filed it: the repo's incoming queue
+    /// for triage.
+    Tracking,
 }
 
 impl GitHubQueueKind {
     /// How strongly the relation asks for the acting
     /// login: a verdict on an own pull request outranks a
-    /// review ask, which outranks an assignment; authored
-    /// and org-queue rows are the same weak "it is open"
-    /// notice. One item escalates under its strongest
-    /// relation, within a poll and across polls.
+    /// review ask, which outranks an assignment, which
+    /// outranks plain involvement; an org-queue or
+    /// tracking row is the weak "it is open and
+    /// unassigned" notice. One item escalates under its
+    /// strongest relation, within a poll and across polls.
     pub fn strength(self) -> u8 {
         match self {
-            GitHubQueueKind::ChangesRequested => 3,
-            GitHubQueueKind::ReviewRequested => 2,
-            GitHubQueueKind::Assigned => 1,
-            GitHubQueueKind::Authored | GitHubQueueKind::OrgQueue => 0,
+            GitHubQueueKind::ChangesRequested => 4,
+            GitHubQueueKind::ReviewRequested => 3,
+            GitHubQueueKind::Assigned => 2,
+            GitHubQueueKind::Involved => 1,
+            GitHubQueueKind::OrgQueue => 0,
+            GitHubQueueKind::Tracking => 0,
         }
     }
 
@@ -352,10 +361,11 @@ impl GitHubQueueKind {
     pub fn as_str(self) -> &'static str {
         match self {
             GitHubQueueKind::ChangesRequested => "github-changes-requested",
-            GitHubQueueKind::Authored => "github-authored",
             GitHubQueueKind::ReviewRequested => "github-review-requested",
             GitHubQueueKind::Assigned => "github-assigned",
+            GitHubQueueKind::Involved => "github-involved",
             GitHubQueueKind::OrgQueue => "github-org-queue",
+            GitHubQueueKind::Tracking => "github-tracking",
         }
     }
 }
@@ -370,10 +380,13 @@ pub struct GitHubQueueItem {
     pub number: u64,
     pub title: String,
     pub author: String,
+    /// The item's assignee logins, as the search row
+    /// spells them: empty is unassigned. An item assigned
+    /// to someone else never queues.
+    pub assignees: Vec<String>,
     pub is_pull_request: bool,
     pub draft: bool,
-    /// The search row's `updated_at`, the activity stamp
-    /// dedupe keys on for identity-scoped kinds.
+    /// The search row's `updated_at` activity stamp.
     pub updated_at: String,
     pub html_url: Option<String>,
 }
@@ -439,6 +452,10 @@ struct GitHubSearchItem {
     title: String,
     #[serde(default)]
     user: Option<GitHubUser>,
+    #[serde(default)]
+    assignee: Option<GitHubUser>,
+    #[serde(default)]
+    assignees: Vec<GitHubUser>,
     #[serde(default)]
     draft: bool,
     #[serde(default)]
@@ -765,11 +782,20 @@ impl<'a> GitHubSource<'a> {
         self.token.is_some()
     }
 
-    /// The acting login's whole open queue on this host,
-    /// escalate-only: changes-requested, authored,
-    /// review-requested, assigned, and each configured
-    /// owner/repo queue. `seen` names items the caller
-    /// already escalated; they page past uncollected.
+    /// The acting login's open needs-action queue here,
+    /// escalate-only. By default that is involvement:
+    /// changes-requested own pull requests,
+    /// review-requested, assigned, and items the login is
+    /// mentioned in, commented on, or reviewed. A
+    /// configured owner adds its open unassigned queue,
+    /// and a configured tracking repo (`repos`) adds all
+    /// its open unassigned issues and pull requests for
+    /// triage. Self-authored items are not needs-action,
+    /// except a changes-requested own pull request, and
+    /// an item assigned to someone else never queues,
+    /// whatever the relation. `seen` names
+    /// items the caller already escalated; they page
+    /// past uncollected.
     /// One query's failure never discards the others: it
     /// lands in `failures` naming the query, and only an
     /// auth rejection, rate limit, or refusal stops the
@@ -795,24 +821,47 @@ impl<'a> GitHubSource<'a> {
                 GitHubQueueKind::ChangesRequested,
                 format!("is:pr is:open author:{login} review:changes_requested"),
             ),
-            (GitHubQueueKind::Authored, format!("is:open author:{login}")),
             (
                 GitHubQueueKind::ReviewRequested,
-                format!("is:pr is:open review-requested:{login}"),
+                format!("is:pr is:open review-requested:{login} -author:{login}"),
             ),
             (
                 GitHubQueueKind::Assigned,
-                format!("is:open assignee:{login}"),
+                format!("is:open assignee:{login} -author:{login}"),
+            ),
+            (
+                GitHubQueueKind::Involved,
+                format!("is:open mentions:{login} -author:{login}"),
+            ),
+            (
+                GitHubQueueKind::Involved,
+                format!("is:open commenter:{login} -author:{login}"),
+            ),
+            (
+                GitHubQueueKind::Involved,
+                format!("is:pr is:open reviewed-by:{login} -author:{login}"),
             ),
         ];
         for org in orgs {
             // An owner may be an organization or a user
             // login; each qualifier matches only its kind.
-            queries.push((GitHubQueueKind::OrgQueue, format!("is:open org:{org}")));
-            queries.push((GitHubQueueKind::OrgQueue, format!("is:open user:{org}")));
+            queries.push((
+                GitHubQueueKind::OrgQueue,
+                format!("is:open org:{org} no:assignee -author:{login}"),
+            ));
+            queries.push((
+                GitHubQueueKind::OrgQueue,
+                format!("is:open user:{org} no:assignee -author:{login}"),
+            ));
         }
         for repo in repos {
-            queries.push((GitHubQueueKind::OrgQueue, format!("is:open repo:{repo}")));
+            // A tracking repo queues its whole incoming
+            // queue: every open unassigned issue and pull
+            // request, for triage.
+            queries.push((
+                GitHubQueueKind::Tracking,
+                format!("is:open repo:{repo} no:assignee -author:{login}"),
+            ));
         }
         // One row per item under its strongest relation:
         // queries run in coverage order (a refusal stops
@@ -827,7 +876,7 @@ impl<'a> GitHubSource<'a> {
         let mut truncated: Vec<(String, GitHubQueueTruncation)> = Vec::new();
         let mut failures: Vec<(String, SourceError)> = Vec::new();
         for (kind, query) in &queries {
-            let (rows, cut, failure) = self.search_queue(token, *kind, query, seen);
+            let (rows, cut, failure) = self.search_queue(token, *kind, query, &login, seen);
             for reason in cut {
                 truncated.push((query.clone(), reason));
             }
@@ -877,6 +926,7 @@ impl<'a> GitHubSource<'a> {
         token: &str,
         kind: GitHubQueueKind,
         query: &str,
+        login: &str,
         skip: &dyn Fn(&GitHubQueueItem) -> bool,
     ) -> (
         Vec<GitHubQueueItem>,
@@ -946,17 +996,63 @@ impl<'a> GitHubSource<'a> {
                     note(&mut truncated, GitHubQueueTruncation::Incomplete);
                     continue;
                 }
+                let mut assignees: Vec<String> = item
+                    .assignees
+                    .into_iter()
+                    .map(|user| user.login)
+                    .filter(|login| !login.is_empty())
+                    .collect();
+                if let Some(assignee) = item.assignee
+                    && !assignee.login.is_empty()
+                    && !assignees
+                        .iter()
+                        .any(|known| known.eq_ignore_ascii_case(&assignee.login))
+                {
+                    assignees.push(assignee.login);
+                }
                 let row = GitHubQueueItem {
                     kind,
                     repo,
                     number: item.number,
                     title: item.title,
                     author: item.user.map(|user| user.login).unwrap_or_default(),
+                    assignees,
                     is_pull_request: item.pull_request.is_some(),
                     draft: item.draft,
                     updated_at: item.updated_at,
                     html_url: item.html_url,
                 };
+                // Self-authored rows are not needs-action,
+                // whatever query returned them; a
+                // changes-requested own pull request is.
+                if kind != GitHubQueueKind::ChangesRequested
+                    && row.author.eq_ignore_ascii_case(login)
+                {
+                    continue;
+                }
+                // Assigned to someone else never queues,
+                // whatever query returned the row: that is
+                // the assignee's work, not the acting
+                // login's. Org-queue and tracking rows are
+                // the unassigned queue only, so any
+                // assignee drops them (an item assigned to
+                // the login queues under Assigned instead).
+                let assigned_to_login = row
+                    .assignees
+                    .iter()
+                    .any(|assignee| assignee.eq_ignore_ascii_case(login));
+                match kind {
+                    GitHubQueueKind::OrgQueue | GitHubQueueKind::Tracking => {
+                        if !row.assignees.is_empty() {
+                            continue;
+                        }
+                    }
+                    _ => {
+                        if !row.assignees.is_empty() && !assigned_to_login {
+                            continue;
+                        }
+                    }
+                }
                 if skip(&row) {
                     continue;
                 }
@@ -2944,9 +3040,9 @@ mod tests {
                 crate::collectors::encode_query(query)
             )
         };
-        let item = |repo: &str, number: u64, pr: bool| {
+        let item = |repo: &str, number: u64, pr: bool, author: &str| {
             format!(
-                r#"{{"number": {number}, "title": "t{number}", "user": {{"login": "alice"}}, "draft": false, "updated_at": "2026-12-30T10:00:00Z", "html_url": "https://github.com/{repo}/pull/{number}", "repository_url": "https://api.github.com/repos/{repo}"{}}}"#,
+                r#"{{"number": {number}, "title": "t{number}", "user": {{"login": "{author}"}}, "draft": false, "updated_at": "2026-12-30T10:00:00Z", "html_url": "https://github.com/{repo}/pull/{number}", "repository_url": "https://api.github.com/repos/{repo}"{}}}"#,
                 if pr {
                     r#", "pull_request": {"url": "x"}"#
                 } else {
@@ -2961,39 +3057,115 @@ mod tests {
                 items.join(",")
             )
         };
+        let assigned_item = |repo: &str,
+                             number: u64,
+                             pr: bool,
+                             author: &str,
+                             assignees: &[&str]| {
+            let list = assignees
+                .iter()
+                .map(|login| format!(r#"{{"login": "{login}"}}"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                r#"{{"number": {number}, "title": "t{number}", "user": {{"login": "{author}"}}, "assignees": [{list}], "draft": false, "updated_at": "2026-12-30T10:00:00Z", "html_url": "https://github.com/{repo}/pull/{number}", "repository_url": "https://api.github.com/repos/{repo}"{}}}"#,
+                if pr {
+                    r#", "pull_request": {"url": "x"}"#
+                } else {
+                    ""
+                }
+            )
+        };
+        // Self-authored rows a query returns anyway never
+        // collect, except changes-requested on an own
+        // pull request, and a row assigned to someone
+        // else never collects whatever the relation; the
+        // involvement, org and tracking queries also
+        // exclude the login (and, for org/tracking, any
+        // assignee) in the query itself.
         let http = FakeHttpClient::new()
             .with("https://api.github.com/user", r#"{"login": "alice"}"#)
             .with(
                 &search("is:pr is:open author:alice review:changes_requested"),
-                &page(vec![item("geckonia/freshcrab", 42, true)]),
-            )
-            .with(
-                &search("is:open author:alice"),
                 &page(vec![
-                    item("geckonia/freshcrab", 42, true),
-                    item("owner/spec-cleaner", 3, false),
+                    item("geckonia/freshcrab", 42, true, "alice"),
+                    // Assigned to someone else: never queues,
+                    // even changes-requested on an own PR.
+                    assigned_item("geckonia/freshcrab", 43, true, "alice", &["plusky"]),
                 ]),
             )
             .with(
-                &search("is:pr is:open review-requested:alice"),
-                &page(vec![item("geckonia/geectl", 9, true)]),
-            )
-            .with(
-                &search("is:open assignee:alice"),
-                &page(vec![item("owner/spec-cleaner", 3, false)]),
-            )
-            .with(
-                &search("is:open org:geckonia"),
+                &search("is:pr is:open review-requested:alice -author:alice"),
                 &page(vec![
-                    item("geckonia/freshcrab", 42, true),
-                    item("repos/buildcrab", 7, false),
+                    item("geckonia/geectl", 9, true, "bob"),
+                    item("alice/widgets", 97, true, "alice"),
+                    assigned_item("geckonia/geectl", 10, true, "bob", &["plusky"]),
                 ]),
             )
-            .with(&search("is:open user:geckonia"), &page(vec![]))
-            .with(&search("is:open org:scarabeusiv"), &page(vec![]))
             .with(
-                &search("is:open user:scarabeusiv"),
-                &page(vec![item("scarabeusiv/widgets", 11, false)]),
+                &search("is:open assignee:alice -author:alice"),
+                &page(vec![
+                    // Co-assigned with someone else still
+                    // queues: the login is an assignee.
+                    assigned_item("owner/spec-cleaner", 3, false, "bob", &["alice", "plusky"]),
+                    item("alice/widgets", 99, false, "Alice"),
+                ]),
+            )
+            .with(
+                &search("is:open mentions:alice -author:alice"),
+                &page(vec![
+                    item("geckonia/geectl", 21, false, "bob"),
+                    item("alice/widgets", 22, false, "alice"),
+                    assigned_item("geckonia/geectl", 23, false, "bob", &["carol"]),
+                ]),
+            )
+            .with(
+                &search("is:open commenter:alice -author:alice"),
+                &page(vec![
+                    item("geckonia/geectl", 24, false, "bob"),
+                    // Already collected as mentioned: one row.
+                    item("geckonia/geectl", 21, false, "bob"),
+                ]),
+            )
+            .with(
+                &search("is:pr is:open reviewed-by:alice -author:alice"),
+                &page(vec![
+                    item("geckonia/freshcrab", 25, true, "bob"),
+                    item("alice/widgets", 26, true, "alice"),
+                ]),
+            )
+            .with(
+                &search("is:open org:geckonia no:assignee -author:alice"),
+                &page(vec![
+                    item("geckonia/freshcrab", 42, true, "alice"),
+                    item("geckonia/self", 98, false, "alice"),
+                    item("repos/buildcrab", 7, false, "bob"),
+                    assigned_item("repos/buildcrab", 8, false, "bob", &["plusky"]),
+                ]),
+            )
+            .with(
+                &search("is:open user:geckonia no:assignee -author:alice"),
+                &page(vec![]),
+            )
+            .with(
+                &search("is:open org:scarabeusiv no:assignee -author:alice"),
+                &page(vec![]),
+            )
+            .with(
+                &search("is:open user:scarabeusiv no:assignee -author:alice"),
+                &page(vec![item("scarabeusiv/widgets", 11, false, "bob")]),
+            )
+            .with(
+                &search("is:open repo:geckonia/geectl no:assignee -author:alice"),
+                &page(vec![
+                    // Tracking: unassigned queues for triage;
+                    // assigned (to anyone) and self-authored
+                    // rows a query returns anyway drop.
+                    item("geckonia/geectl", 31, false, "bob"),
+                    assigned_item("geckonia/geectl", 32, false, "bob", &["alice"]),
+                    item("geckonia/geectl", 33, false, "alice"),
+                    assigned_item("geckonia/geectl", 34, true, "bob", &["plusky"]),
+                ]),
             );
         let source = new_source(&http, &repos());
         // A configured owner may be an organization or a user
@@ -3002,7 +3174,7 @@ mod tests {
         let read = source
             .queue_items(
                 &["geckonia".to_string(), "scarabeusiv".to_string()],
-                &[],
+                &["geckonia/geectl".to_string()],
                 &|_| false,
             )
             .expect("queue read");
@@ -3019,12 +3191,17 @@ mod tests {
                 ("github-changes-requested", 42),
                 ("github-review-requested", 9),
                 ("github-assigned", 3),
+                ("github-involved", 21),
+                ("github-involved", 24),
+                ("github-involved", 25),
                 ("github-org-queue", 7),
                 ("github-org-queue", 11),
+                ("github-tracking", 31),
             ]
         );
         assert!(!read.items[2].is_pull_request);
-        assert_eq!(read.items[3].repo, "repos/buildcrab");
+        assert_eq!(read.items[2].assignees, ["alice", "plusky"]);
+        assert_eq!(read.items[6].repo, "repos/buildcrab");
 
         // A rejected token fails the read as AuthRejected:
         // the caller latches and never presents it again.
@@ -3063,9 +3240,9 @@ mod tests {
                 crate::collectors::encode_query(query)
             )
         };
-        let item = |repo: &str, number: u64| {
+        let item = |repo: &str, number: u64, author: &str| {
             format!(
-                r#"{{"number": {number}, "title": "t{number}", "user": {{"login": "alice"}}, "draft": false, "updated_at": "2026-12-30T10:00:00Z", "html_url": "https://github.com/{repo}/issues/{number}", "repository_url": "https://api.github.com/repos/{repo}"}}"#
+                r#"{{"number": {number}, "title": "t{number}", "user": {{"login": "{author}"}}, "draft": false, "updated_at": "2026-12-30T10:00:00Z", "html_url": "https://github.com/{repo}/issues/{number}", "repository_url": "https://api.github.com/repos/{repo}"}}"#
             )
         };
         let page = |items: Vec<String>| {
@@ -3079,30 +3256,47 @@ mod tests {
             http.with("https://api.github.com/user", r#"{"login": "alice"}"#)
                 .with(
                     &search("is:pr is:open author:alice review:changes_requested"),
-                    &page(vec![]),
-                )
-                .with(
-                    &search("is:open author:alice"),
-                    &page(vec![item("alice/widgets", 3)]),
+                    &page(vec![item("alice/widgets", 3, "alice")]),
                 )
         };
         // 422 on the org spelling: the user spelling and the
         // repo queue still read.
         let http = identity(FakeHttpClient::new())
             .with(
-                &search("is:pr is:open review-requested:alice"),
+                &search("is:pr is:open review-requested:alice -author:alice"),
                 &page(vec![]),
             )
-            .with(&search("is:open assignee:alice"), &page(vec![]))
+            .with(
+                &search("is:open assignee:alice -author:alice"),
+                &page(vec![]),
+            )
+            .with(
+                &search("is:open mentions:alice -author:alice"),
+                &page(vec![]),
+            )
+            .with(
+                &search("is:open commenter:alice -author:alice"),
+                &page(vec![]),
+            )
+            .with(
+                &search("is:pr is:open reviewed-by:alice -author:alice"),
+                &page(vec![]),
+            )
             .with_status(
-                &search("is:open org:gone-org"),
+                &search("is:open org:gone-org no:assignee -author:alice"),
                 422,
                 r#"{"message": "Validation Failed"}"#,
             )
-            .with(&search("is:open user:gone-org"), &page(vec![]))
             .with(
-                &search("is:open repo:owner/spec-cleaner"),
-                &page(vec![item("owner/spec-cleaner", 5)]),
+                &search("is:open user:gone-org no:assignee -author:alice"),
+                &page(vec![]),
+            )
+            .with(
+                &search("is:open repo:owner/spec-cleaner no:assignee -author:alice"),
+                &page(vec![
+                    item("owner/spec-cleaner", 5, "bob"),
+                    item("owner/spec-cleaner", 6, "alice"),
+                ]),
             );
         let source = new_source(&http, &repos());
         let read = source
@@ -3115,7 +3309,10 @@ mod tests {
         let numbers: Vec<u64> = read.items.iter().map(|item| item.number).collect();
         assert_eq!(numbers, [3, 5], "{read:?}");
         assert_eq!(read.failures.len(), 1, "{read:?}");
-        assert_eq!(read.failures[0].0, "is:open org:gone-org");
+        assert_eq!(
+            read.failures[0].0,
+            "is:open org:gone-org no:assignee -author:alice"
+        );
         // Rate limit, refusal, and auth rejection mid-list:
         // items already read stand, later queries are not
         // presented, and the failure is recorded for the
@@ -3123,13 +3320,13 @@ mod tests {
         for (status, kind) in [(429, "rate"), (403, "forbidden"), (401, "auth")] {
             let http = identity(FakeHttpClient::new())
                 .with_status(
-                    &search("is:pr is:open review-requested:alice"),
+                    &search("is:pr is:open review-requested:alice -author:alice"),
                     status,
                     "refused",
                 )
                 .with(
-                    &search("is:open assignee:alice"),
-                    &page(vec![item("alice/gadgets", 4)]),
+                    &search("is:open assignee:alice -author:alice"),
+                    &page(vec![item("bob/gadgets", 4, "bob")]),
                 );
             let source = new_source(&http, &repos());
             let read = source
@@ -3141,7 +3338,7 @@ mod tests {
             assert!(
                 !http
                     .bearer_gets()
-                    .contains(&search("is:open assignee:alice")),
+                    .contains(&search("is:open assignee:alice -author:alice")),
                 "{kind}: presented again after the refusal"
             );
         }
@@ -3160,7 +3357,7 @@ mod tests {
         let items: Vec<String> = (1..=100u64)
             .map(|number| {
                 format!(
-                    r#"{{"number": {number}, "title": "t{number}", "user": {{"login": "alice"}}, "draft": false, "updated_at": "2026-12-30T10:00:00Z", "html_url": "https://github.com/alice/widgets/issues/{number}", "repository_url": "https://api.github.com/repos/alice/widgets"}}"#
+                    r#"{{"number": {number}, "title": "t{number}", "user": {{"login": "bob"}}, "draft": false, "updated_at": "2026-12-30T10:00:00Z", "html_url": "https://github.com/bob/widgets/issues/{number}", "repository_url": "https://api.github.com/repos/bob/widgets"}}"#
                 )
             })
             .collect();
@@ -3175,17 +3372,29 @@ mod tests {
                 &search("is:pr is:open author:alice review:changes_requested", 1),
                 empty,
             )
-            .with(&search("is:open author:alice", 1), &first)
-            .with_status(&search("is:open author:alice", 2), 500, "boom")
-            .with(&search("is:pr is:open review-requested:alice", 1), empty)
-            .with(&search("is:open assignee:alice", 1), empty);
+            .with(
+                &search("is:pr is:open review-requested:alice -author:alice", 1),
+                empty,
+            )
+            .with(&search("is:open assignee:alice -author:alice", 1), &first)
+            .with_status(
+                &search("is:open assignee:alice -author:alice", 2),
+                500,
+                "boom",
+            )
+            .with(&search("is:open mentions:alice -author:alice", 1), empty)
+            .with(&search("is:open commenter:alice -author:alice", 1), empty)
+            .with(
+                &search("is:pr is:open reviewed-by:alice -author:alice", 1),
+                empty,
+            );
         let source = new_source(&http, &repos());
         let read = source
             .queue_items(&[], &[], &|_| false)
             .expect("first page stands");
         assert_eq!(read.items.len(), 100, "{read:?}");
         assert_eq!(read.failures.len(), 1, "{read:?}");
-        assert_eq!(read.failures[0].0, "is:open author:alice");
+        assert_eq!(read.failures[0].0, "is:open assignee:alice -author:alice");
     }
 
     #[test]
@@ -3206,7 +3415,7 @@ mod tests {
             let items: Vec<String> = numbers
                 .map(|number| {
                     format!(
-                        r#"{{"number": {number}, "title": "t{number}", "user": {{"login": "alice"}}, "draft": false, "updated_at": "2026-12-30T10:00:00Z", "html_url": "https://github.com/alice/widgets/issues/{number}", "repository_url": "https://api.github.com/repos/alice/widgets"}}"#
+                        r#"{{"number": {number}, "title": "t{number}", "user": {{"login": "bob"}}, "draft": false, "updated_at": "2026-12-30T10:00:00Z", "html_url": "https://github.com/bob/widgets/issues/{number}", "repository_url": "https://api.github.com/repos/bob/widgets"}}"#
                     )
                 })
                 .collect();
@@ -3222,16 +3431,24 @@ mod tests {
                     &search("is:pr is:open author:alice review:changes_requested", 1),
                     &empty,
                 )
-                .with(&search("is:pr is:open review-requested:alice", 1), &empty)
-                .with(&search("is:open assignee:alice", 1), &empty)
+                .with(
+                    &search("is:pr is:open review-requested:alice -author:alice", 1),
+                    &empty,
+                )
+                .with(&search("is:open mentions:alice -author:alice", 1), &empty)
+                .with(&search("is:open commenter:alice -author:alice", 1), &empty)
+                .with(
+                    &search("is:pr is:open reviewed-by:alice -author:alice", 1),
+                    &empty,
+                )
         };
-        let authored = "is:open author:alice";
+        let assigned = "is:open assignee:alice -author:alice";
         // 250 open, newest 200 already seen: the tail 50
         // collect, nothing truncates.
         let http = base(FakeHttpClient::new())
-            .with(&search(authored, 1), &page_of(250, 1..=100))
-            .with(&search(authored, 2), &page_of(250, 101..=200))
-            .with(&search(authored, 3), &page_of(250, 201..=250));
+            .with(&search(assigned, 1), &page_of(250, 1..=100))
+            .with(&search(assigned, 2), &page_of(250, 101..=200))
+            .with(&search(assigned, 3), &page_of(250, 201..=250));
         let source = new_source(&http, &repos());
         let read = source
             .queue_items(&[], &[], &|item| item.number <= 200)
@@ -3242,9 +3459,9 @@ mod tests {
         // Nothing seen: one poll collects the cap and names
         // the query truncated; the rest wait.
         let http = base(FakeHttpClient::new())
-            .with(&search(authored, 1), &page_of(250, 1..=100))
-            .with(&search(authored, 2), &page_of(250, 101..=200))
-            .with(&search(authored, 3), &page_of(250, 201..=250));
+            .with(&search(assigned, 1), &page_of(250, 1..=100))
+            .with(&search(assigned, 2), &page_of(250, 101..=200))
+            .with(&search(assigned, 3), &page_of(250, 201..=250));
         let source = new_source(&http, &repos());
         let read = source
             .queue_items(&[], &[], &|_| false)
@@ -3252,7 +3469,7 @@ mod tests {
         assert_eq!(read.items.len(), 200, "{read:?}");
         assert_eq!(
             read.truncated,
-            [(authored.to_string(), GitHubQueueTruncation::UnseenCap)]
+            [(assigned.to_string(), GitHubQueueTruncation::UnseenCap)]
         );
         // Past the search window: ten full pages of seen
         // items, more behind them — truncated, never a
@@ -3260,7 +3477,7 @@ mod tests {
         let mut http = base(FakeHttpClient::new());
         for page in 1..=10u64 {
             http = http.with(
-                &search(authored, page as usize),
+                &search(assigned, page as usize),
                 &page_of(1500, (page - 1) * 100 + 1..=page * 100),
             );
         }
@@ -3269,13 +3486,13 @@ mod tests {
         assert!(read.items.is_empty(), "{read:?}");
         assert_eq!(
             read.truncated,
-            [(authored.to_string(), GitHubQueueTruncation::SearchWindow)]
+            [(assigned.to_string(), GitHubQueueTruncation::SearchWindow)]
         );
         // An incomplete index names its own reason: the
         // rows read stand, unseen items may be missing,
         // and nothing promises a later drain.
-        let incomplete = r#"{"total_count": 1, "incomplete_results": true, "items": [{"number": 7, "title": "t7", "user": {"login": "alice"}, "draft": false, "updated_at": "2026-12-30T10:00:00Z", "html_url": "https://github.com/alice/widgets/issues/7", "repository_url": "https://api.github.com/repos/alice/widgets"}]}"#;
-        let http = base(FakeHttpClient::new()).with(&search(authored, 1), incomplete);
+        let incomplete = r#"{"total_count": 1, "incomplete_results": true, "items": [{"number": 7, "title": "t7", "user": {"login": "bob"}, "draft": false, "updated_at": "2026-12-30T10:00:00Z", "html_url": "https://github.com/bob/widgets/issues/7", "repository_url": "https://api.github.com/repos/bob/widgets"}]}"#;
+        let http = base(FakeHttpClient::new()).with(&search(assigned, 1), incomplete);
         let source = new_source(&http, &repos());
         let read = source
             .queue_items(&[], &[], &|_| false)
@@ -3283,7 +3500,7 @@ mod tests {
         assert_eq!(read.items.len(), 1, "{read:?}");
         assert_eq!(
             read.truncated,
-            [(authored.to_string(), GitHubQueueTruncation::Incomplete)]
+            [(assigned.to_string(), GitHubQueueTruncation::Incomplete)]
         );
     }
 

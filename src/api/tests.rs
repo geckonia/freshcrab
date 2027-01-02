@@ -2270,12 +2270,14 @@ fn queue_classification_pins() {
 fn default_sort_is_priority_then_oldest() {
     let snapshot = canned_snapshot();
     let config = canned_config();
+    // The terminal obs:6 record is archive, not queue:
+    // it never lists in the default surface.
     let rows = filtered_sorted_rows(&snapshot, &config, &ListQuery::default());
     assert_eq!(
         handles(&rows),
         vec![
             "beta", "gamma", "obs:2", "obs:1", "alpha", "obs:3", "delta", "obs:4", "epsilon",
-            "obs:5", "zeta", "obs:6", "obs:7", "obs:123", "theta",
+            "obs:5", "zeta", "obs:7", "obs:123", "theta",
         ]
     );
 }
@@ -2314,7 +2316,17 @@ fn queue_state_kind_instance_and_text_filters() {
     };
     assert_eq!(
         handles(&filtered_sorted_rows(&snapshot, &config, &query)),
-        vec!["obs:6", "obs:7"]
+        vec!["obs:7"],
+        "the terminal obs:6 stays out of the default surface"
+    );
+    let query = ListQuery {
+        state: Some("terminal".to_string()),
+        ..ListQuery::default()
+    };
+    assert_eq!(
+        handles(&filtered_sorted_rows(&snapshot, &config, &query)),
+        vec!["obs:6"],
+        "terminal rows list only when explicitly asked"
     );
     let query = ListQuery {
         text: Some("ALPHA".to_string()),
@@ -2330,9 +2342,109 @@ fn queue_state_kind_instance_and_text_filters() {
     };
     assert_eq!(
         handles(&filtered_sorted_rows(&snapshot, &config, &query)).len(),
-        8,
-        "every record is authored by alice"
+        7,
+        "every non-terminal record is authored by alice"
     );
+}
+
+#[test]
+fn dedupe_by_reference_keeps_richest_within_the_filtered_set() {
+    // One row per reference under its richest kind, and
+    // dedupe runs after the status filter: a filtered
+    // view keeps the row that matched it.
+    let mut snapshot = canned_snapshot();
+    let escalation = |key: &str, instance: &str, kind: &str, reference: &str| {
+        crate::review_queue::IncomingEscalation {
+            key: key.to_string(),
+            instance: instance.to_string(),
+            instance_url: format!("https://{instance}"),
+            kind: kind.to_string(),
+            request_id: None,
+            reference: reference.to_string(),
+            title: "t".to_string(),
+            author: "bob".to_string(),
+            summary: "s".to_string(),
+            proposed_action: "a".to_string(),
+            first_seen_unix: 100,
+            external_url: None,
+            notified: true,
+            evidence: Vec::new(),
+        }
+    };
+    snapshot.incoming = vec![
+        // Same GitHub item as org-queue and review ask.
+        escalation(
+            "k-org",
+            "github.com",
+            "github-org-queue",
+            "github:bob/widgets#7",
+        ),
+        escalation(
+            "k-review",
+            "github.com",
+            "github-review-requested",
+            "github:bob/widgets#7",
+        ),
+        // Same SR as the escalated obs:2 record.
+        escalation("k-obs2", "default", "review-requested", "obs:2"),
+        // Same SR as the terminal obs:6 record.
+        escalation("k-obs6", "gone", "comment", "obs:6"),
+        // Same SR as the locked obs:5 record.
+        escalation("k-obs5", "default", "github-changes-requested", "obs:5"),
+        // An accept/decline row beside a comment row.
+        escalation("k-obs7-comment", "gone", "comment", "obs:7"),
+        escalation("k-obs7-incoming", "gone", "incoming", "obs:7"),
+    ];
+    let config = canned_config();
+    let rows_for = |query: &ListQuery, handle: &str| {
+        filtered_sorted_rows(&snapshot, &config, query)
+            .into_iter()
+            .filter(|row| row.handle == handle)
+            .collect::<Vec<_>>()
+    };
+    // Richest kind stands for the GitHub item.
+    let rows = rows_for(&ListQuery::default(), "github:bob/widgets#7");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].kind, "github-review-requested");
+    // The escalated record outranks the review ask.
+    let rows = rows_for(&ListQuery::default(), "obs:2");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].is_record, "{rows:?}");
+    // Default surface: the comment finding stands, the
+    // terminal record is archive.
+    let rows = rows_for(&ListQuery::default(), "obs:6");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].kind, "comment");
+    // state=terminal: the terminal record lists, not
+    // hidden behind the richer comment row.
+    let query = ListQuery {
+        state: Some("terminal".to_string()),
+        ..ListQuery::default()
+    };
+    let rows = rows_for(&query, "obs:6");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].is_record, "{rows:?}");
+    assert_eq!(rows[0].state, "terminal");
+    // Default surface: the changes-requested finding
+    // outranks the plain locked record.
+    let rows = rows_for(&ListQuery::default(), "obs:5");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].kind, "github-changes-requested");
+    // In-progress: the locked record is the matching
+    // row and survives dedupe.
+    let query = ListQuery {
+        in_progress: true,
+        ..ListQuery::default()
+    };
+    let rows = rows_for(&query, "obs:5");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].is_record, "{rows:?}");
+    assert!(rows[0].lock_holder.is_some(), "{rows:?}");
+    // The accept/decline decision outranks the comment
+    // on the same SR (and the plain reviewer record).
+    let rows = rows_for(&ListQuery::default(), "obs:7");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].kind, "incoming");
 }
 
 #[test]
@@ -2403,11 +2515,11 @@ fn pagination_discloses_the_cut_at_100_rows() {
     }
     let config = canned_config();
     let rows = filtered_sorted_rows(&snapshot, &config, &ListQuery::default());
-    assert_eq!(rows.len(), 165);
+    assert_eq!(rows.len(), 164);
     let (page_one, _) = paginate(rows.clone(), 1);
     assert_eq!(page_one.len(), 100);
     let (page_two, _) = paginate(rows, 2);
-    assert_eq!(page_two.len(), 65);
+    assert_eq!(page_two.len(), 64);
 }
 
 #[test]
@@ -6659,6 +6771,20 @@ fn queue_row_for<'a>(body: &'a serde_json::Value, handle: &str) -> &'a serde_jso
         .unwrap_or_else(|| panic!("no row for {handle}"))
 }
 
+/// A `GET /api/queue` body over the published state, at
+/// the given path (query included).
+fn get_queue_body(state: &ApiState, path: &str) -> serde_json::Value {
+    let get = route_decide_published_test(
+        &get(path),
+        state,
+        &live_config(),
+        None,
+        Some(loopback_addr()),
+    );
+    assert_eq!(get.status, 200);
+    serde_json::from_str(&get.body).unwrap()
+}
+
 #[test]
 fn failed_decision_stays_out_of_later_saves_and_publications() {
     let handoff = post_decide(
@@ -6848,7 +6974,19 @@ fn review_decide_refreshes_the_published_queue() {
     );
     assert_eq!(get.status, 200);
     let body: serde_json::Value = serde_json::from_str(&get.body).unwrap();
-    assert_eq!(queue_row_for(&body, "obs:9")["state"], "terminal");
+    // The decided record is terminal, so it leaves the
+    // default queue surface and lists only under the
+    // explicit terminal state.
+    assert!(
+        body["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["handle"] != "obs:9"),
+        "terminal obs:9 in the default queue: {body}"
+    );
+    let terminal = get_queue_body(&state, "/api/queue?state=terminal");
+    assert_eq!(queue_row_for(&terminal, "obs:9")["state"], "terminal");
 }
 
 /// A cycle publisher coordinated by handshake: it marks the
@@ -7154,7 +7292,19 @@ fn review_decide_readback_survives_publication_contention() {
     );
     assert_eq!(get.status, 200);
     let body: serde_json::Value = serde_json::from_str(&get.body).unwrap();
-    assert_eq!(queue_row_for(&body, "obs:9")["state"], "terminal");
+    // The decided record is terminal, so it leaves the
+    // default queue surface and lists only under the
+    // explicit terminal state.
+    assert!(
+        body["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["handle"] != "obs:9"),
+        "terminal obs:9 in the default queue: {body}"
+    );
+    let terminal = get_queue_body(&state, "/api/queue?state=terminal");
+    assert_eq!(queue_row_for(&terminal, "obs:9")["state"], "terminal");
 }
 
 #[test]

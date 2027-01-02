@@ -1137,20 +1137,29 @@ pub struct Config {
     /// host the way the per-host token variables spell it
     /// (`github_repos_GHE_EXAMPLE_COM` for `ghe.example.com`).
     pub github_repos_by_host: BTreeMap<String, Vec<String>>,
-    /// Owners whose whole open queue the incoming poll
-    /// escalates on the default host (`github_queue_orgs:`):
-    /// an organization or a user login, whoever filed each
-    /// item. Empty (the default) adds no owner; the acting
-    /// login's own queue escalates regardless.
+    /// Owners whose open unassigned queue the incoming
+    /// poll escalates on the default host
+    /// (`github_queue_orgs:`): an organization or a user
+    /// login, wholesale across every repo that owner
+    /// has, excluding the acting login's own items and
+    /// anything assigned to someone else. Empty (the
+    /// default) adds no owner; the acting login's
+    /// involvement queue escalates regardless. Prefer
+    /// tracking repos (`github_queue_repos`) unless the
+    /// whole owner queue really is the triage scope.
     pub github_queue_orgs: Vec<String>,
     /// Per-host `github_queue_orgs_<HOST>` lists, keyed by
     /// normalized host, like `github_repos_by_host`: a
     /// non-default host reads only its own key.
     pub github_queue_orgs_by_host: BTreeMap<String, Vec<String>>,
-    /// Extra repos whose whole open queue the incoming
-    /// poll escalates on the default host
-    /// (`github_queue_repos:`, `owner/repo`). Empty adds
-    /// none; `github_repos` does not name queue scope.
+    /// Tracking repos on the default host
+    /// (`github_queue_repos:`, `owner/repo`): every open
+    /// unassigned issue and pull request in each named
+    /// repo escalates for triage, excluding the acting
+    /// login's own items and anything assigned to
+    /// someone else. Empty adds none; `github_repos`
+    /// (the reviewer poll list) does not name tracking
+    /// scope.
     pub github_queue_repos: Vec<String>,
     /// Per-host `github_queue_repos_<HOST>` lists, like
     /// `github_queue_orgs_by_host`.

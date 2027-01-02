@@ -926,6 +926,18 @@ pub struct ConfigViewDto {
     /// default is on, and the UI must not claim it is off.
     #[serde(default = "default_true")]
     pub incoming_poll: bool,
+    /// The GitHub tracking repos (`github_queue_repos`)
+    /// on the default host: every open unassigned issue
+    /// and pull request in each queues for triage. The
+    /// queue tab names them so the scope is visible
+    /// where the rows land. Omitted (an older daemon)
+    /// decodes as none.
+    #[serde(default)]
+    pub github_tracking_repos: Vec<String>,
+    /// Per-host tracking repos
+    /// (`github_queue_repos_<HOST>`), keyed by host.
+    #[serde(default)]
+    pub github_tracking_repos_by_host: BTreeMap<String, Vec<String>>,
     /// Why the review queue watches nothing, when it does
     /// (a watch list of bare package names admits no
     /// repository). The UI banners it instead of showing

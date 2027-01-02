@@ -89,7 +89,7 @@ line (the same signal is also on stderr).
 | `failed` | Packages the sweep errored on before probing any source — a spec read that failed outright. A package here was not checked at all. A queue write failure is not per-package: it rides the envelope's separate `save_failed` flag. |
 | `lost_sources` | Collectors that failed for at least one package (`repology`, `anitya`, `pypi`, …). One lost source does not fail the whole sweep: the other collectors still answer. |
 | `undetermined` | Packages no source determined — a collector error on the package, or every source for it lost. A package here may still be behind; the sweep could not say. |
-| `warnings` | One line per lost source (up to five packages named, then a count), e.g. `WARNING: source anitya lost for bar: 403`, plus one line per package whose upstream confirmation failed, e.g. `WARNING: upstream confirm failed for bar: 403`. The full per-package detail is on stderr. |
+| `warnings` | One collapsed line per warning class, with a count and examples: one per lost source (up to five packages named, then a count), e.g. `WARNING: source anitya lost for bar: 403`; one for upstream confirmation failures, e.g. `WARNING: upstream confirm failed for bar: 403`; one for failed git-maintainership reads, naming the project count and examples. The full per-package detail is on stderr. |
 
 Not-probed is neither `failed` nor `undetermined`: a package
 whose spec carries no version is skipped, not failed, and is not

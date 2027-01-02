@@ -500,8 +500,10 @@ impl WatchCoverage {
 
 impl WatchCoverage {
     /// Merge failed git-maintainership reads into the coverage:
-    /// one warning per failure, the git-maintainership source
-    /// named lost, and the verdict degraded to Partial with the
+    /// one collapsed warning for the whole class (count and
+    /// project examples, never one line per project), the
+    /// git-maintainership source named lost, and the verdict
+    /// degraded to Partial with the
     /// failed packages undetermined. A package the OBS leg also
     /// maintains was checked anyway, so only failures for
     /// packages the sweep never checked land in undetermined —
@@ -516,10 +518,41 @@ impl WatchCoverage {
         if failures.is_empty() {
             return;
         }
-        for failure in failures {
+        if failures.len() == 1 {
             self.warnings.push(format!(
                 "WARNING: {}",
-                crate::hygiene::git_scope_failure_line(failure)
+                crate::hygiene::git_scope_failure_line(&failures[0])
+            ));
+        } else {
+            let projects: Vec<String> = failures
+                .iter()
+                .map(|failure| crate::notify::strip_newlines(&failure.project))
+                .collect();
+            let mut errors: Vec<&str> = Vec::new();
+            for failure in failures {
+                if !errors.contains(&failure.error.as_str()) {
+                    errors.push(failure.error.as_str());
+                }
+            }
+            let distinct_projects = {
+                let mut seen: Vec<&str> = Vec::new();
+                for project in &projects {
+                    if !seen.contains(&project.as_str()) {
+                        seen.push(project.as_str());
+                    }
+                }
+                seen.len()
+            };
+            let other = if errors.len() > 1 {
+                format!(" (+{} other error(s))", errors.len() - 1)
+            } else {
+                String::new()
+            };
+            self.warnings.push(format!(
+                "WARNING: maintainer scope: git maintainership read failed for \
+                 {distinct_projects} project(s): {}: {}{other}",
+                crate::discovery::warning_examples(&projects, 5),
+                crate::notify::strip_newlines(errors[0])
             ));
         }
         let checked: std::collections::HashSet<&str> =
@@ -2270,12 +2303,15 @@ impl<'a> Watcher<'a> {
         let mut undetermined: Vec<String> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
         let mut csaf: Vec<CsafCorroboration> = Vec::new();
-        // One warning per lost source, naming every package it was
-        // lost for (up to five, then a count): deduping on first
-        // sight named only the first package, so a source down for
-        // twenty packages read as down for one. Built after the
-        // sweep, once every affected package is known.
+        // Lost rows group by (source, reason) during the
+        // sweep; the warning lines collapse by source after
+        // it, once every affected package is known.
         let mut lost_warnings: Vec<(String, String, Vec<String>)> = Vec::new();
+        // Upstream-confirm failures collapse to one warning
+        // after the sweep, like lost sources: a forge outage
+        // confirming nothing is one banner line with package
+        // examples, not one line per package.
+        let mut confirm_warnings: Vec<(String, String)> = Vec::new();
         let sweep = DistrowatchSweep::default();
         // One credential settle for the whole sweep: a
         // 401/429 forge answer is presented once, not once
@@ -2555,9 +2591,7 @@ impl<'a> Watcher<'a> {
                             if check.confirm_auth_rejected {
                                 crate::error::note_auth_rejection(error.clone());
                             }
-                            warnings.push(format!(
-                                "WARNING: upstream confirm failed for {package}: {error}"
-                            ));
+                            confirm_warnings.push((package.to_string(), error.clone()));
                         }
                         let mut sources = Vec::new();
                         let mut lost = Vec::new();
@@ -2694,18 +2728,44 @@ impl<'a> Watcher<'a> {
         // not other packages checked: a Factory 404 hiding behind
         // a clean verdict is the silent-complete the gate must
         // never see.
-        for (name, error, packages) in &lost_warnings {
-            let mut named = packages
+        if confirm_warnings.len() == 1 {
+            let (package, error) = &confirm_warnings[0];
+            warnings.push(format!(
+                "WARNING: upstream confirm failed for {package}: {error}"
+            ));
+        } else if !confirm_warnings.is_empty() {
+            let packages: Vec<String> = confirm_warnings
                 .iter()
-                .take(5)
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(", ");
-            if packages.len() > 5 {
-                named.push_str(&format!(" (+{} more)", packages.len() - 5));
+                .map(|(package, _)| package.clone())
+                .collect();
+            let mut errors: Vec<&str> = Vec::new();
+            for (_, error) in &confirm_warnings {
+                if !errors.contains(&error.as_str()) {
+                    errors.push(error.as_str());
+                }
             }
-            warnings.push(format!("WARNING: source {name} lost for {named}: {error}"));
+            let distinct_packages = {
+                let mut seen: Vec<&str> = Vec::new();
+                for package in &packages {
+                    if !seen.contains(&package.as_str()) {
+                        seen.push(package.as_str());
+                    }
+                }
+                seen.len()
+            };
+            let other = if errors.len() > 1 {
+                format!(" (+{} other error(s))", errors.len() - 1)
+            } else {
+                String::new()
+            };
+            warnings.push(format!(
+                "WARNING: upstream confirm failed for {distinct_packages} package(s): \
+                 {}: {}{other}",
+                crate::discovery::warning_examples(&packages, 5),
+                errors[0]
+            ));
         }
+        warnings.extend(crate::discovery::lost_source_warnings(&lost_warnings));
         // Lockstep: an entry survives only when its partner also
         // has an entry in this sweep. Iterate to a fixed point, so a
         // chain (A with B, B with C, C with no surviving entry) drops B

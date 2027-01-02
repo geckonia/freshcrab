@@ -540,6 +540,8 @@ pub fn state_dto(
             review_accept_stage: config.review_accept_stage,
             review_follow_up_stage: config.review_follow_up_stage,
             incoming_poll: config.incoming_poll,
+            github_tracking_repos: config.github_queue_repos.clone(),
+            github_tracking_repos_by_host: config.github_queue_repos_by_host.clone(),
             watch_warning: config.watch_scope_warning(),
             trust: config.trust,
         },
