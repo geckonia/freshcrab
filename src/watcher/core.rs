@@ -117,6 +117,12 @@ pub enum OverrideKind {
     /// for the package, or the Leap changelog already names
     /// every listed CVE (the backport landed).
     Leap,
+    /// The git-snapshot probe suppressed the entry: the
+    /// packaged snapshot is current, too young to refresh,
+    /// pinned, or shaped so no snapshot candidate can be
+    /// judged. Named so the suppression is visible.
+    #[serde(rename = "git-snapshot")]
+    GitSnapshot,
 }
 
 impl fmt::Display for OverrideKind {
@@ -128,6 +134,7 @@ impl fmt::Display for OverrideKind {
             OverrideKind::Lockstep => "lockstep",
             OverrideKind::Registry => "registry",
             OverrideKind::Leap => "leap",
+            OverrideKind::GitSnapshot => "git-snapshot",
         };
         write!(f, "{name}")
     }
@@ -500,8 +507,10 @@ impl WatchCoverage {
 
 impl WatchCoverage {
     /// Merge failed git-maintainership reads into the coverage:
-    /// one warning per failure, the git-maintainership source
-    /// named lost, and the verdict degraded to Partial with the
+    /// one collapsed warning for the whole class (count and
+    /// project examples, never one line per project), the
+    /// git-maintainership source named lost, and the verdict
+    /// degraded to Partial with the
     /// failed packages undetermined. A package the OBS leg also
     /// maintains was checked anyway, so only failures for
     /// packages the sweep never checked land in undetermined —
@@ -516,10 +525,41 @@ impl WatchCoverage {
         if failures.is_empty() {
             return;
         }
-        for failure in failures {
+        if failures.len() == 1 {
             self.warnings.push(format!(
                 "WARNING: {}",
-                crate::hygiene::git_scope_failure_line(failure)
+                crate::hygiene::git_scope_failure_line(&failures[0])
+            ));
+        } else {
+            let projects: Vec<String> = failures
+                .iter()
+                .map(|failure| crate::notify::strip_newlines(&failure.project))
+                .collect();
+            let mut errors: Vec<&str> = Vec::new();
+            for failure in failures {
+                if !errors.contains(&failure.error.as_str()) {
+                    errors.push(failure.error.as_str());
+                }
+            }
+            let distinct_projects = {
+                let mut seen: Vec<&str> = Vec::new();
+                for project in &projects {
+                    if !seen.contains(&project.as_str()) {
+                        seen.push(project.as_str());
+                    }
+                }
+                seen.len()
+            };
+            let other = if errors.len() > 1 {
+                format!(" (+{} other error(s))", errors.len() - 1)
+            } else {
+                String::new()
+            };
+            self.warnings.push(format!(
+                "WARNING: maintainer scope: git maintainership read failed for \
+                 {distinct_projects} project(s): {}: {}{other}",
+                crate::discovery::warning_examples(&projects, 5),
+                crate::notify::strip_newlines(errors[0])
             ));
         }
         let checked: std::collections::HashSet<&str> =
@@ -646,6 +686,7 @@ pub struct Watcher<'a> {
     pub(crate) csaf_discovery: Option<CsafDiscoveryWiring>,
     pub(crate) leap_scope_bound: LeapScopeBound,
     pub(crate) leap_gitea: Option<geectl::gitea::GiteaClient<'a>>,
+    pub(crate) git_snapshot_min_age_days: u32,
 }
 
 /// Discovered CSAF listings admitted for one sweep, per
@@ -696,6 +737,7 @@ impl<'a> Watcher<'a> {
             csaf_discovery: None,
             leap_scope_bound: LeapScopeBound::SweepList,
             leap_gitea: None,
+            git_snapshot_min_age_days: crate::config::DEFAULT_GIT_SNAPSHOT_MIN_AGE_DAYS,
         }
     }
 
@@ -784,6 +826,15 @@ impl<'a> Watcher<'a> {
     /// bound public Leap work is skipped.
     pub fn with_leap_gitea_client(mut self, gitea: Option<geectl::gitea::GiteaClient<'a>>) -> Self {
         self.leap_gitea = gitea;
+        self
+    }
+
+    /// Set the git snapshot minimum age (the config
+    /// `git_snapshot_min_age_days:`): production wiring
+    /// passes the configured value; the default is
+    /// `DEFAULT_GIT_SNAPSHOT_MIN_AGE_DAYS`.
+    pub fn with_git_snapshot_min_age_days(mut self, days: u32) -> Self {
+        self.git_snapshot_min_age_days = days;
         self
     }
 
@@ -1591,31 +1642,90 @@ impl<'a> Watcher<'a> {
                 break;
             }
         }
-        if resolution.registry.is_none() && resolution.forge.is_none() {
-            // The `_service` fallback tries the service of
-            // each component whose own spec carries the
-            // local snapshot, in read order: a missing file
-            // (or no obs_scm URL) in one eligible component
-            // does not hide the service another eligible
-            // component carries, and a component without a
-            // local `Source0:` never pays the read.
+        // The `_service` read serves two judges: the forge
+        // fallback above, when the spec resolves to nothing,
+        // and — on Factory — the git-snapshot probe, which
+        // runs whenever a component carries a local
+        // `Source0:`, whether or not the spec already named
+        // a forge: a snapshot package's `URL:` naming its
+        // forge must not hide the manual service that
+        // generates its tarball. A missing `_service` (404)
+        // means neither judge has a service; any other
+        // lookup failure fails the check — the snapshot
+        // judgement (and the date veto the fallback wires)
+        // is unknown, so the package reports partial
+        // coverage, never silently queues without it. A
+        // component without a local `Source0:` never pays
+        // the read, and neither does a resolved package
+        // whose shipped version is not snapshot-shaped:
+        // the probe could only reject it, so an ordinary
+        // local-tarball package keeps its pre-snapshot
+        // read surface and a broken `_service` cannot fail
+        // its check.
+        let factory_target = matches!(target, Target::Factory);
+        let mut service_texts: Vec<String> = Vec::new();
+        if resolution.registry.is_none() && resolution.forge.is_none()
+            || factory_target
+                && crate::collectors::git_snapshot::shipped_is_snapshot_shaped(&factory_version)
+        {
             for (read_project, sources) in read_projects.iter().zip(&component_sources) {
                 if !sources.source0.as_deref().is_some_and(is_local_source0) {
                     continue;
                 }
                 match self.factory.get_service_from(read_project, package) {
                     Ok(service) => {
-                        if let Some(scm_url) = crate::collectors::source0::service_scm_url(&service)
+                        if resolution.registry.is_none()
+                            && resolution.forge.is_none()
+                            && let Some(scm_url) =
+                                crate::collectors::source0::service_scm_url(&service)
                         {
                             resolution = resolve_upstream(Some(&scm_url), None);
-                            break;
+                            if !factory_target {
+                                break;
+                            }
                         }
+                        service_texts.push(service);
                     }
                     Err(e) if e.kind() == geectl::error::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.into()),
                 }
             }
         }
+        // The git-snapshot probe (Factory only): differing
+        // `_service` definitions across components leave
+        // which snapshot ships unjudgeable, so they reject
+        // like any other unjudgeable shape.
+        let snapshot_probe = if factory_target && !service_texts.is_empty() {
+            crate::collectors::git_snapshot::probe_component_snapshots(
+                &service_texts,
+                |service_text| {
+                    probe_git_snapshot(
+                        self.http,
+                        service_text,
+                        &factory_version,
+                        self.git_snapshot_min_age_days,
+                        self.forge_tokens.github(),
+                        &|host| self.forge_tokens.gitlab(host),
+                        settle,
+                    )
+                },
+            )
+        } else {
+            crate::collectors::git_snapshot::GitSnapshotProbe {
+                candidate: None,
+                outcome: None,
+                note: None,
+            }
+        };
+        let snapshot_lost = snapshot_probe
+            .outcome
+            .as_ref()
+            .is_some_and(|outcome| matches!(outcome.read, CollectorRead::Lost(_)));
+        let snapshot_note = snapshot_probe.note.map(|reason| WatcherNote {
+            package: package.to_string(),
+            override_applied: OverrideKind::GitSnapshot,
+            reason,
+        });
         let registry = resolution.registry.clone();
         let track = package_override.and_then(|entry| entry.track.as_ref());
         // The track's forge builds a per-package upstream checker:
@@ -1723,7 +1833,7 @@ impl<'a> Watcher<'a> {
             }
             _ => registry.clone().or(track_registry),
         };
-        let (candidates, outcomes) = match self.http.for_parallel_gets() {
+        let (mut candidates, mut outcomes) = match self.http.for_parallel_gets() {
             Some(http) => collect_parallel(
                 http,
                 &self.repology,
@@ -1742,6 +1852,17 @@ impl<'a> Watcher<'a> {
                 crate::collectors::collect_outcomes(package, &collectors)
             }
         };
+        // The snapshot candidate joins the collectors'
+        // candidates, so the track partition below selects
+        // or drops it like any other collector's; its
+        // outcome joins theirs, so a lost HEAD read names
+        // the source in coverage.
+        if let Some(candidate) = snapshot_probe.candidate {
+            candidates.push(candidate);
+        }
+        if let Some(outcome) = snapshot_probe.outcome {
+            outcomes.push(outcome);
+        }
         // A registry track selects the candidate: only that
         // collector's candidate may queue. The other collectors
         // still corroborate it — a same-version agreement confirms
@@ -1754,7 +1875,6 @@ impl<'a> Watcher<'a> {
         // queues: an entry means the track did not suppress the
         // outcome.
         let mut dropped: Vec<Candidate> = Vec::new();
-        let mut candidates = candidates;
         if let Some(registry) = track.and_then(|track| track.registry.as_ref()) {
             let (kept, cut): (Vec<Candidate>, Vec<Candidate>) = candidates
                 .into_iter()
@@ -1818,6 +1938,52 @@ impl<'a> Watcher<'a> {
         // deciding registry, so its silence leaves nothing
         // undetermined — the tracked collector determines the
         // package, subject to the normal confirmation below.
+        // The snapshot candidate decides like the registry
+        // candidate: HEAD read directly from the forge the
+        // `_service` names is the consumable next snapshot,
+        // so no corroboration or date veto applies. It is
+        // searched in the kept candidates, so a registry
+        // track that partitions it away never lets it
+        // decide, and a tag track leaves it to the checker
+        // path, which a snapshot version cannot confirm on.
+        let snapshot_candidate: Option<Candidate> = if tag_filter.is_none() {
+            candidates
+                .iter()
+                .find(|candidate| candidate.collector == GIT_SNAPSHOT_COLLECTOR)
+                .cloned()
+        } else {
+            None
+        };
+        // A lost HEAD read leaves the snapshot authority
+        // undetermined, like a lost deciding registry: a
+        // newer tag candidate is not a snapshot this
+        // package can consume, so nothing queues on the
+        // fallback. A registry or tag track routes around
+        // the snapshot authority and is not blocked by it.
+        if snapshot_lost
+            && snapshot_candidate.is_none()
+            && tag_filter.is_none()
+            && track.and_then(|track| track.registry.as_ref()).is_none()
+        {
+            let notes: Vec<WatcherNote> = registry_note
+                .into_iter()
+                .chain(snapshot_note.clone())
+                .collect();
+            let (entry, notes, held_notes) = fallback(notes);
+            return Ok(PackageCheck {
+                entry,
+                outcomes,
+                probed: true,
+                confirm_error: None,
+                confirm_auth_rejected: false,
+                notes,
+                held_notes,
+                authoritative_lost: true,
+                authoritative_no_stable: false,
+                unread_embargo: false,
+                csaf: csaf_corroborations.clone(),
+            });
+        }
         let deciding_registry: Option<&str> = registry.as_ref().map(|forge| forge.kind_name());
         let mut registry_candidate: Option<Candidate> = None;
         if let Some(registry_name) = deciding_registry {
@@ -1831,11 +1997,15 @@ impl<'a> Watcher<'a> {
                 .and_then(|track| track.registry.as_ref())
                 .is_some_and(|track_registry| track_registry.as_str() != registry_name);
             if !routed_around
+                && snapshot_candidate.is_none()
                 && outcomes.iter().any(|outcome| {
                     outcome.name == registry_name && matches!(outcome.read, CollectorRead::Lost(_))
                 })
             {
-                let notes: Vec<WatcherNote> = registry_note.into_iter().collect();
+                let notes: Vec<WatcherNote> = registry_note
+                    .into_iter()
+                    .chain(snapshot_note.clone())
+                    .collect();
                 let (entry, notes, held_notes) = fallback(notes);
                 return Ok(PackageCheck {
                     entry,
@@ -1870,11 +2040,15 @@ impl<'a> Watcher<'a> {
             // newer than the shipped version would otherwise have queued, the
             // note says which one the registry's answer blocked.
             if !routed_around
+                && snapshot_candidate.is_none()
                 && outcomes.iter().any(|outcome| {
                     outcome.name == registry_name && matches!(outcome.read, CollectorRead::NoStable)
                 })
             {
-                let mut notes: Vec<WatcherNote> = registry_note.into_iter().collect();
+                let mut notes: Vec<WatcherNote> = registry_note
+                    .into_iter()
+                    .chain(snapshot_note.clone())
+                    .collect();
                 if let Some(primary) =
                     newest_candidate(candidates.iter().filter(|candidate| {
                         policy.needs_update(&factory_version, &candidate.version)
@@ -1929,11 +2103,43 @@ impl<'a> Watcher<'a> {
             .cloned()
             .chain(dropped.iter().cloned())
             .collect();
-        let registry_decided = registry_candidate.is_some();
+        // A real release newer than the snapshot candidate
+        // must not be masked by queueing another snapshot:
+        // when another collector's candidate is newer than
+        // both the shipped version and the snapshot, the
+        // snapshot stands down (noted, never silent) and
+        // the normal registry/confirmation flow decides.
+        let (snapshot_candidate, authority_note) = match &snapshot_candidate {
+            Some(snapshot) => {
+                let newer = newest_candidate(candidates.iter().filter(|candidate| {
+                    candidate.collector != GIT_SNAPSHOT_COLLECTOR
+                        && policy.needs_update(&factory_version, &candidate.version)
+                        && compare_versions(&candidate.version, &snapshot.version)
+                            == std::cmp::Ordering::Greater
+                }));
+                match newer {
+                    Some(newer) => (
+                        None,
+                        Some(WatcherNote {
+                            package: package.to_string(),
+                            override_applied: OverrideKind::GitSnapshot,
+                            reason: format!(
+                                "git-snapshot: snapshot {} suppressed by newer candidate {} from {}; not queued",
+                                snapshot.version, newer.version, newer.collector
+                            ),
+                        }),
+                    ),
+                    None => (snapshot_candidate, None),
+                }
+            }
+            None => (snapshot_candidate, None),
+        };
+        let authority_candidate = snapshot_candidate.or(registry_candidate);
+        let authority_decided = authority_candidate.is_some();
         let (candidate, mut confirm_error, mut confirm_auth_rejected, tag_note) = if let Some(
             candidate,
         ) =
-            registry_candidate
+            authority_candidate
         {
             (candidate, None, false, None)
         } else {
@@ -2006,6 +2212,12 @@ impl<'a> Watcher<'a> {
                     if let Some(note) = registry_note {
                         notes.push(note);
                     }
+                    if let Some(note) = snapshot_note.clone() {
+                        notes.push(note);
+                    }
+                    if let Some(note) = authority_note.clone() {
+                        notes.push(note);
+                    }
                     let (entry, notes, held_notes) = fallback(notes);
                     return Ok(PackageCheck {
                         entry,
@@ -2023,7 +2235,7 @@ impl<'a> Watcher<'a> {
                 }
             }
         };
-        // Normalized once here too: the registry-decided
+        // Normalized once here too: the authority-decided
         // path bypasses `confirmed_candidate`.
         let upstream_version = strip_version_prefix(&candidate.version).to_string();
 
@@ -2035,10 +2247,11 @@ impl<'a> Watcher<'a> {
             // versions and the candidate is not newer by date, it is not
             // an update. Either date unknown (or the date fetch failing)
             // keeps the string verdict: the date check vetoes only on
-            // positive evidence. A registry-decided candidate skips
-            // the veto: the registry's latest stable is the consumable
-            // release by definition.
-            if !registry_decided && let Some(checker) = upstream_ref {
+            // positive evidence. An authority-decided candidate skips
+            // the veto: the registry's latest stable (or the
+            // snapshot HEAD) is the consumable release by
+            // definition.
+            if !authority_decided && let Some(checker) = upstream_ref {
                 // A tag-tracked package dates its versions on the
                 // tracked stream: the untagged lookup strips only
                 // a leading `v`, so it never finds a prefixed tag
@@ -2060,8 +2273,12 @@ impl<'a> Watcher<'a> {
                                 "would-skip {package}: {upstream_version} is older by release date than {factory_version}"
                             ));
                         }
-                        let notes: Vec<WatcherNote> =
-                            tag_note.into_iter().chain(registry_note).collect();
+                        let notes: Vec<WatcherNote> = tag_note
+                            .into_iter()
+                            .chain(registry_note)
+                            .chain(snapshot_note.clone())
+                            .chain(authority_note.clone())
+                            .collect();
                         let (entry, notes, held_notes) = fallback(notes);
                         return Ok(PackageCheck {
                             entry,
@@ -2121,8 +2338,12 @@ impl<'a> Watcher<'a> {
                 // note rides the same way. The pin line prints
                 // first, as before; with a Leap-only entry
                 // queueing, all three ride held instead.
-                let mut notes: Vec<WatcherNote> =
-                    tag_note.into_iter().chain(registry_note).collect();
+                let mut notes: Vec<WatcherNote> = tag_note
+                    .into_iter()
+                    .chain(registry_note)
+                    .chain(snapshot_note.clone())
+                    .chain(authority_note.clone())
+                    .collect();
                 let (entry, mut notes, held_notes) = if leap_only_entry.is_none() {
                     dry_note(&note);
                     fallback(notes)
@@ -2178,8 +2399,13 @@ impl<'a> Watcher<'a> {
                 probed: true,
                 confirm_error,
                 confirm_auth_rejected,
-                notes: Vec::new(),
-                held_notes: tag_note.into_iter().chain(registry_note).collect(),
+                notes: authority_note.clone().into_iter().collect(),
+                held_notes: tag_note
+                    .into_iter()
+                    .chain(registry_note)
+                    .chain(snapshot_note.clone())
+                    .chain(authority_note.clone())
+                    .collect(),
                 authoritative_lost: false,
                 authoritative_no_stable: false,
                 unread_embargo: false,
@@ -2191,7 +2417,12 @@ impl<'a> Watcher<'a> {
             // with the no-entry return. A Leap candidate the
             // changelog already covers notes the landed
             // backport the same way.
-            let mut notes: Vec<WatcherNote> = tag_note.into_iter().chain(registry_note).collect();
+            let mut notes: Vec<WatcherNote> = tag_note
+                .into_iter()
+                .chain(registry_note)
+                .chain(snapshot_note.clone())
+                .chain(authority_note.clone())
+                .collect();
             // The backport note is the built-in Leap policy's
             // reason: a custom policy that declines reports
             // through its own decision, never this note.
@@ -2270,12 +2501,15 @@ impl<'a> Watcher<'a> {
         let mut undetermined: Vec<String> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
         let mut csaf: Vec<CsafCorroboration> = Vec::new();
-        // One warning per lost source, naming every package it was
-        // lost for (up to five, then a count): deduping on first
-        // sight named only the first package, so a source down for
-        // twenty packages read as down for one. Built after the
-        // sweep, once every affected package is known.
+        // Lost rows group by (source, reason) during the
+        // sweep; the warning lines collapse by source after
+        // it, once every affected package is known.
         let mut lost_warnings: Vec<(String, String, Vec<String>)> = Vec::new();
+        // Upstream-confirm failures collapse to one warning
+        // after the sweep, like lost sources: a forge outage
+        // confirming nothing is one banner line with package
+        // examples, not one line per package.
+        let mut confirm_warnings: Vec<(String, String)> = Vec::new();
         let sweep = DistrowatchSweep::default();
         // One credential settle for the whole sweep: a
         // 401/429 forge answer is presented once, not once
@@ -2555,9 +2789,7 @@ impl<'a> Watcher<'a> {
                             if check.confirm_auth_rejected {
                                 crate::error::note_auth_rejection(error.clone());
                             }
-                            warnings.push(format!(
-                                "WARNING: upstream confirm failed for {package}: {error}"
-                            ));
+                            confirm_warnings.push((package.to_string(), error.clone()));
                         }
                         let mut sources = Vec::new();
                         let mut lost = Vec::new();
@@ -2694,18 +2926,44 @@ impl<'a> Watcher<'a> {
         // not other packages checked: a Factory 404 hiding behind
         // a clean verdict is the silent-complete the gate must
         // never see.
-        for (name, error, packages) in &lost_warnings {
-            let mut named = packages
+        if confirm_warnings.len() == 1 {
+            let (package, error) = &confirm_warnings[0];
+            warnings.push(format!(
+                "WARNING: upstream confirm failed for {package}: {error}"
+            ));
+        } else if !confirm_warnings.is_empty() {
+            let packages: Vec<String> = confirm_warnings
                 .iter()
-                .take(5)
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(", ");
-            if packages.len() > 5 {
-                named.push_str(&format!(" (+{} more)", packages.len() - 5));
+                .map(|(package, _)| package.clone())
+                .collect();
+            let mut errors: Vec<&str> = Vec::new();
+            for (_, error) in &confirm_warnings {
+                if !errors.contains(&error.as_str()) {
+                    errors.push(error.as_str());
+                }
             }
-            warnings.push(format!("WARNING: source {name} lost for {named}: {error}"));
+            let distinct_packages = {
+                let mut seen: Vec<&str> = Vec::new();
+                for package in &packages {
+                    if !seen.contains(&package.as_str()) {
+                        seen.push(package.as_str());
+                    }
+                }
+                seen.len()
+            };
+            let other = if errors.len() > 1 {
+                format!(" (+{} other error(s))", errors.len() - 1)
+            } else {
+                String::new()
+            };
+            warnings.push(format!(
+                "WARNING: upstream confirm failed for {distinct_packages} package(s): \
+                 {}: {}{other}",
+                crate::discovery::warning_examples(&packages, 5),
+                errors[0]
+            ));
         }
+        warnings.extend(crate::discovery::lost_source_warnings(&lost_warnings));
         // Lockstep: an entry survives only when its partner also
         // has an entry in this sweep. Iterate to a fixed point, so a
         // chain (A with B, B with C, C with no surviving entry) drops B

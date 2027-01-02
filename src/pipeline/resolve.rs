@@ -1887,8 +1887,15 @@ pub(crate) fn discover_updates(
     // The `--maintainer` scope's own failures ride in
     // `scope_git_failures` (the main path resolves that scope
     // before the run); the daemon passes none.
-    coverage.merge_git_scope_failures(&scope.git_failures);
-    coverage.merge_git_scope_failures(scope_git_failures);
+    // One merge for both scopes, so the collapsed warning
+    // counts every failed project once in one line.
+    let git_failures: Vec<_> = scope
+        .git_failures
+        .iter()
+        .chain(scope_git_failures)
+        .cloned()
+        .collect();
+    coverage.merge_git_scope_failures(&git_failures);
 
     // Queue admission can stop on authentication after the watcher has finished.
     log_discovery_coverage(&coverage);

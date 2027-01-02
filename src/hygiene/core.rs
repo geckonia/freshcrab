@@ -1819,7 +1819,10 @@ pub(crate) struct GitPassCaches {
 /// unparsable repo URL, a foreign-host repo, or a failed group
 /// expansion fails only the packages it affects, as a partial
 /// failure — the packages already matched are kept. A project
-/// with no resolvable repo is skipped (empty, no failure).
+/// with no resolvable repo returns its partial failures with
+/// empty groups when some package could not be resolved, and
+/// is skipped (empty, no failure) only when no URL exists
+/// anywhere and nothing is unresolved.
 pub(crate) fn git_maintained_packages_for_project(
     obs: &SshObsClient,
     gitea: &GiteaClient,
@@ -1837,16 +1840,6 @@ pub(crate) fn git_maintained_packages_for_project(
         Ok(resolved) => resolved,
         Err(error) => return Err(fail(error)),
     };
-    if resolved.groups.is_empty() {
-        eprintln!(
-            "{}",
-            git_scope_skipped_project_line(project, "no scmsync URL resolves a git repo")
-        );
-        return Ok(GitProjectMaintained {
-            packages: Vec::new(),
-            partial_failures: Vec::new(),
-        });
-    }
     let mut outcome = GitProjectMaintained {
         packages: Vec::new(),
         partial_failures: Vec::new(),
@@ -1862,6 +1855,15 @@ pub(crate) fn git_maintained_packages_for_project(
             packages: affected,
             error,
         });
+    }
+    if resolved.groups.is_empty() {
+        if outcome.partial_failures.is_empty() {
+            eprintln!(
+                "{}",
+                git_scope_skipped_project_line(project, "no scmsync URL resolves a git repo")
+            );
+        }
+        return Ok(outcome);
     }
     for group in &resolved.groups {
         if crate::error::auth_rejection_noted() {
@@ -2385,17 +2387,21 @@ pub(crate) fn factory_name_for_devel(
 /// file, never from the first package's repo.
 ///
 /// `Ok` with no groups when no URL exists anywhere: the
-/// project carries no git repo to read. `Err` when a read
-/// fails or a URL is present but unparsable — either way the
-/// project's git scope cannot be determined, so the caller
-/// fails it instead of silently skipping. A project-meta read
-/// failure fails at once: the canonical signal cannot be
-/// established, so a package URL must not silently stand in
-/// for it. A package read failure — and an unparsable package
-/// URL — is remembered while the remaining packages are
-/// tried; it only fails the project when no package resolves
-/// at all, and is otherwise reported as a partial failure for
-/// the packages it affects. No raw URL is ever carried in an
+/// project carries no git repo to read. A project-meta
+/// NotFound falls through to the per-package reads — a
+/// devel project that no longer exists has no project
+/// scmsync to read, and each package still judges on its
+/// own obsinfo; any other project-meta read failure fails
+/// at once, since the canonical signal cannot be
+/// established and a package URL must not silently stand
+/// in for it. A package read failure — and an unparsable
+/// package URL — is remembered while the remaining
+/// packages are tried: it fails the project whole only
+/// when every package is unresolved, and is otherwise
+/// reported as a partial failure for the packages it
+/// affects, with empty groups when the determined
+/// packages carry no git repo. No raw URL is ever carried
+/// in an
 /// error: a scmsync URL can hold userinfo and query data, and
 /// the failure is printed to stderr and into JSON warnings.
 pub(crate) fn resolve_git_repo_groups(
@@ -2422,6 +2428,13 @@ pub(crate) fn resolve_git_repo_groups(
                 };
             }
         }
+        // A devel project that no longer exists has no
+        // project scmsync to read; the per-package reads
+        // below still judge each package on its own
+        // obsinfo instead of failing the whole project
+        // (and every package mapped to it) on the stale
+        // index entry.
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => {
             return Err(e.to_string());
         }
@@ -2471,6 +2484,19 @@ pub(crate) fn resolve_git_repo_groups(
     }
     let groups: Vec<GitRepoGroup> = by_repo.into_values().collect();
     if groups.is_empty() {
+        // One package with a broken `_scmsync.obsinfo`
+        // must not fail the whole project: packages that
+        // read as not git-backed are determined, and only
+        // the unresolved packages are undetermined. The
+        // project fails whole only when every package is
+        // unresolved, with the first error.
+        if unresolved_packages.len() < packages.len() {
+            return Ok(GitRepoGroups {
+                groups,
+                unresolved_packages,
+                unresolved_error: first_error,
+            });
+        }
         return match first_error {
             Some(error) => Err(error),
             None => Ok(GitRepoGroups {

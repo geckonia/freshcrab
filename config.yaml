@@ -76,6 +76,14 @@ daily_sr_cap: 20
 # route lowers it for a small proof batch.
 batch_min_size: 8
 
+# Minimum age of a git snapshot update, in days: a package
+# shipping a manual/localonly tar_scm snapshot
+# ({versionprefix}.{epoch}.{sha}) queues a new snapshot
+# only when upstream HEAD is at least this far past the
+# packaged snapshot. The default is 30; 0 queues any moved
+# HEAD not older than the packaged snapshot.
+git_snapshot_min_age_days: 30
+
 # The review-action caps: how many reviewer actions
 # (comments, request-changes, trivial-fix follow-ups) the daemon
 # may post per run and per UTC day, in total and per kind — the
@@ -167,24 +175,36 @@ bugzilla_search: product:openSUSE Tumbleweed
 # github_repos:
 #   - geckonia/freshcrab
 
-# The GitHub incoming queue scope: the acting login's
-# authored, review-requested, and assigned open pull
-# requests and issues always escalate to the human in the
-# UI (escalate-only, like the OBS incoming poll). Naming an
-# organization or a user login adds its whole open queue,
-# whoever filed each item; naming a repo adds that repo's
-# whole open queue, for a repo owned outside a named
-# owner. The update watch list never filters the queue.
+# The GitHub incoming queue scope: by default the acting
+# login's involvement escalates to the human in the UI
+# (escalate-only, like the OBS incoming poll):
+# changes-requested own pull requests, review-requested,
+# assigned, and items the login is mentioned in,
+# commented on, or reviewed. Involved items queue only
+# while active in the last 30 days and only when
+# activity followed the login's own last comment or
+# review; the finding names the reasons and evidence.
+# Self-authored items are not needs-action and never
+# escalate, except a
+# changes-requested own pull request, and an item
+# assigned to someone else never queues.
+# A tracking repo (github_queue_repos) adds that repo's
+# whole incoming queue: every open unassigned issue and
+# pull request queues for triage — name the repos whose
+# incoming queue you manage, e.g. geectl below. Naming
+# an organization or a user login (github_queue_orgs)
+# adds that owner's open unassigned queue wholesale,
+# across every repo the owner has; prefer tracking
+# repos unless the whole owner queue is the scope. The
+# update watch list never filters the queue.
 # The lists below serve the default host (github.com); a
 # second host reads only its suffixed keys
 # (github_queue_orgs_<HOST> / github_queue_repos_<HOST>,
 # the host spelled as in the per-host token variables),
 # and an owner named for one host is never searched on
 # another.
-# github_queue_orgs:
-#   - geckonia
 # github_queue_repos:
-#   - owner/spec-cleaner
+#   - geckonia/geectl
 # github_queue_orgs_GHE_EXAMPLE_COM:
 #   - ghe-org
 
@@ -206,8 +226,9 @@ review_follow_up_stage: false
 # maintained-scope crawl — the OBS incoming-request queue (own declined,
 # new requests targeting maintained projects/packages,
 # review-requested) and its comment/request/review
-# notifications, and the GitHub authored, changes-requested,
-# review-requested, assigned, and configured org/repo queue —
+# notifications, and the GitHub changes-requested,
+# review-requested, assigned, and configured org/repo queue
+# (self-authored items excluded, changes-requested aside) —
 # and escalates every new item to the human in the UI queue
 # and escalated surface with a proposed action. Queue scope
 # is ownership, never the update watch list. Escalate-only:

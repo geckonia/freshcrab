@@ -3231,6 +3231,35 @@ fn merge_git_scope_failures_degrades_complete_to_partial() {
 }
 
 #[test]
+fn merge_git_scope_failures_collapses_to_one_warning_line() {
+    // Many failed projects are one banner line with a
+    // count and examples, not one line per project.
+    let mut coverage = coverage_with(CoverageVerdict::Complete);
+    let projects = [
+        "Archiving",
+        "M17N:fonts",
+        "X11:common:Factory",
+        "devel:LLDC",
+        "devel:languages:python",
+        "devel:libraries:c_c++",
+        "devel:tools",
+    ];
+    let mut failures: Vec<_> = projects
+        .iter()
+        .map(|project| git_failure(project, &[]))
+        .collect();
+    failures.push(git_failure("Archiving", &[]));
+    failures[6].error = "other boom".to_string();
+    coverage.merge_git_scope_failures(&failures);
+    assert_eq!(coverage.warnings.len(), 1, "{:?}", coverage.warnings);
+    let warning = &coverage.warnings[0];
+    assert!(warning.contains("for 7 project(s):"), "{warning}");
+    assert!(warning.contains("Archiving, M17N:fonts"), "{warning}");
+    assert!(warning.contains("(+2 more)"), "{warning}");
+    assert!(warning.contains("boom (+1 other error(s))"), "{warning}");
+}
+
+#[test]
 fn merge_git_scope_failures_skips_packages_the_sweep_checked() {
     // A package the OBS leg also maintains was checked
     // anyway: the git failure does not make it undetermined
@@ -3330,6 +3359,57 @@ fn upstream_confirm_error_is_partial_coverage_not_complete() {
             .warnings
             .iter()
             .any(|w| w.contains("upstream confirm failed for foo"))
+    );
+}
+
+#[test]
+fn upstream_confirm_errors_collapse_to_one_warning_line() {
+    // Two packages failing confirm the same way are one
+    // warning line naming both, not one line each.
+    let mut http = FakeHttpClient::new().with(
+        "https://distrowatch.com/table.php?distribution=opensuse",
+        "<table><tr><td>baz</td><td>1.0</td></tr></table>",
+    );
+    for package in ["foo", "bar"] {
+        http = http
+            .with(
+                &format!("https://repology.org/api/v1/project/{package}"),
+                r#"[]"#,
+            )
+            .with(
+                &format!(
+                    "https://release-monitoring.org/api/v2/projects/?name={package}&items_per_page=250"
+                ),
+                &format!(
+                    "{{\"items\": [{{\"name\": \"{package}\", \"stable_versions\": [\"2.0\"]}}]}}"
+                ),
+            )
+            .with(
+                &format!(
+                    "https://api.opensuse.org/source/openSUSE:Factory/{package}/{package}.spec"
+                ),
+                &format!("Name: {package}\nVersion: 1.9\n"),
+            );
+    }
+    let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+    let obs = Box::leak(Box::new(crate::test_support::test_obs_client(http)));
+    let watcher = Watcher::new(
+        http,
+        FactoryClient::new(obs),
+        Some(Box::new(FailingUpstream)),
+        live(),
+    );
+    let (_entries, coverage) = watcher.check_packages(&["foo", "bar"], &[]);
+    let confirm: Vec<_> = coverage
+        .warnings
+        .iter()
+        .filter(|w| w.contains("upstream confirm failed"))
+        .collect();
+    assert_eq!(confirm.len(), 1, "{:?}", coverage.warnings);
+    assert!(
+        confirm[0].contains("for 2 package(s): foo, bar"),
+        "{}",
+        confirm[0]
     );
 }
 
@@ -3931,6 +4011,19 @@ fn sweep_http(packages: &[(&str, &str, &str)]) -> FakeHttpClient {
                     &format!("{package}.spec"),
                 ),
                 &format!("Name: {package}\nVersion: {factory_version}\n"),
+            )
+            // No `_service` unless a test cans one: the
+            // git-snapshot probe reads it for local-`Source0:`
+            // components and a 404 means no snapshot shape.
+            .with_status(
+                &crate::test_support::obs_file_url(
+                    geectl::obs::OBS_API_BASE,
+                    "openSUSE:Factory",
+                    package,
+                    "_service",
+                ),
+                404,
+                "not found",
             );
     }
     http
@@ -5132,6 +5225,525 @@ fn service_fallback_failed_lookup_is_partial_with_package_undetermined() {
             lost: vec![],
             undetermined: vec!["flowgrind".to_string()],
         }
+    );
+}
+
+/// Canned OpenXcom-shaped snapshot package: shipped
+/// `1.0.0.1780693619.630130c5c`, local `Source0:`, a GitHub
+/// `URL:` (the forge resolves without the `_service`), and
+/// Repology reporting the bare `1.0` tag, which loses the
+/// RPM comparison against the shipped snapshot. The
+/// `_service` text and the HEAD body are the variables.
+fn git_snapshot_http(service: &str, head_url: &str, head_body: &str) -> FakeHttpClient {
+    source0_http(
+        "openxcom",
+        "1.0",
+        "Name: openxcom\nVersion: 1.0.0.1780693619.630130c5c\nURL: https://github.com/OpenXcom/OpenXcom\nSource0: openxcom-1.0.0.1780693619.630130c5c.tar.xz\n",
+    )
+    .with(
+        "https://api.opensuse.org/source/openSUSE:Factory/openxcom/_service",
+        service,
+    )
+    .with(head_url, head_body)
+}
+
+const OPENXCOM_SERVICE: &str = "<services>\n  <service name=\"tar_scm\" mode=\"manual\">\n    <param name=\"url\">https://github.com/OpenXcom/OpenXcom</param>\n    <param name=\"scm\">git</param>\n    <param name=\"versionprefix\">1.0.0</param>\n    <param name=\"changesgenerate\">enable</param>\n  </service>\n  <service name=\"recompress\" mode=\"manual\">\n    <param name=\"file\">*.tar</param>\n    <param name=\"compression\">xz</param>\n  </service>\n  <service name=\"set_version\" mode=\"manual\"/>\n</services>\n";
+
+const OPENXCOM_HEAD_URL: &str = "https://api.github.com/repos/OpenXcom/OpenXcom/commits/HEAD";
+
+fn github_head(sha: &str, committer_date: &str) -> String {
+    format!(
+        r#"{{"sha": "{sha}", "commit": {{"committer": {{"date": "{committer_date}"}}, "author": {{"date": "{committer_date}"}}}}}}"#
+    )
+}
+
+#[test]
+fn git_snapshot_queues_openxcom_snapshot() {
+    // HEAD moved 114 days past the packaged snapshot: the
+    // snapshot candidate decides alone, exact version from
+    // prefix, committer epoch and abbreviated sha.
+    let http = git_snapshot_http(
+        OPENXCOM_SERVICE,
+        OPENXCOM_HEAD_URL,
+        &github_head(
+            "4a4bae5fa0000000000000000000000000000000",
+            "2026-09-28T12:00:00Z",
+        ),
+    );
+    let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+    let watcher = watcher_with_http(http, live());
+    let (entries, coverage) = watcher.check_packages(&["openxcom"], &[]);
+    assert_eq!(entries.len(), 1, "notes: {:?}", coverage.notes);
+    assert_eq!(entries[0].factory_version, "1.0.0.1780693619.630130c5c");
+    assert_eq!(entries[0].upstream_version, "1.0.0.1790596800.4a4bae5fa");
+    assert_eq!(entries[0].source, "git-snapshot");
+    assert!(coverage.notes.is_empty(), "{:?}", coverage.notes);
+    assert!(
+        coverage.packages[0]
+            .sources
+            .iter()
+            .any(|(name, _)| name == "git-snapshot"),
+        "{:?}",
+        coverage.packages[0].sources
+    );
+}
+
+#[test]
+fn git_snapshot_too_young_notes_and_queues_nothing() {
+    // HEAD moved, but only days past the packaged snapshot:
+    // under the 30-day minimum age, noted, never silent.
+    let http = git_snapshot_http(
+        OPENXCOM_SERVICE,
+        OPENXCOM_HEAD_URL,
+        &github_head(
+            "4a4bae5fa0000000000000000000000000000000",
+            "2026-06-20T12:00:00Z",
+        ),
+    );
+    let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+    let watcher = watcher_with_http(http, live());
+    let (entries, coverage) = watcher.check_packages(&["openxcom"], &[]);
+    assert!(entries.is_empty(), "{entries:?}");
+    assert_eq!(coverage.notes.len(), 1, "{:?}", coverage.notes);
+    assert_eq!(
+        coverage.notes[0].override_applied,
+        OverrideKind::GitSnapshot
+    );
+    assert!(
+        coverage.notes[0].reason.contains("git-snapshot")
+            && coverage.notes[0].reason.contains("30"),
+        "{}",
+        coverage.notes[0].reason
+    );
+}
+
+#[test]
+fn git_snapshot_same_sha_notes_and_queues_nothing() {
+    let http = git_snapshot_http(
+        OPENXCOM_SERVICE,
+        OPENXCOM_HEAD_URL,
+        &github_head(
+            "630130c5c0000000000000000000000000000000",
+            "2026-09-28T12:00:00Z",
+        ),
+    );
+    let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+    let watcher = watcher_with_http(http, live());
+    let (entries, coverage) = watcher.check_packages(&["openxcom"], &[]);
+    assert!(entries.is_empty(), "{entries:?}");
+    assert_eq!(coverage.notes.len(), 1, "{:?}", coverage.notes);
+    assert!(
+        coverage.notes[0].reason.contains("630130c5c"),
+        "{}",
+        coverage.notes[0].reason
+    );
+}
+
+#[test]
+fn git_snapshot_pinned_revision_skips_with_note() {
+    // A 40-hex revision and a tag-shaped revision are pins:
+    // no HEAD read (no route canned), a note, no entry.
+    for revision in ["4a4bae5fa0000000000000000000000000000000", "v1.0"] {
+        let service = OPENXCOM_SERVICE.replace(
+            "<param name=\"changesgenerate\">enable</param>",
+            &format!(
+                "<param name=\"revision\">{revision}</param>\n    <param name=\"changesgenerate\">enable</param>"
+            ),
+        );
+        let http = git_snapshot_http(&service, OPENXCOM_HEAD_URL, "{}");
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let (entries, coverage) = watcher.check_packages(&["openxcom"], &[]);
+        assert!(entries.is_empty(), "{revision}: {entries:?}");
+        assert_eq!(coverage.notes.len(), 1, "{revision}: {:?}", coverage.notes);
+        assert!(
+            coverage.notes[0].reason.contains("pinned"),
+            "{revision}: {}",
+            coverage.notes[0].reason
+        );
+    }
+}
+
+#[test]
+fn git_snapshot_versionformat_fails_closed_with_note() {
+    let service = OPENXCOM_SERVICE.replace(
+        "<param name=\"versionprefix\">1.0.0</param>",
+        "<param name=\"versionprefix\">1.0.0</param>\n    <param name=\"versionformat\">%ct.%h</param>",
+    );
+    let http = git_snapshot_http(&service, OPENXCOM_HEAD_URL, "{}");
+    let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+    let watcher = watcher_with_http(http, live());
+    let (entries, coverage) = watcher.check_packages(&["openxcom"], &[]);
+    assert!(entries.is_empty(), "{entries:?}");
+    assert_eq!(coverage.notes.len(), 1, "{:?}", coverage.notes);
+    assert!(
+        coverage.notes[0].reason.contains("versionformat"),
+        "{}",
+        coverage.notes[0].reason
+    );
+}
+
+#[test]
+fn git_snapshot_generic_git_fails_closed_with_note() {
+    let service = OPENXCOM_SERVICE.replace(
+        "https://github.com/OpenXcom/OpenXcom",
+        "https://git.example.com/openxcom/openxcom.git",
+    );
+    let http = git_snapshot_http(&service, OPENXCOM_HEAD_URL, "{}");
+    let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+    let watcher = watcher_with_http(http, live());
+    let (entries, coverage) = watcher.check_packages(&["openxcom"], &[]);
+    assert!(entries.is_empty(), "{entries:?}");
+    assert_eq!(coverage.notes.len(), 1, "{:?}", coverage.notes);
+    assert!(
+        coverage.notes[0].reason.contains("forge"),
+        "{}",
+        coverage.notes[0].reason
+    );
+}
+
+#[test]
+fn git_snapshot_multiple_scm_services_fail_closed_with_note() {
+    let service = OPENXCOM_SERVICE.replace(
+        "</services>",
+        "  <service name=\"obs_scm\" mode=\"manual\">\n    <param name=\"url\">https://github.com/OpenXcom/OpenXcom</param>\n    <param name=\"versionprefix\">1.0.0</param>\n  </service>\n</services>",
+    );
+    let http = git_snapshot_http(&service, OPENXCOM_HEAD_URL, "{}");
+    let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+    let watcher = watcher_with_http(http, live());
+    let (entries, coverage) = watcher.check_packages(&["openxcom"], &[]);
+    assert!(entries.is_empty(), "{entries:?}");
+    assert_eq!(coverage.notes.len(), 1, "{:?}", coverage.notes);
+    assert!(
+        coverage.notes[0].reason.contains("exactly one"),
+        "{}",
+        coverage.notes[0].reason
+    );
+}
+
+#[test]
+fn git_snapshot_gitlab_head_queues() {
+    // The GitLab arm: branch revision rides `ref_name`, the
+    // commit list's first entry is HEAD.
+    let service = OPENXCOM_SERVICE
+        .replace(
+            "https://github.com/OpenXcom/OpenXcom",
+            "https://gitlab.com/group/openxcom",
+        )
+        .replace(
+            "<param name=\"changesgenerate\">enable</param>",
+            "<param name=\"revision\">main</param>\n    <param name=\"changesgenerate\">enable</param>",
+        );
+    let http = git_snapshot_http(
+        &service,
+        "https://gitlab.com/api/v4/projects/group%2Fopenxcom/repository/commits?ref_name=main&per_page=1",
+        r#"[{"id": "4a4bae5fa0000000000000000000000000000000", "committed_date": "2026-09-28T12:00:00Z"}]"#,
+    );
+    let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+    let watcher = watcher_with_http(http, live());
+    let (entries, coverage) = watcher.check_packages(&["openxcom"], &[]);
+    assert_eq!(entries.len(), 1, "notes: {:?}", coverage.notes);
+    assert_eq!(entries[0].upstream_version, "1.0.0.1790596800.4a4bae5fa");
+    assert_eq!(entries[0].source, "git-snapshot");
+}
+
+#[test]
+fn git_snapshot_lost_head_blocks_fallback_candidate() {
+    // HEAD unreadable: the snapshot authority is lost, so
+    // even a multi-source newer tag candidate does not
+    // queue in its place and coverage reads partial.
+    let http = git_snapshot_http(OPENXCOM_SERVICE, OPENXCOM_HEAD_URL, "{}")
+        .with(
+            "https://repology.org/api/v1/project/openxcom",
+            r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
+        )
+        .with_status(OPENXCOM_HEAD_URL, 500, "");
+    let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+    let watcher = watcher_with_http(http, live());
+    let (entries, coverage) = watcher.check_packages(&["openxcom"], &[]);
+    assert!(entries.is_empty(), "{entries:?}");
+    assert!(
+        coverage.packages[0]
+            .lost
+            .iter()
+            .any(|name| name == "git-snapshot"),
+        "{:?}",
+        coverage.packages[0].lost
+    );
+    assert_ne!(coverage.verdict, CoverageVerdict::Complete);
+}
+
+#[test]
+fn git_snapshot_pin_cap_still_applies() {
+    let http = git_snapshot_http(
+        OPENXCOM_SERVICE,
+        OPENXCOM_HEAD_URL,
+        &github_head(
+            "4a4bae5fa0000000000000000000000000000000",
+            "2026-09-28T12:00:00Z",
+        ),
+    );
+    let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+    let watcher = watcher_with_http(http, live());
+    let overrides =
+        overrides_for("package_overrides:\n  openxcom:\n    pin: 1.0.0.1790000000.aaaaaaaaa\n");
+    let (entries, coverage) = watcher.check_packages(&["openxcom"], &overrides);
+    assert!(entries.is_empty(), "{entries:?}");
+    assert!(
+        coverage
+            .notes
+            .iter()
+            .any(|note| note.override_applied == OverrideKind::Pin),
+        "{:?}",
+        coverage.notes
+    );
+}
+
+#[test]
+fn git_snapshot_track_registry_partition_still_applies() {
+    // A registry track selects only that collector: the
+    // snapshot candidate is dropped and noted, never queued
+    // around the operator's track.
+    let http = git_snapshot_http(
+        OPENXCOM_SERVICE,
+        OPENXCOM_HEAD_URL,
+        &github_head(
+            "4a4bae5fa0000000000000000000000000000000",
+            "2026-09-28T12:00:00Z",
+        ),
+    );
+    let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+    let watcher = watcher_with_http(http, live());
+    let overrides =
+        overrides_for("package_overrides:\n  openxcom:\n    track:\n      registry: crates\n");
+    let (entries, coverage) = watcher.check_packages(&["openxcom"], &overrides);
+    assert!(entries.is_empty(), "{entries:?}");
+    assert!(
+        coverage.notes.iter().any(|note| {
+            note.override_applied == OverrideKind::Track && note.reason.contains("git-snapshot")
+        }),
+        "{:?}",
+        coverage.notes
+    );
+}
+
+#[test]
+fn git_snapshot_set_version_must_run_with_service() {
+    // No set_version, or one the worker's service-run mode
+    // does not select, can never land the generated version
+    // in the spec: rejected with a note, never queued. A
+    // localonly service with a manual set_version queues:
+    // precommit selects both.
+    let head = github_head(
+        "4a4bae5fa0000000000000000000000000000000",
+        "2026-09-28T12:00:00Z",
+    );
+    for (service, queues) in [
+        (
+            OPENXCOM_SERVICE.replace("  <service name=\"set_version\" mode=\"manual\"/>\n", ""),
+            false,
+        ),
+        (
+            OPENXCOM_SERVICE.replace(
+                "<service name=\"set_version\" mode=\"manual\"/>",
+                "<service name=\"set_version\" mode=\"localonly\"/>",
+            ),
+            false,
+        ),
+        (
+            OPENXCOM_SERVICE.replace(
+                "<service name=\"tar_scm\" mode=\"manual\">",
+                "<service name=\"tar_scm\" mode=\"localonly\">",
+            ),
+            true,
+        ),
+    ] {
+        let http = git_snapshot_http(&service, OPENXCOM_HEAD_URL, &head);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let (entries, coverage) = watcher.check_packages(&["openxcom"], &[]);
+        if queues {
+            assert_eq!(entries.len(), 1, "notes: {:?}", coverage.notes);
+            assert_eq!(entries[0].source, "git-snapshot");
+        } else {
+            assert!(entries.is_empty(), "{entries:?}");
+            assert!(
+                coverage
+                    .notes
+                    .iter()
+                    .any(|note| note.reason.contains("set_version")),
+                "{:?}",
+                coverage.notes
+            );
+        }
+    }
+}
+
+#[test]
+fn git_snapshot_future_head_fails_closed_with_note() {
+    // A future-dated HEAD epoch would poison version
+    // ordering for every later real snapshot.
+    let http = git_snapshot_http(
+        OPENXCOM_SERVICE,
+        OPENXCOM_HEAD_URL,
+        &github_head(
+            "4a4bae5fa0000000000000000000000000000000",
+            "2099-01-01T00:00:00Z",
+        ),
+    );
+    let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+    let watcher = watcher_with_http(http, live());
+    let (entries, coverage) = watcher.check_packages(&["openxcom"], &[]);
+    assert!(entries.is_empty(), "{entries:?}");
+    assert!(
+        coverage
+            .notes
+            .iter()
+            .any(|note| note.reason.contains("future")),
+        "{:?}",
+        coverage.notes
+    );
+}
+
+#[test]
+fn git_snapshot_older_head_notes_predates() {
+    let http = git_snapshot_http(
+        OPENXCOM_SERVICE,
+        OPENXCOM_HEAD_URL,
+        &github_head(
+            "4a4bae5fa0000000000000000000000000000000",
+            "2026-06-01T12:00:00Z",
+        ),
+    );
+    let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+    let watcher = watcher_with_http(http, live());
+    let (entries, coverage) = watcher.check_packages(&["openxcom"], &[]);
+    assert!(entries.is_empty(), "{entries:?}");
+    assert!(
+        coverage
+            .notes
+            .iter()
+            .any(|note| note.reason.contains("predates the packaged snapshot")),
+        "{:?}",
+        coverage.notes
+    );
+}
+
+#[test]
+fn git_snapshot_newer_real_release_not_masked() {
+    // Repology reports a real 2.0, newer than the next
+    // 1.0.0 snapshot: the snapshot stands down with a note
+    // and the real release queues instead.
+    let http = source0_http(
+        "openxcom",
+        "2.0",
+        "Name: openxcom\nVersion: 1.0.0.1780693619.630130c5c\nURL: https://github.com/OpenXcom/OpenXcom\nSource0: openxcom-1.0.0.1780693619.630130c5c.tar.xz\n",
+    )
+    .with(
+        "https://api.opensuse.org/source/openSUSE:Factory/openxcom/_service",
+        OPENXCOM_SERVICE,
+    )
+    .with(
+        OPENXCOM_HEAD_URL,
+        &github_head(
+            "4a4bae5fa0000000000000000000000000000000",
+            "2026-09-28T12:00:00Z",
+        ),
+    );
+    let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+    let watcher = watcher_with_http(http, live());
+    let (entries, coverage) = watcher.check_packages(&["openxcom"], &[]);
+    assert_eq!(entries.len(), 1, "notes: {:?}", coverage.notes);
+    assert_eq!(entries[0].upstream_version, "2.0");
+    assert_eq!(
+        coverage
+            .notes
+            .iter()
+            .filter(|note| note.reason.contains("suppressed by newer candidate 2.0"))
+            .count(),
+        1,
+        "{:?}",
+        coverage.notes
+    );
+}
+
+#[test]
+fn git_snapshot_suppression_note_survives_confirmation_fallback() {
+    let http = FakeHttpClient::new()
+        .with(
+            "https://repology.org/api/v1/project/openxcom",
+            r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}]"#,
+        )
+        .with(
+            "https://release-monitoring.org/api/v2/projects/?name=openxcom&items_per_page=250",
+            r#"{"items": []}"#,
+        )
+        .with(
+            "https://distrowatch.com/table.php?distribution=opensuse",
+            "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+        )
+        .with(
+            "https://api.opensuse.org/source/openSUSE:Factory/openxcom/openxcom.spec",
+            "Name: openxcom\nVersion: 1.0.0.1780693619.630130c5c\nURL: https://github.com/OpenXcom/OpenXcom\nSource0: openxcom-1.0.0.1780693619.630130c5c.tar.xz\n",
+        )
+        .with(
+            "https://api.opensuse.org/source/openSUSE:Factory/openxcom/_service",
+            OPENXCOM_SERVICE,
+        )
+        .with(
+            OPENXCOM_HEAD_URL,
+            &github_head(
+                "4a4bae5fa0000000000000000000000000000000",
+                "2026-09-28T12:00:00Z",
+            ),
+        )
+        .with(
+            "https://api.github.com/repos/OpenXcom/OpenXcom/releases?per_page=100",
+            "[]",
+        );
+    let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+    let watcher = watcher_with_http(http, live());
+    let (entries, coverage) = watcher.check_packages(&["openxcom"], &[]);
+    assert!(entries.is_empty(), "{entries:?}");
+    assert_eq!(
+        coverage
+            .notes
+            .iter()
+            .filter(|note| note.reason.contains("suppressed by newer candidate 2.0"))
+            .count(),
+        1,
+        "{:?}",
+        coverage.notes
+    );
+}
+
+#[test]
+fn non_snapshot_local_source0_skips_service_read() {
+    // Resolved forge, local Source0, shipped version not
+    // snapshot-shaped: no _service read, so its failure
+    // cannot fail the check and no snapshot source lists.
+    let http = source0_http(
+        "foo",
+        "2.0",
+        "Name: foo\nVersion: 1.0\nURL: https://github.com/owner/foo\nSource0: foo-1.0.tar.gz\n",
+    )
+    .with_status(
+        "https://api.opensuse.org/source/openSUSE:Factory/foo/_service",
+        500,
+        "",
+    );
+    let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+    let watcher = watcher_with_http(http, live());
+    let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+    assert_eq!(entries.len(), 1, "notes: {:?}", coverage.notes);
+    assert_eq!(entries[0].upstream_version, "2.0");
+    assert!(
+        !coverage.packages[0]
+            .sources
+            .iter()
+            .any(|(name, _)| name == "git-snapshot"),
+        "{:?}",
+        coverage.packages[0].sources
     );
 }
 

@@ -4,8 +4,17 @@
 //! Queue scope is ownership, never the update watch list:
 //! OBS incoming-request buckets, bucket comments, and
 //! unread notifications per credentialled instance, plus
-//! the GitHub identity queue and configured org/repo
-//! queues per host. Every new finding escalates to the
+//! the GitHub involvement queue (changes-requested,
+//! review-requested, assigned, mentioned, commented,
+//! reviewed — involved only while recent and active
+//! past the login's own last comment or review, with
+//! the reasons named), configured owners' unassigned
+//! queues, and configured tracking repos' unassigned
+//! queues per host. Self-authored items and items
+//! assigned to someone else never queue, on either
+//! forge; stored escalations the current poll no
+//! longer sees purge as terminal. Every new finding
+//! escalates to the
 //! human in the UI with a summary and proposed action;
 //! the poll accepts, declines, comments, marks read,
 //! merges, and reviews nothing. A rejected credential is
@@ -121,9 +130,11 @@ pub struct IncomingEscalation {
     /// until delivery confirms, so a disabled webhook or a
     /// restart defers the telling instead of dropping it.
     pub notified: bool,
-    /// Audit evidence (`trust.incoming: audit`): kind,
-    /// instance, author, proposed action, and the
-    /// escalate-only authority basis. Empty in human mode.
+    /// Finding evidence: an involved GitHub row's
+    /// reasons and activity stamps, plus, under
+    /// `trust.incoming: audit`, kind, instance, author,
+    /// proposed action, and the escalate-only authority
+    /// basis.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<String>,
 }
@@ -352,6 +363,7 @@ pub trait GitHubQueueSource {
         orgs: &[String],
         repos: &[String],
         seen: &dyn Fn(&crate::sources::github::GitHubQueueItem) -> bool,
+        stored: &dyn Fn(&crate::sources::github::GitHubQueueItem) -> bool,
     ) -> Result<crate::sources::github::GitHubQueueRead, crate::sources::SourceError>;
 }
 
@@ -361,8 +373,9 @@ impl GitHubQueueSource for GitHubSource<'_> {
         orgs: &[String],
         repos: &[String],
         seen: &dyn Fn(&crate::sources::github::GitHubQueueItem) -> bool,
+        stored: &dyn Fn(&crate::sources::github::GitHubQueueItem) -> bool,
     ) -> Result<crate::sources::github::GitHubQueueRead, crate::sources::SourceError> {
-        GitHubSource::queue_items(self, orgs, repos, seen)
+        GitHubSource::queue_items(self, orgs, repos, seen, stored)
     }
 }
 
@@ -674,16 +687,51 @@ pub fn poll_incoming_on(
             continue;
         }
         report.arms_scanned += 1;
-        if poll_github_arm(queue, arm, now_unix, &mut budget, &mut report) {
+        let sole_arm_for_host = github_arms
+            .iter()
+            .filter(|other| other.host == arm.host)
+            .count()
+            == 1;
+        if poll_github_arm(
+            queue,
+            arm,
+            now_unix,
+            &mut budget,
+            &mut report,
+            sole_arm_for_host,
+        ) {
             stopped_github_hosts.push(arm.host.as_str());
         }
     }
     // Read failures are partial-coverage warnings, not
     // just log lines: the banner names what was not read.
-    for (arm, error) in &report.errors {
-        report
-            .warnings
-            .push(format!("incoming queue read failed ({arm}): {error}"));
+    // Identical errors collapse to one line naming the
+    // arms, never one line per arm.
+    {
+        let mut by_error: Vec<(&str, Vec<String>)> = Vec::new();
+        for (arm, error) in &report.errors {
+            match by_error.iter_mut().find(|(known, _)| *known == error) {
+                Some((_, arms)) => {
+                    if !arms.contains(arm) {
+                        arms.push(arm.clone());
+                    }
+                }
+                None => by_error.push((error.as_str(), vec![arm.clone()])),
+            }
+        }
+        for (error, arms) in by_error {
+            if arms.len() == 1 {
+                report
+                    .warnings
+                    .push(format!("incoming queue read failed ({}): {error}", arms[0]));
+            } else {
+                report.warnings.push(format!(
+                    "incoming queue read failed ({} arms: {}): {error}",
+                    arms.len(),
+                    crate::discovery::warning_examples(&arms, 3)
+                ));
+            }
+        }
     }
     if report.auth_failed {
         report.warnings.push(
@@ -706,6 +754,19 @@ pub fn poll_incoming_on(
         report.warnings.push(format!(
             "incoming queue comment checks pending: {pending_checks} request(s) still owe a comment read; their comments escalate on later polls"
         ));
+    }
+    // Exact repeats carry no second fact: the banner
+    // shows each distinct warning once.
+    {
+        let mut seen: Vec<String> = Vec::new();
+        report.warnings.retain(|warning| {
+            if seen.contains(warning) {
+                false
+            } else {
+                seen.push(warning.clone());
+                true
+            }
+        });
     }
     {
         let state = queue.incoming_poll_state_mut();
@@ -761,8 +822,17 @@ fn stamp_poll_health(
 /// here, so no kind escalates without the evidence the
 /// trust table promises.
 fn attach_audit_evidence(audit: bool, escalation: &mut IncomingEscalation) {
-    if audit && escalation.evidence.is_empty() {
-        escalation.evidence = vec![
+    // Appends past any evidence the finding already
+    // carries (an involved row's reasons and activity
+    // stamps), never replacing it; the authority line
+    // guards a second attach.
+    if audit
+        && !escalation
+            .evidence
+            .iter()
+            .any(|line| line.starts_with("authority: incoming poll"))
+    {
+        escalation.evidence.extend([
             format!("kind: {}", escalation.kind),
             format!(
                 "instance: {} ({})",
@@ -771,7 +841,7 @@ fn attach_audit_evidence(audit: bool, escalation: &mut IncomingEscalation) {
             format!("author: {}", escalation.author),
             format!("proposed action: {}", escalation.proposed_action),
             "authority: incoming poll is escalate-only; no forge act taken".to_string(),
-        ];
+        ]);
     }
 }
 
@@ -807,11 +877,9 @@ fn record_escalation(
 }
 
 /// The dedupe key one GitHub queue item escalates under:
-/// kind, identity, and the activity stamp it escalated at.
-/// The org-queue kind carries the stamp too, even though
-/// an org row itself escalates once: the stamp is what
-/// lets a later authored row at the same activity read as
-/// the same finding while new activity still escalates.
+/// kind, identity, and the activity stamp it escalated
+/// at. Watermark matching ignores the stamp: new
+/// activity alone never re-escalates an item.
 fn github_item_key(host: &str, item: &crate::sources::github::GitHubQueueItem) -> String {
     format!(
         "{host}|github:{}:{}#{}:{}",
@@ -824,12 +892,19 @@ fn github_item_key(host: &str, item: &crate::sources::github::GitHubQueueItem) -
 
 fn github_kind_strength_of(kind: &str) -> Option<u8> {
     use crate::sources::github::GitHubQueueKind;
+    // Stored keys from the removed authored kind parse at
+    // the weakest strength, so a stronger relation on the
+    // same item still escalates and a weaker one does not.
+    if kind == "github-authored" {
+        return Some(0);
+    }
     [
         GitHubQueueKind::ChangesRequested,
         GitHubQueueKind::ReviewRequested,
         GitHubQueueKind::Assigned,
-        GitHubQueueKind::Authored,
+        GitHubQueueKind::Involved,
         GitHubQueueKind::OrgQueue,
+        GitHubQueueKind::Tracking,
     ]
     .into_iter()
     .find(|candidate| candidate.as_str() == kind)
@@ -837,24 +912,15 @@ fn github_kind_strength_of(kind: &str) -> Option<u8> {
 }
 
 /// True when the watermark already holds this item at a
-/// relation no weaker than this row's: the exact key, any
-/// kind's key for an org-queue row (org rows escalate
-/// once, whatever relation named the item first), or a
-/// stronger-or-equal relation escalated at the same or
-/// newer activity — an own item the org queue escalated
-/// while the identity query failed does not escalate
-/// again as authored, and an assigned item does not
-/// escalate again as authored. A genuinely stronger
-/// relation, or any relation at new activity, is a new
-/// finding. A legacy org key carries no activity stamp,
-/// so it cannot prove new activity and suppresses the
-/// weak relations outright rather than duplicating.
+/// relation no weaker than this row's, whatever activity
+/// stamp either carries: the same item escalates once
+/// per relation strength, and only a genuinely stronger
+/// relation is a new finding.
 fn github_item_seen(
     seen_keys: &std::collections::HashSet<String>,
     host: &str,
     item: &crate::sources::github::GitHubQueueItem,
 ) -> bool {
-    use crate::sources::github::GitHubQueueKind;
     if seen_keys.contains(&github_item_key(host, item)) {
         return true;
     }
@@ -876,23 +942,64 @@ fn github_item_seen(
         if repo != item.repo {
             return false;
         }
-        let (number, activity) = match number_activity.split_once(':') {
-            Some((number, activity)) => (number, Some(activity)),
-            None => (number_activity, None),
-        };
-        if number.parse::<u64>().ok() != Some(item.number) {
-            return false;
-        }
-        if item.kind == GitHubQueueKind::OrgQueue {
-            return true;
-        }
-        seen_strength >= strength
-            && activity.is_none_or(|activity| activity >= item.updated_at.as_str())
+        let number = number_activity.split(':').next().unwrap_or_default();
+        number.parse::<u64>().ok() == Some(item.number) && seen_strength >= strength
     })
 }
 
+/// Drop stored GitHub escalations that are not
+/// needs-action, and collapse duplicates of one item to
+/// its strongest relation (newest on a tie). Seen keys
+/// stay: the watermark keeps pruned items from
+/// escalating again.
+fn prune_github_escalations(state: &mut IncomingPollState, host: &str, login: &str) {
+    state.escalations.retain(|escalation| {
+        // The legacy authored kind prunes only on the
+        // host whose poll is running: another host's
+        // stored rows are that host's poll to retire,
+        // never this one's.
+        if escalation.kind == "github-authored" && escalation.instance == host {
+            return false;
+        }
+        !(escalation.instance == host
+            && escalation.reference.starts_with("github:")
+            && escalation.kind != "github-changes-requested"
+            && escalation.author.eq_ignore_ascii_case(login))
+    });
+    let mut winners: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
+    for (index, escalation) in state.escalations.iter().enumerate() {
+        if !escalation.reference.starts_with("github:") {
+            continue;
+        }
+        let key = (escalation.instance.clone(), escalation.reference.clone());
+        let replace = match winners.get(&key) {
+            None => true,
+            Some(&kept) => {
+                let kept = &state.escalations[kept];
+                let strength = github_kind_strength_of(&escalation.kind).unwrap_or(0);
+                let kept_strength = github_kind_strength_of(&kept.kind).unwrap_or(0);
+                strength > kept_strength
+                    || (strength == kept_strength
+                        && escalation.first_seen_unix > kept.first_seen_unix)
+            }
+        };
+        if replace {
+            winners.insert(key, index);
+        }
+    }
+    let keep: std::collections::HashSet<usize> = winners.values().copied().collect();
+    let mut index = 0;
+    state.escalations.retain(|escalation| {
+        let current = index;
+        index += 1;
+        !escalation.reference.starts_with("github:") || keep.contains(&current)
+    });
+}
+
 /// One GitHub arm's poll. A failed query keeps the items
-/// other queries read and names itself in the warnings;
+/// other queries read and names itself in the warnings
+/// (failures sharing an error collapse to one line);
 /// an auth rejection latches and stops the poll, a rate
 /// limit or refusal pauses this host (the return value).
 /// Already-seen items page past inside the read, so the
@@ -903,6 +1010,7 @@ fn poll_github_arm(
     now_unix: u64,
     budget: &mut usize,
     report: &mut IncomingPollReport,
+    sole_arm_for_host: bool,
 ) -> bool {
     use crate::sources::SourceError;
     use crate::sources::github::GitHubQueueKind;
@@ -915,7 +1023,26 @@ fn poll_github_arm(
     let host = arm.host.clone();
     let seen =
         |item: &crate::sources::github::GitHubQueueItem| github_item_seen(&seen_keys, &host, item);
-    let read = match arm.source.queue_items(&arm.orgs, &arm.repos, &seen) {
+    // Items with a stored escalation on this host: the
+    // read activity-checks a stored involved row before
+    // it presents, so an answered item's row purges
+    // this poll instead of standing while open.
+    let stored_refs: std::collections::HashSet<String> = queue
+        .incoming_poll_state()
+        .escalations
+        .iter()
+        .filter(|escalation| {
+            escalation.instance == arm.host && escalation.kind.starts_with("github-")
+        })
+        .map(|escalation| escalation.reference.clone())
+        .collect();
+    let stored = |item: &crate::sources::github::GitHubQueueItem| {
+        stored_refs.contains(&format!("github:{}#{}", item.repo, item.number))
+    };
+    let read = match arm
+        .source
+        .queue_items(&arm.orgs, &arm.repos, &seen, &stored)
+    {
         Ok(read) => read,
         Err(error) => {
             // The identity read itself failed: nothing was
@@ -948,7 +1075,14 @@ fn poll_github_arm(
             return stop_host;
         }
     };
+    prune_github_escalations(queue.incoming_poll_state_mut(), &arm.host, &read.login);
     let mut stop_host = false;
+    // Failed searches collapse by underlying error, like
+    // truncated searches by reason: many configured
+    // owners failing the same way is one banner line with
+    // a query count and examples, not one line per query.
+    // A single failure keeps naming its query.
+    let mut failures_by_error: Vec<(String, Vec<String>)> = Vec::new();
     for (query, error) in &read.failures {
         match error {
             SourceError::AuthRejected(_) => {
@@ -971,30 +1105,107 @@ fn poll_github_arm(
             }
             _ => {}
         }
-        report.errors.push((
-            format!("github:{}", arm.host),
-            format!("queue search {query}: {error}"),
-        ));
+        let error = error.to_string();
+        match failures_by_error
+            .iter_mut()
+            .find(|(known, _)| *known == error)
+        {
+            Some((_, queries)) => {
+                if !queries.contains(query) {
+                    queries.push(query.clone());
+                }
+            }
+            None => failures_by_error.push((error, vec![query.clone()])),
+        }
     }
-    for (query, truncation) in &read.truncated {
+    for (error, queries) in failures_by_error {
+        let named = if queries.len() == 1 {
+            format!("queue search {}: {error}", queries[0])
+        } else {
+            format!(
+                "queue search ({} queries: {}): {error}",
+                queries.len(),
+                crate::discovery::warning_examples(&queries, 2)
+            )
+        };
+        report.errors.push((format!("github:{}", arm.host), named));
+    }
+    {
+        // Truncated searches collapse by reason: many
+        // configured owners truncating the same way is one
+        // banner line with a query count and examples, not
+        // one line per query. The unseen cap is routine
+        // draining, so it must never fill the banner.
         use crate::sources::github::GitHubQueueTruncation;
-        // Only the unseen cap drains: seen items page past
-        // it on later polls. Past the search window nothing
-        // drains while the queue stays over the window, and
-        // an incomplete index promises nothing either.
-        report.warnings.push(match truncation {
-            GitHubQueueTruncation::UnseenCap => format!(
-                "GitHub queue search truncated ({query}): unseen items past this poll's cap escalate on later polls as seen items page past"
-            ),
-            GitHubQueueTruncation::SearchWindow => format!(
-                "GitHub queue search truncated ({query}): unseen items past the search window do not escalate while the queue stays over the window"
-            ),
-            GitHubQueueTruncation::Incomplete => format!(
-                "GitHub queue search truncated ({query}): the search index was incomplete or a row could not be named, so unseen items may be missing from this poll"
-            ),
-        });
+        let mut by_reason: Vec<(GitHubQueueTruncation, Vec<String>)> = Vec::new();
+        for (query, truncation) in &read.truncated {
+            match by_reason.iter_mut().find(|(known, _)| known == truncation) {
+                Some((_, queries)) => queries.push(query.clone()),
+                None => by_reason.push((*truncation, vec![query.clone()])),
+            }
+        }
+        for (truncation, queries) in by_reason {
+            // Only the unseen cap drains: seen items page
+            // past it on later polls. Past the search
+            // window nothing drains while the queue stays
+            // over the window, and an incomplete index
+            // promises nothing either.
+            let reason = match truncation {
+                GitHubQueueTruncation::UnseenCap => {
+                    "unseen items past this poll's cap escalate on later polls as seen items page past"
+                }
+                GitHubQueueTruncation::SearchWindow => {
+                    "unseen items past the search window do not escalate while the queue stays over the window"
+                }
+                GitHubQueueTruncation::Incomplete => {
+                    "the search index was incomplete or a row could not be named, so unseen items may be missing from this poll"
+                }
+                GitHubQueueTruncation::ActivityBudget => {
+                    "the involvement activity budget ran out, so unchecked involved items wait for a later poll"
+                }
+            };
+            if queries.len() == 1 {
+                report.warnings.push(format!(
+                    "GitHub queue search truncated ({}): {reason}",
+                    queries[0]
+                ));
+            } else {
+                report.warnings.push(format!(
+                    "GitHub queue search truncated ({} queries: {}): {reason}",
+                    queries.len(),
+                    crate::discovery::warning_examples(&queries, 2)
+                ));
+            }
+        }
     }
     for item in &read.items {
+        // Self-authored items are not needs-action,
+        // whatever the read returned; changes-requested
+        // on an own pull request is.
+        if item.kind != GitHubQueueKind::ChangesRequested
+            && item.author.eq_ignore_ascii_case(&read.login)
+        {
+            continue;
+        }
+        // Assigned to someone else never queues, whatever
+        // the read returned; org/tracking rows are the
+        // unassigned queue only.
+        let assigned_to_login = item
+            .assignees
+            .iter()
+            .any(|assignee| assignee.eq_ignore_ascii_case(&read.login));
+        match item.kind {
+            GitHubQueueKind::OrgQueue | GitHubQueueKind::Tracking => {
+                if !item.assignees.is_empty() {
+                    continue;
+                }
+            }
+            _ => {
+                if !item.assignees.is_empty() && !assigned_to_login {
+                    continue;
+                }
+            }
+        }
         // The read pages past seen items, but the record
         // path judges again against the live watermark: a
         // weaker relation the read still returned (a second
@@ -1009,21 +1220,45 @@ fn poll_github_arm(
         } else {
             "issue"
         };
+        // An involved finding names its reasons and
+        // the activity evidence, never a generic
+        // "involves you".
+        let involved_relation;
         let relation = match item.kind {
             GitHubQueueKind::ChangesRequested => "has changes requested",
-            GitHubQueueKind::Authored => "is open and yours",
             GitHubQueueKind::ReviewRequested => "asks for your review",
             GitHubQueueKind::Assigned => "is assigned to you",
-            GitHubQueueKind::OrgQueue => "is open in a watched org/repo queue",
+            GitHubQueueKind::Involved => {
+                involved_relation = if item.involvement.is_empty() {
+                    "involves you".to_string()
+                } else {
+                    let reasons = item
+                        .involvement
+                        .iter()
+                        .map(|reason| reason.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let evidence = item.involvement_evidence.join("; ");
+                    if evidence.is_empty() {
+                        format!("involves you ({reasons})")
+                    } else {
+                        format!("involves you ({reasons}; {evidence})")
+                    }
+                };
+                &involved_relation
+            }
+            GitHubQueueKind::OrgQueue => "is open and unassigned in a watched owner queue",
+            GitHubQueueKind::Tracking => "is open and unassigned in a tracking repo",
         };
         let proposed_action = match item.kind {
             GitHubQueueKind::ChangesRequested => {
                 "address the requested changes or reply on the pull request"
             }
-            GitHubQueueKind::Authored => "triage it: update, close, or leave it waiting",
             GitHubQueueKind::ReviewRequested => "review it or decline the review request",
             GitHubQueueKind::Assigned => "triage it or unassign yourself",
+            GitHubQueueKind::Involved => "read it and reply or act on it",
             GitHubQueueKind::OrgQueue => "triage it or leave it to its author",
+            GitHubQueueKind::Tracking => "triage it: assign it, label it, or close it",
         };
         let draft = if item.draft { " (draft)" } else { "" };
         let recorded = record_escalation(
@@ -1045,7 +1280,7 @@ fn poll_github_arm(
                 first_seen_unix: now_unix,
                 external_url: item.html_url.clone(),
                 notified: false,
-                evidence: Vec::new(),
+                evidence: item.involvement_evidence.clone(),
             },
             budget,
             report,
@@ -1053,6 +1288,53 @@ fn poll_github_arm(
         if recorded {
             seen_keys.insert(key);
         }
+    }
+    // A relation that strengthened this poll replaces its
+    // weaker stored row now, not at the next poll's
+    // prune: one item lists once, at its strongest
+    // relation.
+    prune_github_escalations(queue.incoming_poll_state_mut(), &arm.host, &read.login);
+    // Terminal purge: a stored GitHub escalation this
+    // poll's complete read no longer presents — or
+    // presents only under a weaker relation than the
+    // stored row's — is merged, closed, approved past
+    // its ask, assigned to someone else, answered, or
+    // otherwise no longer needs-action at that strength:
+    // it leaves the queue now, not at retention. A
+    // failed or truncated query proves no absence, and
+    // a second arm for the host may present what this
+    // one did not, so either retains. Seen keys stay: a
+    // purged item that reopens under the same relation
+    // does not re-escalate; a stronger relation still
+    // does.
+    if sole_arm_for_host && read.failures.is_empty() && read.truncated.is_empty() {
+        // Every relation the read presented, seen or
+        // unseen, at its strongest: rows the read
+        // filtered out (self-authored, assigned to
+        // someone else, stale or answered involvement)
+        // never present, so a stored row that became
+        // any of those purges with the terminal, and a
+        // relation that weakened purges its stale
+        // stronger row the same way.
+        let mut present: std::collections::HashMap<String, u8> = std::collections::HashMap::new();
+        for (repo, number, kind) in &read.present {
+            let strength = present
+                .entry(format!("github:{repo}#{number}"))
+                .or_insert(kind.strength());
+            *strength = (*strength).max(kind.strength());
+        }
+        queue
+            .incoming_poll_state_mut()
+            .escalations
+            .retain(|escalation| {
+                if escalation.instance != arm.host || !escalation.kind.starts_with("github-") {
+                    return true;
+                }
+                let stored = github_kind_strength_of(&escalation.kind).unwrap_or(0);
+                present
+                    .get(&escalation.reference)
+                    .is_some_and(|presented| *presented >= stored)
+            });
     }
     stop_host
 }
@@ -1105,8 +1387,59 @@ fn poll_arm(
     // list must not escalate again from its unread
     // notification in the same poll.
     let mut fetched_comments: Vec<(u64, String, String)> = Vec::new();
+    // Self-authored stored rows purge every poll: an
+    // incoming/review-requested SR the acting login
+    // created asks the login to review their own work,
+    // and a notification of the login's own action needs
+    // no decision. Comments by others on an own SR and
+    // the own-declined bucket stay: those ask for action.
+    {
+        let instance_url = canonical_instance_url(&arm.url);
+        queue
+            .incoming_poll_state_mut()
+            .escalations
+            .retain(|escalation| {
+                !(canonical_instance_url(&escalation.instance_url) == instance_url
+                    && escalation.author.eq_ignore_ascii_case(&arm.login)
+                    && matches!(
+                        escalation.kind.as_str(),
+                        "incoming" | "review-requested" | "notification"
+                    ))
+            });
+    }
     match arm.source.incoming_requests(&arm.login) {
         Ok(queue_read) => {
+            // Terminal purge: a stored bucket escalation
+            // whose request no bucket lists any more is
+            // accepted, superseded, revoked, or decided —
+            // it leaves the queue this poll. Comment and
+            // notification findings purge on their
+            // terminal state-change notification instead:
+            // a comment on a request outside the buckets
+            // is still a finding.
+            {
+                let instance_url = canonical_instance_url(&arm.url);
+                let present: std::collections::HashSet<u64> = queue_read
+                    .declined
+                    .iter()
+                    .chain(queue_read.incoming.iter())
+                    .chain(queue_read.reviews.iter())
+                    .map(|request| request.id)
+                    .collect();
+                queue
+                    .incoming_poll_state_mut()
+                    .escalations
+                    .retain(|escalation| {
+                        !(canonical_instance_url(&escalation.instance_url) == instance_url
+                            && matches!(
+                                escalation.kind.as_str(),
+                                "own-declined" | "incoming" | "review-requested"
+                            )
+                            && escalation
+                                .request_id
+                                .is_some_and(|id| !present.contains(&id)))
+                    });
+            }
             for (kind, requests) in [
                 ("own-declined", &queue_read.declined),
                 ("incoming", &queue_read.incoming),
@@ -1362,6 +1695,26 @@ fn escalate_bucket_request(
     if let Some(identity) = &decline
         && state.seen(identity)
     {
+        let check = PendingCommentCheck {
+            instance: arm.alias.clone(),
+            instance_url: instance_url.clone(),
+            request_id: request.id,
+            attempts: 0,
+        };
+        if state.comment_check_fits(&check) {
+            state.mark_seen(key);
+            state.queue_comment_check(check);
+        } else {
+            report.note_deferred(key);
+        }
+        return;
+    }
+    // Self-authored incoming/review-requested SRs never
+    // escalate: the maintainer decision they await is
+    // the acting login's own review of their own work.
+    // The comment check is still owed — a comment by
+    // someone else on the own SR is a finding.
+    if kind != "own-declined" && request.creator.eq_ignore_ascii_case(&arm.login) {
         let check = PendingCommentCheck {
             instance: arm.alias.clone(),
             instance_url: instance_url.clone(),
@@ -1722,6 +2075,39 @@ fn escalate_notification(
     let key = format!("{instance_url}|notification:{}", notification.id);
     let audit = queue.trust().incoming == crate::config::TrustMode::Audit;
     let state = queue.incoming_poll_state_mut();
+    // The terminal purge runs before the seen return:
+    // an accepted/superseded/revoked notification
+    // purges every finding for its request, own-declined
+    // included, even when the notification was already
+    // seen in an earlier poll, and a decline supersedes
+    // the incoming/review-requested row the same way
+    // (the own-declined bucket row is the finding that
+    // stays).
+    if notification.event_type == "request_statechange"
+        && let Some(request_id) = notification.request_number
+        && matches!(
+            notification.state.as_deref(),
+            Some("accepted" | "superseded" | "revoked" | "declined")
+        )
+    {
+        let declined = notification.state.as_deref() == Some("declined");
+        state.escalations.retain(|escalation| {
+            !(canonical_instance_url(&escalation.instance_url) == instance_url
+                && escalation.request_id == Some(request_id)
+                && if declined {
+                    matches!(escalation.kind.as_str(), "incoming" | "review-requested")
+                } else {
+                    matches!(
+                        escalation.kind.as_str(),
+                        "incoming"
+                            | "review-requested"
+                            | "comment"
+                            | "notification"
+                            | "own-declined"
+                    )
+                })
+        });
+    }
     if state.seen(&key) {
         return;
     }
@@ -2611,9 +2997,17 @@ mod tests {
             &self,
             _orgs: &[String],
             _repos: &[String],
-            _seen: &dyn Fn(&crate::sources::github::GitHubQueueItem) -> bool,
+            seen: &dyn Fn(&crate::sources::github::GitHubQueueItem) -> bool,
+            _stored: &dyn Fn(&crate::sources::github::GitHubQueueItem) -> bool,
         ) -> Result<crate::sources::github::GitHubQueueRead, crate::sources::SourceError> {
             *self.calls.borrow_mut() += 1;
+            // The fixture items are the presented set
+            // unless the fixture names its own present
+            // rows (a seen row that presents without
+            // collecting, or one that stopped presenting).
+            for item in &self.read.items {
+                seen(item);
+            }
             if self.auth_fails {
                 Err(crate::sources::SourceError::AuthRejected(
                     "github token rejected".to_string(),
@@ -2627,7 +3021,15 @@ mod tests {
                     "github request forbidden".to_string(),
                 ))
             } else {
-                Ok(self.read.clone())
+                let mut read = self.read.clone();
+                if read.present.is_empty() {
+                    read.present = read
+                        .items
+                        .iter()
+                        .map(|item| (item.repo.clone(), item.number, item.kind))
+                        .collect();
+                }
+                Ok(read)
             }
         }
     }
@@ -2643,11 +3045,25 @@ mod tests {
             number,
             title: format!("item {number}"),
             author: "alice".to_string(),
+            assignees: Vec::new(),
             is_pull_request: true,
             draft: false,
             updated_at: "2026-12-30T10:00:00Z".to_string(),
             html_url: None,
+            involvement: Vec::new(),
+            involvement_evidence: Vec::new(),
         }
+    }
+
+    fn github_item_by(
+        kind: crate::sources::github::GitHubQueueKind,
+        repo: &str,
+        number: u64,
+        author: &str,
+    ) -> crate::sources::github::GitHubQueueItem {
+        let mut item = github_item(kind, repo, number);
+        item.author = author.to_string();
+        item
     }
 
     #[test]
@@ -2669,6 +3085,7 @@ mod tests {
                     github_item(GitHubQueueKind::ChangesRequested, "geckonia/freshcrab", 42),
                     issue,
                 ],
+                present: Vec::new(),
                 truncated: Vec::new(),
                 failures: Vec::new(),
             },
@@ -2779,6 +3196,7 @@ mod tests {
             read: GitHubQueueRead {
                 login: "alice".to_string(),
                 items: Vec::new(),
+                present: Vec::new(),
                 truncated: Vec::new(),
                 failures: Vec::new(),
             },
@@ -3060,7 +3478,13 @@ mod tests {
         let github = FakeGitHub {
             read: GitHubQueueRead {
                 login: "alice".to_string(),
-                items: vec![github_item(GitHubQueueKind::Authored, "alice/widgets", 3)],
+                items: vec![github_item_by(
+                    GitHubQueueKind::Assigned,
+                    "bob/widgets",
+                    3,
+                    "bob",
+                )],
+                present: Vec::new(),
                 truncated: Vec::new(),
                 failures: vec![(
                     "is:open org:gone-org".to_string(),
@@ -3094,10 +3518,16 @@ mod tests {
         let github = FakeGitHub {
             read: GitHubQueueRead {
                 login: "alice".to_string(),
-                items: vec![github_item(GitHubQueueKind::Authored, "alice/widgets", 3)],
+                items: vec![github_item_by(
+                    GitHubQueueKind::Assigned,
+                    "bob/widgets",
+                    3,
+                    "bob",
+                )],
+                present: Vec::new(),
                 truncated: Vec::new(),
                 failures: vec![(
-                    "is:pr is:open review-requested:alice".to_string(),
+                    "is:pr is:open review-requested:alice -author:alice".to_string(),
                     SourceError::AuthRejected("github token rejected".to_string()),
                 )],
             },
@@ -3121,7 +3551,138 @@ mod tests {
     }
 
     #[test]
-    fn github_org_row_seen_under_identity_kind_does_not_re_escalate() {
+    fn github_query_failures_collapse_by_error() {
+        use crate::sources::SourceError;
+        use crate::sources::github::{GitHubQueueKind, GitHubQueueRead};
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, _http) = open_queue();
+        // Three queries failing the same way are one
+        // banner line with a count and examples; a
+        // different error keeps its own line naming its
+        // query, and the item the other queries read
+        // still escalates.
+        let down = || SourceError::Down("github queue search failed".to_string());
+        let github = FakeGitHub {
+            read: GitHubQueueRead {
+                login: "alice".to_string(),
+                items: vec![github_item_by(
+                    GitHubQueueKind::Assigned,
+                    "bob/widgets",
+                    3,
+                    "bob",
+                )],
+                present: Vec::new(),
+                truncated: Vec::new(),
+                failures: vec![
+                    ("is:open org:one -author:alice".to_string(), down()),
+                    ("is:open org:two -author:alice".to_string(), down()),
+                    ("is:open org:three -author:alice".to_string(), down()),
+                    (
+                        "is:open repo:owner/widgets -author:alice".to_string(),
+                        SourceError::WrongResponse("bad response".to_string()),
+                    ),
+                ],
+            },
+            auth_fails: false,
+            rate_limited: false,
+            forbidden: false,
+            calls: RefCell::new(0),
+        };
+        let arm = GitHubIncomingArm {
+            host: "github.com".to_string(),
+            has_token: true,
+            orgs: Vec::new(),
+            repos: Vec::new(),
+            source: &github,
+        };
+        let report =
+            poll_incoming_on(&mut queue, &live(), &[], &[arm], 1_700_000_000).expect("poll runs");
+        assert_eq!(report.new_escalations.len(), 1, "{report:?}");
+        let warnings = &queue.incoming_poll_state().warnings;
+        let read_failed: Vec<_> = warnings
+            .iter()
+            .filter(|w| w.contains("incoming queue read failed"))
+            .collect();
+        assert_eq!(read_failed.len(), 2, "{warnings:?}");
+        assert!(
+            read_failed[0].contains(
+                "incoming queue read failed (github:github.com): \
+                 queue search (3 queries: is:open org:one \
+                 -author:alice, is:open org:two -author:alice \
+                 (+1 more)): source down: github queue search failed"
+            ),
+            "{}",
+            read_failed[0]
+        );
+        assert!(!read_failed[0].contains("org:three"), "{}", read_failed[0]);
+        assert!(
+            read_failed[1].contains(
+                "queue search is:open repo:owner/widgets \
+                 -author:alice: malformed forge response: bad response"
+            ),
+            "{}",
+            read_failed[1]
+        );
+    }
+
+    #[test]
+    fn github_read_failures_collapse_across_arms_by_error() {
+        use crate::sources::github::GitHubQueueRead;
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, _http) = open_queue();
+        // The same read error on two hosts is one banner
+        // line naming both arms, not one line per arm.
+        let limited = |calls| FakeGitHub {
+            read: GitHubQueueRead {
+                login: "alice".to_string(),
+                items: Vec::new(),
+                present: Vec::new(),
+                truncated: Vec::new(),
+                failures: Vec::new(),
+            },
+            auth_fails: false,
+            rate_limited: true,
+            forbidden: false,
+            calls: RefCell::new(calls),
+        };
+        let first = limited(0);
+        let second = limited(0);
+        let arms = [
+            GitHubIncomingArm {
+                host: "github.com".to_string(),
+                has_token: true,
+                orgs: Vec::new(),
+                repos: Vec::new(),
+                source: &first,
+            },
+            GitHubIncomingArm {
+                host: "ghe.example.com".to_string(),
+                has_token: true,
+                orgs: Vec::new(),
+                repos: Vec::new(),
+                source: &second,
+            },
+        ];
+        poll_incoming_on(&mut queue, &live(), &[], &arms, 1_700_000_000).expect("poll runs");
+        let warnings = &queue.incoming_poll_state().warnings;
+        let read_failed: Vec<_> = warnings
+            .iter()
+            .filter(|w| w.contains("incoming queue read failed"))
+            .collect();
+        assert_eq!(read_failed.len(), 1, "{warnings:?}");
+        assert!(
+            read_failed[0].contains(
+                "incoming queue read failed (2 arms: \
+                 github:github.com, github:ghe.example.com): \
+                 source down: github rate limit reached"
+            ),
+            "{}",
+            read_failed[0]
+        );
+    }
+
+    #[test]
+    fn github_org_row_seen_under_legacy_authored_does_not_re_escalate() {
         use crate::sources::github::GitHubQueueKind;
         let seen_keys: std::collections::HashSet<String> = [
             "github.com|github:github-authored:alice/widgets#3:2026-12-30T10:00:00Z".to_string(),
@@ -3132,11 +3693,15 @@ mod tests {
         assert!(github_item_seen(&seen_keys, "github.com", &org_row));
         let other = github_item(GitHubQueueKind::OrgQueue, "alice/widgets", 4);
         assert!(!github_item_seen(&seen_keys, "github.com", &other));
-        // A new activity stamp on the identity kind is a
-        // new finding, not seen.
-        let mut authored = github_item(GitHubQueueKind::Authored, "alice/widgets", 3);
-        authored.updated_at = "2026-12-30T11:00:00Z".to_string();
-        assert!(!github_item_seen(&seen_keys, "github.com", &authored));
+        // New activity alone re-escalates nothing; a
+        // stronger relation than the legacy authored key
+        // still escalates.
+        let mut org_new = org_row.clone();
+        org_new.updated_at = "2026-12-30T11:00:00Z".to_string();
+        assert!(github_item_seen(&seen_keys, "github.com", &org_new));
+        let mut assigned = github_item(GitHubQueueKind::Assigned, "alice/widgets", 3);
+        assigned.updated_at = "2026-12-30T11:00:00Z".to_string();
+        assert!(!github_item_seen(&seen_keys, "github.com", &assigned));
     }
 
     #[test]
@@ -3152,102 +3717,851 @@ mod tests {
         };
         let t1 = "2026-12-30T10:00:00Z";
         let t2 = "2026-12-30T11:00:00Z";
-        // The org key carries the activity it escalated at,
-        // so the same activity under the authored relation
-        // is the same finding, and new activity is not.
         assert_eq!(
             github_item_key("github.com", &at(GitHubQueueKind::OrgQueue, t1)),
             format!("github.com|github:github-org-queue:alice/widgets#3:{t1}")
         );
+        // Seen at one strength is seen at that strength or
+        // weaker whatever the activity stamp; only a
+        // stronger relation is a new finding.
         let org_seen = seen(&[&format!(
             "github.com|github:github-org-queue:alice/widgets#3:{t1}"
         )]);
         assert!(github_item_seen(
             &org_seen,
             "github.com",
-            &at(GitHubQueueKind::Authored, t1)
+            &at(GitHubQueueKind::OrgQueue, t2)
         ));
-        assert!(!github_item_seen(
-            &org_seen,
-            "github.com",
-            &at(GitHubQueueKind::Authored, t2)
-        ));
-        // A legacy org key carries no activity: it cannot
-        // prove new activity, so the authored relation
-        // stays suppressed rather than duplicating.
         let legacy = seen(&["github.com|github:github-org-queue:alice/widgets#3"]);
         assert!(github_item_seen(
             &legacy,
             "github.com",
-            &at(GitHubQueueKind::Authored, t2)
+            &at(GitHubQueueKind::OrgQueue, t2)
         ));
-        // A stronger relation after org/authored still
-        // escalates at the same activity.
         for kind in [
             GitHubQueueKind::ChangesRequested,
             GitHubQueueKind::ReviewRequested,
             GitHubQueueKind::Assigned,
         ] {
             assert!(
-                !github_item_seen(&org_seen, "github.com", &at(kind, t1)),
+                !github_item_seen(&org_seen, "github.com", &at(kind, t2)),
                 "{kind:?} after org"
             );
         }
+        // A legacy authored key is the weakest strength.
         let authored_seen = seen(&[&format!(
             "github.com|github:github-authored:alice/widgets#3:{t1}"
         )]);
+        assert!(github_item_seen(
+            &authored_seen,
+            "github.com",
+            &at(GitHubQueueKind::OrgQueue, t2)
+        ));
         for kind in [
             GitHubQueueKind::ChangesRequested,
             GitHubQueueKind::ReviewRequested,
             GitHubQueueKind::Assigned,
         ] {
             assert!(
-                !github_item_seen(&authored_seen, "github.com", &at(kind, t1)),
+                !github_item_seen(&authored_seen, "github.com", &at(kind, t2)),
                 "{kind:?} after authored"
             );
         }
-        // The converse duplicates nothing: a weaker or
-        // equal relation at the same activity is seen, a
-        // weaker relation at new activity is a new finding.
         let assigned_seen = seen(&[&format!(
             "github.com|github:github-assigned:alice/widgets#3:{t1}"
         )]);
-        assert!(github_item_seen(
-            &assigned_seen,
-            "github.com",
-            &at(GitHubQueueKind::Authored, t1)
-        ));
+        for kind in [GitHubQueueKind::OrgQueue, GitHubQueueKind::Assigned] {
+            assert!(
+                github_item_seen(&assigned_seen, "github.com", &at(kind, t2)),
+                "{kind:?} after assigned"
+            );
+        }
         assert!(!github_item_seen(
             &assigned_seen,
             "github.com",
-            &at(GitHubQueueKind::Authored, t2)
-        ));
-        assert!(!github_item_seen(
-            &assigned_seen,
-            "github.com",
-            &at(GitHubQueueKind::ReviewRequested, t1)
+            &at(GitHubQueueKind::ReviewRequested, t2)
         ));
         let review_seen = seen(&[&format!(
             "github.com|github:github-review-requested:alice/widgets#3:{t1}"
         )]);
-        assert!(github_item_seen(
+        for kind in [GitHubQueueKind::Assigned, GitHubQueueKind::ReviewRequested] {
+            assert!(
+                github_item_seen(&review_seen, "github.com", &at(kind, t2)),
+                "{kind:?} after review-requested"
+            );
+        }
+        assert!(!github_item_seen(
             &review_seen,
             "github.com",
-            &at(GitHubQueueKind::Assigned, t1)
+            &at(GitHubQueueKind::ChangesRequested, t2)
         ));
         let changes_seen = seen(&[&format!(
             "github.com|github:github-changes-requested:alice/widgets#3:{t1}"
         )]);
         for kind in [
-            GitHubQueueKind::Authored,
-            GitHubQueueKind::Assigned,
             GitHubQueueKind::OrgQueue,
+            GitHubQueueKind::Assigned,
+            GitHubQueueKind::ReviewRequested,
+            GitHubQueueKind::ChangesRequested,
         ] {
             assert!(
-                github_item_seen(&changes_seen, "github.com", &at(kind, t1)),
+                github_item_seen(&changes_seen, "github.com", &at(kind, t2)),
                 "{kind:?} after changes-requested"
             );
         }
+    }
+
+    #[test]
+    fn github_self_authored_items_do_not_escalate_except_changes_requested() {
+        use crate::sources::github::{GitHubQueueKind, GitHubQueueRead};
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, _http) = open_queue();
+        let mut github = FakeGitHub {
+            read: GitHubQueueRead {
+                login: "alice".to_string(),
+                items: vec![
+                    github_item(GitHubQueueKind::ChangesRequested, "alice/widgets", 42),
+                    github_item(GitHubQueueKind::Assigned, "alice/widgets", 3),
+                    github_item_by(GitHubQueueKind::OrgQueue, "alice/widgets", 4, "Alice"),
+                    github_item(GitHubQueueKind::ReviewRequested, "alice/widgets", 5),
+                    github_item_by(GitHubQueueKind::Assigned, "bob/widgets", 6, "bob"),
+                    github_item_by(GitHubQueueKind::OrgQueue, "bob/widgets", 7, "bob"),
+                ],
+                present: Vec::new(),
+                truncated: Vec::new(),
+                failures: Vec::new(),
+            },
+            auth_fails: false,
+            rate_limited: false,
+            forbidden: false,
+            calls: RefCell::new(0),
+        };
+        let report = {
+            let arm = GitHubIncomingArm {
+                host: "github.com".to_string(),
+                has_token: true,
+                orgs: Vec::new(),
+                repos: Vec::new(),
+                source: &github,
+            };
+            poll_incoming_on(&mut queue, &live(), &[], &[arm], 1_700_000_000).expect("poll runs")
+        };
+        let references: Vec<&str> = report
+            .new_escalations
+            .iter()
+            .map(|escalation| escalation.reference.as_str())
+            .collect();
+        assert_eq!(
+            references,
+            [
+                "github:alice/widgets#42",
+                "github:bob/widgets#6",
+                "github:bob/widgets#7",
+            ],
+            "{report:?}"
+        );
+        // New activity on the same items escalates
+        // nothing again.
+        for item in &mut github.read.items {
+            item.updated_at = "2026-12-30T11:00:00Z".to_string();
+        }
+        let arm = GitHubIncomingArm {
+            host: "github.com".to_string(),
+            has_token: true,
+            orgs: Vec::new(),
+            repos: Vec::new(),
+            source: &github,
+        };
+        let report = poll_incoming_on(&mut queue, &live(), &[], &[arm], 1_700_000_600)
+            .expect("second poll runs");
+        assert!(report.new_escalations.is_empty(), "{report:?}");
+        assert_eq!(queue.incoming_poll_state().escalations.len(), 3);
+    }
+
+    #[test]
+    fn github_involved_finding_names_reasons_and_evidence() {
+        use crate::sources::github::{GitHubInvolvement, GitHubQueueKind, GitHubQueueRead};
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, _http) = open_queue();
+        let mut item = github_item_by(GitHubQueueKind::Involved, "bob/widgets", 7, "bob");
+        item.involvement = vec![GitHubInvolvement::Mentioned, GitHubInvolvement::Commented];
+        item.involvement_evidence = vec![
+            "involvement: mentioned, commented".to_string(),
+            "last activity: 2026-12-30T10:00:00Z".to_string(),
+            "your last comment/review: 2026-12-29T09:00:00Z".to_string(),
+        ];
+        let github = FakeGitHub {
+            read: GitHubQueueRead {
+                login: "alice".to_string(),
+                items: vec![item],
+                present: Vec::new(),
+                truncated: Vec::new(),
+                failures: Vec::new(),
+            },
+            auth_fails: false,
+            rate_limited: false,
+            forbidden: false,
+            calls: RefCell::new(0),
+        };
+        let arm = GitHubIncomingArm {
+            host: "github.com".to_string(),
+            has_token: true,
+            orgs: Vec::new(),
+            repos: Vec::new(),
+            source: &github,
+        };
+        let report =
+            poll_incoming_on(&mut queue, &live(), &[], &[arm], 1_700_000_000).expect("poll runs");
+        assert_eq!(report.new_escalations.len(), 1, "{report:?}");
+        let finding = &report.new_escalations[0];
+        assert!(
+            finding.summary.contains(
+                "involves you (mentioned, commented; involvement: mentioned, commented; \
+                 last activity: 2026-12-30T10:00:00Z; \
+                 your last comment/review: 2026-12-29T09:00:00Z)"
+            ),
+            "{}",
+            finding.summary
+        );
+        assert_eq!(finding.evidence.len(), 3, "{finding:?}");
+    }
+
+    #[test]
+    fn github_poll_prunes_authored_self_and_duplicate_escalations() {
+        use crate::sources::github::{GitHubQueueKind, GitHubQueueRead};
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, _http) = open_queue();
+        let stored = |key: &str,
+                      instance: &str,
+                      kind: &str,
+                      reference: &str,
+                      author: &str,
+                      first_seen: u64| {
+            let mut escalation = stored_escalation(key, first_seen, true);
+            escalation.instance = instance.to_string();
+            escalation.instance_url = format!("https://{instance}");
+            escalation.kind = kind.to_string();
+            escalation.reference = reference.to_string();
+            escalation.author = author.to_string();
+            escalation.request_id = None;
+            escalation
+        };
+        let escalations = vec![
+            stored(
+                "k-authored",
+                "github.com",
+                "github-authored",
+                "github:alice/widgets#3",
+                "alice",
+                100,
+            ),
+            // A legacy authored row on another host is
+            // that host's poll to retire, never this one's.
+            stored(
+                "k-authored-other-host",
+                "ghe.example.com",
+                "github-authored",
+                "github:alice/widgets#3",
+                "alice",
+                100,
+            ),
+            stored(
+                "k-self-assigned",
+                "github.com",
+                "github-assigned",
+                "github:alice/widgets#4",
+                "Alice",
+                100,
+            ),
+            stored(
+                "k-self-org",
+                "github.com",
+                "github-org-queue",
+                "github:alice/widgets#5",
+                "alice",
+                100,
+            ),
+            stored(
+                "k-changes",
+                "github.com",
+                "github-changes-requested",
+                "github:alice/widgets#42",
+                "alice",
+                100,
+            ),
+            stored(
+                "k-dup-org",
+                "github.com",
+                "github-org-queue",
+                "github:bob/widgets#7",
+                "bob",
+                100,
+            ),
+            stored(
+                "k-dup-assigned",
+                "github.com",
+                "github-assigned",
+                "github:bob/widgets#7",
+                "bob",
+                90,
+            ),
+            stored(
+                "k-dup-review",
+                "github.com",
+                "github-review-requested",
+                "github:bob/widgets#7",
+                "bob",
+                80,
+            ),
+            stored(
+                "k-tie-old",
+                "github.com",
+                "github-assigned",
+                "github:bob/widgets#8",
+                "bob",
+                100,
+            ),
+            stored(
+                "k-tie-new",
+                "github.com",
+                "github-assigned",
+                "github:bob/widgets#8",
+                "bob",
+                200,
+            ),
+            stored(
+                "k-other-host",
+                "ghe.example.com",
+                "github-assigned",
+                "github:bob/widgets#7",
+                "bob",
+                100,
+            ),
+            stored(
+                "k-other-host-self-name",
+                "ghe.example.com",
+                "github-assigned",
+                "github:alice/widgets#4",
+                "alice",
+                100,
+            ),
+            stored_escalation("k-obs", 100, true),
+        ];
+        // The complete poll still presents the rows that
+        // stay needs-action, and the watermark already
+        // holds them at those relations, so nothing
+        // re-escalates; the authored and self-authored
+        // rows are not presented and prune.
+        let presented = vec![
+            github_item_by(
+                GitHubQueueKind::ChangesRequested,
+                "alice/widgets",
+                42,
+                "alice",
+            ),
+            github_item_by(GitHubQueueKind::ReviewRequested, "bob/widgets", 7, "bob"),
+            github_item_by(GitHubQueueKind::Assigned, "bob/widgets", 8, "bob"),
+        ];
+        let mut seen_keys: Vec<String> = escalations
+            .iter()
+            .map(|escalation| escalation.key.clone())
+            .collect();
+        seen_keys.extend(
+            presented
+                .iter()
+                .map(|item| github_item_key("github.com", item)),
+        );
+        {
+            let state = queue.incoming_poll_state_mut();
+            state.escalations = escalations;
+            state.seen_keys = seen_keys.clone();
+        }
+        let github = FakeGitHub {
+            read: GitHubQueueRead {
+                login: "alice".to_string(),
+                items: presented,
+                present: Vec::new(),
+                truncated: Vec::new(),
+                failures: Vec::new(),
+            },
+            auth_fails: false,
+            rate_limited: false,
+            forbidden: false,
+            calls: RefCell::new(0),
+        };
+        let arm = GitHubIncomingArm {
+            host: "github.com".to_string(),
+            has_token: true,
+            orgs: Vec::new(),
+            repos: Vec::new(),
+            source: &github,
+        };
+        let report =
+            poll_incoming_on(&mut queue, &live(), &[], &[arm], 1_700_000_000).expect("poll runs");
+        assert!(report.new_escalations.is_empty(), "{report:?}");
+        let state = queue.incoming_poll_state();
+        let kept: Vec<(&str, &str, &str, u64)> = state
+            .escalations
+            .iter()
+            .map(|escalation| {
+                (
+                    escalation.instance.as_str(),
+                    escalation.kind.as_str(),
+                    escalation.reference.as_str(),
+                    escalation.first_seen_unix,
+                )
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                (
+                    "ghe.example.com",
+                    "github-authored",
+                    "github:alice/widgets#3",
+                    100,
+                ),
+                (
+                    "github.com",
+                    "github-changes-requested",
+                    "github:alice/widgets#42",
+                    100,
+                ),
+                (
+                    "github.com",
+                    "github-review-requested",
+                    "github:bob/widgets#7",
+                    80,
+                ),
+                ("github.com", "github-assigned", "github:bob/widgets#8", 200),
+                (
+                    "ghe.example.com",
+                    "github-assigned",
+                    "github:bob/widgets#7",
+                    100,
+                ),
+                (
+                    "ghe.example.com",
+                    "github-assigned",
+                    "github:alice/widgets#4",
+                    100,
+                ),
+                ("default", "incoming", "obs:31", 100),
+            ],
+            "{state:?}"
+        );
+        // The watermark stays, so pruned items cannot
+        // escalate again.
+        assert_eq!(state.seen_keys, seen_keys);
+    }
+
+    #[test]
+    fn github_terminal_purge_absent_and_weakened_rows() {
+        use crate::sources::SourceError;
+        use crate::sources::github::{GitHubQueueKind, GitHubQueueRead, GitHubQueueTruncation};
+        let _ = crate::error::take_auth_rejection();
+        fn poll_github(queue: &mut Queue, read: GitHubQueueRead) -> IncomingPollReport {
+            let github = FakeGitHub {
+                read,
+                auth_fails: false,
+                rate_limited: false,
+                forbidden: false,
+                calls: RefCell::new(0),
+            };
+            let arm = GitHubIncomingArm {
+                host: "github.com".to_string(),
+                has_token: true,
+                orgs: Vec::new(),
+                repos: Vec::new(),
+                source: &github,
+            };
+            poll_incoming_on(queue, &live(), &[], &[arm], 1_700_000_000).expect("poll runs")
+        }
+        fn read(items: Vec<crate::sources::github::GitHubQueueItem>) -> GitHubQueueRead {
+            GitHubQueueRead {
+                login: "alice".to_string(),
+                items,
+                present: Vec::new(),
+                truncated: Vec::new(),
+                failures: Vec::new(),
+            }
+        }
+        // Complete read: the review ask on #7 was answered
+        // (only involvement presents), #8 was unassigned
+        // (only involvement presents), and #9 is gone
+        // entirely — all three stored rows purge. #11
+        // still presents as assigned and stays; #12
+        // strengthened to review-requested and replaces
+        // its weaker stored row.
+        let (_path, mut queue, _http) = open_queue();
+        let presented = vec![
+            github_item_by(GitHubQueueKind::Involved, "bob/widgets", 7, "bob"),
+            github_item_by(GitHubQueueKind::Involved, "bob/widgets", 8, "bob"),
+            github_item_by(GitHubQueueKind::Assigned, "bob/widgets", 11, "bob"),
+            github_item_by(GitHubQueueKind::ReviewRequested, "bob/widgets", 12, "bob"),
+        ];
+        let escalations = vec![
+            stored_github(
+                "k-review-7",
+                "github-review-requested",
+                "github:bob/widgets#7",
+                "bob",
+            ),
+            stored_github(
+                "k-assigned-8",
+                "github-assigned",
+                "github:bob/widgets#8",
+                "bob",
+            ),
+            stored_github(
+                "k-assigned-9",
+                "github-assigned",
+                "github:bob/widgets#9",
+                "bob",
+            ),
+            stored_github(
+                "k-assigned-11",
+                "github-assigned",
+                "github:bob/widgets#11",
+                "bob",
+            ),
+            stored_github(
+                "k-involved-12",
+                "github-involved",
+                "github:bob/widgets#12",
+                "bob",
+            ),
+        ];
+        let mut seen_keys: Vec<String> = escalations
+            .iter()
+            .map(|escalation| escalation.key.clone())
+            .collect();
+        // The watermark holds #7/#8/#11 at the presented
+        // relation and #12 at the weaker involved one, so
+        // only the strengthening on #12 escalates.
+        seen_keys.extend(
+            presented[..3]
+                .iter()
+                .map(|item| github_item_key("github.com", item)),
+        );
+        seen_keys.push(github_item_key(
+            "github.com",
+            &github_item_by(GitHubQueueKind::Involved, "bob/widgets", 12, "bob"),
+        ));
+        {
+            let state = queue.incoming_poll_state_mut();
+            state.escalations = escalations;
+            state.seen_keys = seen_keys;
+        }
+        let report = poll_github(&mut queue, read(presented));
+        assert_eq!(report.new_escalations.len(), 1, "{report:?}");
+        let kept: Vec<(&str, &str)> = queue
+            .incoming_poll_state()
+            .escalations
+            .iter()
+            .map(|escalation| (escalation.kind.as_str(), escalation.reference.as_str()))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("github-assigned", "github:bob/widgets#11"),
+                ("github-review-requested", "github:bob/widgets#12"),
+            ],
+            "{:?}",
+            queue.incoming_poll_state()
+        );
+        // An incomplete read proves no absence: a truncated
+        // search and a failed search both retain the
+        // stored row the read did not present.
+        for incomplete in [
+            GitHubQueueRead {
+                present: Vec::new(),
+                truncated: vec![(
+                    "is:open assignee:alice -author:alice".to_string(),
+                    GitHubQueueTruncation::UnseenCap,
+                )],
+                ..read(Vec::new())
+            },
+            GitHubQueueRead {
+                failures: vec![(
+                    "is:open assignee:alice -author:alice".to_string(),
+                    SourceError::Down("boom".to_string()),
+                )],
+                ..read(Vec::new())
+            },
+        ] {
+            let (_path, mut queue, _http) = open_queue();
+            {
+                let state = queue.incoming_poll_state_mut();
+                state.escalations = vec![stored_github(
+                    "k-assigned-9",
+                    "github-assigned",
+                    "github:bob/widgets#9",
+                    "bob",
+                )];
+                state.seen_keys = vec!["k-assigned-9".to_string()];
+            }
+            let report = poll_github(&mut queue, incomplete);
+            assert!(report.new_escalations.is_empty(), "{report:?}");
+            assert_eq!(
+                queue.incoming_poll_state().escalations.len(),
+                1,
+                "incomplete read retains: {:?}",
+                queue.incoming_poll_state()
+            );
+        }
+    }
+
+    #[test]
+    fn obs_self_authored_buckets_skip_escalation_but_check_comments() {
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, _http) = open_queue();
+        // Stored self-authored rows purge; the own-declined
+        // row and another author's comment stay.
+        {
+            let state = queue.incoming_poll_state_mut();
+            state.escalations = vec![
+                stored_obs("k-self-incoming", "incoming", 21, "alice"),
+                stored_obs("k-self-review", "review-requested", 23, "Alice"),
+                stored_obs("k-self-note", "notification", 22, "alice"),
+                stored_obs("k-comment", "comment", 14, "bob"),
+                stored_obs("k-declined", "own-declined", 15, "alice"),
+            ];
+            state.seen_keys = vec![
+                "https://api.opensuse.org|bucket:own-declined:15:declined:2026-12-30T09:00:00"
+                    .to_string(),
+            ];
+        }
+        let mut source = FakeSource::new(buckets(
+            vec![request(15, "alice", "declined", "carol")],
+            vec![
+                request(21, "alice", "new", "alice"),
+                request(22, "bob", "new", "bob"),
+            ],
+            vec![request(23, "Alice", "new", "Alice")],
+        ));
+        // Comments by others on the self-authored SRs are
+        // findings: the comment check is still owed.
+        source.comments = vec![
+            (21, vec![comment(1, "bob", "please rebase")]),
+            (23, vec![comment(2, "carol", "looks good")]),
+        ];
+        let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_000).expect("poll runs");
+        let mut new: Vec<(&str, &str)> = report
+            .new_escalations
+            .iter()
+            .map(|escalation| (escalation.kind.as_str(), escalation.reference.as_str()))
+            .collect();
+        new.sort();
+        assert_eq!(
+            new,
+            [
+                ("comment", "obs:21"),
+                ("comment", "obs:23"),
+                ("incoming", "obs:22"),
+            ],
+            "{report:?}"
+        );
+        let mut kept: Vec<(&str, &str)> = queue
+            .incoming_poll_state()
+            .escalations
+            .iter()
+            .map(|escalation| (escalation.kind.as_str(), escalation.reference.as_str()))
+            .collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                ("comment", "obs:14"),
+                ("comment", "obs:21"),
+                ("comment", "obs:23"),
+                ("incoming", "obs:22"),
+                ("own-declined", "obs:15"),
+            ],
+            "{:?}",
+            queue.incoming_poll_state()
+        );
+    }
+
+    #[test]
+    fn obs_bucket_absence_purges_bucket_rows_only() {
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, _http) = open_queue();
+        {
+            let state = queue.incoming_poll_state_mut();
+            state.escalations = vec![
+                stored_obs("k-declined", "own-declined", 31, "alice"),
+                stored_obs("k-incoming", "incoming", 32, "bob"),
+                stored_obs("k-review", "review-requested", 33, "bob"),
+                stored_obs("k-comment", "comment", 34, "bob"),
+                stored_obs("k-note", "notification", 35, "bob"),
+            ];
+        }
+        // No bucket lists any stored request: the bucket
+        // rows are decided and purge; comment and
+        // notification findings purge on their terminal
+        // state change, not bucket absence.
+        let source = FakeSource::new(buckets(Vec::new(), Vec::new(), Vec::new()));
+        let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_000).expect("poll runs");
+        assert!(report.new_escalations.is_empty(), "{report:?}");
+        let kept: Vec<(&str, &str)> = queue
+            .incoming_poll_state()
+            .escalations
+            .iter()
+            .map(|escalation| (escalation.kind.as_str(), escalation.reference.as_str()))
+            .collect();
+        assert_eq!(
+            kept,
+            [("comment", "obs:34"), ("notification", "obs:35")],
+            "{:?}",
+            queue.incoming_poll_state()
+        );
+    }
+
+    #[test]
+    fn obs_terminal_notification_purges_own_declined() {
+        let _ = crate::error::take_auth_rejection();
+        // Accepted/superseded/revoked purge every stored
+        // finding for the request, own-declined included,
+        // even when the bucket still lists it declined.
+        for terminal in ["accepted", "superseded", "revoked"] {
+            let (_path, mut queue, _http) = open_queue();
+            {
+                let state = queue.incoming_poll_state_mut();
+                state.escalations = vec![
+                    stored_obs("k-declined", "own-declined", 41, "alice"),
+                    stored_obs("k-incoming", "incoming", 41, "bob"),
+                    stored_obs("k-comment", "comment", 41, "bob"),
+                    stored_obs("k-note", "notification", 41, "bob"),
+                ];
+                // The terminal notification itself was
+                // already seen in an earlier poll: the
+                // purge still runs.
+                state.seen_keys = vec![
+                    "https://api.opensuse.org|bucket:own-declined:41:declined:2026-12-30T09:00:00"
+                        .to_string(),
+                    "https://api.opensuse.org|notification:99".to_string(),
+                ];
+            }
+            let mut source = FakeSource::new(buckets(
+                vec![request(41, "alice", "declined", "carol")],
+                Vec::new(),
+                Vec::new(),
+            ));
+            let mut note = notification(99, "request_statechange", "carol", Some(41));
+            note.state = Some(terminal.to_string());
+            source.notifications = vec![note];
+            let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_000).expect("poll runs");
+            assert!(report.new_escalations.is_empty(), "{terminal}: {report:?}");
+            assert!(
+                queue.incoming_poll_state().escalations.is_empty(),
+                "{terminal} purges all: {:?}",
+                queue.incoming_poll_state()
+            );
+        }
+        // A decline supersedes the incoming row but the
+        // own-declined finding is the one that stays.
+        let (_path, mut queue, _http) = open_queue();
+        {
+            let state = queue.incoming_poll_state_mut();
+            state.escalations = vec![
+                stored_obs("k-declined", "own-declined", 41, "alice"),
+                stored_obs("k-incoming", "incoming", 41, "bob"),
+                stored_obs("k-comment", "comment", 41, "bob"),
+            ];
+            state.seen_keys = vec![
+                "https://api.opensuse.org|bucket:own-declined:41:declined:2026-12-30T09:00:00"
+                    .to_string(),
+                decline_identity(
+                    "https://api.opensuse.org",
+                    41,
+                    "carol",
+                    "2026-12-30T09:00:00",
+                ),
+            ];
+        }
+        let mut source = FakeSource::new(buckets(
+            vec![request(41, "alice", "declined", "carol")],
+            Vec::new(),
+            Vec::new(),
+        ));
+        let mut note = notification(99, "request_statechange", "carol", Some(41));
+        note.state = Some("declined".to_string());
+        note.when = Some("2026-12-30T09:00:00".to_string());
+        source.notifications = vec![note];
+        let report = poll_obs(&mut queue, &[arm(&source)], 1_700_000_000).expect("poll runs");
+        assert!(report.new_escalations.is_empty(), "{report:?}");
+        let kept: Vec<&str> = queue
+            .incoming_poll_state()
+            .escalations
+            .iter()
+            .map(|escalation| escalation.kind.as_str())
+            .collect();
+        assert_eq!(
+            kept,
+            ["own-declined", "comment"],
+            "{:?}",
+            queue.incoming_poll_state()
+        );
+    }
+
+    #[test]
+    fn github_strengthening_relation_replaces_weaker_row_same_poll() {
+        use crate::sources::github::{GitHubQueueKind, GitHubQueueRead};
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, _http) = open_queue();
+        let mut github = FakeGitHub {
+            read: GitHubQueueRead {
+                login: "alice".to_string(),
+                items: vec![github_item_by(
+                    GitHubQueueKind::OrgQueue,
+                    "bob/widgets",
+                    7,
+                    "bob",
+                )],
+                present: Vec::new(),
+                truncated: Vec::new(),
+                failures: Vec::new(),
+            },
+            auth_fails: false,
+            rate_limited: false,
+            forbidden: false,
+            calls: RefCell::new(0),
+        };
+        let poll = |queue: &mut Queue, github: &FakeGitHub, now: u64| {
+            let arm = GitHubIncomingArm {
+                host: "github.com".to_string(),
+                has_token: true,
+                orgs: Vec::new(),
+                repos: Vec::new(),
+                source: github,
+            };
+            poll_incoming_on(queue, &live(), &[], &[arm], now).expect("poll runs")
+        };
+        let report = poll(&mut queue, &github, 1_700_000_000);
+        assert_eq!(report.new_escalations.len(), 1, "{report:?}");
+        assert_eq!(queue.incoming_poll_state().escalations.len(), 1);
+        // The relation strengthens to assigned: the stronger
+        // row escalates and the weaker stored row is gone
+        // in the same poll, so the item lists once.
+        github.read.items = vec![github_item_by(
+            GitHubQueueKind::Assigned,
+            "bob/widgets",
+            7,
+            "bob",
+        )];
+        let report = poll(&mut queue, &github, 1_700_000_600);
+        assert_eq!(report.new_escalations.len(), 1, "{report:?}");
+        assert_eq!(report.new_escalations[0].kind, "github-assigned");
+        let escalations = &queue.incoming_poll_state().escalations;
+        assert_eq!(escalations.len(), 1, "{escalations:?}");
+        assert_eq!(escalations[0].kind, "github-assigned");
+        assert_eq!(escalations[0].reference, "github:bob/widgets#7");
+        // A repeat poll at the same strength escalates
+        // nothing and still lists the item once.
+        let report = poll(&mut queue, &github, 1_700_001_200);
+        assert!(report.new_escalations.is_empty(), "{report:?}");
+        assert_eq!(queue.incoming_poll_state().escalations.len(), 1);
     }
 
     fn stored_escalation(key: &str, first_seen_unix: u64, notified: bool) -> IncomingEscalation {
@@ -3267,6 +4581,26 @@ mod tests {
             notified,
             evidence: Vec::new(),
         }
+    }
+
+    fn stored_github(key: &str, kind: &str, reference: &str, author: &str) -> IncomingEscalation {
+        let mut escalation = stored_escalation(key, 100, true);
+        escalation.instance = "github.com".to_string();
+        escalation.instance_url = "https://github.com".to_string();
+        escalation.kind = kind.to_string();
+        escalation.reference = reference.to_string();
+        escalation.author = author.to_string();
+        escalation.request_id = None;
+        escalation
+    }
+
+    fn stored_obs(key: &str, kind: &str, request_id: u64, author: &str) -> IncomingEscalation {
+        let mut escalation = stored_escalation(key, 100, true);
+        escalation.kind = kind.to_string();
+        escalation.request_id = Some(request_id);
+        escalation.reference = format!("obs:{request_id}");
+        escalation.author = author.to_string();
+        escalation
     }
 
     #[test]
@@ -3354,17 +4688,18 @@ mod tests {
             read: GitHubQueueRead {
                 login: "alice".to_string(),
                 items: Vec::new(),
+                present: Vec::new(),
                 truncated: vec![
                     (
-                        "is:open author:alice".to_string(),
+                        "is:open assignee:alice -author:alice".to_string(),
                         GitHubQueueTruncation::UnseenCap,
                     ),
                     (
-                        "is:open org:geckonia".to_string(),
+                        "is:open org:geckonia -author:alice".to_string(),
                         GitHubQueueTruncation::SearchWindow,
                     ),
                     (
-                        "is:open assignee:alice".to_string(),
+                        "is:pr is:open review-requested:alice -author:alice".to_string(),
                         GitHubQueueTruncation::Incomplete,
                     ),
                 ],
@@ -3386,23 +4721,83 @@ mod tests {
         let warnings = &queue.incoming_poll_state().warnings;
         let cap = warnings
             .iter()
-            .find(|w| w.contains("is:open author:alice"))
+            .find(|w| w.contains("is:open assignee:alice -author:alice"))
             .expect("cap warning");
         assert!(cap.contains("later polls"), "{cap}");
         let window = warnings
             .iter()
-            .find(|w| w.contains("is:open org:geckonia"))
+            .find(|w| w.contains("is:open org:geckonia -author:alice"))
             .expect("window warning");
         assert!(window.contains("search window"), "{window}");
         assert!(!window.contains("escalate on later polls"), "{window}");
         let incomplete = warnings
             .iter()
-            .find(|w| w.contains("is:open assignee:alice"))
+            .find(|w| w.contains("is:pr is:open review-requested:alice -author:alice"))
             .expect("incomplete warning");
         assert!(
             !incomplete.contains("escalate on later polls"),
             "{incomplete}"
         );
+    }
+
+    #[test]
+    fn github_truncated_warnings_collapse_by_reason() {
+        use crate::sources::github::{GitHubQueueRead, GitHubQueueTruncation};
+        let _ = crate::error::take_auth_rejection();
+        let (_path, mut queue, _http) = open_queue();
+        // Three queries truncating at the unseen cap are
+        // one banner line; the window reason stays its own.
+        let github = FakeGitHub {
+            read: GitHubQueueRead {
+                login: "alice".to_string(),
+                items: Vec::new(),
+                present: Vec::new(),
+                truncated: vec![
+                    (
+                        "is:open org:one -author:alice".to_string(),
+                        GitHubQueueTruncation::UnseenCap,
+                    ),
+                    (
+                        "is:open org:two -author:alice".to_string(),
+                        GitHubQueueTruncation::UnseenCap,
+                    ),
+                    (
+                        "is:open repo:owner/widgets -author:alice".to_string(),
+                        GitHubQueueTruncation::UnseenCap,
+                    ),
+                    (
+                        "is:open assignee:alice -author:alice".to_string(),
+                        GitHubQueueTruncation::SearchWindow,
+                    ),
+                ],
+                failures: Vec::new(),
+            },
+            auth_fails: false,
+            rate_limited: false,
+            forbidden: false,
+            calls: RefCell::new(0),
+        };
+        let arm = GitHubIncomingArm {
+            host: "github.com".to_string(),
+            has_token: true,
+            orgs: Vec::new(),
+            repos: Vec::new(),
+            source: &github,
+        };
+        poll_incoming_on(&mut queue, &live(), &[], &[arm], 1_700_000_000).expect("poll runs");
+        let warnings = &queue.incoming_poll_state().warnings;
+        let truncated: Vec<_> = warnings
+            .iter()
+            .filter(|w| w.contains("search truncated"))
+            .collect();
+        assert_eq!(truncated.len(), 2, "{warnings:?}");
+        assert!(
+            truncated[0].contains("truncated (3 queries: is:open org:one"),
+            "{}",
+            truncated[0]
+        );
+        assert!(truncated[0].contains("(+1 more)"), "{}", truncated[0]);
+        assert!(truncated[1].contains("search window"), "{}", truncated[1]);
     }
 
     #[test]
@@ -3445,6 +4840,7 @@ mod tests {
             read: GitHubQueueRead {
                 login: "alice".to_string(),
                 items: Vec::new(),
+                present: Vec::new(),
                 truncated: Vec::new(),
                 failures: Vec::new(),
             },
@@ -3456,7 +4852,13 @@ mod tests {
         let same_host = FakeGitHub {
             read: GitHubQueueRead {
                 login: "alice".to_string(),
-                items: vec![github_item(GitHubQueueKind::Authored, "alice/widgets", 3)],
+                items: vec![github_item_by(
+                    GitHubQueueKind::Assigned,
+                    "bob/widgets",
+                    3,
+                    "bob",
+                )],
+                present: Vec::new(),
                 truncated: Vec::new(),
                 failures: Vec::new(),
             },
@@ -3468,7 +4870,13 @@ mod tests {
         let other_host = FakeGitHub {
             read: GitHubQueueRead {
                 login: "alice".to_string(),
-                items: vec![github_item(GitHubQueueKind::Authored, "alice/gadgets", 4)],
+                items: vec![github_item_by(
+                    GitHubQueueKind::Assigned,
+                    "bob/gadgets",
+                    4,
+                    "bob",
+                )],
+                present: Vec::new(),
                 truncated: Vec::new(),
                 failures: Vec::new(),
             },
@@ -3530,6 +4938,7 @@ mod tests {
             read: GitHubQueueRead {
                 login: "alice".to_string(),
                 items: Vec::new(),
+                present: Vec::new(),
                 truncated: Vec::new(),
                 failures: Vec::new(),
             },
@@ -3541,7 +4950,13 @@ mod tests {
         let other_host = FakeGitHub {
             read: GitHubQueueRead {
                 login: "alice".to_string(),
-                items: vec![github_item(GitHubQueueKind::Authored, "alice/gadgets", 4)],
+                items: vec![github_item_by(
+                    GitHubQueueKind::Assigned,
+                    "bob/gadgets",
+                    4,
+                    "bob",
+                )],
+                present: Vec::new(),
                 truncated: Vec::new(),
                 failures: Vec::new(),
             },

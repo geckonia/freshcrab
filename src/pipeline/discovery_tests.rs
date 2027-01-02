@@ -1966,7 +1966,7 @@ fn update_check_auth_failure_commits_only_processed_requests() {
     for diagnostic in [
         "updater discovery: override skip for skipped:",
         "updater discovery: coverage Partial",
-        "updater discovery: WARNING: source anitya lost for aaa:",
+        "updater discovery: WARNING: source anitya lost for aaa, bbb, ccc, current:",
     ] {
         assert_eq!(
             batch.matches(diagnostic).count(),

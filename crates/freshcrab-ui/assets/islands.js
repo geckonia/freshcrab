@@ -57,6 +57,29 @@ document.addEventListener("keydown", function (event) {
 // at once, and a partial failure leaves the failures listed
 // and does not reload over them. Delegated, so buttons in a
 // fragment swapped in by htmx work without rebinding.
+
+// Bulk selection state: the count and the decision/clear
+// buttons always reflect the ticked reviewer items, so a
+// button never looks live with nothing selected.
+function updateBulkSelection() {
+  var count = document.querySelectorAll("[data-bulk-item]:checked").length;
+  var label = document.querySelector("[data-bulk-count]");
+  if (label) label.textContent = count + " selected";
+  document.querySelectorAll("[data-bulk-decision], [data-bulk-clear]").forEach(function (button) {
+    button.disabled = count === 0 || !!document.body.dataset.bulkInFlight;
+  });
+}
+document.addEventListener("change", function (event) {
+  if (event.target.matches("[data-bulk-item]")) updateBulkSelection();
+});
+document.addEventListener("click", function (event) {
+  if (!event.target.closest("[data-bulk-clear]")) return;
+  document.querySelectorAll("[data-bulk-item]:checked").forEach(function (box) { box.checked = false; });
+  updateBulkSelection();
+  var first = document.querySelector("[data-bulk-item]");
+  if (first) first.focus();
+});
+
 document.addEventListener("click", async function (event) {
   var button = event.target.closest("[data-bulk-decision]");
   if (!button) return;
@@ -66,7 +89,7 @@ document.addEventListener("click", async function (event) {
   // copies: a second click can never double-post while
   // the sequential posts run.
   if (document.body.dataset.bulkInFlight) return;
-  if (buttons.some(function (b) { return b.disabled; })) return;
+  if (button.disabled) return;
   var selected = Array.from(document.querySelectorAll("[data-bulk-item]:checked"));
   var results = document.querySelector("[data-bulk-results]");
   if (!results) return;
@@ -89,7 +112,8 @@ document.addEventListener("click", async function (event) {
   // click cannot double-post the same revision-bound
   // decisions while the sequential posts run.
   document.body.dataset.bulkInFlight = "true";
-  buttons.forEach(function (button) { button.disabled = true; button.setAttribute("aria-busy", "true"); });
+  buttons.forEach(function (button) { button.setAttribute("aria-busy", "true"); });
+  updateBulkSelection();
   var failed = 0;
   try {
     for (var box of selected) {
@@ -148,7 +172,8 @@ document.addEventListener("click", async function (event) {
     }
   } finally {
     delete document.body.dataset.bulkInFlight;
-    buttons.forEach(function (button) { button.disabled = false; button.removeAttribute("aria-busy"); });
+    buttons.forEach(function (button) { button.removeAttribute("aria-busy"); });
+    updateBulkSelection();
   }
   if (!failed) {
     window.location.reload();
@@ -317,8 +342,10 @@ document.addEventListener("htmx:afterSwap", function () {
   // the event names, and the replacement is what needs
   // its submit enabled.
   enableMutationForms(document);
+  updateBulkSelection();
 });
 enableMutationForms(document);
+updateBulkSelection();
 
 // Liveness: the server pushes a bare needs-you count when
 // the needs-you set or the trust strip changes. The island
@@ -436,6 +463,7 @@ enableMutationForms(document);
         if (state.checked.includes(bulkKey(box))) box.checked = true;
       });
     }
+    updateBulkSelection();
     var active = document.activeElement;
     var focusSurvived = active && active !== document.body &&
       scope.contains(active);

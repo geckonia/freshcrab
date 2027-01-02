@@ -681,9 +681,11 @@ def exercise(page):
             # A disabled control must explain itself where
             # the operator stands: loopback-only hints name
             # the reason. Anything else is a dead switch.
-            assert "disabled on this connection" in control["hint"], (
-                f"{label} is disabled with no named reason"
-            )
+            assert (
+                "disabled on this connection" in control["hint"]
+                or "disabled until at least one item is selected"
+                in control["hint"]
+            ), f"{label} is disabled with no named reason"
             continue
         if control["tag"] == "input" and control["type"] in ("radio", "checkbox"):
             locator = page.page.locator(
@@ -918,9 +920,11 @@ def exercise(page):
             f"text={control['text']!r} form={control['form']!r}"
         )
         if control["disabled"]:
-            assert "disabled on this connection" in control["hint"], (
-                f"{label} is disabled with no named reason"
-            )
+            assert (
+                "disabled on this connection" in control["hint"]
+                or "disabled until at least one item is selected"
+                in control["hint"]
+            ), f"{label} is disabled with no named reason"
             continue
         locator = page.page.locator(
             "button, input, select, textarea"

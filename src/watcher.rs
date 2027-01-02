@@ -35,6 +35,9 @@
 use crate::collectors::anitya::AnityaCollector;
 use crate::collectors::crates::CratesCollector;
 use crate::collectors::distrowatch::{DistrowatchCollector, DistrowatchSweep};
+use crate::collectors::git_snapshot::{
+    COLLECTOR_NAME as GIT_SNAPSHOT_COLLECTOR, probe_git_snapshot,
+};
 use crate::collectors::npm::NpmCollector;
 use crate::collectors::pypi::PypiCollector;
 use crate::collectors::repology::RepologyCollector;

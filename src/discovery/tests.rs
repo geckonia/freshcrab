@@ -4695,6 +4695,35 @@ fn updater_lost_source_degrades_with_warning_and_partial_verdict() {
 }
 
 #[test]
+fn updater_lost_source_collapses_reasons_to_one_warning_line() {
+    // One source lost with a different reason per package
+    // is one warning line: packages named with a count,
+    // the first reason, and the other reasons counted.
+    struct PerPackageLost;
+    impl SourceProbe for PerPackageLost {
+        fn source_name(&self) -> &'static str {
+            "distrowatch"
+        }
+        fn probe(&self, package: &str) -> SourceRead {
+            SourceRead::Lost(format!("down for {package}"))
+        }
+    }
+    let packages: Vec<String> = (1..=7).map(|n| format!("pkg{n}")).collect();
+    let discovery = UpdaterDiscovery::evaluate(&packages, &[&PerPackageLost], &[]).unwrap();
+    assert_eq!(discovery.warnings.len(), 1, "{:?}", discovery.warnings);
+    let warning = &discovery.warnings[0];
+    assert!(
+        warning.starts_with("WARNING: source distrowatch lost for pkg1, pkg2"),
+        "{warning}"
+    );
+    assert!(warning.contains("(+2 more)"), "{warning}");
+    assert!(
+        warning.contains("down for pkg1 (+6 other error(s))"),
+        "{warning}"
+    );
+}
+
+#[test]
 fn updater_partially_lost_source_is_degraded() {
     // Repology answers foo but loses bar: run-level Degraded.
     struct SplitProbe;

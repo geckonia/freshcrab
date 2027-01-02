@@ -1090,33 +1090,73 @@ outside the watch scope escalates exactly like one inside it.
   comments on newly seen bucket requests, and the login's unread
   comment/request/review notifications. A comment escalated from
   the comment list does not escalate again from its notification.
-- GitHub leg, per configured GitHub forge with a token: search
-  for the acting login's open queue — own pull requests with
-  changes requested, own open pull requests and issues,
-  review-requested, assigned — plus the whole open queue of each
-  configured owner (an organization or a user login; both search
-  spellings read) and repo. Queue scope is per host:
-  `github_queue_orgs` / `github_queue_repos` serve the default
-  host, any other host reads only its
-  `github_queue_orgs_<HOST>` / `github_queue_repos_<HOST>` keys,
-  and an owner named for one host is never searched on another.
-  Identity-scoped items re-escalate on new activity; org-queue
-  items escalate once. An item escalates under its strongest
-  relation (changes-requested, then review-requested, then
-  assigned, then authored/org-queue): a weaker relation at the
-  same activity does not escalate again, a stronger relation
-  does. Search index lag delays an escalation. A
+- GitHub leg, per configured GitHub forge with a token: by
+  default the acting login's involvement queues — own pull
+  requests with changes requested, review-requested,
+  assigned, and items the login is mentioned in, commented
+  on, or reviewed. Involved items queue only while active
+  in the last 30 days and only when activity followed the
+  login's own last comment or review on the item; the
+  finding names the involvement reasons
+  (mentioned/commented/reviewed) and that evidence, and a
+  stored involved row the login has since answered stops
+  presenting and purges. A configured tracking repo
+  (`github_queue_repos`, e.g. `geckonia/geectl`) adds that
+  repo's whole incoming queue: every open unassigned issue
+  and pull request queues for triage. A configured owner
+  (`github_queue_orgs`, an organization or a user login;
+  both search spellings read) adds that owner's open
+  unassigned queue wholesale, across every repo the owner
+  has — only when the operator names it. Self-authored
+  items are not needs-action and never escalate, except a
+  changes-requested own pull request, and an item assigned
+  to someone else never queues, whatever the relation; the
+  searches exclude the login where the relation allows and
+  a self-authored or assigned-elsewhere row any search
+  returns is dropped. Queue scope is per host:
+  `github_queue_orgs` / `github_queue_repos` serve the
+  default host, any other host reads only its
+  `github_queue_orgs_<HOST>` / `github_queue_repos_<HOST>`
+  keys, and an owner named for one host is never searched
+  on another. The queue tab names the tracking repos. An
+  item escalates once per relation strength
+  (changes-requested, then review-requested, then
+  assigned, then involved, then org-queue/tracking): new
+  activity alone never re-escalates it, a stronger
+  relation does. Stored self-authored escalations and
+  duplicate rows for one item prune on the next poll, a
+  relation that strengthens replaces its weaker stored
+  row in the same poll, and a stored escalation a complete
+  poll no longer presents (merged, closed, approved past
+  its ask, assigned to someone else) purges as terminal;
+  the dedupe watermark stays, so pruned items stay pruned.
+  A stored reviewer record a fresh detail read shows
+  assigned to someone else retires as terminal, escalated
+  or not. The legacy `github-authored` kind prunes only
+  on the host whose poll is running.
+  The OBS leg likewise drops self-authored
+  incoming/review-requested SRs (comments by others on an
+  own SR still escalate), purges bucket rows no bucket
+  lists any more, and purges a request's findings on its
+  terminal state change. One queue row lists per
+  reference, under its richest kind, across reviewer
+  records and incoming findings; terminal reviewer records
+  are archive and never count in the queue.
+  Search index lag delays an escalation. A
   query that fails (a renamed or inaccessible owner, say) keeps
   the items the other queries read and names itself in the
-  warning; only an auth rejection, rate limit, or refusal stops
+  warning; queries failing the same way collapse to one
+  warning with a query count and examples. Only an auth
+  rejection, rate limit, or refusal stops
   the remaining queries on that host. Each query collects at
   most 200 unseen items per poll and pages past already-seen
   items within the search window (ten pages of 100), so a queue
   over the cap drains over later polls, and the cap warning
   says so; unseen items past the search window do not escalate
   while the queue stays over the window, and an incomplete
-  index promises nothing — each truncated query is named as a
-  warning with its reason.
+  index promises nothing. Truncated searches collapse to
+  one warning per reason, with a query count and examples,
+  so routine cap draining never fills the banner.
 - Escalate-only on both forges: the poll accepts, declines,
   comments on, marks read, merges, and reviews nothing. Every
   new finding lands in the UI queue (the `incoming` queue,

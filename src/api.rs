@@ -139,7 +139,8 @@ pub use routes::{
 };
 pub use routes::{
     audit_scope_request, bearer_token, budget_response, canonical_ip, dashboard_rows,
-    duration_text, encode_query_value, escape_html,
+    dedupe_rows_by_reference, duration_text, encode_query_value, escape_html,
+    incoming_kind_richness,
 };
 pub(crate) use routes::{
     bump_day, decision_revision_of, find_subslice, handle_decide, handle_prepared_action,

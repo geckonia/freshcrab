@@ -643,6 +643,11 @@ package_overrides:
 concurrency: 4
 # 0 means unlimited.
 daily_sr_cap: 20
+# Minimum age of a git snapshot update, in days (default 30):
+# a manual/localonly tar_scm snapshot package queues a new
+# snapshot only when upstream HEAD is at least this far past
+# the packaged snapshot.
+git_snapshot_min_age_days: 30
 
 # The review-action caps: how many reviewer actions
 # (comments, request-changes, trivial-fix follow-ups) the daemon

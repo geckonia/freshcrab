@@ -608,6 +608,13 @@ fn render_replaces_tools_and_old_step_7() {
     // Steps 1-6 survive verbatim.
     assert!(brief.contains("1. **Branch from the devel project.**"));
     assert!(brief.contains("6. **Adversarial audit.**"));
+    // The manual-service snapshot step rides step 2 in
+    // every variant: service-run generates the snapshot,
+    // never a hand-edited Version or tarball.
+    assert!(brief.contains("geectl local-build service-run --mode manualrun"));
+    assert!(brief.contains("--mode precommit"));
+    assert!(brief.contains("exactly ONE new"));
+    assert!(brief.contains("generated `Version:` equals the assigned version"));
     // The appendix is the source, never content: it is dropped.
     assert!(!brief.contains("## Muse variant"));
     // The Muse step 7 never tells the worker to run the grader.

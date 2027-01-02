@@ -75,7 +75,7 @@ pub use legs::{
 };
 pub(crate) use legs::{
     classify_github, classify_gitlab, discover_leg, expand_maintainer_logins, is_decline,
-    select_status_summaries, unchecked_stale_reason,
+    lost_source_warnings, select_status_summaries, unchecked_stale_reason, warning_examples,
 };
 
 #[cfg(test)]
