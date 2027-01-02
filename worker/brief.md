@@ -127,9 +127,10 @@ step in that record, with its decision applied, instead of starting cold.
    for `manual`, `--mode precommit` for `localonly` (it also
    selects `manual`/`trylocal`/`disabled`: check what else runs
    first). Nothing else runs these services. Never hand-edit
-   `Version:`/tarball or fetch the snapshot. Verify generated
-   `Version:` equals the assigned version exactly; drift means
-   upstream moved — escalate, never file. Reconcile `.changes`
+   `Version:`/tarball or fetch the snapshot. Verify
+   generated `Version:` equals the assigned version
+   exactly; drift means upstream moved — escalate, never
+   file. Reconcile `.changes`
    to exactly ONE new entry: keep the generated entry when
    present, else add one; never both. Commit the generated
    files (spec, tarball, `.changes`, `_servicedata`).
