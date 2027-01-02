@@ -47,3 +47,7 @@ yanked = "deny"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# The geectl requirement pins an exact revision until the 0.6.3
+# release carries the rpmvercmp export; this entry comes out
+# with the pin when the registry requirement returns.
+allow-git = ["https://github.com/geckonia/geectl"]

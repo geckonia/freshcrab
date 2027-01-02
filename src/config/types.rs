@@ -2398,7 +2398,7 @@ pub(crate) fn shown_host_collision(
 }
 
 /// Reject the YAML the documented subset never allowed, before the
-/// text reaches noyalib: the library parses full YAML, so inline
+/// text reaches yaml_serde: the library parses full YAML, so inline
 /// flow syntax, `0x`/`0o`/`0b` integers, leading-zero integers,
 /// YAML 1.1 booleans, anchors, aliases, tags, block scalars,
 /// document markers, quoted keys, `key:value` lines with no space
@@ -3044,15 +3044,29 @@ pub(crate) fn contains_unquoted_colon_space(raw: &str) -> bool {
     false
 }
 
-/// Render a mapping key as a plain string. noyalib's mapping keys
-/// are already strings, so this is the identity -- kept as a helper
-/// so the unknown-key checks read the same.
-pub(crate) fn key_as_str(key: &str) -> String {
-    key.to_owned()
+/// Render a mapping key as a plain string. yaml_serde keys are
+/// values: a string key is itself, and a scalar key (bool, number,
+/// null) renders as its plain spelling (`true`, `123`, `1.5`,
+/// `null`), so it reaches the unknown-key and package-name checks
+/// exactly as written and fails there. A sequence or mapping key
+/// has no plain spelling; it renders as a placeholder that is
+/// neither a known key nor a valid package name, so a complex key
+/// fails closed instead of loading.
+pub(crate) fn key_as_str(key: &yaml_serde::Value) -> String {
+    match key {
+        yaml_serde::Value::String(s) => s.clone(),
+        yaml_serde::Value::Bool(b) => b.to_string(),
+        yaml_serde::Value::Number(n) => n.to_string(),
+        yaml_serde::Value::Null => "null".to_string(),
+        yaml_serde::Value::Sequence(_) | yaml_serde::Value::Mapping(_) => {
+            "<complex key>".to_string()
+        }
+        yaml_serde::Value::Tagged(tagged) => key_as_str(&tagged.value),
+    }
 }
 
 pub(crate) fn require_list(
-    map: &serde_yaml::Mapping,
+    map: &yaml_serde::Mapping,
     name: &str,
 ) -> Result<Vec<String>, ConfigError> {
     require_list_shown(map, name, name)
@@ -3064,18 +3078,18 @@ pub(crate) fn require_list(
 /// `host_suffix`) must not echo raw through the list-shape
 /// errors when its shown form redacts the suffix.
 pub(crate) fn require_list_shown(
-    map: &serde_yaml::Mapping,
+    map: &yaml_serde::Mapping,
     name: &str,
     shown_name: &str,
 ) -> Result<Vec<String>, ConfigError> {
     match map.get(name) {
         None => Ok(Vec::new()),
-        Some(serde_yaml::Value::Null) => Ok(Vec::new()),
-        Some(serde_yaml::Value::Sequence(items)) => {
+        Some(yaml_serde::Value::Null) => Ok(Vec::new()),
+        Some(yaml_serde::Value::Sequence(items)) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 match item {
-                    serde_yaml::Value::String(s) => {
+                    yaml_serde::Value::String(s) => {
                         if s.is_empty() {
                             return Err(ConfigError(format!(
                                 "{shown_name}: entries must be non-empty strings",
@@ -3101,15 +3115,15 @@ pub(crate) fn require_list_shown(
     }
 }
 
-pub(crate) fn require_targets(map: &serde_yaml::Mapping) -> Result<Vec<Target>, ConfigError> {
+pub(crate) fn require_targets(map: &yaml_serde::Mapping) -> Result<Vec<Target>, ConfigError> {
     match map.get("targets") {
         None => Ok(vec![Target::Factory]),
         // A bare `targets:` is Null, not an empty list: it gets the
         // precise must-list error, not the generic expected-a-list.
-        Some(serde_yaml::Value::Null) => Err(ConfigError(
+        Some(yaml_serde::Value::Null) => Err(ConfigError(
             "targets: must list at least one target".to_string(),
         )),
-        Some(serde_yaml::Value::Sequence(items)) => {
+        Some(yaml_serde::Value::Sequence(items)) => {
             // Unreachable via `load_config_text`: the pre-pass refuses
             // flow brackets, so `targets: []` never reaches here, and
             // a bare `targets:` is Null. Kept as defence-in-depth for
@@ -3122,7 +3136,7 @@ pub(crate) fn require_targets(map: &serde_yaml::Mapping) -> Result<Vec<Target>, 
             let mut targets = Vec::new();
             for item in items {
                 let item = match item {
-                    serde_yaml::Value::String(s) => s,
+                    yaml_serde::Value::String(s) => s,
                     _ => {
                         return Err(ConfigError(
                             "targets: list entries must be strings".to_string(),
@@ -3147,7 +3161,7 @@ pub(crate) fn require_targets(map: &serde_yaml::Mapping) -> Result<Vec<Target>, 
 /// errors carry: the top-level keys use the bare key name, the
 /// section keys carry their section prefix (`agent max_run_secs`).
 pub(crate) fn require_int_labelled(
-    map: &serde_yaml::Mapping,
+    map: &yaml_serde::Mapping,
     name: &str,
     label: &str,
     default: i64,
@@ -3156,7 +3170,7 @@ pub(crate) fn require_int_labelled(
 ) -> Result<i64, ConfigError> {
     match map.get(name) {
         None => Ok(default),
-        Some(serde_yaml::Value::Number(n)) => {
+        Some(yaml_serde::Value::Number(n)) => {
             let Some(n) = n.as_i64() else {
                 return Err(ConfigError(format!("{label}: expected an integer")));
             };
@@ -3181,7 +3195,7 @@ pub(crate) fn require_int_labelled(
 /// reads as the bare name (`poll_interval_seconds`), a prefix
 /// reads as `prefix name` (`agent max_run_secs`).
 pub(crate) fn require_section_int(
-    section: &serde_yaml::Mapping,
+    section: &yaml_serde::Mapping,
     name: &str,
     prefix: &str,
     default: i64,
@@ -3203,14 +3217,14 @@ pub(crate) fn require_section_int(
 /// the section the errors name (`config`, `observer`, `planner`,
 /// `agent`).
 pub(crate) fn check_unknown_keys(
-    map: &serde_yaml::Mapping,
+    map: &yaml_serde::Mapping,
     known: &[&str],
     label: &str,
     allowed_prefixes: &[&str],
 ) -> Result<(), ConfigError> {
     let unknown: Vec<String> = map
         .keys()
-        .map(|k| key_as_str(k))
+        .map(key_as_str)
         .filter(|k| {
             !known.contains(&k.as_str()) && !allowed_prefixes.iter().any(|p| k.starts_with(p))
         })
@@ -3236,13 +3250,13 @@ pub(crate) fn check_unknown_keys(
 /// as the bare name — the top-level `require_string` delegates
 /// here with `""`.
 pub(crate) fn require_section_string(
-    section: &serde_yaml::Mapping,
+    section: &yaml_serde::Mapping,
     name: &str,
     prefix: &str,
 ) -> Result<String, ConfigError> {
     match section.get(name) {
         None => Ok(String::new()),
-        Some(serde_yaml::Value::String(s)) => Ok(s.clone()),
+        Some(yaml_serde::Value::String(s)) => Ok(s.clone()),
         Some(_) => {
             let label = if prefix.is_empty() {
                 name.to_string()
@@ -3255,7 +3269,7 @@ pub(crate) fn require_section_string(
 }
 
 pub(crate) fn require_int(
-    map: &serde_yaml::Mapping,
+    map: &yaml_serde::Mapping,
     name: &str,
     minimum: i64,
     maximum: i64,
@@ -3278,12 +3292,12 @@ pub(crate) fn require_int(
 /// integer is the count, anything else errors — the observer caps'
 /// shape (0 counts as unset).
 pub(crate) fn require_opt_u32(
-    map: &serde_yaml::Mapping,
+    map: &yaml_serde::Mapping,
     name: &str,
 ) -> Result<Option<u32>, ConfigError> {
     match map.get(name) {
         None => Ok(None),
-        Some(serde_yaml::Value::Number(n)) => {
+        Some(yaml_serde::Value::Number(n)) => {
             let Some(n) = n.as_i64() else {
                 return Err(ConfigError(format!("{name}: expected an integer")));
             };
@@ -3309,7 +3323,7 @@ pub(crate) fn require_opt_u32(
 /// `require_opt_u32`; a negative or over-wide value errors, like
 /// `require_int`.
 pub(crate) fn require_capped_u32(
-    map: &serde_yaml::Mapping,
+    map: &yaml_serde::Mapping,
     name: &str,
     default: u32,
 ) -> Result<Option<u32>, ConfigError> {
@@ -3320,18 +3334,18 @@ pub(crate) fn require_capped_u32(
 }
 
 pub(crate) fn require_bool(
-    map: &serde_yaml::Mapping,
+    map: &yaml_serde::Mapping,
     name: &str,
     default: bool,
 ) -> Result<bool, ConfigError> {
     match map.get(name) {
         None => Ok(default),
-        Some(serde_yaml::Value::Bool(b)) => Ok(*b),
+        Some(yaml_serde::Value::Bool(b)) => Ok(*b),
         Some(_) => Err(ConfigError(format!("{name}: expected a boolean"))),
     }
 }
 
-pub(crate) fn require_string(map: &serde_yaml::Mapping, name: &str) -> Result<String, ConfigError> {
+pub(crate) fn require_string(map: &yaml_serde::Mapping, name: &str) -> Result<String, ConfigError> {
     require_section_string(map, name, "")
 }
 
@@ -3340,7 +3354,7 @@ pub(crate) fn require_string(map: &serde_yaml::Mapping, name: &str) -> Result<St
 /// value is a typo and refuses like any unknown spelling;
 /// only an absent key defaults.
 pub(crate) fn require_releaser_mode(
-    map: &serde_yaml::Mapping,
+    map: &yaml_serde::Mapping,
 ) -> Result<ReleaserMode, ConfigError> {
     if map.get("releaser_mode").is_none() {
         return Ok(ReleaserMode::Disabled);
@@ -3350,7 +3364,7 @@ pub(crate) fn require_releaser_mode(
 }
 
 /// Validate a parsed mapping into a Config.
-pub(crate) fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
+pub(crate) fn validate(map: &yaml_serde::Mapping) -> Result<Config, ConfigError> {
     // Per-host `github_*_<HOST>` keys pass this filter: they
     // are validated against the configured GitHub hosts below, where
     // a key for an unconfigured host fails.

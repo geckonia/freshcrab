@@ -12,8 +12,6 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use fs2::FileExt;
-
 /// The mode a landed atomic write carries. `Preserve` keeps an
 /// existing regular file's mode (the config writer rewrites a
 /// user-owned file) and creates a new file `0600`. `Private`
@@ -837,18 +835,18 @@ fn try_lock_exclusive_with_retry(
 ) -> std::io::Result<()> {
     let mut attempt = 0;
     loop {
-        match file.try_lock_exclusive() {
+        match file.try_lock() {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && attempt < retries => {
+            Err(std::fs::TryLockError::WouldBlock) if attempt < retries => {
                 attempt += 1;
                 on_would_block();
                 sleep(delay);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && hook_on_terminal => {
+            Err(e @ std::fs::TryLockError::WouldBlock) if hook_on_terminal => {
                 on_would_block();
-                return Err(e);
+                return Err(e.into());
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         }
     }
 }
@@ -932,16 +930,15 @@ pub(crate) fn blocking_lock(
         lock_path: path.to_path_buf(),
         source,
     })?;
-    match file.try_lock_exclusive() {
+    match file.try_lock() {
         Ok(()) => return Ok(file),
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => on_wait(),
+        Err(std::fs::TryLockError::WouldBlock) => on_wait(),
         Err(_) => {}
     }
-    file.lock_exclusive()
-        .map_err(|source| WriterLockError::Lock {
-            lock_path: path.to_path_buf(),
-            source,
-        })?;
+    file.lock().map_err(|source| WriterLockError::Lock {
+        lock_path: path.to_path_buf(),
+        source,
+    })?;
     Ok(file)
 }
 
@@ -1461,6 +1458,63 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(hooks, 3);
         assert_eq!(sleeps, 2);
+    }
+
+    #[test]
+    fn file_lock_semantics_shared_exclusive_try_unlock_and_drop() {
+        // The lock contract every writer relies on, through
+        // independent opens of one lock file: shared holds
+        // coexist and exclude an exclusive try, an exclusive
+        // hold excludes shared and exclusive tries with
+        // `WouldBlock`, and both `unlock` and drop release.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("writer.lock");
+        let shared = open_lock_file(&path).unwrap();
+        shared.lock_shared().unwrap();
+        let shared2 = open_lock_file(&path).unwrap();
+        shared2.try_lock_shared().unwrap();
+        let probe = open_lock_file(&path).unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(shared);
+        drop(shared2);
+        // A forked child can hold an inherited descriptor for
+        // its fork-to-exec window, so poll briefly for a
+        // release instead of asserting it is instant.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match probe.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("exclusive lock not acquirable after shared drop: {e}"),
+            }
+        }
+        let other = open_lock_file(&path).unwrap();
+        assert!(matches!(
+            other.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        probe.unlock().unwrap();
+        other.try_lock().unwrap();
+        drop(other);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match probe.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("exclusive lock not acquirable after holder drop: {e}"),
+            }
+        }
     }
 
     #[cfg(unix)]

@@ -967,17 +967,19 @@ fn resolve_git_repo_groups_remembers_first_package_error() {
     );
 }
 
-/// Package probes run bounded-parallel: a large devel
-/// project must not hold scope resolution for the sum of
-/// every package's two OBS reads. Thirty-two packages whose
-/// obsinfo reads each take 100 ms resolve in a few probe
-/// waves, not the 3.2 s a sequential probe pays, and the
-/// outcome is the sequential one: no groups, nothing
-/// unresolved, every devel link cached.
+/// Package probes run bounded-parallel at the auth-gate
+/// cap: a large devel project must not hold scope
+/// resolution for the sum of every package's two OBS
+/// reads, and workers past the cap would only queue
+/// inside the gate. Eight packages whose obsinfo reads
+/// each take 100 ms resolve in cap-sized waves, not the
+/// 800 ms a sequential probe pays, and the outcome is
+/// the sequential one: no groups, nothing unresolved,
+/// every devel link cached.
 #[test]
 fn resolve_git_repo_groups_probes_packages_in_parallel() {
     use crate::http::FakeHttpClient;
-    let packages: Vec<String> = (0..32).map(|index| format!("bar{index}")).collect();
+    let packages: Vec<String> = (0..8).map(|index| format!("bar{index}")).collect();
     let mut http = FakeHttpClient::new().with(
         "https://api.opensuse.org/source/devel:bar/_meta",
         "<project name=\"devel:bar\"><title>devel:bar</title></project>",
@@ -1007,8 +1009,8 @@ fn resolve_git_repo_groups_probes_packages_in_parallel() {
     let resolved = resolve_git_repo_groups(&obs, "devel:bar", &packages, &mut cache).unwrap();
     let elapsed = started.elapsed();
     assert!(
-        elapsed < std::time::Duration::from_millis(1600),
-        "32 probes at 100 ms must overlap, took {elapsed:?}"
+        elapsed < std::time::Duration::from_millis(650),
+        "8 probes at 100 ms must overlap at the cap, took {elapsed:?}"
     );
     assert!(resolved.groups.is_empty());
     assert!(resolved.unresolved_packages.is_empty());
@@ -5106,4 +5108,19 @@ fn factory_name_for_devel_scans_the_unrenamed_candidate_first() {
     .unwrap();
     assert_eq!(mapping.found, vec!["zoo".to_string(), "aaa".to_string()]);
     assert!(mapping.failed.is_empty());
+}
+
+#[test]
+fn git_scope_server_error_classifies_sick_server_only() {
+    assert!(git_scope_server_error(
+        "server_error: the server returned an error"
+    ));
+    assert!(git_scope_server_error(
+        "http status: 503 for https://api.opensuse.org"
+    ));
+    assert!(git_scope_server_error("request timed out"));
+    assert!(!git_scope_server_error(
+        "no scmsync URL resolves a git repo"
+    ));
+    assert!(!git_scope_server_error("malformed scmsync URL endpoint"));
 }
