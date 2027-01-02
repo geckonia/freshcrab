@@ -839,7 +839,10 @@ impl<'a> GitHubSource<'a> {
     /// escalate-only. By default that is involvement:
     /// changes-requested own pull requests,
     /// review-requested, assigned, and items the login is
-    /// mentioned in, commented on, or reviewed. Involved
+    /// mentioned in. Mere commenter/reviewer involvement
+    /// is not needs-you: a direct reply or question
+    /// mentions the login, and review re-requests arrive
+    /// as review-requested. Involved
     /// items queue only while recent (active in the last
     /// thirty days) and only when activity followed the
     /// login's own last comment or review on the item;
@@ -914,16 +917,6 @@ impl<'a> GitHubSource<'a> {
                 GitHubQueueKind::Involved,
                 Some(GitHubInvolvement::Mentioned),
                 format!("is:open mentions:{login} -author:{login} updated:>={recent}"),
-            ),
-            (
-                GitHubQueueKind::Involved,
-                Some(GitHubInvolvement::Commented),
-                format!("is:open commenter:{login} -author:{login} updated:>={recent}"),
-            ),
-            (
-                GitHubQueueKind::Involved,
-                Some(GitHubInvolvement::Reviewed),
-                format!("is:pr is:open reviewed-by:{login} -author:{login} updated:>={recent}"),
             ),
         ];
         for org in orgs {
@@ -3639,28 +3632,27 @@ mod tests {
                 ("github-review-requested", 9),
                 ("github-assigned", 3),
                 ("github-involved", 21),
-                ("github-involved", 24),
-                ("github-involved", 25),
                 ("github-org-queue", 7),
                 ("github-org-queue", 11),
                 ("github-tracking", 31),
             ]
         );
+        // Commenter-only (24, the howdy shape: commented
+        // once, someone replied, no mention/assignment/
+        // review request) and reviewer-only (25) rows are
+        // not needs-you and never queue.
+        assert!(!kinds.iter().any(|(_, n)| *n == 24 || *n == 25));
         // The involved rows name their reasons, merged
         // across searches, with the activity evidence.
-        assert_eq!(
-            read.items[3].involvement,
-            [GitHubInvolvement::Mentioned, GitHubInvolvement::Commented]
-        );
+        assert_eq!(read.items[3].involvement, [GitHubInvolvement::Mentioned]);
         assert_eq!(
             read.items[3].involvement_evidence,
             [
-                "involvement: mentioned, commented",
+                "involvement: mentioned",
                 "last activity: 2026-12-30T10:00:00Z",
                 "your last comment/review: 2026-12-29T09:00:00Z",
             ]
         );
-        assert_eq!(read.items[5].involvement, [GitHubInvolvement::Reviewed]);
         assert!(
             read.present
                 .contains(&("geckonia/geectl".to_string(), 21, GitHubQueueKind::Involved)),
@@ -3669,7 +3661,7 @@ mod tests {
         );
         assert!(!read.items[2].is_pull_request);
         assert_eq!(read.items[2].assignees, ["alice", "plusky"]);
-        assert_eq!(read.items[6].repo, "repos/buildcrab");
+        assert_eq!(read.items[4].repo, "repos/buildcrab");
 
         // A rejected token fails the read as AuthRejected:
         // the caller latches and never presents it again.
@@ -4114,9 +4106,8 @@ mod tests {
             "your last comment/review: none"
         );
         let presented: Vec<u64> = read.present.iter().map(|(_, number, _)| *number).collect();
-        assert_eq!(presented, [1, 5], "{read:?}");
-        assert_eq!(read.failures.len(), 1, "{read:?}");
-        assert_eq!(read.failures[0].0, "involvement activity bob/widgets#5");
+        assert_eq!(presented, [1], "{read:?}");
+        assert!(read.failures.is_empty(), "{read:?}");
     }
 
     #[test]
@@ -4204,10 +4195,12 @@ mod tests {
             .collect();
         assert!(kinds.contains(&("github-tracking", 1)), "{read:?}");
         assert!(kinds.contains(&("github-org-queue", 2)), "{read:?}");
-        assert!(kinds.contains(&("github-involved", 3)), "{read:?}");
+        // Reviewer-only (3, 4) is not needs-you; the
+        // tracking relation (5) still queues for triage.
+        assert!(!kinds.iter().any(|(_, number)| *number == 3), "{read:?}");
         assert!(!kinds.iter().any(|(_, number)| *number == 4), "{read:?}");
-        assert!(!kinds.iter().any(|(_, number)| *number == 5), "{read:?}");
-        assert_eq!(read.failures.len(), 2, "{read:?}");
+        assert!(kinds.contains(&("github-tracking", 5)), "{read:?}");
+        assert!(read.failures.is_empty(), "{read:?}");
 
         // Shared activity budget: 51 involved, 50 checks.
         let mut http = FakeHttpClient::new()
