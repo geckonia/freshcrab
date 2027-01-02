@@ -5457,6 +5457,32 @@ fn needs_you_empty_state_and_bulk_revision_binding() {
         "bulk checkbox carries the decision revision: {html}"
     );
     assert!(html.contains("data-bulk-decision=\"dismissed\""), "{html}");
+    // The checkbox and bar explain themselves in situ:
+    // what selecting does, that recording is local-only
+    // (no GitHub/OBS approve, merge or comment), why only
+    // reviewer items are selectable, and buttons that
+    // start disabled with a live selected count.
+    for needle in [
+        "Select for bulk decision",
+        "Select for bulk decision: ",
+        "does not approve, merge or comment on GitHub or OBS",
+        "other items have no checkbox",
+        "data-bulk-count role=\"status\">0 selected",
+        "data-bulk-decision=\"approved\" disabled",
+        "data-bulk-clear disabled>Clear selection",
+    ] {
+        assert!(html.contains(needle), "bulk UI missing {needle}: {html}");
+    }
+    assert!(
+        !html.contains("> select</label>"),
+        "bare select label: {html}"
+    );
+    for needle in ["updateBulkSelection", "data-bulk-clear", "\" selected\""] {
+        assert!(
+            freshcrab_ui::webui::ISLANDS_JS.contains(needle),
+            "islands missing {needle}"
+        );
+    }
     assert!(freshcrab_ui::webui::ISLANDS_JS.contains("/api/review-decide"));
     // Partial failure is reported per item, not hidden.
     assert!(freshcrab_ui::webui::ISLANDS_JS.contains("not recorded ("));

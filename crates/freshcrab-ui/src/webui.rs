@@ -2993,14 +2993,22 @@ fn render_needs_you(
     }
     let bulk_count = items.iter().filter(|item| item.bulk.is_some()).count();
     if bulk_count > 0 {
-        out.push_str(
-            "<div id=\"bulk-bar\"><p>Bulk reviewer decisions (local record only, no forge write; each item revision-checked): \
-             <button type=\"button\" data-bulk-decision=\"approved\">Record approval for selected</button> \
-             <button type=\"button\" data-bulk-decision=\"declined\">Record decline for selected</button> \
-             <button type=\"button\" data-bulk-decision=\"dismissed\">Dismiss selected locally</button></p>\
+        out.push_str(&format!(
+            "<div id=\"bulk-bar\"><p><strong>Bulk reviewer decisions.</strong> \
+             Tick \u{201c}Select for bulk decision\u{201d} on reviewer items below \
+             ({bulk_count} selectable; other items have no checkbox \
+             because they are decided by opening the item, not here). \
+             Recording an approval, decline or dismissal only writes freshcrab\u{2019}s \
+             local record \u{2014} it does not approve, merge or comment on GitHub or OBS. \
+             Each item is revision-checked, so a changed item is refused, not decided stale.</p>\
+             <p><span data-bulk-count role=\"status\">0 selected</span> \
+             <button type=\"button\" data-bulk-decision=\"approved\" disabled>Record approval for selected</button> \
+             <button type=\"button\" data-bulk-decision=\"declined\" disabled>Record decline for selected</button> \
+             <button type=\"button\" data-bulk-decision=\"dismissed\" disabled>Dismiss selected locally</button> \
+             <button type=\"button\" data-bulk-clear disabled>Clear selection</button></p>\
              <ul data-bulk-results role=\"status\"></ul>\
-             <noscript><p>Bulk decisions need JavaScript; open each item instead.</p></noscript></div>\n",
-        );
+             <noscript><p>Bulk decisions need JavaScript; open each item instead.</p></noscript></div>\n"
+        ));
     }
     out.push_str("<ol id=\"needs-you-list\">\n");
     for item in &items {
@@ -3015,10 +3023,11 @@ fn render_needs_you(
         };
         let bulk = match &item.bulk {
             Some((instance, reference, revision)) => format!(
-                "<label><input type=\"checkbox\" data-bulk-item data-instance=\"{}\" data-reference=\"{}\" data-decision-revision=\"{}\"> select</label> ",
+                "<label><input type=\"checkbox\" data-bulk-item data-instance=\"{}\" data-reference=\"{}\" data-decision-revision=\"{}\" aria-label=\"Select for bulk decision: {}\"> Select for bulk decision</label><br>",
                 escape_html(instance),
                 escape_html(reference),
                 escape_html(revision),
+                escape_html(reference),
             ),
             None => String::new(),
         };
