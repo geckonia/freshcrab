@@ -2506,12 +2506,61 @@ pub(crate) enum PackageScmsyncProbe {
     Unresolved(String),
 }
 
+/// One package probe step: a finished outcome, or the stopped
+/// marker for a package skipped because a rejection is already
+/// noted. The marker carries no reason of its own: the caller
+/// formats it after restoring the rejection on its own thread,
+/// so a skipped package names the original reason even when
+/// only the shared stop reached the worker.
+pub(crate) enum PackageProbeStep {
+    Done(PackageScmsyncProbe),
+    Stopped,
+}
+
+/// A worker's first noted auth rejection, with the package
+/// index it was noted on: the caller restores the lowest
+/// observed index, so the restored reason does not depend on
+/// worker scheduling or join order.
+pub(crate) type FirstRejection = Option<(usize, crate::error::AuthRejection)>;
+
+/// Record the worker thread's noted rejection against the
+/// package index being read, the first time one appears.
+fn observe_first_rejection(first: &mut FirstRejection, index: usize) {
+    if first.is_none()
+        && let Some(rejection) = crate::error::peek_auth_rejection()
+    {
+        *first = Some((index, rejection));
+    }
+}
+
+/// Restore the lowest-index worker rejection on the calling
+/// thread, shared by the parallel probes and the cache warm.
+/// A rejection the caller already noted wins, as the first
+/// noted always does.
+pub(crate) fn renote_lowest_rejection(firsts: impl IntoIterator<Item = FirstRejection>) {
+    if let Some((_, rejection)) = firsts.into_iter().flatten().min_by_key(|(index, _)| *index) {
+        crate::error::note_typed_auth_rejection(rejection);
+    }
+}
+
+/// Format a finished probe step for the caller: a stopped
+/// package reports unresolved with the guard error, which
+/// names the rejection restored on the calling thread.
+fn finish_probe_step(step: PackageProbeStep) -> PackageScmsyncProbe {
+    match step {
+        PackageProbeStep::Done(outcome) => outcome,
+        PackageProbeStep::Stopped => {
+            PackageScmsyncProbe::Unresolved(crate::error::auth_guard_error().to_string())
+        }
+    }
+}
+
 /// One probe worker's outcomes, devel-link resolutions and
-/// any auth rejection it noted on its own thread.
+/// the first auth rejection it noted on its own thread.
 pub(crate) type ProbeWorkerOutcome = (
-    Vec<(usize, PackageScmsyncProbe)>,
+    Vec<(usize, PackageProbeStep)>,
     DevelNameCache,
-    Option<crate::error::AuthRejection>,
+    FirstRejection,
 );
 
 /// Probe every package's scmsync URL bounded-parallel and
@@ -2533,7 +2582,13 @@ pub(crate) fn probe_package_scmsyncs(
             .map(|package| {
                 (
                     package.clone(),
-                    probe_package_scmsync(obs, project, package, devel_cache, None),
+                    finish_probe_step(probe_package_scmsync(
+                        obs,
+                        project,
+                        package,
+                        devel_cache,
+                        None,
+                    )),
                 )
             })
             .collect();
@@ -2541,12 +2596,14 @@ pub(crate) fn probe_package_scmsyncs(
     // The auth-rejection latch is thread-local, so workers
     // share this stop flag instead: seeded from the caller's
     // latch, set by any worker that notes a rejection, and
-    // checked at every probe head. A worker-noted rejection
-    // is re-noted on the calling thread after the join, so
-    // the daemon breaker and later projects see it exactly
-    // as after a sequential probe. Presentations already in
-    // flight when the rejection lands are bounded by the
-    // worker count; no new probe starts after it.
+    // checked at every probe head and again before the
+    // scmsync read. The lowest-index worker rejection is
+    // re-noted on the calling thread after the join, so the
+    // daemon breaker and later projects see it exactly as
+    // after a sequential probe, and stopped packages are
+    // formatted only after that restore. Presentations
+    // already in flight when the rejection lands are bounded
+    // by the worker count; no new read starts after it.
     let stop = std::sync::atomic::AtomicBool::new(crate::error::auth_rejection_noted());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let seeded: &DevelNameCache = devel_cache;
@@ -2560,6 +2617,7 @@ pub(crate) fn probe_package_scmsyncs(
                     // is not re-read.
                     let mut cache = DevelNameCache::new();
                     let mut outcomes = Vec::new();
+                    let mut first = None;
                     loop {
                         let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(package) = packages.get(index) else {
@@ -2572,11 +2630,12 @@ pub(crate) fn probe_package_scmsyncs(
                             index,
                             probe_package_scmsync(obs, project, package, &mut cache, Some(&stop)),
                         ));
+                        observe_first_rejection(&mut first, index);
                         if crate::error::auth_rejection_noted() {
                             stop.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
-                    (outcomes, cache, crate::error::peek_auth_rejection())
+                    (outcomes, cache, first)
                 })
             })
             .collect();
@@ -2588,18 +2647,18 @@ pub(crate) fn probe_package_scmsyncs(
             })
             .collect()
     });
-    let mut indexed: Vec<(usize, PackageScmsyncProbe)> = Vec::with_capacity(packages.len());
-    for (outcomes, cache, rejection) in per_worker {
+    let mut indexed: Vec<(usize, PackageProbeStep)> = Vec::with_capacity(packages.len());
+    let mut firsts = Vec::new();
+    for (outcomes, cache, first) in per_worker {
         indexed.extend(outcomes);
         merge_devel_cache(devel_cache, cache);
-        if let Some(rejection) = rejection {
-            crate::error::note_auth_rejection(rejection.reason);
-        }
+        firsts.push(first);
     }
+    renote_lowest_rejection(firsts);
     indexed.sort_by_key(|(index, _)| *index);
     indexed
         .into_iter()
-        .map(|(index, outcome)| (packages[index].clone(), outcome))
+        .map(|(index, step)| (packages[index].clone(), finish_probe_step(step)))
         .collect()
 }
 
@@ -2640,71 +2699,84 @@ pub(crate) fn warm_devel_cache(
         }
         return;
     }
+    // Pending keeps input order, so the lowest pending index
+    // is the earliest uncached package: the same lowest-index
+    // restore as the probes, over the packages actually read.
     let stop = std::sync::atomic::AtomicBool::new(crate::error::auth_rejection_noted());
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let per_worker: Vec<(DevelNameCache, Option<crate::error::AuthRejection>)> =
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut cache = DevelNameCache::new();
-                        loop {
-                            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(package) = pending.get(index) else {
-                                break;
-                            };
-                            if stop.load(std::sync::atomic::Ordering::Relaxed)
-                                || crate::error::auth_rejection_noted()
-                            {
-                                break;
-                            }
-                            let _ = resolve_devel_link(obs, package, &mut cache);
-                            if crate::error::auth_rejection_noted() {
-                                stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
+    let per_worker: Vec<(DevelNameCache, FirstRejection)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut cache = DevelNameCache::new();
+                    let mut first = None;
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(package) = pending.get(index) else {
+                            break;
+                        };
+                        if stop.load(std::sync::atomic::Ordering::Relaxed)
+                            || crate::error::auth_rejection_noted()
+                        {
+                            break;
                         }
-                        (cache, crate::error::peek_auth_rejection())
-                    })
+                        let _ = resolve_devel_link(obs, package, &mut cache);
+                        observe_first_rejection(&mut first, index);
+                        if crate::error::auth_rejection_noted() {
+                            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    (cache, first)
                 })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| match handle.join() {
-                    Ok(done) => done,
-                    Err(payload) => std::panic::resume_unwind(payload),
-                })
-                .collect()
-        });
-    for (cache, rejection) in per_worker {
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| match handle.join() {
+                Ok(done) => done,
+                Err(payload) => std::panic::resume_unwind(payload),
+            })
+            .collect()
+    });
+    let mut firsts = Vec::new();
+    for (cache, first) in per_worker {
         merge_devel_cache(devel_cache, cache);
-        if let Some(rejection) = rejection {
-            crate::error::note_auth_rejection(rejection.reason);
-        }
+        firsts.push(first);
     }
+    renote_lowest_rejection(firsts);
 }
 
 /// Probe one package: the scmsync URL is read under the devel
 /// name, resolved through the cached devel link — a renamed
 /// package syncs from its devel name, never its Factory name.
 /// A link that cannot be read is unresolved, like a failed
-/// scmsync read.
+/// scmsync read. The shared stop is checked at the head and
+/// again before the scmsync read: a worker held in its link
+/// read while another worker notes a rejection must not
+/// present the credential for the second read, and the guard
+/// on that read only sees this worker's own latch.
 pub(crate) fn probe_package_scmsync(
     obs: &SshObsClient,
     project: &str,
     package: &str,
     devel_cache: &mut DevelNameCache,
     stop: Option<&std::sync::atomic::AtomicBool>,
-) -> PackageScmsyncProbe {
-    if crate::error::auth_rejection_noted()
-        || stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
-    {
-        return PackageScmsyncProbe::Unresolved(crate::error::auth_guard_error().to_string());
+) -> PackageProbeStep {
+    let stopped = || {
+        crate::error::auth_rejection_noted()
+            || stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
+    };
+    if stopped() {
+        return PackageProbeStep::Stopped;
     }
     let devel = match devel_name_for_factory(obs, project, package, devel_cache) {
         Ok(devel) => devel,
-        Err(error) => return PackageScmsyncProbe::Unresolved(error),
+        Err(error) => return PackageProbeStep::Done(PackageScmsyncProbe::Unresolved(error)),
     };
-    match obs.package_scmsync(None, project, &devel) {
+    if stopped() {
+        return PackageProbeStep::Stopped;
+    }
+    PackageProbeStep::Done(match obs.package_scmsync(None, project, &devel) {
         Ok(Some(url)) => match crate::obs_gateway::scmsync_owner_repo(&url) {
             Some((owner, repo)) => PackageScmsyncProbe::Repo {
                 endpoint: crate::obs_gateway::scmsync_endpoint(&url),
@@ -2717,7 +2789,7 @@ pub(crate) fn probe_package_scmsync(
         },
         Ok(None) => PackageScmsyncProbe::None,
         Err(error) => PackageScmsyncProbe::Unresolved(error.to_string()),
-    }
+    })
 }
 
 /// Validate explicit `--project` values: CLI values are user

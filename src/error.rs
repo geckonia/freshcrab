@@ -79,8 +79,11 @@ pub fn note_auth_rejection(reason: String) {
 }
 
 /// Note a rejection with its kind already classified: the first
-/// noted rejection wins, later notes do not replace it.
-fn note_typed_auth_rejection(rejection: AuthRejection) {
+/// noted rejection wins, later notes do not replace it. A
+/// worker-noted rejection restored on the calling thread goes
+/// through here, so its kind survives the restore instead of
+/// being reclassified from the reason text.
+pub(crate) fn note_typed_auth_rejection(rejection: AuthRejection) {
     NOTED_AUTH_REJECTION.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.is_none() {

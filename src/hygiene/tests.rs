@@ -1065,6 +1065,380 @@ fn resolve_git_repo_groups_parallel_probe_notes_auth_rejection() {
     );
 }
 
+/// A worker held in its devel-link read while another worker
+/// notes a rejection must not start the scmsync read once the
+/// link lands: the shared stop is rechecked before the second
+/// read, so the credential is not presented again, and the
+/// held package reports unresolved with the rejection reason.
+#[test]
+fn probe_package_scmsyncs_held_link_stops_before_scmsync_read() {
+    use super::core::{PackageScmsyncProbe, probe_package_scmsyncs};
+    use crate::http::FakeHttpClient;
+    let _ = crate::error::take_auth_rejection();
+    let http = FakeHttpClient::new()
+        .with(
+            "https://api.opensuse.org/source/openSUSE:Factory/held/_meta",
+            "<package name=\"held\" project=\"openSUSE:Factory\">\
+             <devel project=\"devel:bar\" package=\"held\"/></package>",
+        )
+        .with_delay(
+            "https://api.opensuse.org/source/openSUSE:Factory/held/_meta",
+            std::time::Duration::from_millis(1000),
+        )
+        .with_status(
+            "https://api.opensuse.org/source/devel:bar/held/_scmsync.obsinfo",
+            404,
+            "not found",
+        )
+        .with(
+            "https://api.opensuse.org/source/openSUSE:Factory/rejecter/_meta",
+            "<package name=\"rejecter\" project=\"openSUSE:Factory\">\
+             <devel project=\"devel:bar\" package=\"rejecter\"/></package>",
+        )
+        .with_status(
+            "https://api.opensuse.org/source/devel:bar/rejecter/_scmsync.obsinfo",
+            401,
+            "authentication rejected",
+        );
+    let obs = crate::test_support::test_obs_client_as(&http, "bob");
+    let packages = vec!["held".to_string(), "rejecter".to_string()];
+    let outcomes = probe_package_scmsyncs(&obs, "devel:bar", &packages, &mut DevelNameCache::new());
+    assert_eq!(
+        outcomes
+            .iter()
+            .map(|(package, _)| package.as_str())
+            .collect::<Vec<_>>(),
+        vec!["held", "rejecter"]
+    );
+    for (package, outcome) in &outcomes {
+        match outcome {
+            PackageScmsyncProbe::Unresolved(reason) => assert!(
+                reason.contains("rejecter"),
+                "{package} unresolved with the rejection reason: {reason}"
+            ),
+            _ => panic!("{package} must report unresolved after the rejection"),
+        }
+    }
+    assert!(
+        !http
+            .authed_gets()
+            .iter()
+            .any(|url| url.contains("devel:bar/held/_scmsync.obsinfo")),
+        "no scmsync read for the held package: {:?}",
+        http.authed_gets()
+    );
+    let rejection = crate::error::take_auth_rejection().expect("rejection restored on caller");
+    assert!(rejection.contains("rejecter"), "{rejection}");
+}
+
+/// A rejection already noted on the caller before the probe
+/// skips every package, sequentially or in parallel: each one
+/// reports unresolved in input order with the original reason,
+/// and no credential is presented at all.
+#[test]
+fn probe_package_scmsyncs_preexisting_rejection_skips_in_input_order() {
+    use super::core::{PackageScmsyncProbe, probe_package_scmsyncs};
+    use crate::http::FakeHttpClient;
+    let _ = crate::error::take_auth_rejection();
+    crate::error::note_auth_rejection("original rejection marker".to_string());
+    let http = FakeHttpClient::new();
+    let obs = crate::test_support::test_obs_client_as(&http, "bob");
+    for packages in [
+        vec!["one".to_string()],
+        vec!["one".to_string(), "two".to_string(), "three".to_string()],
+    ] {
+        let outcomes =
+            probe_package_scmsyncs(&obs, "devel:bar", &packages, &mut DevelNameCache::new());
+        assert_eq!(
+            outcomes
+                .iter()
+                .map(|(package, _)| package.as_str())
+                .collect::<Vec<_>>(),
+            packages.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        for (package, outcome) in &outcomes {
+            match outcome {
+                PackageScmsyncProbe::Unresolved(reason) => assert!(
+                    reason.contains("original rejection marker"),
+                    "{package} keeps the original reason: {reason}"
+                ),
+                _ => panic!("{package} must report unresolved"),
+            }
+        }
+    }
+    assert!(
+        http.authed_gets().is_empty(),
+        "no presentation after a noted rejection: {:?}",
+        http.authed_gets()
+    );
+    assert_eq!(
+        crate::error::take_auth_rejection().as_deref(),
+        Some("original rejection marker")
+    );
+}
+
+/// Two workers noting distinct rejections restore the lowest
+/// package index's reason on the caller, even when the later
+/// package's rejection lands first: the restored reason must
+/// not depend on worker scheduling or join order.
+#[test]
+fn probe_package_scmsyncs_restores_lowest_index_rejection() {
+    use super::core::{PackageScmsyncProbe, probe_package_scmsyncs};
+    use crate::http::FakeHttpClient;
+    let _ = crate::error::take_auth_rejection();
+    let http = FakeHttpClient::new()
+        .with(
+            "https://api.opensuse.org/source/openSUSE:Factory/aaa/_meta",
+            "<package name=\"aaa\" project=\"openSUSE:Factory\">\
+             <devel project=\"devel:bar\" package=\"aaa\"/></package>",
+        )
+        .with_status(
+            "https://api.opensuse.org/source/devel:bar/aaa/_scmsync.obsinfo",
+            401,
+            "authentication rejected",
+        )
+        .with_delay(
+            "https://api.opensuse.org/source/devel:bar/aaa/_scmsync.obsinfo",
+            std::time::Duration::from_millis(1200),
+        )
+        .with(
+            "https://api.opensuse.org/source/openSUSE:Factory/bbb/_meta",
+            "<package name=\"bbb\" project=\"openSUSE:Factory\">\
+             <devel project=\"devel:bar\" package=\"bbb\"/></package>",
+        )
+        .with_delay(
+            "https://api.opensuse.org/source/openSUSE:Factory/bbb/_meta",
+            std::time::Duration::from_millis(400),
+        )
+        .with_status(
+            "https://api.opensuse.org/source/devel:bar/bbb/_scmsync.obsinfo",
+            401,
+            "authentication rejected",
+        );
+    let obs = crate::test_support::test_obs_client_as(&http, "bob");
+    let packages = vec!["aaa".to_string(), "bbb".to_string()];
+    let outcomes = probe_package_scmsyncs(&obs, "devel:bar", &packages, &mut DevelNameCache::new());
+    assert_eq!(
+        outcomes
+            .iter()
+            .map(|(package, _)| package.as_str())
+            .collect::<Vec<_>>(),
+        vec!["aaa", "bbb"]
+    );
+    for (package, outcome) in &outcomes {
+        assert!(
+            matches!(outcome, PackageScmsyncProbe::Unresolved(_)),
+            "{package} must report unresolved"
+        );
+    }
+    let rejection = crate::error::take_auth_rejection().expect("rejection restored on caller");
+    assert!(
+        rejection.contains("aaa") && !rejection.contains("bbb"),
+        "lowest package index wins: {rejection}"
+    );
+}
+
+/// Warming shares the probe's rejection restore: distinct
+/// worker rejections restore the lowest package index's reason
+/// even when the later package's rejection lands first.
+#[test]
+fn warm_devel_cache_restores_lowest_index_rejection() {
+    use super::core::warm_devel_cache;
+    use crate::http::FakeHttpClient;
+    let _ = crate::error::take_auth_rejection();
+    let http = FakeHttpClient::new()
+        .with_status(
+            "https://api.opensuse.org/source/openSUSE:Factory/aaa/_meta",
+            401,
+            "authentication rejected",
+        )
+        .with_delay(
+            "https://api.opensuse.org/source/openSUSE:Factory/aaa/_meta",
+            std::time::Duration::from_millis(1200),
+        )
+        .with_status(
+            "https://api.opensuse.org/source/openSUSE:Factory/bbb/_meta",
+            401,
+            "authentication rejected",
+        )
+        .with_delay(
+            "https://api.opensuse.org/source/openSUSE:Factory/bbb/_meta",
+            std::time::Duration::from_millis(400),
+        );
+    let obs = crate::test_support::test_obs_client_as(&http, "bob");
+    let packages = vec!["aaa".to_string(), "bbb".to_string()];
+    let mut cache = DevelNameCache::new();
+    warm_devel_cache(&obs, &packages, &mut cache);
+    assert_eq!(cache.len(), packages.len());
+    let rejection = crate::error::take_auth_rejection().expect("rejection restored on caller");
+    assert!(
+        rejection.contains("aaa") && !rejection.contains("bbb"),
+        "lowest package index wins: {rejection}"
+    );
+}
+
+/// The shared restore selects the lowest observed index
+/// whatever order the workers are joined in, and restores
+/// nothing when no worker noted a rejection.
+#[test]
+fn renote_lowest_rejection_selects_lowest_index_in_any_order() {
+    use super::core::renote_lowest_rejection;
+    let rejection = |reason: &str| crate::error::AuthRejection {
+        kind: None,
+        reason: reason.to_string(),
+    };
+    let _ = crate::error::take_auth_rejection();
+    renote_lowest_rejection([None, None]);
+    assert!(!crate::error::auth_rejection_noted());
+    renote_lowest_rejection([
+        Some((5, rejection("later package"))),
+        None,
+        Some((2, rejection("earliest package"))),
+        Some((9, rejection("latest package"))),
+    ]);
+    assert_eq!(
+        crate::error::take_auth_rejection().as_deref(),
+        Some("earliest package")
+    );
+}
+
+/// A resolved devel link wins over a cached error for the same
+/// package in both merge orders, so duplicate names probed
+/// concurrently cannot keep an error over a success. A no-link
+/// success counts as a success the same way.
+#[test]
+fn merge_devel_cache_success_wins_over_error_in_both_orders() {
+    use super::core::merge_devel_cache;
+    let success = || Ok(Some(("devel:bar".to_string(), "bar".to_string())));
+    let mut into = DevelNameCache::new();
+    into.insert("foo".to_string(), Err("boom".to_string()));
+    let mut from = DevelNameCache::new();
+    from.insert("foo".to_string(), success());
+    merge_devel_cache(&mut into, from);
+    assert_eq!(into.get("foo"), Some(&success()));
+
+    let mut into = DevelNameCache::new();
+    into.insert("foo".to_string(), success());
+    let mut from = DevelNameCache::new();
+    from.insert("foo".to_string(), Err("boom".to_string()));
+    merge_devel_cache(&mut into, from);
+    assert_eq!(into.get("foo"), Some(&success()));
+
+    let mut into = DevelNameCache::new();
+    into.insert("foo".to_string(), Err("boom".to_string()));
+    let mut from = DevelNameCache::new();
+    from.insert("foo".to_string(), Ok(None));
+    merge_devel_cache(&mut into, from);
+    assert_eq!(into.get("foo"), Some(&Ok(None)));
+    let mut from = DevelNameCache::new();
+    from.insert("foo".to_string(), Err("boom".to_string()));
+    merge_devel_cache(&mut into, from);
+    assert_eq!(into.get("foo"), Some(&Ok(None)));
+}
+
+/// Warming reads only the uncached packages: a package already
+/// in the cache is not re-read, the uncached ones are, and the
+/// cached entry survives the merge unchanged.
+#[test]
+fn warm_devel_cache_does_not_read_cached_packages() {
+    use super::core::warm_devel_cache;
+    use crate::http::FakeHttpClient;
+    let http = FakeHttpClient::new()
+        .with(
+            "https://api.opensuse.org/source/openSUSE:Factory/fresh1/_meta",
+            "<package name=\"fresh1\" project=\"openSUSE:Factory\">\
+             <devel project=\"devel:bar\" package=\"fresh1\"/></package>",
+        )
+        .with(
+            "https://api.opensuse.org/source/openSUSE:Factory/fresh2/_meta",
+            "<package name=\"fresh2\" project=\"openSUSE:Factory\">\
+             <devel project=\"devel:bar\" package=\"fresh2\"/></package>",
+        );
+    let obs = crate::test_support::test_obs_client_as(&http, "bob");
+    let mut cache = DevelNameCache::new();
+    cache.insert(
+        "cached".to_string(),
+        Ok(Some(("devel:bar".to_string(), "cached".to_string()))),
+    );
+    let packages = vec![
+        "cached".to_string(),
+        "fresh1".to_string(),
+        "fresh2".to_string(),
+    ];
+    warm_devel_cache(&obs, &packages, &mut cache);
+    let gets = http.authed_gets();
+    assert!(
+        !gets.iter().any(|url| url.contains("/cached/_meta")),
+        "cached package is not re-read: {gets:?}"
+    );
+    assert!(
+        gets.iter().any(|url| url.contains("/fresh1/_meta")),
+        "{gets:?}"
+    );
+    assert!(
+        gets.iter().any(|url| url.contains("/fresh2/_meta")),
+        "{gets:?}"
+    );
+    assert_eq!(cache.len(), packages.len());
+    assert_eq!(
+        cache.get("cached"),
+        Some(&Ok(Some(("devel:bar".to_string(), "cached".to_string()))))
+    );
+}
+
+/// Probes seed each worker from the pass cache: a package
+/// whose devel link is already cached costs no link read, only
+/// its scmsync read.
+#[test]
+fn probe_package_scmsyncs_seeded_cache_skips_link_reads() {
+    use super::core::{PackageScmsyncProbe, probe_package_scmsyncs};
+    use crate::http::FakeHttpClient;
+    let http = FakeHttpClient::new()
+        .with_status(
+            "https://api.opensuse.org/source/devel:bar/bar1/_scmsync.obsinfo",
+            404,
+            "not found",
+        )
+        .with_status(
+            "https://api.opensuse.org/source/devel:bar/bar2/_scmsync.obsinfo",
+            404,
+            "not found",
+        );
+    let obs = crate::test_support::test_obs_client_as(&http, "bob");
+    let mut cache = DevelNameCache::new();
+    cache.insert(
+        "bar1".to_string(),
+        Ok(Some(("devel:bar".to_string(), "bar1".to_string()))),
+    );
+    cache.insert("bar2".to_string(), Ok(None));
+    let packages = vec!["bar1".to_string(), "bar2".to_string()];
+    let outcomes = probe_package_scmsyncs(&obs, "devel:bar", &packages, &mut cache);
+    assert_eq!(
+        outcomes
+            .iter()
+            .map(|(package, _)| package.as_str())
+            .collect::<Vec<_>>(),
+        vec!["bar1", "bar2"]
+    );
+    for (package, outcome) in &outcomes {
+        assert!(
+            matches!(outcome, PackageScmsyncProbe::None),
+            "{package} has no scmsync"
+        );
+    }
+    let gets = http.authed_gets();
+    assert!(
+        !gets.iter().any(|url| url.contains("openSUSE:Factory")),
+        "seeded links are not re-read: {gets:?}"
+    );
+    assert_eq!(
+        gets.iter()
+            .filter(|url| url.contains("_scmsync.obsinfo"))
+            .count(),
+        packages.len()
+    );
+}
+
 /// The remembered error does not fail the project when a later
 /// package resolves: the obsinfo fallback returns `url#revision`
 /// and the repo parses without the fragment. The resolving
