@@ -2601,7 +2601,7 @@ fn host_suffix_credential_collision_rejected_at_load() {
             instance: "a-SECRETmarker.example.com".to_string(),
         },
     ];
-    let err = validate_github_repos_by_host(&serde_yaml::Mapping::new(), &entries).unwrap_err();
+    let err = validate_github_repos_by_host(&yaml_serde::Mapping::new(), &entries).unwrap_err();
     assert!(err.to_string().contains("github_repos key"), "{err}");
     assert!(
         !err.to_string()
@@ -3851,7 +3851,7 @@ fn package_overrides_rejects_excluded_package() {
 #[test]
 fn unquoted_trailing_zero_pin_loses_spelling() {
     // A bare `4.70` parses as a YAML float, not a string: the
-    // spelling is lost at parse time (serde_yaml keeps only
+    // spelling is lost at parse time (yaml_serde keeps only
     // the f64), so the pin reads "4.7". Quote pins like 4.70.
     // The queue-time note names the effective pin, so the loss
     // is visible, not silent.
@@ -4675,12 +4675,92 @@ fn subset_rejects_inert_yaml() {
     assert!(load_config_text("\u{feff}concurrency: 3\n").is_err());
 }
 
-/// A complex key is rejected. noyalib's mapping keys are strings,
-/// so a sequence key fails at parse time and the error no longer
-/// names the key; the contract is the rejection, not the name.
+/// A complex key is rejected. yaml_serde parses a sequence key
+/// into a value key, so the rejection comes from the unknown-key
+/// check rendering it as a placeholder; the contract is the
+/// rejection, not the name.
 #[test]
 fn subset_complex_keys_are_rejected() {
     assert!(load_config_text("[foo]: 1\n").is_err());
+}
+
+/// Scalar keys render as their plain spelling and fail the
+/// unknown-key check at the top level; under `package_overrides:`
+/// the same spelling is the package name, as it was when mapping
+/// keys were strings.
+#[test]
+fn subset_scalar_keys_render_as_plain_spelling() {
+    for text in ["123: 1\n", "true: 1\n", "1.5: 1\n", "~: 1\n", "null: 1\n"] {
+        let err = load_config_text(text).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown config keys"),
+            "{text:?} got: {err}"
+        );
+    }
+    let cfg = load_config_text("package_overrides:\n  123:\n    skip: held back\n").unwrap();
+    assert_eq!(
+        cfg.package_override("123").unwrap().skip.as_deref(),
+        Some("held back")
+    );
+    let cfg = load_config_text("package_overrides:\n  true:\n    skip: held back\n").unwrap();
+    assert_eq!(
+        cfg.package_override("true").unwrap().skip.as_deref(),
+        Some("held back")
+    );
+    // A complex key under package_overrides is not a package name.
+    assert!(load_config_text("package_overrides:\n  [foo]:\n    skip: held back\n").is_err());
+}
+
+/// Merge keys are not applied: `<<` is an unknown key, never a
+/// silent splice of the nested mapping into the config.
+#[test]
+fn subset_merge_keys_are_not_applied() {
+    assert!(load_config_text("<<:\n  concurrency: 3\n").is_err());
+    assert!(load_config_text("observer:\n  <<:\n    token_cap: 3\n").is_err());
+}
+
+/// Number spellings the subset reads as strings stay strings, and
+/// non-integer numbers never satisfy an integer field.
+#[test]
+fn subset_number_spellings_keep_their_types() {
+    let cfg = load_config_text("bugzilla_search: 1_000\n").unwrap();
+    assert_eq!(cfg.bugzilla_search, "1_000");
+    let cfg = load_config_text("bugzilla_search: 2027-01-02\n").unwrap();
+    assert_eq!(cfg.bugzilla_search, "2027-01-02");
+    for spelling in ["1_000", "1.0", "1e3", ".inf", "-.inf", ".nan"] {
+        assert!(
+            load_config_text(&format!("concurrency: {spelling}\n")).is_err(),
+            "concurrency: {spelling} must not load as an integer"
+        );
+    }
+}
+
+/// A parse failure surfaces only its location, in line/column
+/// form; the parser message (which can echo config text) never
+/// rides along.
+#[test]
+fn subset_parse_errors_name_only_the_location() {
+    let err = load_config_text("concurrency: 99999999999999999999999\n").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("YAML parse error at line 1, column 14"),
+        "got: {err}"
+    );
+    // Tab indentation is refused by the pre-pass, with its line.
+    let err = load_config_text("observer:\n\ttoken_cap: 3\n").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("line 2: tabs are not allowed for indentation"),
+        "got: {err}"
+    );
+}
+
+/// CRLF line endings load the same as LF.
+#[test]
+fn subset_crlf_loads() {
+    let cfg = load_config_text("concurrency: 3\r\npackages:\r\n  - foo\r\n").unwrap();
+    assert_eq!(cfg.concurrency, 3);
+    assert_eq!(cfg.packages, vec!["foo".to_string()]);
 }
 
 /// Refused numeric spellings are named in the diagnostic:

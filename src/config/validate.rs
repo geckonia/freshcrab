@@ -266,17 +266,17 @@ pub(crate) const TRACK_REGISTRIES: &[&str] =
 /// load cannot know the Factory list, so any valid name passes
 /// and a partner with no surviving entry in the sweep notes at runtime.
 pub(crate) fn validate_package_overrides(
-    map: &serde_yaml::Mapping,
+    map: &yaml_serde::Mapping,
     packages: &[String],
     exclusions: &[String],
 ) -> Result<Vec<PackageOverride>, ConfigError> {
     let Some(section) = map.get("package_overrides") else {
         return Ok(Vec::new());
     };
-    if matches!(section, serde_yaml::Value::Null) {
+    if matches!(section, yaml_serde::Value::Null) {
         return Ok(Vec::new());
     }
-    let serde_yaml::Value::Mapping(section) = section else {
+    let yaml_serde::Value::Mapping(section) = section else {
         return Err(ConfigError(
             "package_overrides: expected a section".to_string(),
         ));
@@ -291,7 +291,7 @@ pub(crate) fn validate_package_overrides(
             )));
         }
         let shown_package = shown_config_label(&package);
-        let serde_yaml::Value::Mapping(override_map) = value else {
+        let yaml_serde::Value::Mapping(override_map) = value else {
             return Err(ConfigError(format!(
                 "package_overrides {shown_package}: expected an override mapping"
             )));
@@ -309,7 +309,7 @@ pub(crate) fn validate_package_overrides(
         };
         let lockstep_with = match override_map.get("lockstep_with") {
             None => None,
-            Some(serde_yaml::Value::String(s)) => {
+            Some(yaml_serde::Value::String(s)) => {
                 let partner = s.trim();
                 if !valid_bare_package_name(partner) {
                     return Err(ConfigError(format!(
@@ -334,7 +334,7 @@ pub(crate) fn validate_package_overrides(
         }
         let skip = match override_map.get("skip") {
             None => None,
-            Some(serde_yaml::Value::String(s)) => {
+            Some(yaml_serde::Value::String(s)) => {
                 let reason = s.trim();
                 if reason.is_empty() {
                     return Err(ConfigError(format!(
@@ -440,10 +440,10 @@ pub(crate) fn validate_package_overrides(
 /// pin would be a footgun. The spelling is lost at parse time for
 /// trailing-zero decimals (a bare `4.70` reads as `4.7`), so quote
 /// pins like that. Anything else errors.
-pub(crate) fn require_pin(package: &str, value: &serde_yaml::Value) -> Result<String, ConfigError> {
+pub(crate) fn require_pin(package: &str, value: &yaml_serde::Value) -> Result<String, ConfigError> {
     let raw = match value {
-        serde_yaml::Value::String(s) => s.clone(),
-        serde_yaml::Value::Number(n) => n.to_string(),
+        yaml_serde::Value::String(s) => s.clone(),
+        yaml_serde::Value::Number(n) => n.to_string(),
         _ => {
             return Err(ConfigError(format!(
                 "package_overrides {shown_package} pin: expected a string",
@@ -476,13 +476,13 @@ pub(crate) fn require_pin(package: &str, value: &serde_yaml::Value) -> Result<St
 /// is not a prebuilt binary artifact the scan judges.
 pub(crate) fn require_source_binaries_allow(
     package: &str,
-    value: Option<&serde_yaml::Value>,
+    value: Option<&yaml_serde::Value>,
 ) -> Result<Vec<String>, ConfigError> {
     let shown_package = shown_config_label(package);
     let Some(value) = value else {
         return Ok(Vec::new());
     };
-    let serde_yaml::Value::Sequence(items) = value else {
+    let yaml_serde::Value::Sequence(items) = value else {
         return Err(ConfigError(format!(
             "package_overrides {shown_package} source_binaries_allow: expected a list of exact file names"
         )));
@@ -494,7 +494,7 @@ pub(crate) fn require_source_binaries_allow(
     }
     let mut names: Vec<String> = Vec::with_capacity(items.len());
     for item in items {
-        let serde_yaml::Value::String(name) = item else {
+        let yaml_serde::Value::String(name) = item else {
             return Err(ConfigError(format!(
                 "package_overrides {shown_package} source_binaries_allow: expected a string file name"
             )));
@@ -575,13 +575,13 @@ pub(crate) fn require_source_binaries_allow(
 /// and an empty list.
 pub(crate) fn require_soname_removal_allow(
     package: &str,
-    value: Option<&serde_yaml::Value>,
+    value: Option<&yaml_serde::Value>,
 ) -> Result<Vec<String>, ConfigError> {
     let shown_package = shown_config_label(package);
     let Some(value) = value else {
         return Ok(Vec::new());
     };
-    let serde_yaml::Value::Sequence(items) = value else {
+    let yaml_serde::Value::Sequence(items) = value else {
         return Err(ConfigError(format!(
             "package_overrides {shown_package} soname_removal_allow: expected a list of exact soname names"
         )));
@@ -593,7 +593,7 @@ pub(crate) fn require_soname_removal_allow(
     }
     let mut names: Vec<String> = Vec::with_capacity(items.len());
     for item in items {
-        let serde_yaml::Value::String(name) = item else {
+        let yaml_serde::Value::String(name) = item else {
             return Err(ConfigError(format!(
                 "package_overrides {shown_package} soname_removal_allow: expected a string soname name"
             )));
@@ -623,13 +623,13 @@ pub(crate) fn require_soname_removal_allow(
 /// An empty map names no stream and fails too.
 pub(crate) fn parse_track(
     package: &str,
-    value: Option<&serde_yaml::Value>,
+    value: Option<&yaml_serde::Value>,
 ) -> Result<Option<Track>, ConfigError> {
     let Some(value) = value else {
         return Ok(None);
     };
     let shown_package = shown_config_label(package);
-    let serde_yaml::Value::Mapping(track) = value else {
+    let yaml_serde::Value::Mapping(track) = value else {
         return Err(ConfigError(format!(
             "package_overrides {shown_package} track: expected a mapping"
         )));
@@ -650,7 +650,7 @@ pub(crate) fn parse_track(
     let string_field = |name: &str| -> Result<Option<String>, ConfigError> {
         match track.get(name) {
             None => Ok(None),
-            Some(serde_yaml::Value::String(s)) => {
+            Some(yaml_serde::Value::String(s)) => {
                 let value = s.trim();
                 if value.is_empty() {
                     return Err(ConfigError(format!(
@@ -1543,21 +1543,21 @@ pub(crate) fn parse_model_price(raw: &str) -> Result<(String, ModelPrice), Confi
 /// Absent means unlimited (the default). A zero cap means
 /// unlimited too; a cap must be a non-negative integer, and
 /// prices must be `model=input:output` decimals.
-pub(crate) fn require_observer(map: &serde_yaml::Mapping) -> Result<ObserverSettings, ConfigError> {
+pub(crate) fn require_observer(map: &yaml_serde::Mapping) -> Result<ObserverSettings, ConfigError> {
     let Some(section) = map.get("observer") else {
         return Ok(ObserverSettings::default());
     };
-    if matches!(section, serde_yaml::Value::Null) {
+    if matches!(section, yaml_serde::Value::Null) {
         return Ok(ObserverSettings::default());
     }
-    let serde_yaml::Value::Mapping(section) = section else {
+    let yaml_serde::Value::Mapping(section) = section else {
         return Err(ConfigError("observer: expected a section".to_string()));
     };
     check_unknown_keys(section, OBSERVER_KEYS, "observer", &[])?;
     let cap = |name: &str| -> Result<Option<u64>, ConfigError> {
         match section.get(name) {
             None => Ok(None),
-            Some(serde_yaml::Value::Number(n)) => {
+            Some(yaml_serde::Value::Number(n)) => {
                 let Some(n) = n.as_i64() else {
                     return Err(ConfigError(format!("{name}: expected an integer")));
                 };
@@ -1577,9 +1577,9 @@ pub(crate) fn require_observer(map: &serde_yaml::Mapping) -> Result<ObserverSett
         // `prices:` with no entries is an empty price list (a Null
         // here can only come from a genuinely empty `prices:`, since
         // the pre-scan rejects an explicit `prices: null`).
-        if let serde_yaml::Value::Sequence(entries) = prices {
+        if let yaml_serde::Value::Sequence(entries) = prices {
             for entry in entries {
-                let serde_yaml::Value::String(entry) = entry else {
+                let yaml_serde::Value::String(entry) = entry else {
                     return Err(ConfigError(
                         "observer prices: list entries must be strings".to_string(),
                     ));
@@ -1592,7 +1592,7 @@ pub(crate) fn require_observer(map: &serde_yaml::Mapping) -> Result<ObserverSett
                     )));
                 }
             }
-        } else if !matches!(prices, serde_yaml::Value::Null) {
+        } else if !matches!(prices, yaml_serde::Value::Null) {
             return Err(ConfigError("observer prices: expected a list".to_string()));
         }
     }
@@ -1606,7 +1606,7 @@ pub(crate) fn require_observer(map: &serde_yaml::Mapping) -> Result<ObserverSett
     let count = |name: &str| -> Result<u64, ConfigError> {
         match section.get(name) {
             None => Ok(0),
-            Some(serde_yaml::Value::Number(n)) => {
+            Some(yaml_serde::Value::Number(n)) => {
                 let Some(n) = n.as_i64() else {
                     return Err(ConfigError(format!("{name}: expected an integer")));
                 };
@@ -1662,14 +1662,14 @@ pub(crate) fn require_observer(map: &serde_yaml::Mapping) -> Result<ObserverSett
 /// `poll_interval_seconds` is known, and it must be a positive
 /// integer (a zero interval would spin the poll loop with no
 /// pause). Absent (or an empty section) means the default.
-pub(crate) fn require_planner(map: &serde_yaml::Mapping) -> Result<PlannerSettings, ConfigError> {
+pub(crate) fn require_planner(map: &yaml_serde::Mapping) -> Result<PlannerSettings, ConfigError> {
     let Some(section) = map.get("planner") else {
         return Ok(PlannerSettings::default());
     };
-    if matches!(section, serde_yaml::Value::Null) {
+    if matches!(section, yaml_serde::Value::Null) {
         return Ok(PlannerSettings::default());
     }
-    let serde_yaml::Value::Mapping(section) = section else {
+    let yaml_serde::Value::Mapping(section) = section else {
         return Err(ConfigError("planner: expected a section".to_string()));
     };
     check_unknown_keys(section, PLANNER_KEYS, "planner", &[])?;
@@ -1706,16 +1706,16 @@ pub(crate) const TRUST_KEYS: &[&str] = &[
 /// escalate-only incoming poll or the human-only decide
 /// surface fails with the reason.
 pub(crate) fn require_trust(
-    map: &serde_yaml::Mapping,
+    map: &yaml_serde::Mapping,
 ) -> Result<(TrustSettings, Option<TrustMode>), ConfigError> {
     let mut trust = TrustSettings::default();
     let Some(section) = map.get("trust") else {
         return Ok((trust, None));
     };
-    if matches!(section, serde_yaml::Value::Null) {
+    if matches!(section, yaml_serde::Value::Null) {
         return Ok((trust, None));
     }
-    let serde_yaml::Value::Mapping(section) = section else {
+    let yaml_serde::Value::Mapping(section) = section else {
         return Err(ConfigError("trust: expected a section".to_string()));
     };
     check_unknown_keys(section, TRUST_KEYS, "trust", &[])?;
@@ -1789,17 +1789,17 @@ pub(crate) const AGENT_KEYS: &[&str] = &[
 /// `grader_prefix` without whitespace or `:`. A container backend's
 /// command must be opencode (path ending in `opencode` included).
 pub(crate) fn require_agent(
-    map: &serde_yaml::Mapping,
+    map: &yaml_serde::Mapping,
     observer: &ObserverSettings,
 ) -> Result<Option<AgentSettings>, ConfigError> {
     let model_prices = &observer.model_prices;
     let Some(section) = map.get("agent") else {
         return Ok(None);
     };
-    if matches!(section, serde_yaml::Value::Null) {
+    if matches!(section, yaml_serde::Value::Null) {
         return Ok(None);
     }
-    let serde_yaml::Value::Mapping(section) = section else {
+    let yaml_serde::Value::Mapping(section) = section else {
         return Err(ConfigError("agent: expected a section".to_string()));
     };
     check_unknown_keys(section, AGENT_KEYS, "agent", &[])?;
@@ -2458,7 +2458,7 @@ pub(crate) fn validate_github_queue_orgs(
 
 /// Validate the per-host `github_repos_<HOST>` keys.
 pub(crate) fn validate_github_repos_by_host(
-    map: &serde_yaml::Mapping,
+    map: &yaml_serde::Mapping,
     forges: &[ForgeEntry],
 ) -> Result<BTreeMap<String, Vec<String>>, ConfigError> {
     validate_github_list_by_host(map, forges, "github_repos", validate_github_repos)
@@ -2466,7 +2466,7 @@ pub(crate) fn validate_github_repos_by_host(
 
 /// Validate the per-host `github_queue_orgs_<HOST>` keys.
 pub(crate) fn validate_github_queue_orgs_by_host(
-    map: &serde_yaml::Mapping,
+    map: &yaml_serde::Mapping,
     forges: &[ForgeEntry],
 ) -> Result<BTreeMap<String, Vec<String>>, ConfigError> {
     validate_github_list_by_host(map, forges, "github_queue_orgs", validate_github_queue_orgs)
@@ -2474,7 +2474,7 @@ pub(crate) fn validate_github_queue_orgs_by_host(
 
 /// Validate the per-host `github_queue_repos_<HOST>` keys.
 pub(crate) fn validate_github_queue_repos_by_host(
-    map: &serde_yaml::Mapping,
+    map: &yaml_serde::Mapping,
     forges: &[ForgeEntry],
 ) -> Result<BTreeMap<String, Vec<String>>, ConfigError> {
     validate_github_list_by_host(map, forges, "github_queue_repos", validate_github_repos)
@@ -2489,7 +2489,7 @@ pub(crate) fn validate_github_queue_repos_by_host(
 /// (or the wrong host). Each list validates as the base
 /// list does.
 fn validate_github_list_by_host(
-    map: &serde_yaml::Mapping,
+    map: &yaml_serde::Mapping,
     forges: &[ForgeEntry],
     prefix: &str,
     validate: fn(&str, Vec<String>) -> Result<Vec<String>, ConfigError>,
@@ -2528,7 +2528,7 @@ fn validate_github_list_by_host(
     }
     let suffixed = format!("{prefix}_");
     let mut by_host = BTreeMap::new();
-    for key in map.keys().map(|k| key_as_str(k)) {
+    for key in map.keys().map(key_as_str) {
         if !key.starts_with(&suffixed) {
             continue;
         }
@@ -3190,19 +3190,21 @@ pub fn load_config_text(text: &str) -> Result<Config, ConfigError> {
         return Ok(Config::default());
     }
     check_subset_syntax(text)?;
-    let parsed: serde_yaml::Value = serde_yaml::from_str(text).map_err(|e| {
+    let parsed: yaml_serde::Value = yaml_serde::from_str(text).map_err(|e| {
         // The parser message can echo config text (a key, an
         // anchor, a snippet), so only its location rides
         // along — the pre-pass already names the subset
         // shapes with line numbers.
         match e.location() {
-            Some(location) => {
-                ConfigError(format!("invalid config: YAML parse error at {location}"))
-            }
+            Some(location) => ConfigError(format!(
+                "invalid config: YAML parse error at line {}, column {}",
+                location.line(),
+                location.column()
+            )),
             None => ConfigError("invalid config: YAML parse error".to_string()),
         }
     })?;
-    let serde_yaml::Value::Mapping(map) = parsed else {
+    let yaml_serde::Value::Mapping(map) = parsed else {
         return Err(ConfigError(
             "config must be a mapping of key: value pairs".to_string(),
         ));

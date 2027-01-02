@@ -2493,7 +2493,7 @@ Dockerfile             multi-stage: build the static binary and the pinned
 src/
   lib.rs               library root
   main.rs              CLI entry point
-  config.rs            load + validate config.yaml (noyalib + strict subset validation)
+  config.rs            load + validate config.yaml (yaml_serde + strict subset validation)
   version.rs           rpmvercmp core (sandogasa-rpmvercmp) + EVR comparison
   http.rs              HTTP client trait (ureq) + fake for tests
   api.rs               daemon JSON/mutation API server
