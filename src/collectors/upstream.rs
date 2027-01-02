@@ -183,7 +183,7 @@ impl CredentialSettle {
     /// forge/host/token/repository: a credential-wide
     /// answer (401/429) first, then this repository's own
     /// permission denial (403).
-    fn get(
+    pub(crate) fn get(
         &self,
         forge: &'static str,
         host: &str,
@@ -203,7 +203,7 @@ impl CredentialSettle {
     /// Record a credential answer; the first one wins. A
     /// 403 is recorded against `repository` only; a
     /// 401/429 against the credential itself.
-    fn record(
+    pub(crate) fn record(
         &self,
         forge: &'static str,
         host: &str,

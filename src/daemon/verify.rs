@@ -1674,6 +1674,7 @@ pub fn run_daemon(
                 .with_targets(current.targets.clone())
                 .with_leap_cves(current.leap_cves.clone())
                 .with_testing_mode(testing.enabled())
+                .with_git_snapshot_min_age_days(current.git_snapshot_min_age_days)
                 .with_leap_scope_bound(crate::watcher::leap_scope_bound(
                     &current.packages,
                     &current.exclusions,

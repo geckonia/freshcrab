@@ -76,6 +76,14 @@ daily_sr_cap: 20
 # route lowers it for a small proof batch.
 batch_min_size: 8
 
+# Minimum age of a git snapshot update, in days: a package
+# shipping a manual/localonly tar_scm snapshot
+# ({versionprefix}.{epoch}.{sha}) queues a new snapshot
+# only when upstream HEAD is at least this far past the
+# packaged snapshot. The default is 30; 0 queues any moved
+# HEAD not older than the packaged snapshot.
+git_snapshot_min_age_days: 30
+
 # The review-action caps: how many reviewer actions
 # (comments, request-changes, trivial-fix follow-ups) the daemon
 # may post per run and per UTC day, in total and per kind — the

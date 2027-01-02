@@ -581,6 +581,9 @@ disabled), delete head branches on merge, auto-merge allowed.
 - `batch_min_size`: minimum batched coordinated-release size;
   0 (the default) disables grouping (see
   `docs/batched-updates.md`).
+- `git_snapshot_min_age_days`: minimum age, in days, before a
+  manual/localonly `tar_scm` snapshot package queues a new
+  snapshot of upstream HEAD. Default 30.
 - `kill_switch`: when `true`, the pipeline pauses entirely.
 - `report_only` / `dry_run` / `testing`: the mode gates — report-only
   queues and reports but files nothing, dry-run records the
