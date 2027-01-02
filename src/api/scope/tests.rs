@@ -1041,6 +1041,72 @@ fn snapshot_target_names_the_review_preview_row() {
 }
 
 #[test]
+fn unreadable_snapshot_preview_reports_no_eligibility() {
+    // The preview reads the same judged targets as the
+    // acting scope: a bound record whose stored snapshot
+    // cannot parse is out of scope on both sides of the
+    // change, so removing its binding's package shows no
+    // eligibility change — never eligibility from the old
+    // binding alone. The same binding with no snapshot
+    // does change.
+    for (snapshot, changes) in [
+        (None, true),
+        (Some(json!({"target_repository": 42})), false),
+    ] {
+        let f = Fixture::new("packages:\n  - devel:tools/widgets\n");
+        let mut record = ReviewRecord::new(
+            "obs:101",
+            "default",
+            "obs",
+            "fix widgets",
+            "someone",
+            Some(crate::review_queue::ReviewBinding {
+                target_repository: "devel:tools/widgets".into(),
+                ..Default::default()
+            }),
+        );
+        record.signal_snapshot = snapshot;
+        f.queue.lock().unwrap().reviews_mut().push(record);
+        let (_, preview) = f.propose(json!({"remove_package": "devel:tools/widgets"}));
+        if changes {
+            let row = &preview["impact"][0];
+            assert_eq!(row["package"], "widgets", "{preview}");
+            assert_eq!(row["before"], "in scope", "{preview}");
+            assert_eq!(row["after"], "out of scope", "{preview}");
+        } else {
+            assert_eq!(preview["impact"], json!([]), "{preview}");
+        }
+    }
+}
+
+#[test]
+fn no_target_repository_preview_row_names_the_reference() {
+    // A repository record naming no judged target — no
+    // binding, snapshot, reference target, or retained
+    // ingest target — still changes eligibility when the
+    // broad opt-in toggles; its impact row names the
+    // reference instead of an empty package.
+    let f = Fixture::new("jira_projects:\n  - FACTORY\n");
+    f.queue
+        .lock()
+        .unwrap()
+        .reviews_mut()
+        .push(ReviewRecord::new(
+            "obs:101",
+            "default",
+            "obs",
+            "fix widgets",
+            "someone",
+            None,
+        ));
+    let (_, preview) = f.propose(json!({"watch_all_packages": true}));
+    let row = &preview["impact"][0];
+    assert_eq!(row["package"], "obs:101", "{preview}");
+    assert_eq!(row["before"], "out of scope", "{preview}");
+    assert_eq!(row["after"], "in scope", "{preview}");
+}
+
+#[test]
 fn unresolved_alias_exclusions_change_open_scope_preview() {
     for watch_all in [false, true] {
         for removing in [false, true] {

@@ -866,13 +866,35 @@ pub(crate) fn reference_target_number(record: &ReviewRecord) -> Option<(String, 
 /// flag instead of its own project/exclusion rule. The scope
 /// preview labels and confirms the same targets, so the row
 /// a human confirms is the work the acting stage judges.
-pub(crate) fn record_judged_targets(record: &ReviewRecord) -> (Vec<String>, Option<String>) {
+///
+/// `None` when a snapshot is present but unreadable: the
+/// per-action targets and branch it bound are unknown, and
+/// absence is the only shape the binding, reference, or
+/// retained ingest target may stand in for. A caller judging
+/// eligibility fails closed on `None` — never on the stale
+/// binding alone, and never through the broad opt-in's
+/// empty-target admission.
+pub(crate) fn record_judged_targets(
+    record: &ReviewRecord,
+) -> Option<(Vec<String>, Option<String>)> {
     // The snapshot parses once: the target fallback and
-    // the target branch read the same parse.
-    let snapshot = record
-        .signal_snapshot
-        .as_ref()
-        .and_then(|stored| serde_json::from_value::<SignalSnapshot>(stored.clone()).ok());
+    // the target branch read the same parse. A parse
+    // failure is not absence.
+    let snapshot = match &record.signal_snapshot {
+        None => None,
+        Some(stored) => Some(serde_json::from_value::<SignalSnapshot>(stored.clone()).ok()?),
+    };
+    Some(judged_targets(record, snapshot))
+}
+
+/// The judged-target derivation over an already-parsed
+/// snapshot (`None` for a record carrying none): per-action
+/// targets, else binding or snapshot target, else reference
+/// or retained ingest target.
+fn judged_targets(
+    record: &ReviewRecord,
+    snapshot: Option<SignalSnapshot>,
+) -> (Vec<String>, Option<String>) {
     let mut targets: Vec<String> = Vec::new();
     if let Some(snapshot) = &snapshot {
         for binding in &snapshot.action_diffs {
@@ -965,7 +987,45 @@ impl PreparedReviewActionScope {
     /// selector admits only with a pending or in-progress
     /// queue entry binding that package; exclusions always win.
     pub(crate) fn in_scope(&self, record: &ReviewRecord) -> bool {
-        let (targets, target_branch) = record_judged_targets(record);
+        self.in_scope_judged(record, record_judged_targets(record).as_ref())
+    }
+
+    /// Whether classification may surface `record`: in
+    /// scope, or carrying a present but unreadable snapshot
+    /// whose stale evidence — binding, reference, retained
+    /// ingest target, or the broad opt-in's empty-target
+    /// admission — would have admitted it. Classification
+    /// escalates an unreadable snapshot to a human instead
+    /// of dropping it, and that surfacing is the only use:
+    /// acting eligibility and the scope preview read
+    /// [`PreparedReviewActionScope::in_scope`], where the
+    /// unreadable snapshot is out of scope. An excluded or
+    /// unwatched record surfaces nothing.
+    pub(crate) fn in_scope_for_classification(&self, record: &ReviewRecord) -> bool {
+        match record_judged_targets(record) {
+            Some(judged) => self.in_scope_judged(record, Some(&judged)),
+            None => {
+                let fallback = judged_targets(record, None);
+                self.in_scope_judged(record, Some(&fallback))
+            }
+        }
+    }
+
+    /// [`PreparedReviewActionScope::in_scope`] over judged
+    /// targets the caller already derived, so a caller
+    /// asking both sides of a scope change parses the
+    /// snapshot once and labels from the same derivation.
+    /// `None` — a present but unreadable snapshot — is out
+    /// of scope under every scope shape, broad opt-in
+    /// included.
+    pub(crate) fn in_scope_judged(
+        &self,
+        record: &ReviewRecord,
+        judged: Option<&(Vec<String>, Option<String>)>,
+    ) -> bool {
+        let Some((targets, target_branch)) = judged else {
+            return false;
+        };
         if targets.is_empty() {
             // No target to check against exclusions. The
             // explicit broad opt-in watches every Factory
@@ -981,7 +1041,7 @@ impl PreparedReviewActionScope {
                 "obs" | "github" | "gitea" | "gitlab"
             ) && self.scopes[&ForgeKind::Obs].broad();
         }
-        if is_pool_target(&target_branch) {
+        if is_pool_target(target_branch) {
             return false;
         }
         targets.iter().any(|target| {

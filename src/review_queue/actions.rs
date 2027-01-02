@@ -442,7 +442,11 @@ pub fn classify_records(
             report.skipped_terminal += 1;
             continue;
         }
-        if !action_scope.in_scope(&record) {
+        // Classification surfaces an unreadable snapshot
+        // for escalation when its stale evidence admits it;
+        // acting stages read the stricter scope, where it
+        // is out of scope.
+        if !action_scope.in_scope_for_classification(&record) {
             report.skipped_out_of_scope += 1;
             continue;
         }
