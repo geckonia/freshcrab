@@ -437,6 +437,10 @@ pub enum GitHubQueueTruncation {
     /// The index reported itself incomplete, or a row
     /// could not be named: unseen items may be missing.
     Incomplete,
+    /// The shared involvement-activity budget ran out:
+    /// unchecked involved items do not escalate this
+    /// poll and stored rows survive cleanup.
+    ActivityBudget,
 }
 
 /// One incoming-queue read: unseen items, strongest
@@ -476,6 +480,13 @@ const MAX_QUEUE_SEARCH_PAGES: usize = 10;
 /// cap drains over later polls instead of re-reading the
 /// same newest page forever.
 const MAX_QUEUE_UNSEEN_PER_QUERY: usize = 200;
+
+/// Involvement-activity checks one poll runs at most,
+/// shared across every query: each pull request costs
+/// at least three REST reads, so per-query caps alone
+/// do not bound the poll. Exhaustion truncates the
+/// read incomplete; unchecked records survive.
+const MAX_ACTIVITY_CHECKS_PER_POLL: usize = 50;
 
 #[derive(Deserialize)]
 struct GitHubSearchResponse {
@@ -975,6 +986,7 @@ impl<'a> GitHubSource<'a> {
             }
         }
         let mut items: Vec<GitHubQueueItem> = Vec::new();
+        let mut all_rows: Vec<GitHubQueueItem> = Vec::new();
         let mut items_index: std::collections::HashMap<(String, u64), usize> =
             std::collections::HashMap::new();
         let mut presented_index: std::collections::HashMap<(String, u64), usize> =
@@ -999,6 +1011,7 @@ impl<'a> GitHubSource<'a> {
                 presented.push(row);
             }
             for row in rows {
+                all_rows.push(row.clone());
                 merge_row(&mut items, &mut items_index, row);
             }
             if let Some(error) = failure {
@@ -1041,11 +1054,26 @@ impl<'a> GitHubSource<'a> {
         let mut answered: Vec<(String, u64)> = Vec::new();
         let mut unverified: Vec<(String, u64)> = Vec::new();
         let mut stopped = false;
+        let mut activity_budget = MAX_ACTIVITY_CHECKS_PER_POLL;
         for item in &to_check {
             if stopped {
                 unverified.push((item.repo.clone(), item.number));
                 continue;
             }
+            if activity_budget == 0 {
+                unverified.push((item.repo.clone(), item.number));
+                if !truncated
+                    .iter()
+                    .any(|(_, reason)| *reason == GitHubQueueTruncation::ActivityBudget)
+                {
+                    truncated.push((
+                        "involvement activity".to_string(),
+                        GitHubQueueTruncation::ActivityBudget,
+                    ));
+                }
+                continue;
+            }
+            activity_budget -= 1;
             match self.involvement_activity(token, &login, item) {
                 Ok(Some(evidence)) => {
                     if let Some(known) = items
@@ -1076,6 +1104,22 @@ impl<'a> GitHubSource<'a> {
                 || (!answered.contains(&(item.repo.clone(), item.number))
                     && !unverified.contains(&(item.repo.clone(), item.number)))
         });
+        // A weaker eligible relation (tracking/org queue)
+        // survives an answered or unverified involved
+        // row: merge_row kept only the stronger row, so
+        // restore the weaker one now activity is judged.
+        for row in all_rows {
+            if row.kind == GitHubQueueKind::Involved
+                || !(answered.contains(&(row.repo.clone(), row.number))
+                    || unverified.contains(&(row.repo.clone(), row.number)))
+                || items
+                    .iter()
+                    .any(|known| known.repo == row.repo && known.number == row.number)
+            {
+                continue;
+            }
+            items.push(row);
+        }
         // Present names every relation the read
         // presented, minus an involved relation the
         // activity check answered: that item may still
@@ -1129,7 +1173,9 @@ impl<'a> GitHubSource<'a> {
             #[serde(default)]
             updated_at: String,
             #[serde(default)]
-            submitted_at: String,
+            submitted_at: Option<String>,
+            #[serde(default)]
+            state: Option<String>,
         }
         let (owner, repo) = item
             .repo
@@ -1162,8 +1208,15 @@ impl<'a> GitHubSource<'a> {
         let mut activity: Vec<(i64, String, bool)> = Vec::new();
         let mut note_rows = |rows: Vec<ActivityRow>, review: bool| -> Result<(), SourceError> {
             for row in rows {
+                if review && row.state.as_deref() == Some("PENDING") {
+                    continue;
+                }
                 let stamp = if review {
-                    row.submitted_at
+                    row.submitted_at.ok_or_else(|| {
+                        SourceError::WrongResponse(
+                            "github involvement review stamp unread".to_string(),
+                        )
+                    })?
                 } else if row.updated_at > row.created_at {
                     row.updated_at
                 } else {
@@ -4063,6 +4116,140 @@ mod tests {
         assert_eq!(presented, [1, 5], "{read:?}");
         assert_eq!(read.failures.len(), 1, "{read:?}");
         assert_eq!(read.failures[0].0, "involvement activity bob/widgets#5");
+    }
+
+    #[test]
+    fn queue_items_weaker_relation_pending_review_and_activity_budget() {
+        let search = |query: &str| {
+            format!(
+                "https://api.github.com/search/issues?q={}&per_page=100&page=1&sort=updated&order=desc",
+                crate::collectors::encode_query(query)
+            )
+        };
+        let item = |number: u64, pr: bool| {
+            format!(
+                r#"{{"number": {number}, "title": "t{number}", "user": {{"login": "bob"}}, "draft": false, "updated_at": "2026-12-30T10:00:00Z", "html_url": "https://github.com/bob/widgets/issues/{number}", "repository_url": "https://api.github.com/repos/bob/widgets"{}}}"#,
+                if pr {
+                    r#", "pull_request": {"url": "x"}"#
+                } else {
+                    ""
+                }
+            )
+        };
+        let page = |items: Vec<String>| {
+            format!(
+                r#"{{"total_count": {}, "incomplete_results": false, "items": [{}]}}"#,
+                items.len(),
+                items.join(",")
+            )
+        };
+        let empty = page(vec![]);
+        let comments = |number: u64| {
+            format!(
+                "https://api.github.com/repos/bob/widgets/issues/{number}/comments?per_page=100&sort=created&direction=desc"
+            )
+        };
+        // Answered involved rows keep weaker tracking/org
+        // rows; a PENDING review is skipped, a submitted
+        // review without a stamp fails that check.
+        let http = FakeHttpClient::new()
+            .with("https://api.github.com/user", r#"{"login": "alice"}"#)
+            .with(&search("is:pr is:open author:alice review:changes_requested"), &empty)
+            .with(&search("is:pr is:open review-requested:alice -author:alice"), &empty)
+            .with(&search("is:open assignee:alice -author:alice"), &empty)
+            .with(&search("is:open mentions:alice -author:alice updated:>=2026-12-01"), &empty)
+            .with(
+                &search("is:open commenter:alice -author:alice updated:>=2026-12-01"),
+                &page(vec![item(1, false), item(2, false)]),
+            )
+            .with(
+                &search("is:pr is:open reviewed-by:alice -author:alice updated:>=2026-12-01"),
+                &page(vec![item(3, true), item(4, true)]),
+            )
+            .with(&search("is:open org:bob no:assignee -author:alice"), &page(vec![item(2, false)]))
+            .with(&search("is:open user:bob no:assignee -author:alice"), &empty)
+            .with(
+                &search("is:open repo:bob/widgets no:assignee -author:alice"),
+                &page(vec![item(1, false)]),
+            )
+            .with(&comments(1), r#"[{"user": {"login": "alice"}, "created_at": "2026-12-30T10:00:00Z", "updated_at": "2026-12-30T10:00:00Z"}]"#)
+            .with(&comments(2), r#"[{"user": {"login": "alice"}, "created_at": "2026-12-30T10:00:00Z", "updated_at": "2026-12-30T10:00:00Z"}]"#)
+            .with(&comments(3), "[]")
+            .with("https://api.github.com/repos/bob/widgets/pulls/3/comments?per_page=100&sort=created&direction=desc", "[]")
+            .with(
+                "https://api.github.com/repos/bob/widgets/pulls/3/reviews?per_page=100&page=1",
+                r#"[{"user": {"login": "alice"}, "state": "PENDING", "submitted_at": null}, {"user": {"login": "bob"}, "state": "COMMENTED", "submitted_at": "2026-12-30T10:00:00Z"}]"#,
+            )
+            .with(&comments(4), "[]")
+            .with("https://api.github.com/repos/bob/widgets/pulls/4/comments?per_page=100&sort=created&direction=desc", "[]")
+            .with(
+                "https://api.github.com/repos/bob/widgets/pulls/4/reviews?per_page=100&page=1",
+                r#"[{"user": {"login": "alice"}, "state": "COMMENTED", "submitted_at": null}]"#,
+            );
+        let source = new_source(&http, &repos());
+        let read = source
+            .queue_items_at(
+                &["bob".to_string()],
+                &["bob/widgets".to_string()],
+                &|_| false,
+                &|_| false,
+                1_798_718_400,
+            )
+            .expect("queue read");
+        let kinds: Vec<(&str, u64)> = read
+            .items
+            .iter()
+            .map(|item| (item.kind.as_str(), item.number))
+            .collect();
+        assert!(kinds.contains(&("github-tracking", 1)), "{read:?}");
+        assert!(kinds.contains(&("github-org-queue", 2)), "{read:?}");
+        assert!(kinds.contains(&("github-involved", 3)), "{read:?}");
+        assert!(!kinds.iter().any(|(_, number)| *number == 4), "{read:?}");
+        assert_eq!(read.failures.len(), 1, "{read:?}");
+
+        // Shared activity budget: 51 involved, 50 checks.
+        let mut http = FakeHttpClient::new()
+            .with("https://api.github.com/user", r#"{"login": "alice"}"#)
+            .with(
+                &search("is:pr is:open author:alice review:changes_requested"),
+                &empty,
+            )
+            .with(
+                &search("is:pr is:open review-requested:alice -author:alice"),
+                &empty,
+            )
+            .with(&search("is:open assignee:alice -author:alice"), &empty)
+            .with(
+                &search("is:open mentions:alice -author:alice updated:>=2026-12-01"),
+                &page((1..=51).map(|number| item(number, false)).collect()),
+            )
+            .with(
+                &search("is:open commenter:alice -author:alice updated:>=2026-12-01"),
+                &empty,
+            )
+            .with(
+                &search("is:pr is:open reviewed-by:alice -author:alice updated:>=2026-12-01"),
+                &empty,
+            );
+        for number in 1..=50 {
+            http = http.with(&comments(number), r#"[{"user": {"login": "bob"}, "created_at": "2026-12-30T10:00:00Z", "updated_at": "2026-12-30T10:00:00Z"}]"#);
+        }
+        let source = new_source(&http, &repos());
+        let read = source
+            .queue_items_at(&[], &[], &|_| false, &|_| false, 1_798_718_400)
+            .expect("queue read");
+        assert_eq!(read.items.len(), 50, "{read:?}");
+        assert_eq!(
+            read.truncated,
+            [(
+                "involvement activity".to_string(),
+                GitHubQueueTruncation::ActivityBudget
+            )]
+        );
+        assert!(
+            read.present
+                .contains(&("bob/widgets".to_string(), 51, GitHubQueueKind::Involved))
+        );
     }
 
     #[test]

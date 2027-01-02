@@ -894,6 +894,15 @@ pub fn direct_stage(
                 skipped += 1;
                 continue;
             }
+            // Assigned to someone else on the fresh read:
+            // the assignee's work, retired terminal here
+            // too when the refresh budget never reached
+            // the record this cycle.
+            if assigned_to_someone_else(&detail, &acting, arm.forge()) {
+                retire_assigned_elsewhere(queue, &record.instance, &record.reference, &detail);
+                skipped += 1;
+                continue;
+            }
             if detail.mergeable == Some(false) || detail.review_state == "changes_requested" {
                 let reason = if detail.mergeable == Some(false) {
                     "the submission conflicts with its base"
@@ -932,15 +941,6 @@ pub fn direct_stage(
                     &fingerprint,
                     dry_run,
                 );
-                skipped += 1;
-                continue;
-            }
-            // Assigned to someone else on the fresh read:
-            // the assignee's work, retired terminal here
-            // too when the refresh budget never reached
-            // the record this cycle.
-            if assigned_to_someone_else(&detail, &acting, arm.forge()) {
-                retire_assigned_elsewhere(queue, &record.instance, &record.reference, &detail);
                 skipped += 1;
                 continue;
             }

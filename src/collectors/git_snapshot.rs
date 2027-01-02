@@ -130,7 +130,13 @@ fn sane_versionprefix(prefix: &str) -> bool {
 /// A pinned snapshot never moves, so there is no periodic
 /// update to originate.
 fn revision_is_pinned(revision: &str) -> bool {
-    if revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if revision.starts_with("refs/tags/") {
+        return true;
+    }
+    // Abbreviated commit ids are ambiguous with branch
+    // names and cannot be verified as moving without a
+    // branch lookup: fail closed as pinned.
+    if revision.len() >= 4 && revision.bytes().all(|b| b.is_ascii_hexdigit()) {
         return true;
     }
     let rest = revision
@@ -451,6 +457,24 @@ fn read_head(
     }
 }
 
+/// Probe component `_service` texts: differing
+/// definitions leave which snapshot ships unjudgeable,
+/// so neither HEAD is read.
+pub fn probe_component_snapshots(
+    texts: &[String],
+    probe: impl FnOnce(&str) -> GitSnapshotProbe,
+) -> GitSnapshotProbe {
+    let Some(first) = texts.first() else {
+        return GitSnapshotProbe::none();
+    };
+    if texts.iter().any(|text| text != first) {
+        return GitSnapshotProbe::rejected(
+            "git-snapshot: component _service definitions differ; not judged".to_string(),
+        );
+    }
+    probe(first)
+}
+
 /// Probe one package's `_service` text for a snapshot
 /// update: the candidate when HEAD's sha differs from the
 /// packaged snapshot's and its committer epoch is at least
@@ -503,6 +527,11 @@ pub fn probe_git_snapshot(
         ));
     }
     let age_secs = head_epoch - packaged_epoch;
+    if age_secs < 0 {
+        return GitSnapshotProbe::rejected(format!(
+            "git-snapshot: HEAD {head_sha9} predates the packaged snapshot; not queued"
+        ));
+    }
     if age_secs < i64::from(min_age_days) * 86_400 {
         return GitSnapshotProbe::rejected(format!(
             "git-snapshot: HEAD {head_sha9} is {} days past the packaged snapshot, under the {min_age_days} day minimum age; not queued",
@@ -564,6 +593,17 @@ mod tests {
         ] {
             assert!(revision_is_pinned(pinned), "{pinned}");
         }
+        for pinned in [
+            "refs/tags/1.0.0",
+            "abc1",
+            "abc123",
+            "abc1234",
+            "deadbeef",
+            "1234567",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            assert!(revision_is_pinned(pinned), "{pinned}");
+        }
         for branch in [
             "main",
             "master",
@@ -585,6 +625,22 @@ mod tests {
         ] {
             assert!(!revision_is_branch(invalid), "{invalid:?}");
         }
+    }
+
+    #[test]
+    fn differing_component_services_never_probe_head() {
+        let texts = vec!["one".to_string(), "two".to_string()];
+        let probe = probe_component_snapshots(&texts, |_| {
+            panic!("HEAD must not be read for differing components")
+        });
+        assert!(probe.candidate.is_none());
+        assert!(
+            probe
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("definitions differ")),
+            "{probe:?}"
+        );
     }
 
     #[test]

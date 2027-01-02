@@ -1160,6 +1160,9 @@ fn poll_github_arm(
                 GitHubQueueTruncation::Incomplete => {
                     "the search index was incomplete or a row could not be named, so unseen items may be missing from this poll"
                 }
+                GitHubQueueTruncation::ActivityBudget => {
+                    "the involvement activity budget ran out, so unchecked involved items wait for a later poll"
+                }
             };
             if queries.len() == 1 {
                 report.warnings.push(format!(

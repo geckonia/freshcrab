@@ -5606,6 +5606,30 @@ fn git_snapshot_future_head_fails_closed_with_note() {
 }
 
 #[test]
+fn git_snapshot_older_head_notes_predates() {
+    let http = git_snapshot_http(
+        OPENXCOM_SERVICE,
+        OPENXCOM_HEAD_URL,
+        &github_head(
+            "4a4bae5fa0000000000000000000000000000000",
+            "2026-06-01T12:00:00Z",
+        ),
+    );
+    let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+    let watcher = watcher_with_http(http, live());
+    let (entries, coverage) = watcher.check_packages(&["openxcom"], &[]);
+    assert!(entries.is_empty(), "{entries:?}");
+    assert!(
+        coverage
+            .notes
+            .iter()
+            .any(|note| note.reason.contains("predates the packaged snapshot")),
+        "{:?}",
+        coverage.notes
+    );
+}
+
+#[test]
 fn git_snapshot_newer_real_release_not_masked() {
     // Repology reports a real 2.0, newer than the next
     // 1.0.0 snapshot: the snapshot stands down with a note
@@ -5631,11 +5655,63 @@ fn git_snapshot_newer_real_release_not_masked() {
     let (entries, coverage) = watcher.check_packages(&["openxcom"], &[]);
     assert_eq!(entries.len(), 1, "notes: {:?}", coverage.notes);
     assert_eq!(entries[0].upstream_version, "2.0");
-    assert!(
+    assert_eq!(
         coverage
             .notes
             .iter()
-            .any(|note| note.reason.contains("suppressed by newer candidate 2.0")),
+            .filter(|note| note.reason.contains("suppressed by newer candidate 2.0"))
+            .count(),
+        1,
+        "{:?}",
+        coverage.notes
+    );
+}
+
+#[test]
+fn git_snapshot_suppression_note_survives_confirmation_fallback() {
+    let http = FakeHttpClient::new()
+        .with(
+            "https://repology.org/api/v1/project/openxcom",
+            r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}]"#,
+        )
+        .with(
+            "https://release-monitoring.org/api/v2/projects/?name=openxcom&items_per_page=250",
+            r#"{"items": []}"#,
+        )
+        .with(
+            "https://distrowatch.com/table.php?distribution=opensuse",
+            "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+        )
+        .with(
+            "https://api.opensuse.org/source/openSUSE:Factory/openxcom/openxcom.spec",
+            "Name: openxcom\nVersion: 1.0.0.1780693619.630130c5c\nURL: https://github.com/OpenXcom/OpenXcom\nSource0: openxcom-1.0.0.1780693619.630130c5c.tar.xz\n",
+        )
+        .with(
+            "https://api.opensuse.org/source/openSUSE:Factory/openxcom/_service",
+            OPENXCOM_SERVICE,
+        )
+        .with(
+            OPENXCOM_HEAD_URL,
+            &github_head(
+                "4a4bae5fa0000000000000000000000000000000",
+                "2026-09-28T12:00:00Z",
+            ),
+        )
+        .with(
+            "https://api.github.com/repos/OpenXcom/OpenXcom/releases?per_page=100",
+            "[]",
+        );
+    let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+    let watcher = watcher_with_http(http, live());
+    let (entries, coverage) = watcher.check_packages(&["openxcom"], &[]);
+    assert!(entries.is_empty(), "{entries:?}");
+    assert_eq!(
+        coverage
+            .notes
+            .iter()
+            .filter(|note| note.reason.contains("suppressed by newer candidate 2.0"))
+            .count(),
+        1,
         "{:?}",
         coverage.notes
     );

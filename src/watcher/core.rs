@@ -1696,29 +1696,20 @@ impl<'a> Watcher<'a> {
         // which snapshot ships unjudgeable, so they reject
         // like any other unjudgeable shape.
         let snapshot_probe = if factory_target && !service_texts.is_empty() {
-            if service_texts.iter().any(|text| text != &service_texts[0]) {
-                crate::collectors::git_snapshot::GitSnapshotProbe {
-                    candidate: None,
-                    outcome: Some(CollectorOutcome {
-                        name: GIT_SNAPSHOT_COLLECTOR,
-                        read: CollectorRead::NotFound,
-                    }),
-                    note: Some(
-                        "git-snapshot: component _service definitions differ; not judged"
-                            .to_string(),
-                    ),
-                }
-            } else {
-                probe_git_snapshot(
-                    self.http,
-                    &service_texts[0],
-                    &factory_version,
-                    self.git_snapshot_min_age_days,
-                    self.forge_tokens.github(),
-                    &|host| self.forge_tokens.gitlab(host),
-                    settle,
-                )
-            }
+            crate::collectors::git_snapshot::probe_component_snapshots(
+                &service_texts,
+                |service_text| {
+                    probe_git_snapshot(
+                        self.http,
+                        service_text,
+                        &factory_version,
+                        self.git_snapshot_min_age_days,
+                        self.forge_tokens.github(),
+                        &|host| self.forge_tokens.gitlab(host),
+                        settle,
+                    )
+                },
+            )
         } else {
             crate::collectors::git_snapshot::GitSnapshotProbe {
                 candidate: None,
@@ -2224,6 +2215,9 @@ impl<'a> Watcher<'a> {
                     if let Some(note) = snapshot_note.clone() {
                         notes.push(note);
                     }
+                    if let Some(note) = authority_note.clone() {
+                        notes.push(note);
+                    }
                     let (entry, notes, held_notes) = fallback(notes);
                     return Ok(PackageCheck {
                         entry,
@@ -2427,7 +2421,6 @@ impl<'a> Watcher<'a> {
                 .into_iter()
                 .chain(registry_note)
                 .chain(snapshot_note.clone())
-                .chain(authority_note.clone())
                 .chain(authority_note.clone())
                 .collect();
             // The backport note is the built-in Leap policy's

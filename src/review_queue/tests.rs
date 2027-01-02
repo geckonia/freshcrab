@@ -43758,6 +43758,102 @@ fn refresh_direct_retires_assigned_elsewhere_terminal() {
     let _ = fs::remove_file(format!("{path}.lock"));
 }
 
+#[test]
+fn refresh_direct_identity_failure_retains_assigned_records() {
+    let path = tmp_path("direct-identity-failure");
+    let mut http = FakeHttpClient::new().with_status("https://api.github.com/user", 500, "boom");
+    for number in [7, 8] {
+        http = http
+            .with(
+                &format!("https://api.github.com/repos/owner/foo/pulls/{number}"),
+                r#"{"state":"open","title":"fix foo","draft":false,"mergeable":true,"head":{"sha":"aaa1111"},"user":{"login":"someone"},"assignees":[{"login":"plusky"}],"requested_reviewers":[],"requested_teams":[]}"#,
+            )
+            .with(
+                &format!("https://api.github.com/repos/owner/foo/pulls/{number}/reviews?per_page=100"),
+                "[]",
+            )
+            .with(
+                "https://api.github.com/repos/owner/foo/commits/aaa1111/check-runs?per_page=100",
+                r#"{"total_count":0,"check_runs":[]}"#,
+            );
+    }
+    let source = GitHubSource::new(
+        &http,
+        "github.com",
+        &["owner/foo".to_string()],
+        Some("token".to_string()),
+    );
+    let mut store = Queue::open(&path).unwrap();
+    let mut queue = ReviewQueue::new(&mut store);
+    for number in [7, 8] {
+        queue.upsert(ReviewRecord::new(
+            &format!("github:owner/foo#{number}"),
+            "github.com",
+            "github",
+            "fix foo",
+            "someone",
+            None,
+        ));
+    }
+    let _ = refresh_direct_signals(
+        &test_config(),
+        std::slice::from_ref(&source),
+        &[],
+        &mut queue,
+        "run-token",
+    );
+    for number in [7, 8] {
+        assert_ne!(
+            queue
+                .find("github.com", &format!("github:owner/foo#{number}"))
+                .unwrap()
+                .status,
+            "terminal"
+        );
+    }
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
+#[test]
+fn direct_stage_conflicting_reassigned_retires_not_escalates() {
+    let path = tmp_path("direct-conflicting-reassigned");
+    let http = direct_github_http().with_sequence(
+        "https://api.github.com/repos/owner/foo/pulls/7",
+        &[
+            r#"{"state":"open","title":"fix foo","draft":false,"mergeable":true,"head":{"sha":"aaa1111"},"user":{"login":"someone"},"assignees":[],"requested_reviewers":[{"login":"freshcrab"}],"requested_teams":[]}"#,
+            r#"{"state":"open","title":"fix foo","draft":false,"mergeable":false,"head":{"sha":"aaa1111"},"user":{"login":"someone"},"assignees":[{"login":"plusky"}],"requested_reviewers":[{"login":"freshcrab"}],"requested_teams":[]}"#,
+        ],
+    );
+    let (mut store, source) = trust_direct_github_queue(&path, &http);
+    let ruleset = shipped_ruleset();
+    let budget = ActionBudget::for_tests();
+    let mut queue = ReviewQueue::new(&mut store);
+    let (acted, _, _, _, _, escalated, _) = direct_stage(
+        &test_config(),
+        std::slice::from_ref(&source),
+        &[],
+        &mut queue,
+        &ruleset,
+        &live(),
+        &budget,
+        Some("run-token"),
+        1000,
+        true,
+    );
+    assert_eq!((acted, escalated), (0, 0));
+    assert!(http.posted_json().is_empty());
+    assert_eq!(
+        queue
+            .find("github.com", "github:owner/foo#7")
+            .unwrap()
+            .status,
+        "terminal"
+    );
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(format!("{path}.lock"));
+}
+
 fn trust_direct_github_queue<'a>(
     path: &str,
     http: &'a FakeHttpClient,
