@@ -846,6 +846,68 @@ pub(crate) fn reference_target_number(record: &ReviewRecord) -> Option<(String, 
     (number != 0).then(|| (target.to_string(), number))
 }
 
+/// The targets acting scope judges for `record`, in judged
+/// order, with the snapshot's target branch: every per-action
+/// target the snapshot bound (a multi-action request is in
+/// scope when any action is watched, judged per action —
+/// never on the first action alone), else the binding or
+/// snapshot target, else the target the reference or the
+/// retained ingest target names. The stored binding is stale
+/// evidence beside a fresh snapshot's per-action bindings: a
+/// request retargeted all-excluded must not admit on the
+/// binding it was discovered under, so the binding leg serves
+/// only a record with no per-action bindings. Pre-binding,
+/// daemon ingest records carry no binding or snapshot (tracker
+/// records never gain either) and the binding is first written
+/// by the refresh this scope gates, so the reference target
+/// (GitHub/GitLab/Gitea/Jira) or the retained ingest target
+/// (OBS/Bugzilla/Redmine) is judged instead — without it
+/// tracker eligibility would fall through to the OBS broad
+/// flag instead of its own project/exclusion rule. The scope
+/// preview labels and confirms the same targets, so the row
+/// a human confirms is the work the acting stage judges.
+pub(crate) fn record_judged_targets(record: &ReviewRecord) -> (Vec<String>, Option<String>) {
+    // The snapshot parses once: the target fallback and
+    // the target branch read the same parse.
+    let snapshot = record
+        .signal_snapshot
+        .as_ref()
+        .and_then(|stored| serde_json::from_value::<SignalSnapshot>(stored.clone()).ok());
+    let mut targets: Vec<String> = Vec::new();
+    if let Some(snapshot) = &snapshot {
+        for binding in &snapshot.action_diffs {
+            if !binding.target_repository.is_empty()
+                && !targets.contains(&binding.target_repository)
+            {
+                targets.push(binding.target_repository.clone());
+            }
+        }
+    }
+    if targets.is_empty() {
+        let owned = record
+            .binding
+            .as_ref()
+            .map(|binding| binding.target_repository.clone())
+            .filter(|target| !target.is_empty())
+            .or_else(|| {
+                snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.target_repository.clone())
+                    .filter(|target| !target.is_empty())
+            })
+            .unwrap_or_default();
+        if !owned.is_empty() {
+            targets.push(owned);
+        } else if let Some((target, _)) = reference_target_number(record) {
+            targets.push(target);
+        } else if !record.ingest_target.is_empty() {
+            targets.push(record.ingest_target.clone());
+        }
+    }
+    let target_branch = snapshot.and_then(|snapshot| snapshot.target_branch);
+    (targets, target_branch)
+}
+
 /// The acting-stage scope prepared for per-record questions:
 /// every forge's watch scope and the active queue entries'
 /// packages fold once here, so a stage asking once per record
@@ -903,82 +965,22 @@ impl PreparedReviewActionScope {
     /// selector admits only with a pending or in-progress
     /// queue entry binding that package; exclusions always win.
     pub(crate) fn in_scope(&self, record: &ReviewRecord) -> bool {
-        // The snapshot parses once: the target fallback and
-        // the target branch read the same parse.
-        let snapshot = record
-            .signal_snapshot
-            .as_ref()
-            .and_then(|stored| serde_json::from_value::<SignalSnapshot>(stored.clone()).ok());
-        let owned = record
-            .binding
-            .as_ref()
-            .map(|binding| binding.target_repository.clone())
-            .filter(|target| !target.is_empty())
-            .or_else(|| {
-                snapshot
-                    .as_ref()
-                    .map(|snapshot| snapshot.target_repository.clone())
-                    .filter(|target| !target.is_empty())
-            })
-            .unwrap_or_default();
-        // Every action target the snapshot bound, beside the
-        // binding target: a multi-action request is in acting
-        // scope when any action is watched, exclusion and
-        // maintenance judged per action — never on the first
-        // action alone.
-        // The stored binding is stale evidence beside a fresh
-        // snapshot's per-action bindings: a request retargeted
-        // all-excluded must not admit on the binding it was
-        // discovered under. The binding leg serves only a
-        // record with no per-action bindings (single-action or
-        // no snapshot yet).
-        let mut targets: Vec<String> = Vec::new();
-        if let Some(snapshot) = &snapshot {
-            for binding in &snapshot.action_diffs {
-                if !binding.target_repository.is_empty()
-                    && !targets.contains(&binding.target_repository)
-                {
-                    targets.push(binding.target_repository.clone());
-                }
-            }
-        }
-        if targets.is_empty() && !owned.is_empty() {
-            targets.push(owned);
-        }
+        let (targets, target_branch) = record_judged_targets(record);
         if targets.is_empty() {
-            // Pre-binding: daemon ingest creates records with
-            // no binding and no snapshot (tracker records never
-            // gain either), and the binding is first written
-            // by the refresh this scope gates — judging only
-            // binding/snapshot targets starves every unbound
-            // record under a non-empty packages list. The
-            // reference itself names the target ingest polled
-            // on GitHub/GitLab/Gitea/Jira, so scope judges
-            // that. A bound record never reaches here: its
-            // binding and snapshot targets above win over the
-            // reference.
-            if let Some((target, _)) = reference_target_number(record) {
-                targets.push(target);
-            } else if !record.ingest_target.is_empty() {
-                // The reference names no target (OBS,
-                // Bugzilla, Redmine): the target the poll
-                // named at ingest, retained on the record,
-                // is judged instead — a tracker record
-                // never gains a binding or snapshot, so
-                // without it tracker eligibility would fall
-                // through to the OBS broad flag below
-                // instead of its own project/exclusion rule.
-                targets.push(record.ingest_target.clone());
-            }
-        }
-        if targets.is_empty() {
-            // No target to check against exclusions; only the
-            // explicit broad opt-in admits an unknown target.
-            // The involvement scope fails closed: a record
+            // No target to check against exclusions. The
+            // explicit broad opt-in watches every Factory
+            // repository, so it admits a repository record
+            // whose target is not yet bound; it never admits
+            // a tracker record naming no project/component
+            // (its own rule cannot be judged) or a record
+            // whose backend is unknown. The involvement
+            // scope fails closed for every backend: a record
             // with no readable target names no involvement.
-            return self.scopes[&ForgeKind::Obs].broad();
+            return matches!(
+                record.backend.as_str(),
+                "obs" | "github" | "gitea" | "gitlab"
+            ) && self.scopes[&ForgeKind::Obs].broad();
         }
-        let target_branch = snapshot.and_then(|snapshot| snapshot.target_branch);
         if is_pool_target(&target_branch) {
             return false;
         }

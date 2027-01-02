@@ -18952,6 +18952,90 @@ fn batch_files_one_multi_action_request_and_mirrors_sr() {
 }
 
 #[test]
+fn batch_filing_respects_membership_and_exclusions() {
+    // A deferred batch filing outlives the scope that
+    // admitted its members exactly like a direct filing:
+    // an excluded member, a package list that no longer
+    // names a member, or a membership set (maintained or
+    // explicit) missing a member holds the whole batch
+    // whole — nothing posts, the filing stands, and no
+    // cap slot is spent. Restoring scope files it.
+    let dry = live();
+    let subset: std::collections::BTreeSet<String> = ["pkg0".to_string(), "pkg1".to_string()]
+        .into_iter()
+        .collect();
+    let empty: std::collections::BTreeSet<String> = Default::default();
+    for (label, packages, exclusions, membership) in [
+        (
+            "excluded member",
+            Vec::new(),
+            vec!["pkg1".to_string()],
+            EntryMembership::Unbounded,
+        ),
+        (
+            "package list missing a member",
+            vec!["pkg0".to_string(), "pkg1".to_string()],
+            Vec::new(),
+            EntryMembership::Unbounded,
+        ),
+        (
+            "maintained membership missing a member",
+            Vec::new(),
+            Vec::new(),
+            EntryMembership::Maintained(&subset),
+        ),
+        (
+            "explicit membership empty",
+            Vec::new(),
+            Vec::new(),
+            EntryMembership::Explicit(&empty),
+        ),
+    ] {
+        let (mut queue, batch_id) = batch_submit_queue(false);
+        let gateway = batch_gateway();
+        let mut cfg = config(Some(10));
+        cfg.home_project = "home:alice".to_string();
+        cfg.packages = packages;
+        cfg.exclusions = exclusions;
+        let report = run_submitter_in_scope(
+            &mut queue,
+            &gateway,
+            &cfg,
+            None,
+            &dry,
+            crate::live_gate::MayAct::resolve(&cfg, &dry, false),
+            membership,
+        )
+        .expect("submitter run");
+        assert_eq!(report.direct_filed, 0, "{label}: {:?}", report.outcomes);
+        assert_eq!(report.direct_skipped, 1, "{label}: {:?}", report.outcomes);
+        assert!(
+            gateway.file_create_request_payloads.borrow().is_empty(),
+            "{label}: nothing posts"
+        );
+        assert!(
+            queue.batch(&batch_id).unwrap().pending_filing.is_some(),
+            "{label}: the filing stands"
+        );
+        assert_eq!(queue.sr_slots_remaining(Some(10)), Some(10), "{label}");
+        assert!(
+            report
+                .outcomes
+                .iter()
+                .all(|o| o.outcome == "skipped" && o.reason == "outside updater scope"),
+            "{label}: {:?}",
+            report.outcomes
+        );
+        // Scope restored: the standing filing files whole.
+        cfg.packages.clear();
+        cfg.exclusions.clear();
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, None, &dry, false).expect("submitter run");
+        assert_eq!(report.direct_filed, 1, "{label}: {:?}", report.outcomes);
+    }
+}
+
+#[test]
 fn batch_testing_hold_then_approve_testing_files() {
     let dry = live();
     let (mut queue, batch_id) = batch_submit_queue(true);
@@ -19249,6 +19333,7 @@ fn batch_filing_escalates_unproven_and_inconsistent_members() {
     let mut cfg = config(Some(10));
     cfg.home_project = "home:alice".to_string();
     let mut report = SubmitterReport::default();
+    let entry_scope = crate::queue::PreparedEntryScope::new(&cfg).with_queue(&queue);
     file_batch_filing(
         &mut queue,
         &gateway,
@@ -19256,6 +19341,8 @@ fn batch_filing_escalates_unproven_and_inconsistent_members() {
         None,
         &dry,
         false,
+        EntryMembership::Unbounded,
+        &entry_scope,
         &batch_id,
         &mut report,
     )
@@ -19291,6 +19378,7 @@ fn batch_filing_escalates_unproven_and_inconsistent_members() {
         .expect("member filing");
     let gateway = batch_gateway();
     let mut report = SubmitterReport::default();
+    let entry_scope = crate::queue::PreparedEntryScope::new(&cfg).with_queue(&queue);
     file_batch_filing(
         &mut queue,
         &gateway,
@@ -19298,6 +19386,8 @@ fn batch_filing_escalates_unproven_and_inconsistent_members() {
         None,
         &dry,
         false,
+        EntryMembership::Unbounded,
+        &entry_scope,
         &batch_id,
         &mut report,
     )
@@ -19377,6 +19467,7 @@ fn batch_filing_embargo_legs_each_hold_alone() {
         queue.record_batch_filing_retry(&batch_id, filing, &dry);
         let gateway = batch_gateway();
         let mut report = SubmitterReport::default();
+        let entry_scope = crate::queue::PreparedEntryScope::new(&cfg).with_queue(&queue);
         file_batch_filing(
             &mut queue,
             &gateway,
@@ -19384,6 +19475,8 @@ fn batch_filing_embargo_legs_each_hold_alone() {
             None,
             &dry,
             false,
+            EntryMembership::Unbounded,
+            &entry_scope,
             &batch_id,
             &mut report,
         )
@@ -19416,6 +19509,7 @@ fn batch_testing_hold_and_graduated_release() {
     let mut cfg = config(Some(10));
     cfg.home_project = "home:alice".to_string();
     let mut report = SubmitterReport::default();
+    let entry_scope = crate::queue::PreparedEntryScope::new(&cfg).with_queue(&queue);
     file_batch_filing(
         &mut queue,
         &gateway,
@@ -19423,6 +19517,8 @@ fn batch_testing_hold_and_graduated_release() {
         None,
         &dry,
         true,
+        EntryMembership::Unbounded,
+        &entry_scope,
         &batch_id,
         &mut report,
     )
@@ -19478,6 +19574,7 @@ fn batch_testing_hold_and_graduated_release() {
     }
     let gateway = batch_gateway();
     let mut report = SubmitterReport::default();
+    let entry_scope = crate::queue::PreparedEntryScope::new(&cfg).with_queue(&queue);
     file_batch_filing(
         &mut queue,
         &gateway,
@@ -19485,6 +19582,8 @@ fn batch_testing_hold_and_graduated_release() {
         None,
         &dry,
         true,
+        EntryMembership::Unbounded,
+        &entry_scope,
         &batch_id,
         &mut report,
     )
@@ -19520,6 +19619,7 @@ fn batch_run_selection_auth_latch_and_gate_hold() {
         None,
         &dry,
         crate::live_gate::MayAct::resolve(&cfg, &dry, false),
+        EntryMembership::Unbounded,
         None,
         &mut report,
         &mut ExitDecisions::default(),
@@ -19545,6 +19645,7 @@ fn batch_run_selection_auth_latch_and_gate_hold() {
         None,
         &dry,
         crate::live_gate::MayAct::resolve(&cfg, &dry, false),
+        EntryMembership::Unbounded,
         Some(&state),
         &mut report,
         &mut ExitDecisions::default(),
@@ -19567,6 +19668,7 @@ fn batch_run_selection_auth_latch_and_gate_hold() {
         None,
         &dry,
         crate::live_gate::MayAct::resolve(&held_cfg, &dry, false),
+        EntryMembership::Unbounded,
         None,
         &mut report,
         &mut ExitDecisions::default(),
@@ -19602,6 +19704,7 @@ fn batch_run_selection_auth_latch_and_gate_hold() {
         None,
         &dry,
         crate::live_gate::MayAct::resolve(&cfg, &dry, false),
+        EntryMembership::Unbounded,
         Some(&state),
         &mut report,
         &mut ExitDecisions::default(),
@@ -19638,6 +19741,7 @@ fn batch_run_selection_auth_latch_and_gate_hold() {
         None,
         &dry,
         crate::live_gate::MayAct::resolve(&cfg, &dry, false),
+        EntryMembership::Unbounded,
         Some(&state),
         &mut report,
         &mut ExitDecisions::default(),
@@ -19677,6 +19781,7 @@ fn batch_run_selection_auth_latch_and_gate_hold() {
         None,
         &dry,
         may_act,
+        EntryMembership::Unbounded,
         Some(&state),
         &mut report,
         &mut ExitDecisions::default(),
@@ -19836,6 +19941,7 @@ fn batch_defer_sets_retry_and_stamp_mismatch_unlocks() {
     let mut cfg = config(Some(10));
     cfg.home_project = "home:alice".to_string();
     let mut report = SubmitterReport::default();
+    let entry_scope = crate::queue::PreparedEntryScope::new(&cfg).with_queue(&queue);
     file_batch_filing(
         &mut queue,
         &gateway,
@@ -19843,6 +19949,8 @@ fn batch_defer_sets_retry_and_stamp_mismatch_unlocks() {
         None,
         &dry,
         false,
+        EntryMembership::Unbounded,
+        &entry_scope,
         &batch_id,
         &mut report,
     )

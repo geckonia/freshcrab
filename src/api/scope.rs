@@ -607,33 +607,15 @@ fn impact(
         if old == new {
             return None;
         }
-        // The row names the judged target's package: the
-        // binding, else the retained ingest target, else
-        // the target the reference itself names (a legacy
-        // Jira record stored before ingest retained it). A
-        // bare tracker target (the Jira project key, the
-        // Redmine project name) has no last segment, so the
-        // resolved project itself names the row.
-        let resolved = record
-            .binding
-            .as_ref()
-            .map(|binding| binding.target_repository.as_str())
-            .filter(|target| !target.is_empty())
-            .unwrap_or(record.ingest_target.as_str());
-        // The reference parser runs only when neither the
-        // binding nor the retained ingest target names one.
-        let reference_target = if resolved.is_empty() {
-            crate::review_queue::reference_target_number(record)
-                .map(|(target, _)| target)
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let target = if resolved.is_empty() {
-            reference_target.as_str()
-        } else {
-            resolved
-        };
+        // The row names the first judged target's package,
+        // from the one derivation the acting scope judges:
+        // per-action snapshot targets, else the binding or
+        // snapshot target, else the reference or retained
+        // ingest target. A bare tracker target (the Jira
+        // project key, the Redmine project name) has no
+        // last segment, so the target itself names the row.
+        let (targets, _) = crate::review_queue::record_judged_targets(record);
+        let target = targets.first().map(String::as_str).unwrap_or_default();
         let package = crate::ident::last_segment_package(target);
         let package = if package.is_empty() && !target.contains('/') {
             target
@@ -665,6 +647,11 @@ fn impact(
                 .lock
                 .as_ref()
                 .map(|lock| (&lock.locked_by, &lock.locked_at)),
+            // The judged targets themselves: a snapshot
+            // retargeted to another project naming the same
+            // package stales the confirmation even when the
+            // row label and eligibility stand.
+            targets,
         ]);
         Some((row, identity))
     });

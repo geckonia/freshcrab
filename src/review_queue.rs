@@ -222,8 +222,8 @@ pub use actions::{
 pub(crate) use discovery::{
     ArmReport, ArmSummary, InstanceClients, PreparedReviewActionScope, filing_obs_instance,
     instance_clients, is_maintenance_target, obs_action_discovery_endpoints,
-    obs_action_target_repository, record_forge, reference_target_number, run_arms, same_reference,
-    warn_unreadable_wait, warn_unreadable_wait_for,
+    obs_action_target_repository, record_forge, record_judged_targets, reference_target_number,
+    run_arms, same_reference, warn_unreadable_wait, warn_unreadable_wait_for,
 };
 pub use discovery::{
     DiscoveryReport, InstanceReport, OwnFilingIdentities, ReconcileInstanceReport, ReconcileReport,
