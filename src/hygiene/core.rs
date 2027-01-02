@@ -2488,12 +2488,17 @@ pub(crate) fn resolve_git_repo_groups(
 }
 
 /// Concurrent package scmsync probes during maintainer-scope
-/// resolution. Each probe is two authenticated OBS reads. The
-/// bound is a read fan-out cap for this enumeration, separate
-/// from the pipeline `concurrency` that bounds dispatch work:
-/// scope resolution is read-only and latency-bound, and a
-/// sequential probe held a whole cycle for tens of minutes.
-pub(crate) const GIT_SCOPE_PROBE_WORKERS: usize = 16;
+/// resolution. Each probe is two authenticated OBS reads, and
+/// every read passes the geectl cross-process auth gate,
+/// which admits at most
+/// `geectl::auth::MAX_CONCURRENT_CREDENTIALED_REQUESTS`
+/// credentialed requests per identity at once. Probe workers
+/// past that cap only queue inside the gate until their
+/// acquire times out, so the fan-out is the cap itself,
+/// derived from geectl rather than restated here: the two
+/// numbers cannot drift apart again.
+pub(crate) const GIT_SCOPE_PROBE_WORKERS: usize =
+    geectl::auth::MAX_CONCURRENT_CREDENTIALED_REQUESTS;
 
 /// One package's scmsync probe outcome.
 pub(crate) enum PackageScmsyncProbe {
