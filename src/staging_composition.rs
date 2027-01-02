@@ -6,23 +6,32 @@
 //! through named gates and returns Ready, Blocked, or
 //! Escalate with named reasons and the planned steps. A
 //! human executes a Ready plan; accept, decline, and merge
-//! stay human decisions outside this module. An unread
-//! field is `None` and escalates: it never reads as empty,
-//! passing, or free. A pre-sort hint from a model is data
-//! the grouping gates validate, never authority: a hint
-//! that splits a dependency closure or busts the resource
+//! stay human decisions outside this module. Every leaf
+//! gates the fields it relies on: an unread relied-on field
+//! is `None` and escalates, never reading as empty,
+//! passing, or free, and an empty judged set escalates
+//! like an unread one. The staging target must name a
+//! staging project of the workflow: the workflow project
+//! itself is never a staging target, whatever kind the
+//! caller states. A Ready plan that mutates wraps its
+//! steps in the staging lock when the lock reads free, so
+//! execution never races a holder appearing after the
+//! snapshot. A pre-sort hint from a model is data the
+//! grouping gates validate, never authority: a hint that
+//! splits a dependency closure or busts the resource
 //! budget escalates instead of being followed or repaired.
 //!
 //! Rules encoded here are the composition shapes named by
 //! the staging workflow itself (frozenlinks plus bootstrap
 //! copy; project create, meta, frozenlinks, required
 //! checks, register) and the snapshot fields the staging
-//! read reports. Where a rule would need a threshold or a
-//! check list this module does not have, it escalates for
-//! a human to supply one rather than inventing it. A step
-//! whose single typed operation has no geectl leaf yet is
-//! named as a missing leaf and blocks the plan: the
-//! composition is planned, never worked around.
+//! read reports. Where a rule would need a threshold, a
+//! check list, or a frozen link set this module does not
+//! have, it escalates for a human to supply one rather
+//! than inventing it. A step whose single typed operation
+//! has no geectl leaf yet is named as a missing leaf and
+//! blocks the plan: the composition is planned with its
+//! full step payloads, never worked around.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -56,7 +65,8 @@ impl CompositionLeaf {
 }
 
 /// What a staging project is in the workflow skeleton.
-/// The caller states it; names alone do not prove a kind.
+/// The caller states it; the name must agree with it
+/// before any leaf judges the project as that kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StagingKind {
@@ -99,17 +109,36 @@ pub struct StagingSnapshot {
     pub obsolete_requests: Option<Vec<u64>>,
     pub building_cells: Option<usize>,
     pub broken_packages: Option<usize>,
+    /// Required checks that have not reported.
     pub missing_checks: Option<Vec<String>>,
+    /// Required checks that reported failure.
     pub failed_checks: Option<Vec<String>>,
+    /// Checks whose required flag or state was not stated
+    /// well enough to judge them passing or failing.
+    pub unknown_checks: Option<Vec<String>>,
+    /// Reviews the staging still waits for.
+    pub missing_reviews: Option<usize>,
 }
 
 impl StagingSnapshot {
     /// Carry a geectl staging read into the snapshot shape.
-    /// Fields the read did not ask for stay `None`.
+    /// Fields the read did not ask for stay `None`. A check
+    /// is failed only when it is stated required and stated
+    /// failed; a required or unstated check in any other
+    /// unstated state is unknown, never passing.
     pub fn from_geectl(project: &geectl::obs::StagingProject, kind: StagingKind) -> Self {
         let ids = |rows: &Option<Vec<geectl::obs::StagedRequest>>| {
             rows.as_ref()
                 .map(|rows| rows.iter().map(|row| row.id).collect())
+        };
+        let checks = |want: fn(&geectl::obs::StagingCheck) -> bool| {
+            project.checks.as_ref().map(|checks| {
+                checks
+                    .iter()
+                    .filter(|check| want(check))
+                    .map(|check| check.name.clone())
+                    .collect()
+            })
         };
         Self {
             name: project.name.clone(),
@@ -124,17 +153,28 @@ impl StagingSnapshot {
                 .missing_checks
                 .as_ref()
                 .map(|checks| checks.iter().map(|check| check.name.clone()).collect()),
-            failed_checks: project.checks.as_ref().map(|checks| {
-                checks
-                    .iter()
-                    .filter(|check| {
-                        check.required == Some(true) && check.state.as_deref() == Some("failure")
-                    })
-                    .map(|check| check.name.clone())
-                    .collect()
+            failed_checks: checks(|check| {
+                check.required == Some(true) && check.state.as_deref() == Some("failure")
             }),
+            unknown_checks: checks(|check| {
+                check.required != Some(false)
+                    && check.state.as_deref() != Some("success")
+                    && !(check.required == Some(true) && check.state.as_deref() == Some("failure"))
+            }),
+            missing_reviews: project.missing_reviews.as_ref().map(Vec::len),
         }
     }
+}
+
+/// One frozen link: the package, where it links, and the
+/// revision the freeze pins it at.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrozenLink {
+    pub package: String,
+    pub target_project: String,
+    pub target_package: String,
+    pub revision: String,
 }
 
 /// Whether one planned step has its typed geectl leaf.
@@ -145,8 +185,9 @@ pub enum LeafAvailability {
     Missing { leaf: String },
 }
 
-/// One planned step, in execution order. Planning a step
-/// performs none of it.
+/// One planned step, in execution order, carrying the
+/// payload its leaf needs. Planning a step performs
+/// none of it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case", tag = "kind", deny_unknown_fields)]
 pub enum PlannedStep {
@@ -158,6 +199,7 @@ pub enum PlannedStep {
     },
     SetFrozenLinks {
         project: String,
+        frozen_links: Vec<FrozenLink>,
     },
     BootstrapCopy {
         from_project: String,
@@ -169,6 +211,7 @@ pub enum PlannedStep {
     },
     SetProjectMeta {
         project: String,
+        meta_template: String,
     },
     SetRequiredChecks {
         project: String,
@@ -186,9 +229,14 @@ pub enum PlannedStep {
         staging: String,
         request: u64,
     },
+    /// Move a link inside its staging project and pin it
+    /// at the stated revision: the desired end state.
     RepairLocalLink {
         project: String,
         package: String,
+        target_project: String,
+        target_package: String,
+        revision: String,
     },
 }
 
@@ -223,7 +271,13 @@ impl PlannedStep {
             Self::RegisterStaging { .. } => existing("geectl obs register_staging_project"),
             Self::DeleteProject { .. } => existing("geectl obs delete_project"),
             Self::StageRequest { .. } => existing("geectl obs stage_request"),
-            Self::RepairLocalLink { .. } => existing("geectl obs repair_link"),
+            // No local-link leaf: repair_link strips failing
+            // patches from a broken link; it cannot move a
+            // link inside the staging project or pin an
+            // unpinned one, the end state planned here.
+            Self::RepairLocalLink { .. } => missing(
+                "geectl obs set_local_link(project, package, target project/package, pinned revision)",
+            ),
         }
     }
 }
@@ -325,6 +379,71 @@ fn valid_package(value: &str) -> bool {
     value.chars().count() <= MAX_NAME_CHARS && valid_bare_package_name(value)
 }
 
+/// A free-form label the snapshot states: a revision, a
+/// hint group, a lock holder. Non-empty, bounded, and
+/// free of control characters.
+fn valid_label(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.chars().count() <= MAX_NAME_CHARS
+        && !value.chars().any(char::is_control)
+}
+
+/// The suffix of `{workflow}:Staging:<suffix>`, when the
+/// project names a staging project of the workflow.
+fn staging_suffix<'a>(workflow: &str, project: &'a str) -> Option<&'a str> {
+    project
+        .strip_prefix(workflow)?
+        .strip_prefix(":Staging:")
+        .filter(|suffix| !suffix.is_empty())
+}
+
+/// A ring or special staging name: one segment under the
+/// workflow staging namespace, never the adi namespace.
+fn ring_shape(workflow: &str, project: &str) -> bool {
+    staging_suffix(workflow, project)
+        .is_some_and(|suffix| !suffix.contains(':') && suffix != "adi" && valid_package(suffix))
+}
+
+/// An adi staging name: `{workflow}:Staging:adi:<number>`.
+fn adi_shape(workflow: &str, project: &str) -> bool {
+    staging_suffix(workflow, project)
+        .and_then(|suffix| suffix.strip_prefix("adi:"))
+        .is_some_and(|number| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Any staging project of the workflow, ring, special,
+/// or adi. The workflow project itself never matches.
+fn staging_shape(workflow: &str, project: &str) -> bool {
+    ring_shape(workflow, project) || adi_shape(workflow, project)
+}
+
+/// A bootstrap ring name: `{workflow}:Ring<number>`.
+fn bootstrap_shape(workflow: &str, project: &str) -> bool {
+    project
+        .strip_prefix(workflow)
+        .and_then(|rest| rest.strip_prefix(":Ring"))
+        .is_some_and(|number| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Whether the stated kind and the name agree as a
+/// staging project of the workflow. Bootstrap projects
+/// are workflow infrastructure, never a staging target.
+fn relation_ok(workflow: &str, snapshot: &StagingSnapshot) -> bool {
+    match snapshot.kind {
+        StagingKind::Ring | StagingKind::Special => ring_shape(workflow, &snapshot.name),
+        StagingKind::Adi => adi_shape(workflow, &snapshot.name),
+        StagingKind::Bootstrap => false,
+    }
+}
+
+/// Whether a supplied name list is well-formed: bounded,
+/// every name valid, no duplicates.
+fn name_list_ok(values: &[String], valid: fn(&str) -> bool) -> bool {
+    values.len() <= MAX_ITEMS
+        && values.iter().all(|value| valid(value))
+        && values.iter().collect::<BTreeSet<_>>().len() == values.len()
+}
+
 /// Collect gate outcomes, then settle the judgement:
 /// any unjudged gate escalates, else any failed gate
 /// blocks, else Ready. A missing leaf fails its gate.
@@ -335,6 +454,9 @@ struct PlanBuilder {
     escalate: Vec<PlanReason>,
     steps: Vec<PlannedStep>,
     groups: Vec<SelectGroup>,
+    /// Workflow project whose lock wraps the steps when
+    /// the lock read free and the plan mutates.
+    lock_wrap: Option<String>,
 }
 
 impl PlanBuilder {
@@ -346,6 +468,7 @@ impl PlanBuilder {
             escalate: Vec::new(),
             steps: Vec::new(),
             groups: Vec::new(),
+            lock_wrap: None,
         }
     }
     fn pass(&mut self, name: &str, detail: impl Into<String>) {
@@ -377,12 +500,43 @@ impl PlanBuilder {
             );
         }
     }
-    fn lock(&mut self, lock: &LockState) {
+    /// The staging target must name a staging project of
+    /// the workflow, of the kind the caller states. A
+    /// mislabelled snapshot escalates here instead of
+    /// planning steps against the workflow project.
+    fn relation(&mut self, workflow: &str, snapshot: &StagingSnapshot) -> bool {
+        if relation_ok(workflow, snapshot) {
+            self.pass(
+                "staging-relation",
+                format!("{} names a staging project of {workflow}", snapshot.name),
+            );
+            true
+        } else {
+            self.unjudged(
+                "staging-relation",
+                "not-staging-project",
+                format!(
+                    "{} does not name a staging project of {workflow} of the stated kind; a human names the staging project",
+                    snapshot.name
+                ),
+            );
+            false
+        }
+    }
+    fn lock(&mut self, workflow: &str, lock: &LockState) {
         match lock {
-            LockState::Free => self.pass("staging-lock", "the staging lock is free"),
-            LockState::HeldByUs { user } => self.pass(
+            LockState::Free => {
+                self.lock_wrap = Some(workflow.to_string());
+                self.pass("staging-lock", "the staging lock is free");
+            }
+            LockState::HeldByUs { user } if valid_label(user) => self.pass(
                 "staging-lock",
                 format!("the staging lock is held by {user} for this work"),
+            ),
+            LockState::HeldByUs { .. } => self.unjudged(
+                "staging-lock",
+                "lock-unknown",
+                "the staging lock holder was not read",
             ),
             LockState::HeldByOther { user, reason } => self.fail(
                 "staging-lock",
@@ -401,7 +555,136 @@ impl PlanBuilder {
             ),
         }
     }
+    /// Required-check state the leaf relies on: unread
+    /// escalates, unreported or unstated escalates, failed
+    /// blocks. Malformed or duplicated check names are
+    /// an unread state, never a passing one.
+    fn checks(&mut self, snapshot: &StagingSnapshot) {
+        let (Some(missing), Some(failed), Some(unknown)) = (
+            &snapshot.missing_checks,
+            &snapshot.failed_checks,
+            &snapshot.unknown_checks,
+        ) else {
+            self.unjudged(
+                "staging-checks",
+                "checks-unread",
+                format!("required-check state of {} was not read", snapshot.name),
+            );
+            return;
+        };
+        let all: Vec<&String> = missing.iter().chain(failed).chain(unknown).collect();
+        if all.len() > MAX_ITEMS
+            || !all.iter().all(|name| valid_package(name))
+            || all.iter().collect::<BTreeSet<_>>().len() != all.len()
+        {
+            self.unjudged(
+                "staging-checks",
+                "checks-unread",
+                format!(
+                    "required-check state of {} is malformed or duplicated",
+                    snapshot.name
+                ),
+            );
+            return;
+        }
+        if !failed.is_empty() {
+            self.fail(
+                "staging-checks",
+                "checks-failed",
+                format!(
+                    "required checks of {} failed: {}",
+                    snapshot.name,
+                    failed.join(", ")
+                ),
+            );
+        }
+        if !missing.is_empty() {
+            self.unjudged(
+                "staging-checks",
+                "checks-missing",
+                format!(
+                    "required checks of {} have not reported: {}",
+                    snapshot.name,
+                    missing.join(", ")
+                ),
+            );
+        }
+        if !unknown.is_empty() {
+            self.unjudged(
+                "staging-checks",
+                "checks-unknown",
+                format!(
+                    "required-check state of {} was not stated for: {}",
+                    snapshot.name,
+                    unknown.join(", ")
+                ),
+            );
+        }
+        if failed.is_empty() && missing.is_empty() && unknown.is_empty() {
+            self.pass(
+                "staging-checks",
+                format!("required checks of {} are read and passing", snapshot.name),
+            );
+        }
+    }
+    /// The supplied frozen link set, judged as data: it
+    /// is never invented, and a malformed set escalates.
+    /// True when the set may be planned as a step payload.
+    fn frozen_links(&mut self, workflow: &str, frozen_links: &Option<Vec<FrozenLink>>) -> bool {
+        let Some(links) = frozen_links else {
+            self.unjudged(
+                "frozen-links",
+                "frozen-links-unknown",
+                "the frozen link set was not read; a human supplies it",
+            );
+            return false;
+        };
+        let packages: Vec<&String> = links.iter().map(|link| &link.package).collect();
+        let well_formed = !links.is_empty()
+            && links.len() <= MAX_ITEMS
+            && packages.iter().collect::<BTreeSet<_>>().len() == links.len()
+            && links.iter().all(|link| {
+                valid_package(&link.package)
+                    && valid_package(&link.target_package)
+                    && valid_label(&link.revision)
+                    && (link.target_project == workflow
+                        || staging_shape(workflow, &link.target_project)
+                        || bootstrap_shape(workflow, &link.target_project))
+            });
+        if well_formed {
+            self.pass(
+                "frozen-links",
+                format!("{} frozen links are supplied", links.len()),
+            );
+            true
+        } else {
+            self.unjudged(
+                "frozen-links",
+                "frozen-links-unknown",
+                "the frozen link set is empty, oversized, duplicated, or malformed; a human supplies it",
+            );
+            false
+        }
+    }
     fn finish(mut self) -> CompositionPlan {
+        // A mutating plan under a free lock takes and
+        // releases the lock around its steps, so executing
+        // it never races a holder appearing after the
+        // snapshot. A plan with no steps mutates nothing
+        // and takes no lock.
+        if let Some(workflow) = self.lock_wrap.take()
+            && !self.steps.is_empty()
+        {
+            self.steps.insert(
+                0,
+                PlannedStep::TakeStagingLock {
+                    workflow_project: workflow.clone(),
+                },
+            );
+            self.steps.push(PlannedStep::ReleaseStagingLock {
+                workflow_project: workflow,
+            });
+        }
         // Leaf availability is judged last, over the steps
         // the composition actually planned.
         let missing: Vec<String> = self
@@ -467,6 +750,8 @@ pub struct FreezeRebaseInput {
     pub lock: LockState,
     pub rebase: bool,
     pub frozen: TriState,
+    /// The frozen link set to set; `None` was not read.
+    pub frozen_links: Option<Vec<FrozenLink>>,
     /// Bootstrap packages to copy; `None` was not read.
     pub bootstrap_packages: Option<Vec<String>>,
     pub bootstrap_source: Option<String>,
@@ -475,7 +760,8 @@ pub struct FreezeRebaseInput {
 pub fn plan_freeze_rebase(input: &FreezeRebaseInput) -> CompositionPlan {
     let mut plan = PlanBuilder::new(CompositionLeaf::FreezeRebase);
     plan.names(&[&input.workflow_project, &input.staging.name]);
-    plan.lock(&input.lock);
+    let related = plan.relation(&input.workflow_project, &input.staging);
+    plan.lock(&input.workflow_project, &input.lock);
     match (input.rebase, input.frozen) {
         (_, TriState::Unknown) => plan.unjudged(
             "frozen-state",
@@ -495,35 +781,31 @@ pub fn plan_freeze_rebase(input: &FreezeRebaseInput) -> CompositionPlan {
         (false, TriState::No) => plan.pass("frozen-state", "the staging project is unfrozen"),
         (true, TriState::Yes) => plan.pass("frozen-state", "the staging project is frozen"),
     }
-    match (&input.bootstrap_packages, &input.bootstrap_source) {
-        (None, _) | (_, None) => plan.unjudged(
-            "bootstrap-set",
-            "bootstrap-unknown",
-            "the bootstrap package set or its source project was not read",
-        ),
-        (Some(packages), Some(source)) if packages.is_empty() || !valid_name(source) => {
+    let frozen_ok = plan.frozen_links(&input.workflow_project, &input.frozen_links);
+    let bootstrap_ok = match (&input.bootstrap_packages, &input.bootstrap_source) {
+        (Some(packages), Some(source))
+            if !packages.is_empty()
+                && name_list_ok(packages, valid_package)
+                && source != &input.staging.name
+                && (source == &input.workflow_project
+                    || staging_shape(&input.workflow_project, source)
+                    || bootstrap_shape(&input.workflow_project, source)) =>
+        {
+            plan.pass(
+                "bootstrap-set",
+                format!("{} bootstrap packages named from {source}", packages.len()),
+            );
+            true
+        }
+        _ => {
             plan.unjudged(
                 "bootstrap-set",
                 "bootstrap-unknown",
-                "the bootstrap package set is empty or its source is malformed; a human names the set",
-            )
+                "the bootstrap package set or its source was not read, is empty, duplicated, oversized, or malformed; a human names the set",
+            );
+            false
         }
-        (Some(packages), Some(_)) => {
-            let unique: BTreeSet<&String> = packages.iter().collect();
-            if unique.len() != packages.len() || packages.len() > MAX_ITEMS {
-                plan.unjudged(
-                    "bootstrap-set",
-                    "bootstrap-unknown",
-                    "the bootstrap package set carries duplicates or is oversized",
-                );
-            } else {
-                plan.pass(
-                    "bootstrap-set",
-                    format!("{} bootstrap packages named from a stated source", packages.len()),
-                );
-            }
-        }
-    }
+    };
     match (input.staging.building_cells, input.staging.broken_packages) {
         (Some(0), Some(0)) => plan.pass("build-state", "no cell is building and none is broken"),
         (Some(building), Some(broken)) => plan.fail(
@@ -537,35 +819,32 @@ pub fn plan_freeze_rebase(input: &FreezeRebaseInput) -> CompositionPlan {
             "building or broken state was not read",
         ),
     }
-    if matches!(input.lock, LockState::Free) {
-        plan.steps.push(PlannedStep::TakeStagingLock {
-            workflow_project: input.workflow_project.clone(),
-        });
-    }
-    plan.steps.push(PlannedStep::SetFrozenLinks {
-        project: input.staging.name.clone(),
-    });
-    if let (Some(packages), Some(source)) = (&input.bootstrap_packages, &input.bootstrap_source)
-        && !packages.is_empty()
-    {
-        plan.steps.push(PlannedStep::BootstrapCopy {
-            from_project: source.clone(),
-            to_project: input.staging.name.clone(),
-            packages: packages.clone(),
-        });
-    }
-    if matches!(input.lock, LockState::Free) {
-        plan.steps.push(PlannedStep::ReleaseStagingLock {
-            workflow_project: input.workflow_project.clone(),
-        });
+    plan.checks(&input.staging);
+    if related {
+        if frozen_ok && let Some(links) = &input.frozen_links {
+            plan.steps.push(PlannedStep::SetFrozenLinks {
+                project: input.staging.name.clone(),
+                frozen_links: links.clone(),
+            });
+        }
+        if bootstrap_ok
+            && let (Some(packages), Some(source)) =
+                (&input.bootstrap_packages, &input.bootstrap_source)
+        {
+            plan.steps.push(PlannedStep::BootstrapCopy {
+                from_project: source.clone(),
+                to_project: input.staging.name.clone(),
+                packages: packages.clone(),
+            });
+        }
     }
     plan.finish()
 }
 
 /// Create an adi staging project: project create, meta,
 /// frozenlinks, required checks, then register. The meta
-/// template and required checks are supplied facts; this
-/// module invents neither.
+/// template, frozen link set, and required checks are
+/// supplied facts; this module invents none of them.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdiCreationInput {
@@ -575,104 +854,118 @@ pub struct AdiCreationInput {
     /// Projects already in the workflow; `None` unread.
     pub existing_projects: Option<Vec<String>>,
     pub meta_template: Option<String>,
+    pub frozen_links: Option<Vec<FrozenLink>>,
     pub required_checks: Option<Vec<String>>,
 }
 
 pub fn plan_adi_creation(input: &AdiCreationInput) -> CompositionPlan {
     let mut plan = PlanBuilder::new(CompositionLeaf::AdiCreation);
     plan.names(&[&input.workflow_project, &input.adi_project]);
-    plan.lock(&input.lock);
-    let prefix = format!("{}:Staging:adi:", input.workflow_project);
-    match input.adi_project.strip_prefix(&prefix) {
-        Some(suffix) if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) => plan
-            .pass(
-                "adi-name",
-                "the project names an adi staging of the workflow",
-            ),
-        _ => plan.unjudged(
+    plan.lock(&input.workflow_project, &input.lock);
+    let related = adi_shape(&input.workflow_project, &input.adi_project);
+    if related {
+        plan.pass(
+            "adi-name",
+            "the project names an adi staging of the workflow",
+        );
+    } else {
+        plan.unjudged(
             "adi-name",
             "adi-name-unjudged",
             format!(
-                "{} is not a {}<number> adi project; a human names the project",
-                input.adi_project, prefix
+                "{} is not a {}:Staging:adi:<number> adi project; a human names the project",
+                input.adi_project, input.workflow_project
             ),
-        ),
+        );
     }
     match &input.existing_projects {
-        None => plan.unjudged(
-            "project-absence",
-            "existing-unknown",
-            "the workflow project list was not read",
-        ),
-        Some(existing) if existing.iter().any(|name| name == &input.adi_project) => plan.fail(
-            "project-absence",
-            "already-exists",
-            format!(
-                "{} already exists; creation is not repeated",
-                input.adi_project
-            ),
-        ),
-        Some(_) => plan.pass("project-absence", "the adi project does not exist yet"),
-    }
-    match &input.meta_template {
-        Some(template) if !template.trim().is_empty() => {
-            plan.pass("project-meta", "a meta template is supplied")
+        Some(existing) if name_list_ok(existing, valid_name) => {
+            if existing.iter().any(|name| name == &input.adi_project) {
+                plan.fail(
+                    "project-absence",
+                    "already-exists",
+                    format!(
+                        "{} already exists; creation is not repeated",
+                        input.adi_project
+                    ),
+                );
+            } else {
+                plan.pass("project-absence", "the adi project does not exist yet");
+            }
         }
         _ => plan.unjudged(
-            "project-meta",
-            "meta-unknown",
-            "no meta template is supplied; a human supplies the project meta",
+            "project-absence",
+            "existing-unknown",
+            "the workflow project list was not read, or is oversized, duplicated, or malformed",
         ),
     }
-    match &input.required_checks {
-        Some(checks) if !checks.is_empty() && checks.iter().all(|c| valid_package(c)) => plan.pass(
-            "required-checks",
-            format!("{} required checks are supplied", checks.len()),
-        ),
-        _ => plan.unjudged(
-            "required-checks",
-            "checks-unknown",
-            "no required check list is supplied; a human names the checks",
-        ),
-    }
-    if matches!(input.lock, LockState::Free) {
-        plan.steps.push(PlannedStep::TakeStagingLock {
-            workflow_project: input.workflow_project.clone(),
-        });
-    }
-    plan.steps.push(PlannedStep::CreateProject {
-        project: input.adi_project.clone(),
-    });
-    plan.steps.push(PlannedStep::SetProjectMeta {
-        project: input.adi_project.clone(),
-    });
-    plan.steps.push(PlannedStep::SetFrozenLinks {
-        project: input.adi_project.clone(),
-    });
-    if let Some(checks) = &input.required_checks
-        && !checks.is_empty()
-    {
-        plan.steps.push(PlannedStep::SetRequiredChecks {
+    let meta_ok = match &input.meta_template {
+        Some(template) if !template.trim().is_empty() => {
+            plan.pass("project-meta", "a meta template is supplied");
+            true
+        }
+        _ => {
+            plan.unjudged(
+                "project-meta",
+                "meta-unknown",
+                "no meta template is supplied; a human supplies the project meta",
+            );
+            false
+        }
+    };
+    let frozen_ok = plan.frozen_links(&input.workflow_project, &input.frozen_links);
+    let checks_ok = match &input.required_checks {
+        Some(checks) if !checks.is_empty() && name_list_ok(checks, valid_package) => {
+            plan.pass(
+                "required-checks",
+                format!("{} required checks are supplied", checks.len()),
+            );
+            true
+        }
+        _ => {
+            plan.unjudged(
+                "required-checks",
+                "checks-unknown",
+                "no required check list is supplied, or it is empty, duplicated, oversized, or malformed; a human names the checks",
+            );
+            false
+        }
+    };
+    if related {
+        plan.steps.push(PlannedStep::CreateProject {
             project: input.adi_project.clone(),
-            checks: checks.clone(),
         });
-    }
-    plan.steps.push(PlannedStep::RegisterStaging {
-        workflow_project: input.workflow_project.clone(),
-        staging: input.adi_project.clone(),
-    });
-    if matches!(input.lock, LockState::Free) {
-        plan.steps.push(PlannedStep::ReleaseStagingLock {
+        if meta_ok && let Some(template) = &input.meta_template {
+            plan.steps.push(PlannedStep::SetProjectMeta {
+                project: input.adi_project.clone(),
+                meta_template: template.clone(),
+            });
+        }
+        if frozen_ok && let Some(links) = &input.frozen_links {
+            plan.steps.push(PlannedStep::SetFrozenLinks {
+                project: input.adi_project.clone(),
+                frozen_links: links.clone(),
+            });
+        }
+        if checks_ok && let Some(checks) = &input.required_checks {
+            plan.steps.push(PlannedStep::SetRequiredChecks {
+                project: input.adi_project.clone(),
+                checks: checks.clone(),
+            });
+        }
+        plan.steps.push(PlannedStep::RegisterStaging {
             workflow_project: input.workflow_project.clone(),
+            staging: input.adi_project.clone(),
         });
     }
     plan.finish()
 }
 
 /// Judge which ring projects cleanup may remove. Only a
-/// ring read as acceptable, empty, and settled is a
-/// cleanup candidate; bootstrap, special, and adi
-/// projects are never cleanup candidates here.
+/// ring of the workflow read as acceptable, empty,
+/// settled, and check-clean is a cleanup candidate;
+/// bootstrap, special, and adi projects are never
+/// cleanup candidates here.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CleanupRingsInput {
@@ -685,7 +978,7 @@ pub struct CleanupRingsInput {
 pub fn plan_cleanup_rings(input: &CleanupRingsInput) -> CompositionPlan {
     let mut plan = PlanBuilder::new(CompositionLeaf::CleanupRings);
     plan.names(&[&input.workflow_project]);
-    plan.lock(&input.lock);
+    plan.lock(&input.workflow_project, &input.lock);
     let Some(rings) = &input.rings else {
         plan.unjudged(
             "ring-inventory",
@@ -694,16 +987,18 @@ pub fn plan_cleanup_rings(input: &CleanupRingsInput) -> CompositionPlan {
         );
         return plan.finish();
     };
-    if rings.len() > MAX_ITEMS {
+    if rings.is_empty() || rings.len() > MAX_ITEMS {
         plan.unjudged(
             "ring-inventory",
             "rings-unknown",
-            "the ring list is oversized",
+            "the ring list is empty or oversized; a human names the rings",
         );
         return plan.finish();
     }
     let mut names = BTreeSet::new();
     let mut candidates = Vec::new();
+    let mut related_rings = 0usize;
+    let mut relation_failed = false;
     for ring in rings {
         if !valid_name(&ring.name) || !names.insert(ring.name.clone()) {
             plan.unjudged(
@@ -717,48 +1012,108 @@ pub fn plan_cleanup_rings(input: &CleanupRingsInput) -> CompositionPlan {
             StagingKind::Bootstrap => plan.fail(
                 "ring-kind",
                 "bootstrap-ring",
-                format!("{} is the bootstrap ring and is never cleaned up", ring.name),
+                format!(
+                    "{} is the bootstrap ring and is never cleaned up",
+                    ring.name
+                ),
             ),
             StagingKind::Special | StagingKind::Adi => plan.unjudged(
                 "ring-kind",
                 "non-ring-project",
-                format!("{} is not a ring project; a human judges its cleanup", ring.name),
-            ),
-            StagingKind::Ring => match (
-                ring.state.as_deref(),
-                &ring.staged_requests,
-                &ring.untracked_requests,
-                &ring.obsolete_requests,
-                ring.building_cells,
-                ring.broken_packages,
-            ) {
-                (Some("acceptable"), Some(staged), Some(untracked), Some(obsolete), Some(0), Some(0))
-                    if staged.is_empty() && untracked.is_empty() && obsolete.is_empty() =>
-                {
-                    candidates.push(ring.name.clone())
-                }
-                (Some(_), Some(staged), Some(untracked), Some(obsolete), Some(building), Some(broken)) => {
-                    plan.fail(
-                        "ring-settled",
-                        "ring-not-settled",
-                        format!(
-                            "{} still holds {} staged, {} untracked, {} obsolete requests, {} building cells, {} broken packages",
-                            ring.name,
-                            staged.len(),
-                            untracked.len(),
-                            obsolete.len(),
-                            building,
-                            broken
-                        ),
-                    )
-                }
-                _ => plan.unjudged(
-                    "ring-settled",
-                    "ring-state-unknown",
-                    format!("{} was not fully read; cleanup does not guess", ring.name),
+                format!(
+                    "{} is not a ring project; a human judges its cleanup",
+                    ring.name
                 ),
-            },
+            ),
+            StagingKind::Ring if !ring_shape(&input.workflow_project, &ring.name) => {
+                relation_failed = true;
+                plan.unjudged(
+                    "staging-relation",
+                    "not-staging-project",
+                    format!(
+                        "{} does not name a ring staging project of {}; a human names the ring",
+                        ring.name, input.workflow_project
+                    ),
+                )
+            }
+            StagingKind::Ring => {
+                related_rings += 1;
+                match (
+                    ring.state.as_deref(),
+                    &ring.staged_requests,
+                    &ring.untracked_requests,
+                    &ring.obsolete_requests,
+                    ring.building_cells,
+                    ring.broken_packages,
+                    &ring.missing_checks,
+                    &ring.failed_checks,
+                    &ring.unknown_checks,
+                    ring.missing_reviews,
+                ) {
+                    (
+                        Some(state),
+                        Some(staged),
+                        Some(untracked),
+                        Some(obsolete),
+                        Some(building),
+                        Some(broken),
+                        Some(missing),
+                        Some(failed),
+                        Some(unknown),
+                        Some(reviews),
+                    ) if name_list_ok(missing, valid_package)
+                        && name_list_ok(failed, valid_package)
+                        && name_list_ok(unknown, valid_package) =>
+                    {
+                        if state == "acceptable"
+                            && staged.is_empty()
+                            && untracked.is_empty()
+                            && obsolete.is_empty()
+                            && building == 0
+                            && broken == 0
+                            && missing.is_empty()
+                            && failed.is_empty()
+                            && unknown.is_empty()
+                            && reviews == 0
+                        {
+                            candidates.push(ring.name.clone());
+                        } else {
+                            plan.fail(
+                            "ring-settled",
+                            "ring-not-settled",
+                            format!(
+                                "{} is {state} and still holds {} staged, {} untracked, {} obsolete requests, {} building cells, {} broken packages, {} missing, {} failed, {} unknown checks, {} missing reviews",
+                                ring.name,
+                                staged.len(),
+                                untracked.len(),
+                                obsolete.len(),
+                                building,
+                                broken,
+                                missing.len(),
+                                failed.len(),
+                                unknown.len(),
+                                reviews
+                            ),
+                        );
+                        }
+                    }
+                    _ => plan.unjudged(
+                        "ring-settled",
+                        "ring-state-unknown",
+                        format!("{} was not fully read; cleanup does not guess", ring.name),
+                    ),
+                }
+            }
         }
+    }
+    if !relation_failed && related_rings > 0 {
+        plan.pass(
+            "staging-relation",
+            format!(
+                "{related_rings} ring projects name staging projects of {}",
+                input.workflow_project
+            ),
+        );
     }
     if plan.escalate.is_empty() && plan.blocked.is_empty() {
         plan.pass(
@@ -781,28 +1136,41 @@ pub fn plan_cleanup_rings(input: &CleanupRingsInput) -> CompositionPlan {
 #[serde(deny_unknown_fields)]
 pub struct LocalLink {
     pub package: String,
+    /// Whether this link is expected to point inside the
+    /// staging project. Only expected-local links are
+    /// judged; an unstated expectation escalates.
+    pub expected_local: TriState,
     /// Project the link points at; `None` was not read.
     pub target_project: Option<String>,
     pub target_package: Option<String>,
     /// Whether the link revision is pinned.
     pub pinned: TriState,
+    /// The revision the link currently resolves at;
+    /// `None` was not read. A repair pins at this revision.
+    pub revision: Option<String>,
 }
 
-/// Judge the local links of a staging project: a local
-/// link points inside the same staging project at a
-/// pinned revision. Anything else is named, never
-/// silently repaired by the judgement.
+/// Judge the local links of a staging project: an
+/// expected-local link points inside the same staging
+/// project at a pinned revision. Anything else is named
+/// with the repair end state, never silently repaired
+/// by the judgement.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CheckLocalLinksInput {
+    pub workflow_project: String,
     pub staging: StagingSnapshot,
+    pub lock: LockState,
     /// Links as read; `None` was not read.
     pub links: Option<Vec<LocalLink>>,
 }
 
 pub fn plan_check_local_links(input: &CheckLocalLinksInput) -> CompositionPlan {
     let mut plan = PlanBuilder::new(CompositionLeaf::CheckLocalLinks);
-    plan.names(&[&input.staging.name]);
+    plan.names(&[&input.workflow_project, &input.staging.name]);
+    let related = plan.relation(&input.workflow_project, &input.staging);
+    plan.lock(&input.workflow_project, &input.lock);
+    plan.checks(&input.staging);
     let Some(links) = &input.links else {
         plan.unjudged(
             "link-inventory",
@@ -811,15 +1179,17 @@ pub fn plan_check_local_links(input: &CheckLocalLinksInput) -> CompositionPlan {
         );
         return plan.finish();
     };
-    if links.len() > MAX_ITEMS {
+    if links.is_empty() || links.len() > MAX_ITEMS {
         plan.unjudged(
             "link-inventory",
             "links-unknown",
-            "the link list is oversized",
+            "the link list is empty or oversized; a human names the links",
         );
         return plan.finish();
     }
     let mut seen = BTreeSet::new();
+    let mut judged = 0usize;
+    let mut not_expected = 0usize;
     for link in links {
         if !valid_package(&link.package) || !seen.insert(link.package.clone()) {
             plan.unjudged(
@@ -829,44 +1199,108 @@ pub fn plan_check_local_links(input: &CheckLocalLinksInput) -> CompositionPlan {
             );
             continue;
         }
-        match (&link.target_project, &link.target_package, link.pinned) {
-            (Some(project), Some(_), TriState::Yes) if project == &input.staging.name => {}
-            (Some(project), Some(_), TriState::Yes) => {
-                plan.fail(
+        match link.expected_local {
+            TriState::Unknown => {
+                plan.unjudged(
                     "link-locality",
-                    "link-not-local",
+                    "link-expectation-unknown",
                     format!(
-                        "{} links to {project}, outside {}",
+                        "whether {} is expected to link inside {} was not stated",
                         link.package, input.staging.name
                     ),
                 );
-                plan.steps.push(PlannedStep::RepairLocalLink {
-                    project: input.staging.name.clone(),
-                    package: link.package.clone(),
-                });
+                continue;
             }
-            (Some(_), Some(_), TriState::No) => {
-                plan.fail(
-                    "link-pinned",
-                    "link-unpinned",
-                    format!("{} is a local link at an unpinned revision", link.package),
-                );
-                plan.steps.push(PlannedStep::RepairLocalLink {
-                    project: input.staging.name.clone(),
-                    package: link.package.clone(),
-                });
+            TriState::No => {
+                not_expected += 1;
+                continue;
             }
-            _ => plan.unjudged(
+            TriState::Yes => judged += 1,
+        }
+        let (Some(target_project), Some(target_package)) =
+            (&link.target_project, &link.target_package)
+        else {
+            plan.unjudged(
                 "link-locality",
                 "link-unknown",
-                format!("the target or pinning of {} was not read", link.package),
+                format!("the link target of {} was not read", link.package),
+            );
+            continue;
+        };
+        if !valid_name(target_project) || !valid_package(target_package) {
+            plan.unjudged(
+                "link-locality",
+                "link-unknown",
+                format!("the link target of {} is malformed", link.package),
+            );
+            continue;
+        }
+        if link.pinned == TriState::Unknown {
+            plan.unjudged(
+                "link-pinned",
+                "link-unknown",
+                format!("whether {} is pinned was not read", link.package),
+            );
+            continue;
+        }
+        let local = target_project == &input.staging.name;
+        if local && link.pinned == TriState::Yes {
+            continue;
+        }
+        let detail = match (local, link.pinned) {
+            (false, TriState::Yes) => format!(
+                "{} links to {target_project}, outside {}",
+                link.package, input.staging.name
             ),
+            (true, TriState::No) => format!(
+                "{} links inside {} at an unpinned revision",
+                link.package, input.staging.name
+            ),
+            _ => format!(
+                "{} links to {target_project}, outside {}, at an unpinned revision",
+                link.package, input.staging.name
+            ),
+        };
+        plan.fail(
+            if local {
+                "link-pinned"
+            } else {
+                "link-locality"
+            },
+            if local {
+                "link-unpinned"
+            } else {
+                "link-not-local"
+            },
+            detail,
+        );
+        match &link.revision {
+            Some(revision) if valid_label(revision) && related => {
+                plan.steps.push(PlannedStep::RepairLocalLink {
+                    project: input.staging.name.clone(),
+                    package: link.package.clone(),
+                    target_project: input.staging.name.clone(),
+                    target_package: target_package.clone(),
+                    revision: revision.clone(),
+                });
+            }
+            _ if related => plan.unjudged(
+                "link-pinned",
+                "link-revision-unknown",
+                format!(
+                    "the revision {} resolves at was not read; a repair cannot pin it",
+                    link.package
+                ),
+            ),
+            _ => {}
         }
     }
     if plan.escalate.is_empty() && plan.blocked.is_empty() {
         plan.pass(
             "link-locality",
-            format!("{} links are local and pinned", links.len()),
+            format!(
+                "{judged} expected-local links are local and pinned; {not_expected} links are not expected local"
+            ),
         );
     }
     plan.finish()
@@ -909,6 +1343,12 @@ pub struct SelectGroupingInput {
     pub budget: Option<ResourceBudget>,
 }
 
+/// Checked build-minute sum: an overflowing closure is
+/// over any budget, never a wrapped small cost.
+fn checked_cost<'a>(mut members: impl Iterator<Item = &'a SelectCandidate>) -> Option<u64> {
+    members.try_fold(0u64, |sum, member| sum.checked_add(member.build_minutes?))
+}
+
 /// Group candidates for select: dependency closures stay
 /// together, each group fits the resource budget, and a
 /// closure that alone busts the budget escalates rather
@@ -916,7 +1356,27 @@ pub struct SelectGroupingInput {
 pub fn plan_select_grouping(input: &SelectGroupingInput) -> CompositionPlan {
     let mut plan = PlanBuilder::new(CompositionLeaf::SelectGrouping);
     plan.names(&[&input.workflow_project, &input.staging]);
-    plan.lock(&input.lock);
+    if staging_shape(&input.workflow_project, &input.staging) {
+        plan.pass(
+            "staging-relation",
+            format!(
+                "{} names a staging project of {}",
+                input.staging, input.workflow_project
+            ),
+        );
+    } else {
+        plan.unjudged(
+            "staging-relation",
+            "not-staging-project",
+            format!(
+                "{} does not name a staging project of {}; a human names the staging project",
+                input.staging, input.workflow_project
+            ),
+        );
+        plan.lock(&input.workflow_project, &input.lock);
+        return plan.finish();
+    }
+    plan.lock(&input.workflow_project, &input.lock);
     let Some(budget) = input.budget else {
         plan.unjudged(
             "resource-budget",
@@ -941,6 +1401,14 @@ pub fn plan_select_grouping(input: &SelectGroupingInput) -> CompositionPlan {
         );
         return plan.finish();
     };
+    if !name_list_ok(already_staged, valid_package) {
+        plan.unjudged(
+            "dependency-closure",
+            "staged-unknown",
+            "the already-staged package set is oversized, duplicated, or malformed",
+        );
+        return plan.finish();
+    }
     if input.candidates.is_empty() || input.candidates.len() > MAX_ITEMS {
         plan.unjudged(
             "candidate-set",
@@ -949,6 +1417,7 @@ pub fn plan_select_grouping(input: &SelectGroupingInput) -> CompositionPlan {
         );
         return plan.finish();
     }
+    let staged: BTreeSet<&str> = already_staged.iter().map(String::as_str).collect();
     let mut by_package: BTreeMap<&str, &SelectCandidate> = BTreeMap::new();
     let mut requests = BTreeSet::new();
     for candidate in &input.candidates {
@@ -976,6 +1445,16 @@ pub fn plan_select_grouping(input: &SelectGroupingInput) -> CompositionPlan {
                 format!("request {} is a candidate twice", candidate.request),
             );
         }
+        if staged.contains(candidate.package.as_str()) {
+            plan.fail(
+                "candidate-set",
+                "already-staged",
+                format!(
+                    "{} is already staged; it is not staged again",
+                    candidate.package
+                ),
+            );
+        }
         if candidate.build_minutes.is_none() {
             plan.unjudged(
                 "resource-cost",
@@ -983,8 +1462,37 @@ pub fn plan_select_grouping(input: &SelectGroupingInput) -> CompositionPlan {
                 format!("the build cost of {} was not read", candidate.package),
             );
         }
+        if !name_list_ok(&candidate.depends_on, valid_package) {
+            plan.unjudged(
+                "dependency-closure",
+                "dependency-unknown",
+                format!(
+                    "the dependencies of {} are oversized, duplicated, or malformed",
+                    candidate.package
+                ),
+            );
+        }
+        if candidate
+            .depends_on
+            .iter()
+            .any(|dep| dep == &candidate.package)
+        {
+            plan.unjudged(
+                "dependency-closure",
+                "dependency-unknown",
+                format!("{} depends on itself", candidate.package),
+            );
+        }
+        if let Some(hint) = &candidate.pre_sort_group
+            && !valid_label(hint)
+        {
+            plan.unjudged(
+                "pre-sort-hint",
+                "hint-unknown",
+                format!("the pre-sort hint for {} is malformed", candidate.package),
+            );
+        }
     }
-    let staged: BTreeSet<&str> = already_staged.iter().map(String::as_str).collect();
     for candidate in &input.candidates {
         for dependency in &candidate.depends_on {
             if !by_package.contains_key(dependency.as_str())
@@ -1041,21 +1549,34 @@ pub fn plan_select_grouping(input: &SelectGroupingInput) -> CompositionPlan {
             .or_default()
             .push(by_package[package]);
     }
-    let component_cost = |members: &[&SelectCandidate]| -> u64 {
-        members.iter().filter_map(|m| m.build_minutes).sum()
-    };
     for members in components.values() {
-        let cost = component_cost(members);
-        if cost > budget.max_build_minutes || members.len() > budget.max_packages {
-            plan.unjudged(
+        match checked_cost(members.iter().copied()) {
+            Some(cost) if cost <= budget.max_build_minutes && members.len() <= budget.max_packages => {}
+            Some(cost) => plan.unjudged(
                 "resource-budget",
                 "closure-over-budget",
                 format!(
                     "the closure {} costs {cost} build minutes over {} packages and busts the budget alone; it is not split",
-                    members.iter().map(|m| m.package.as_str()).collect::<Vec<_>>().join(", "),
+                    members
+                        .iter()
+                        .map(|m| m.package.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
                     members.len()
                 ),
-            );
+            ),
+            None => plan.unjudged(
+                "resource-budget",
+                "closure-over-budget",
+                format!(
+                    "the closure {} costs more build minutes than the budget can state and busts it alone; it is not split",
+                    members
+                        .iter()
+                        .map(|m| m.package.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ),
         }
     }
     if !plan.escalate.is_empty() {
@@ -1072,7 +1593,7 @@ pub fn plan_select_grouping(input: &SelectGroupingInput) -> CompositionPlan {
         .iter()
         .filter(|c| c.pre_sort_group.is_some())
         .count();
-    let mut groups: Vec<Vec<&SelectCandidate>> = Vec::new();
+    let mut groups: Vec<(Vec<&SelectCandidate>, u64)> = Vec::new();
     if hinted == input.candidates.len() {
         let mut by_hint: BTreeMap<&str, Vec<&SelectCandidate>> = BTreeMap::new();
         for candidate in &input.candidates {
@@ -1095,15 +1616,28 @@ pub fn plan_select_grouping(input: &SelectGroupingInput) -> CompositionPlan {
             }
         }
         for (hint, members) in &by_hint {
-            let cost = component_cost(members);
-            if cost > budget.max_build_minutes || members.len() > budget.max_packages {
-                plan.unjudged(
+            match checked_cost(members.iter().copied()) {
+                Some(cost)
+                    if cost <= budget.max_build_minutes
+                        && members.len() <= budget.max_packages =>
+                {
+                    groups.push((members.clone(), cost));
+                }
+                Some(cost) => plan.unjudged(
                     "pre-sort-hint",
                     "hint-over-budget",
                     format!(
-                        "pre-sort group {hint} costs {cost} build minutes and busts the budget"
+                        "pre-sort group {hint} costs {cost} build minutes over {} packages and busts the budget",
+                        members.len()
                     ),
-                );
+                ),
+                None => plan.unjudged(
+                    "pre-sort-hint",
+                    "hint-over-budget",
+                    format!(
+                        "pre-sort group {hint} costs more build minutes than the budget can state and busts it"
+                    ),
+                ),
             }
         }
         if !plan.escalate.is_empty() {
@@ -1113,7 +1647,6 @@ pub fn plan_select_grouping(input: &SelectGroupingInput) -> CompositionPlan {
             "pre-sort-hint",
             "the pre-sort hint keeps closures whole and fits the budget",
         );
-        groups = by_hint.into_values().collect();
     } else if hinted > 0 {
         plan.unjudged(
             "pre-sort-hint",
@@ -1124,21 +1657,32 @@ pub fn plan_select_grouping(input: &SelectGroupingInput) -> CompositionPlan {
     } else {
         // Deterministic first-fit packing, heaviest closure
         // first, so the same snapshot groups the same way.
-        let mut closures: Vec<Vec<&SelectCandidate>> = components.into_values().collect();
+        // Every closure cost was checked against the budget
+        // above, so each one is stated here.
+        let mut closures: Vec<(Vec<&SelectCandidate>, u64)> = components
+            .into_values()
+            .map(|members| {
+                let cost = checked_cost(members.iter().copied()).unwrap_or(u64::MAX);
+                (members, cost)
+            })
+            .collect();
         closures.sort_by(|a, b| {
-            component_cost(b)
-                .cmp(&component_cost(a))
-                .then_with(|| a[0].package.cmp(&b[0].package))
+            b.1.cmp(&a.1)
+                .then_with(|| a.0[0].package.cmp(&b.0[0].package))
         });
-        for closure in closures {
-            let cost = component_cost(&closure);
-            let slot = groups.iter_mut().find(|group| {
-                component_cost(group) + cost <= budget.max_build_minutes
+        for (closure, cost) in closures {
+            let slot = groups.iter_mut().find(|(group, group_cost)| {
+                group_cost
+                    .checked_add(cost)
+                    .is_some_and(|total| total <= budget.max_build_minutes)
                     && group.len() + closure.len() <= budget.max_packages
             });
             match slot {
-                Some(group) => group.extend(closure),
-                None => groups.push(closure),
+                Some((group, group_cost)) => {
+                    *group_cost = group_cost.saturating_add(cost);
+                    group.extend(closure);
+                }
+                None => groups.push((closure, cost)),
             }
         }
         plan.pass(
@@ -1155,13 +1699,13 @@ pub fn plan_select_grouping(input: &SelectGroupingInput) -> CompositionPlan {
             budget.max_packages
         ),
     );
-    for group in groups {
+    for (group, cost) in groups {
         let mut members = group;
         members.sort_by(|a, b| a.package.cmp(&b.package));
         plan.groups.push(SelectGroup {
             requests: members.iter().map(|m| m.request).collect(),
             packages: members.iter().map(|m| m.package.clone()).collect(),
-            build_minutes: component_cost(&members),
+            build_minutes: cost,
         });
         for member in members {
             plan.steps.push(PlannedStep::StageRequest {
@@ -1190,6 +1734,62 @@ mod tests {
             broken_packages: Some(0),
             missing_checks: Some(Vec::new()),
             failed_checks: Some(Vec::new()),
+            unknown_checks: Some(Vec::new()),
+            missing_reviews: Some(0),
+        }
+    }
+
+    fn frozen_link_set() -> Vec<FrozenLink> {
+        vec![FrozenLink {
+            package: "gcc".to_string(),
+            target_project: "openSUSE:Factory".to_string(),
+            target_package: "gcc".to_string(),
+            revision: "42".to_string(),
+        }]
+    }
+
+    fn freeze_input() -> FreezeRebaseInput {
+        FreezeRebaseInput {
+            workflow_project: "openSUSE:Factory".to_string(),
+            staging: snapshot("openSUSE:Factory:Staging:A", StagingKind::Ring),
+            lock: LockState::Free,
+            rebase: false,
+            frozen: TriState::No,
+            frozen_links: Some(frozen_link_set()),
+            bootstrap_packages: Some(vec!["gcc".to_string()]),
+            bootstrap_source: Some("openSUSE:Factory".to_string()),
+        }
+    }
+
+    fn adi_input() -> AdiCreationInput {
+        AdiCreationInput {
+            workflow_project: "openSUSE:Factory".to_string(),
+            adi_project: "openSUSE:Factory:Staging:adi:12".to_string(),
+            lock: LockState::Free,
+            existing_projects: Some(vec!["openSUSE:Factory:Staging:A".to_string()]),
+            meta_template: Some("<project/>".to_string()),
+            frozen_links: Some(frozen_link_set()),
+            required_checks: Some(vec!["openqa".to_string()]),
+        }
+    }
+
+    fn local_link(package: &str) -> LocalLink {
+        LocalLink {
+            package: package.to_string(),
+            expected_local: TriState::Yes,
+            target_project: Some("openSUSE:Factory:Staging:A".to_string()),
+            target_package: Some(package.to_string()),
+            pinned: TriState::Yes,
+            revision: Some("7".to_string()),
+        }
+    }
+
+    fn links_input(links: Vec<LocalLink>) -> CheckLocalLinksInput {
+        CheckLocalLinksInput {
+            workflow_project: "openSUSE:Factory".to_string(),
+            staging: snapshot("openSUSE:Factory:Staging:A", StagingKind::Ring),
+            lock: LockState::Free,
+            links: Some(links),
         }
     }
 
@@ -1201,64 +1801,8 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn freeze_plan_names_the_missing_frozenlinks_leaf() {
-        let plan = plan_freeze_rebase(&FreezeRebaseInput {
-            workflow_project: "openSUSE:Factory".to_string(),
-            staging: snapshot("openSUSE:Factory:Staging:A", StagingKind::Ring),
-            lock: LockState::Free,
-            rebase: false,
-            frozen: TriState::No,
-            bootstrap_packages: Some(vec!["gcc".to_string()]),
-            bootstrap_source: Some("openSUSE:Factory".to_string()),
-        });
-        assert_eq!(plan.judgement.label(), "blocked");
-        assert_eq!(codes(&plan), ["missing-geectl-leaf"]);
-        assert!(plan.judgement.steps().iter().any(|step| matches!(
-            step.leaf(),
-            LeafAvailability::Missing { leaf } if leaf.contains("set_frozen_links")
-        )));
-    }
-
-    #[test]
-    fn freeze_escalates_on_unread_frozen_state_and_blocks_on_hold() {
-        let mut input = FreezeRebaseInput {
-            workflow_project: "openSUSE:Factory".to_string(),
-            staging: snapshot("openSUSE:Factory:Staging:A", StagingKind::Ring),
-            lock: LockState::ManualHold {
-                user: "alice".to_string(),
-            },
-            rebase: true,
-            frozen: TriState::Unknown,
-            bootstrap_packages: None,
-            bootstrap_source: None,
-        };
-        let plan = plan_freeze_rebase(&input);
-        assert_eq!(plan.judgement.label(), "escalate");
-        assert!(codes(&plan).contains(&"frozen-unknown"));
-        assert!(codes(&plan).contains(&"manual-hold"));
-        input.frozen = TriState::Yes;
-        input.bootstrap_packages = Some(vec!["gcc".to_string()]);
-        input.bootstrap_source = Some("openSUSE:Factory".to_string());
-        let plan = plan_freeze_rebase(&input);
-        assert_eq!(plan.judgement.label(), "blocked");
-        assert!(codes(&plan).contains(&"manual-hold"));
-    }
-
-    #[test]
-    fn adi_plan_orders_the_composition_and_names_missing_leaves() {
-        let plan = plan_adi_creation(&AdiCreationInput {
-            workflow_project: "openSUSE:Factory".to_string(),
-            adi_project: "openSUSE:Factory:Staging:adi:12".to_string(),
-            lock: LockState::Free,
-            existing_projects: Some(vec!["openSUSE:Factory:Staging:A".to_string()]),
-            meta_template: Some("<project/>".to_string()),
-            required_checks: Some(vec!["openqa".to_string()]),
-        });
-        assert_eq!(plan.judgement.label(), "blocked");
-        assert_eq!(codes(&plan), ["missing-geectl-leaf"]);
-        let kinds: Vec<String> = plan
-            .judgement
+    fn step_kinds(plan: &CompositionPlan) -> Vec<String> {
+        plan.judgement
             .steps()
             .iter()
             .map(|step| {
@@ -1268,9 +1812,63 @@ mod tests {
                     .unwrap_or_default()
                     .to_string()
             })
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn freeze_plan_names_the_missing_frozenlinks_leaf() {
+        let plan = plan_freeze_rebase(&freeze_input());
+        assert_eq!(plan.judgement.label(), "blocked");
+        assert_eq!(codes(&plan), ["missing-geectl-leaf"]);
         assert_eq!(
-            kinds,
+            step_kinds(&plan),
+            [
+                "TakeStagingLock",
+                "SetFrozenLinks",
+                "BootstrapCopy",
+                "ReleaseStagingLock"
+            ]
+        );
+        assert!(plan.judgement.steps().iter().any(|step| matches!(
+            step,
+            PlannedStep::SetFrozenLinks { frozen_links, .. }
+                if frozen_links == &frozen_link_set()
+        )));
+    }
+
+    #[test]
+    fn freeze_escalates_on_unread_frozen_state_and_blocks_on_hold() {
+        let mut input = freeze_input();
+        input.lock = LockState::ManualHold {
+            user: "alice".to_string(),
+        };
+        input.rebase = true;
+        input.frozen = TriState::Unknown;
+        input.frozen_links = None;
+        input.bootstrap_packages = None;
+        input.bootstrap_source = None;
+        let plan = plan_freeze_rebase(&input);
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"frozen-unknown"));
+        assert!(codes(&plan).contains(&"frozen-links-unknown"));
+        assert!(codes(&plan).contains(&"bootstrap-unknown"));
+        assert!(codes(&plan).contains(&"manual-hold"));
+        input.frozen = TriState::Yes;
+        input.frozen_links = Some(frozen_link_set());
+        input.bootstrap_packages = Some(vec!["gcc".to_string()]);
+        input.bootstrap_source = Some("openSUSE:Factory".to_string());
+        let plan = plan_freeze_rebase(&input);
+        assert_eq!(plan.judgement.label(), "blocked");
+        assert!(codes(&plan).contains(&"manual-hold"));
+    }
+
+    #[test]
+    fn adi_plan_orders_the_composition_and_names_missing_leaves() {
+        let plan = plan_adi_creation(&adi_input());
+        assert_eq!(plan.judgement.label(), "blocked");
+        assert_eq!(codes(&plan), ["missing-geectl-leaf"]);
+        assert_eq!(
+            step_kinds(&plan),
             [
                 "TakeStagingLock",
                 "CreateProject",
@@ -1281,21 +1879,58 @@ mod tests {
                 "ReleaseStagingLock"
             ]
         );
+        assert!(plan.judgement.steps().iter().any(|step| matches!(
+            step,
+            PlannedStep::SetProjectMeta { meta_template, .. } if meta_template == "<project/>"
+        )));
+        assert!(plan.judgement.steps().iter().any(|step| matches!(
+            step,
+            PlannedStep::SetFrozenLinks { frozen_links, .. }
+                if frozen_links == &frozen_link_set()
+        )));
+        let missing: Vec<String> = plan
+            .judgement
+            .steps()
+            .iter()
+            .filter_map(|step| match step.leaf() {
+                LeafAvailability::Missing { leaf } => Some(leaf),
+                LeafAvailability::Existing { .. } => None,
+            })
+            .collect();
+        assert!(missing.iter().any(|leaf| leaf.contains("set_frozen_links")));
+        assert!(
+            missing
+                .iter()
+                .any(|leaf| leaf.contains("set_staging_required_checks"))
+        );
     }
 
     #[test]
-    fn adi_escalates_without_supplied_meta_or_checks() {
-        let plan = plan_adi_creation(&AdiCreationInput {
-            workflow_project: "openSUSE:Factory".to_string(),
-            adi_project: "openSUSE:Factory:Staging:adi:12".to_string(),
-            lock: LockState::Free,
-            existing_projects: Some(Vec::new()),
-            meta_template: None,
-            required_checks: None,
-        });
+    fn adi_escalates_without_supplied_meta_checks_or_frozen_links() {
+        let mut input = adi_input();
+        input.meta_template = None;
+        input.frozen_links = None;
+        input.required_checks = None;
+        let plan = plan_adi_creation(&input);
         assert_eq!(plan.judgement.label(), "escalate");
         assert!(codes(&plan).contains(&"meta-unknown"));
+        assert!(codes(&plan).contains(&"frozen-links-unknown"));
         assert!(codes(&plan).contains(&"checks-unknown"));
+    }
+
+    #[test]
+    fn adi_escalates_on_bad_name_and_blocks_on_existing_project() {
+        let mut input = adi_input();
+        input.adi_project = "openSUSE:Factory".to_string();
+        let plan = plan_adi_creation(&input);
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"adi-name-unjudged"));
+        assert!(plan.judgement.steps().is_empty());
+        let mut input = adi_input();
+        input.existing_projects = Some(vec!["openSUSE:Factory:Staging:adi:12".to_string()]);
+        let plan = plan_adi_creation(&input);
+        assert_eq!(plan.judgement.label(), "blocked");
+        assert!(codes(&plan).contains(&"already-exists"));
     }
 
     #[test]
@@ -1309,12 +1944,32 @@ mod tests {
             )]),
         });
         assert_eq!(plan.judgement.label(), "ready");
-        assert_eq!(plan.judgement.steps().len(), 1);
+        assert_eq!(
+            step_kinds(&plan),
+            ["TakeStagingLock", "DeleteProject", "ReleaseStagingLock"]
+        );
+    }
+
+    #[test]
+    fn cleanup_ready_under_our_lock_without_taking_it() {
+        let plan = plan_cleanup_rings(&CleanupRingsInput {
+            workflow_project: "openSUSE:Factory".to_string(),
+            lock: LockState::HeldByUs {
+                user: "alice".to_string(),
+            },
+            rings: Some(vec![snapshot(
+                "openSUSE:Factory:Staging:B",
+                StagingKind::Ring,
+            )]),
+        });
+        assert_eq!(plan.judgement.label(), "ready");
+        assert_eq!(step_kinds(&plan), ["DeleteProject"]);
     }
 
     #[test]
     fn cleanup_blocks_busy_ring_and_never_touches_bootstrap() {
         let mut busy = snapshot("openSUSE:Factory:Staging:B", StagingKind::Ring);
+        busy.state = Some("testing".to_string());
         busy.staged_requests = Some(vec![42]);
         let plan = plan_cleanup_rings(&CleanupRingsInput {
             workflow_project: "openSUSE:Factory".to_string(),
@@ -1328,10 +1983,18 @@ mod tests {
         assert!(codes(&plan).contains(&"ring-not-settled"));
         assert!(codes(&plan).contains(&"bootstrap-ring"));
         assert!(plan.judgement.steps().is_empty());
+        let detail = plan
+            .judgement
+            .reasons()
+            .iter()
+            .find(|r| r.code == "ring-not-settled")
+            .map(|r| r.detail.as_str())
+            .unwrap_or_default();
+        assert!(detail.contains("is testing"), "{detail}");
     }
 
     #[test]
-    fn cleanup_escalates_on_unread_ring() {
+    fn cleanup_escalates_on_unread_ring_and_non_ring_kinds() {
         let mut unread = snapshot("openSUSE:Factory:Staging:B", StagingKind::Ring);
         unread.staged_requests = None;
         let plan = plan_cleanup_rings(&CleanupRingsInput {
@@ -1341,45 +2004,323 @@ mod tests {
         });
         assert_eq!(plan.judgement.label(), "escalate");
         assert!(codes(&plan).contains(&"ring-state-unknown"));
+        for (name, kind) in [
+            ("openSUSE:Factory:Staging:gcc", StagingKind::Special),
+            ("openSUSE:Factory:Staging:adi:3", StagingKind::Adi),
+        ] {
+            let plan = plan_cleanup_rings(&CleanupRingsInput {
+                workflow_project: "openSUSE:Factory".to_string(),
+                lock: LockState::Free,
+                rings: Some(vec![snapshot(name, kind)]),
+            });
+            assert_eq!(plan.judgement.label(), "escalate", "{name}");
+            assert!(codes(&plan).contains(&"non-ring-project"), "{name}");
+            assert!(plan.judgement.steps().is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn relation_gate_rejects_the_workflow_project_on_every_leaf() {
+        let mut freeze = freeze_input();
+        freeze.staging = snapshot("openSUSE:Factory", StagingKind::Ring);
+        let plan = plan_freeze_rebase(&freeze);
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"not-staging-project"));
+        assert!(plan.judgement.steps().is_empty());
+
+        let plan = plan_cleanup_rings(&CleanupRingsInput {
+            workflow_project: "openSUSE:Factory".to_string(),
+            lock: LockState::Free,
+            rings: Some(vec![snapshot("openSUSE:Factory", StagingKind::Ring)]),
+        });
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"not-staging-project"));
+        assert!(plan.judgement.steps().is_empty());
+
+        let mut links = links_input(vec![local_link("foo")]);
+        links.staging = snapshot("openSUSE:Factory", StagingKind::Ring);
+        let plan = plan_check_local_links(&links);
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"not-staging-project"));
+
+        let mut select = select_input(vec![candidate(1, "foo", &[], 10)]);
+        select.staging = "openSUSE:Factory".to_string();
+        let plan = plan_select_grouping(&select);
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"not-staging-project"));
+        assert!(plan.judgement.steps().is_empty());
+        assert!(plan.groups.is_empty());
+
+        // A staging project of another workflow is not a
+        // staging project of this one, and a kind that
+        // disagrees with the name escalates the same way.
+        let plan = plan_cleanup_rings(&CleanupRingsInput {
+            workflow_project: "openSUSE:Factory".to_string(),
+            lock: LockState::Free,
+            rings: Some(vec![snapshot("openSUSE:Leap:Staging:B", StagingKind::Ring)]),
+        });
+        assert!(codes(&plan).contains(&"not-staging-project"));
+        let mut freeze = freeze_input();
+        freeze.staging = snapshot("openSUSE:Factory:Staging:adi:3", StagingKind::Ring);
+        let plan = plan_freeze_rebase(&freeze);
+        assert!(codes(&plan).contains(&"not-staging-project"));
+    }
+
+    #[test]
+    fn unread_missing_and_failed_checks_never_read_as_passing() {
+        let mut ring = snapshot("openSUSE:Factory:Staging:B", StagingKind::Ring);
+        ring.missing_checks = None;
+        ring.failed_checks = None;
+        ring.unknown_checks = None;
+        let plan = plan_cleanup_rings(&CleanupRingsInput {
+            workflow_project: "openSUSE:Factory".to_string(),
+            lock: LockState::Free,
+            rings: Some(vec![ring]),
+        });
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(plan.judgement.steps().is_empty());
+
+        let mut ring = snapshot("openSUSE:Factory:Staging:B", StagingKind::Ring);
+        ring.failed_checks = Some(vec!["openqa".to_string()]);
+        let plan = plan_cleanup_rings(&CleanupRingsInput {
+            workflow_project: "openSUSE:Factory".to_string(),
+            lock: LockState::Free,
+            rings: Some(vec![ring]),
+        });
+        assert_eq!(plan.judgement.label(), "blocked");
+        assert!(codes(&plan).contains(&"ring-not-settled"));
+        assert!(plan.judgement.steps().is_empty());
+
+        let mut freeze = freeze_input();
+        freeze.staging.missing_checks = None;
+        let plan = plan_freeze_rebase(&freeze);
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"checks-unread"));
+
+        let mut freeze = freeze_input();
+        freeze.staging.failed_checks = Some(vec!["openqa".to_string()]);
+        let plan = plan_freeze_rebase(&freeze);
+        assert!(codes(&plan).contains(&"checks-failed"));
+
+        let mut freeze = freeze_input();
+        freeze.staging.missing_checks = Some(vec!["openqa".to_string()]);
+        let plan = plan_freeze_rebase(&freeze);
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"checks-missing"));
+
+        let mut links = links_input(vec![local_link("foo")]);
+        links.staging.unknown_checks = Some(vec!["openqa".to_string()]);
+        let plan = plan_check_local_links(&links);
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"checks-unknown"));
+    }
+
+    #[test]
+    fn from_geectl_carries_reviews_and_unstated_checks_as_unknown() {
+        let check =
+            |name: &str, state: Option<&str>, required: Option<bool>| geectl::obs::StagingCheck {
+                name: name.to_string(),
+                state: state.map(str::to_string),
+                url: None,
+                required,
+                short_description: None,
+            };
+        let project = geectl::obs::StagingProject {
+            name: "openSUSE:Factory:Staging:A".to_string(),
+            state: Some("acceptable".to_string()),
+            staged_requests: Some(Vec::new()),
+            untracked_requests: Some(Vec::new()),
+            obsolete_requests: Some(Vec::new()),
+            missing_reviews: Some(vec![geectl::obs::MissingReview {
+                package: "foo".to_string(),
+                request: Some(1),
+                state: Some("new".to_string()),
+                creator: None,
+                by_group: Some("factory-staging".to_string()),
+                by_user: None,
+                by_package: None,
+                by_project: None,
+            }]),
+            building_repositories: Some(Vec::new()),
+            broken_packages: Some(Vec::new()),
+            missing_checks: Some(Vec::new()),
+            checks: Some(vec![
+                check("passed", Some("success"), Some(true)),
+                check("failed", Some("failure"), Some(true)),
+                check("unstated-required", Some("failure"), None),
+                check("unstated-state", None, Some(true)),
+                check("optional-failed", Some("failure"), Some(false)),
+            ]),
+        };
+        let carried = StagingSnapshot::from_geectl(&project, StagingKind::Ring);
+        assert_eq!(carried.failed_checks, Some(vec!["failed".to_string()]));
+        assert_eq!(
+            carried.unknown_checks,
+            Some(vec![
+                "unstated-required".to_string(),
+                "unstated-state".to_string()
+            ])
+        );
+        assert_eq!(carried.missing_reviews, Some(1));
     }
 
     #[test]
     fn local_links_ready_when_local_and_pinned() {
-        let plan = plan_check_local_links(&CheckLocalLinksInput {
-            staging: snapshot("openSUSE:Factory:Staging:A", StagingKind::Ring),
-            links: Some(vec![LocalLink {
-                package: "foo".to_string(),
-                target_project: Some("openSUSE:Factory:Staging:A".to_string()),
-                target_package: Some("foo".to_string()),
-                pinned: TriState::Yes,
-            }]),
-        });
+        let plan = plan_check_local_links(&links_input(vec![local_link("foo")]));
         assert_eq!(plan.judgement.label(), "ready");
         assert!(plan.judgement.steps().is_empty());
     }
 
     #[test]
-    fn local_links_block_external_and_escalate_unread() {
-        let plan = plan_check_local_links(&CheckLocalLinksInput {
-            staging: snapshot("openSUSE:Factory:Staging:A", StagingKind::Ring),
-            links: Some(vec![
-                LocalLink {
-                    package: "foo".to_string(),
-                    target_project: Some("openSUSE:Factory".to_string()),
-                    target_package: Some("foo".to_string()),
-                    pinned: TriState::Yes,
-                },
-                LocalLink {
-                    package: "bar".to_string(),
-                    target_project: None,
-                    target_package: None,
-                    pinned: TriState::Unknown,
-                },
-            ]),
+    fn local_links_block_external_and_name_the_missing_leaf() {
+        let mut external = local_link("foo");
+        external.target_project = Some("openSUSE:Factory".to_string());
+        let plan = plan_check_local_links(&links_input(vec![external]));
+        assert_eq!(plan.judgement.label(), "blocked");
+        assert!(codes(&plan).contains(&"link-not-local"));
+        assert!(codes(&plan).contains(&"missing-geectl-leaf"));
+        assert_eq!(
+            step_kinds(&plan),
+            ["TakeStagingLock", "RepairLocalLink", "ReleaseStagingLock"]
+        );
+        assert!(plan.judgement.steps().iter().any(|step| matches!(
+            step,
+            PlannedStep::RepairLocalLink {
+                target_project,
+                target_package,
+                revision,
+                ..
+            } if target_project == "openSUSE:Factory:Staging:A"
+                && target_package == "foo"
+                && revision == "7"
+        )));
+        assert!(plan.judgement.steps().iter().any(|step| matches!(
+            step.leaf(),
+            LeafAvailability::Missing { leaf } if leaf.contains("set_local_link")
+        )));
+    }
+
+    #[test]
+    fn local_links_block_unpinned_and_escalate_unread() {
+        let mut unpinned = local_link("foo");
+        unpinned.pinned = TriState::No;
+        let plan = plan_check_local_links(&links_input(vec![unpinned]));
+        assert_eq!(plan.judgement.label(), "blocked");
+        assert!(codes(&plan).contains(&"link-unpinned"));
+        let detail = plan
+            .judgement
+            .reasons()
+            .iter()
+            .find(|r| r.code == "link-unpinned")
+            .map(|r| r.detail.as_str())
+            .unwrap_or_default();
+        assert!(detail.contains("links inside"), "{detail}");
+
+        // External and unpinned states both facts and
+        // never calls the link local.
+        let mut external = local_link("foo");
+        external.target_project = Some("openSUSE:Factory".to_string());
+        external.pinned = TriState::No;
+        let plan = plan_check_local_links(&links_input(vec![external]));
+        let detail = plan
+            .judgement
+            .reasons()
+            .iter()
+            .find(|r| r.code == "link-not-local")
+            .map(|r| r.detail.as_str())
+            .unwrap_or_default();
+        assert!(detail.contains("outside"), "{detail}");
+        assert!(detail.contains("unpinned"), "{detail}");
+        assert!(!detail.contains("is a local link"), "{detail}");
+
+        let mut unread = local_link("bar");
+        unread.target_project = None;
+        unread.target_package = None;
+        unread.pinned = TriState::Unknown;
+        let plan = plan_check_local_links(&links_input(vec![unread]));
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"link-unknown"));
+    }
+
+    #[test]
+    fn local_links_judge_only_expected_local_links() {
+        let mut external = local_link("foo");
+        external.expected_local = TriState::No;
+        external.target_project = Some("openSUSE:Factory".to_string());
+        external.pinned = TriState::No;
+        let plan = plan_check_local_links(&links_input(vec![external]));
+        assert_eq!(plan.judgement.label(), "ready");
+
+        let mut unstated = local_link("foo");
+        unstated.expected_local = TriState::Unknown;
+        let plan = plan_check_local_links(&links_input(vec![unstated]));
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"link-expectation-unknown"));
+    }
+
+    #[test]
+    fn malformed_secondary_names_escalate() {
+        let mut freeze = freeze_input();
+        freeze.bootstrap_packages = Some(vec!["bad name".to_string()]);
+        let plan = plan_freeze_rebase(&freeze);
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"bootstrap-unknown"));
+
+        let mut freeze = freeze_input();
+        freeze.bootstrap_source = Some("devel:evil".to_string());
+        let plan = plan_freeze_rebase(&freeze);
+        assert!(codes(&plan).contains(&"bootstrap-unknown"));
+
+        let mut adi = adi_input();
+        adi.required_checks = Some(vec!["openqa".to_string(), "openqa".to_string()]);
+        let plan = plan_adi_creation(&adi);
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"checks-unknown"));
+
+        let mut adi = adi_input();
+        adi.existing_projects = Some(vec!["bad name".to_string()]);
+        let plan = plan_adi_creation(&adi);
+        assert!(codes(&plan).contains(&"existing-unknown"));
+
+        let mut link = local_link("foo");
+        link.target_package = Some(String::new());
+        let plan = plan_check_local_links(&links_input(vec![link]));
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"link-unknown"));
+
+        let mut select = select_input(vec![candidate(1, "foo", &["bad name"], 10)]);
+        select.already_staged = Some(vec!["bad name".to_string()]);
+        let plan = plan_select_grouping(&select);
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"staged-unknown"));
+
+        let plan =
+            plan_select_grouping(&select_input(vec![candidate(1, "foo", &["bad name"], 10)]));
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"dependency-unknown"));
+
+        let plan = plan_select_grouping(&select_input(vec![candidate(1, "foo", &["foo"], 10)]));
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"dependency-unknown"));
+    }
+
+    #[test]
+    fn empty_judged_sets_escalate_on_every_leaf() {
+        let plan = plan_cleanup_rings(&CleanupRingsInput {
+            workflow_project: "openSUSE:Factory".to_string(),
+            lock: LockState::Free,
+            rings: Some(Vec::new()),
         });
         assert_eq!(plan.judgement.label(), "escalate");
-        assert!(codes(&plan).contains(&"link-not-local"));
-        assert!(codes(&plan).contains(&"link-unknown"));
+        assert!(codes(&plan).contains(&"rings-unknown"));
+
+        let plan = plan_check_local_links(&links_input(Vec::new()));
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"links-unknown"));
+
+        let plan = plan_select_grouping(&select_input(Vec::new()));
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"candidates-unknown"));
     }
 
     fn candidate(request: u64, package: &str, deps: &[&str], minutes: u64) -> SelectCandidate {
@@ -1418,11 +2359,20 @@ mod tests {
         let closure = plan
             .groups
             .iter()
-            .find(|group| group.packages.contains(&"foo".to_string()))
+            .find(|group| group.packages.iter().any(|package| package == "foo"))
             .expect("closure group");
         assert_eq!(closure.packages, ["foo", "libfoo"]);
         assert_eq!(closure.build_minutes, 90);
-        assert_eq!(plan.judgement.steps().len(), 3);
+        assert_eq!(
+            step_kinds(&plan),
+            [
+                "TakeStagingLock",
+                "StageRequest",
+                "StageRequest",
+                "StageRequest",
+                "ReleaseStagingLock"
+            ]
+        );
     }
 
     #[test]
@@ -1437,6 +2387,38 @@ mod tests {
     }
 
     #[test]
+    fn select_build_minute_sums_never_wrap() {
+        let half = 1u64 << 63;
+        let mut input = select_input(vec![
+            candidate(1, "libfoo", &[], half),
+            candidate(2, "foo", &["libfoo"], half),
+        ]);
+        input.budget = Some(ResourceBudget {
+            max_build_minutes: u64::MAX,
+            max_packages: 10,
+        });
+        let plan = plan_select_grouping(&input);
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"closure-over-budget"));
+        assert!(plan.groups.is_empty());
+
+        // Unlinked, each closure fits alone; packing must
+        // not wrap their sum into one group either.
+        let mut input = select_input(vec![
+            candidate(1, "foo", &[], half),
+            candidate(2, "bar", &[], half),
+        ]);
+        input.budget = Some(ResourceBudget {
+            max_build_minutes: u64::MAX,
+            max_packages: 10,
+        });
+        let plan = plan_select_grouping(&input);
+        assert_eq!(plan.judgement.label(), "ready");
+        assert_eq!(plan.groups.len(), 2);
+        assert!(plan.groups.iter().all(|group| group.build_minutes == half));
+    }
+
+    #[test]
     fn select_escalates_on_missing_dependency_and_unknown_cost() {
         let mut unknown_cost = candidate(2, "bar", &[], 10);
         unknown_cost.build_minutes = None;
@@ -1447,6 +2429,60 @@ mod tests {
         assert_eq!(plan.judgement.label(), "escalate");
         assert!(codes(&plan).contains(&"dependency-missing"));
         assert!(codes(&plan).contains(&"cost-unknown"));
+    }
+
+    #[test]
+    fn select_blocks_duplicates_and_already_staged_candidates() {
+        let plan = plan_select_grouping(&select_input(vec![
+            candidate(1, "foo", &[], 10),
+            candidate(1, "foo", &[], 10),
+        ]));
+        assert_eq!(plan.judgement.label(), "blocked");
+        assert!(codes(&plan).contains(&"duplicate-package"));
+        assert!(codes(&plan).contains(&"duplicate-request"));
+
+        let mut input = select_input(vec![candidate(1, "foo", &["libfoo"], 10)]);
+        input.already_staged = Some(vec!["libfoo".to_string()]);
+        let plan = plan_select_grouping(&input);
+        assert_eq!(plan.judgement.label(), "ready");
+
+        input.already_staged = Some(vec!["foo".to_string(), "libfoo".to_string()]);
+        let plan = plan_select_grouping(&input);
+        assert_eq!(plan.judgement.label(), "blocked");
+        assert!(codes(&plan).contains(&"already-staged"));
+    }
+
+    #[test]
+    fn select_escalates_without_a_usable_budget_or_lock() {
+        let mut input = select_input(vec![candidate(1, "foo", &[], 10)]);
+        input.budget = None;
+        let plan = plan_select_grouping(&input);
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"budget-unknown"));
+
+        input.budget = Some(ResourceBudget {
+            max_build_minutes: 0,
+            max_packages: 10,
+        });
+        let plan = plan_select_grouping(&input);
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"budget-unknown"));
+
+        let mut input = select_input(vec![candidate(1, "foo", &[], 10)]);
+        input.lock = LockState::Unknown {
+            detail: "read failed".to_string(),
+        };
+        let plan = plan_select_grouping(&input);
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"lock-unknown"));
+
+        input.lock = LockState::HeldByOther {
+            user: "bob".to_string(),
+            reason: "select".to_string(),
+        };
+        let plan = plan_select_grouping(&input);
+        assert_eq!(plan.judgement.label(), "blocked");
+        assert!(codes(&plan).contains(&"lock-held"));
     }
 
     #[test]
@@ -1472,20 +2508,33 @@ mod tests {
     }
 
     #[test]
+    fn select_escalates_on_partial_or_over_budget_hints() {
+        let mut a = candidate(1, "foo", &[], 10);
+        a.pre_sort_group = Some("one".to_string());
+        let plan = plan_select_grouping(&select_input(vec![a, candidate(2, "bar", &[], 10)]));
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"hint-partial"));
+
+        let mut a = candidate(1, "foo", &[], 80);
+        a.pre_sort_group = Some("one".to_string());
+        let mut b = candidate(2, "bar", &[], 80);
+        b.pre_sort_group = Some("one".to_string());
+        let plan = plan_select_grouping(&select_input(vec![a, b]));
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"hint-over-budget"));
+    }
+
+    #[test]
     fn whole_path_fake_fixture_all_leaves_judge() {
         // One fake workflow snapshot through every leaf:
         // the planner surface composes without a forge.
         let staging = snapshot("openSUSE:Factory:Staging:A", StagingKind::Ring);
         let plans = [
             plan_freeze_rebase(&FreezeRebaseInput {
-                workflow_project: "openSUSE:Factory".to_string(),
                 staging: staging.clone(),
-                lock: LockState::Free,
-                rebase: false,
-                frozen: TriState::No,
-                bootstrap_packages: Some(vec!["gcc".to_string()]),
-                bootstrap_source: Some("openSUSE:Factory".to_string()),
+                ..freeze_input()
             }),
+            plan_adi_creation(&adi_input()),
             plan_cleanup_rings(&CleanupRingsInput {
                 workflow_project: "openSUSE:Factory".to_string(),
                 lock: LockState::Free,
@@ -1493,16 +2542,24 @@ mod tests {
             }),
             plan_check_local_links(&CheckLocalLinksInput {
                 staging,
-                links: Some(Vec::new()),
+                ..links_input(vec![local_link("foo")])
             }),
             plan_select_grouping(&select_input(vec![candidate(1, "foo", &[], 10)])),
         ];
         assert_eq!(plans[0].leaf.label(), "freeze-rebase");
-        assert_eq!(plans[1].judgement.label(), "ready");
+        assert_eq!(plans[0].judgement.label(), "blocked");
+        assert_eq!(plans[1].leaf.label(), "adi-creation");
+        assert_eq!(plans[1].judgement.label(), "blocked");
         assert_eq!(plans[2].judgement.label(), "ready");
         assert_eq!(plans[3].judgement.label(), "ready");
+        assert_eq!(plans[4].judgement.label(), "ready");
         for plan in &plans {
             assert!(plan.gates.iter().any(|gate| gate.gate == "human-authority"));
+            assert!(
+                plan.gates
+                    .iter()
+                    .any(|gate| gate.gate == "staging-relation" || gate.gate == "adi-name")
+            );
             let json = serde_json::to_string(plan).expect("plan serializes");
             let back: CompositionPlan = serde_json::from_str(&json).expect("plan round-trips");
             assert_eq!(&back, plan);
