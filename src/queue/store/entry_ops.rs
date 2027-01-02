@@ -3715,9 +3715,19 @@ impl PreparedEntryScope {
                 return true;
             }
             // Bound fix work admits on its package: maintained
-            // or CLI membership of the repository basename, the
-            // bare package, or the full repository selector.
-            // Exclusions on either name still win.
+            // or CLI membership of the repository basename.
+            // Exclusions on either name still win. GitHub is
+            // the exception, mirroring the acting scope: its
+            // involvement is the configured repo/org list
+            // above (or a qualified packages entry / the broad
+            // opt-in), so the empty-list and bare-selector
+            // basename legs never select a routed GitHub entry
+            // the configuration no longer names.
+            if forge == ForgeKind::GitHub {
+                return member(crate::ident::last_segment_package(target))
+                    && !scope.excludes_name(&entry.package)
+                    && scope.repository_in_scope(target, None);
+            }
             return member(crate::ident::last_segment_package(target))
                 && scope.bound_repository_in_scope(target, Some(&entry.package));
         }

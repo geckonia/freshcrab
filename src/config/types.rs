@@ -1485,15 +1485,25 @@ impl PreparedWatchScope {
     /// process never retires at ingest. The acting stage
     /// still applies its own maintenance and pool refusals
     /// before this reading. Exclusions
-    /// always win. Repository forges only — GitHub's
-    /// configured list is its scope (`admits_target`), and
-    /// the trackers name no repository target.
+    /// always win. The active-package leg is OBS, Gitea, and
+    /// GitLab only: GitHub involvement is its configured
+    /// repo/org list on the record's host (plus a qualified
+    /// packages entry or the broad opt-in, above), so a
+    /// pending same-name package never admits an
+    /// unconfigured GitHub repository through its basename,
+    /// and the trackers name no repository target.
     pub fn admits_bound_target(&self, target: &str, active_packages: &IdentityMembership) -> bool {
         if !self.repository_target_admissible(target) {
             return false;
         }
         if self.broad() || self.packages_contain(target) {
             return true;
+        }
+        if !matches!(
+            self.forge,
+            ForgeKind::Obs | ForgeKind::Gitea | ForgeKind::GitLab
+        ) {
+            return false;
         }
         let package = last_segment_package(target);
         active_packages.contains(package)
@@ -2011,14 +2021,17 @@ impl Config {
     /// does: a non-empty `packages` list whose entries admit
     /// no repository on any forge — bare names only, or
     /// qualified entries whose packages are all excluded.
-    /// Configured watches beside the list (GitHub
-    /// repos/orgs, and fully configured Bugzilla, Jira, or
-    /// Redmine selections, each with its `forges:` entry)
-    /// still watch, so with any set the warning scopes
-    /// itself to the repository forges instead of claiming
-    /// nothing is watched. A partial tracker selection, or
-    /// a retained selection with no `forges:` entry, polls
-    /// nothing and never scopes the warning.
+    /// Configured selections beside the list (GitHub
+    /// repos/orgs, and Bugzilla, Jira, or Redmine selections
+    /// with every selection field populated, each with its
+    /// `forges:` entry) may still watch, so with any set the
+    /// warning scopes itself to the repository forges
+    /// instead of claiming nothing is watched. This reads
+    /// selection fields only, never credentials or source
+    /// health, so it names a configured selection rather
+    /// than claiming active coverage. A partial tracker
+    /// selection, or a retained selection with no `forges:`
+    /// entry, polls nothing and never scopes the warning.
     /// The warning names the actual cause and fix; `None`
     /// when a qualified entry admits or the list is empty
     /// (the maintained/involvement scope, where the incoming
@@ -2030,16 +2043,18 @@ impl Config {
         if self.packages.is_empty() {
             return None;
         }
-        // Watches beside the package list: configured
+        // Selections beside the package list: configured
         // GitHub repos/orgs on their own hosts, and the
-        // tracker selections (Bugzilla, Jira, Redmine) once
-        // fully configured — the same completeness each
-        // source's health check requires. Every leg also
-        // needs its `forges:` entry: a retained selection
-        // with no entry builds no source and polls nothing,
-        // so neither shape ever counts. With any leg set,
-        // the queue does not watch nothing, and the warning
-        // names what still watches instead.
+        // tracker selections (Bugzilla, Jira, Redmine) with
+        // every selection field populated. Credentials and
+        // source health are not read here, so a selection
+        // counts as configured, never as proven coverage.
+        // Every leg also needs its `forges:` entry: a
+        // retained selection with no entry builds no source
+        // and polls nothing, so neither shape ever counts.
+        // With any leg set, the queue does not watch
+        // nothing, and the warning names the configured
+        // selection instead.
         let mut beside: Vec<&str> = Vec::new();
         // Per configured host, the same normalized host the
         // registry builds its source for: a list naming a
@@ -2055,13 +2070,13 @@ impl Config {
             }
         });
         if github_watched {
-            beside.push("configured GitHub repos/orgs");
+            beside.push("a configured GitHub repo/org selection");
         }
         if self.has_forge(ForgeKind::Bugwarden)
             && !self.bugzilla_search.trim().is_empty()
             && !self.bugzilla_assignees.is_empty()
         {
-            beside.push("configured Bugzilla bugs");
+            beside.push("a configured Bugzilla selection");
         }
         if self.has_forge(ForgeKind::Jira)
             && !self.jira_search.trim().is_empty()
@@ -2069,19 +2084,19 @@ impl Config {
             && !self.jira_assignees.is_empty()
             && !self.jira_base_url.trim().is_empty()
         {
-            beside.push("configured Jira issues");
+            beside.push("a configured Jira selection");
         }
         if self.has_forge(ForgeKind::Redmine)
             && !self.redmine_assignees.is_empty()
             && !self.redmine_base_url.trim().is_empty()
         {
-            beside.push("configured Redmine issues");
+            beside.push("a configured Redmine selection");
         }
         let nothing = if beside.is_empty() {
             "the review queue watches nothing".to_string()
         } else {
             format!(
-                "the review queue watches no OBS, Gitea, or GitLab repository, but still watches {}",
+                "the review queue watches no OBS, Gitea, or GitLab repository; beside the list, {} may still watch",
                 beside.join(", ")
             )
         };

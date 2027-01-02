@@ -1996,7 +1996,15 @@ pub(crate) fn watch_scope(config: &Config) -> PollScope {
 /// a scope of just its configured project keys — the shared
 /// scope would admit no Jira issue (a bare key never equals a
 /// `project/package` target), and folding the keys into the
-/// shared scope would narrow it to Jira keys only. The OBS/Gitea
+/// shared scope would narrow it to Jira keys only. The GitLab
+/// poll lists the instance-wide open list under every package
+/// list shape: ingest is its filter (the shared watch scope
+/// plus bound work), and the listed rows are the retirement
+/// evidence, so a poll scope naming only the qualified
+/// `packages` entries would filter bound work a bare selector
+/// admits and let the absence sweep terminalize it, and would
+/// manufacture absence for listed out-of-scope records instead
+/// of retiring them on the listed row. The OBS/Gitea
 /// arms poll in the shared watch scope, naming only the
 /// qualified entries that can admit a target there
 /// (`Config::qualified_entries_for`) — a bare-only list, every
@@ -2044,7 +2052,13 @@ pub(crate) fn scope_for_forge(config: &Config, shared: &PollScope, forge: ForgeK
                 }
             }
         }
-        ForgeScope::Shared => shared.clone(),
+        // GitLab: the instance-wide listing, bounded by the
+        // shared limit; ingest filters and retires (above).
+        ForgeScope::Shared => PollScope {
+            repositories: Vec::new(),
+            limit: shared.limit,
+            admit_none: false,
+        },
     }
 }
 
