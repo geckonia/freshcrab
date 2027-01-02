@@ -1456,6 +1456,12 @@ fn watch_scope_warning_names_bare_only_watch_list() {
         let warning = cfg.watch_scope_warning().expect("bare list still warns");
         assert!(!warning.contains("watches nothing"), "{text}: {warning}");
         assert!(warning.contains(name), "{text}: {warning}");
+        // The warning reads selection fields only, never
+        // credentials or source health, so it names a
+        // configured selection instead of claiming the
+        // tracker actively watches.
+        assert!(warning.contains("selection"), "{text}: {warning}");
+        assert!(!warning.contains("still watches"), "{text}: {warning}");
     }
     // A partial tracker selection polls nothing, so it
     // never scopes the warning: each tracker needs its

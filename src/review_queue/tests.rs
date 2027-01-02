@@ -2144,6 +2144,22 @@ fn routed_github_hotfix_stays_selectable_with_unrelated_obs_selector() {
             .is_empty()
     );
     store.reviews_mut()[0].instance = "github.com".into();
+    // The basename fallback admits no routed GitHub entry
+    // either: with no configured repo/org, an empty package
+    // list and a maintained membership naming the basename
+    // do not select it.
+    let unconfigured = Config::default();
+    let widget_members: std::collections::BTreeSet<String> = ["widgets".to_string()].into();
+    assert!(
+        store
+            .pending_in_scope(
+                &unconfigured,
+                0,
+                1,
+                EntryMembership::Maintained(&widget_members),
+            )
+            .is_empty()
+    );
     // Exclusions still win over configuration.
     let excluded = Config {
         exclusions: vec!["widgets".into()],
@@ -45548,6 +45564,36 @@ fn action_scope_github_configured_repo_and_org_are_per_host() {
     };
     let scope = PreparedReviewActionScope::new(&config, &[]);
     assert!(!scope.in_scope(&record("github.com", "github:geckonia/freshcrab#7")));
+    // A pending same-name package is not GitHub involvement:
+    // the active-package basename fallback that admits bound
+    // OBS/Gitea/GitLab work never admits a GitHub record the
+    // configured lists do not name, on any host, under an
+    // empty list or a bare selector alike. A qualified
+    // packages entry naming the repository still admits, as
+    // the shared watch scope reads it.
+    let pending = QueueEntry::new(
+        "tool",
+        "1",
+        "2",
+        "repology",
+        &Target::Factory,
+        UpdateKind::Routine,
+    );
+    for packages in [Vec::new(), vec!["tool".to_string()]] {
+        let config = Config {
+            packages,
+            ..Config::default()
+        };
+        let scope = PreparedReviewActionScope::new(&config, std::slice::from_ref(&pending));
+        assert!(!scope.in_scope(&record("github.com", "github:stranger/tool#7")));
+        assert!(!scope.in_scope(&record("ghe.example.com", "github:stranger/tool#7")));
+    }
+    let config = Config {
+        packages: vec!["stranger/tool".to_string()],
+        ..Config::default()
+    };
+    let scope = PreparedReviewActionScope::new(&config, std::slice::from_ref(&pending));
+    assert!(scope.in_scope(&record("github.com", "github:stranger/tool#7")));
 }
 
 #[test]

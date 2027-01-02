@@ -468,9 +468,9 @@ enforcement never reads as told, so it never becomes due.
   enumeration is unproven, so it never reads complete and the
   sweep never retires on it. The GitLab global poll does
   present its credential and is bounded by its limit/pages;
-  ingest admits only the shared watch scope, so on an empty
-  list it admits nothing and listed records retire (see Scope
-  retirement). A poll
+  ingest admits the shared watch scope plus bound work, so on
+  an empty list it admits only bound work and unbound listed
+  records retire (see Scope retirement). A poll
   unit that fails (one repo, leg, page, or search) keeps the
   units that answered and reports truncated; only a poll
   where no unit answered reads as the failure. One refusal

@@ -5351,6 +5351,40 @@ fn bare_packages_poll_scope_admits_nothing_on_obs_gitea() {
 }
 
 #[test]
+fn gitlab_poll_scope_lists_bound_work_beside_a_qualified_entry() {
+    // The GitLab poll is the retirement read and ingest is
+    // its filter: the poll must list every target ingest
+    // and acting can admit, whatever shape the package list
+    // takes. A bare selector beside a qualified OBS entry
+    // admits bound GitLab work (`org/foo` with `foo`
+    // pending) at ingest and acting, so a poll scope naming
+    // only the qualified entry filters that work out and
+    // the absence sweep terminalizes a record the acting
+    // stage would still process. The same holds for a
+    // qualified-only list: listed out-of-scope retirement
+    // needs the listed row, not an absence the poll scope
+    // manufactured.
+    for text in [
+        "packages:\n  - foo\n  - devel:bar/bar\n",
+        "packages:\n  - devel:bar/bar\n",
+        "packages:\n  - group/bar\n",
+    ] {
+        let config = load_config_text(text).unwrap();
+        let shared = watch_scope(&config);
+        let scope = scope_for_forge(&config, &shared, ForgeKind::GitLab);
+        assert!(!scope.admit_none, "{text}: {scope:?}");
+        assert!(
+            scope.admits_for(ForgeKind::GitLab, "org/foo"),
+            "{text}: GitLab poll scope {scope:?} filters bound work"
+        );
+        assert!(
+            scope.admits_for(ForgeKind::GitLab, "org/unbound"),
+            "{text}: GitLab poll scope {scope:?} hides listed retirement evidence"
+        );
+    }
+}
+
+#[test]
 fn excluded_packages_poll_scope_admits_nothing_on_obs_gitea() {
     // A qualified list whose every entry is
     // excluded admits no repository target on the
