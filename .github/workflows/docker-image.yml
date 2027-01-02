@@ -188,7 +188,7 @@ jobs:
       # inheriting it, so no member can ship beside a root it does
       # not match, and requires the tag commit to be main's tip.
       # Tag pushes only: other events have no version.
-      - uses: geckonia/shared-ci-actions/check-version@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
+      - uses: geckonia/shared-ci-actions/check-version@2fc8107a81dbc6c7bc54d55cf379e0fbbddeb5ee # v3.9.0
         if: github.ref_type == 'tag'
         with:
           version: ${{ steps.version.outputs.version }}
@@ -226,7 +226,7 @@ jobs:
       # runs restore nothing, so the published image builds
       # cold.
       - name: Build image
-        uses: geckonia/shared-ci-actions/docker-build@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
+        uses: geckonia/shared-ci-actions/docker-build@2fc8107a81dbc6c7bc54d55cf379e0fbbddeb5ee # v3.9.0
         with:
           context: .
           tags: freshcrab:ci
@@ -326,7 +326,7 @@ jobs:
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       # Attest the pushed image's build provenance and push the
       # bundle to the registry beside it.
-      - uses: geckonia/shared-ci-actions/attest-provenance@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
+      - uses: geckonia/shared-ci-actions/attest-provenance@2fc8107a81dbc6c7bc54d55cf379e0fbbddeb5ee # v3.9.0
         with:
           subject-name: ghcr.io/geckonia/freshcrab
           subject-digest: ${{ steps.push.outputs.digest }}
