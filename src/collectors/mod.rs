@@ -641,7 +641,7 @@ pub(crate) fn is_prerelease_shaped_version(version: &str) -> bool {
 /// True when `version` is a pre-release under PEP 440, or does not
 /// parse as a PEP 440 version at all: classification fails closed,
 /// so an empty or garbage version (`foo`, `1.0foo`) is never the
-/// latest *stable* pick. Parsing is `pep440_rs`'s job: `1.0a` is
+/// latest *stable* pick. Parsing is `uv_pep440`'s job: `1.0a` is
 /// `1.0a0`, a dev segment is a pre-release even after a post
 /// segment (`1.0.post1.dev1`), and the local segment after `+` is
 /// metadata, so `1.0.0+beta.1` is a stable release, not a beta.
@@ -655,7 +655,7 @@ pub(crate) fn is_prerelease_shaped_version(version: &str) -> bool {
 /// where `~` sorts before the release), never classified here.
 pub fn is_prerelease_version(version: &str) -> bool {
     use std::str::FromStr;
-    match pep440_rs::Version::from_str(version.trim()) {
+    match uv_pep440::Version::from_str(version.trim()) {
         Ok(parsed) => parsed.any_prerelease(),
         Err(_) => true,
     }
@@ -1430,6 +1430,19 @@ mod tests {
         assert!(!is_prerelease_version("1.0.0+build.rc1"));
         assert!(!is_prerelease_version("1.0.0+build.beta.2"));
         assert!(is_prerelease_version("1.0.0-alpha.1+build"));
+        // PEP 440 ordering landmarks: dev and pre segments are
+        // pre-releases, post and local segments are not, and an
+        // epoch does not change the classification.
+        assert!(is_prerelease_version("1.0.dev456"));
+        assert!(is_prerelease_version("1.0a12.dev456"));
+        assert!(is_prerelease_version("1.0rc1"));
+        assert!(!is_prerelease_version("1.0.post456"));
+        assert!(!is_prerelease_version("1.0+abc.5"));
+        assert!(!is_prerelease_version("1!1.0"));
+        assert!(is_prerelease_version("1!1.0a1"));
+        // Unparseable versions fail closed, including a release
+        // segment at the parser's reserved maximum.
+        assert!(is_prerelease_version("18446744073709551615.0"));
         // Stable versions stay stable.
         assert!(!is_prerelease_version("1.0"));
         assert!(!is_prerelease_version("2.0.1"));

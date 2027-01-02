@@ -103,11 +103,11 @@ where
 }
 
 /// Parse `version` as PEP 440, or None when it does not parse:
-/// classification and ordering share `pep440_rs`, the same parser
+/// classification and ordering share `uv_pep440`, the same parser
 /// behind `is_prerelease_version`.
-fn parse_pep440(version: &str) -> Option<pep440_rs::Version> {
+fn parse_pep440(version: &str) -> Option<uv_pep440::Version> {
     use std::str::FromStr;
-    pep440_rs::Version::from_str(version.trim()).ok()
+    uv_pep440::Version::from_str(version.trim()).ok()
 }
 
 /// Parse a PyPI JSON response. Returns the latest stable version,
@@ -234,7 +234,7 @@ pub fn parse_pypi_response(body: &str, package: &str) -> Result<VersionOutcome, 
             )));
         }
     }
-    let mut stable: Vec<(pep440_rs::Version, i64, String)> = response
+    let mut stable: Vec<(uv_pep440::Version, i64, String)> = response
         .releases
         .iter()
         .filter(|(_, files)| !files.is_empty())

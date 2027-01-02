@@ -324,7 +324,7 @@ fn is_pep440_version_segment(segment: &str) -> bool {
     // (`v8` in `python-v8`) stays part of the name,
     // however the parser reads it standalone.
     segment.starts_with(|c: char| c.is_ascii_digit())
-        && pep440_rs::Version::from_str(segment).is_ok()
+        && uv_pep440::Version::from_str(segment).is_ok()
 }
 
 /// The PyPI project name in a `files.pythonhosted.org`, `pypi.org`,
