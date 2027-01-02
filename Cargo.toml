@@ -171,11 +171,12 @@ clap_complete = { version = "4", optional = true }
 clap_mangen = { version = "0.3", optional = true }
 html5ever = "0.40"
 # PEP 440 parsing for the PyPI collector's pre-release check
-# (src/collectors/mod.rs): pep440_rs is uv's PEP 440 library, so
-# the grammar is the ecosystem's own, not a keyword scan. Its
-# transitive dependencies are already in the lock except
-# unscanny.
-pep440_rs = "0.7"
+# (src/collectors/mod.rs): uv-pep440 is Astral's maintained
+# fork of pep440_rs, so the grammar is the ecosystem's own,
+# not a keyword scan. It is an internal uv component crate:
+# the 0.0.x API is unstable, and the used surface is only
+# `Version` parsing, ordering and `any_prerelease`.
+uv-pep440 = "0.0.110"
 # SemVer parsing for the npm/crates.io pre-release check
 # (src/collectors/mod.rs): the semver crate is Cargo's own
 # grammar. No transitive dependencies.
