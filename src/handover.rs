@@ -3434,8 +3434,8 @@ fn confined_completion_metadata(
 /// returning the opened file's metadata instead of a bool,
 /// so the age probe bounds the window from the same lookup
 /// the presence probe reads. The opens go through rustix, not
-/// raw libc: this crate forbids `unsafe` code, and the safe
-/// wrapper is what buys `openat` here. A missing component
+/// raw libc: `unsafe` is denied outside the macOS ACL module,
+/// and the safe wrapper is what buys `openat` here. A missing component
 /// reads as absent; any other failure falls back to the
 /// spelled path's existence (see `confined_walk_fallback`),
 /// so only something actually there reads as unusable.

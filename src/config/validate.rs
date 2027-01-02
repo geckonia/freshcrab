@@ -1043,10 +1043,121 @@ pub(crate) fn read_editable_config(path: &std::path::Path) -> std::io::Result<St
     std::io::read_to_string(open_config_file(path, false, false)?)
 }
 
+/// Darwin extended-ACL probe on an open descriptor.
+///
+/// The `libc` crate carries no `acl_*` bindings, so the four
+/// libSystem calls are declared here. This module is the
+/// crate's only `unsafe` allow: everything else stays under
+/// the crate-wide `unsafe_code = "deny"` lint.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod macos_acl {
+    use std::ffi::{c_int, c_void};
+    use std::os::fd::{AsRawFd, BorrowedFd};
+    use std::ptr::NonNull;
+
+    // <sys/acl.h>: the only ACL type Darwin supports.
+    const ACL_TYPE_EXTENDED: c_int = 0x100;
+    // <sys/acl.h> caps an extended ACL at 128 entries.
+    const ACL_MAX_ENTRIES: usize = 128;
+    // The native external form (`kauth_filesec`) is a header
+    // of eleven u32 words -- magic, owner GUID, group GUID,
+    // entry count, ACL flags -- then six words per entry.
+    // Reading the count and flags words directly is what
+    // keeps unknown or future flag bits fail-closed: the
+    // documented flagset API only reports flags it knows.
+    const KAUTH_FILESEC_MAGIC: u32 = 0x012c_c16d;
+    const HEADER_WORDS: usize = 11;
+    const ENTRY_WORDS: usize = 6;
+    const ENTRY_COUNT_WORD: usize = 9;
+    const ACL_FLAGS_WORD: usize = 10;
+
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: c_int, acl_type: c_int) -> *mut c_void;
+        fn acl_size(acl: *mut c_void) -> isize;
+        fn acl_copy_ext_native(buf: *mut c_void, acl: *mut c_void, size: isize) -> isize;
+        fn acl_free(object: *mut c_void) -> c_int;
+    }
+
+    /// Owned `acl_t`; freed exactly once on drop.
+    struct Acl(NonNull<c_void>);
+
+    impl Drop for Acl {
+        fn drop(&mut self) {
+            // SAFETY: the pointer came from `acl_get_fd_np`
+            // and this drop is its only release.
+            let _ = unsafe { acl_free(self.0.as_ptr()) };
+        }
+    }
+
+    fn invalid(message: &str) -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, message.to_string())
+    }
+
+    /// Whether the descriptor carries no extended ACL: no
+    /// entries and no ACL-level flags. A vnode without an
+    /// ACL reports `ENOENT` and reads as empty; every other
+    /// failure, and any malformed native form, is an error
+    /// so the caller refuses rather than guessing.
+    pub(super) fn is_empty(descriptor: BorrowedFd<'_>) -> std::io::Result<bool> {
+        // SAFETY: `BorrowedFd` keeps the descriptor valid
+        // for the call; the result is null or an owned ACL.
+        let pointer = unsafe { acl_get_fd_np(descriptor.as_raw_fd(), ACL_TYPE_EXTENDED) };
+        let Some(acl) = NonNull::new(pointer).map(Acl) else {
+            let error = std::io::Error::last_os_error();
+            // libSystem reports ENOENT for a vnode with no ACL.
+            return if error.kind() == std::io::ErrorKind::NotFound {
+                Ok(true)
+            } else {
+                Err(error)
+            };
+        };
+        // SAFETY: `acl` owns a live ACL for both calls.
+        let native_size = unsafe { acl_size(acl.0.as_ptr()) };
+        let byte_count =
+            usize::try_from(native_size).map_err(|_| invalid("native ACL size is invalid"))?;
+        let word = std::mem::size_of::<u32>();
+        if byte_count < HEADER_WORDS * word
+            || byte_count > (HEADER_WORDS + ACL_MAX_ENTRIES * ENTRY_WORDS) * word
+            || !byte_count.is_multiple_of(word)
+        {
+            return Err(invalid("native ACL size is out of bounds"));
+        }
+        // A u32 buffer gives the alignment `kauth_filesec`
+        // requires at exactly the reported byte count.
+        let mut words = vec![0_u32; byte_count / word];
+        // SAFETY: `words` is writable for `byte_count` bytes
+        // and `acl` stays alive through the copy.
+        let copied = unsafe {
+            acl_copy_ext_native(
+                words.as_mut_ptr().cast::<c_void>(),
+                acl.0.as_ptr(),
+                native_size,
+            )
+        };
+        if copied != native_size {
+            return Err(if copied < 0 {
+                std::io::Error::last_os_error()
+            } else {
+                invalid("native ACL copy returned a partial value")
+            });
+        }
+        if words[0] != KAUTH_FILESEC_MAGIC {
+            return Err(invalid("native ACL magic is invalid"));
+        }
+        let entries = usize::try_from(words[ENTRY_COUNT_WORD])
+            .map_err(|_| invalid("native ACL entry count is invalid"))?;
+        if entries > ACL_MAX_ENTRIES || words.len() != HEADER_WORDS + entries * ENTRY_WORDS {
+            return Err(invalid("native ACL entry count is out of bounds"));
+        }
+        Ok(entries == 0 && words[ACL_FLAGS_WORD] == 0)
+    }
+}
+
 // Mode bits encode the mask, not the owning group's access, on extended ACLs.
 pub(crate) fn require_plain_permissions(file: &fs::File) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
-    let plain = calcifer_macos_acl::read_acl(std::os::fd::AsFd::as_fd(file))?.is_empty();
+    let plain = macos_acl::is_empty(std::os::fd::AsFd::as_fd(file))?;
     #[cfg(not(target_os = "macos"))]
     let plain = match rustix::fs::fgetxattr_query(file, "system.posix_acl_access") {
         Err(rustix::io::Errno::NODATA) => true,
