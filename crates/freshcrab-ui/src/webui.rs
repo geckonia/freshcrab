@@ -3001,11 +3001,11 @@ fn render_needs_you(
              Recording an approval, decline or dismissal only writes freshcrab\u{2019}s \
              local record \u{2014} it does not approve, merge or comment on GitHub or OBS. \
              Each item is revision-checked, so a changed item is refused, not decided stale.</p>\
-             <p><span data-bulk-count role=\"status\">0 selected</span> \
-             <button type=\"button\" data-bulk-decision=\"approved\" disabled>Record approval for selected</button> \
-             <button type=\"button\" data-bulk-decision=\"declined\" disabled>Record decline for selected</button> \
-             <button type=\"button\" data-bulk-decision=\"dismissed\" disabled>Dismiss selected locally</button> \
-             <button type=\"button\" data-bulk-clear disabled>Clear selection</button></p>\
+             <p><span data-bulk-count role=\"status\">0 selected</span> <span id=\"bulk-disabled-hint\">Buttons stay disabled until at least one item is selected.</span> \
+             <button type=\"button\" data-bulk-decision=\"approved\" disabled aria-describedby=\"bulk-disabled-hint\">Record approval for selected</button> \
+             <button type=\"button\" data-bulk-decision=\"declined\" disabled aria-describedby=\"bulk-disabled-hint\">Record decline for selected</button> \
+             <button type=\"button\" data-bulk-decision=\"dismissed\" disabled aria-describedby=\"bulk-disabled-hint\">Dismiss selected locally</button> \
+             <button type=\"button\" data-bulk-clear disabled aria-describedby=\"bulk-disabled-hint\">Clear selection</button></p>\
              <ul data-bulk-results role=\"status\"></ul>\
              <noscript><p>Bulk decisions need JavaScript; open each item instead.</p></noscript></div>\n"
         ));
