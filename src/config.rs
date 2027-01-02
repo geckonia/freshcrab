@@ -28,7 +28,6 @@ use crate::validate::{
     is_project_key, listing_metadata, no_whitespace, trimmed_nonempty,
 };
 use geectl::obs_name::valid_obs_name;
-use noyalib::compat::serde_yaml;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
