@@ -167,14 +167,29 @@ impl StagingSnapshot {
 }
 
 /// One frozen link: the package, where it links, and the
-/// revision the freeze pins it at.
+/// source revision the freeze pins it at. The frozenlinks
+/// document names the package in its linked project, so
+/// `package` and `target_package` are one name; a set
+/// where they differ cannot be written and escalates.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FrozenLink {
     pub package: String,
     pub target_project: String,
     pub target_package: String,
-    pub revision: String,
+    pub srcmd5: String,
+    pub vrev: Option<String>,
+}
+
+impl From<&FrozenLink> for geectl::obs::FrozenLink {
+    fn from(link: &FrozenLink) -> Self {
+        geectl::obs::FrozenLink {
+            project: link.target_project.clone(),
+            package: link.target_package.clone(),
+            srcmd5: link.srcmd5.clone(),
+            vrev: link.vrev.clone(),
+        }
+    }
 }
 
 /// Whether one planned step has its typed geectl leaf.
@@ -215,6 +230,7 @@ pub enum PlannedStep {
     },
     SetRequiredChecks {
         project: String,
+        repository: String,
         checks: Vec<String>,
     },
     RegisterStaging {
@@ -247,35 +263,22 @@ impl PlannedStep {
         let existing = |leaf: &str| LeafAvailability::Existing {
             leaf: leaf.to_string(),
         };
-        let missing = |leaf: &str| LeafAvailability::Missing {
-            leaf: leaf.to_string(),
-        };
         match self {
             Self::TakeStagingLock { .. } => existing("geectl obs set_staging_lock"),
             Self::ReleaseStagingLock { .. } => existing("geectl obs clear_staging_lock"),
-            // No frozenlinks leaf: setting the frozen link
-            // set of a staging project is one typed
-            // operation the composition proves it needs.
             Self::SetFrozenLinks { .. } => {
-                missing("geectl obs set_frozen_links(project, frozen link set)")
+                existing("geectl obs set_frozen_links(project, frozen link set)")
             }
             Self::BootstrapCopy { .. } => existing("geectl obs copy_package"),
             Self::CreateProject { .. } => existing("geectl obs create_project"),
             Self::SetProjectMeta { .. } => existing("geectl obs set_project_meta"),
-            // No required-checks leaf: recording which
-            // checks a staging requires is one typed
-            // operation, distinct from reading their state.
             Self::SetRequiredChecks { .. } => {
-                missing("geectl obs set_staging_required_checks(project, checks)")
+                existing("geectl obs set_staging_required_checks(project, repository, checks)")
             }
             Self::RegisterStaging { .. } => existing("geectl obs register_staging_project"),
             Self::DeleteProject { .. } => existing("geectl obs delete_project"),
             Self::StageRequest { .. } => existing("geectl obs stage_request"),
-            // No local-link leaf: repair_link strips failing
-            // patches from a broken link; it cannot move a
-            // link inside the staging project or pin an
-            // unpinned one, the end state planned here.
-            Self::RepairLocalLink { .. } => missing(
+            Self::RepairLocalLink { .. } => existing(
                 "geectl obs set_local_link(project, package, target project/package, pinned revision)",
             ),
         }
@@ -645,8 +648,14 @@ impl PlanBuilder {
             && packages.iter().collect::<BTreeSet<_>>().len() == links.len()
             && links.iter().all(|link| {
                 valid_package(&link.package)
-                    && valid_package(&link.target_package)
-                    && valid_label(&link.revision)
+                    && link.package == link.target_package
+                    && link.srcmd5.len() == 32
+                    && link.srcmd5.bytes().all(|b| b.is_ascii_hexdigit())
+                    && link.vrev.as_deref().is_none_or(|vrev| {
+                        !vrev.is_empty()
+                            && vrev.bytes().all(|b| b.is_ascii_digit())
+                            && vrev.parse::<u64>().is_ok_and(|n| n > 0)
+                    })
                     && (link.target_project == workflow
                         || staging_shape(workflow, &link.target_project)
                         || bootstrap_shape(workflow, &link.target_project))
@@ -856,6 +865,9 @@ pub struct AdiCreationInput {
     pub meta_template: Option<String>,
     pub frozen_links: Option<Vec<FrozenLink>>,
     pub required_checks: Option<Vec<String>>,
+    /// The staging's main repository the checks record on;
+    /// `None` was not read.
+    pub required_checks_repository: Option<String>,
 }
 
 pub fn plan_adi_creation(input: &AdiCreationInput) -> CompositionPlan {
@@ -914,8 +926,12 @@ pub fn plan_adi_creation(input: &AdiCreationInput) -> CompositionPlan {
         }
     };
     let frozen_ok = plan.frozen_links(&input.workflow_project, &input.frozen_links);
-    let checks_ok = match &input.required_checks {
-        Some(checks) if !checks.is_empty() && name_list_ok(checks, valid_package) => {
+    let checks_ok = match (&input.required_checks, &input.required_checks_repository) {
+        (Some(checks), Some(repository))
+            if !checks.is_empty()
+                && name_list_ok(checks, valid_package)
+                && valid_package(repository) =>
+        {
             plan.pass(
                 "required-checks",
                 format!("{} required checks are supplied", checks.len()),
@@ -947,9 +963,13 @@ pub fn plan_adi_creation(input: &AdiCreationInput) -> CompositionPlan {
                 frozen_links: links.clone(),
             });
         }
-        if checks_ok && let Some(checks) = &input.required_checks {
+        if checks_ok
+            && let (Some(checks), Some(repository)) =
+                (&input.required_checks, &input.required_checks_repository)
+        {
             plan.steps.push(PlannedStep::SetRequiredChecks {
                 project: input.adi_project.clone(),
+                repository: repository.clone(),
                 checks: checks.clone(),
             });
         }
@@ -1744,7 +1764,8 @@ mod tests {
             package: "gcc".to_string(),
             target_project: "openSUSE:Factory".to_string(),
             target_package: "gcc".to_string(),
-            revision: "42".to_string(),
+            srcmd5: "0123456789abcdef0123456789abcdef".to_string(),
+            vrev: Some("3".to_string()),
         }]
     }
 
@@ -1770,6 +1791,7 @@ mod tests {
             meta_template: Some("<project/>".to_string()),
             frozen_links: Some(frozen_link_set()),
             required_checks: Some(vec!["openqa".to_string()]),
+            required_checks_repository: Some("standard".to_string()),
         }
     }
 
@@ -1816,10 +1838,10 @@ mod tests {
     }
 
     #[test]
-    fn freeze_plan_names_the_missing_frozenlinks_leaf() {
+    fn freeze_plan_is_ready_over_the_frozenlinks_leaf() {
         let plan = plan_freeze_rebase(&freeze_input());
-        assert_eq!(plan.judgement.label(), "blocked");
-        assert_eq!(codes(&plan), ["missing-geectl-leaf"]);
+        assert_eq!(plan.judgement.label(), "ready");
+        assert!(codes(&plan).is_empty());
         assert_eq!(
             step_kinds(&plan),
             [
@@ -1863,10 +1885,10 @@ mod tests {
     }
 
     #[test]
-    fn adi_plan_orders_the_composition_and_names_missing_leaves() {
+    fn adi_plan_orders_the_composition_and_is_ready() {
         let plan = plan_adi_creation(&adi_input());
-        assert_eq!(plan.judgement.label(), "blocked");
-        assert_eq!(codes(&plan), ["missing-geectl-leaf"]);
+        assert_eq!(plan.judgement.label(), "ready");
+        assert!(codes(&plan).is_empty());
         assert_eq!(
             step_kinds(&plan),
             [
@@ -1888,21 +1910,26 @@ mod tests {
             PlannedStep::SetFrozenLinks { frozen_links, .. }
                 if frozen_links == &frozen_link_set()
         )));
-        let missing: Vec<String> = plan
+        let leaves: Vec<String> = plan
             .judgement
             .steps()
             .iter()
-            .filter_map(|step| match step.leaf() {
-                LeafAvailability::Missing { leaf } => Some(leaf),
-                LeafAvailability::Existing { .. } => None,
+            .map(|step| match step.leaf() {
+                LeafAvailability::Existing { leaf } => leaf,
+                LeafAvailability::Missing { leaf } => panic!("missing leaf {leaf}"),
             })
             .collect();
-        assert!(missing.iter().any(|leaf| leaf.contains("set_frozen_links")));
+        assert!(leaves.iter().any(|leaf| leaf.contains("set_frozen_links")));
         assert!(
-            missing
+            leaves
                 .iter()
                 .any(|leaf| leaf.contains("set_staging_required_checks"))
         );
+        // The frozen payload converts to the geectl leaf type.
+        let converted: geectl::obs::FrozenLink = (&frozen_link_set()[0]).into();
+        assert_eq!(converted.project, "openSUSE:Factory");
+        assert_eq!(converted.package, "gcc");
+        assert_eq!(converted.vrev.as_deref(), Some("3"));
     }
 
     #[test]
@@ -2172,13 +2199,13 @@ mod tests {
     }
 
     #[test]
-    fn local_links_block_external_and_name_the_missing_leaf() {
+    fn local_links_block_external_and_plan_the_repair_leaf() {
         let mut external = local_link("foo");
         external.target_project = Some("openSUSE:Factory".to_string());
         let plan = plan_check_local_links(&links_input(vec![external]));
         assert_eq!(plan.judgement.label(), "blocked");
         assert!(codes(&plan).contains(&"link-not-local"));
-        assert!(codes(&plan).contains(&"missing-geectl-leaf"));
+        assert!(!codes(&plan).contains(&"missing-geectl-leaf"));
         assert_eq!(
             step_kinds(&plan),
             ["TakeStagingLock", "RepairLocalLink", "ReleaseStagingLock"]
@@ -2196,7 +2223,7 @@ mod tests {
         )));
         assert!(plan.judgement.steps().iter().any(|step| matches!(
             step.leaf(),
-            LeafAvailability::Missing { leaf } if leaf.contains("set_local_link")
+            LeafAvailability::Existing { leaf } if leaf.contains("set_local_link")
         )));
     }
 
@@ -2547,9 +2574,9 @@ mod tests {
             plan_select_grouping(&select_input(vec![candidate(1, "foo", &[], 10)])),
         ];
         assert_eq!(plans[0].leaf.label(), "freeze-rebase");
-        assert_eq!(plans[0].judgement.label(), "blocked");
+        assert_eq!(plans[0].judgement.label(), "ready");
         assert_eq!(plans[1].leaf.label(), "adi-creation");
-        assert_eq!(plans[1].judgement.label(), "blocked");
+        assert_eq!(plans[1].judgement.label(), "ready");
         assert_eq!(plans[2].judgement.label(), "ready");
         assert_eq!(plans[3].judgement.label(), "ready");
         assert_eq!(plans[4].judgement.label(), "ready");
