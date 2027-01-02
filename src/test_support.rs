@@ -11,7 +11,6 @@ use crate::obs_gateway::ObsGateway;
 use crate::queue::Queue;
 #[cfg(test)]
 use crate::sources::HostTokens;
-use fs2::FileExt;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{GiteaMaintenanceBranchOptions, GiteaMaintenanceBranchResult, PoolResolution};
 use geectl::maintainership::Maintainership;
@@ -596,7 +595,7 @@ fn mark_test_tmp_dir_owned_locked(dir: &Path) -> std::io::Result<HeldTestTmpLock
         .write(true)
         .create_new(true)
         .open(dir.join(TEST_TMP_OWNERSHIP_LOCK))?;
-    file.try_lock_exclusive()?;
+    file.try_lock()?;
     let lock = hold_test_tmp_lock(dir, file)?;
     let outcome = match std::fs::File::create_new(dir.join(TEST_TMP_OWNERSHIP_MARKER)) {
         Ok(_) => Ok(()),
@@ -902,7 +901,7 @@ fn complete_leftover_marking(dir: &Path) -> std::io::Result<HeldTestTmpLock> {
                 rustix::fs::Mode::from_bits_truncate(0o666),
             )?;
             let file = std::fs::File::from(fd);
-            file.try_lock_exclusive()?;
+            file.try_lock()?;
             file
         }
         TestTmpLock::Held => {
@@ -957,7 +956,7 @@ fn complete_leftover_marking(dir: &Path) -> std::io::Result<HeldTestTmpLock> {
                 .write(true)
                 .create_new(true)
                 .open(&lock_path)?;
-            file.try_lock_exclusive()?;
+            file.try_lock()?;
             file
         }
         TestTmpLock::Held => {
@@ -1039,7 +1038,7 @@ fn acquire_test_tmp_ownership_lock(dir: &Path) -> TestTmpLock {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return TestTmpLock::Absent,
         Err(_) => return TestTmpLock::Held,
     };
-    match file.try_lock_exclusive() {
+    match file.try_lock() {
         Ok(()) => TestTmpLock::Acquired(file),
         Err(_) => TestTmpLock::Held,
     }
@@ -1089,7 +1088,7 @@ fn acquire_test_tmp_ownership_lock_at(dirfd: &rustix::fd::OwnedFd) -> TestTmpLoc
     // hold rather than a live owner, but the callers decide whether
     // that matters — the sweep skips the entry and a later sweep
     // retries it, so no sleep is paid here.
-    match file.try_lock_exclusive() {
+    match file.try_lock() {
         Ok(()) => TestTmpLock::Acquired(file),
         Err(_) => TestTmpLock::Held,
     }
@@ -6979,8 +6978,7 @@ mod tests {
             .open(aged.join(super::TEST_TMP_OWNERSHIP_LOCK))
             .unwrap();
         {
-            use fs2::FileExt;
-            lock.try_lock_exclusive().unwrap();
+            lock.try_lock().unwrap();
         }
         let far_future = SystemTime::now() + std::time::Duration::from_secs(30 * 24 * 60 * 60);
         super::sweep_stale_test_tmp_at(
@@ -7017,8 +7015,7 @@ mod tests {
                 .open(live.join(super::TEST_TMP_OWNERSHIP_LOCK))
                 .unwrap();
             {
-                use fs2::FileExt;
-                lock.try_lock_exclusive().unwrap();
+                lock.try_lock().unwrap();
             }
             held.push((live, lock));
         }
@@ -7142,9 +7139,8 @@ mod tests {
             .write(true)
             .open(&lock_path)
             .unwrap();
-        use fs2::FileExt;
         assert!(
-            probe.try_lock_exclusive().is_err(),
+            probe.try_lock().is_err(),
             "own dir lock was acquirable while the run holds it"
         );
         let dir2 = super::test_tempdir().unwrap();
@@ -7994,8 +7990,7 @@ mod tests {
             .open(current.join(super::TEST_TMP_OWNERSHIP_LOCK))
             .unwrap();
         {
-            use fs2::FileExt;
-            lock.try_lock_exclusive().unwrap();
+            lock.try_lock().unwrap();
         }
         let far_future = SystemTime::now() + std::time::Duration::from_secs(30 * 24 * 60 * 60);
         super::sweep_stale_test_tmp_at(
@@ -8036,8 +8031,7 @@ mod tests {
             .open(paused.join(super::TEST_TMP_OWNERSHIP_LOCK))
             .unwrap();
         {
-            use fs2::FileExt;
-            lock.try_lock_exclusive().unwrap();
+            lock.try_lock().unwrap();
         }
         std::fs::File::create_new(paused.join(super::TEST_TMP_OWNERSHIP_MARKER)).unwrap();
         super::sweep_stale_test_tmp_at(
@@ -8205,7 +8199,7 @@ mod tests {
             .open(path.join(super::TEST_TMP_OWNERSHIP_LOCK))
             .unwrap();
         assert!(
-            lock.try_lock_exclusive().is_err(),
+            lock.try_lock().is_err(),
             "dropping the old temp dir released the replacement's lock"
         );
         // Teardown: unmark the replacement and remove it directly.
@@ -8274,7 +8268,6 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn test_tempdir_drop_releases_only_its_own_lock_on_refused_cleanup() {
-        use fs2::FileExt;
         let dir = super::test_tempdir().unwrap();
         let path = dir.path().to_path_buf();
         // Break the marker without touching the lock: the
@@ -8298,7 +8291,7 @@ mod tests {
             .open(path.join(super::TEST_TMP_OWNERSHIP_LOCK))
             .unwrap();
         assert!(
-            lock.try_lock_exclusive().is_ok(),
+            lock.try_lock().is_ok(),
             "refused cleanup kept its own lock held"
         );
         // The other fixture's lock is untouched.
@@ -8308,7 +8301,7 @@ mod tests {
             .open(other_path.join(super::TEST_TMP_OWNERSHIP_LOCK))
             .unwrap();
         assert!(
-            other_lock.try_lock_exclusive().is_err(),
+            other_lock.try_lock().is_err(),
             "refused cleanup released another fixture's lock"
         );
         // Teardown: remove the refused directory directly; the
@@ -8888,9 +8881,8 @@ mod tests {
             .open(leftover.join(super::TEST_TMP_OWNERSHIP_LOCK))
             .unwrap();
         {
-            use fs2::FileExt;
             assert!(
-                probe.try_lock_exclusive().is_err(),
+                probe.try_lock().is_err(),
                 "marking a leftover did not hold the lock"
             );
         }
@@ -8923,8 +8915,7 @@ mod tests {
                 .open(&lock_path)
                 .unwrap();
             {
-                use fs2::FileExt;
-                file.try_lock_exclusive().unwrap();
+                file.try_lock().unwrap();
             }
             holder_release.wait();
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -8968,9 +8959,8 @@ mod tests {
             .open(target.join(super::TEST_TMP_OWNERSHIP_LOCK))
             .unwrap();
         {
-            use fs2::FileExt;
             assert!(
-                probe.try_lock_exclusive().is_err(),
+                probe.try_lock().is_err(),
                 "marking a recreated directory did not hold the lock"
             );
         }
@@ -8991,8 +8981,7 @@ mod tests {
             .open(live.join(super::TEST_TMP_OWNERSHIP_LOCK))
             .unwrap();
         {
-            use fs2::FileExt;
-            lock.try_lock_exclusive().unwrap();
+            lock.try_lock().unwrap();
         }
         let err = super::test_tmp_mark_owned(&live).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
