@@ -4244,11 +4244,13 @@ fn unsafe_code_allow_stays_confined_to_the_macos_acl_module() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert_eq!(manifest.matches("unsafe_code = \"deny\"").count(), 1);
-    // Also catch combined lint lists naming the lint second.
+    // Also catch combined lint lists naming the lint second,
+    // including rustfmt-wrapped lists: scan whitespace-squashed
+    // text so line breaks inside the list cannot hide it.
     let needles = [
         concat!("allow(", "unsafe"),
         concat!("expect(", "unsafe"),
-        concat!(", ", "unsafe_code"),
+        concat!(",", "unsafe_code"),
     ];
     let mut hits = Vec::new();
     let mut stack = vec![root.join("src")];
@@ -4259,7 +4261,8 @@ fn unsafe_code_allow_stays_confined_to_the_macos_acl_module() {
                 stack.push(path);
             } else if path.extension().is_some_and(|ext| ext == "rs") {
                 let text = std::fs::read_to_string(&path).unwrap();
-                let count: usize = needles.iter().map(|n| text.matches(n).count()).sum();
+                let squashed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+                let count: usize = needles.iter().map(|n| squashed.matches(n).count()).sum();
                 if count > 0 {
                     hits.push((path.strip_prefix(root).unwrap().to_path_buf(), count));
                 }
@@ -4279,7 +4282,10 @@ fn unsafe_code_allow_stays_confined_to_the_macos_acl_module() {
         .iter()
         .position(|line| needles.iter().any(|n| line.contains(n)))
         .unwrap();
-    assert_eq!(lines[allow_at + 1].trim(), "mod macos_acl {");
+    assert_eq!(
+        lines.get(allow_at + 1).map(|line| line.trim()),
+        Some("mod macos_acl {")
+    );
 }
 
 #[cfg(target_os = "linux")]
