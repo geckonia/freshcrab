@@ -611,7 +611,7 @@ src/
   lib.rs               library root
   main.rs              CLI entry point
   config.rs            load + validate config.yaml (yaml_serde + strict subset validation)
-  version.rs           rpmvercmp core (sandogasa-rpmvercmp) + EVR comparison
+  version.rs           rpmvercmp core (geectl) + EVR comparison
   http.rs              HTTP client trait (ureq) + fake for tests
   dry_run.rs           global dry-run mode + shadow namespace
                        guards (CLI > env > config)

@@ -1,34 +1,33 @@
 //! RPM version comparison.
 //!
-//! The `rpmvercmp` core is the `sandogasa-rpmvercmp` crate: versions are
-//! compared segment by segment, where a segment is a run of digits or a run
-//! of letters. Numeric segments compare numerically (so 1.10 > 1.9); alpha
-//! segments compare lexically. `~` sorts before everything, including the
-//! end of the string (pre-release: 1.0~rc1 < 1.0). `^` sorts after the end
-//! of the string but before any other character (post-release snapshot:
-//! 1.0 < 1.0^git1 < 1.0.1). Separators (anything that is not alphanumeric,
-//! `~`, or `^`) are skipped.
+//! The `rpmvercmp` core is `geectl::version::rpmvercmp`, the
+//! opensuse-spec-model ordering: versions are compared segment by
+//! segment, where a segment is a run of digits or a run of letters.
+//! Numeric segments compare numerically (so 1.10 > 1.9); alpha
+//! segments compare lexically. `~` sorts before everything, including
+//! the end of the string (pre-release: 1.0~rc1 < 1.0). `^` sorts after
+//! the end of the string but before any other character (post-release
+//! snapshot: 1.0 < 1.0^git1 < 1.0.1). Separators (anything that is not
+//! alphanumeric, `~`, or `^`) are skipped.
 //!
 //! `rpmvercmp(a, b)` returns `Ordering::Less` if a < b, `Equal` if a == b,
 //! `Greater` if a > b.
 //!
-//! `compare_evr` is freshcrab's own EVR splitting on top of that core, and
-//! it deliberately does NOT follow the crate's `compare_evr`: a huge epoch
-//! saturates to `u64::MAX` instead of falling through to 0, a non-numeric
-//! `:` prefix stays part of the version, and a trailing `-` yields an empty
-//! release that compares equal to no release. The unit tests below pin all
-//! three. sandogasa-rpmvercmp 0.29.1 diverges on all three
-//! (huge epoch sorts below a real epoch, `foo:1.0` reads equal to `1.0`, `1.0-` reads
-//! newer than `1.0`),
-//! so the local splitting stays until upstream semantics match.
+//! `compare_evr` is freshcrab's own EVR splitting on top of that core.
+//! It is not the typed, fail-closed EVR parse in geectl: a huge epoch
+//! saturates to `u64::MAX` instead of refusing the spelling, a
+//! non-numeric `:` prefix stays part of the version, the PEP 440
+//! `epoch!version` spelling orders by epoch, and a trailing `-` yields
+//! an empty release that compares equal to no release. The unit tests
+//! below pin that contract.
 
 use std::cmp::Ordering;
 
-// The segment comparison core lives in the `sandogasa-rpmvercmp` crate;
-// `compare_evr` below keeps freshcrab's own EVR splitting (see the module
-// docs) on top of it. The re-export keeps `crate::version::rpmvercmp` the
-// name every caller already uses.
-pub use sandogasa_rpmvercmp::rpmvercmp;
+// The segment comparison core is geectl's, over the spec-model
+// ordering; `compare_evr` below keeps freshcrab's own EVR splitting
+// (see the module docs) on top of it. The re-export keeps
+// `crate::version::rpmvercmp` the name every caller already uses.
+pub use geectl::version::rpmvercmp;
 
 fn parse_epoch(version: &str) -> (u64, &str) {
     // Both epoch spellings order by epoch: RPM `epoch:version`

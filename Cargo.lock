@@ -1133,7 +1133,6 @@ dependencies = [
  "regex",
  "rpm",
  "rustix",
- "sandogasa-rpmvercmp",
  "semver",
  "serde",
  "serde_json",
@@ -1189,9 +1188,8 @@ dependencies = [
 
 [[package]]
 name = "geectl"
-version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bb702c69e71a1643e3c4cf773ebea4e92e73a59f6434570af0301b30c581b19"
+version = "0.6.3"
+source = "git+https://github.com/geckonia/geectl?rev=03e510e81b6a38eeff36244dd1bc038327df3798#03e510e81b6a38eeff36244dd1bc038327df3798"
 dependencies = [
  "argon2",
  "base64",
@@ -1974,9 +1972,8 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "opensuse-source-validator"
-version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23d118048e64e54b40affb9248e9e5cef36279c21637b0ae7d61a687ded466b3"
+version = "0.6.3"
+source = "git+https://github.com/geckonia/geectl?rev=03e510e81b6a38eeff36244dd1bc038327df3798#03e510e81b6a38eeff36244dd1bc038327df3798"
 dependencies = [
  "bzip2",
  "flate2",
@@ -1998,13 +1995,11 @@ dependencies = [
 
 [[package]]
 name = "opensuse-spec-model"
-version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1221e60147cf7657aa0566bce0ba362f851d7c89b5f348be24e36f40f1f8c938"
+version = "0.6.3"
+source = "git+https://github.com/geckonia/geectl?rev=03e510e81b6a38eeff36244dd1bc038327df3798#03e510e81b6a38eeff36244dd1bc038327df3798"
 dependencies = [
  "chardetng",
  "encoding_rs",
- "sandogasa-rpmvercmp",
 ]
 
 [[package]]
@@ -2581,12 +2576,6 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
-
-[[package]]
-name = "sandogasa-rpmvercmp"
-version = "0.29.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6aef061cf8a0928440d125ba48db29772c54178c4708bfa09ddfcd71421d6b7"
 
 [[package]]
 name = "scopeguard"

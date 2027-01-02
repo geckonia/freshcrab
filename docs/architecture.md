@@ -1214,7 +1214,7 @@ A Distrowatch-only candidate confirms only with another source. A pre-release
 ### Version comparison
 
 Comparison is proper RPM version comparison (`rpmvercmp`), provided by
-the `sandogasa-rpmvercmp` crate, with freshcrab's own EVR splitting in
+geectl (opensuse-spec-model), with freshcrab's own EVR splitting in
 `src/version.rs` — version-segment ordering:
 
 - numeric segments compare numerically (`1.10` > `1.9`),
@@ -2494,7 +2494,7 @@ src/
   lib.rs               library root
   main.rs              CLI entry point
   config.rs            load + validate config.yaml (yaml_serde + strict subset validation)
-  version.rs           rpmvercmp core (sandogasa-rpmvercmp) + EVR comparison
+  version.rs           rpmvercmp core (geectl) + EVR comparison
   http.rs              HTTP client trait (ureq) + fake for tests
   api.rs               daemon JSON/mutation API server
                        (api_bind:api_port), published-state reads
