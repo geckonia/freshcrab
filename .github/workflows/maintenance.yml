@@ -92,7 +92,7 @@ concurrency:
 
 jobs:
   maintenance:
-    uses: geckonia/shared-ci-actions/.github/workflows/maintenance.yml@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
+    uses: geckonia/shared-ci-actions/.github/workflows/maintenance.yml@2fc8107a81dbc6c7bc54d55cf379e0fbbddeb5ee # v3.9.0
     with:
       token-name: SKILL_TAG_BUMP_PAT
       rust-toolchain: stable

@@ -53,11 +53,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/setup-rust@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
+      - uses: geckonia/shared-ci-actions/setup-rust@2fc8107a81dbc6c7bc54d55cf379e0fbbddeb5ee # v3.9.0
         with:
           toolchain: stable
       - id: mutants
-        uses: geckonia/shared-ci-actions/mutants@87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
+        uses: geckonia/shared-ci-actions/mutants@2fc8107a81dbc6c7bc54d55cf379e0fbbddeb5ee # v3.9.0
         with:
           shard: ${{ matrix.shard }}
           shards: "8"
@@ -125,7 +125,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: geckonia/shared-ci-actions
-          ref: 87f6c1b87e0aec2cdc6b8ca0c7158fc5e6911958 # v3.8.0
+          ref: 2fc8107a81dbc6c7bc54d55cf379e0fbbddeb5ee # v3.9.0
           path: .shared-ci-actions
           persist-credentials: false
       - name: Download shard counts
