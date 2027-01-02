@@ -181,14 +181,28 @@ pub struct FrozenLink {
     pub vrev: Option<String>,
 }
 
-impl From<&FrozenLink> for geectl::obs::FrozenLink {
-    fn from(link: &FrozenLink) -> Self {
-        geectl::obs::FrozenLink {
+/// Carry a planned frozen link into the geectl leaf type.
+/// The frozenlinks document names the package in its
+/// linked project, so `package` and `target_package` must
+/// be one name: an unequal link cannot be written, and
+/// the conversion refuses it naming both names instead of
+/// silently dropping the local package name.
+impl TryFrom<&FrozenLink> for geectl::obs::FrozenLink {
+    type Error = String;
+
+    fn try_from(link: &FrozenLink) -> Result<Self, Self::Error> {
+        if link.package != link.target_package {
+            return Err(format!(
+                "frozen link package {} does not name its target package {}; the frozenlinks document carries one package name",
+                link.package, link.target_package
+            ));
+        }
+        Ok(geectl::obs::FrozenLink {
             project: link.target_project.clone(),
             package: link.target_package.clone(),
             srcmd5: link.srcmd5.clone(),
             vrev: link.vrev.clone(),
-        }
+        })
     }
 }
 
@@ -382,9 +396,33 @@ fn valid_package(value: &str) -> bool {
     value.chars().count() <= MAX_NAME_CHARS && valid_bare_package_name(value)
 }
 
-/// A free-form label the snapshot states: a revision, a
-/// hint group, a lock holder. Non-empty, bounded, and
-/// free of control characters.
+/// A required-check name the geectl leaf records: the
+/// leaf's own judgement mirrored, so a Ready plan never
+/// names a check the leaf refuses. Non-blank, bounded,
+/// and free of control characters; a slash or whitespace
+/// inside the name is the caller's name.
+fn valid_required_check(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.chars().count() <= 4096
+        && !value.chars().any(char::is_control)
+}
+
+/// A pinned link revision the geectl `set_local_link`
+/// leaf accepts, normalized the way the leaf writes it:
+/// parsed by the leaf's own revision shape
+/// (`geectl::obs::RevisionSpec`), a revision number or an
+/// md5, never a git SHA. None when the stated revision
+/// cannot pin a repair.
+fn pinned_revision(value: &str) -> Option<String> {
+    match geectl::obs::RevisionSpec::parse(value) {
+        Ok(geectl::obs::RevisionSpec::Sha(_)) | Err(_) => None,
+        Ok(spec) => Some(spec.to_string()),
+    }
+}
+
+/// A free-form label the snapshot states: a hint group, a
+/// lock holder. Non-empty, bounded, and free of control
+/// characters.
 fn valid_label(value: &str) -> bool {
     !value.trim().is_empty()
         && value.chars().count() <= MAX_NAME_CHARS
@@ -926,26 +964,45 @@ pub fn plan_adi_creation(input: &AdiCreationInput) -> CompositionPlan {
         }
     };
     let frozen_ok = plan.frozen_links(&input.workflow_project, &input.frozen_links);
-    let checks_ok = match (&input.required_checks, &input.required_checks_repository) {
-        (Some(checks), Some(repository))
-            if !checks.is_empty()
-                && name_list_ok(checks, valid_package)
-                && valid_package(repository) =>
-        {
-            plan.pass(
-                "required-checks",
-                format!("{} required checks are supplied", checks.len()),
-            );
-            true
+    let checks_shape_ok = matches!(
+        &input.required_checks,
+        Some(checks) if !checks.is_empty() && name_list_ok(checks, valid_required_check)
+    );
+    let repository_ok = matches!(
+        &input.required_checks_repository,
+        Some(repository) if valid_package(repository)
+    );
+    let checks_ok = if checks_shape_ok && repository_ok {
+        let count = input.required_checks.as_ref().map_or(0, Vec::len);
+        plan.pass(
+            "required-checks",
+            format!("{count} required checks are supplied"),
+        );
+        true
+    } else {
+        // Name the exact missing or malformed fact: the
+        // check list, the repository, or both, so a human
+        // is sent to fix the input that is actually wrong.
+        let mut missing: Vec<&str> = Vec::new();
+        if input.required_checks.is_none() {
+            missing.push("no required check list is supplied");
+        } else if !checks_shape_ok {
+            missing.push("the required check list is empty, duplicated, oversized, or malformed");
         }
-        _ => {
-            plan.unjudged(
-                "required-checks",
-                "checks-unknown",
-                "no required check list is supplied, or it is empty, duplicated, oversized, or malformed; a human names the checks",
-            );
-            false
+        if input.required_checks_repository.is_none() {
+            missing.push("the required-check repository was not read");
+        } else if !repository_ok {
+            missing.push("the required-check repository is malformed");
         }
+        plan.unjudged(
+            "required-checks",
+            "checks-unknown",
+            format!(
+                "{}; a human names the checks and their repository",
+                missing.join("; ")
+            ),
+        );
+        false
     };
     if related {
         plan.steps.push(PlannedStep::CreateProject {
@@ -1294,21 +1351,21 @@ pub fn plan_check_local_links(input: &CheckLocalLinksInput) -> CompositionPlan {
             },
             detail,
         );
-        match &link.revision {
-            Some(revision) if valid_label(revision) && related => {
+        match link.revision.as_deref().and_then(pinned_revision) {
+            Some(revision) if related => {
                 plan.steps.push(PlannedStep::RepairLocalLink {
                     project: input.staging.name.clone(),
                     package: link.package.clone(),
                     target_project: input.staging.name.clone(),
                     target_package: target_package.clone(),
-                    revision: revision.clone(),
+                    revision,
                 });
             }
             _ if related => plan.unjudged(
                 "link-pinned",
                 "link-revision-unknown",
                 format!(
-                    "the revision {} resolves at was not read; a repair cannot pin it",
+                    "the revision {} resolves at was not read, or is not a pinned revision number or md5; a repair cannot pin it",
                     link.package
                 ),
             ),
@@ -1926,10 +1983,23 @@ mod tests {
                 .any(|leaf| leaf.contains("set_staging_required_checks"))
         );
         // The frozen payload converts to the geectl leaf type.
-        let converted: geectl::obs::FrozenLink = (&frozen_link_set()[0]).into();
+        let converted = geectl::obs::FrozenLink::try_from(&frozen_link_set()[0]).unwrap();
         assert_eq!(converted.project, "openSUSE:Factory");
         assert_eq!(converted.package, "gcc");
+        assert_eq!(
+            converted.srcmd5, "0123456789abcdef0123456789abcdef",
+            "the conversion carries the frozen srcmd5"
+        );
         assert_eq!(converted.vrev.as_deref(), Some("3"));
+        // A link whose local package name differs from its
+        // target package cannot be written: the conversion
+        // refuses it naming both names instead of dropping
+        // the local name.
+        let mut unequal = frozen_link_set()[0].clone();
+        unequal.package = "gcc13".to_string();
+        let err = geectl::obs::FrozenLink::try_from(&unequal).unwrap_err();
+        assert!(err.contains("gcc13"), "{err}");
+        assert!(err.contains("gcc"), "{err}");
     }
 
     #[test]
@@ -1943,6 +2013,79 @@ mod tests {
         assert!(codes(&plan).contains(&"meta-unknown"));
         assert!(codes(&plan).contains(&"frozen-links-unknown"));
         assert!(codes(&plan).contains(&"checks-unknown"));
+    }
+
+    #[test]
+    fn frozen_link_set_malformed_shapes_escalate() {
+        // Each malformed branch of the frozen-links gate:
+        // a local name differing from the target package, a
+        // malformed srcmd5, and a malformed or zero vrev.
+        for mutate in [
+            |link: &mut FrozenLink| link.package = "gcc13".to_string(),
+            |link: &mut FrozenLink| link.srcmd5 = "42".to_string(),
+            |link: &mut FrozenLink| link.srcmd5 = "z".repeat(32),
+            |link: &mut FrozenLink| link.vrev = Some("x".to_string()),
+            |link: &mut FrozenLink| link.vrev = Some("0".to_string()),
+        ] {
+            let mut input = freeze_input();
+            let mut links = frozen_link_set();
+            mutate(&mut links[0]);
+            input.frozen_links = Some(links);
+            let plan = plan_freeze_rebase(&input);
+            assert_eq!(plan.judgement.label(), "escalate");
+            assert!(codes(&plan).contains(&"frozen-links-unknown"));
+            assert!(
+                !step_kinds(&plan).contains(&"SetFrozenLinks".to_string()),
+                "{:?}",
+                step_kinds(&plan)
+            );
+        }
+    }
+
+    #[test]
+    fn adi_checks_gate_names_the_repository_fact() {
+        // The repository is its own supplied fact: missing
+        // or malformed, the escalate detail names the
+        // repository, not only the check list.
+        for repository in [None, Some("bad name".to_string())] {
+            let mut input = adi_input();
+            input.required_checks_repository = repository;
+            let plan = plan_adi_creation(&input);
+            assert_eq!(plan.judgement.label(), "escalate");
+            assert!(codes(&plan).contains(&"checks-unknown"));
+            let detail = plan
+                .judgement
+                .reasons()
+                .iter()
+                .find(|r| r.code == "checks-unknown")
+                .map(|r| r.detail.as_str())
+                .unwrap_or_default();
+            assert!(detail.contains("repository"), "{detail}");
+            assert!(
+                !step_kinds(&plan).contains(&"SetRequiredChecks".to_string()),
+                "{:?}",
+                step_kinds(&plan)
+            );
+        }
+        // A check name with a slash, whitespace, or more
+        // than 128 characters is the caller's name: the
+        // leaf records it, so the plan stays Ready. Blank,
+        // control-carrying, and oversized names escalate.
+        let mut input = adi_input();
+        input.required_checks = Some(vec!["openqa/test suite".to_string(), "x".repeat(200)]);
+        let plan = plan_adi_creation(&input);
+        assert_eq!(plan.judgement.label(), "ready");
+        for checks in [
+            vec!["  ".to_string()],
+            vec!["open\u{7}qa".to_string()],
+            vec!["x".repeat(4097)],
+        ] {
+            let mut input = adi_input();
+            input.required_checks = Some(checks);
+            let plan = plan_adi_creation(&input);
+            assert_eq!(plan.judgement.label(), "escalate");
+            assert!(codes(&plan).contains(&"checks-unknown"));
+        }
     }
 
     #[test]
@@ -2225,6 +2368,57 @@ mod tests {
             step.leaf(),
             LeafAvailability::Existing { leaf } if leaf.contains("set_local_link")
         )));
+    }
+
+    #[test]
+    fn local_link_repair_revision_must_pin() {
+        // A revision the leaf cannot pin escalates instead
+        // of planning an unexecutable repair: a version
+        // string, zero, a label, a git SHA, and an empty
+        // revision all refuse.
+        for revision in [
+            "7.1",
+            "0",
+            "latest",
+            "0123456789abcdef0123456789abcdef01234567",
+            "",
+        ] {
+            let mut external = local_link("foo");
+            external.target_project = Some("openSUSE:Factory".to_string());
+            external.revision = Some(revision.to_string());
+            let plan = plan_check_local_links(&links_input(vec![external]));
+            assert_eq!(plan.judgement.label(), "escalate", "{revision}");
+            assert!(
+                codes(&plan).contains(&"link-revision-unknown"),
+                "{revision}: {:?}",
+                codes(&plan)
+            );
+            assert!(
+                !step_kinds(&plan).contains(&"RepairLocalLink".to_string()),
+                "{revision}: {:?}",
+                step_kinds(&plan)
+            );
+        }
+        // A pinnable revision plans normalized the way the
+        // leaf writes it: leading zeros drop, an uppercase
+        // md5 lowercases.
+        for (revision, normalized) in [
+            ("007", "7"),
+            (
+                "0123456789ABCDEF0123456789ABCDEF",
+                "0123456789abcdef0123456789abcdef",
+            ),
+        ] {
+            let mut external = local_link("foo");
+            external.target_project = Some("openSUSE:Factory".to_string());
+            external.revision = Some(revision.to_string());
+            let plan = plan_check_local_links(&links_input(vec![external]));
+            assert_eq!(plan.judgement.label(), "blocked", "{revision}");
+            assert!(plan.judgement.steps().iter().any(|step| matches!(
+                step,
+                PlannedStep::RepairLocalLink { revision, .. } if revision == normalized
+            )));
+        }
     }
 
     #[test]
