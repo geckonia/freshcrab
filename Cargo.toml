@@ -111,9 +111,9 @@ url = "2"
 # no new transitive dependency.
 libc = "0.2"
 # Safe openat for the component-wise completion-path confinement
-# (src/handover.rs): the crate forbids `unsafe` code, so the raw
-# libc calls are out and rustix is what buys `openat`/`O_NOFOLLOW`
-# without them. Already in the lock via tempfile, so this adds no
+# (src/handover.rs): `unsafe` is denied outside the macOS ACL
+# module, so the raw libc calls are out and rustix is what buys
+# `openat`/`O_NOFOLLOW` without them. Already in the lock via tempfile, so this adds no
 # new transitive dependency. The `process` feature buys the
 # process-group kill that reclaims bounded pipe readers
 # (src/live_executor.rs) and the test-temp sweep pid probe.
@@ -193,12 +193,11 @@ semver = "1"
 # cargo test --features test-support.
 freshcrab = { path = ".", features = ["test-support"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-# Darwin ACLs require acl_get_fd_np, not a Linux POSIX xattr probe.
-calcifer-macos-acl = "0.1"
-
 [lints.rust]
-unsafe_code = "forbid"
+# Denied everywhere except the one scoped allow in the macOS
+# ACL module (src/config/validate.rs), where the Darwin
+# acl_get_fd_np FFI lives; `forbid` cannot be allowed locally.
+unsafe_code = "deny"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }

@@ -1791,7 +1791,8 @@ pub fn provider_api_key_env(model: &str) -> Option<String> {
 /// the image carries. A non-UTF-8 value is passed when
 /// non-empty — podman reads the raw bytes, like before.
 /// Mutating the process environment in tests is `unsafe` in
-/// edition 2024 (this crate forbids `unsafe`) and races the
+/// edition 2024 (`unsafe` is denied outside the macOS ACL
+/// module) and races the
 /// parallel test threads besides, so tests pin values through
 /// a canned [`WorkerEnv`] instead.
 fn env_value_present_and_nonblank(value: Option<&std::ffi::OsStr>) -> bool {
