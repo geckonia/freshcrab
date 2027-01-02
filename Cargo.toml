@@ -141,8 +141,12 @@ arc-swap = "1"
 # changelog validator inputs API (ChangelogInputs through
 # ValidationCtx). The staging-lock surface lands in
 # 0.6.2; the requirement names it so an older registry
-# geectl cannot silently stand in for it.
-geectl = "0.6.2"
+# geectl cannot silently stand in for it. Pinned to the exact
+# geectl rev carrying the cross-process auth gate and
+# default session-cookie persistence, so parallel probes
+# share one paced identity; swap back to the registry
+# version before merging once that geectl releases.
+geectl = { version = "0.6.3", git = "https://github.com/geckonia/geectl", rev = "7e1c36bb319d335f81805a849279593c9b624d70" }
 # RPM payload extraction for the abi-symbols gate leg
 # (src/abi_symbols.rs): the candidate and previous RPMs the
 # gateway downloads are parsed with the rpm crate, never by
@@ -163,7 +167,7 @@ rpm = { version = "0.30.2", default-features = false, features = [
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
 # The validator traits freshcrab implements (CommittedFiles,
 # UrlDownloader) name this crate error type in their signatures.
-opensuse-source-validator = "0.6.2"
+opensuse-source-validator = { version = "0.6.3", git = "https://github.com/geckonia/geectl", rev = "7e1c36bb319d335f81805a849279593c9b624d70" }
 # CLI parsing (derive): the flags, --help and --version.
 clap = { version = "4", features = ["derive"] }
 # Generator-only: man pages and shell completions (feature gen).
