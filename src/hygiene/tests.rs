@@ -967,6 +967,55 @@ fn resolve_git_repo_groups_remembers_first_package_error() {
     );
 }
 
+/// Package probes run bounded-parallel: a large devel
+/// project must not hold scope resolution for the sum of
+/// every package's two OBS reads. Thirty-two packages whose
+/// obsinfo reads each take 100 ms resolve in a few probe
+/// waves, not the 3.2 s a sequential probe pays, and the
+/// outcome is the sequential one: no groups, nothing
+/// unresolved, every devel link cached.
+#[test]
+fn resolve_git_repo_groups_probes_packages_in_parallel() {
+    use crate::http::FakeHttpClient;
+    let packages: Vec<String> = (0..32).map(|index| format!("bar{index}")).collect();
+    let mut http = FakeHttpClient::new().with(
+        "https://api.opensuse.org/source/devel:bar/_meta",
+        "<project name=\"devel:bar\"><title>devel:bar</title></project>",
+    );
+    for package in &packages {
+        http = http
+            .with(
+                &format!("https://api.opensuse.org/source/openSUSE:Factory/{package}/_meta"),
+                &format!(
+                    "<package name=\"{package}\" project=\"openSUSE:Factory\">\
+                     <devel project=\"devel:bar\" package=\"{package}\"/></package>"
+                ),
+            )
+            .with_status(
+                &format!("https://api.opensuse.org/source/devel:bar/{package}/_scmsync.obsinfo"),
+                404,
+                "not found",
+            )
+            .with_delay(
+                &format!("https://api.opensuse.org/source/devel:bar/{package}/_scmsync.obsinfo"),
+                std::time::Duration::from_millis(100),
+            );
+    }
+    let obs = crate::test_support::test_obs_client_as(&http, "bob");
+    let mut cache = DevelNameCache::new();
+    let started = std::time::Instant::now();
+    let resolved = resolve_git_repo_groups(&obs, "devel:bar", &packages, &mut cache).unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(1600),
+        "32 probes at 100 ms must overlap, took {elapsed:?}"
+    );
+    assert!(resolved.groups.is_empty());
+    assert!(resolved.unresolved_packages.is_empty());
+    assert!(resolved.unresolved_error.is_none());
+    assert_eq!(cache.len(), packages.len());
+}
+
 /// The remembered error does not fail the project when a later
 /// package resolves: the obsinfo fallback returns `url#revision`
 /// and the repo parses without the fragment. The resolving

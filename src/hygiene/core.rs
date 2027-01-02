@@ -2414,61 +2414,38 @@ pub(crate) fn resolve_git_repo_groups(
     // scope is decided by the read its own endpoint proves.
     let mut by_repo: BTreeMap<(crate::obs_gateway::ScmsyncEndpoint, String, String), GitRepoGroup> =
         BTreeMap::new();
-    for package in packages {
-        if crate::error::auth_rejection_noted() {
-            if first_error.is_none() {
-                first_error = Some(crate::error::auth_guard_error().to_string());
+    // Probes run bounded-parallel: each package costs a devel
+    // link read plus a scmsync read, and a large devel project
+    // holds thousands of packages, so a sequential probe holds
+    // the whole scope resolution for tens of minutes. Results
+    // merge in package order below, so grouping, the unresolved
+    // set and the remembered first error are exactly the
+    // sequential outcome.
+    for (package, outcome) in probe_package_scmsyncs(obs, project, packages, devel_cache) {
+        match outcome {
+            PackageScmsyncProbe::Repo {
+                endpoint,
+                owner,
+                repo,
+            } => {
+                let key = (endpoint.clone(), owner.clone(), repo.clone());
+                by_repo
+                    .entry(key)
+                    .or_insert_with(|| GitRepoGroup {
+                        endpoint,
+                        owner,
+                        repo,
+                        packages: Vec::new(),
+                    })
+                    .packages
+                    .push(package);
             }
-            unresolved_packages.push(package.clone());
-            continue;
-        }
-        // The scmsync URL is read under the devel name,
-        // resolved through the cached devel link: a renamed
-        // package syncs from its devel name, never its Factory
-        // name. A link that cannot be read remembers its
-        // failure and tries the next package, like a failed
-        // scmsync read.
-        let devel = match devel_name_for_factory(obs, project, package, devel_cache) {
-            Ok(devel) => devel,
-            Err(e) => {
+            PackageScmsyncProbe::None => {}
+            PackageScmsyncProbe::Unresolved(error) => {
                 if first_error.is_none() {
-                    first_error = Some(e);
+                    first_error = Some(error);
                 }
-                unresolved_packages.push(package.clone());
-                continue;
-            }
-        };
-        match obs.package_scmsync(None, project, &devel) {
-            Ok(Some(url)) => match crate::obs_gateway::scmsync_owner_repo(&url) {
-                Some((owner, repo)) => {
-                    let endpoint = crate::obs_gateway::scmsync_endpoint(&url);
-                    let key = (endpoint.clone(), owner.clone(), repo.clone());
-                    by_repo
-                        .entry(key)
-                        .or_insert_with(|| GitRepoGroup {
-                            endpoint,
-                            owner,
-                            repo,
-                            packages: Vec::new(),
-                        })
-                        .packages
-                        .push(package.clone());
-                }
-                None => {
-                    if first_error.is_none() {
-                        first_error = Some(format!(
-                            "unparsable scmsync URL for package {project}/{package}"
-                        ));
-                    }
-                    unresolved_packages.push(package.clone());
-                }
-            },
-            Ok(None) => {}
-            Err(e) => {
-                if first_error.is_none() {
-                    first_error = Some(e.to_string());
-                }
-                unresolved_packages.push(package.clone());
+                unresolved_packages.push(package);
             }
         }
     }
@@ -2488,6 +2465,128 @@ pub(crate) fn resolve_git_repo_groups(
         unresolved_packages,
         unresolved_error: first_error,
     })
+}
+
+/// Concurrent package scmsync probes during maintainer-scope
+/// resolution. Each probe is two authenticated OBS reads; the
+/// bound keeps the fan-out a small multiple of the pipeline
+/// concurrency instead of one request per package at once.
+pub(crate) const GIT_SCOPE_PROBE_WORKERS: usize = 16;
+
+/// One package's scmsync probe outcome.
+pub(crate) enum PackageScmsyncProbe {
+    Repo {
+        endpoint: crate::obs_gateway::ScmsyncEndpoint,
+        owner: String,
+        repo: String,
+    },
+    None,
+    Unresolved(String),
+}
+
+/// Probe every package's scmsync URL bounded-parallel and
+/// return the outcomes in package order. A noted auth
+/// rejection stops new probes: unprobed packages report
+/// unresolved with the guard error, never absent. Devel-link
+/// resolutions merge back into `devel_cache`, so later mapping
+/// scans stay cache hits exactly as after a sequential probe.
+pub(crate) fn probe_package_scmsyncs(
+    obs: &SshObsClient,
+    project: &str,
+    packages: &[String],
+    devel_cache: &mut DevelNameCache,
+) -> Vec<(String, PackageScmsyncProbe)> {
+    let workers = GIT_SCOPE_PROBE_WORKERS.min(packages.len());
+    if workers <= 1 {
+        return packages
+            .iter()
+            .map(|package| {
+                (
+                    package.clone(),
+                    probe_package_scmsync(obs, project, package, devel_cache),
+                )
+            })
+            .collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let seeded: &DevelNameCache = devel_cache;
+    let per_worker: Vec<(Vec<(usize, PackageScmsyncProbe)>, DevelNameCache)> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        // Seed only this worker's eventual entries
+                        // lazily from the shared cache snapshot:
+                        // a package resolved in an earlier project
+                        // is not re-read.
+                        let mut cache = DevelNameCache::new();
+                        let mut outcomes = Vec::new();
+                        loop {
+                            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(package) = packages.get(index) else {
+                                break;
+                            };
+                            if let Some(cached) = seeded.get(package) {
+                                cache.insert(package.clone(), cached.clone());
+                            }
+                            outcomes.push((
+                                index,
+                                probe_package_scmsync(obs, project, package, &mut cache),
+                            ));
+                        }
+                        (outcomes, cache)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("scmsync probe worker panicked"))
+                .collect()
+        });
+    let mut indexed: Vec<(usize, PackageScmsyncProbe)> = Vec::with_capacity(packages.len());
+    for (outcomes, cache) in per_worker {
+        indexed.extend(outcomes);
+        devel_cache.extend(cache);
+    }
+    indexed.sort_by_key(|(index, _)| *index);
+    indexed
+        .into_iter()
+        .map(|(index, outcome)| (packages[index].clone(), outcome))
+        .collect()
+}
+
+/// Probe one package: the scmsync URL is read under the devel
+/// name, resolved through the cached devel link — a renamed
+/// package syncs from its devel name, never its Factory name.
+/// A link that cannot be read is unresolved, like a failed
+/// scmsync read.
+pub(crate) fn probe_package_scmsync(
+    obs: &SshObsClient,
+    project: &str,
+    package: &str,
+    devel_cache: &mut DevelNameCache,
+) -> PackageScmsyncProbe {
+    if crate::error::auth_rejection_noted() {
+        return PackageScmsyncProbe::Unresolved(crate::error::auth_guard_error().to_string());
+    }
+    let devel = match devel_name_for_factory(obs, project, package, devel_cache) {
+        Ok(devel) => devel,
+        Err(error) => return PackageScmsyncProbe::Unresolved(error),
+    };
+    match obs.package_scmsync(None, project, &devel) {
+        Ok(Some(url)) => match crate::obs_gateway::scmsync_owner_repo(&url) {
+            Some((owner, repo)) => PackageScmsyncProbe::Repo {
+                endpoint: crate::obs_gateway::scmsync_endpoint(&url),
+                owner,
+                repo,
+            },
+            None => PackageScmsyncProbe::Unresolved(format!(
+                "unparsable scmsync URL for package {project}/{package}"
+            )),
+        },
+        Ok(None) => PackageScmsyncProbe::None,
+        Err(error) => PackageScmsyncProbe::Unresolved(error.to_string()),
+    }
 }
 
 /// Validate explicit `--project` values: CLI values are user
