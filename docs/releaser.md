@@ -360,11 +360,21 @@ The staging compositions — freeze/rebase, adi staging
 creation, cleanup-rings, check-local-links, and select
 grouping — are judged as audit-first plans. A plan executes nothing: it
 returns Ready, Blocked, or Escalate with named reasons,
-gate verdicts, and the planned steps in order. An unread
-snapshot field escalates instead of reading as empty or
-passing, a model pre-sort hint is validated data rather
-than authority, and select groups keep dependency
-closures together inside a supplied resource budget. A
-step whose typed geectl leaf does not exist yet is named
-as a missing leaf and blocks its plan. A human executes
-a Ready plan; accept, decline, and merge stay human.
+gate verdicts, and the planned steps in order, each step
+carrying its full payload. The staging target must name
+a staging project of the workflow — the workflow project
+itself is never a staging target — and a Ready plan that
+mutates wraps its steps in the staging lock when the
+lock reads free. An unread snapshot field a leaf relies
+on escalates instead of reading as empty or passing, an
+empty judged set escalates like an unread one, a model
+pre-sort hint is validated data rather than authority,
+and select groups keep dependency closures together
+inside a supplied resource budget, with build-minute
+sums checked so an overflowing closure busts the budget
+instead of wrapping under it. A step whose typed geectl
+leaf does not exist yet — setting frozen links, setting
+staging required checks, setting a local link inside its
+staging project at a pinned revision — is named as a
+missing leaf and blocks its plan. A human executes a
+Ready plan; accept, decline, and merge stay human.
