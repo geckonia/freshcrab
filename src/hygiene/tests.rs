@@ -1016,6 +1016,55 @@ fn resolve_git_repo_groups_probes_packages_in_parallel() {
     assert_eq!(cache.len(), packages.len());
 }
 
+/// A rejected credential during parallel probes is noted
+/// on the calling thread: the latch is thread-local, so a
+/// worker-noted rejection must be re-noted after the join or
+/// later projects and the daemon breaker never see it. Every
+/// package reports unresolved and presentations stay bounded
+/// by the worker count, never one per package.
+#[test]
+fn resolve_git_repo_groups_parallel_probe_notes_auth_rejection() {
+    use crate::http::FakeHttpClient;
+    let _ = crate::error::take_auth_rejection();
+    let packages: Vec<String> = (0..64).map(|index| format!("bar{index}")).collect();
+    let mut http = FakeHttpClient::new().with(
+        "https://api.opensuse.org/source/devel:bar/_meta",
+        "<project name=\"devel:bar\"><title>devel:bar</title></project>",
+    );
+    for package in &packages {
+        http = http
+            .with(
+                &format!("https://api.opensuse.org/source/openSUSE:Factory/{package}/_meta"),
+                &format!(
+                    "<package name=\"{package}\" project=\"openSUSE:Factory\">\
+                     <devel project=\"devel:bar\" package=\"{package}\"/></package>"
+                ),
+            )
+            .with_status(
+                &format!("https://api.opensuse.org/source/devel:bar/{package}/_scmsync.obsinfo"),
+                401,
+                "authentication rejected",
+            );
+    }
+    let obs = crate::test_support::test_obs_client_as(&http, "bob");
+    let err = resolve_git_repo_groups(&obs, "devel:bar", &packages, &mut DevelNameCache::new())
+        .unwrap_err();
+    assert!(!err.is_empty());
+    assert!(
+        crate::error::take_auth_rejection().is_some(),
+        "worker-noted rejection is re-noted on the caller"
+    );
+    let obsinfo_gets = http
+        .authed_gets()
+        .iter()
+        .filter(|url| url.contains("_scmsync.obsinfo"))
+        .count();
+    assert!(
+        obsinfo_gets <= super::core::GIT_SCOPE_PROBE_WORKERS,
+        "presentations bounded by workers, got {obsinfo_gets}"
+    );
+}
+
 /// The remembered error does not fail the project when a later
 /// package resolves: the obsinfo fallback returns `url#revision`
 /// and the repo parses without the fragment. The resolving
