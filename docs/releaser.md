@@ -353,3 +353,18 @@ switch form.
 An autonomous daemon decision source is not wired yet:
 accept and decline stay human-only, and the operator
 producer above is the decision source.
+
+## Staging composition plans
+
+The staging compositions — freeze/rebase, adi staging
+creation, cleanup-rings, check-local-links, and select
+grouping — are judged as audit-first plans. A plan executes nothing: it
+returns Ready, Blocked, or Escalate with named reasons,
+gate verdicts, and the planned steps in order. An unread
+snapshot field escalates instead of reading as empty or
+passing, a model pre-sort hint is validated data rather
+than authority, and select groups keep dependency
+closures together inside a supplied resource budget. A
+step whose typed geectl leaf does not exist yet is named
+as a missing leaf and blocks its plan. A human executes
+a Ready plan; accept, decline, and merge stay human.

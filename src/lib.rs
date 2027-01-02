@@ -75,6 +75,7 @@ pub(crate) mod scope;
 pub(crate) mod signing_delta;
 pub(crate) mod source_policy;
 pub mod sources;
+pub mod staging_composition;
 pub mod status;
 pub(crate) mod submitter;
 pub mod target;
