@@ -1105,13 +1105,14 @@ impl<'a> GitHubSource<'a> {
                     && !unverified.contains(&(item.repo.clone(), item.number)))
         });
         // A weaker eligible relation (tracking/org queue)
-        // survives an answered or unverified involved
-        // row: merge_row kept only the stronger row, so
-        // restore the weaker one now activity is judged.
+        // survives an answered involved row: merge_row
+        // kept only the stronger row, so restore the
+        // weaker one. Unverified stays unrestored: the
+        // stored involved row still stands, and queueing
+        // the weaker row would seen-mark then prune it.
         for row in all_rows {
             if row.kind == GitHubQueueKind::Involved
-                || !(answered.contains(&(row.repo.clone(), row.number))
-                    || unverified.contains(&(row.repo.clone(), row.number)))
+                || !answered.contains(&(row.repo.clone(), row.number))
                 || items
                     .iter()
                     .any(|known| known.repo == row.repo && known.number == row.number)
@@ -4160,7 +4161,7 @@ mod tests {
             .with(&search("is:open mentions:alice -author:alice updated:>=2026-12-01"), &empty)
             .with(
                 &search("is:open commenter:alice -author:alice updated:>=2026-12-01"),
-                &page(vec![item(1, false), item(2, false)]),
+                &page(vec![item(1, false), item(2, false), item(5, false)]),
             )
             .with(
                 &search("is:pr is:open reviewed-by:alice -author:alice updated:>=2026-12-01"),
@@ -4170,7 +4171,7 @@ mod tests {
             .with(&search("is:open user:bob no:assignee -author:alice"), &empty)
             .with(
                 &search("is:open repo:bob/widgets no:assignee -author:alice"),
-                &page(vec![item(1, false)]),
+                &page(vec![item(1, false), item(5, false)]),
             )
             .with(&comments(1), r#"[{"user": {"login": "alice"}, "created_at": "2026-12-30T10:00:00Z", "updated_at": "2026-12-30T10:00:00Z"}]"#)
             .with(&comments(2), r#"[{"user": {"login": "alice"}, "created_at": "2026-12-30T10:00:00Z", "updated_at": "2026-12-30T10:00:00Z"}]"#)
@@ -4205,7 +4206,8 @@ mod tests {
         assert!(kinds.contains(&("github-org-queue", 2)), "{read:?}");
         assert!(kinds.contains(&("github-involved", 3)), "{read:?}");
         assert!(!kinds.iter().any(|(_, number)| *number == 4), "{read:?}");
-        assert_eq!(read.failures.len(), 1, "{read:?}");
+        assert!(!kinds.iter().any(|(_, number)| *number == 5), "{read:?}");
+        assert_eq!(read.failures.len(), 2, "{read:?}");
 
         // Shared activity budget: 51 involved, 50 checks.
         let mut http = FakeHttpClient::new()

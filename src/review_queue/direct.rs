@@ -883,12 +883,21 @@ pub fn direct_stage(
                     continue;
                 }
             };
-            if detail.state != "open"
-                || detail.head.is_empty()
-                || detail.head != record.head
-                || detail.draft != Some(false)
-                || detail.mergeable.is_none()
-            {
+            if detail.state != "open" || detail.head.is_empty() || detail.head != record.head {
+                skipped += 1;
+                continue;
+            }
+            // Assigned to someone else on the fresh read:
+            // the assignee's work, retired terminal here
+            // too when the refresh budget never reached
+            // the record this cycle. Before draft/mergeable
+            // holds: reassignment needs neither judged.
+            if assigned_to_someone_else(&detail, &acting, arm.forge()) {
+                retire_assigned_elsewhere(queue, &record.instance, &record.reference, &detail);
+                skipped += 1;
+                continue;
+            }
+            if detail.draft != Some(false) || detail.mergeable.is_none() {
                 // Draft, or draft/mergeable still unknown on
                 // the fresh read: hold, never act unread.
                 skipped += 1;
