@@ -64,11 +64,6 @@ noyalib = { version = "0.0.65", features = ["compat-serde-yaml"] }
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 # File locking for the queue (flock): serializes concurrent writers.
 fs2 = "0.4"
-# Segment comparison core for src/version.rs (replaces the hand-rolled
-# rpmvercmp). compare_evr stays hand-rolled: the crate's compare_evr
-# diverges on freshcrab's pinned edge cases (huge epoch, non-numeric
-# `:` prefix, trailing `-`).
-sandogasa-rpmvercmp = "0.29"
 # SHA-256 for the review stamp keys and the gate tree key (sha2 0.11
 # is already in the lock via geectl; the direct dependency pins it).
 sha2 = "0.11"
@@ -139,10 +134,12 @@ arc-swap = "1"
 # (typed stage/unstage/accept/exclude/register leaves and the
 # staging status sections) all come from geectl, including the
 # changelog validator inputs API (ChangelogInputs through
-# ValidationCtx). The staging-lock surface lands in
-# 0.6.2; the requirement names it so an older registry
-# geectl cannot silently stand in for it.
-geectl = "0.6.2"
+# ValidationCtx) and the rpmvercmp segment ordering
+# src/version.rs re-exports. The rpmvercmp export lands in
+# 0.6.3; until that release is on crates.io the requirement pins
+# the exact geectl revision carrying it, and the pin comes out
+# for the plain registry requirement before this merges.
+geectl = { version = "0.6.3", git = "https://github.com/geckonia/geectl", rev = "03e510e81b6a38eeff36244dd1bc038327df3798" }
 # RPM payload extraction for the abi-symbols gate leg
 # (src/abi_symbols.rs): the candidate and previous RPMs the
 # gateway downloads are parsed with the rpm crate, never by
@@ -163,7 +160,10 @@ rpm = { version = "0.30.2", default-features = false, features = [
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
 # The validator traits freshcrab implements (CommittedFiles,
 # UrlDownloader) name this crate error type in their signatures.
-opensuse-source-validator = "0.6.2"
+# Pinned to the same geectl revision as the geectl requirement
+# above, so the trait signatures name one copy of the crate;
+# the pin comes out with it for the 0.6.3 registry requirement.
+opensuse-source-validator = { version = "0.6.3", git = "https://github.com/geckonia/geectl", rev = "03e510e81b6a38eeff36244dd1bc038327df3798" }
 # CLI parsing (derive): the flags, --help and --version.
 clap = { version = "4", features = ["derive"] }
 # Generator-only: man pages and shell completions (feature gen).
