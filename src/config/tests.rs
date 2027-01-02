@@ -845,6 +845,27 @@ fn batch_min_size_defaults_to_eight_and_validates() {
 }
 
 #[test]
+fn git_snapshot_min_age_days_defaults_to_thirty_and_validates() {
+    assert_eq!(load_config_text("").unwrap().git_snapshot_min_age_days, 30);
+    assert_eq!(Config::default().git_snapshot_min_age_days, 30);
+    assert_eq!(
+        load_config_text("git_snapshot_min_age_days: 0\n")
+            .unwrap()
+            .git_snapshot_min_age_days,
+        0
+    );
+    assert_eq!(
+        load_config_text("git_snapshot_min_age_days: 90\n")
+            .unwrap()
+            .git_snapshot_min_age_days,
+        90
+    );
+    assert!(load_config_text("git_snapshot_min_age_days: -1\n").is_err());
+    assert!(load_config_text("git_snapshot_min_age_days: many\n").is_err());
+    assert!(load_config_text("git_snapshot_min_age_days: 3651\n").is_err());
+}
+
+#[test]
 fn review_action_caps_zero_is_unlimited() {
     // An explicit 0 means unlimited for that cap; the caps
     // left absent keep their defaults.

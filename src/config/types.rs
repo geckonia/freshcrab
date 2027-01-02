@@ -21,6 +21,7 @@ pub(crate) const KNOWN_KEYS: &[&str] = &[
     "concurrency",
     "daily_sr_cap",
     "batch_min_size",
+    "git_snapshot_min_age_days",
     "max_review_actions_per_run",
     "max_review_actions_per_day",
     "max_comment_actions_per_run",
@@ -825,6 +826,12 @@ pub const DEFAULT_API_PORT: u16 = 8081;
 /// absent-key default, and the resolver-thread cap sizing in
 /// `crate::bounded_net` all read this.
 pub const DEFAULT_CONCURRENCY: u32 = 3;
+/// The default minimum age of a git snapshot update: HEAD
+/// must sit this many days past the packaged snapshot
+/// before a new snapshot queues. One home for the number:
+/// the `Config::default` value, the `require_int` absent-key
+/// default, and the watcher's own default read this.
+pub const DEFAULT_GIT_SNAPSHOT_MIN_AGE_DAYS: u32 = 30;
 
 /// Validated configuration.
 #[derive(Debug, Clone, PartialEq)]
@@ -867,6 +874,13 @@ pub struct Config {
     /// grouping, and a lab proving the route lowers it. 1 is
     /// refused: a batch of one is a solo submission.
     pub batch_min_size: u32,
+    /// Minimum age of a git snapshot update, in days: a
+    /// manual/localonly `tar_scm` package queues a new
+    /// snapshot only when upstream HEAD's committer epoch is
+    /// at least this far past the packaged snapshot's. The
+    /// default is 30; 0 queues any moved HEAD whose epoch is
+    /// not older than the packaged snapshot's.
+    pub git_snapshot_min_age_days: u32,
     /// The most review actions one run may post, across both
     /// stages: the total bound the per-kind caps sit
     /// inside. Default: 25; 0 means unlimited (`None`); `Some(0)` must not be
@@ -1238,6 +1252,7 @@ impl Default for Config {
             concurrency: DEFAULT_CONCURRENCY,
             daily_sr_cap: Some(10),
             batch_min_size: 8,
+            git_snapshot_min_age_days: DEFAULT_GIT_SNAPSHOT_MIN_AGE_DAYS,
             max_review_actions_per_run: Some(DEFAULT_MAX_REVIEW_ACTIONS_PER_RUN),
             max_review_actions_per_day: Some(DEFAULT_MAX_REVIEW_ACTIONS_PER_DAY),
             max_comment_actions_per_run: Some(DEFAULT_MAX_COMMENT_ACTIONS_PER_RUN),
@@ -3263,6 +3278,7 @@ pub(crate) fn require_int(
     let default = match name {
         "concurrency" => DEFAULT_CONCURRENCY as i64,
         "batch_min_size" => 8,
+        "git_snapshot_min_age_days" => DEFAULT_GIT_SNAPSHOT_MIN_AGE_DAYS as i64,
         "review_canary_size" => DEFAULT_REVIEW_CANARY_SIZE as i64,
         "handoff_max_respawns" => 1,
         "llm_outage_packages" => crate::dispatcher::LLM_OUTAGE_PACKAGES as i64,
@@ -3419,6 +3435,7 @@ pub(crate) fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError>
         concurrency: require_int(map, "concurrency", 1, u32::MAX as i64)? as u32,
         daily_sr_cap: require_capped_u32(map, "daily_sr_cap", 10)?,
         batch_min_size,
+        git_snapshot_min_age_days: require_int(map, "git_snapshot_min_age_days", 0, 3650)? as u32,
         max_review_actions_per_run: require_capped_u32(
             map,
             "max_review_actions_per_run",

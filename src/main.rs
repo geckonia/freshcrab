@@ -2629,6 +2629,7 @@ fn main() -> ExitCode {
         .with_targets(config.targets.clone())
         .with_leap_cves(config.leap_cves.clone())
         .with_testing_mode(testing.enabled())
+        .with_git_snapshot_min_age_days(config.git_snapshot_min_age_days)
         .with_leap_scope_bound(freshcrab::watcher::leap_scope_bound(
             &config.packages,
             &config.exclusions,

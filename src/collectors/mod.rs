@@ -1,7 +1,9 @@
 //! Version collectors, in priority order: Repology (primary),
 //! Anitya/release-monitoring.org, PyPI (Python packages, prefix
 //! stripped), npm and crates.io (name from the `Source0` URL),
-//! Distrowatch (secondary signal only). Beside them, `suse_cve`
+//! Distrowatch (secondary signal only), and git-snapshot
+//! (manual `_service` snapshots, originated by the watcher).
+//! Beside them, `suse_cve`
 //! corroborates Leap CVEs and discovers known_affected hits; it
 //! discovers no versions.
 //!
@@ -63,6 +65,7 @@ pub(crate) fn trim_owned(mut value: String) -> String {
 pub mod anitya;
 pub mod crates;
 pub mod distrowatch;
+pub mod git_snapshot;
 pub mod npm;
 pub mod pypi;
 pub mod repology;
