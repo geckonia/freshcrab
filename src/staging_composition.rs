@@ -615,7 +615,7 @@ impl PlanBuilder {
         };
         let all: Vec<&String> = missing.iter().chain(failed).chain(unknown).collect();
         if all.len() > MAX_ITEMS
-            || !all.iter().all(|name| valid_package(name))
+            || !all.iter().all(|name| valid_required_check(name))
             || all.iter().collect::<BTreeSet<_>>().len() != all.len()
         {
             self.unjudged(
@@ -1138,9 +1138,9 @@ pub fn plan_cleanup_rings(input: &CleanupRingsInput) -> CompositionPlan {
                         Some(failed),
                         Some(unknown),
                         Some(reviews),
-                    ) if name_list_ok(missing, valid_package)
-                        && name_list_ok(failed, valid_package)
-                        && name_list_ok(unknown, valid_package) =>
+                    ) if name_list_ok(missing, valid_required_check)
+                        && name_list_ok(failed, valid_required_check)
+                        && name_list_ok(unknown, valid_required_check) =>
                     {
                         if state == "acceptable"
                             && staged.is_empty()
@@ -2035,7 +2035,9 @@ mod tests {
             assert_eq!(plan.judgement.label(), "escalate");
             assert!(codes(&plan).contains(&"frozen-links-unknown"));
             assert!(
-                !step_kinds(&plan).contains(&"SetFrozenLinks".to_string()),
+                !step_kinds(&plan)
+                    .iter()
+                    .any(|kind| kind == "SetFrozenLinks"),
                 "{:?}",
                 step_kinds(&plan)
             );
@@ -2062,7 +2064,9 @@ mod tests {
                 .unwrap_or_default();
             assert!(detail.contains("repository"), "{detail}");
             assert!(
-                !step_kinds(&plan).contains(&"SetRequiredChecks".to_string()),
+                !step_kinds(&plan)
+                    .iter()
+                    .any(|kind| kind == "SetRequiredChecks"),
                 "{:?}",
                 step_kinds(&plan)
             );
@@ -2286,6 +2290,53 @@ mod tests {
     }
 
     #[test]
+    fn required_check_names_with_slash_and_space_keep_their_state() {
+        // A check name the adi leaf records (`openqa/test
+        // suite`) keeps its read state in planning and in
+        // ring status: failed blocks as failed, missing and
+        // unknown escalate as themselves, never as unread.
+        let mut freeze = freeze_input();
+        freeze.staging.failed_checks = Some(vec!["openqa/test suite".to_string()]);
+        let plan = plan_freeze_rebase(&freeze);
+        assert_eq!(plan.judgement.label(), "blocked");
+        assert!(codes(&plan).contains(&"checks-failed"));
+        assert!(!codes(&plan).contains(&"checks-unread"));
+
+        let mut freeze = freeze_input();
+        freeze.staging.missing_checks = Some(vec!["openqa/test suite".to_string()]);
+        let plan = plan_freeze_rebase(&freeze);
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"checks-missing"));
+        assert!(!codes(&plan).contains(&"checks-unread"));
+
+        let mut links = links_input(vec![local_link("foo")]);
+        links.staging.unknown_checks = Some(vec!["openqa/test suite".to_string()]);
+        let plan = plan_check_local_links(&links);
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"checks-unknown"));
+        assert!(!codes(&plan).contains(&"checks-unread"));
+
+        let mut ring = snapshot("openSUSE:Factory:Staging:B", StagingKind::Ring);
+        ring.failed_checks = Some(vec!["openqa/test suite".to_string()]);
+        let plan = plan_cleanup_rings(&CleanupRingsInput {
+            workflow_project: "openSUSE:Factory".to_string(),
+            lock: LockState::Free,
+            rings: Some(vec![ring]),
+        });
+        assert_eq!(plan.judgement.label(), "blocked");
+        assert!(codes(&plan).contains(&"ring-not-settled"));
+        assert!(!codes(&plan).contains(&"ring-state-unknown"));
+
+        // A blank check name is still malformed, not a
+        // failure the plan can name.
+        let mut freeze = freeze_input();
+        freeze.staging.failed_checks = Some(vec!["  ".to_string()]);
+        let plan = plan_freeze_rebase(&freeze);
+        assert_eq!(plan.judgement.label(), "escalate");
+        assert!(codes(&plan).contains(&"checks-unread"));
+    }
+
+    #[test]
     fn from_geectl_carries_reviews_and_unstated_checks_as_unknown() {
         let check =
             |name: &str, state: Option<&str>, required: Option<bool>| geectl::obs::StagingCheck {
@@ -2394,7 +2445,9 @@ mod tests {
                 codes(&plan)
             );
             assert!(
-                !step_kinds(&plan).contains(&"RepairLocalLink".to_string()),
+                !step_kinds(&plan)
+                    .iter()
+                    .any(|kind| kind == "RepairLocalLink"),
                 "{revision}: {:?}",
                 step_kinds(&plan)
             );
