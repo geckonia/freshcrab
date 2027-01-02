@@ -1631,6 +1631,48 @@ pub fn lookup_git_maintained_packages(
     factory_packages: &[String],
     login: &str,
 ) -> GitMaintainedScope {
+    lookup_git_maintained_packages_with_deadline(
+        obs,
+        gitea,
+        gitea_error,
+        factory_packages,
+        login,
+        None,
+    )
+}
+
+/// Consecutive project reads failing with a server-side error
+/// (OBS 503 maintenance, timeouts) before the git leg stops:
+/// the server is telling us it cannot answer, and crawling
+/// the remaining projects at one timeout each stalls the
+/// whole cycle for hours (2027-01-02: ~2 min/project).
+pub(crate) const GIT_SCOPE_SERVER_ERROR_LIMIT: usize = 5;
+
+/// Whether a scope failure error reads as the server being
+/// unable to answer (5xx / timeout), as opposed to a shape
+/// problem in one project, which must not stop the leg.
+pub(crate) fn git_scope_server_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("server_error")
+        || lower.contains("503")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+}
+
+/// Deadline-bounded git leg: when `deadline` passes, or
+/// `GIT_SCOPE_SERVER_ERROR_LIMIT` consecutive project reads
+/// fail server-side, the remaining projects are recorded
+/// once as undetermined (partial scope, never silently
+/// absent) and the leg returns what it has, so one sick
+/// server cannot stall the cycle.
+pub fn lookup_git_maintained_packages_with_deadline(
+    obs: &SshObsClient,
+    gitea: Option<&GiteaClient>,
+    gitea_error: Option<&str>,
+    factory_packages: &[String],
+    login: &str,
+    deadline: Option<std::time::Instant>,
+) -> GitMaintainedScope {
     let mut scope = GitMaintainedScope::default();
     let Some(gitea) = gitea else {
         // The leg-level failure names the real cause: when the
@@ -1706,7 +1748,33 @@ pub fn lookup_git_maintained_packages(
         files: HashMap::new(),
         devel: HashMap::new(),
     };
+    let mut consecutive_server_errors = 0usize;
     for (project, packages) in &by_project {
+        let stop_reason = if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            Some("git maintainership scope deadline exceeded; remaining projects undetermined")
+        } else if consecutive_server_errors >= GIT_SCOPE_SERVER_ERROR_LIMIT {
+            Some(
+                "git maintainership reads failing server-side repeatedly; remaining projects undetermined",
+            )
+        } else {
+            None
+        };
+        if let Some(reason) = stop_reason {
+            let remaining: Vec<String> = by_project
+                .iter()
+                .skip_while(|(name, _)| name.as_str() != project.as_str())
+                .flat_map(|(_, packages)| packages.iter().cloned())
+                .collect();
+            record_git_scope_failure(
+                &mut scope,
+                GitScopeFailure {
+                    project: "git maintainership".to_string(),
+                    packages: remaining,
+                    error: reason.to_string(),
+                },
+            );
+            break;
+        }
         // A noted rejection stops the leg: the next project's
         // reads would present the same rejected credential.
         // The remaining projects are undetermined, recorded
@@ -1731,11 +1799,25 @@ pub fn lookup_git_maintained_packages(
         {
             Ok(outcome) => {
                 scope.packages.extend(outcome.packages);
+                if outcome
+                    .partial_failures
+                    .iter()
+                    .any(|failure| git_scope_server_error(&failure.error))
+                {
+                    consecutive_server_errors += 1;
+                } else {
+                    consecutive_server_errors = 0;
+                }
                 for failure in outcome.partial_failures {
                     record_git_scope_failure(&mut scope, failure);
                 }
             }
             Err(failure) => {
+                if git_scope_server_error(&failure.error) {
+                    consecutive_server_errors += 1;
+                } else {
+                    consecutive_server_errors = 0;
+                }
                 record_git_scope_failure(&mut scope, failure);
             }
         }

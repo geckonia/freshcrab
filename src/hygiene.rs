@@ -34,6 +34,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 mod core;
 
 #[cfg(test)]
+pub(crate) use core::git_scope_server_error;
+#[cfg(test)]
 pub(crate) use core::repo_is_tumbleweed;
 pub use core::{
     AMBIGUOUS_TARGET_PROJECT_REASON, BROKEN_DURATION_DAYS, BROKEN_DURATION_SECS,
@@ -50,9 +52,9 @@ pub use core::{
 };
 pub(crate) use core::{base_package, git_scope_failure_line};
 pub use core::{
-    lookup_git_maintained_packages, lookup_maintained_packages, request_integrated_package,
-    resolve_hygiene_projects, resolve_hygiene_projects_for_obs, run_hygiene,
-    run_hygiene_with_deadline, sustained_broken,
+    lookup_git_maintained_packages, lookup_git_maintained_packages_with_deadline,
+    lookup_maintained_packages, request_integrated_package, resolve_hygiene_projects,
+    resolve_hygiene_projects_for_obs, run_hygiene, run_hygiene_with_deadline, sustained_broken,
 };
 pub use core::{
     sweep_long_broken, sweep_obsolete_repositories, sweep_project,

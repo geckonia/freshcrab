@@ -5109,3 +5109,18 @@ fn factory_name_for_devel_scans_the_unrenamed_candidate_first() {
     assert_eq!(mapping.found, vec!["zoo".to_string(), "aaa".to_string()]);
     assert!(mapping.failed.is_empty());
 }
+
+#[test]
+fn git_scope_server_error_classifies_sick_server_only() {
+    assert!(git_scope_server_error(
+        "server_error: the server returned an error"
+    ));
+    assert!(git_scope_server_error(
+        "http status: 503 for https://api.opensuse.org"
+    ));
+    assert!(git_scope_server_error("request timed out"));
+    assert!(!git_scope_server_error(
+        "no scmsync URL resolves a git repo"
+    ));
+    assert!(!git_scope_server_error("malformed scmsync URL endpoint"));
+}

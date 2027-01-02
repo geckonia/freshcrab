@@ -310,7 +310,16 @@ pub fn resolve_maintainer_scope(
     let all = factory
         .list_packages()
         .map_err(|e| format!("cannot list Factory packages: {e}"))?;
-    let git = crate::hygiene::lookup_git_maintained_packages(obs, gitea, gitea_error, &all, login);
+    // Bound the git leg: a sick OBS (503 maintenance) must
+    // degrade scope to partial, never stall the cycle.
+    let git = crate::hygiene::lookup_git_maintained_packages_with_deadline(
+        obs,
+        gitea,
+        gitea_error,
+        &all,
+        login,
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(600)),
+    );
     let in_factory: std::collections::HashSet<&str> = all.iter().map(|s| s.as_str()).collect();
     let mut scoped: Vec<String> = maintained
         .into_iter()
