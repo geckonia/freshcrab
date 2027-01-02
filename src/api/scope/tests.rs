@@ -982,6 +982,65 @@ fn redmine_exclusion_preview_names_the_bare_project() {
 }
 
 #[test]
+fn snapshot_target_names_the_review_preview_row() {
+    // A review record whose judged target only its signal
+    // snapshot names — no binding, no retained ingest
+    // target, a reference naming no target — still labels
+    // its preview row with that target's package, never
+    // an empty package. A multi-action snapshot labels
+    // the per-action target the acting scope judges,
+    // never the stale binding it superseded.
+    for (snapshot, binding) in [
+        (json!({"target_repository": "devel:tools/widgets"}), None),
+        (
+            json!({
+                "target_repository": "devel:tools/stale",
+                "action_diffs": [{
+                    "source_repository": "home:alice:branches:widgets",
+                    "target_repository": "devel:tools/widgets"
+                }]
+            }),
+            Some(crate::review_queue::ReviewBinding {
+                target_repository: "devel:tools/stale".into(),
+                ..Default::default()
+            }),
+        ),
+    ] {
+        let f = Fixture::new("packages:\n  - devel:tools/widgets\n");
+        let mut record = ReviewRecord::new(
+            "obs:101",
+            "default",
+            "obs",
+            "fix widgets",
+            "someone",
+            binding,
+        );
+        record.signal_snapshot = Some(snapshot);
+        f.queue.lock().unwrap().reviews_mut().push(record);
+        let (apply, preview) = f.propose(json!({"remove_package": "devel:tools/widgets"}));
+        let row = &preview["impact"][0];
+        assert_eq!(row["package"], "widgets", "{preview}");
+        assert_eq!(row["before"], "in scope", "{preview}");
+        assert_eq!(row["after"], "out of scope", "{preview}");
+        // Retargeting the snapshot to another project
+        // naming the same package stales the confirmation:
+        // the judged target is part of the confirmed work
+        // even when the row label and eligibility stand.
+        {
+            let mut queue = f.queue.lock().unwrap();
+            let record = &mut queue.reviews_mut()[0];
+            let snapshot = record.signal_snapshot.as_mut().unwrap();
+            if let Some(diffs) = snapshot.get_mut("action_diffs") {
+                diffs[0]["target_repository"] = json!("devel:other/widgets");
+            } else {
+                snapshot["target_repository"] = json!("devel:other/widgets");
+            }
+        }
+        f.call("/apply", apply, 409);
+    }
+}
+
+#[test]
 fn unresolved_alias_exclusions_change_open_scope_preview() {
     for watch_all in [false, true] {
         for removing in [false, true] {

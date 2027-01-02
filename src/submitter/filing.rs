@@ -342,6 +342,7 @@ pub(crate) fn run_submitter_with_state(
             filing_instance,
             dry_run,
             may_act,
+            membership,
             broker_state,
             &mut report,
             &mut decisions,
@@ -1003,6 +1004,7 @@ pub(crate) fn run_batch_filings(
     filing_instance: Option<&str>,
     dry_run: &DryRun,
     may_act: crate::live_gate::MayAct,
+    membership: crate::queue::EntryMembership<'_>,
     broker_state: Option<&std::sync::Arc<crate::worker_broker::BrokerState>>,
     report: &mut SubmitterReport,
     decisions: &mut ExitDecisions,
@@ -1012,6 +1014,9 @@ pub(crate) fn run_batch_filings(
     // file_batch_filing and the intent reconciles exactly,
     // instead of the batch stranding locked forever.
     let mut applied_trust = AppliedTrust::new(config.trust.updater);
+    // Entry scope prepared once, like the direct leg: the
+    // batch leg asks per filed member.
+    let entry_scope = crate::queue::PreparedEntryScope::new(config).with_queue(queue);
     let batch_ids: Vec<String> = queue
         .batches()
         .iter()
@@ -1071,6 +1076,8 @@ pub(crate) fn run_batch_filings(
             filing_instance,
             dry_run,
             testing,
+            membership,
+            &entry_scope,
             &batch_id,
             report,
         )?;
@@ -1098,6 +1105,8 @@ pub(crate) fn file_batch_filing(
     filing_instance: Option<&str>,
     dry_run: &DryRun,
     testing: bool,
+    membership: crate::queue::EntryMembership<'_>,
+    entry_scope: &crate::queue::PreparedEntryScope,
     batch_id: &str,
     report: &mut SubmitterReport,
 ) -> Result<(), GeectlError> {
@@ -1156,6 +1165,21 @@ pub(crate) fn file_batch_filing(
         queue
             .save(dry_run)
             .map_err(|e| store_error(&format!("cannot save batch escalation: {e}")))?;
+        return Ok(());
+    }
+    // A deferred batch filing can outlive the scope that
+    // admitted its members, exactly like a direct filing:
+    // every filed member must still be in the updater scope
+    // (package list, exclusions, and the pass membership)
+    // or the whole batch waits whole — never a partial
+    // filing past the member scope dropped.
+    if member_entries
+        .iter()
+        .any(|entry| !entry_scope.watches(queue, entry, membership, Some(gateway)))
+    {
+        queue.release_sr_slot_batch(batch_id);
+        report.count_direct_skipped(ForgeKind::Obs.as_str(), "");
+        outcomes(report, &filed, "skipped", "outside updater scope", None);
         return Ok(());
     }
     // An embargoed entry for a member package holds the

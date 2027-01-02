@@ -1979,46 +1979,37 @@ pub(crate) fn watch_scope(config: &Config) -> PollScope {
     }
 }
 
-/// The poll scope for one forge, derived from the one per-forge
-/// scope rule (`Config::forge_scope`) the ingest filter reads
-/// through `Config::admits_target`: Bugwarden polls in the broad
-/// scope — its quicksearch vocabulary (`product/component`) never
-/// matches the package list, so the list must never filter bugs.
-/// GitHub polls its configured repos only, so it polls in the
-/// broad scope over that configured list. GitLab has no
-/// configured project list: it polls the instance-wide open
-/// list (`scope=all`) in the shared scope and ingest admits
-/// the shared watch scope plus bound work — on an empty
-/// `packages` list without the broad opt-in that admits only
-/// targets a pending or in-progress entry binds, and the poll
-/// is the retirement read that retires listed out-of-scope
-/// records (and, when complete, absent ones). Jira polls in
-/// a scope of just its configured project keys — the shared
-/// scope would admit no Jira issue (a bare key never equals a
-/// `project/package` target), and folding the keys into the
-/// shared scope would narrow it to Jira keys only. The GitLab
-/// poll lists the instance-wide open list under every package
-/// list shape: ingest is its filter (the shared watch scope
-/// plus bound work), and the listed rows are the retirement
-/// evidence, so a poll scope naming only the qualified
-/// `packages` entries would filter bound work a bare selector
-/// admits and let the absence sweep terminalize it, and would
-/// manufacture absence for listed out-of-scope records instead
-/// of retiring them on the listed row. The OBS/Gitea
-/// arms poll in the shared watch scope, naming only the
-/// qualified entries that can admit a target there
-/// (`Config::qualified_entries_for`) — a bare-only list, every
+/// The poll scope for one forge, from the one per-forge rule
+/// (`Config::forge_scope`) ingest reads through
+/// `Config::admits_target`. Bugwarden polls broad — its
+/// `product/component` vocabulary never matches the package
+/// list, so the list must never filter bugs. GitHub polls
+/// broad over its configured repos only. Jira polls just its
+/// project keys: the shared scope admits no Jira issue (a bare
+/// key never equals a `project/package` target), and folding
+/// the keys in would narrow it to Jira only. GitLab has no
+/// configured list: it polls the instance-wide open list
+/// (`scope=all`) under every package-list shape, and ingest
+/// admits the shared watch scope plus bound work — on an
+/// empty list without the broad opt-in, only targets a
+/// pending or in-progress entry binds. The listed rows are
+/// the retirement evidence (listed out-of-scope records, and
+/// absent ones on a complete poll), so a poll scope naming
+/// only qualified `packages` entries would filter bound work
+/// a bare selector admits, let the absence sweep terminalize
+/// it, and manufacture absence instead of retiring on the
+/// listed row. OBS/Gitea poll the shared scope naming only
+/// qualified entries that can admit there
+/// (`Config::qualified_entries_for`): a bare-only list, every
 /// qualified entry excluded, a nested GitLab path, or an
-/// OBS-only colon entry on the Gitea arm admits nothing, and
-/// the poll searches nothing instead of global-searching every
-/// cycle for rows ingest drops. An empty `packages` list polls
-/// globally only on the explicit broad opt-in
-/// (`watch_all_packages: true`); without it the scope is the
-/// involvement scope and the OBS/Gitea poll searches nothing —
-/// maintained targets arrive through the incoming poll and
-/// queued repositories through review discovery. Known
-/// OBS/Gitea records still re-check by id in review discovery,
-/// so no record strands.
+/// OBS-only colon entry on Gitea admits nothing, and the poll
+/// searches nothing instead of global-searching for rows
+/// ingest drops. An empty list polls globally only on the
+/// broad opt-in (`watch_all_packages: true`); without it the
+/// involvement scope searches nothing — maintained targets
+/// arrive via the incoming poll, queued repositories via
+/// review discovery, and known OBS/Gitea records re-check by
+/// id there, so no record strands.
 pub(crate) fn scope_for_forge(config: &Config, shared: &PollScope, forge: ForgeKind) -> PollScope {
     match config.forge_scope(forge) {
         ForgeScope::ExclusionsOnly | ForgeScope::ExclusionsOnlyWholeName => PollScope::default(),

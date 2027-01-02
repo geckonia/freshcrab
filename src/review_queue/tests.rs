@@ -45515,7 +45515,29 @@ fn action_scope_tracker_eligibility_ignores_obs_broad_flag() {
         )));
         assert!(scope.in_scope(&unbound("redmine:123", "redmine", "openSUSE Factory")));
         assert!(!scope.in_scope(&unbound("redmine:124", "redmine", "gcc")));
+        // A tracker record naming no target at all — no
+        // binding, snapshot, reference target, or retained
+        // ingest target — fails closed under either broad
+        // setting: the OBS broad opt-in watches Factory
+        // repositories, it never admits a tracker record
+        // whose project/component exclusions cannot be
+        // judged. An unparsable backend fails closed too.
+        assert!(!scope.in_scope(&unbound("bugzilla:125", "bugwarden", "")));
+        assert!(!scope.in_scope(&unbound("redmine:125", "redmine", "")));
+        assert!(!scope.in_scope(&unbound("jira:FACTORY", "jira", "")));
+        assert!(!scope.in_scope(&unbound("mystery:1", "mystery", "")));
     }
+    // The broad opt-in still admits a repository record
+    // whose target is not yet bound: that is the Factory
+    // watch it names.
+    let config = Config {
+        packages: Vec::new(),
+        watch_all_packages: true,
+        ..Config::default()
+    };
+    let scope = PreparedReviewActionScope::new(&config, &[]);
+    let record = ReviewRecord::new("obs:123", "instance", "obs", "fix", "someone", None);
+    assert!(scope.in_scope(&record));
 }
 
 #[test]
